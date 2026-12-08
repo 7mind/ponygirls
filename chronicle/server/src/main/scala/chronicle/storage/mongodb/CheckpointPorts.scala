@@ -34,9 +34,10 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   *  - `continueAnnotation` writes the ledger's and the window's document and the chunks of the kept parts, and
   *    removes the chunks of the earlier ones: at most 2 + 2 × [[CheckpointLimits.valueChunks]] documents;
   *  - `discardCheckpoints` removes the parts of one window and stage of the run with the chunks of their values: at
-  *    most [[CheckpointLimits.windowParts]] parts, each a document with two index entries and its chunks. In
-  *    production that is 20 000 documents and 30 000 index entries where each value is one chunk; a window whose
-  *    parts and chunks are more than a unit holds is refused `UnitTooLarge`, and stays as it is.
+  *    most [[CheckpointLimits.windowParts]] parts, each a document with two index entries and its chunks, and for
+  *    embedding parts it writes the document of the run's staged generation. In production that is 20 001 documents
+  *    and 30 001 index entries where each value is one chunk; a window whose parts and chunks are more than a unit
+  *    holds is refused `UnitTooLarge`, and stays as it is.
   *
   * '''Progress.''' A kept answer, an accepted answer and an accepted part are progress of the claim's attempt
   * ([[MongoAttempt.advance]]), told once their unit has ended. */
@@ -196,16 +197,41 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     case Some(WindowWork.Reused(value)) => WindowDecision.Reused(value)
     case None => WindowDecision.Undecided
   }
+  /** A read of one unit, under the claim's authority; it writes nothing. The claim's source names its published
+    * generation with that generation's revision; None where it has published nothing, or the claim's profile is not
+    * registered. Else the generation's document gives its profile: None unless that profile and the claim's are
+    * registered profiles of one annotation identity. The two profiles that the rule names are read by their names
+    * and no other, so the read costs the same for a registry of any size. A generation of the claim's revision is
+    * answered with the claim's count of messages. For one of another revision the extents of the two revisions are
+    * read by one statement, which fetches no envelope: the generation is answered with its revision's count of
+    * messages when the claim's revision continues that one (both of one epoch, the published one with no more
+    * messages), and not otherwise.
+    *
+    * It answers the same where a second embedding space of the claim's annotation identity is registered: the rule
+    * does not ask on which space the generation's profile is. No run of this storage is a confirmed owner rebuild's,
+    * so the port's None for such a run has nothing to read. */
   def publishedContent(claim: Claim): Option[PublishedContent] = reading { unit =>
     val claimed = standing(unit, claim)
     authorized(claimed, prefix = false)
-    claimed.source.flatMap(_.published).map(_ => throw new NotBuilt("IndexCheckpoints.publishedContent of a published source", Some("C4")))
+    for {
+      published <- claimed.source.flatMap(_.published)
+      own <- Registry.get(unit, claim.profile)
+      generation <- Generations.get(unit, published.generation)
+      held <- if (generation.profile == claim.profile) Some(own) else Registry.get(unit, generation.profile)
+      if CheckpointPorts.identifies(own, held)
+      messages <- if (published.revision == claim.revision) Some(claim.messages.count) else {
+        val extents = Content.extents(unit, claim.sessionId, List(published.revision, claim.revision))
+        for { of <- extents.get(published.revision); mine <- extents.get(claim.revision) if mine.continues(of) } yield of.messages
+      }
+    } yield PublishedContent(published.generation, published.revision, messages)
   }
   /** A read first holds the value of every part to its hash, outside the writers' order; one unit then removes the
     * parts of its own state, the run's checkpoints and references of the window and stage with the chunks of the
     * values, having read the value of any part that the read did not hold: a corrupt part is a fault and keeps all.
-    * A window of more than [[CheckpointLimits.windowParts]] parts is `internal`. A stage or a window that no part
-    * has is `internal` too, once the claim was judged. */
+    * Discarded embedding parts may be what the run's staged pieces were written from: the same unit has the staged
+    * generation of the run write its pieces again from the first step ([[Publication.invalidate]]). A window of more
+    * than [[CheckpointLimits.windowParts]] parts is `internal`. The stage of a publication and a window before the
+    * first are `internal` too, once the claim was judged. */
   def discardCheckpoints(claim: Claim, stage: IndexingStage, window: Int): Int = {
     if (stage == IndexingStage.Publication || window < 0) {
       reading { unit => authorized(standing(unit, claim), prefix = false); () }
@@ -223,7 +249,8 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     unit(Units.DiscardCheckpoints) { unit =>
       val held = parts(unit)
       verified(unit, held, before)
-      written(unit, Work.discarding(claim.jobId, claim.runId, stage, window, held))
+      val staged = if (stage == IndexingStage.Embedding) CheckpointPorts.invalidating(claim.jobId, claim.runId) else JobWrites.none
+      written(unit, staged.and(Work.discarding(claim.jobId, claim.runId, stage, window, held)))
       held.size
     }
   }
@@ -241,19 +268,32 @@ private[mongodb] object CheckpointPorts {
     * it writes ([[JobWrites]], [[Windows.superseding]]). Every unit that ends a job superseded asks here, through
     * [[JobDocs.superseding]]. */
   def superseding(unit: ReadUnit, jobs: Seq[UUID]): JobWrites = Windows.superseding(unit, jobs)
-  /** Whether a profile of `profile`'s annotation identity, its policy and its descriptor, is among `registered` on
-    * another embedding space than `profile`'s. A second profile of the identity on the same space is none, and a
-    * profile that is not registered has none. */
+  /** Whether two registered profiles are of one annotation identity: of one policy and one descriptor, the
+    * descriptors compared as JSON values, as a registration compares them. */
+  def identifies(one: StoredProfile, other: StoredProfile): Boolean = one.policy == other.policy && one.descriptor == other.descriptor
+  /** Whether a profile of `profile`'s annotation identity is among `registered` on another embedding space than
+    * `profile`'s. A second profile of the identity on the same space is none, and a profile that is not registered
+    * has none. */
   def secondSpace(registered: Vector[StoredProfile], profile: String): Boolean =
-    registered.find(_.profile == profile).exists(own => registered.exists(other => other.policy == own.policy && other.descriptor == own.descriptor && other.space != own.space))
+    registered.find(_.profile == profile).exists(own => registered.exists(other => identifies(own, other) && other.space != own.space))
   /** Which of the candidates of a reuse the published lineage of `source` accepted (`IndexCheckpoints.windowWork`):
-    * asked only where the candidates are of more than one run, between which alone the lineage decides, and the
-    * source has published. */
+    * one that the run of a version of the lineage accepted, of the versions up to the published one, or one that
+    * the run of the lineage's root took by reference. It is asked only where the source has published and the
+    * candidates are of more than one run, between which alone the lineage decides: then one statement reads the
+    * lineage's versions with their runs, and one the root run's references of the stage that name a candidate, a
+    * range of that run's work. */
   def lineage(unit: ReadUnit, source: Option[StoredSource], stage: IndexingStage)(candidates: Vector[StoredCheckpoint]): StoredCheckpoint => Boolean =
     source.flatMap(_.published).filter(_ => candidates.map(_.at.run).distinct.size > 1) match {
       case None => _ => false
-      case Some(_) => throw new NotBuilt("the order of reusable work under a published lineage", Some("C4"))
+      case Some(published) =>
+        val versions = Generations.versions(unit, published.lineage, published.version)
+        val runs = versions.map(_.run).toSet
+        val taken = versions.headOption.filter(_.version == 0).fold(Set.empty[Coordinates])(root => Work.naming(unit, root.job, root.run, stage, candidates.map(_.at)).map(_.named).toSet)
+        candidate => runs(candidate.at.run) || taken(candidate.at)
     }
+  /** What discarded embedding parts undo of the staged generation of a run, in the unit that discards them
+    * ([[Publication.invalidate]]): one document and one index entry at the most. */
+  def invalidating(job: UUID, run: UUID): JobWrites = JobWrites(1L, 1L, unit => Publication.invalidate(unit, job, run))
 }
 
 /** The bounds that the units of the ledger and of accepted work keep ([[JobLimits.checkpoints]]), given to the

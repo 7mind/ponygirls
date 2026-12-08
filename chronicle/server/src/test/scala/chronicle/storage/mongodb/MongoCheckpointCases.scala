@@ -29,9 +29,10 @@ trait MongoCheckpointCases extends munit.FunSuite {
   /** A job that is Running under a lease, and the claim that holds it. */
   protected final case class Held(job: StoredJob, claim: Claim)
   /** The claim that holds `job`, as a take hands it out: of the job's fence, run and epochs, bound to an envelope
-    * and a reader of its own, with the attempt of the job's budget epoch. */
-  protected def claimOf(job: StoredJob): Claim = {
-    val snapshot = Fixtures.snapshot(); val messages = ClaimedMessages.decoded(Nil)
+    * and a reader of its own over `count` messages, with the attempt of the job's budget epoch. */
+  protected def claimOf(job: StoredJob, count: Int = 0): Claim = {
+    val snapshot = Fixtures.snapshot()
+    val messages = ClaimedMessages.decoded(List.tabulate(count)(position => chronicle.api.Message(s"m$position", None, "user", s"message $position", None, position)))
     Claim(job.id, job.source, job.revision, job.fence, job.profile, snapshot, job.owner, job.targetEpoch, job.run, RevisionBinding.captured(UUID.randomUUID(), job.source, job.revision, snapshot, messages),
       messages, new MongoAttempt(job.retryEpoch), job.indexingEpoch)
   }

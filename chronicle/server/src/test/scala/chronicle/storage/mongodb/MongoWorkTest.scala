@@ -318,8 +318,9 @@ final class MongoWorkTest extends MongoCheckpointCases {
     assertEquals(refusal(storage.discardCheckpoints(claim, IndexingStage.Embedding, 0)), corrupt)
     assertEquals((kept(fixture), head(storage)), broken)
     chunk(storage, claim, part(claim, 0, 1), 0, chunks(0))
-    // Three parts, each a document with two index entries and the chunks of its value.
-    val (documents, entries) = (3 * (1 + chunks.size), 3 * (2 + chunks.size))
+    // Three parts, each a document with two index entries and the chunks of its value, and the document of the
+    // run's staged generation, which the removal of embedding parts may write.
+    val (documents, entries) = (3 * (1 + chunks.size) + 1, 3 * (2 + chunks.size) + 1)
     val whole = (kept(fixture), head(storage))
     List(UnitBounds(documents - 1, entries), UnitBounds(documents, entries - 1)).foreach { narrow =>
       val refused = intercept[StorageFailure](under(narrow).discardCheckpoints(claim, IndexingStage.Embedding, 0))
@@ -343,6 +344,26 @@ final class MongoWorkTest extends MongoCheckpointCases {
     val many = (kept(fixture), head(storage))
     assertEquals(refusal(storage.discardCheckpoints(claim, IndexingStage.Embedding, 2)), DomainError("internal", "a window holds more than 3 parts of a stage"))
     assertEquals((kept(fixture), head(storage)), many)
+  }}
+
+  test("discarded embedding parts make the run's staged pieces be written again: the unit that removes the embedding parts of a window has the staged generation of the claim's run begin its pieces again, in the same unit, also where it removes no part; the removal of a window's decision leaves the staged generation as it is, and so does a run that has staged none") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val held = claimed(storage)
+    val claim = held.claim
+    val staging = StoredStaging(claim.jobId, claim.runId, UUID.randomUUID(), claim.sessionId, UUID.randomUUID(), None, Int.MaxValue, StagedPhase.Pieces, 3, Some(ProblemRows.Counts(5, 2, 9)),
+      invalid = false, Last.none, Vector.empty, Vector.empty, rows = true, described = true, abandoned = false, 4L)
+    storage.writing(StagedDocs.insert(_, staging))
+    def staged: Option[StoredStaging] = storage.reading(StagedDocs.get(_, claim.jobId, claim.runId))
+    storage.checkpoint(claim, decision(claim, 0), value("decision"))
+    storage.checkpoint(claim, part(claim, 0, 0), value("vectors"))
+    assertEquals((storage.discardCheckpoints(claim, IndexingStage.Annotation, 0), staged), (1, Some(staging)))
+    val before = head(storage)
+    assertEquals(storage.discardCheckpoints(claim, IndexingStage.Embedding, 0), 1)
+    assertEquals((head(storage), staged), (before + 1, Some(staging.copy(step = 0, invalid = true, rev = 5L))))
+    assertEquals((storage.discardCheckpoints(claim, IndexingStage.Embedding, 0), staged.map(_.rev)), (0, Some(6L)))
+    val other = claimed(storage).claim
+    storage.checkpoint(other, part(other, 0, 0), value("vectors"))
+    assertEquals((storage.discardCheckpoints(other, IndexingStage.Embedding, 0), staged.map(_.rev), fixture.db.rows("ch_staged").size), (1, Some(6L), 1))
   }}
 
   test("an operation that writes is one unit under the operation's name, which a case's store can be asked to fail, and a read is none: a reservation, a rejection's record, a discarded partial answer, a kept answer, an acceptance, a checkpoint, a recorded reference of a window's work and of a window's decision, and the removal of a window's parts") { MongoFixture { fixture =>
