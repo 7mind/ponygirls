@@ -398,7 +398,7 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     assertEquals((code(publications(storage).storePublication(first, chunks)), searchable, head(storage)), ("test", before._1, before._2))
   }}
 
-  test("a stored cut that this storage does not write is the store's stored-row to the publication that asks for its parent, whether it is no JSON, JSON of another shape or a cut that the rule of a cut refuses, and it is never a parent") { MongoFixture { fixture =>
+  test("a stored cut that this storage does not write is the store's stored-row to the publication that asks for its parent, whether it is no JSON, JSON of another shape, a cut that the rule of a cut refuses or one with a value that cannot be read as what it stands for, and it is never a parent") { MongoFixture { fixture =>
     val storage = started(fixture)
     val made = source(storage)
     val first = claimed(storage)
@@ -412,9 +412,13 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     def asked(): String = try { storage.publicationParent(next).fold("no parent")(parent => s"the parent ${parent.generation}") } catch {
       case refused: DomainError => s"refused ${refused.code}"
       case error: Throwable if StorageFailure.classOf(error).nonEmpty => s"${StorageFailure.classOf(error).get} ${StorageFailure.state(error).getOrElse("")}"
+      case error: RuntimeException => s"raised ${error.getClass.getName}"
     }
     assertEquals(asked(), s"the parent $generation")
-    List("no json", """{"window":"first"}""", """{"window":1,"horizon":1,"state":{},"context":0,"validation":{},"firstPieces":[0]}""", kept.replace("\"firstPieces\":[", "\"firstPieces\":[7,")).foreach { cut =>
+    // The cut as it was written, but for the id of the passage that is open at it, which is no id.
+    val unnamed = io.circe.parser.parse(kept).toOption.flatMap(_.hcursor.downField("state").downField("open").downField("passage").downField("id").set(io.circe.Json.fromString("not-a-uuid")).top)
+      .getOrElse(fail("the root's cut has an open passage")).noSpaces
+    List("no json", """{"window":"first"}""", """{"window":1,"horizon":1,"state":{},"context":0,"validation":{},"firstPieces":[0]}""", kept.replace("\"firstPieces\":[", "\"firstPieces\":[7,"), unnamed).foreach { cut =>
       stored(cut)
       assertEquals(asked(), "Fault stored-row", cut)
     }

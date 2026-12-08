@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import baboon.runtime.shared.BaboonJsonCodec
-import chronicle.{DomainError, GenerationRows, ProblemRows, StagedGeneration, StagedPhase, Wire}
+import chronicle.{DomainError, GenerationRows, ProblemRows, StagedGeneration, StagedPhase, StorageFailure, Wire}
 import com.mongodb.client.model.Filters
 import java.util.UUID
 import org.bson.{BsonArray, BsonDocument, BsonInt32, BsonInt64, BsonValue}
@@ -9,6 +9,7 @@ import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, MongoFailure, Query, ReadUnit, Stored, WriteUnit}
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 /** What the documents of publications share: how a field that may be null, an id, an array of documents and a value
   * of the wire model are read. A stored value that is not what this storage writes is the store's `stored-row`, never
@@ -231,11 +232,16 @@ private[mongodb] object GenerationDocs {
     * store does not have and for one that recorded none. */
   def cut(unit: ReadUnit, id: UUID): Option[String] = collection.in(unit).first(Query.id(id.toString).projected(ContentRows.only(Cut))).flatMap(document => Stored(collection.name, document).textOption(Cut))
   /** The cut that `text` holds, the cut of a generation's document, as the run `run` of the session `session`
-    * continues it. A text that is no JSON, JSON of another shape, or a cut that the rule of a cut refuses
-    * (`ProblemRows.Cut`) is none that this storage wrote: `stored-row`, as every stored value that cannot be read. */
-  def restored(text: String, session: UUID, run: UUID): ProblemRows.Cut =
-    try ProblemRows.Cut.decode(io.circe.parser.parse(text).getOrElse(PublicationRows.broken(collection, Cut)), session, run)
-    catch { case refused: DomainError if refused.code == "internal" => PublicationRows.broken(collection, Cut) }
+    * continues it. A text that is no JSON, JSON of another shape, a cut that the rule of a cut refuses
+    * (`ProblemRows.Cut`) or one with a value that cannot be read as what it stands for (an id that is none) is no
+    * cut that this storage wrote: whatever fails while the text is decoded is `stored-row`, as every stored value
+    * that cannot be read. A fatal error of the JVM is not caught, and a failure of the store is passed on as it
+    * is. */
+  def restored(text: String, session: UUID, run: UUID): ProblemRows.Cut = {
+    val json = io.circe.parser.parse(text).getOrElse(PublicationRows.broken(collection, Cut))
+    try ProblemRows.Cut.decode(json, session, run)
+    catch { case NonFatal(failure) if !failure.isInstanceOf[MongoFailure] && StorageFailure.classOf(failure).isEmpty => PublicationRows.broken(collection, Cut) }
+  }
   private def version(document: BsonDocument): StoredVersion = {
     val stored = Stored(collection.name, document)
     StoredVersion(PublicationRows.id(collection, stored, LineageOf), stored.int(Version), ContentRows.uuid(collection, "_id", stored.id), PublicationRows.id(collection, stored, "run"),
