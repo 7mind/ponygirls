@@ -119,9 +119,11 @@ private[mongodb] object Sources {
   /** The source `id` in the unit's state; `within` is the statement's own time bound. */
   def get(unit: ReadUnit, id: UUID, within: Option[FiniteDuration]): Option[StoredSource] = collection.in(unit).first(ContentRows.bounded(Query.id(id.toString), within)).map(source)
   def get(unit: ReadUnit, id: UUID): Option[StoredSource] = get(unit, id, None)
-  /** Each of the sources `ids` that the store has, in the unit's state: one statement, by their keys. */
-  def all(unit: ReadUnit, ids: Iterable[UUID]): Map[UUID, StoredSource] = if (ids.isEmpty) Map.empty else
-    collection.in(unit).all(Query(Filters.in("_id", ids.map(_.toString).toSeq.distinct.asJava))).map(source).map(found => found.id -> found).toMap
+  /** Each of the sources `ids` that the store has, in the unit's state: one statement, by their keys. `within` is the
+    * statement's own time bound. */
+  def all(unit: ReadUnit, ids: Iterable[UUID], within: Option[FiniteDuration]): Map[UUID, StoredSource] = if (ids.isEmpty) Map.empty else
+    collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", ids.map(_.toString).toSeq.distinct.asJava)), within)).map(source).map(found => found.id -> found).toMap
+  def all(unit: ReadUnit, ids: Iterable[UUID]): Map[UUID, StoredSource] = all(unit, ids, None)
   /** The source that `owner`'s source key `key` names, by the index `keyed`. */
   def keyed(unit: ReadUnit, owner: String, key: String): Option[StoredSource] =
     collection.in(unit).first(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("key", key))).hinted(Keyed.keys)).map(source)
@@ -133,9 +135,9 @@ private[mongodb] object Sources {
   /** Who may read a source, in one place: the source `id` if `reader` may read it in the unit's state, which is while
     * the reader may read its owner's sessions ([[Users.readable]]: an enabled user its own) and the source was not
     * removed. None for any other id and reader, which no read tells apart. Two statements: the source by its id, and
-    * the reader's user. */
+    * the reader's user, each under `within`. */
   def readable(unit: ReadUnit, reader: String, id: UUID, within: Option[FiniteDuration]): Option[StoredSource] =
-    get(unit, id, within).filter(source => !source.tombstone && Users.readable(unit, reader).contains(source.owner))
+    get(unit, id, within).filter(source => !source.tombstone && Users.readable(unit, reader, within).contains(source.owner))
   def readable(unit: ReadUnit, reader: String, id: UUID): Option[StoredSource] = readable(unit, reader, id, None)
   /** A source with its first revision. The unit has read that the owner's source key names none. */
   def insert(unit: WriteUnit, source: StoredSource): Unit = collection.in(unit).insert(document(source))
@@ -230,6 +232,13 @@ private[mongodb] object Revisions {
     "files" -> Doc.array(revision.files.map(file => Doc("path" -> Doc.text(file.path), "sha256" -> Doc.text(file.sha256), "bytes" -> Doc.long(file.bytes)))),
     "chain" -> Doc.bytes(revision.chain.toArray), "extendable" -> Doc.flag(revision.extendable), Last -> Doc.optional(revision.last)(Doc.text),
     "described" -> Doc.long(revision.described), Envelope -> Doc.text(revision.envelope))
+  /** The latest time of a revision's messages as its document holds it: the text that `Instant.toString` writes of
+    * an instant, which is kept as it is, with every digit; None where no message has a time. Any other text is no
+    * document of this storage. */
+  private def last(stored: Stored): Option[String] = stored.textOption(Last).map { text =>
+    if (!scala.util.Try(java.time.Instant.parse(text)).toOption.exists(_.toString == text)) ContentRows.broken(collection, Last)
+    text
+  }
   private def files(stored: Stored): List[StoredFile] = stored.array("files").toList.map {
     case file: BsonDocument => val of = Stored(collection.name, file); StoredFile(of.text("path"), of.text("sha256"), of.long("bytes"))
     case _ => ContentRows.broken(collection, "files")
@@ -239,7 +248,7 @@ private[mongodb] object Revisions {
     val stored = Stored(collection.name, document)
     val (source, number) = named(stored.id)
     StoredRevision(source, number, ContentRows.uuid(collection, "binding", stored.text("binding")), stored.int("base"), stored.int("messages"), files(stored), stored.bytes("chain").toVector,
-      stored.flag("extendable"), stored.textOption(Last), stored.long("described"), stored.text(Envelope))
+      stored.flag("extendable"), last(stored), stored.long("described"), stored.text(Envelope))
   }
   /** The fields of an extent, and the extent that a document of at least those fields holds. */
   val extentFields: Bson = ContentRows.only("base", "messages")
@@ -253,7 +262,7 @@ private[mongodb] object Revisions {
   val layoutFields: Bson = ContentRows.only("base", "messages", "files", "chain", "extendable", Last)
   def layout(document: BsonDocument): HeadLayout = {
     val stored = Stored(collection.name, document)
-    HeadLayout(extent(document), files(stored), stored.bytes("chain").toVector, stored.flag("extendable"), stored.textOption(Last))
+    HeadLayout(extent(document), files(stored), stored.bytes("chain").toVector, stored.flag("extendable"), last(stored))
   }
   /** The fields of a description, and the description that a document of at least those fields holds: the members
     * `metadata`, `source`, `completion` and `redacted` of its request are the revision's, as the wire wrote them. */
@@ -261,7 +270,7 @@ private[mongodb] object Revisions {
   def described(document: BsonDocument): DescribedRevision = {
     val stored = Stored(collection.name, document)
     val (source, number) = named(stored.id)
-    DescribedRevision(source, number, request(stored.text(Envelope)), stored.textOption(Last))
+    DescribedRevision(source, number, request(stored.text(Envelope)), last(stored))
   }
   /** What the four members of a description that are the revision's own cost together, as an object of the four
     * (`ReadBudget.bytes`): stored with the revision, so that a read charges a description before it fetches the

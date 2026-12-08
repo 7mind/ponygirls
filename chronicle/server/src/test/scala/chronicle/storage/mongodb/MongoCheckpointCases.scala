@@ -22,6 +22,8 @@ trait MongoCheckpointCases extends munit.FunSuite {
     storage.start(declared(config), _ => ())
     storage
   }
+  /** What a case reads of the storage's ledger and accepted work beside its ports. */
+  protected def hooks(of: MongoStorage): MongoCheckpointHooks = new MongoCheckpointHooks { protected def storage: MongoStorage = of }
   /** The limits of production with these bounds of the ledger and of accepted work. */
   protected def bounded(checkpoints: CheckpointLimits): Limits = Limits.production.copy(jobs = Limits.production.jobs.copy(checkpoints = checkpoints))
   /** The lease of the planted jobs, in seconds from the store's clock. */
