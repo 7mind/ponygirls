@@ -102,16 +102,114 @@ test("an edit that replaces a message's content by a string, or leaves the messa
   }
 });
 
-test("the turn in progress and the last answer keep their thinking blocks, stale or not", () => {
+test("the turn in progress keeps its thinking blocks, stale or not; once it is finished its last answer loses them like any other", () => {
   const s = session();
   s.user("first"); s.answer(call("one")); const target = s.result("one");
   s.user("second"); s.answer(thinking("the answer"), call("two")); s.result("two"); s.answer(thinking("its sequel"), call("three")); s.result("three");
   s.edit(target);
   assert.deepEqual(strippedIn(s.manager).thoughts, ["the answer", "its sequel"], "both stand after the last boundary message");
+  // The first request that sends the turn as a finished one sends it as every later request does: a block that
+  // went with this request and not with the next would have the provider write the turn again from its beginning.
   s.user("third");
-  assert.deepEqual(strippedIn(s.manager).thoughts, ["its sequel"], "a boundary message follows the last answer");
+  assert.deepEqual(strippedIn(s.manager).thoughts, [], "a boundary message follows the last answer");
   s.answer(text("last"));
-  assert.deepEqual(strippedIn(s.manager).thoughts, [], "a finished turn, and no longer the last answer");
+  assert.deepEqual(strippedIn(s.manager).thoughts, [], "and so in the request after");
+});
+
+/** A session whose second turn holds three answers with a thinking block each, then a third turn of one answer without. */
+function threeThoughts() {
+  const s = session();
+  s.user("first"); s.answer(call("zero")); const earlier = s.result("zero");
+  s.user("second"); s.answer(call("one")); const inside = s.result("one");
+  const a = s.answer(thinking("a"), call("two")); const afterA = s.result("two");
+  s.answer(thinking("b"), call("three")); const afterB = s.result("three");
+  s.answer(thinking("c"), text("done"));
+  return { ...s, earlier, inside, a, afterA, afterB, third: () => { s.user("third"); s.answer(text("last")); } };
+}
+
+test("a finished turn that was sent with a thinking block keeps one when edits of its own entries make all its answers stale", () => {
+  const s = threeThoughts();
+  s.third();
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a", "b", "c"], copies: [] }, "the control: nothing is stale");
+  s.edit(s.inside);
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [8, 10] }, "the first stale answer keeps its blocks, the others lose theirs");
+  s.user("fourth"); s.answer(text("later"));
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [8, 10] }, "and so in every later request");
+});
+
+test("no answer is kept for the turn while another answer of it has a thinking block", () => {
+  // An answer that is not stale: it stands before the edited entry.
+  const before = threeThoughts();
+  before.third(); before.edit(before.afterA);
+  assert.deepEqual(strippedIn(before.manager), { thoughts: ["a"], copies: [8, 10] });
+  // An answer that cannot be stripped: another handler made it something other than plain data.
+  const other = threeThoughts();
+  other.third(); other.edit(other.inside);
+  const messages = requestOf(other.manager);
+  messages[10][Symbol("of another handler")] = true;
+  assert.deepEqual(stripped(other.manager.getBranch(), messages), { thoughts: ["c"], copies: [6, 8] });
+  // An answer whose entry is not found: two entries have its timestamp.
+  const twin = threeThoughts();
+  twin.answerWith({ timestamp: twin.manager.getEntry(twin.a).message.timestamp }, text("its twin"));
+  twin.third(); twin.edit(twin.inside);
+  assert.deepEqual(strippedIn(twin.manager), { thoughts: ["a"], copies: [8, 10] });
+});
+
+test("an edit of an entry before the turn takes every stale block of the turn: what stands before the turn has changed", () => {
+  const s = threeThoughts();
+  s.third(); s.edit(s.earlier);
+  assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [6, 8, 10] });
+  // Beside an edit of an entry of the turn, and whichever came first.
+  for (const order of [["inside", "earlier"], ["earlier", "inside"]]) {
+    const both = threeThoughts();
+    both.third(); for (const target of order) both.edit(both[target]);
+    assert.deepEqual(strippedIn(both.manager), { thoughts: [], copies: [6, 8, 10] }, order.join(" then "));
+  }
+});
+
+test("an edit that an answer of the same turn follows takes the blocks it made stale: the turn went on after it", () => {
+  const s = session();
+  s.user("first"); s.answer(call("one")); const inside = s.result("one");
+  s.answer(thinking("before the edit"), call("two")); s.result("two");
+  s.edit(inside);
+  s.answer(thinking("after the edit"), text("done"));
+  s.user("second"); s.answer(text("last"));
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["after the edit"], copies: [3] });
+  // Without an answer that still has a block: the turn is sent without one, as the API cached it while in progress.
+  const none = session();
+  none.user("first"); none.answer(call("one")); const target = none.result("one");
+  none.answer(thinking("before the edit"), call("two")); none.result("two");
+  none.edit(target);
+  none.answer(text("after the edit"));
+  none.user("second"); none.answer(text("last"));
+  assert.deepEqual(strippedIn(none.manager), { thoughts: [], copies: [3] });
+});
+
+test("a turn that an edit of its own entry finds finished, or leaves without a further answer, keeps a block from its first request as a finished turn", () => {
+  // The edit comes after the turn's last answer and before the message that ends the turn.
+  const s = session();
+  s.user("first"); s.answer(call("one")); const inside = s.result("one");
+  s.answer(thinking("a"), call("two")); s.result("two"); s.answer(thinking("the last answer"), call("three")); s.result("three");
+  s.edit(inside);
+  assert.deepEqual(strippedIn(s.manager).thoughts, ["a", "the last answer"], "the turn in progress");
+  s.user("second");
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [5] }, "the first request that sends it finished");
+  s.answer(text("last"));
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [5] }, "and the next");
+});
+
+test("the block kept for a turn is that of its first stale answer, whichever edits came; a compaction takes it", () => {
+  const s = threeThoughts();
+  s.third(); s.edit(s.afterB);
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a", "b"], copies: [10] }, "two answers stand before the edited entry");
+  s.edit(s.afterA);
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [8, 10] });
+  s.edit(s.inside);
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [8, 10] }, "all three are stale: the first is kept");
+  const kept = s.user("fourth"); s.answer(text("later"));
+  s.manager.appendCompaction("a summary", s.manager.getBranch()[0].id, 1000);
+  s.user("fifth"); s.answer(text("last"));
+  assert.deepEqual(strippedIn(s.manager).thoughts, [], `a compaction after the answers, whatever it keeps (${kept})`);
 });
 
 test("an edit counts only when its target is a message entry of the walked part that stands before the answer", () => {
@@ -160,18 +258,19 @@ test("an answer of another api is never touched", () => {
   s.edit(target);
   assert.deepEqual(strippedIn(s.manager).thoughts, ["before the target", "of another api"]);
 
-  // The last answer of a request is its last assistant message, of whatever api.
+  // An answer of another api is none that pi sends with a thinking block: it keeps no block for its turn's sake.
   const other = session();
   other.user("first"); other.answer(call("one")); const edited = other.result("one");
-  other.answer(thinking("the last answer of its api"), text("done")); other.answerWith({ api: OTHER_API }, text("last"));
-  other.user("second");
+  other.answer(thinking("stale"), call("two")); other.result("two"); other.answer(thinking("stale too"), text("done"));
+  other.answerWith({ api: OTHER_API }, thinking("of another api"), text("last"));
+  other.user("second"); other.answer(text("last"));
   other.edit(edited);
-  assert.deepEqual(strippedIn(other.manager).thoughts, []);
+  assert.deepEqual(strippedIn(other.manager).thoughts, ["stale", "of another api"], "the first stale answer is kept for the turn");
 });
 
 test("an answer whose timestamp two entries have, or no entry has, is not touched", () => {
   const s = session();
-  s.user("first"); s.answer(call("one")); const target = s.result("one");
+  const target = s.user("first"); s.answer(call("one")); s.result("one");
   s.answerWith({ timestamp: 500 }, thinking("twin"), text("done")); s.answerWith({ timestamp: 500 }, thinking("other twin"), text("done"));
   s.answerWith({ timestamp: 600 }, thinking("namesake of another api's answer"), text("done")); s.answerWith({ timestamp: 600, api: OTHER_API }, text("done"));
   s.answer(thinking("with a timestamp of its own"), text("done"));
@@ -201,8 +300,8 @@ test("a turn begins at a message of any role but assistant, toolResult and syste
   s.edit(target);
   const branch = s.manager.getBranch();
   assert.deepEqual(stripped(branch, requestOf(s.manager)).thoughts, ["the answer"], "no message begins a turn: nothing is stripped");
-  /** The request with `message` between the stale answer and the last one. */
-  const around = (message) => { const messages = requestOf(s.manager); messages.splice(3, 0, structuredClone(message)); return messages; };
+  /** The request with `message` between the edited result and the stale answer: the result then stands in an earlier turn, and the answer in a finished one. */
+  const around = (message) => { const messages = requestOf(s.manager); messages.splice(2, 0, structuredClone(message)); messages.splice(4, 0, structuredClone(message)); return messages; };
   const { system, ...boundaries } = messagesByRole();
   assert.deepEqual(stripped(branch, around(system)).thoughts, ["the answer"], "system");
   assert.deepEqual(Object.keys(boundaries).sort(), ["bashExecution", "branchSummary", "compactionSummary", "custom", "user"]);
@@ -215,10 +314,10 @@ test("malformed session data is left alone and throws nothing", () => {
   // An answer of a finished turn that an edit makes stale, and one that a compaction does: the control loses its block.
   for (const cause of ["an edit", "a compaction"]) {
     const s = session();
-    const first = s.user("first"); s.answer(call("one")); const target = s.result("one");
+    const first = s.user("first"); s.answer(call("one")); s.result("one");
     const stamp = s.manager.getEntry(s.answer(thinking("stale"), text("done"))).message.timestamp;
     s.user("second"); s.answer(text("last"));
-    if (cause === "an edit") s.edit(target); else s.manager.appendCompaction("a summary", first, 1000);
+    if (cause === "an edit") s.edit(first); else s.manager.appendCompaction("a summary", first, 1000);
     const inRequest = (messages) => messages.find((message) => isObject(message) && message.timestamp === stamp);
     const inBranch = (branch) => branch.find((entry) => entry.type === "message" && entry.message.timestamp === stamp);
     const damaged = (damage) => {
@@ -315,7 +414,7 @@ test("one walk reads each entry once, from the end of the branch to the entry th
 
 test("nothing given is written to: a stripped answer is a copy at its position, also of the session's own answer and of one that stands in the list twice", () => {
   const s = session();
-  s.user("first"); s.answer(call("one")); const target = s.result("one");
+  const target = s.user("first"); s.answer(call("one")); s.result("one");
   const own = s.manager.getEntry(s.answer(thinking("stale"), text("done"))).message;
   s.user("second"); s.answer(text("last")); s.user("third");
   s.edit(target);
@@ -331,7 +430,7 @@ test("an answer that would keep neither a tool call nor text is not touched", ()
   /** The thinking items left of one stale answer of a finished turn. */
   const left = (...content) => {
     const s = session();
-    s.user("first"); s.answer(call("one")); const target = s.result("one");
+    const target = s.user("first"); s.answer(call("one")); s.result("one");
     s.answer(...content);
     s.user("second"); s.answer(text("last"));
     s.edit(target);
@@ -346,7 +445,7 @@ test("an answer that would keep neither a tool call nor text is not touched", ()
 
 test("only what pi sends as a thinking block is taken: a redacted item, or one with a signature", () => {
   const s = session();
-  s.user("first"); s.answer(call("one")); const target = s.result("one");
+  const target = s.user("first"); s.answer(call("one")); s.result("one");
   s.answer(unsigned("unsigned"), { ...unsigned("with a blank signature"), thinkingSignature: " \n" }, { ...unsigned("with a signature that is no string"), thinkingSignature: 7 },
     { ...unsigned("redacted, in a word"), redacted: "true" }, thinking("signed"), { ...unsigned("redacted"), redacted: true }, { ...thinking(""), thinkingSignature: "of an item without text" }, text("done"));
   s.answer(unsigned("the only thinking item of its answer"), text("done"));
@@ -358,7 +457,7 @@ test("only what pi sends as a thinking block is taken: a redacted item, or one w
 test("an answer that is not plain data is not touched: a copy by its enumerable own properties might not hold all of it", () => {
   const NOT_PLAIN = ["with an own property that is not enumerable", "with an own property keyed by a symbol", "with another prototype", "with no prototype"];
   const s = session();
-  s.user("first"); s.answer(call("one")); const target = s.result("one");
+  const target = s.user("first"); s.answer(call("one")); s.result("one");
   for (const label of NOT_PLAIN) { s.answer(thinking(`plain, beside the one ${label}`), text("done")); s.answer(thinking(label), text("done")); }
   s.user("second"); s.answer(text("last"));
   s.edit(target);
@@ -382,34 +481,77 @@ function sequence(seed) {
  */
 function expectedOf(branch, messages, decided) {
   const boundary = messages.findLastIndex((message) => !TURN_ROLES.includes(message.role));
-  const lastAnswer = messages.findLastIndex((message) => message.role === "assistant");
   // Pi builds the context from the entry the latest compaction keeps first: what stands before it is not looked at.
   const compactionAt = branch.findLastIndex((entry) => entry.type === "compaction");
   const keptAt = compactionAt < 0 ? -1 : branch.findLastIndex((entry, index) => index <= compactionAt && entry.id === branch[compactionAt].firstKeptEntryId);
   const part = branch.slice(Math.max(0, keptAt));
   const messageAt = new Map(part.flatMap((entry, index) => entry.type === "message" ? [[entry.id, index]] : []));
   const isAnswer = (entry) => entry.type === "message" && entry.message.role === "assistant";
+  /** Where the answer's entry stands in the walked part; null when no entry or more than one has its timestamp. */
+  const placeOf = (message) => {
+    const own = part.filter((entry) => isAnswer(entry) && entry.message.timestamp === message.timestamp);
+    return own.length === 1 ? part.indexOf(own[0]) : null;
+  };
   // What pi sends as a thinking block, and what it sends of an answer whatever becomes of those.
   const sentThinking = (item) => item.type === "thinking" && (item.redacted === true || (typeof item.thinkingSignature === "string" && item.thinkingSignature.trim() !== ""));
   const sentBesides = (item) => item.type === "toolCall" || (item.type === "text" && item.text.trim() !== "");
-  return messages.map((message, index) => {
-    if (message.role !== "assistant" || message.api !== ANTHROPIC || !message.content.some(sentThinking)) return message;
-    const own = part.filter((entry) => isAnswer(entry) && entry.message.timestamp === message.timestamp);
-    if (own.length !== 1) { decided(own.length === 0 ? "no entry" : "a shared timestamp"); return message; }
-    const at = part.indexOf(own[0]);
-    const after = part.slice(at + 1);
-    const edits = after.filter((entry) => entry.type === "context_edit");
-    const edited = edits.some((entry) => messageAt.has(entry.targetId) && messageAt.get(entry.targetId) < at);
-    const compacted = after.some((entry) => entry.type === "compaction");
-    if (!edited && !compacted) { decided(edits.length > 0 ? "edits that count for nothing" : "nothing after it"); return message; }
-    if (index > boundary) { decided("the turn in progress"); return message; }
-    if (index === lastAnswer) { decided("the last answer"); return message; }
-    if (!message.content.some(sentBesides)) { decided("neither a tool call nor text would be left"); return message; }
-    decided(!compacted ? "an edit alone" : !edited ? "a compaction alone" : "an edit and a compaction");
-    if (message.content.some((item) => item.type === "thinking" && !sentThinking(item))) decided("an unsigned item stays");
-    return { ...message, content: message.content.filter((item) => !sentThinking(item)) };
-  });
+  /** The finished turns: the answers between two messages that begin a turn, or before the first of those. */
+  const turns = [];
+  let turn = [];
+  for (let index = 0; index <= boundary; index++) {
+    if (messages[index].role === "assistant") turn.push(index);
+    else if (!TURN_ROLES.includes(messages[index].role)) { turns.push(turn); turn = []; }
+  }
+  const expected = messages.slice();
+  const strip = (index) => { expected[index] = { ...messages[index], content: messages[index].content.filter((item) => !sentThinking(item)) }; };
+  // What follows the last message that begins a turn is the turn in progress.
+  for (const [index, message] of messages.entries()) {
+    if (index > boundary && message.role === "assistant" && message.api === ANTHROPIC && message.content.some(sentThinking) && message.content.some(sentBesides) && placeOf(message) !== null) {
+      const at = placeOf(message);
+      const after = part.slice(at + 1);
+      if (after.some((entry) => entry.type === "compaction") || after.some((entry) => entry.type === "context_edit" && messageAt.has(entry.targetId) && messageAt.get(entry.targetId) < at)) decided("the turn in progress");
+    }
+  }
+  for (const answers of turns) {
+    if (answers.length === 0) continue;
+    const begins = placeOf(messages[answers[0]]);
+    const ends = placeOf(messages[answers.at(-1)]);
+    /** The answers pi sends with a thinking block, and with something else that makes it send them at all. */
+    const thinkers = answers.filter((index) => messages[index].api === ANTHROPIC && messages[index].content.some(sentThinking));
+    const held = [];
+    let keeps = false;
+    for (const index of thinkers) {
+      const message = messages[index];
+      const at = placeOf(message);
+      const after = at === null ? [] : part.slice(at + 1);
+      const edits = after.flatMap((entry, offset) => entry.type === "context_edit" && messageAt.has(entry.targetId) && messageAt.get(entry.targetId) < at ? [{ at: at + 1 + offset, target: messageAt.get(entry.targetId) }] : []);
+      const compacted = after.some((entry) => entry.type === "compaction");
+      if (!message.content.some(sentBesides)) {
+        // Pi sends nothing of such an answer: it is none the turn is sent with a thinking block for.
+        if (at !== null && (compacted || edits.length > 0)) decided("neither a tool call nor text would be left");
+        continue;
+      }
+      if (at === null) { decided(part.some((entry) => isAnswer(entry) && entry.message.timestamp === message.timestamp) ? "a shared timestamp" : "no entry"); keeps = true; continue; }
+      if (!compacted && edits.length === 0) { decided(after.some((entry) => entry.type === "context_edit") ? "edits that count for nothing" : "nothing after it"); keeps = true; continue; }
+      if (message.content.some((item) => item.type === "thinking" && !sentThinking(item))) decided("an unsigned item stays");
+      if (compacted) { decided(edits.length > 0 ? "an edit and a compaction" : "a compaction alone"); strip(index); continue; }
+      if (begins === null || ends === null) { decided("a turn whose first or last answer has no entry of its own"); strip(index); continue; }
+      if (edits.some((edit) => edit.target < begins)) { decided("an edit of an entry before the turn"); strip(index); continue; }
+      if (edits.some((edit) => edit.at < ends)) { decided("an edit that an answer of the turn follows"); strip(index); continue; }
+      held.push(index);
+    }
+    for (const [order, index] of held.entries()) {
+      if (keeps) { decided("an edit of the turn's own entries, beside an answer that keeps a block"); strip(index); }
+      else if (order > 0) { decided("an edit of the turn's own entries, after the answer kept for the turn"); strip(index); }
+      else decided("kept for the turn");
+    }
+  }
+  return expected;
 }
+
+/** What decided the answers of the generated sessions, with how often. */
+const decisions = new Map();
+const decided = (what) => decisions.set(what, (decisions.get(what) ?? 0) + 1);
 
 for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated session (seed ${seed}) is stripped at every step as a scan of its whole branch says`, () => {
   const random = sequence(seed); const pick = (items) => items[Math.floor(random() * items.length)];
@@ -436,8 +578,15 @@ for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated session (seed ${seed}) 
     [0.02, () => manager.appendMessage({ role: "system", content: `instruction ${++serial}`, timestamp: ++clock })],
     [0.02, () => manager.appendMessage({ role: "bashExecution", command: "ls", output: `output ${++serial}`, exitCode: 0, cancelled: false, truncated: false, timestamp: ++clock })],
     // An edit of any entry pi lets one edit: before, at and after the answers, in the context or summarised away.
-    [0.12, () => {
+    [0.05, () => {
       const targets = manager.getBranch().filter(editable);
+      if (targets.length === 0) return;
+      const target = pick(targets);
+      manager.appendContextEdit(target.id, random() < 0.15 ? null : { content: replacementFor(target) });
+    }],
+    // An edit of a recent entry: often one of the turn in progress, or of the turn that has just ended.
+    [0.07, () => {
+      const targets = manager.getBranch().filter(editable).slice(-7);
       if (targets.length === 0) return;
       const target = pick(targets);
       manager.appendContextEdit(target.id, random() < 0.15 ? null : { content: replacementFor(target) });
@@ -454,8 +603,6 @@ for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated session (seed ${seed}) 
     [0.02, () => { const branch = manager.getBranch(); if (branch.length > 0) manager.branchWithSummary(pick(branch.slice(-8)).id, `summary ${++serial}`); }],
   ];
   const step = () => { let at = random(); for (const [weight, run] of steps) { if (at < weight) return run(); at -= weight; } };
-  const decisions = new Map();
-  const decided = (what) => decisions.set(what, (decisions.get(what) ?? 0) + 1);
   for (let count = 0; count < 500; count++) {
     step();
     const branch = manager.getBranch();
@@ -465,7 +612,11 @@ for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated session (seed ${seed}) 
       assert.deepEqual(strip(branch, messages), expectedOf(branch, messages, decided), `step ${count}`);
     }
   }
-  // The generated session reached what it is meant to cover.
-  const expectedDecisions = ["a shared timestamp", "nothing after it", "edits that count for nothing", "the turn in progress", "the last answer", "neither a tool call nor text would be left", "an edit alone", "a compaction alone", "an edit and a compaction", "an unsigned item stays"];
+});
+
+test("the generated sessions reached, between them, every decision of the rule", () => {
+  const expectedDecisions = ["a shared timestamp", "nothing after it", "edits that count for nothing", "the turn in progress", "neither a tool call nor text would be left", "a compaction alone", "an edit and a compaction", "an unsigned item stays",
+    "a turn whose first or last answer has no entry of its own", "an edit of an entry before the turn", "an edit that an answer of the turn follows", "an edit of the turn's own entries, beside an answer that keeps a block",
+    "an edit of the turn's own entries, after the answer kept for the turn", "kept for the turn"];
   assert.deepEqual(expectedDecisions.filter((what) => !decisions.has(what)), [], JSON.stringify([...decisions]));
 });

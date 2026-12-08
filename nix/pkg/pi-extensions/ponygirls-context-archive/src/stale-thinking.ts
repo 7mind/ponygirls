@@ -11,13 +11,24 @@ const TURN_ROLES: ReadonlySet<unknown> = new Set(["assistant", "toolResult", "sy
 type Answer = Extract<AgentMessage, { role: "assistant" }>;
 /** What a walk of the branch found of one answer. */
 interface Sighting {
-  /** Whether its thinking blocks are stale. What an edit makes stale is known only when the walk has ended. */
-  stale: boolean;
-  /**
-   * Given to the first answer met after an edit when the walk reaches that edit's target: the number of answers met
-   * by then. The answers from this one up to that number stand between the edit and its target. 0 without such an edit.
-   */
-  reach: number;
+  /** The index of its entry in the branch. */
+  position: number;
+  /** Whether the walked part holds a compaction after it. */
+  compacted: boolean;
+}
+/** A context edit of a message entry of the walked part, by the indexes of the two entries in the branch. */
+interface Edit {
+  position: number;
+  target: number;
+}
+/** What a walk of the branch found: the wanted answers by their timestamps, and the edits ordered for the questions below. */
+interface Walk {
+  /** Null under a timestamp that two assistant entries have; nothing under one that none has. */
+  answers: Map<number, Sighting | null>;
+  /** By the target's place, with the latest edit among those up to each. */
+  byTarget: { target: number; latest: number }[];
+  /** By the edit's place. */
+  byPosition: Edit[];
 }
 
 // Session data is JSON read at run time: what these look at may be of any shape.
@@ -52,16 +63,15 @@ function isPlainData(value: object): boolean {
 }
 
 /**
- * The answers with the `wanted` timestamps, by one walk of the branch from its end. The walk ends at the entry the
- * latest compaction keeps first, since pi puts nothing before it into the context, or at the root when no entry has
- * that id. Null under a timestamp that two assistant entries have; nothing under one that none has.
+ * The answers with the `wanted` timestamps and the context edits, by one walk of the branch from its end. The walk
+ * ends at the entry the latest compaction keeps first, since pi puts nothing before it into the context, or at the
+ * root when no entry has that id. An edit counts when its target is a message entry of the walked part.
  */
-function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<number, Sighting | null> {
-  const found = new Map<number, Sighting | null>();
-  /** The wanted answers in the order the walk meets them, the latest first. */
-  const met: Sighting[] = [];
-  /** The targets of the edits met whose entry the walk has not reached, each with the number of answers met by then. */
-  const awaited = new Map<string, number>();
+function walk(branch: SessionEntry[], wanted: ReadonlySet<number>): Walk {
+  const answers = new Map<number, Sighting | null>();
+  /** The edits met whose target the walk has not reached, by that target. */
+  const awaited = new Map<string, number[]>();
+  const edits: Edit[] = [];
   let compacted = false;
   let firstKept: string | undefined;
   for (let index = branch.length - 1; index >= 0; index--) {
@@ -70,46 +80,71 @@ function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<num
       if (!compacted) firstKept = entry.firstKeptEntryId;
       compacted = true;
     } else if (entry.type === "context_edit") {
-      if (!awaited.has(entry.targetId)) awaited.set(entry.targetId, met.length);
+      const waiting = awaited.get(entry.targetId);
+      if (waiting === undefined) awaited.set(entry.targetId, [index]); else waiting.push(index);
     } else if (entry.type === "message") {
-      // The target of an edit is reached: the answers met since that edit stand between the two. The entry itself,
-      // when it is an answer, is met only below. A target that is never reached, or is no message entry, has no reach.
-      const since = awaited.get(entry.id);
-      if (since !== undefined) {
+      const waiting = awaited.get(entry.id);
+      if (waiting !== undefined) {
         awaited.delete(entry.id);
-        if (since < met.length) met[since].reach = met.length;
+        for (const position of waiting) edits.push({ position, target: index });
       }
       const message = entry.message;
-      if (isAnswer(message) && wanted.has(message.timestamp)) {
-        const sighting = { stale: compacted, reach: 0 };
-        found.set(message.timestamp, found.has(message.timestamp) ? null : sighting);
-        met.push(sighting);
-      }
+      if (isAnswer(message) && wanted.has(message.timestamp)) answers.set(message.timestamp, answers.has(message.timestamp) ? null : { position: index, compacted });
     }
     if (entry.id === firstKept) break;
   }
-  // An answer stands between an edit and its target when the reach that begins at it, or at an answer met before it,
-  // goes beyond it.
-  let reach = 0;
-  for (const [order, sighting] of met.entries()) {
-    reach = Math.max(reach, sighting.reach);
-    if (order < reach) sighting.stale = true;
+  const byPosition = edits.slice().sort((a, b) => a.position - b.position);
+  let latest = -1;
+  const byTarget = edits.sort((a, b) => a.target - b.target).map((edit) => ({ target: edit.target, latest: latest = Math.max(latest, edit.position) }));
+  return { answers, byTarget, byPosition };
+}
+/** How many of the sorted `values` are below `limit`. */
+function countBelow<T>(values: readonly T[], limit: number, of: (value: T) => number): number {
+  let low = 0;
+  let high = values.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (of(values[middle]) < limit) low = middle + 1; else high = middle;
   }
-  return found;
+  return low;
+}
+/** Whether an edit after the entry at `after` changed a message entry that stands before the one at `before`. */
+function editedBefore(found: Walk, before: number, after: number): boolean {
+  const count = countBelow(found.byTarget, before, (edit) => edit.target);
+  return count > 0 && found.byTarget[count - 1].latest > after;
+}
+/** Whether an edit that stands between the entries at `from` and `to` changed a message entry before the one at `from`. */
+function editedWithin(found: Walk, from: number, to: number): boolean {
+  for (let at = countBelow(found.byPosition, from + 1, (edit) => edit.position); at < found.byPosition.length && found.byPosition[at].position < to; at++) {
+    if (found.byPosition[at].target < from) return true;
+  }
+  return false;
 }
 
 /**
  * The request without the thinking blocks of its stale answers (owner decision Q419). An answer is stale when after
  * its entry the walked part of the branch holds a compaction, or a context edit of a message entry of that part that
  * stands before the answer. The walked part begins at the entry the latest compaction keeps first. The API's reports
- * (`anthropic_input_transformations`) are not read: its check of a block does not depend on the thinking blocks
- * before it, and while a block it drops costs nothing to leave out, one it still accepts makes the provider rewrite
- * its prompt cache from that block on.
+ * (`anthropic_input_transformations`) are not read.
  *
- * Only an `anthropic-messages` answer of a finished turn is stripped, never the last answer, and only of its thinking
- * items that are redacted or signed. An answer that would keep neither a tool call nor text is not touched: unless an
- * unsigned thinking item with text remains, pi sends nothing of such an answer, and then holds a system update that
- * stands before it back until the next answer it sends.
+ * Only an `anthropic-messages` answer of a finished turn is stripped, and only of its thinking items that are
+ * redacted or signed. An answer that would keep neither a tool call nor text is not touched: unless an unsigned
+ * thinking item with text remains, pi sends nothing of such an answer, and then holds a system update that stands
+ * before it back until the next answer it sends.
+ *
+ * What the provider caches of a finished turn depends on whether the turn is sent with a thinking block at all, and
+ * differs from the turn's beginning on; which blocks and how many does not matter, nor that the API drops them
+ * (requests of a session replayed on 8 December 2026: with a block or without, a breakpoint inside the turn before
+ * its first thinking block was not found again; with any one block of the turn it was). A turn that has been sent
+ * with a thinking block therefore keeps one: of a finished turn whose stale answers would all be stripped, the first
+ * keeps its blocks, when every edit that makes the turn's answers stale
+ *
+ * - changed only entries of the turn itself: an edit of an earlier entry changes what stands before the turn, and
+ *   the provider reads none of the turn again whatever is sent of it; and
+ * - came after the turn's last answer: while a turn is in progress the API leaves a stale block out of what it
+ *   caches, and a later answer of the turn means that it has been cached so.
+ *
+ * A compaction after an answer always takes its blocks: the conversation before the answer is another.
  *
  * Nothing given is written to: a message of the request may be the session's own, frozen, or in the list twice. The
  * result is `messages` itself when nothing is stripped. Otherwise it is another array, with a copy of the answer
@@ -119,22 +154,56 @@ function sightings(branch: SessionEntry[], wanted: ReadonlySet<number>): Map<num
  */
 export function stripStaleThinking(branch: SessionEntry[], messages: AgentMessage[]): AgentMessage[] {
   const turnStart = messages.findLastIndex((message) => !(record(message) && TURN_ROLES.has(message.role)));
-  const lastAnswer = messages.findLastIndex(isAnswer);
-  /** The answers concerned that are plain data, stand in a finished turn, have a block to lose and keep something to send, each at its position. */
-  const candidates: { index: number; answer: Answer }[] = [];
-  for (let index = 0; index < turnStart; index++) {
-    const answer = messages[index];
-    if (index !== lastAnswer && isAnswer(answer) && isPlainData(answer) && answer.api === ANTHROPIC_API && typeof answer.timestamp === "number" &&
-        Array.isArray(answer.content) && answer.content.some(isRedactedOrSigned) && answer.content.some(isSentBesides)) candidates.push({ index, answer });
+  /** The finished turns that hold an answer concerned, each with all its answers that pi sends with a thinking block. */
+  const turns: { first: Answer; last: Answer; thinking: { index: number; answer: Answer; concerned: boolean }[] }[] = [];
+  let turn: (typeof turns)[number] | null = null;
+  let concerned = false;
+  const wanted = new Set<number>();
+  for (let index = 0; index <= turnStart; index++) {
+    const message = messages[index];
+    if (!isAnswer(message)) {
+      // A message that is no answer, tool result or system message ends the turn before it.
+      if (!(record(message) && TURN_ROLES.has(message.role))) {
+        if (turn !== null && concerned) turns.push(turn);
+        turn = null;
+        concerned = false;
+      }
+      continue;
+    }
+    if (turn === null) turn = { first: message, last: message, thinking: [] };
+    turn.last = message;
+    if (message.api !== ANTHROPIC_API || !Array.isArray(message.content) || !message.content.some(isRedactedOrSigned) || !message.content.some(isSentBesides)) continue;
+    // An answer that is plain data and has a timestamp to find its entry by can be stripped; another one keeps its blocks.
+    const strippable = isPlainData(message) && typeof message.timestamp === "number";
+    turn.thinking.push({ index, answer: message, concerned: strippable });
+    concerned ||= strippable;
   }
-  if (candidates.length === 0) return messages;
-  const found = sightings(branch, new Set(candidates.map(({ answer }) => answer.timestamp)));
+  if (turns.length === 0) return messages;
+  for (const { first, last, thinking } of turns) {
+    for (const answer of [first, last, ...thinking.filter((item) => item.concerned).map((item) => item.answer)]) if (typeof answer.timestamp === "number") wanted.add(answer.timestamp);
+  }
+  const found = walk(branch, wanted);
+  const sighted = (answer: Answer): Sighting | null => (typeof answer.timestamp === "number" ? found.answers.get(answer.timestamp) : undefined) ?? null;
   let stripped = messages;
-  for (const { index, answer } of candidates) {
-    const sighting = found.get(answer.timestamp);
-    if (sighting === undefined || sighting === null || !sighting.stale) continue;
+  const strip = (index: number, answer: Answer): void => {
     if (stripped === messages) stripped = messages.slice();
     stripped[index] = { ...answer, content: answer.content.filter((item) => !isRedactedOrSigned(item)) };
+  };
+  for (const { first, last, thinking } of turns) {
+    const begins = sighted(first);
+    const ends = sighted(last);
+    /** The stale answers that keep the turn one with a thinking block, should no other answer of it do so. */
+    const held: (typeof thinking)[number][] = [];
+    let keeps = false;
+    for (const item of thinking) {
+      const sighting = item.concerned ? sighted(item.answer) : null;
+      const edited = sighting !== null && editedBefore(found, sighting.position, sighting.position);
+      if (sighting === null || (!sighting.compacted && !edited)) keeps = true;
+      else if (!sighting.compacted && begins !== null && ends !== null &&
+          !editedBefore(found, begins.position, sighting.position) && !editedWithin(found, sighting.position, ends.position)) held.push(item);
+      else strip(item.index, item.answer);
+    }
+    for (const [order, item] of held.entries()) if (keeps || order > 0) strip(item.index, item.answer);
   }
   return stripped;
 }

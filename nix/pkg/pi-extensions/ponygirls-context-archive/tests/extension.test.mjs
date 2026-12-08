@@ -524,9 +524,9 @@ test('argument completion handles nested defaults and whitespace without numeric
 test("the handler of context_with_system returns a request without its stale thinking blocks only while the archive is ON, and aborts nothing", async (t) => {
   const f = fixture(t, "memory");
   const answer = (timestamp, ...content) => f.manager.appendMessage(assistant(content, { api: "anthropic-messages", timestamp }));
-  f.manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+  const prompt = f.manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
   answer(2, { type: "toolCall", id: "one", name: "bash", arguments: { command: "ls" } });
-  const result = f.manager.appendMessage({ role: "toolResult", toolCallId: "one", toolName: "bash", content: [{ type: "text", text: "a file" }], isError: false, timestamp: 3 });
+  f.manager.appendMessage({ role: "toolResult", toolCallId: "one", toolName: "bash", content: [{ type: "text", text: "a file" }], isError: false, timestamp: 3 });
   answer(4, { type: "thinking", thinking: "stale", thinkingSignature: "signature" }, { type: "text", text: "done" });
   f.manager.appendMessage({ role: "user", content: "second", timestamp: 5 });
   answer(6, { type: "text", text: "last" });
@@ -544,8 +544,8 @@ test("the handler of context_with_system returns a request without its stale thi
     return { restored: restored !== undefined, stripped: returned === undefined ? "nothing returned" : thoughts(returned.messages) };
   };
   assert.deepEqual(request(), { restored: false, stripped: "nothing returned" }, "ON, and nothing is stale");
-  // Another party's edit of an earlier message makes the block stale.
-  f.manager.appendContextEdit(result, { content: [{ type: "text", text: "[replaced]" }] });
+  // Another party's edit of a message before the answer's turn makes the block stale.
+  f.manager.appendContextEdit(prompt, { content: [{ type: "text", text: "[replaced]" }] });
   assert.deepEqual(request(), { restored: false, stripped: 0 }, "ON");
   await f.command("off"); assert.deepEqual(request(), { restored: true, stripped: "nothing returned" }, "OFF");
   await f.command("on"); assert.deepEqual(request(), { restored: false, stripped: 0 });
@@ -560,13 +560,13 @@ test("the handler of context_with_system returns a request without its stale thi
 test("the handler of context_with_system acts once, and only on the branch the context handler of the same request handed over", async (t) => {
   const f = fixture(t, "memory");
   const answer = (timestamp, ...content) => f.manager.appendMessage(assistant(content, { api: "anthropic-messages", timestamp }));
-  f.manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
+  const prompt = f.manager.appendMessage({ role: "user", content: "first", timestamp: 1 });
   answer(2, { type: "toolCall", id: "one", name: "bash", arguments: { command: "ls" } });
-  const result = f.manager.appendMessage({ role: "toolResult", toolCallId: "one", toolName: "bash", content: [{ type: "text", text: "a file" }], isError: false, timestamp: 3 });
+  f.manager.appendMessage({ role: "toolResult", toolCallId: "one", toolName: "bash", content: [{ type: "text", text: "a file" }], isError: false, timestamp: 3 });
   answer(4, { type: "thinking", thinking: "stale", thinkingSignature: "signature" }, { type: "text", text: "done" });
   f.manager.appendMessage({ role: "user", content: "second", timestamp: 5 });
   answer(6, { type: "text", text: "last" });
-  f.manager.appendContextEdit(result, { content: [{ type: "text", text: "[replaced]" }] });
+  f.manager.appendContextEdit(prompt, { content: [{ type: "text", text: "[replaced]" }] });
   f.start();
   const transcript = () => frozen(structuredClone(f.manager.buildSessionProjection().messages));
   const first = () => f.handlers.get("context")({ messages: transcript() }, f.ctx);
