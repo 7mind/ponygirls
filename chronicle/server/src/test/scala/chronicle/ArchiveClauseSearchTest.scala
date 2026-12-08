@@ -280,6 +280,39 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     }
   }}
 
+  // ---- A piece whose text is not the bytes of its span (ruling 3 of the unit) ----
+
+  /** The stored pieces that the check of a word's place refuses ([[ArchiveSearchWitnesses.places]], today's check of
+    * a word witness): a piece that has not one span, or whose text is not the bytes of that span. A piece's value is
+    * a row of `ch_chunks` in both stored forms. */
+  private val refusedAsWordPlace="SELECT count(*) FROM ch_chunks ch WHERE jsonb_array_length(ch.value->'spans')<>1 OR (ch.value#>>'{spans,0,start}')::integer<0 OR (ch.value#>>'{spans,0,end}')::integer<=(ch.value#>>'{spans,0,start}')::integer "+
+    "OR octet_length(ch.value->>'text')<>(ch.value#>>'{spans,0,end}')::integer-(ch.value#>>'{spans,0,start}')::integer"
+  test("ruling 3 of the unit: each of a session's two best pieces that holds the clause's words is shown as a word's place and passes that place's check, today's: where the text of one of them is not the bytes of its span the whole request is refused `projection`; a third piece of the session that is so is not read, and the request is answered; by meaning the piece is a place of its span as stored; with the piece as the product writes it the request is answered as before") { database { s =>
+    // `gate`: three pieces, which hold the word three times, twice and once, the nearer the more often: its two best
+    // pieces are the first two, in both modes. `kettle`: one piece, farther than all of them.
+    val kettle=publish(s,"a",head("kettle notes",List("a copper kettle")),_ => at(0.3))
+    val gate=publish(s,"a",head("gate notes",List("copper copper copper gate","copper copper hinge","a copper latch")),index => at(0.05*(index+1)))
+    val view=published(s,gate)
+    def stored(ordinal: Int): UUID = s.db.transaction(c => Sql.one(c,"SELECT id FROM ch_search_chunks WHERE session_id=? AND ordinal=?",gate,ordinal)(_.getObject(1,classOf[UUID])).get)
+    /** Moves the end of the piece's one span by `bytes`, its text left as it is. */
+    def moved(id: UUID,bytes: Int): Unit = s.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_chunks SET value=jsonb_set(value,'{spans,0,end}',to_jsonb((value#>>'{spans,0,end}')::integer+?)) WHERE id=?",bytes,id),1))
+    def refusable: Long = s.db.transaction(c => Sql.one(c,refusedAsWordPlace)(_.getLong(1)).get)
+    val whole=search(s,card("copper"))
+    assertEquals((ids(whole),places(whole,gate),refusable),(List(gate,kettle),List(word(view,"m0",0,6,"copper"),word(view,"m1",0,6,"copper")),0L))
+    // The third piece of the session is no place of its row: it is not read.
+    moved(stored(2),1)
+    try assertEquals((refusable,search(s,card("copper"))),(1L,whole)) finally moved(stored(2),-1)
+    // The second piece is: a word's place in the default mode, and by meaning a place of its span as stored.
+    moved(stored(1),1)
+    try {
+      assertEquals(refusable,1L)
+      val refused=intercept[DomainError](search(s,card("copper")))
+      assertEquals((refused.code,refused.detail),("projection","invalid archive word span"))
+      assertEquals(places(search(s,card("mode:semantic copper")),gate),List(piece(view,"m0",25,"copper"),piece(view,"m1",20,"copper")))
+    } finally moved(stored(1),-1)
+    assertEquals((refusable,search(s,card("copper"))),(0L,whole))
+  }}
+
   // ---- A candidate without a head (OR.R49) ----
 
   /** Connections on which the statement of the heads returns no row for a candidate: its last condition, the
