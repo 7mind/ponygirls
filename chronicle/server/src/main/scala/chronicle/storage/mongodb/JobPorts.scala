@@ -1,8 +1,7 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AnnotationPartial, AnnotationReservation, ArchiveLifecycle, CheckpointKey, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome, ClaimScope, IndexCheckpoints,
-  IndexingStage, JobClaims, LargeJobs, PartialLoad, ProviderFailure, ProviderOutcome, PublishedContent, SessionArchive, TransientOutcome, WindowDecision, WindowWork}
-import io.circe.Json
+import chronicle.{ArchiveLifecycle, Claim, ClaimLane, ClaimOrderReseed, ClaimOutcome, ClaimScope, IndexCheckpoints, IndexingStage, JobClaims, LargeJobs, ProviderFailure, ProviderOutcome,
+  SessionArchive, TransientOutcome}
 import ponygirls.mongodb.{ReadUnit, WriteUnit}
 import scala.concurrent.duration.Deadline
 
@@ -16,10 +15,12 @@ import scala.concurrent.duration.Deadline
   * The unit of an operation that a case's store can be asked to fail runs under the operation's name
   * ([[StorageUnits.unit]], [[Units]]).
   *
-  * Unit C3 builds the concern in this file. The rest of the storage names four things of it: this trait,
+  * The concern is built in two parts, each in files of its own: the queue, its claims, the operations of a claimed
+  * job and the records of a failure here (unit C3a), and the annotation ledger with the accepted work in
+  * [[CheckpointPorts]] (unit C3b). The rest of the storage names four things of the concern: this trait,
   * [[startJobs]] with [[JobStart]], [[JobPorts.collections]] and [[JobLimits]]. */
-private[mongodb] trait JobPorts extends JobClaims with IndexCheckpoints with SessionArchive with ArchiveLifecycle with StorageUnits {
-  private def later(what: String): Nothing = throw new NotBuilt(what, Some("C3"))
+private[mongodb] trait JobPorts extends JobClaims with SessionArchive with ArchiveLifecycle with StorageUnits with CheckpointPorts {
+  private def later(what: String): Nothing = throw new NotBuilt(what, Some("C3a"))
 
   /** The jobs' step of a start's first phase, inside the phase's unit (`ArchiveLifecycle`, ''The first phase''): the
     * unfinished jobs of revisions older than their source's head end superseded, whatever their lease; every
@@ -29,7 +30,7 @@ private[mongodb] trait JobPorts extends JobClaims with IndexCheckpoints with Ses
     * The step is decided here, of the unit's state and before the phase has written anything, and it is written by
     * the phase, once the phase has admitted everything that its unit writes ([[UnitBounds.admit]]): it answers what
     * it would write, counted, the number of jobs whose claim-order values it fills, and its writes ([[JobStart]]).
-    * Unit C3 fills it: until then the store keeps no job, and the step finds none. */
+    * Unit C3a fills it: until then the store keeps no job, and the step finds none. */
   private[mongodb] def startJobs(unit: ReadUnit): JobStart = JobStart.none
 
   // ArchiveLifecycle.
@@ -48,26 +49,11 @@ private[mongodb] trait JobPorts extends JobClaims with IndexCheckpoints with Ses
   def fail(claim: Claim, code: String, stage: IndexingStage): Unit = later("SessionArchive.fail")
   def holdTransient(claim: Claim, stage: Option[IndexingStage], deadline: Deadline): TransientOutcome = later("SessionArchive.holdTransient")
   def holdProvider(claim: Claim, failure: ProviderFailure, deadline: Deadline): ProviderOutcome = later("SessionArchive.holdProvider")
-
-  // IndexCheckpoints.
-  def reserveAnnotation(claim: Claim, key: CheckpointKey): AnnotationReservation = later("IndexCheckpoints.reserveAnnotation")
-  def rejectAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, reason: String): Int = later("IndexCheckpoints.rejectAnnotation")
-  def reserveAnnotation(claim: Claim, key: CheckpointKey, prefix: Boolean): AnnotationReservation = later("IndexCheckpoints.reserveAnnotation")
-  def rejectAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, reason: String, prefix: Boolean): Int = later("IndexCheckpoints.rejectAnnotation")
-  def loadPartial(claim: Claim, key: CheckpointKey): PartialLoad = later("IndexCheckpoints.loadPartial")
-  def discardPartial(claim: Claim, key: CheckpointKey): Unit = later("IndexCheckpoints.discardPartial")
-  def continueAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, partial: AnnotationPartial): Int = later("IndexCheckpoints.continueAnnotation")
-  def acceptAnnotation(claim: Claim, key: CheckpointKey, attempt: Int, continuations: Int, value: Json): Unit = later("IndexCheckpoints.acceptAnnotation")
-  def checkpoint(claim: Claim, key: CheckpointKey): Option[Json] = later("IndexCheckpoints.checkpoint")
-  def checkpoint(claim: Claim, key: CheckpointKey, value: Json): Unit = later("IndexCheckpoints.checkpoint")
-  def windowWork(claim: Claim, key: CheckpointKey): Option[WindowWork] = later("IndexCheckpoints.windowWork")
-  def windowDecision(claim: Claim, key: CheckpointKey, published: Boolean): WindowDecision = later("IndexCheckpoints.windowDecision")
-  def publishedContent(claim: Claim): Option[PublishedContent] = later("IndexCheckpoints.publishedContent")
-  def discardCheckpoints(claim: Claim, stage: IndexingStage, window: Int): Int = later("IndexCheckpoints.discardCheckpoints")
 }
 private[mongodb] object JobPorts {
-  /** The collections of the concern, which a start makes with their indexes ([[Catalogue]]). */
-  val collections: Vector[Collection] = Vector.empty
+  /** The collections of the concern, which a start makes with their indexes ([[Catalogue]]): those of the ledger and
+    * of accepted work ([[CheckpointPorts.collections]]). */
+  val collections: Vector[Collection] = CheckpointPorts.collections
 }
 
 /** What the jobs' step of a start decided ([[JobPorts.startJobs]]): the documents and the index entries that its
@@ -79,10 +65,24 @@ private[mongodb] object JobStart {
   val none: JobStart = JobStart(0L, 0L, 0, _ => ())
 }
 
+/** What a unit is about to write of jobs, decided of the unit's state before the unit's first write: the documents
+  * and the index entries that the writes hold ([[UnitBounds]]), and the writes themselves. Whoever makes the unit
+  * admits everything that the unit writes ([[UnitBounds.admit]]) and then runs them. */
+private[mongodb] final case class JobWrites(documents: Long, indexEntries: Long, write: WriteUnit => Unit) {
+  /** These writes and then `more`, counted together. */
+  def and(more: JobWrites): JobWrites = JobWrites(documents + more.documents, indexEntries + more.indexEntries, unit => { write(unit); more.write(unit) })
+}
+private[mongodb] object JobWrites {
+  /** Nothing to write. */
+  val none: JobWrites = JobWrites(0L, 0L, _ => ())
+}
+
 /** The bounds that the units of jobs keep ([[Limits.jobs]]), given to the storage's constructor so that a suite can
-  * make them small: none yet. Unit C3 declares them here, each with its reason, and production's values in
-  * [[JobLimits.production]]. */
-final case class JobLimits()
+  * make them small. Unit C3a declares its own here, each with its reason, and production's values in
+  * [[JobLimits.production]].
+  *
+  * @param checkpoints the bounds of the ledger and of accepted work ([[CheckpointLimits]]) */
+final case class JobLimits(checkpoints: CheckpointLimits)
 object JobLimits {
-  val production: JobLimits = JobLimits()
+  val production: JobLimits = JobLimits(CheckpointLimits.production)
 }
