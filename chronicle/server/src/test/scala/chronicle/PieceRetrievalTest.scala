@@ -40,6 +40,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
 
   private def stored(s: PostgresStore): StoredVector = PostgresAdapter.stored(s.db,s.config)
   private def retrieval(s: PostgresStore,ranking: LexicalRanking=LexicalRanking.production,budget: SemanticLegBudget=SemanticLegBudget.production): PieceRetrieval = new PieceRetrieval(s.config,budget,ranking)
+  /** A ranking whose bound of the word leg is `pieces`. */
+  private def bounded(pieces: Int): LexicalRanking = LexicalRanking.production.copy(hybridPieces=pieces)
   private def literal(ids: Iterable[UUID]): String = ids.map(_.toString).toList.sorted.mkString("{",",","}")
   private def admission(s: PostgresStore,reader: String,filter: SearchFilter=none,scope: Option[Iterable[UUID]]=None): Admission = s.search.admitted(reader,filter,scope.map(literal))
   private val semantic=PieceText(SearchMode.Semantic,east,None,Nil)
@@ -344,6 +346,13 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       (10,admittedSessions,2,31800+extraKinds*extraRows,31800+extraKinds*extraRows,publishedSessions+1))
     made
   }
+  /** The ids of each of the relations `names` of `statement`, in one execution. */
+  private def relations(s: PostgresStore,statement: SearchStatement,memory: String,names: String*): Map[String,List[UUID]] = {
+    val rows=read(s,statement,names.map(name => s"SELECT '$name',id FROM $name").mkString(" UNION ALL "),memory)(r => r.getString(1) -> uuid(r,2))
+    names.map(name => name -> rows.collect { case (`name`,id) => id }).toMap
+  }
+  /** Which form the word leg of `statement` reads under `memory`: whether the gate gives the word index form. */
+  private def wordIndexForm(s: PostgresStore,statement: SearchStatement,memory: String): Boolean = read(s,statement,"SELECT by_words FROM form",memory)(_.getBoolean(1)).head
   private def vectorAccess(s: PostgresStore): (String,String) = stored(s) match {
     case StoredVector.Piece => ("ch_search_chunks",StoredVector.Piece.index(SearchPolicy.dimensions(s.config)))
     case text: StoredVector.Text => (text.vectors,text.index)
@@ -426,6 +435,28 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       compared("c, a scope of every session","c",none,Some(everything),Set(f.unread))
       s.chooseIndexing("b",false)
       try { compared("a, b's indexing off","a",none,None,f.own); compared("a, b's indexing off, a scope","a",none,Some(everything),f.own) } finally s.chooseIndexing("b",true)
+    },
+    "specified: OR.R8, OR.R9 (authorization): in each form the word leg reads the reader's admitted pieces that hold the words and no other, where rows of sessions the reader may not read, of a tombstone, of a session without a published generation, of a replaced generation and superseded rows hold them too; and no such row is a candidate" -> { (s,f) =>
+      // Enough admitted pieces for a window, so that the word leg reads; and sessions of the other owner, so that
+      // the reader is admitted to fewer than half of the published sessions and the form is the memory's choice.
+      val (filler,_)=publish(s,"a","filler","wide",600,0.6,0.0005)
+      val crowd=List.tabulate(12)(n => publish(s,"c",s"crowd $n","main",1,0.0007+0.00001*n)._1)
+      s.db.transaction { c => Sql.exec(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex); Sql.exec(c,"ANALYZE") }
+      val form=stored(s); val module=retrieval(s)
+      val admitted=oracle(s,"a").map(_.id).toSet
+      assert(admitted.size>=window && admitted.size<2*window,admitted.size.toString)
+      val everything=f.admitted.toList++List(filler,f.unpublished,f.unread,f.head,f.gone)++crowd
+      assertEquals(hidden(s,List(f.unread,f.gone,f.unpublished)++crowd,2.0)._2,40+10+1+12)
+      for(text <- List("needle","thread grown","needle -later","\"needle thread\""); (label,built,way) <- List(("the index",admission(s,"a"),VectorWay.Index),("the sessions",admission(s,"a"),VectorWay.Sessions),("a scope",admission(s,"a",none,Some(everything)),VectorWay.Scope))) {
+        val truth=matching(s,"a",none,text)
+        assert(truth.nonEmpty,text)
+        val statement=module.candidates(built,hybrid(text),form,way)
+        for((memory,byWords) <- List((roomy,false),(tight,true))) {
+          val rows=relations(s,statement,memory,"matched","lexical","scored")
+          assertEquals((wordIndexForm(s,statement,memory),rows("matched").toSet,rows("lexical").toSet),(byWords,truth.toSet,truth.take(window).toSet),s"$text, $label, $memory")
+          assert(rows("scored").toSet.subsetOf(admitted),s"$text, $label, $memory: a candidate that is no admitted piece")
+        }
+      }
     }
   )
 
@@ -527,6 +558,80 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         Sql.exec(c,"UPDATE ch_search_words SET profile=? WHERE id=?",profile,victims.head)
         if(form==StoredVector.Piece) Sql.exec(c,"UPDATE ch_search_chunks SET embedding=(SELECT ch.embedding FROM ch_chunks ch WHERE ch.id=ch_search_chunks.id) WHERE id=?",victims(1))
       }
+    },
+    "specified: OR.R8: with the bound 3 a text that three admitted pieces match has them as its candidates beside the vector leg's rows, and one that four match has no candidate outside the vector leg's rows, in each form of the word leg; 3,000 matching pieces of sessions that are not admitted and the matching rows outside a published generation change neither" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s,bounded(3))
+      assertEquals(count(s,"SELECT count(*) FROM ch_search_words WHERE session_id=ANY(?::uuid[]) AND words @@ websearch_to_tsquery('english','trio quad')",literal(f.hidden++f.extra++f.withExtra)),3000+extraKinds*extraRows)
+      for((label,filter,memory,byWords) <- List(("no filter",none,roomy,true),("rare",project("rare"),roomy,false),("rare, 4 MB",project("rare"),tight,true)); way <- List(VectorWay.Index,VectorWay.Sessions)) {
+        val built=admission(s,"a",filter)
+        def leg(text: String): (Boolean,Set[UUID],Set[UUID],Int) = {
+          val statement=module.candidates(built,hybrid(text),form,way)
+          val rows=relations(s,statement,memory,"lexical","scored","ann","matched")
+          assertEquals(rows("ann").size,window,s"$label, $way, $text")
+          (wordIndexForm(s,statement,memory),rows("lexical").toSet,rows("scored").toSet--rows("ann").toSet,rows("matched").size)
+        }
+        val (trio,quad)=(matching(s,"a",filter,"trio").toSet,matching(s,"a",filter,"quad").toSet)
+        assertEquals((trio.size,quad.size),(3,4),label)
+        assertEquals(leg("trio"),(byWords,trio,trio,3),s"$label, $way: at the bound")
+        assertEquals(leg("quad"),(byWords,Set.empty[UUID],Set.empty[UUID],4),s"$label, $way: above the bound")
+      }
+    },
+    "specified: OR.R9, OR.R11: on one state the word index form and the read through both indexes give the same rows of matched and of lexical, for a word, a negated word beside one, a phrase and a text without an indexable part, under a filter and under a scope; a statement executes the word index form's branch alone where at least half of the published sessions are admitted, where the text has no indexable part or where work_mem is under 64 MB, with the lists read through the word index alone under a hashed membership and the limit, and reached never executed; the other branch alone otherwise, the two indexes intersected inside the fence, the join with admitted a full hash or merge join and the lists read by key; planned with values and generic" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val (all,rare,scoped)=(admission(s,"a"),admission(s,"a",project("rare")),admission(s,"a",none,Some(f.rare++f.hidden++f.extra)))
+      for(text <- List("half","needle -half","\"amber lantern\"","-needle","trio")) {
+        val truth=matching(s,"a",project("rare"),text)
+        assert(truth.nonEmpty && truth.size<=LexicalRanking.production.hybridPieces,s"$text: ${truth.size}")
+        val unindexable=text=="-needle"
+        for((label,built,way) <- List(("a filter",rare,VectorWay.Sessions),("a filter, the index",rare,VectorWay.Index),("a scope",scoped,VectorWay.Scope)); (memory,byWords) <- List((roomy,unindexable),(tight,true))) {
+          val statement=module.candidates(built,hybrid(text),form,way)
+          val rows=relations(s,statement,memory,"matched","lexical")
+          assertEquals((wordIndexForm(s,statement,memory),rows("matched").toSet,rows("lexical").toSet),(byWords,truth.toSet,truth.take(window).toSet),s"$text, $label, $memory")
+        }
+      }
+      assertEquals(matching(s,"a",project("rare"),"\"amber lantern\"").size,2,"the phrase, and not its words apart")
+      // At least half admitted: the word index form, whatever the memory.
+      val tenth=matching(s,"a",none,"tenth")
+      assertEquals(tenth.size,2880)
+      val wide=module.candidates(all,hybrid("tenth"),form,VectorWay.Index)
+      assertEquals((wordIndexForm(s,wide,roomy),relations(s,wide,roomy,"lexical")("lexical").toSet),(true,tenth.take(window).toSet))
+      // The plans.
+      for((label,built,way,memory,byWords) <- List(("no filter, 64 MB",all,VectorWay.Index,roomy,true),("rare, 64 MB",rare,VectorWay.Sessions,roomy,false),("rare, 4 MB",rare,VectorWay.Sessions,tight,true),("a scope, 64 MB",scoped,VectorWay.Scope,roomy,false)); generic <- List(false,true)) {
+        val executed=plan(s,module.candidates(built,hybrid("half"),form,way),everything,generic,memory)
+        def described: String = s"$label, generic $generic\n$executed"
+        if(way!=VectorWay.Scope) decidedOnce(executed,ofReader,label)
+        val placed=RankedSearches.placed(executed)
+        val (matched,reached)=(of(placed,"matched"),of(placed,"reached"))
+        assertEquals(matched.find(node => str(node,"Subplan Name")=="CTE matched").map(str(_,"Node Type")),Some("Limit"),described)
+        val root=reached.find(node => str(node,"Subplan Name")=="CTE reached").getOrElse(fail(described))
+        def listIndexes(nodes: List[Json],ran: Boolean): Set[String] = nodes.filter(node => str(node,"Index Name").startsWith("ch_search_words") && (loops(node)>0)==ran).map(str(_,"Index Name")).toSet
+        if(byWords) {
+          assertEquals((listIndexes(matched,true),listIndexes(matched,false),loops(root)),(Set(Database.wordIndex),Set("ch_search_words_pkey"),0L),described)
+          assert(matched.exists(node => str(node,"Filter").contains("hashed SubPlan") && loops(node)>0),s"the membership is hashed\n$described")
+        } else {
+          assertEquals((listIndexes(matched,true),listIndexes(matched,false),loops(root)),(Set("ch_search_words_pkey"),Set(Database.wordIndex),1L),described)
+          val both=reached.find(node => str(node,"Node Type")=="BitmapAnd").getOrElse(fail(described))
+          assertEquals(inputs(both).map(str(_,"Index Name")).toSet,Set(Database.wordIndex,Database.placeIndex),described)
+          assertEquals(listIndexes(reached,true),Set(Database.wordIndex,Database.placeIndex),described)
+          val joins=reached.filter(node => str(node,"Node Type").contains("Join") || str(node,"Node Type")=="Nested Loop").map(node => (str(node,"Node Type"),str(node,"Join Type")))
+          assert(joins==List(("Hash Join","Full")) || joins==List(("Merge Join","Full")),s"$joins\n$described")
+        }
+      }
+    },
+    "specified: OR.R10: in an execution whose vector leg has fewer than 1,000 rows no branch of matched and nothing of reached is executed, and every candidate whose list satisfies the query has its credit; planned with values and generic" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val statement=module.candidates(admission(s,"a",project("narrow")),hybrid("half"),form,VectorWay.Sessions)
+      for(generic <- List(false,true); memory <- List(roomy,tight)) {
+        val executed=plan(s,statement,everything,generic,memory)
+        val placed=RankedSearches.placed(executed)
+        val read=(of(placed,"matched")++of(placed,"reached")).filter(node => str(node,"Relation Name").nonEmpty || Set("reached","admitted")(str(node,"CTE Name")))
+        assert(read.nonEmpty && read.forall(loops(_)==0),s"generic $generic, $memory\n$executed")
+      }
+      val truth=oracle(s,"a",project("narrow"))
+      val holding=matching(s,"a",project("narrow"),"half").toSet
+      val rows=read(s,statement,"SELECT id,lex>0 FROM scored")(r => uuid(r,1) -> r.getBoolean(2))
+      assertEquals((rows.map(_._1).toSet,rows.collect { case (id,true) => id }.toSet,relations(s,statement,roomy,"lexical")("lexical")),(truth.map(_.id).toSet,holding,Nil))
+      assertEquals(holding.size,450)
     }
   )
 }

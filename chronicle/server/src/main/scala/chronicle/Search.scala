@@ -187,6 +187,12 @@ object SearchPolicy {
   /** The number of a session's matching pieces by which a search ranks the session when its text matches more than
     * [[rankedPieces]]: the session's first ones in the order of [[tieBreak]] (owner decision Q83). */
   val rankedSessionPieces = 8
+  /** The number of the reader's admitted pieces that match a text's words up to which the word leg of the retrieval
+    * of pieces gives candidates of its own, its best [[candidatesPerLeg]]; above it the leg gives none, and the
+    * vector leg's candidates keep their lexical credit ([[PieceRetrieval]], [[LexicalRanking]];
+    * docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.4). PostgreSQL's own way of choosing its lexical
+    * candidates in hybrid mode. */
+  val hybridPieces = 10000
   /** The ordinal below which the statement for many matches looks for a session's first [[rankedSessionPieces]]
     * matching pieces before it reads the session's later ones (owner decision Q89): [[LexicalRanking]]. It changes
     * no answer, only what a search reads; 64 is the fastest of the values measured on production (2026-12-06). */
@@ -379,9 +385,12 @@ private[chronicle] object ProducerSessionRows {
   * `dense` is no part of the rule either: no answer depends on it. After its first step the statement through the
   * index (without a scope) goes on to its second step only for a text whose first step found more rows than `dense`
   * times the corpus' sessions, and reads every matching row once for any other ([[SearchPolicy.rankedDensity]]). At
-  * least 0, with which every text that has a row below the window is dense; a suite sets it to both ends. */
-final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int,private[chronicle] val place: PlaceForms=PlaceForms.Sent,dense: Int=SearchPolicy.rankedDensity) {
-  Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1 && dense>=0,"config","invalid lexical ranking")
+  * least 0, with which every text that has a row below the window is dense; a suite sets it to both ends.
+  *
+  * `hybridPieces` is the bound of the word leg of the retrieval of pieces ([[SearchPolicy.hybridPieces]],
+  * [[PieceRetrieval]]) and of nothing in the statements above. At least 0; a suite sets it apart. */
+final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: Int,window: Int,private[chronicle] val place: PlaceForms=PlaceForms.Sent,dense: Int=SearchPolicy.rankedDensity,hybridPieces: Int=SearchPolicy.hybridPieces) {
+  Check(rankedPieces>=0 && sessionPieces>=1 && manyAbove>= -1 && window>=1 && dense>=0 && hybridPieces>=0,"config","invalid lexical ranking")
 }
 /** Whether a search whose text takes the statement for many matches is sent the forms of that statement that read
   * the lists through the index of a list's place ([[Ranked.Placed]]; [[Database.placeIndex]], migration 042).
