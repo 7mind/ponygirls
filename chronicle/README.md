@@ -1528,6 +1528,107 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   `ClaimRule` says of the whole queue and writes a unit only where the rule changes a job) and `MongoJobCostsTest`.
   The suites write their sources and revisions through the documents' own writers.
 
+**Jobs: the annotation ledger and the accepted work** (unit C3b of the build; `Values.scala`, `Ledger.scala`,
+`Work.scala`, `CheckpointPorts.scala`). `IndexCheckpoints` is built as far as the storage on ClickHouse has it: the
+ledger of a window's annotation calls with its partial answers, the accepted work of a run with its reuse by content
+hash, `publishedContent`, and `windowDecision` where no profile of the claim's annotation identity is registered on
+another embedding space. Every rule is the ports' own, in PostgreSQL's order and with its refusals
+(`AnnotationAttempts`, `AnnotationPartials`, `IndexCheckpoints`).
+
+- **The documents.** `ch_ledger` holds a document an authorization under
+  `<job>/<run>/<budget epoch>/<window>/<attempt>`: the input it was reserved for, the claim's fence, and what its
+  answer left (a reason, the hash and the chain of a kept answer, the kept answers before an acceptance). `ch_windows`
+  holds a document a window with an unfinished chain under `<job>/<run>/<budget epoch>/<window>`: its partial answer
+  and its chain marker; it is there from the window's first kept answer until the window is accepted or its job ends
+  superseded, and a discard leaves it without either. `ch_work` holds what a run holds at its coordinates under
+  `<job>/<run>/<stage>/<window>/<part>`, its own checkpoint or its reference to another run's, never both, and is
+  never changed; its one index, `content` (content hash, source, `_id`), answers the candidates of a reuse. A
+  window's ledger, a window's parts and everything of a job are ranges of keys. A document that was not written so
+  (a field missing, of another type, of the other kind, a key that is not the document's) is `stored-row`.
+- **Values. Nothing is staged.** An accepted answer, a part's vectors and a window's kept parts are text, cut into
+  chunks of at most 2^20 UTF-16 units that end inside no character, a document each in `ch_values` under the key of
+  the document that names the value (`<job>/work/...` or `<job>/kept/...`) and the chunk's number. The unit that
+  writes the name writes the chunks, and the unit that removes or replaces the name deletes them, so a chunk exists
+  exactly while its name does: there are no stage ids, no write outside a unit and nothing to sweep. A value of more
+  than 16 chunks (`CheckpointLimits.valueChunks`: 16 MiB of ASCII, 48 MiB at the most) is refused before its unit,
+  `UnitTooLarge` (state `value-chunks`), before the claim is judged. A reader holds a value to the hash that its
+  name states: another value there is a corrupt part, `internal`.
+- **Units.** An operation that only reads is a unit that only reads; one that writes is one unit under the
+  operation's name. Each judges the claim's authority first (`stale-claim`), then reads what its rule compares and
+  decides every refusal, and writes last: a unit that is refused, or finds nothing to change (a rejection repeated,
+  an exhausted ledger, the same work accepted again), writes nothing and moves no head. The lease is judged once,
+  at the unit's judging instant. `windowWork` and `windowDecision` are a read, and a unit only where the read found
+  another run's work to take: the unit decides again in its own state and records the reference, one document.
+  `discardCheckpoints` reads and verifies the window's parts outside the writers' order, and its unit reads the
+  range again and verifies what the read did not hold. A kept answer, an accepted answer and an accepted part are
+  progress of the claim's attempt.
+- **The order of reusable work** is the port's: of the checkpoints that jobs of the claim's source and profile
+  accepted for the key's content hash, the published lineage's first (one that the run of a version of the lineage
+  accepted, of the versions up to the published one, or one that the run of the lineage's root took by reference),
+  then the newest revision's. The lineage is read only where the source has published and the candidates are of
+  more than one run: its versions by one statement, and the root run's references that name a candidate by one
+  range of that run's work. At most `CheckpointLimits.candidates` checkpoints of a content hash are read (256).
+- **`publishedContent`** reads the source's published generation and answers it for a claim whose profile and the
+  generation's are registered profiles of one annotation identity (policy and descriptor) and whose revision
+  continues the published one: the two profiles by their names, the two revisions' extents by one statement.
+  **`windowDecision` with a second registered embedding space of the claim's annotation identity is refused**,
+  `NotBuilt`, by the read and by the unit, and writes nothing, as on ClickHouse.
+- **Discarded embedding parts** may be what a run's staged pieces were written from: the unit that discards them
+  has the run's staged generation write its pieces again from the first step (`Publication.invalidate`).
+- **What a superseded job kept.** A unit that ends jobs superseded (an ingest's naming unit, a claim, a start, a
+  deferral or a failure's record under a newer head) removes what the store keeps for their windows with them,
+  within `CheckpointLimits.superseded` documents (4096: windows and the chunks of their kept parts), which it reads
+  in the order of their keys and counts before it writes. A job that a worker drove keeps one window, 17 documents
+  at the most, so every such unit ends with nothing left. The port does not bound what a caller keeps, so beyond the
+  bound the unit removes the jobs before the first that does not fit and lists that job and those after it in one
+  document of `ch_window_leftovers` (`_id` the first job's id, `jobs` their ids, not indexed): what it writes for
+  the windows is at most 4097 documents however many jobs it ends. What a listed job kept is read by no port (every
+  read of a window is under a current claim of its job, and a superseded job has none again), and
+  `CheckpointPorts.clearEnded()`, which the maintenance calls until it answers false, removes it: a call is one
+  read where nothing is left, and else one unit that removes the next windows in the order of their keys, at most
+  the bound's documents, and takes the jobs that have none left off the list.
+- **Bounds** (`CheckpointLimits`, in `JobLimits.checkpoints`). Every unit counts what it writes and is refused
+  `UnitTooLarge` beyond the bounds of a unit before its first write. An acceptance writes the checkpoint with at
+  most 16 chunks and the ledger's document and removes the window's documents; `continueAnnotation` writes and
+  removes at most 2 + 2 × 16 documents; `discardCheckpoints` removes the parts of one window and stage, at most
+  `windowParts` (10 000; `internal` beyond): 20 001 documents and 30 001 index entries where each value is one
+  chunk, and a window whose parts and chunks are more than a unit holds is refused and stays. The port makes each
+  of these one atomic unit, so none is cut.
+- **Other than on ClickHouse.** Values are written inside the unit that names them and are bounded (there: staged
+  before the unit under a stage that a row names, of any size). A reuse prefers what the published lineage's root
+  run took by reference, as the port says and PostgreSQL does (there it is left out). What a superseded job kept is
+  removed within a bound, and beyond it by the maintenance (there: all in the unit that ends the job). The
+  operations judge the claim's lease once, at their unit's judging instant, and not again at the commit (there a
+  lease that ends inside a unit leaves nothing of it). A claim of another store's attempt is refused `internal` by
+  every operation.
+- What it costs, in statements of the storage's collections (`MongoCheckpointCostsTest`; the authority is four
+  reads by id): a reservation and a rejection's record 7 (the authority, the window's ledger, the document, the
+  head), 8 or 9 for the whole window of a run with continuations (the window read, and written where its marker is
+  cleared); `loadPartial` 6, and 7 with the kept parts of a partial answer; `continueAnnotation` 10, and 11 where
+  it replaces kept parts; `acceptAnnotation` 12 with the window's document removed; `checkpoint` 5 or 6 to read, 8
+  to accept a part; `windowWork` 5 for a key without a content hash, 6 for a miss, 15 where it takes another run's
+  decision (the read's 7, then the unit: the authority, the coordinates, the candidates, the reference, the head);
+  `windowDecision` one more in each unit, the registry of profiles, which is read whole; `discardCheckpoints` of
+  two parts 16. An ending unit reads the windows of its jobs by one statement for every hundred jobs, and no more
+  of them than its bound and one. Every other read goes by the key's index, or by `content` for the candidates of a
+  reuse: the checkpoints of one content hash and source.
+- Tests: `MongoValuesTest` (the cut, the bounds, a value's chunks beside its name, a refused value), `MongoLedgerTest`
+  (the documents and their types; a ledger a window's, a run's and a budget epoch's own, dense, also between two
+  processes; a kept answer's parts written, replaced and removed with their name; what a claim of an older revision
+  may still write; a claim of another kind of attempt; the bounds of a unit), `MongoWorkTest` (accepted work put if
+  absent and compared if present, its reference and what reading one verifies, the candidates and the order of a
+  reuse, a decision that a second process took first, `discardCheckpoints` with a corrupt part, its bounds and the
+  staged pieces of a run), `MongoDecisionsTest` (`publishedContent` across revisions, epochs and annotation
+  identities; `windowDecision` with one space and its refusal with a second, also one registered between the read
+  and the unit; the published lineage in the order of a reuse, with its root's references),
+  `MongoWindowLeftoversTest` (within the bound nothing is left; beyond it the list, what stays, that no port reads
+  it, and the steps of `clearEnded` to the last, also between two processes) and `MongoCheckpointCostsTest`. The
+  suites plant their sources, revisions, jobs and generations through the documents' own writers. Of the contract
+  suites, the cases of `AnnotationAttemptsContract`, `IndexCheckpointsContract`, `WindowReuseContract` and
+  `StoreFailureContract` that need content and jobs alone run once both parts are stated; those of
+  `AnnotationContinuationContract` and the rest wait for publications. `PublishedDecisionContract` has no leg, as on
+  ClickHouse: its cases need a second embedding space.
+
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
 
