@@ -4,18 +4,21 @@
 # chronicle/collector and chronicle/cli. It is for iteration, not evidence: full verification is `scripts/verify chronicle`.
 # Without arguments every part except `fast` runs (`fast` is a subset of `backend`). `backend` runs the server's suites
 # in memory and on PostgreSQL, `clickhouse` their ClickHouse legs and the suites of the ClickHouse storage
-# (chronicle.storage.clickhouse), against a ClickHouse server the runner owns.
+# (chronicle.storage.clickhouse), against a ClickHouse server the runner owns, `mongodb` their MongoDB legs and the
+# suites of the MongoDB storage (chronicle.storage.mongodb), against MongoDB servers the runner owns.
 set -euo pipefail
-usage='Usage: chronicle/scripts/test.sh [backend|clickhouse|fast|web|browser|collector|cli|codecs|eval]...'
-all_parts=(backend clickhouse fast web browser collector cli codecs eval)
-default_parts=(backend clickhouse web browser collector cli codecs eval)
+usage='Usage: chronicle/scripts/test.sh [backend|clickhouse|mongodb|fast|web|browser|collector|cli|codecs|eval]...'
+all_parts=(backend clickhouse mongodb fast web browser collector cli codecs eval)
+default_parts=(backend clickhouse mongodb web browser collector cli codecs eval)
 # The sbt parts share one build (and chronicle/target/test-reports): they run in sequence.
-sbt_parts=(backend clickhouse codecs fast)
+sbt_parts=(backend clickhouse mongodb codecs fast)
 cd "$(dirname "$0")/../.."
 
 part_backend() { bash chronicle/scripts/test-postgres.sh; }
 # The ClickHouse legs of the contract suites and what only that store has (the runner of chronicle-clickhouse-jvm).
 part_clickhouse() { bash chronicle/scripts/test-clickhouse.sh; }
+# The MongoDB legs of the contract suites and what only that store has (the runner of chronicle-mongodb-jvm).
+part_mongodb() { bash chronicle/scripts/test-mongodb.sh; }
 part_fast() { bash chronicle/scripts/test-fast.sh; }
 part_web() { cd chronicle/web && npm run typecheck && npm test; }
 part_browser() { cd chronicle/web && npm run test:browser; }
