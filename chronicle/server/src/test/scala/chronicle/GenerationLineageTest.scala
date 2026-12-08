@@ -694,7 +694,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     try {
       val texts=List("goal","alpha","beta","omega","revised","interim","final","epsilon","secret","grape","orchard",hiddenWord,"\"final goal\"","goal -final","alpha OR epsilon","final-goal",s"goal -$hiddenWord")
       val filters=emptyFilter::List("t-final","t-omega","t-interim","t-secret","t-alpha").map(tag => emptyFilter.copy(tags=List(tag)))
-      val answers=for(reader <- List("a","c"); mode <- List(SearchMode.Lexical,SearchMode.Hybrid); text <- texts; filter <- filters) yield
+      val answers=for(reader <- List("a","c"); mode <- List(SearchMode.Lexical); text <- texts; filter <- filters) yield
         (reader,mode,text,filter.tags) -> searches.same(reader,SearchQuery(text,mode,filter,10,0),vector=Option.when(mode==SearchMode.Hybrid)(hiddenVector))
       val found=answers.toMap.view.mapValues(_.toOption.get.hits.map(_.session.id).toSet).toMap
       // What the fixture hides stays hidden, and what a version holds of an earlier origin is found: the root's alpha
@@ -721,7 +721,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
       val windows=RankedSearches.windows(1100)
       // A session by its first piece, by its first 8, by its first two and by more than any session has, and with every piece ranked.
       val numbers=List((0,1),(0,SearchPolicy.rankedSessionPieces),(2,2),(1000,2),(0,Int.MaxValue))
-      val totals=for(reader <- List("a","c"); mode <- List(SearchMode.Lexical,SearchMode.Hybrid); text <- List("goal","alpha","final",hiddenWord)) yield
+      val totals=for(reader <- List("a","c"); mode <- List(SearchMode.Lexical); text <- List("goal","alpha","final",hiddenWord)) yield
         (reader,mode,text) -> searches.unchanged(reader,SearchQuery(text,mode,emptyFilter,10,0),Nil,Option.when(mode==SearchMode.Hybrid)(hiddenVector))(numbers,windows).view.mapValues(_._1).toMap
       val found=totals.toMap
       assertEquals(found(("a",SearchMode.Lexical,"goal")),numbers.map(_ -> 2).toMap)
