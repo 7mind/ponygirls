@@ -3,6 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.*
 import chronicle.api.*
 import java.util.UUID
+import ponygirls.mongodb.ServerSuite
 import scala.concurrent.duration.*
 
 /** What the reads of the search index and of the hints' tags cost on this store: the statements of each read with
@@ -38,14 +39,18 @@ final class MongoSearchCostsTest extends munit.FunSuite {
   private val ByOwner = "IXSCAN { owner: 1 }"
   private val ByKey = "IXSCAN { _id: 1 }"
   private val BySourceKey = "IXSCAN { owner: 1, key: 1 }"
+  /** A session of `owner`, published with a piece for each text, each with the tag `made` and the vector [[east]]. */
+  private def published(storage: MongoStorage, owner: String, pieces: List[String]): UUID = {
+    val id = UUID.randomUUID()
+    storage.writing { unit =>
+      MongoSearchCorpus.published(unit, owner, id, Fixtures.snapshot(), UUID.randomUUID(), storage.knownProfiles.head, pieces.map(text => IndexedChunk(Chunk(UUID.randomUUID(), id, text, "summary", List("made"), Nil, 0.0), east)))
+      ()
+    }
+    id
+  }
 
   test("the statements of each read and their plans: a lexical search of two words is ten statements under a budget, two of them the counts that choose the word the index is read by, and it reads the words' index by the rarer word and fetches the entries that hold it; a semantic search reads the scope documents of the owner and of each run a range of the vectors' keys, as many as the corpus holds; a hybrid search adds the lexical leg and the scores of the window; facets, a tag page and the hints' tags are one statement over the owner's scope documents; no statement reads a collection without an index") { started(Fixtures.config()) { (fixture, storage) =>
-    val profile = storage.knownProfiles.head
-    def published(owner: String, pieces: List[String]): UUID = {
-      val id = UUID.randomUUID()
-      storage.writing { unit => MongoSearchCorpus.published(unit, owner, id, Fixtures.snapshot(), UUID.randomUUID(), profile, pieces.map(text => IndexedChunk(Chunk(UUID.randomUUID(), id, text, "summary", List("made"), Nil, 0.0), east))); () }
-      id
-    }
+    def published(owner: String, pieces: List[String]): UUID = this.published(storage, owner, pieces)
     // 30 sessions of ten pieces: every piece holds `copper`, four of ten `bridge`, and seven pieces in all `quarry`.
     val sessions = List.tabulate(30)(source => published("a", List.tabulate(10)(piece => s"copper${if (piece % 3 == 0) " bridge" else ""}${if (source < 7 && piece == 4) " quarry" else ""}")))
     // What no run names: ten pieces of a staged generation of the first session, each with all three words.
@@ -107,6 +112,31 @@ final class MongoSearchCostsTest extends munit.FunSuite {
       val tagged = cost("the hints of the archive's tags", List(User, Sessions, Described, Scopes) ++ frame)(assertEquals(hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("made", "synthetic")))
       assertEquals(one(tagged, Sessions).plan, Some(BySourceKey))
       cost("the hints of the archive's projects", List(User, Sessions, Described))(assertEquals(hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Project), "", 20).values, List("project")))
+    } finally log.close()
+  }}
+
+  test("every statement of a read under an admitted budget travels under the bound of an admitted read's statement, the reads by a key among them: a lexical search under a scope of ids and of a producer's id, a semantic and a hybrid search, the facets and a page of the tag catalog under a scope; and every statement of a hint of an expression, whatever it is asked of") { started(Fixtures.config()) { (fixture, storage) =>
+    val sessions = List.fill(4)(published(storage, "a", List("copper bridge", "copper quarry")))
+    val scope = SessionScope(sessions.take(2), List("session"))
+    val admittedBound = storage.limits.content.admittedStatement.toMillis
+    assert(admittedBound < ServerSuite.Limits.statement.toMillis, "the suites' store gives a statement longer than an admitted read gives one")
+    val log = new StatementLog(fixture)
+    try {
+      /** The statements of the read that travelled under more than the bound of an admitted read's statement, or
+        * under none that the profiler kept; a further batch of an answer has none of its own. */
+      def over(read: => Any): List[(String, Option[Long])] = log.during { read; () }.filterNot(_.further).filterNot(_.bound.exists(_ <= admittedBound)).map(statement => statement.named -> statement.bound).toList
+      def search(mode: SearchMode, text: String): Int = storage.search("a", SearchQuery(text, mode, none, 10, 0), scope, Option.when(mode != SearchMode.Lexical)(east), admitted).total
+      assertEquals(over(assertEquals(search(SearchMode.Lexical, "copper quarry"), 4)), Nil, "a lexical search")
+      assertEquals(over(assertEquals(search(SearchMode.Lexical, ""), 4)), Nil, "a lexical search of the empty text")
+      assertEquals(over(assertEquals(search(SearchMode.Semantic, ""), 4)), Nil, "a semantic search")
+      assertEquals(over(assertEquals(search(SearchMode.Hybrid, "copper quarry"), 4)), Nil, "a hybrid search")
+      assertEquals(over(assertEquals(storage.facets("a", none, scope, admitted).tags.map(_.value), List("made", "synthetic"))), Nil, "the facets")
+      assertEquals(over(assertEquals(storage.tags("a", TagSearchQuery("ma", none, None, 10, scope), admitted), List(Facet("made", 4)))), Nil, "a page of the tag catalog")
+      val clock = java.time.Clock.systemUTC()
+      val hints = new MongoExpressionHints(storage, storage.activity(ActivityClaimOrderView.default, clock), clock)
+      for ((target, field) <- List[(ExpressionHintTarget, Option[HintField])](ExpressionHintTarget.Archive() -> Some(HintField.Tag), ExpressionHintTarget.Archive() -> Some(HintField.Project),
+        ExpressionHintTarget.Archive() -> None, ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None) -> Some(HintField.Project), ExpressionHintTarget.ActivityCollectors() -> Some(HintField.Collector)))
+        assertEquals(over(hints.read("a", target, field, "", 20)), Nil, s"a hint of $field of $target")
     } finally log.close()
   }}
 
