@@ -41,7 +41,9 @@ function timestamp(value: string): string { return new Date(value).toLocaleStrin
 // A match link lands on the exact matched bytes (`span`), which the session page highlights, unfolds and focuses. It
 // starts the conversation's Find (`find`, a literal search) only with an operand that is the text of a term of one
 // item (one bare word or one quoted phrase; in mode:lexical every item): the text of a term of several items need not
-// occur anywhere, so its link lands at the place without Find.
+// occur anywhere, so its link lands at the place without Find. Where the server answers Search by clauses, a match's
+// operand is its clause's text (`copper AND zinc`: `copper zinc`), which is the text of a term of one item only when
+// the expression also has such a term.
 function sessionLink(sessionId: string, view: ContentView, landing: Pick<SessionPlace, 'at' | 'find' | 'span'>): string {
   return formatRoute(sessionPlaceRoute(sessionId, { pin: { revision: view.revision, generationId: view.generationId ?? null }, ...landing, pane: null, passage: null }));
 }
