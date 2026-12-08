@@ -164,16 +164,16 @@ private[mongodb] object Windows {
     var from = 0
     while (left.isEmpty && from < ordered.size) {
       val group = ordered.slice(from, from + JobsAsked)
-      val found = kept(unit, group, Math.toIntExact(within + 1))
-      // A statement that answered its limit read the windows of its last job in part, and none of the jobs after it.
-      val cut = if (found.size > within) found.lastOption.map(_.job) else None
-      val windows = found.groupBy(_.job)
+      // One window more than the bound still holds: a statement that answers that many has read, of its last job
+      // or of one before it, more than is left for that job, so no job that it did not read to its end is taken
+      // for one that fits.
+      val windows = kept(unit, group, Math.toIntExact(within + 1)).groupBy(_.job)
       var index = 0
       while (left.isEmpty && index < group.size) {
         val job = group(index)
         val held = windows.getOrElse(job, Vector.empty)
         val cost = measure(held)
-        if (cut.contains(job) || cost > within) left = ordered.drop(from + index)
+        if (cost > within) left = ordered.drop(from + index)
         else {
           within -= cost
           if (held.nonEmpty) writes = writes.and(JobWrites(cost, cost, writing => {
