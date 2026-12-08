@@ -1495,7 +1495,10 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   `fail` and a hold 6 (the authority's four reads, the job's document, the store's head), and 4 where nothing
   changes; `authorizeModelDispatch` 4; `reseedClaimOrder` 5. The candidates are read by an `IXSCAN` of their index in
   its order: a read examines the keys it answers, those it passes by (held jobs, jobs without attempts left, jobs of
-  owners that are not asked) and at most one more for each range, whatever the queue holds behind.
+  owners that are not asked) and at most one more for each range, whatever the queue holds behind. The other reads
+  of jobs go by an index too: an owner's jobs by `owner` in the order of their ids (a page examines the keys it
+  skips and answers, also where it reads only what the jobs cost a status page, and a count reads keys alone), a
+  source's unfinished jobs by `key`, every unfinished job by `queue_today`.
 - Tests: `MongoJobDocsTest` (the document and its types, the keys and costs a write derives, the writes, the reads,
   and the candidates of both orders against the rule's order and conditions over generated jobs), `MongoAuthorityTest`
   (what each of the four documents must say for a claim to be current), `MongoJobsTest` (two workers of a process and
