@@ -105,7 +105,7 @@ final class MongoWorkTest extends MongoCheckpointCases {
   }}
 
   test("a value is held to the hash it was accepted with: a checkpoint whose chunks are another value, or no value at all, is a corrupt part, internal, and one whose chunks are not all there a fault of the store, stored-row; neither is ever answered") { MongoFixture { fixture =>
-    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 8, valueChunks = 64, windowParts = 10, candidates = 10)))
+    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 8, valueChunks = 64, windowParts = 10, candidates = 10, superseded = 4096)))
     val claim = claimed(storage).claim
     val key = decision(claim, 0)
     val accepted = value("a decision of some length")
@@ -201,7 +201,7 @@ final class MongoWorkTest extends MongoCheckpointCases {
   }
 
   test("among the runs that hold work for one content hash the newest revision's is taken, whichever was accepted first, and where the candidates read are bounded they are the first in the order of their keys") { MongoFixture { fixture =>
-    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 1024, valueChunks = 4, windowParts = 10, candidates = 2)))
+    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 1024, valueChunks = 4, windowParts = 10, candidates = 2, superseded = 4096)))
     val source = planted(storage)
     val holders = (1 to 3).map(revision => claimed(storage, source, revision))
     List(2, 0, 1).foreach(index => storage.checkpoint(holders(index).claim, decision(holders(index).claim, 0), value(s"revision ${index + 1}")))
@@ -274,7 +274,7 @@ final class MongoWorkTest extends MongoCheckpointCases {
   }}
 
   test("discardCheckpoints removes what the run holds of one window and stage, its checkpoints with the chunks of their values and its references, in one unit, and answers how many parts; the run's other windows and stages and every other run keep theirs; made again it finds none and writes nothing; a stage that holds no part of a window, and a window before the first, are internal once the claim was judged") { MongoFixture { fixture =>
-    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 8, valueChunks = 64, windowParts = 10, candidates = 10)))
+    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 8, valueChunks = 64, windowParts = 10, candidates = 10, superseded = 4096)))
     val first = claimed(storage)
     storage.checkpoint(first.claim, decision(first.claim, 0), value("first 0"))
     val claim = claimed(storage, first.job.source, 2).claim
@@ -305,7 +305,7 @@ final class MongoWorkTest extends MongoCheckpointCases {
 
   test("a corrupt part is a fault and keeps all: every part's value is held to its hash before anything is removed, the parts that the read held and a part that was accepted between the read and the unit; a window whose parts and chunks are more than a unit holds is refused unit-too-large, and a window of more parts than a window may have is internal; each keeps the window as it is") { MongoFixture { fixture =>
     val seam = new Around
-    val checkpoints = CheckpointLimits(chunkChars = 8, valueChunks = 64, windowParts = 3, candidates = 10)
+    val checkpoints = CheckpointLimits(chunkChars = 8, valueChunks = 64, windowParts = 3, candidates = 10, superseded = 4096)
     val storage = started(fixture, bounded(checkpoints), seam)
     def under(unit: UnitBounds): MongoStorage = fixture.storage(fixture.store(), config, bounded(checkpoints).copy(unit = unit), UnitSeam.none)
     val other = under(UnitBounds.production)

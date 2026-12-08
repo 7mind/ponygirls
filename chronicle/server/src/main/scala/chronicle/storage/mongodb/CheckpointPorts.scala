@@ -7,9 +7,9 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
 
 /** The annotation ledger and the accepted work of a claimed job: [[IndexCheckpoints]] whole, a part of jobs
   * (`StorePart.Jobs`, [[JobPorts]]) in files of its own: the values ([[Values]]), the ledger and the windows'
-  * partial answers ([[Attempts]], [[Windows]], [[Ledger]]) and the accepted work ([[Work]]). The rest of jobs names
-  * four things of it: this trait, [[CheckpointPorts.collections]], [[CheckpointPorts.superseding]] and
-  * [[CheckpointLimits]].
+  * partial answers ([[Attempts]], [[Windows]], [[Ledger]]) and the accepted work ([[Work]]). The rest of the storage
+  * names five things of it: this trait, [[CheckpointPorts.collections]], [[CheckpointPorts.superseding]],
+  * [[clearEnded]] and [[CheckpointLimits]].
   *
   * '''Units.''' An operation that only reads is one unit that only reads. An operation that writes is one unit,
   * under the operation's name ([[StorageUnits.unit]], [[Units]]), so that a case's store can be asked to fail it.
@@ -38,6 +38,11 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   *    embedding parts it writes the document of the run's staged generation. In production that is 20 001 documents
   *    and 30 001 index entries where each value is one chunk; a window whose parts and chunks are more than a unit
   *    holds is refused `UnitTooLarge`, and stays as it is.
+  *
+  * '''What an ended job leaves.''' A unit that ends jobs superseded removes with them what the store keeps for
+  * their windows, within [[CheckpointLimits.superseded]] documents ([[CheckpointPorts.superseding]]): every job that
+  * a worker drove ends so, with nothing left. What is beyond that bound the unit lists in one document and leaves,
+  * read by no port, and [[clearEnded]] removes it afterwards, a bounded unit a call.
   *
   * '''Progress.''' A kept answer, an accepted answer and an accepted part are progress of the claim's attempt
   * ([[MongoAttempt.advance]]), told once their unit has ended. */
@@ -254,20 +259,50 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
       held.size
     }
   }
+
+  /** One step of the removal of what ended jobs kept for their windows and the units that ended them left
+    * ([[CheckpointPorts.superseding]]); answers whether anything is left to remove after it. The maintenance calls
+    * it until it answers false.
+    *
+    * A read first: on a store where nothing is left, which is every store whose jobs a worker drove, the call is
+    * that one read of one document, writes nothing, moves no head and answers false. Otherwise one unit
+    * ([[CheckpointPorts.ClearEnded]]) decides again in its own state and removes at most
+    * [[CheckpointLimits.superseded]] documents, windows with the chunks of their kept parts, or one window's where
+    * that alone is more, and writes the list they were of ([[Windows.clearing]]): at most that many documents and
+    * one more, and as many index entries. Every such unit removes a window or takes a job off its list, so the
+    * calls end. Nothing that a port reads changes by it: no claim reads what a superseded job kept.
+    *
+    * A call that fails left what its unit left: nothing. Of two calls at once in two processes one may be refused
+    * `conflict-with-writer`; the call made again does what is left. */
+  private[mongodb] def clearEnded(): Boolean =
+    if (reading(unit => WindowLeftovers.first(unit, 1).isEmpty)) false
+    else unit(CheckpointPorts.ClearEnded) { unit =>
+      val (writes, left) = Windows.clearing(unit, bounds.superseded)
+      written(unit, writes)
+      left
+    }
 }
 private[mongodb] object CheckpointPorts {
-  /** The collections of the ledger, of the windows' partial answers and of accepted work with its values, which a
-    * start makes with their indexes ([[Catalogue]], through [[JobPorts.collections]]). */
-  val collections: Vector[Collection] = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection)
-  /** What a unit that ends `jobs` superseded removes with them: the partial answers and the chain markers kept for
-    * their windows, with the values of the kept parts, which no claim reads again (`Jobs.supersede`;
+  /** The collections of the ledger, of the windows' partial answers and of accepted work with its values, and the
+    * lists of what ended jobs left, which a start makes with their indexes ([[Catalogue]], through
+    * [[JobPorts.collections]]). */
+  val collections: Vector[Collection] = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, WindowLeftovers.collection)
+  /** The name of the unit of [[CheckpointPorts.clearEnded]], as a case's seam is told it ([[UnitSeam]]). */
+  val ClearEnded = "clearEnded"
+  /** What a unit that ends `jobs` superseded does with what the store keeps for their windows, the partial answers
+    * and the chain markers with the values of the kept parts, which no claim reads again (`Jobs.supersede`;
     * `ArchiveLifecycle`, ''The first phase''). Their ledgers and their accepted work stay.
     *
     * It is decided here, of the unit's state and before the unit writes: the documents and the index entries that
-    * the removal deletes, counted, and the removal itself, which the unit runs once it has admitted everything that
-    * it writes ([[JobWrites]], [[Windows.superseding]]). Every unit that ends a job superseded asks here, through
-    * [[JobDocs.superseding]]. */
-  def superseding(unit: ReadUnit, jobs: Seq[UUID]): JobWrites = Windows.superseding(unit, jobs)
+    * the unit writes for it, counted, and the writes themselves, which the unit runs once it has admitted everything
+    * that it writes ([[JobWrites]]). Within `bounds.superseded` documents the unit removes all that the jobs kept;
+    * beyond it the unit lists the jobs it removed nothing of in one document, and [[CheckpointPorts.clearEnded]]
+    * removes what they kept afterwards ([[Windows.superseding]]). So what a unit writes here is at most
+    * `bounds.superseded` + 1 documents and as many index entries, however many jobs it ends and whatever they kept:
+    * 4097 of each in production. Every unit that ends a job superseded asks here, through [[JobDocs.superseding]]. */
+  def superseding(unit: ReadUnit, jobs: Seq[UUID], bounds: CheckpointLimits): JobWrites = Windows.superseding(unit, jobs, bounds.superseded)
+  /** [[superseding]] under production's bounds, for the callers that do not yet pass their storage's. */
+  def superseding(unit: ReadUnit, jobs: Seq[UUID]): JobWrites = superseding(unit, jobs, CheckpointLimits.production)
   /** Whether two registered profiles are of one annotation identity: of one policy and one descriptor, the
     * descriptors compared as JSON values, as a registration compares them. */
   def identifies(one: StoredProfile, other: StoredProfile): Boolean = one.policy == other.policy && one.descriptor == other.descriptor
@@ -312,11 +347,22 @@ private[mongodb] object CheckpointPorts {
   *                    an embedding window one for each batch of its pieces
   * @param candidates the most checkpoints of one content hash that a reuse reads, the first in the order of their
   *                   keys. Production: 256, as on ClickHouse: a source has one for each run that annotated that
-  *                   content itself, and a run that finds one takes it by reference */
-final case class CheckpointLimits(chunkChars: Int, valueChunks: Int, windowParts: Int, candidates: Int) {
+  *                   content itself, and a run that finds one takes it by reference
+  * @param superseded the most documents, windows with the chunks of their kept parts, that one unit removes of
+  *                   what ended jobs kept for their windows: the unit that ends the jobs
+  *                   ([[CheckpointPorts.superseding]]) and each later step ([[CheckpointPorts.clearEnded]]). At
+  *                   least what one window keeps, its document and the chunks of a value. Production: 4096, a
+  *                   sixth of the documents and a twenty-fourth of the index entries that a unit may write, so
+  *                   that it fits a unit beside what ends the jobs: the naming of a revision, or the documents of
+  *                   the jobs that a claim or a start ends (a claim's are 4097 at the most). A job that a worker
+  *                   drove keeps one window, 17 documents at the most, so a unit that ends up to 240 such jobs
+  *                   removes all that they kept, and one that ends more does where the kept parts are a chunk
+  *                   each, up to 2048 jobs */
+final case class CheckpointLimits(chunkChars: Int, valueChunks: Int, windowParts: Int, candidates: Int, superseded: Int) {
   require(chunkChars >= CheckpointLimits.LeastChunkChars, "a chunk holds a character whole")
   require(CheckpointLimits.UnitBytes * chunkChars <= CheckpointLimits.ChunkBytes, "a chunk's document is at most 8 MiB")
   require(valueChunks >= 1 && windowParts >= 1 && candidates >= 1, "a value has a chunk, a window a part and a reuse a candidate")
+  require(superseded > valueChunks && superseded < Int.MaxValue, "what one unit removes of ended jobs holds a window with its kept parts")
 }
 object CheckpointLimits {
   /** The UTF-16 units of the longest character, which a chunk holds whole. */
@@ -325,5 +371,5 @@ object CheckpointLimits {
   private val UnitBytes = 3L
   /** What the text of one chunk may measure in UTF-8, so that its document, with its key, stays below 8 MiB. */
   private val ChunkBytes = 8L * 1024 * 1024 - 4096
-  val production: CheckpointLimits = CheckpointLimits(chunkChars = 1 << 20, valueChunks = 16, windowParts = 10000, candidates = 256)
+  val production: CheckpointLimits = CheckpointLimits(chunkChars = 1 << 20, valueChunks = 16, windowParts = 10000, candidates = 256, superseded = 4096)
 }

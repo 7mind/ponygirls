@@ -39,15 +39,19 @@ final class MongoValuesTest extends MongoCheckpointCases {
     assertEquals(intercept[IllegalArgumentException](Values.cut("abc", 1)).getMessage, "requirement failed: a chunk holds a character whole")
   }
 
-  test("the bounds of the values: in production a chunk of 2^20 UTF-16 units and a value of 16 chunks, a window of 10 000 parts and 256 candidates of a reuse; a chunk holds a character whole, and the largest chunk that the limits admit is a document below 8 MiB") {
-    assertEquals(CheckpointLimits.production, CheckpointLimits(chunkChars = 1048576, valueChunks = 16, windowParts = 10000, candidates = 256))
+  test("the bounds of the values: in production a chunk of 2^20 UTF-16 units and a value of 16 chunks, a window of 10 000 parts, 256 candidates of a reuse and 4096 documents removed of ended jobs in a unit; a chunk holds a character whole, the largest chunk that the limits admit is a document below 8 MiB, and what a unit removes of ended jobs holds a window with its kept parts") {
+    assertEquals(CheckpointLimits.production, CheckpointLimits(chunkChars = 1048576, valueChunks = 16, windowParts = 10000, candidates = 256, superseded = 4096))
     assertEquals(Limits.production.jobs.checkpoints, CheckpointLimits.production)
     val most = (8 * 1024 * 1024 - 4096) / 3
-    assertEquals(CheckpointLimits(most, 1, 1, 1).chunkChars, most)
-    assertEquals(intercept[IllegalArgumentException](CheckpointLimits(most + 1, 1, 1, 1)).getMessage, "requirement failed: a chunk's document is at most 8 MiB")
-    assertEquals(intercept[IllegalArgumentException](CheckpointLimits(1, 1, 1, 1)).getMessage, "requirement failed: a chunk holds a character whole")
-    List[() => CheckpointLimits](() => CheckpointLimits(2, 0, 1, 1), () => CheckpointLimits(2, 1, 0, 1), () => CheckpointLimits(2, 1, 1, 0)).foreach { limits =>
+    assertEquals(CheckpointLimits(most, 1, 1, 1, 2).chunkChars, most)
+    assertEquals(intercept[IllegalArgumentException](CheckpointLimits(most + 1, 1, 1, 1, 2)).getMessage, "requirement failed: a chunk's document is at most 8 MiB")
+    assertEquals(intercept[IllegalArgumentException](CheckpointLimits(1, 1, 1, 1, 2)).getMessage, "requirement failed: a chunk holds a character whole")
+    List[() => CheckpointLimits](() => CheckpointLimits(2, 0, 1, 1, 2), () => CheckpointLimits(2, 1, 0, 1, 2), () => CheckpointLimits(2, 1, 1, 0, 2)).foreach { limits =>
       assertEquals(intercept[IllegalArgumentException](limits()).getMessage, "requirement failed: a value has a chunk, a window a part and a reuse a candidate")
+    }
+    assertEquals(CheckpointLimits(2, 16, 1, 1, 17).superseded, 17)
+    List[() => CheckpointLimits](() => CheckpointLimits(2, 16, 1, 1, 16), () => CheckpointLimits(2, 1, 1, 1, 1), () => CheckpointLimits(2, 1, 1, 1, Int.MaxValue)).foreach { limits =>
+      assertEquals(intercept[IllegalArgumentException](limits()).getMessage, "requirement failed: what one unit removes of ended jobs holds a window with its kept parts")
     }
   }
 
@@ -103,7 +107,7 @@ final class MongoValuesTest extends MongoCheckpointCases {
   }}
 
   test("a value of more chunks than a value may have is refused before its unit, unit-too-large, before the claim is judged and whatever the claim: nothing of the operation exists and no head moves; a value of exactly that many chunks is kept and read back") { MongoFixture { fixture =>
-    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 4, valueChunks = 3, windowParts = 10, candidates = 10)))
+    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 4, valueChunks = 3, windowParts = 10, candidates = 10, superseded = 4096)))
     val held = claimed(storage)
     /** A JSON text of `units` UTF-16 units in its compact form. */
     def sized(units: Int): Json = Json.fromString("x" * (units - 2))

@@ -134,26 +134,120 @@ private[mongodb] object Windows {
     writes.and(JobWrites(1L, collection.entries.toLong, unit => { collection.in(unit).delete(stored.key); () })).and(Values.removing(stored.place, stored.chunks))
   }
 
-  /** The jobs whose windows one statement of [[superseding]] asks for: each job is a range of keys of the
-    * statement, which the server reads one after the other by the key's index. */
+  /** The jobs whose windows one statement of [[superseding]] and of [[clearing]] asks for: each job is a range of
+    * keys of the statement, which the server reads one after the other by the key's index. */
   val JobsAsked = 100
-  /** What a unit that ends `jobs` superseded removes with them: every window that the store keeps of each, with the
-    * kept parts of its partial answer, which no claim reads again. It is decided of the unit's state before the unit
-    * writes: the windows of the jobs are read, one statement for every [[JobsAsked]] jobs, and counted, a document
-    * and an index entry for each window and for each chunk of its kept parts; the removal then deletes, for each job
-    * that has a window, the range of its windows and the range of their kept parts, which are those documents. A job
-    * that kept no part adds nothing. */
-  def superseding(unit: ReadUnit, jobs: Seq[UUID]): JobWrites = {
-    val found = jobs.distinct.grouped(JobsAsked).toVector.flatMap(group => collection.in(unit).all(Query(Filters.or(group.map(job => Keys.under(Keys.id(job)))*))).map(window))
-    found.groupBy(_.job).foldLeft(JobWrites.none) { case (writes, (job, windows)) =>
-      val chunks = windows.map(_.chunks.toLong).sum
-      writes.and(JobWrites(windows.size + chunks, windows.size.toLong * collection.entries + chunks, writing => {
-        collection.in(writing).deleteAll(Keys.under(Keys.id(job)))
-        if (chunks > 0) Values.collection.in(writing).deleteAll(Values.keptOf(job))
-        ()
-      }))
+  /** The windows that the store keeps of `jobs`, in the order of their keys, the first `limit` of them: one
+    * statement, which reads by the key's index and sorts nothing. */
+  private def kept(unit: ReadUnit, jobs: Seq[UUID], limit: Int): Vector[StoredWindow] =
+    collection.in(unit).all(Query(Filters.or(jobs.map(job => Keys.under(Keys.id(job)))*)).sorted(StoredKeys.ascending).limited(limit)).map(window)
+  /** The documents that removing `windows` deletes: each window's and the chunks of its kept parts. */
+  private def measure(windows: Seq[StoredWindow]): Long = windows.map(stored => 1L + stored.chunks).sum
+  /** What a unit that ends `jobs` superseded does with what the store keeps for their windows, which no claim reads
+    * again: every read of a window or of its kept parts is under a current claim of its job, and a superseded job
+    * has none again, so the job's end is the end of their names.
+    *
+    * It is decided of the unit's state before the unit writes, and bounded by `bound` documents, windows with the
+    * chunks of their kept parts ([[CheckpointLimits.superseded]]). The jobs are taken in the order of their keys,
+    * and their windows read in that order, one statement for every [[JobsAsked]] jobs, `bound` + 1 documents at the
+    * most in all. A job loses its windows in the unit, the range of its windows and the range of their kept parts
+    * deleted and counted exactly, while what the jobs before it and it keep is within the bound: a job that kept no
+    * part adds nothing, and jobs that a worker drove (a window each, 17 documents at the most) all end so. From the
+    * first job that is beyond the bound on, the unit removes nothing of the jobs and inserts one document that lists
+    * them ([[WindowLeftovers]]), from which later units remove what they kept ([[clearing]]). So the unit writes at
+    * most `bound` + 1 documents and as many index entries here, however many jobs it ends and whatever they kept. */
+  def superseding(unit: ReadUnit, jobs: Seq[UUID], bound: Int): JobWrites = {
+    val ordered = jobs.distinct.sortBy(_.toString)(using Keys.textOrder).toVector
+    var within = bound.toLong
+    var writes = JobWrites.none
+    var left = Vector.empty[UUID]
+    var from = 0
+    while (left.isEmpty && from < ordered.size) {
+      val group = ordered.slice(from, from + JobsAsked)
+      val found = kept(unit, group, Math.toIntExact(within + 1))
+      // A statement that answered its limit read the windows of its last job in part, and none of the jobs after it.
+      val cut = if (found.size > within) found.lastOption.map(_.job) else None
+      val windows = found.groupBy(_.job)
+      var index = 0
+      while (left.isEmpty && index < group.size) {
+        val job = group(index)
+        val held = windows.getOrElse(job, Vector.empty)
+        val cost = measure(held)
+        if (cut.contains(job) || cost > within) left = ordered.drop(from + index)
+        else {
+          within -= cost
+          if (held.nonEmpty) writes = writes.and(JobWrites(cost, cost, writing => {
+            collection.in(writing).deleteAll(Keys.under(Keys.id(job)))
+            if (cost > held.size) Values.collection.in(writing).deleteAll(Values.keptOf(job))
+            ()
+          }))
+          index += 1
+        }
+      }
+      from += group.size
     }
+    if (left.isEmpty) writes else writes.and(WindowLeftovers.inserting(StoredLeftover(left.head, left)))
   }
+  /** One step of the removal of what ended jobs kept and their ending units left ([[superseding]]), decided of the
+    * unit's state before the unit writes: what it writes, and whether a list is left once it has. It reads the
+    * first two lists and, of the first, the windows of its first [[JobsAsked]] jobs in the order of their keys, at
+    * most `bound` + 1. The windows that are within `bound` documents, each with the chunks of its kept parts, are
+    * deleted, and the first of them whatever it measures, so that a step always removes something; the jobs before
+    * the first one that still has a window have none left and leave the list; a list that names no job is deleted.
+    * So a step writes at most `bound` documents, or one window's, and the list's, and each step that finds a list
+    * removes a window or a job of it. Without a list it writes nothing. */
+  def clearing(unit: ReadUnit, bound: Int): (JobWrites, Boolean) = WindowLeftovers.first(unit, 2) match {
+    case Vector() => JobWrites.none -> false
+    case lists =>
+      val list = lists.head
+      val asked = list.jobs.take(JobsAsked)
+      val found = kept(unit, asked, bound + 1)
+      val fitting = found.zip(found.scanLeft(0L)((sum, stored) => sum + 1L + stored.chunks).tail).takeWhile((_, sum) => sum <= bound).size
+      val (taken, rest) = found.splitAt(math.max(fitting, math.min(found.size, 1)))
+      val clear = rest.headOption.fold(asked.size)(next => asked.indexOf(next.job))
+      val jobs = list.jobs.drop(clear)
+      val listed = if (clear == 0) JobWrites.none else if (jobs.isEmpty) WindowLeftovers.removing(list) else WindowLeftovers.putting(list.copy(jobs = jobs))
+      removing(taken).and(listed) -> (jobs.nonEmpty || lists.size > 1)
+  }
+}
+
+/** The jobs that one unit ended superseded and whose windows it left to remove: in the order of their keys, under
+  * the id of the job that was the first of them when the unit listed them. */
+private[mongodb] final case class StoredLeftover(first: UUID, jobs: Vector[UUID])
+
+/** What ended jobs kept for their windows and the unit that ended them did not remove (`ch_window_leftovers`): a
+  * document for each such unit, under the id of the first job that it listed ([[Windows.superseding]]):
+  *
+  * | Field | Type | Holds |
+  * |---|---|---|
+  * | `jobs` | array of text | the ids of the jobs whose windows are left to remove, in the order of their keys |
+  *
+  * A job ends superseded once, so it is in one list at the most, and a list's key is no other list's. No port
+  * reads what a listed job kept. The steps of the removal take a list's jobs from its beginning and write it
+  * shorter ([[Windows.clearing]]); the document of a list that names no job is deleted. The collection is empty on a
+  * store whose ending units all removed what their jobs kept, which is every unit of jobs that a worker drove. No
+  * index beside the key's, and none over the array. A list names at most the jobs that one unit ended, each of which
+  * that unit wrote as a document of its own: 25 000 under production's bounds of a unit, a document of 1.2 MiB. */
+private[mongodb] object WindowLeftovers {
+  val collection: Collection = Collection("ch_window_leftovers", Vector.empty)
+  private val Id = "_id"
+  private val Jobs = "jobs"
+  def document(stored: StoredLeftover): BsonDocument = Doc(Id -> Doc.text(stored.first.toString), Jobs -> Doc.texts(stored.jobs.map(_.toString)))
+  /** The list that a whole document of the collection holds: at least one job, the jobs in the order of their keys
+    * and none twice. */
+  def leftover(document: BsonDocument): StoredLeftover = {
+    val stored = Stored(collection.name, document)
+    val texts = stored.texts(Jobs)
+    if (texts.isEmpty || texts.zip(texts.tail).exists((one, next) => Keys.textOrder.gteq(one, next))) StoredKeys.broken(collection, Jobs)
+    StoredLeftover(StoredKeys.id(collection, Id, stored.id), texts.map(StoredKeys.id(collection, Jobs, _)))
+  }
+  /** The first `limit` lists, in the order of their keys. */
+  def first(unit: ReadUnit, limit: Int): Vector[StoredLeftover] = collection.in(unit).all(Query.all.sorted(StoredKeys.ascending).limited(limit)).map(leftover)
+  /** What writing `stored` as a new list holds. */
+  def inserting(stored: StoredLeftover): JobWrites = JobWrites(1L, collection.entries.toLong, unit => collection.in(unit).insert(document(stored)))
+  /** What writing `stored` in the place of the list of its key holds. */
+  def putting(stored: StoredLeftover): JobWrites = JobWrites(1L, collection.entries.toLong, unit => collection.in(unit).put(document(stored)))
+  def removing(stored: StoredLeftover): JobWrites = JobWrites(1L, collection.entries.toLong, unit => { collection.in(unit).delete(stored.first.toString); () })
 }
 
 /** The rules of the annotation ledger and of the windows' partial answers: `AnnotationAttempts`' and

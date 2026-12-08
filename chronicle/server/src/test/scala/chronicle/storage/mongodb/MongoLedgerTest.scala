@@ -39,13 +39,13 @@ final class MongoLedgerTest extends MongoCheckpointCases {
     case other => fail(s"a reservation was to be made: $other")
   }
 
-  test("the collections of the ledger and of accepted work are the catalogue's: the ledger, the windows and the values with no index beside the key's, and the accepted work with the index of content hashes, by content hash, source and key") { MongoFixture { fixture =>
+  test("the collections of the ledger and of accepted work are the catalogue's: the ledger, the windows, the values and the lists of what ended jobs left with no index beside the key's, and the accepted work with the index of content hashes, by content hash, source and key") { MongoFixture { fixture =>
     started(fixture)
-    assertEquals(CheckpointPorts.collections.map(_.name), Vector("ch_ledger", "ch_windows", "ch_work", "ch_values"))
+    assertEquals(CheckpointPorts.collections.map(_.name), Vector("ch_ledger", "ch_windows", "ch_work", "ch_values", "ch_window_leftovers"))
     assert(CheckpointPorts.collections.forall(collection => Catalogue.all.contains(collection) && JobPorts.collections.contains(collection)))
-    assertEquals(List("ch_ledger", "ch_windows", "ch_values").map(fixture.indexes), List.fill(3)(Set.empty[(String, BsonDocument, Boolean)]))
+    assertEquals(List("ch_ledger", "ch_windows", "ch_values", "ch_window_leftovers").map(fixture.indexes), List.fill(4)(Set.empty[(String, BsonDocument, Boolean)]))
     assertEquals(fixture.indexes("ch_work"), Set(("content", Doc("content" -> Doc.int(1), "source" -> Doc.int(1), "_id" -> Doc.int(1)), false)))
-    assertEquals(CheckpointPorts.collections.map(_.entries), Vector(1, 1, 2, 1))
+    assertEquals(CheckpointPorts.collections.map(_.entries), Vector(1, 1, 2, 1, 1))
   }}
 
   test("a ledger's document holds one authorization under <job>/<run>/<budget epoch>/<window>/<attempt>, each value with the type the layout names and what it lacks as null: as it was reserved, with a rejection's reason, with a kept answer's hash and chain, and with the kept answers before its acceptance; read back it is the authorization") { MongoFixture { fixture =>
@@ -180,7 +180,7 @@ final class MongoLedgerTest extends MongoCheckpointCases {
   }}
 
   test("a kept answer is recorded in the ledger, and the window's kept parts are its partial answer: a value of its own beside the window's document, written by the unit that names it; the chain's next kept answer takes their place and the chunks of the earlier ones are gone; the partial answer is loaded with the window's ledger and its chain; and each is progress of the attempt") { MongoFixture { fixture =>
-    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 16, valueChunks = 64, windowParts = 10, candidates = 10)))
+    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 16, valueChunks = 64, windowParts = 10, candidates = 10, superseded = 4096)))
     val claim = claimed(storage).claim
     val key = decision(claim, 0)
     val chain = UUID.randomUUID()
@@ -304,7 +304,7 @@ final class MongoLedgerTest extends MongoCheckpointCases {
   }}
 
   test("a job that ends superseded loses what the store keeps of its windows, each window's document with its kept parts, counted before anything is written; its ledger and its accepted work stay, and so does everything of another job; more jobs than one statement asks for are all read, and a job that kept no part adds nothing") { MongoFixture { fixture =>
-    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 16, valueChunks = 64, windowParts = 10, candidates = 10)))
+    val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 16, valueChunks = 64, windowParts = 10, candidates = 10, superseded = 4096)))
     val ended = claimed(storage)
     val other = claimed(storage)
     val plain = claimed(storage)
@@ -372,7 +372,7 @@ final class MongoLedgerTest extends MongoCheckpointCases {
   }}
 
   test("what a unit of the ledger writes is admitted under the bounds of a unit before its first write: a kept answer whose documents are more than a unit holds is refused unit-too-large and nothing of it exists; within the bounds it is kept") { MongoFixture { fixture =>
-    val checkpoints = CheckpointLimits(chunkChars = 16, valueChunks = 64, windowParts = 10, candidates = 10)
+    val checkpoints = CheckpointLimits(chunkChars = 16, valueChunks = 64, windowParts = 10, candidates = 10, superseded = 4096)
     val storage = started(fixture, bounded(checkpoints))
     val claim = claimed(storage).claim
     val key = decision(claim, 0)
