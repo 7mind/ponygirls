@@ -392,7 +392,10 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     appended(storage, made.copy(revision = 2), 7)
     assertEquals(storage.publicationParent(claimed(storage)), None)
     assertEquals(read(storage, made.session, rootView), root.content)
-    assertEquals(code(publications(storage).storePublication(first, chunks)), "test")
+    // A stored publication that is refused has written nothing.
+    def searchable: List[Vector[String]] = List(PieceDocs.collection, SearchDocs.words, SearchDocs.vectors).map(keys(fixture, _).sorted)
+    val before = (searchable, head(storage))
+    assertEquals((code(publications(storage).storePublication(first, chunks)), searchable, head(storage)), ("test", before._1, before._2))
   }}
 
   test("two processes publish one job: the process whose switch had taken its state when the other published is refused for the other writer, and nothing of its switch exists; made again it finds the job published and publishes nothing; the job is published once, whole") { MongoFixture { fixture =>
