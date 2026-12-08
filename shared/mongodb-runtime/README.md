@@ -18,9 +18,9 @@ was measured.
   - `write(work: WriteUnit => A): A`: a unit that may write. Its writes take effect together, when `work` has
     returned, or not at all, and are durable when the call returns (acknowledged by a majority, from the journal).
     Writing units of one process run one at a time, in the order they arrive.
-  - `direct`: calls outside any unit. `prepare()` lays a database out as a store, `ensure(collection, indexes)` makes
-    collections and indexes where they are missing, and `insert`, `delete` and `count` are for documents that no
-    unit's state holds (staged before a unit names them, or left when none names them any more).
+  - `direct`: calls outside any unit, for the layout alone. `prepare()` lays a database out as a store (its head,
+    where it has none) and `ensure(collection, indexes)` makes collections and indexes where they are missing. No
+    other document is written outside a unit.
 - `ReadUnit`, `WriteUnit`: `in(collection)` gives the collection as the unit sees it (`Reads`: `get`, `all`, `first`,
   `foreach`, `count`, `aggregate`; `Writes` adds `insert`, `insertAll`, `put`, `update`, `updateAll`, `upsert`,
   `updated`, `delete`, `deleteAll`); `now` is the server's clock, read once a unit; `head` counts the writing units

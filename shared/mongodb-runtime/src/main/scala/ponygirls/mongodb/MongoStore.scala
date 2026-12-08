@@ -222,12 +222,11 @@ object MongoStore {
 /** An index of a collection as a start declares it: its key document, whether its keys are unique, and its name. */
 final case class Index(name: String, keys: Bson, unique: Boolean)
 
-/** Calls on the store's database outside any unit: what a start lays out, and writes of documents that no unit's
-  * state holds. They are not atomic with anything and move no head, so they are for two things only: collections
-  * and indexes, by statements that leave what exists as it is; and documents that nothing reads until a unit names
-  * them, or that no unit names any more. A direct write of a document that a unit reads would be a change no unit's
-  * order knows. Each call is acknowledged as a unit's commit is (a majority, from the journal) and can be made again
-  * as it is. */
+/** Calls on the store's database outside any unit, for the layout alone: the store's head where the database has
+  * none, and collections and indexes, by statements that leave what exists as it is. No call writes a document
+  * beside that head: every other document of a store is written by a unit, so none exists that no unit's order
+  * knows. A call is atomic with nothing; each is acknowledged as a unit's commit is (a majority, from the journal)
+  * and can be made again as it is. */
 final class Direct private[mongodb] (store: MongoStore, database: MongoDatabase) {
   private def call[A](work: => A): A = store.outside(work)
   private def collection(name: String): MongoCollection[BsonDocument] = database.getCollection(name, classOf[BsonDocument]).withWriteConcern(MongoStore.Durable)
@@ -250,12 +249,6 @@ final class Direct private[mongodb] (store: MongoStore, database: MongoDatabase)
     if (indexes.nonEmpty) collection(name).createIndexes(indexes.map(index => new IndexModel(index.keys, new com.mongodb.client.model.IndexOptions().name(index.name).unique(index.unique))).asJava)
     ()
   }
-  /** Inserts documents that no unit's state holds yet. */
-  def insert(name: String, documents: Seq[BsonDocument]): Unit = if (documents.nonEmpty) call { collection(name).insertMany(documents.asJava); () }
-  /** Deletes the documents `filter` selects, which no unit's state holds any more; how many there were. */
-  def delete(name: String, filter: Bson): Long = call(collection(name).deleteMany(filter).getDeletedCount)
-  /** How many documents `filter` selects now: no state of a unit. */
-  def count(name: String, filter: Bson): Long = call(database.getCollection(name, classOf[BsonDocument]).countDocuments(filter))
 }
 object Direct {
   private val NamespaceExists = 48

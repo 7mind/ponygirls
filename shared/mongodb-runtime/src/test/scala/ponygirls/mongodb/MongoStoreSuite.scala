@@ -256,15 +256,6 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(store.read(_.head), 1L)
   }
 
-  database.test("direct calls insert and delete documents outside any unit and move no head") { db =>
-    val store = db.store()
-    store.direct.insert("staged", List(row("a", 1), row("b", 2)))
-    assertEquals(store.direct.count("staged", Filters.empty()), 2L)
-    assertEquals(store.direct.delete("staged", Filters.eq("n", 1)), 1L)
-    assertEquals(ns(db.rows("staged")), Vector("b" -> 2))
-    assertEquals(store.read(_.head), 0L)
-  }
-
   database.test("a unit inside a unit of the same thread is refused") { db =>
     val store = db.store()
     intercept[IllegalStateException](store.write(_ => store.read(_.head)))
