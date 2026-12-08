@@ -130,8 +130,8 @@ function ResultsInfo({ meta }: { meta: ArchiveResult }) {
   return <Anchored className="search-info" buttonClassName="btn btn-ghost btn-icon" buttonState={undefined} ariaLabel="How these results were found" describedBy={undefined} panel="dialog" panelClassName="popover" panelLabel="How these results were found" label={<Icon name="info" small={false}/>}>
     <div className="stack-sm"><strong>How these results were found</strong>
       <dl className="dl xs"><dt>Order</dt><dd>{meta.relevanceOrdered ? 'relevance' : 'last activity'}</dd><dt>Retrieval</dt><dd>{bounded ? 'semantic candidates' : 'exact lexical and metadata'}</dd>
-        {bounded && <><dt>Candidates</dt><dd>bounded, {meta.annChunkLimitPerOperand} published chunks per term</dd></>}<dt>Evidence</dt><dd>up to two representative source spans per conversation</dd></dl>
-      <p className="xs muted">{bounded ? `Up to ${meta.annChunkLimitPerOperand} published chunks per term, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. ` : ''}Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean term.</p></div>
+        {bounded && <><dt>Candidates</dt><dd>bounded, {meta.annChunkLimitPerOperand} published chunks per searched text</dd></>}<dt>Evidence</dt><dd>up to two representative source spans per conversation</dd></dl>
+      <p className="xs muted">{bounded ? `Up to ${meta.annChunkLimitPerOperand} published chunks per searched text, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. ` : ''}Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean term.</p></div>
   </Anchored>;
 }
 function ResultsFoot({ enabled, settled, end, loading, load, children }: { enabled: boolean; settled: number; end: boolean; loading: boolean; load: () => void; children: ReactNode }) {
