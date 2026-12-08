@@ -551,9 +551,24 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val (fs,p)=filter(f,Some("g")); val (in,ids)=within("s.id",scope)
     SearchStatement(s"corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$fs$in)",List(reader,reader,reader)++p++ids)
   }
-  /** The admission of the agents' door for the retrieval of pieces ([[PieceRetrieval]]). */
-  private[chronicle] def admitted(reader: String,f: SearchFilter,scope: Option[String]): Admission =
-    Admission(SearchStatement("admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE false)",Nil),false,None)
+  /** The admission of the agents' door for the retrieval of pieces ([[PieceRetrieval]];
+    * docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.2): the relation `admitted`, one row a session
+    * the reader may read whose owner's indexing is on, that has a published generation, passes the filter and is in
+    * the scope. Without a filter it joins no revision's row: the sources, their published generations, the
+    * visibility and the scope. With one it is [[corpus]]'s text less the column of the metadata. Under a scope
+    * also what today's scoped leg tests of a piece's session: the visibility and the filter as [[statement]] reads
+    * them of each row. */
+  private[chronicle] def admitted(reader: String,f: SearchFilter,scope: Option[String]): Admission = {
+    val filtered=f.project.nonEmpty || f.gitBranch.nonEmpty || f.after.nonEmpty || f.before.nonEmpty || f.tags.nonEmpty
+    val (in,ids)=within("s.id",scope)
+    val visible: List[Sql.Param]=List(reader,reader,reader)
+    val relation=if(filtered) {
+      val (fs,p)=filter(f,Some("g"))
+      SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$fs$in)",visible++p++ids)
+    } else SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE ${archive.indexVisible}$in)",visible++ids)
+    val (fs,fp)=filter(f,None)
+    Admission(relation,filtered,scope.map(named => ScopedSessions(named,SearchStatement(s"${archive.indexVisible}$fs",visible++fp))))
+  }
   private def facetCorpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
     val relation=corpus(reader,f,scope)
     SearchStatement("WITH "+relation.sql,relation.args)
