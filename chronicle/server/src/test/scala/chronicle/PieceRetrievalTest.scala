@@ -286,11 +286,15 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private val admittedSessions=96
   private val publishedSessions=106
   private val lastRare=29
-  /** The pieces of `rare` that lie at one distance from the query, at the vector of one of them: `tiedPlaces` pieces,
-    * as many of each of `tiedSessions` sessions, from the group's third session on. 700 of `rare`'s pieces lie
-    * nearer, so under a filter by `rare` the window's last 300 places are taken among 600 pieces at one distance. */
-  private val tiedSessions=6
-  private val tiedPlaces=600
+  /** The pieces of `rare` that lie at one distance from the query, at one vector: `tiedPlaces` pieces, as many of
+    * each of `tiedSessions` sessions, from the group's fourth session on. 995 of `rare`'s pieces lie nearer, so
+    * under a filter by `rare` the window's last five places are taken among ten pieces at one distance. The level
+    * has a gap of `tiedGap` places on the spiral to either side, more than a stored form rounds a vector by; and it
+    * is no more pieces than the vector index keeps at one of its elements (ten): 600 pieces at one vector left
+    * pieces of another group out of the walk's reach in one run. */
+  private val tiedSessions=5
+  private val tiedPlaces=10
+  private val tiedGap=1000
   /** The words of a piece, in SQL over its group `g`, its session `n` and its place `o`. Every piece holds `needle`
     * but two of the last session of `rare` and the first of each session of `hidden`; every second `half`, every
     * tenth `tenth`. In the last session of `rare`, which lies outside every window: three hold `trio`, four `quad`,
@@ -330,11 +334,11 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       // groups, sessions and places (SemanticLegCorpusTest.plant), with a gap of 0.11 rad after `hidden`, more than
       // a stored form rounds a vector by; the extra rows inside 0.0002 rad.
       val gap=2000
-      // The place whose vector the pieces at one distance have: the one in the middle of the first of their sessions.
-      val tiedAt=groups.take(rareGroup).map(group => group.sessions*group.pieces).sum+2*groups(rareGroup).pieces+150+1
+      // The place of the first of the pieces at one distance: 995 pieces of `rare` stand before it.
+      val tiedAt=groups.take(rareGroup).map(group => group.sessions*group.pieces).sum+3*groups(rareGroup).pieces+95+1
       timed("the plan")(Sql.exec(c,s"""CREATE TEMP TABLE piece_plan ON COMMIT DROP AS SELECT g,n,o,place,owner,project,md5('piece-plan-source-'||g||'-'||n)::uuid AS sid,md5('piece-plan-generation-'||g||'-'||n)::uuid AS gid,
           md5('piece-plan-chunk-'||place)::uuid AS cid,${1.3/math.sqrt(total.toDouble+gap)}*sqrt(at+CASE WHEN g=$hiddenGroup THEN 0 ELSE $gap END) AS theta,at*2.399 AS turn,false AS extra,$wordsOf AS words
-        FROM (SELECT numbered.*,CASE WHEN g=$rareGroup AND n>=2 AND n<${2+tiedSessions} AND o>=100 AND o<${100+tiedPlaces/tiedSessions} THEN $tiedAt ELSE place END AS at
+        FROM (SELECT numbered.*,CASE WHEN g=$rareGroup AND n>=3 AND n<${3+tiedSessions} AND o>=95 AND o<${95+tiedPlaces/tiedSessions} THEN $tiedAt+$tiedGap WHEN g=$rareGroup AND place>=$tiedAt THEN place+2*$tiedGap ELSE place END AS at
           FROM (SELECT g,n,o,owner,project,row_number() OVER(ORDER BY g,n,o) AS place FROM (VALUES $listed) grp(g,owner,project,sessions,pieces) CROSS JOIN LATERAL generate_series(0,sessions-1) n CROSS JOIN LATERAL generate_series(0,pieces-1) o) numbered) placed"""))
       timed("the extra rows")(Sql.exec(c,s"""INSERT INTO piece_plan SELECT -1-k,k,o,-1-k*$extraRows-o,'a','main',CASE k WHEN 0 THEN md5('piece-plan-source-1-0')::uuid WHEN 1 THEN md5('piece-plan-source-1-1')::uuid ELSE md5('piece-plan-source-extra-'||k)::uuid END,
           md5('piece-plan-generation-extra-'||k)::uuid,md5('piece-plan-chunk-extra-'||k||'-'||o)::uuid,0.00001*(k*$extraRows+o+1),(-1-k*$extraRows-o)*2.399,true,'needle half tenth trio quad amber lantern bare extra'||k||'x'||o
@@ -830,6 +834,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val edge=truth(window-1).distance
       val (first,last)=(truth.indexWhere(_.distance==edge),truth.lastIndexWhere(_.distance==edge))
       assertEquals((first,last),(window-tiedPlaces/2,window+tiedPlaces/2-1),"the places of the pieces at the window's distance")
+      assert(truth(first-1).distance<edge-0.001 && truth(last+1).distance>edge+0.001,"the level stands apart")
       val level=truth.slice(first,last+1)
       assert(level.map(_.session).distinct.size==tiedSessions && level.take(window-first).map(_.id).toSet!=level.sortBy(_.id.toString).take(window-first).map(_.id).toSet,"the order of the ids alone cuts the window otherwise")
       assertEquals(scored(s,module.candidates(admission(s,"a",project("rare")),semantic,form,VectorWay.Sessions)),truth.take(window))
