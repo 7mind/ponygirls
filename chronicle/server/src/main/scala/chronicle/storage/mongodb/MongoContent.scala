@@ -310,7 +310,8 @@ private[mongodb] final case class SizedMessage(position: Int, cost: Long, size: 
   * `StoredMessages.sizeBatch` positions, which fetches no value, then the values of consecutive messages up to
   * `StoredMessages.runBytes` together; a message above `SnapshotAdmission.largeBodyBytes` alone, inside the fetch's
   * large-decode admission, with no unit open while it waits; a message whose decode would exceed the fetch's budget
-  * refused (`index-budget-exceeded`) before a value of its batch is fetched. The size of a message is what PostgreSQL
+  * refused (`index-budget-exceeded`) before a value of its batch is fetched, by every read of its reader: a reader
+  * keeps the numbers of a batch only once it has judged them. The size of a message is what PostgreSQL
   * measures of it (the bytes of its value as `jsonb` writes it), which is its stored cost less the eleven bytes of
   * the row around it.
   *
@@ -344,12 +345,14 @@ private[mongodb] final class ClaimedContent(storage: StorageUnits, extent: Revis
       at(from) match {
         case Some(message) => if (large(message)) admitted(message) else storage.reading(unit => run(unit, message))
         case None => storage.reading { unit =>
-          sized = current(Content.sizes(unit, extent, from, math.min(count.toLong, from.toLong + StoredMessages.sizeBatch).toInt, None))
-          sized.foreach { message =>
+          val batch = current(Content.sizes(unit, extent, from, math.min(count.toLong, from.toLong + StoredMessages.sizeBatch).toInt, None))
+          batch.foreach { message =>
             Check(BigInt(bytes(message)) * IndexingBudget.messageDecodeFactor <= BigInt(fetch.budgetBytes), IndexingBudget.exceededCode,
               s"message ${message.position} of ${bytes(message)} stored bytes would take ${BigInt(bytes(message)) * IndexingBudget.messageDecodeFactor} bytes to decode, above the budget of ${fetch.budgetBytes}")
           }
-          Option.unless(large(sized.head))(run(unit, sized.head))
+          // The numbers of a batch are kept for the reads that follow only once every message of it is within the budget.
+          sized = batch
+          Option.unless(large(batch.head))(run(unit, batch.head))
         }.getOrElse(admitted(sized.head))
       }
     }

@@ -412,6 +412,16 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     assertEquals(code(reader.read(11)), ("stale-claim", "indexing claim is no longer current"), "also where the numbers were read before the removal")
   }}
 
+  test("a claim's reader keeps no numbers of a batch that it refused: a message whose decode is beyond the fetch's budget is refused by every read of that reader, each before a value is fetched") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val id = storage.ingest("a", request(List("a"))).sessionId
+    val reader = Content.claimed(storage, revisionOf(storage, id, 1).extent).reader(MessageFetch(0, new LargeDecodes { def apply[A](decode: => A): A = decode }))
+    (1 to 2).foreach { read =>
+      val statements = sent(fixture)(assertEquals(intercept[DomainError](reader.read(0)).code, IndexingBudget.exceededCode, s"read $read"))
+      assertEquals(statements.map(_.named), Vector("ch_messages query"), s"read $read: the numbers, and no value")
+    }
+  }}
+
   test("every statement of a read under an admitted budget travels with the limits' bound of an admitted statement, 5 seconds in production, the reads of the reader's user and of the indexing epoch among them, and one that the server ends there fails the read as DeadlineExceeded; the statements of a read without a budget have the store's bound") { MongoFixture { fixture =>
     val storage = started(fixture)
     // A page of sixty messages of 512 KiB each: the statement that fetches their pieces answers 31 MiB.
