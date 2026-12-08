@@ -183,14 +183,17 @@ private[mongodb] object Ingest {
   /** What naming the revision `cut` writes in the unit's state, which admitted the request with `target` and `source`
     * ([[decide]]): the revision's document; the source, inserted with its first revision or its head set; the
     * unfinished jobs of older revisions ended superseded, but a Running one whose lease has not ended; the new head's
-    * job, Queued; and the receipt. It reads the source's unfinished jobs and the unit's clock, and writes nothing. */
-  def naming(unit: ReadUnit, indexing: Indexing, owner: String, key: String, request: IngestRequest, digest: String, target: OwnerTarget, source: Option[StoredSource], cut: CutRevision): Naming = {
+    * job, Queued; and the receipt. It reads the source's unfinished jobs and the unit's clock, and writes nothing.
+    * What ending a job removes of what the job kept for its windows is bounded by `checkpoints`
+    * ([[CheckpointPorts.superseding]]), so the writes fit one unit whatever the jobs kept. */
+  def naming(unit: ReadUnit, indexing: Indexing, checkpoints: CheckpointLimits, owner: String, key: String, request: IngestRequest, digest: String, target: OwnerTarget, source: Option[StoredSource],
+    cut: CutRevision): Naming = {
     val (id, next) = (cut.revision.source, cut.revision.revision)
     Check(source.forall(_.id == id) && source.fold(0)(_.head) + 1 == next, "internal", "an ingest's content was cut for another head")
     val judged = JobDocs.judged(unit)
     val unfinished = source.fold(Vector.empty[StoredJob])(known => JobDocs.unfinished(unit, known.id)).filter(_.revision < next)
     val (kept, ended) = unfinished.partition(job => ClaimRule.leased(job.ruled, judged))
-    val superseding = JobDocs.superseding(unit, ended)
+    val superseding = JobDocs.superseding(unit, ended, checkpoints)
     def predecessors(of: Vector[StoredJob]): List[Jobs.Predecessor] =
       of.toList.map(job => Jobs.Predecessor(job.id, job.revision, job.state == JobState.Queued, ClaimRule.invalidated(job.ruled, indexing.epoch)))
     val inherited = Jobs.successorOrder(predecessors(ended), predecessors(kept)).flatMap(of => unfinished.find(_.id == of))
@@ -218,9 +221,11 @@ private[mongodb] object Ingest {
   *
   * The largest unit of an attempt holds the documents and the index entries of [[UnitBounds]] and, of content, the
   * bytes of [[ContentLimits.unitBytes]]: a unit of content is cut there and a unit of deletes ends there. The naming
-  * unit holds five documents and eleven index entries and what ending the source's unfinished jobs writes; an ingest
-  * whose naming unit would be beyond the bounds of a unit is refused, `UnitTooLarge`, in its first unit, before
-  * anything of it is written. */
+  * unit holds five documents and eleven index entries and what ending the source's unfinished jobs writes: a
+  * document and its index entries a job, and of what the jobs kept for their windows no more than the checkpoints'
+  * bound of a supersession ([[CheckpointLimits]]). An ingest whose naming unit would still be beyond the bounds of
+  * a unit, under bounds that a suite made small, is refused, `UnitTooLarge`, in its first unit, before anything of
+  * it is written. */
 private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUnit => Ingested, owner: String, key: String, request: IngestRequest, digest: String, head: Option[HeadLayout],
   cut: CutRevision) {
   private val attempt = UUID.randomUUID()
@@ -230,7 +235,8 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
   /** The next documents of the content that one unit inserts. A unit of content holds one document and one index
     * entry fewer than a unit may: the first one of an attempt holds the ownership document beside them. */
   private def batch(): Vector[Written] = Ingest.batch(content, math.max(bounds.documents - 1L, 1L), math.max(bounds.indexEntries - Ingests.collection.entries.toLong, 1L), limits.unitBytes)
-  private def named(unit: ReadUnit, target: OwnerTarget, source: Option[StoredSource]): Naming = Ingest.naming(unit, storage.ownersIndexing, owner, key, request, digest, target, source, cut)
+  private def named(unit: ReadUnit, target: OwnerTarget, source: Option[StoredSource]): Naming =
+    Ingest.naming(unit, storage.ownersIndexing, storage.limits.jobs.checkpoints, owner, key, request, digest, target, source, cut)
 
   /** What an attempt's first unit left to do. */
   private enum Begun {

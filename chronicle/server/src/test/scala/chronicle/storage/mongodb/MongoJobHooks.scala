@@ -47,7 +47,7 @@ trait MongoJobHooks extends MongoCheckpointHooks {
   }
 }
 object MongoJobHooks {
-  /** The parts of the archive that this concern has built (`MongoAdapter.parts`): none yet. `StorePart.Jobs` is
-    * stated here once the storage has both parts of the concern, units C3a and C3b. */
-  val parts: Set[StorePart] = Set.empty
+  /** The parts of the archive that this concern has built (`MongoAdapter.parts`): the jobs, with both parts of the
+    * concern (the queue, the claims and the records; the ledger and the accepted work). */
+  val parts: Set[StorePart] = Set(StorePart.Jobs)
 }
