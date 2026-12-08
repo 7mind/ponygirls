@@ -25,13 +25,22 @@ class McpSourceBoundaryTest extends munit.FunSuite {
     val authorization=new PostgresRunAuthorization(f.db,auth); val stamp=authorization.capture(identity).unsafeRunSync()
     (auth,identity,new McpRunAccess { def fresh: IO[Identity]=authorization.verify(stamp) })
   }
+  /** Whether a statement is of the sequence of a search by meaning without a filter and a scope, by the product's
+    * own texts: the lock statement, the count of the reader's admitted pieces, or a statement with a leg. */
+  private def ofSearch(f: ReadSourceFixture): String => Boolean = {
+    val count=new PieceRetrieval(f.config,SemanticLegBudget.production,LexicalRanking.production)
+      .count(new PostgresSearch(f.db,f.archive,f.config).admitted("a",SearchFilter(None,None,None,None,Nil),None),PostgresAdapter.stored(f.db,f.config)).sql
+    sql => sql==PostgresSearch.pieceLocks || sql==count || sql.contains(leg)
+  }
+  /** What every statement with a leg of a search by meaning holds, and no other statement of one. */
+  private val leg="ann AS MATERIALIZED("
   test("BG GoodCommunication: admitted semantic and hybrid read the actual deployment guard and one frozen scalar page") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
     seed(f)
     List("semantic","hybrid").foreach { mode =>
       val result=f.tools.invoke(f.access,"search_sessions",query(mode),admission(f,_ => ())).unsafeRunSync()
       assertEquals(result.hcursor.get[Boolean]("isError").toOption,Some(false))
     }
-    val statements=f.probe.observations.collect { case SourceEvent.Query(sql,columns) if sql.startsWith("WITH ann AS") => columns.toSet }
+    val statements=f.probe.observations.collect { case SourceEvent.Query(sql,columns) if sql.contains(leg) => columns.toSet }
     assertEquals(statements,List.fill(2)(Set("total","ann_rows","id","generation","session_id","revision","score")))
     assert(payloads(f).exists(_.column=="descriptor"))
   }}
@@ -45,9 +54,10 @@ class McpSourceBoundaryTest extends munit.FunSuite {
         f.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'",selected.profile))
       } else f.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'","opaque"*20000))
       val tools=new LiveMcpRunTools(new Mcp(f.application(selected),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])))
+      val searching=ofSearch(f)
       assertEquals(intercept[DomainError](tools.invoke(f.access,"search_sessions",query("semantic"),admission(f,_ => ())).unsafeRunSync()).code,"read-budget")
       assertEquals(payloads(f),Nil)
-      assert(!f.probe.observations.exists { case SourceEvent.Query(sql,_) => sql.startsWith("WITH ann AS"); case _ => false })
+      assert(!f.probe.observations.exists { case SourceEvent.Statement(_,sql) => searching(sql); case _ => false })
     }}
   }
   test("BG GoodCommunication: real sharing revocation while query embedding awaits denies before any source database statement") {
