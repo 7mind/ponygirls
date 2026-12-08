@@ -45,6 +45,7 @@ private[mongodb] final case class StoredReference(at: Coordinates, input: String
   * | Field | Type | Holds |
   * |---|---|---|
   * | `kind` | text | `own` or `reference` |
+  * | `stage` | text | the stage, which the key holds too: what a reuse selects the candidates of a content hash by |
   * | `input` | text | the hash of the input the work was accepted or taken for |
   * | `output` | text | the hash of the accepted output; of a reference, of the output that the named checkpoint held when it was taken |
   * | `source`, `profile`, `revision` | text, text, int | the source, the profile and the revision of the run's job |
@@ -63,6 +64,7 @@ private[mongodb] final case class StoredReference(at: Coordinates, input: String
 private[mongodb] object Work {
   private val Id = "_id"
   private val Kind = "kind"
+  private val Stage = "stage"
   private val Own = "own"
   private val Referenced = "reference"
   private val Hashed = "content"
@@ -79,7 +81,8 @@ private[mongodb] object Work {
       case own: StoredCheckpoint => (Own, own.content, Some(own.chunks), None)
       case reference: StoredReference => (Referenced, None, None, Some(reference.named))
     }
-    Doc(Id -> Doc.text(work.at.key), Kind -> Doc.text(kind), "input" -> Doc.text(work.input), "output" -> Doc.text(work.output), Source -> Doc.text(work.source.toString),
+    Doc(Id -> Doc.text(work.at.key), Kind -> Doc.text(kind), Stage -> Doc.text(work.at.stage.toString), "input" -> Doc.text(work.input), "output" -> Doc.text(work.output),
+      Source -> Doc.text(work.source.toString),
       Profile -> Doc.text(work.profile), "revision" -> Doc.int(work.revision), Hashed -> Doc.optional(content)(Doc.text), Chunks -> Doc.optional(chunks)(Doc.int),
       Named -> Doc.optional(named)(at => Doc.text(at.key)))
   }
@@ -90,10 +93,11 @@ private[mongodb] object Work {
       StoredKeys.int(collection, field, parts(4)))
   }
   /** The work that a whole document of the collection holds. A document of one kind that holds a field of the other
-    * is `stored-row`, as one of neither kind is. */
+    * is `stored-row`, as one of neither kind is, and one whose stage is not its key's. */
   def work(document: BsonDocument): StoredWork = {
     val stored = Stored(collection.name, document)
     val at = coordinates(Id, stored.id)
+    if (stored.text(Stage) != at.stage.toString) StoredKeys.broken(collection, Stage)
     val (input, output, source, profile, revision) = (stored.text("input"), stored.text("output"), StoredKeys.id(collection, Source, stored.text(Source)), stored.text(Profile), stored.int("revision"))
     (stored.text(Kind), stored.textOption(Hashed), stored.intOption(Chunks), stored.textOption(Named)) match {
       case (Own, content, Some(chunks), None) => StoredCheckpoint(at, input, output, source, profile, revision, content, chunks)
@@ -110,11 +114,14 @@ private[mongodb] object Work {
     collection.in(unit).all(Query(ofWindow(job, run, stage, window)).sorted(StoredKeys.ascending).limited(limit)).map(work)
   /** Everything that the runs of a job hold, in the order of the keys. */
   def ofJob(job: UUID): Query = Query(Keys.under(Keys.id(job))).sorted(StoredKeys.ascending)
-  /** The checkpoints that the jobs of `profile` of the source `source` accepted for the content hash `content`,
-    * whatever their stage and their run, in the order of their keys: the first `limit`, through [[Content]]. */
-  def candidates(unit: ReadUnit, source: UUID, profile: String, content: String, limit: Int): Vector[StoredCheckpoint] =
-    collection.in(unit).all(Query(Filters.and(Filters.eq(Hashed, content), Filters.eq(Source, source.toString), Filters.eq(Profile, profile))).sorted(Content.keys).hinted(Content.keys)
-      .limited(limit)).map(work).collect { case own: StoredCheckpoint => own }
+  /** The checkpoints of the stage `stage` that the jobs of `profile` of the source `source` accepted for the content
+    * hash `content` in another run than `beside`, a job's run, in the order of their keys: the first `limit`,
+    * through [[Content]]. The statement selects them, so the bound is of the checkpoints that a run may take: what
+    * the run itself accepted for the content, however much, and work of another stage take no place among them. It
+    * reads the keys of the content hash and the source in their order and passes those by. */
+  def candidates(unit: ReadUnit, source: UUID, profile: String, content: String, stage: IndexingStage, beside: (UUID, UUID), limit: Int): Vector[StoredCheckpoint] =
+    collection.in(unit).all(Query(Filters.and(Filters.eq(Hashed, content), Filters.eq(Source, source.toString), Filters.eq(Profile, profile), Filters.eq(Stage, stage.toString),
+      Filters.nor(Keys.under(Keys.id(beside._1), Keys.id(beside._2))))).sorted(Content.keys).hinted(Content.keys).limited(limit)).map(work).collect { case own: StoredCheckpoint => own }
   /** The references of the stage `stage` of the run `run` of `job` that name one of `named`: one range of keys, the
     * run's work of the stage, of which the server answers the documents that name one of them. */
   def naming(unit: ReadUnit, job: UUID, run: UUID, stage: IndexingStage, named: Seq[Coordinates]): Vector[StoredReference] = if (named.isEmpty) Vector.empty else

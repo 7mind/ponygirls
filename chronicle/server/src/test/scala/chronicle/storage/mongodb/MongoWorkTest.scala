@@ -41,8 +41,8 @@ final class MongoWorkTest extends MongoCheckpointCases {
     assertEquals((taken.contentHash, taken.inputHash == key.inputHash), (key.contentHash, false), "one content, and an input hash of each run")
     assertEquals(storage.windowWork(next.claim, taken), Some(WindowWork.Reused(value("decision"))))
     def document(claim: Claim, of: CheckpointKey, kind: String, output: Json, revision: Int, content: BsonValue, chunks: BsonValue, named: BsonValue): BsonDocument =
-      Doc("_id" -> Doc.text(workKey(claim, of)), "kind" -> Doc.text(kind), "input" -> Doc.text(of.inputHash), "output" -> Doc.text(hash(output)), "source" -> Doc.text(source.toString),
-        "profile" -> Doc.text(profile), "revision" -> Doc.int(revision), "content" -> content, "chunks" -> chunks, "named" -> named)
+      Doc("_id" -> Doc.text(workKey(claim, of)), "kind" -> Doc.text(kind), "stage" -> Doc.text(of.stage.toString), "input" -> Doc.text(of.inputHash), "output" -> Doc.text(hash(output)),
+        "source" -> Doc.text(source.toString), "profile" -> Doc.text(profile), "revision" -> Doc.int(revision), "content" -> content, "chunks" -> chunks, "named" -> named)
     assertEquals(rows(fixture, Work.collection).toSet, Set(document(first.claim, key, "own", value("decision"), 1, Doc.text(key.contentHash.get), Doc.int(1), nothing),
       document(first.claim, slice, "own", value("vectors"), 1, nothing, Doc.int(1), nothing),
       document(next.claim, taken, "reference", value("decision"), 2, nothing, nothing, Doc.text(workKey(first.claim, key)))))
@@ -53,7 +53,7 @@ final class MongoWorkTest extends MongoCheckpointCases {
       Doc("_id" -> Doc.text(Values.ofWork(at(first.claim, slice)).key(0)), "text" -> Doc.text(value("vectors").noSpaces))))
   }}
 
-  test("a document of accepted work that the storage did not write so is stored-row, never a default: a field that is missing or of another type, a kind that is none, a checkpoint that names a checkpoint or states no chunks, a reference that holds a content hash or chunks or names none, and a key or a name that is not of the five components the keys are written with") {
+  test("a document of accepted work that the storage did not write so is stored-row, never a default: a field that is missing or of another type, a kind that is none, a stage that is not the key's, a checkpoint that names a checkpoint or states no chunks, a reference that holds a content hash or chunks or names none, and a key or a name that is not of the five components the keys are written with") {
     val (job, run, source) = (UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID())
     val own = StoredCheckpoint(Coordinates(job, run, IndexingStage.Embedding, 3, 1), "input", "output", source, profile, 4, Some("content"), 2)
     val reference = StoredReference(Coordinates(job, run, IndexingStage.Annotation, 3, 0), "input", "output", source, profile, 4, Coordinates(UUID.randomUUID(), UUID.randomUUID(), IndexingStage.Annotation, 5, 0))
@@ -61,10 +61,11 @@ final class MongoWorkTest extends MongoCheckpointCases {
     assertEquals((Work.work(checkpoint), Work.work(referring), Work.work(Work.document(own.copy(content = None)))), (own, reference, own.copy(content = None)))
     assertEquals(own.at.key, s"$job/$run/Embedding/${ten(3)}/${ten(1)}")
     def changed(written: BsonDocument)(change: BsonDocument => Any): BsonDocument = { val other = written.clone(); change(other); other }
-    val fields = List("kind", "input", "output", "source", "profile", "revision", "content", "chunks", "named")
+    val fields = List("kind", "stage", "input", "output", "source", "profile", "revision", "content", "chunks", "named")
     for (written <- List(checkpoint, referring); field <- fields) unreadable(Work.work(changed(written)(_.remove(field))))
     val named = referring.getString("named").getValue
-    List[BsonDocument => Any](_.put("kind", Doc.text("neither")), _.put("named", Doc.text(named)), _.put("chunks", nothing), _.put("chunks", Doc.long(2L)), _.put("revision", Doc.text("4")),
+    List[BsonDocument => Any](_.put("kind", Doc.text("neither")), _.put("stage", Doc.text("Annotation")), _.put("stage", Doc.int(1)), _.put("named", Doc.text(named)), _.put("chunks", nothing),
+      _.put("chunks", Doc.long(2L)), _.put("revision", Doc.text("4")),
       _.put("source", Doc.text("no id")), _.put("content", Doc.int(1)), _.put("_id", Doc.text(s"$job/$run/Embedding/${ten(3)}")), _.put("_id", Doc.text(s"$job/$run/Indexing/${ten(3)}/${ten(1)}")),
       _.put("_id", Doc.text(s"$job/$run/Embedding/3/${ten(1)}")), _.put("_id", Doc.text(s"$job/${run.toString.toUpperCase}/Embedding/${ten(3)}/${ten(1)}")))
       .foreach(change => unreadable(Work.work(changed(checkpoint)(change))))
@@ -200,7 +201,7 @@ final class MongoWorkTest extends MongoCheckpointCases {
     assertEquals(reusable(Vector(candidate(claim.jobId, low, 9, 0, 0)), _ => false).map(_.at.run), Some(low))
   }
 
-  test("among the runs that hold work for one content hash the newest revision's is taken, whichever was accepted first, and where the candidates read are bounded they are the first in the order of their keys") { MongoFixture { fixture =>
+  test("among the runs that hold work for one content hash the newest revision's is taken, whichever was accepted first, and where the candidates read are bounded they are the first in the order of their keys of those that the claim's run may take: of the key's stage, and of another run") { MongoFixture { fixture =>
     val storage = started(fixture, bounded(CheckpointLimits(chunkChars = 1024, valueChunks = 4, windowParts = 10, candidates = 2, superseded = 4096)))
     val source = planted(storage)
     val holders = (1 to 3).map(revision => claimed(storage, source, revision))
@@ -209,7 +210,16 @@ final class MongoWorkTest extends MongoCheckpointCases {
     // Two candidates are read of the three: those of the two jobs whose keys come first.
     val read = holders.sortBy(_.job.id.toString)(using Keys.textOrder).take(2)
     val newest = read.maxBy(_.job.revision)
-    assertEquals(storage.reading(Work.candidates(_, source, profile, decision(reader.claim, 0).contentHash.get, 2)).map(_.at.job), read.map(_.job.id).toVector)
+    def candidates(of: Claim, stage: IndexingStage): Vector[UUID] =
+      storage.reading(Work.candidates(_, source, profile, decision(reader.claim, 0).contentHash.get, stage, of.jobId -> of.runId, 2)).map(_.at.job)
+    assertEquals(candidates(reader.claim, IndexingStage.Annotation), read.map(_.job.id).toVector)
+    // The bound is of the checkpoints that the claim's run may take: its own and those of another stage take no
+    // place among them, whatever the order of the keys.
+    assertEquals(candidates(read.head.claim, IndexingStage.Annotation), holders.filterNot(_ == read.head).sortBy(_.job.id.toString)(using Keys.textOrder).map(_.job.id).toVector)
+    assertEquals(candidates(reader.claim, IndexingStage.Embedding), Vector.empty)
+    holders.foreach(holder => storage.checkpoint(holder.claim, part(holder.claim, 0, 0).copy(contentHash = decision(reader.claim, 0).contentHash), value("vectors")))
+    assertEquals(candidates(reader.claim, IndexingStage.Annotation), read.map(_.job.id).toVector)
+    assertEquals(candidates(reader.claim, IndexingStage.Embedding), read.map(_.job.id).toVector)
     assertEquals(storage.windowWork(reader.claim, decision(reader.claim, 0)), Some(WindowWork.Reused(value(s"revision ${newest.job.revision}"))))
     assertEquals(held(storage, reader.claim, decision(reader.claim, 0)).collect { case taken: StoredReference => taken.named.job }, Some(newest.job.id))
     // Under a bound that reads them all, the newest of all.
