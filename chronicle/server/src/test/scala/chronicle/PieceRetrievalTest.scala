@@ -304,6 +304,11 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   }
   private def plant(s: PostgresStore): Archive = {
     s.share("b","a")
+    // What the planting spends, step by step: a statement of the transaction it runs in is ended after the
+    // fixtures' statement timeout (Fixtures.databaseLimits), and a run's log says how far each was from it.
+    val began=System.nanoTime()
+    val spent=scala.collection.mutable.ListBuffer.empty[(String,Long)]
+    def timed[A](step: String)(work: => A): A = { val from=System.nanoTime(); try work finally spent+=step -> (System.nanoTime()-from)/1000000 }
     s.db.transaction { c =>
       val base=Fixtures.snapshot()
       val metadata=Wire.encode(Metadata.codecJson,base.metadata.copy(tags=Nil)).noSpaces
@@ -315,29 +320,30 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       // groups, sessions and places (SemanticLegCorpusTest.plant), with a gap of 0.11 rad after `hidden`, more than
       // a stored form rounds a vector by; the extra rows inside 0.0002 rad.
       val gap=2000
-      Sql.exec(c,s"""CREATE TEMP TABLE piece_plan ON COMMIT DROP AS SELECT g,n,o,place,owner,project,md5('piece-plan-source-'||g||'-'||n)::uuid AS sid,md5('piece-plan-generation-'||g||'-'||n)::uuid AS gid,
+      timed("the plan")(Sql.exec(c,s"""CREATE TEMP TABLE piece_plan ON COMMIT DROP AS SELECT g,n,o,place,owner,project,md5('piece-plan-source-'||g||'-'||n)::uuid AS sid,md5('piece-plan-generation-'||g||'-'||n)::uuid AS gid,
           md5('piece-plan-chunk-'||place)::uuid AS cid,${1.3/math.sqrt(total.toDouble+gap)}*sqrt(place+CASE WHEN g=$hiddenGroup THEN 0 ELSE $gap END) AS theta,false AS extra,$wordsOf AS words
-        FROM (SELECT g,n,o,owner,project,row_number() OVER(ORDER BY g,n,o) AS place FROM (VALUES $listed) grp(g,owner,project,sessions,pieces) CROSS JOIN LATERAL generate_series(0,sessions-1) n CROSS JOIN LATERAL generate_series(0,pieces-1) o) placed""")
-      Sql.exec(c,s"""INSERT INTO piece_plan SELECT -1-k,k,o,-1-k*$extraRows-o,'a','main',CASE k WHEN 0 THEN md5('piece-plan-source-1-0')::uuid WHEN 1 THEN md5('piece-plan-source-1-1')::uuid ELSE md5('piece-plan-source-extra-'||k)::uuid END,
+        FROM (SELECT g,n,o,owner,project,row_number() OVER(ORDER BY g,n,o) AS place FROM (VALUES $listed) grp(g,owner,project,sessions,pieces) CROSS JOIN LATERAL generate_series(0,sessions-1) n CROSS JOIN LATERAL generate_series(0,pieces-1) o) placed"""))
+      timed("the extra rows")(Sql.exec(c,s"""INSERT INTO piece_plan SELECT -1-k,k,o,-1-k*$extraRows-o,'a','main',CASE k WHEN 0 THEN md5('piece-plan-source-1-0')::uuid WHEN 1 THEN md5('piece-plan-source-1-1')::uuid ELSE md5('piece-plan-source-extra-'||k)::uuid END,
           md5('piece-plan-generation-extra-'||k)::uuid,md5('piece-plan-chunk-extra-'||k||'-'||o)::uuid,0.00001*(k*$extraRows+o+1),true,'needle half tenth trio quad amber lantern bare extra'||k||'x'||o
-        FROM generate_series(0,${extraKinds-1}) k CROSS JOIN generate_series(0,${extraRows-1}) o""")
-      Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT DISTINCT sid,owner,'piece-plan-'||g||'-'||n,1,CASE WHEN g=-3 THEN NULL ELSE gid END,g=-4 FROM piece_plan WHERE NOT extra OR g IN (-3,-4)")
-      Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT DISTINCT sid,1,'{}'::jsonb FROM piece_plan WHERE NOT extra OR g IN (-3,-4)")
-      Sql.exec(c,"""INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,message_count)
-        SELECT DISTINCT sid,1,jsonb_set(jsonb_set(?::jsonb,'{title}',to_jsonb('plan '||g||' '||n)),'{project}',to_jsonb(project)),?::jsonb,'Quiescent',false,1 FROM piece_plan WHERE NOT extra OR g IN (-3,-4)""",metadata,source)
-      Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,retired) SELECT DISTINCT gid,sid,1,?,'ContextAwareProblems',g=-2 FROM piece_plan",s.config.profile)
-      Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
-        SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text',words),''::tsvector,ARRAY[cos(theta),sin(theta)*cos(place*2.399),sin(theta)*sin(place*2.399)]::vector,o FROM piece_plan ORDER BY place""",chunk)
-      Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM piece_plan f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation ORDER BY f.place")
-      PostgresAdapter.settled(c,s.config)
+        FROM generate_series(0,${extraKinds-1}) k CROSS JOIN generate_series(0,${extraRows-1}) o"""))
+      timed("the sources")(Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT DISTINCT sid,owner,'piece-plan-'||g||'-'||n,1,CASE WHEN g=-3 THEN NULL ELSE gid END,g=-4 FROM piece_plan WHERE NOT extra OR g IN (-3,-4)"))
+      timed("the revisions")(Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT DISTINCT sid,1,'{}'::jsonb FROM piece_plan WHERE NOT extra OR g IN (-3,-4)"))
+      timed("the revisions' info")(Sql.exec(c,"""INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,message_count)
+        SELECT DISTINCT sid,1,jsonb_set(jsonb_set(?::jsonb,'{title}',to_jsonb('plan '||g||' '||n)),'{project}',to_jsonb(project)),?::jsonb,'Quiescent',false,1 FROM piece_plan WHERE NOT extra OR g IN (-3,-4)""",metadata,source))
+      timed("the generations")(Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,retired) SELECT DISTINCT gid,sid,1,?,'ContextAwareProblems',g=-2 FROM piece_plan",s.config.profile))
+      timed("the chunks")(Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+        SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text',words),''::tsvector,ARRAY[cos(theta),sin(theta)*cos(place*2.399),sin(theta)*sin(place*2.399)]::vector,o FROM piece_plan ORDER BY place""",chunk))
+      timed("the search rows and their lists")(Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM piece_plan f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation ORDER BY f.place"))
+      timed("the form's vectors (4 statements)")(PostgresAdapter.settled(c,s.config))
     }
     // As ArchiveOneTermTest's fixture ends since unit U11F: no entry of the word index stays pending, and the
     // planner's estimates are of these rows.
-    s.db.transaction { c =>
+    timed("the word index's pending list")(s.db.transaction { c =>
       Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1))
       assertEquals(Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)),Some(0L),"the word index's pending list was flushed and is not empty")
-    }
-    s.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    })
+    timed("the statistics")(s.db.transaction(c => Sql.exec(c,"ANALYZE")))
+    println(s"PIECE RETRIEVAL FIXTURE the archive, form $form: planted in ${(System.nanoTime()-began)/1000000} ms: ${spent.map((step,millis) => s"$step $millis").mkString(", ")}")
     def sessions(group: Int): List[UUID] = s.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_sources WHERE source_key LIKE ? ORDER BY id",s"piece-plan-$group-%")(uuid(_,1)))
     val made=Archive(sessions(hiddenGroup),sessions(1),sessions(twinGroup),sessions(narrowGroup),sessions(rareGroup),sessions(-3)++sessions(-4),
       s.db.transaction(c => Sql.rows(c,"SELECT md5('piece-plan-source-1-'||n)::uuid FROM generate_series(0,1) n")(uuid(_,1))))
@@ -574,6 +580,15 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(leg("trio"),(byWords,trio,trio,3),s"$label, $way: at the bound")
         assertEquals(leg("quad"),(byWords,Set.empty[UUID],Set.empty[UUID],4),s"$label, $way: above the bound")
       }
+    },
+    "specified: OR.R8 (round 1): with the largest bound a ranking admits, which no text passes, the word leg's candidates are its own: the best 1,000 of the admitted pieces whose list satisfies the query, in each form" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s,bounded(Int.MaxValue))
+      for((label,filter,way,memory) <- List(("no filter",none,VectorWay.Index,roomy),("rare",project("rare"),VectorWay.Sessions,roomy),("rare, 4 MB",project("rare"),VectorWay.Sessions,tight))) {
+        val truth=matching(s,"a",filter,"needle")
+        val rows=relations(s,module.candidates(admission(s,"a",filter),hybrid("needle"),form,way),memory,"matched","lexical")
+        assertEquals((rows("matched").size,rows("lexical").toSet),(truth.size,truth.take(window).toSet),label)
+      }
+      assert(matching(s,"a",none,"needle").size>LexicalRanking.production.hybridPieces,"more pieces match than the product's bound")
     },
     "specified: OR.R9, OR.R11: on one state the word index form and the read through both indexes give the same rows of matched and of lexical, for a word, a negated word beside one, a phrase and a text without an indexable part, under a filter and under a scope; a statement executes the word index form's branch alone where at least half of the published sessions are admitted, where the text has no indexable part or where work_mem is under 64 MB, with the lists read through the word index alone under a hashed membership and the limit, and reached never executed; the other branch alone otherwise, the two indexes intersected inside the fence, the join with admitted a full hash or merge join and the lists read by key; planned with values and generic" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
