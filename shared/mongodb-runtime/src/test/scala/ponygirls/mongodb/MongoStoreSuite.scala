@@ -168,6 +168,17 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(ns(db.rows("t")), Vector("a" -> 1))
   }
 
+  database.test("what a unit's stores declare adds up, and a declaration beyond the store's bound of a unit fails the unit unit-too-large; nothing of it exists") { db =>
+    val store = db.store(ServerSuite.Limits.copy(unitDocuments = 3, unitIndexEntries = 10)); store.direct.prepare()
+    store.write { unit => unit.admit(2, 4); unit.in("t").insert(row("a", 1)); unit.admit(1, 6); unit.in("t").insert(row("b", 1)) }
+    assertEquals(failureClass(store.write { unit => unit.admit(2, 4); unit.in("t").insert(row("c", 1)); unit.admit(2, 4) }), Some(StorageFailureClass.UnitTooLarge))
+    assertEquals(failureClass(store.write { unit => unit.admit(1, 4); unit.in("t").insert(row("d", 1)); unit.admit(1, 7) }), Some(StorageFailureClass.UnitTooLarge))
+    // Every unit counts from nothing.
+    store.write { unit => unit.admit(3, 10); unit.in("t").insert(row("e", 1)) }
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1, "b" -> 1, "e" -> 1))
+    assertEquals((MongoLimits.production.unitDocuments, MongoLimits.production.unitIndexEntries), (25000, 100000))
+  }
+
   database.test("a document of DocumentBytes is stored by a unit; one byte more fails the unit unit-too-large, and nothing of the unit exists") { db =>
     val store = db.store()
     def sized(id: String, bytes: Int): org.bson.BsonDocument = {
