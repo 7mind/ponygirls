@@ -174,7 +174,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       val ofA = (0 until 40).map(_ => ingested(storage, "a")).toList
       (0 until 10).foreach(_ => ingested(storage, "b"))
       val ended = ofA.take(5).map(queued => jobOf(storage, queued.job))
-      storage.writing(JobDocs.superseded(_, ended))
+      storage.writing(JobDocs.superseded(_, ended, storage.limits.jobs.checkpoints))
       def one(what: String)(work: => Any): Statement = log.during { work; () } match {
         case Vector(statement) => println(s"chronicle-mongodb cost: $what: $statement"); statement
         case other => fail(s"$what: one statement, not $other")
