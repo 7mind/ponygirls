@@ -24,7 +24,7 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
   * (`catalog`; ContractStore.under), as a process that starts under another configuration executes that one's. Part
   * uploads are `uploads`' (MemoryUploads), over the same state and under the same lock: their commit is this
   * archive's head switch. */
-final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
+final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,val form: SpaceForm) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
   /** The profiles that this archive's process executes (above). */
   private var catalog: IndexProfileCatalog = built
   /** The embedding space that the configuration of this archive's process states: its profile's, which
@@ -556,6 +556,16 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   protected def searchConfig: Config = config.copy(embedding=EmbeddingBlock.Declared(config.embedding).access.identified(space))
   protected def searchCatalog: IndexProfileCatalog = catalog
   protected def registeredSpace(profile: String): Option[String] = registry._2.get(profile).map(_._1)
+  /** The stored form of the vectors of a registered space
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R24): every space of this archive has
+    * the archive's form, with the space's own dimensions. */
+  private def storedForm(space: String): StoredVector = form match {
+    case SpaceForm.Piece => StoredVector.Piece
+    case SpaceForm.Text => StoredVector.Text(space,ponygirls.retrieval.EmbeddingSpace.verified(space,registry._1(space)).dimensions)
+  }
+  protected def searchStored: StoredVector = storedForm(space.id)
+  /** ContractStore.textVectors: of the configured space. */
+  def textVectors: Set[(String,String)] = synchronized(publications.textVectors(space.id))
   protected def reading(reader: String): MemoryReading = {
     val heads=sources.values.filter(readable(_,reader)).toList.map { h =>
       val selected=target(h.owner)
@@ -577,9 +587,14 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     Check(jobs.get(c.jobId).exists(j => j.state==JobState.Running && j.claim.runId==c.runId),"test","stored publication fixture job missing")
     val h=sources.values.find(_.id==c.sessionId).getOrElse(throw DomainError("test","stored publication fixture source missing"))
     val generation=UUID.randomUUID(); val view=ContentView(c.revision,Some(generation))
-    publications.planted(generation,generations.collect { case (id,value) if value.sessionId==c.sessionId => id }.toSet,chunks,c.jobId,c.runId)
+    // In a space of the form `text` a chunk has its owner's vector of its text: the first that was stored for it.
+    val kept=storedForm(registry._2(c.profile)._1) match {
+      case StoredVector.Piece => chunks
+      case text: StoredVector.Text => chunks.map(indexed => indexed.copy(vector=publications.kept(text,c.owner,indexed.chunk.id,indexed.chunk.text,indexed.vector)))
+    }
+    publications.planted(generation,generations.collect { case (id,value) if value.sessionId==c.sessionId => id }.toSet,kept,c.jobId,c.runId)
     h.indexed=Some(c.revision); published(h.id)=(view,c.snapshot,c.profile)
-    generations(generation)=Publication(c.sessionId,view,Some(PassageFormat.ContextAwareProblems),chunks,None)
+    generations(generation)=Publication(c.sessionId,view,Some(PassageFormat.ContextAwareProblems),kept,None)
     val j=jobs(c.jobId); j.state=JobState.Complete; j.error=None; j.until=None; failedStages.remove(c.jobId); ()
   }
   def knownProfiles: Set[String] = synchronized(catalog.knownProfiles)
@@ -805,6 +820,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     def leased(claim: Claim): Boolean = jobs.get(claim.jobId).exists(j => j.claim==claim && DummyArchive.this.leased(j))
     def requirePolicy(claim: Claim): Unit = Check(catalog.resolve(claim.profile).policy==IndexPolicy.ContextAwareProblemsV1,"invalid","publication payload does not match profile policy")
     def dimensions: Int = space.dimensions
+    def stored(profile: String): StoredVector = storedForm(registry._2.getOrElse(profile,throw DomainError("internal","a publication under a profile that is not registered"))._1)
     def job(id: UUID): Option[MemoryPublications.Queued] = jobs.get(id).map(j => MemoryPublications.Queued(j.claim.sessionId,j.claim.profile,j.claim.revision,j.claim.runId,j.claim.revisionBinding.id,j.claim.snapshot.digest))
     def published(session: UUID): Option[MemoryPublications.Published] = for { (view,_,profile) <- DummyArchive.this.published.get(session); id <- view.generationId; stored <- generations.get(id) }
       yield MemoryPublications.Published(id,view.revision,profile,retired(id),stored.format.contains(PassageFormat.ContextAwareProblems))
@@ -1043,14 +1059,14 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   private def step(work: => Unit): cats.effect.IO[Unit] = cats.effect.IO(synchronized(work))
   def pruneCandidates: cats.effect.IO[Unit] = step(())
   /** The stored content of purged sources goes; the tombstone stays (`removed`). */
-  def deletePurged: cats.effect.IO[Unit] = step(purgedContent.clear())
+  def deletePurged: cats.effect.IO[Unit] = step { publications.erase(); purgedContent.clear() }
   /** Part uploads (MemoryUploads.sweep): ended leases recorded, what ended attempts received removed, old ended
     * attempts forgotten. */
   def sweepUploads: cats.effect.IO[Unit] = step(memoryUploads.sweep())
   def tune: cats.effect.IO[Unit] = step(())
   def sweepStaged: cats.effect.IO[Unit] = step(publications.sweep())
   /** Every source's retirements, completed, and the embedding parts of every ended run (StorageMaintenance.retire). */
-  def retire: cats.effect.IO[Unit] = step { sources.values.foreach(h => retireSource(h.id)); removeEndedParts(None) }
+  def retire: cats.effect.IO[Unit] = step { sources.values.foreach(h => retireSource(h.id)); publications.erase(); removeEndedParts(None) }
 
   // ArchiveLifecycle. The first phase of PostgresLifecycle.start, statement for statement where a port can tell; the
   // later phases are PostgreSQL's own. The users, the sessions, the configured tokens and the imperative accounts are
@@ -1345,4 +1361,6 @@ abstract class ArchiveContract(adapter: StoreAdapter) extends munit.FunSuite {
 }
 final class ArchiveDummyTest extends ArchiveContract(MemoryAdapter)
 final class ArchivePostgresTest extends ArchiveContract(PostgresAdapter)
+/** The same cases on a space of the form `text` (SV.R26: the purge's legs), on PostgreSQL. */
+final class ArchivePostgresPieceTest extends ArchiveContract(new PostgresFormAdapter(SpaceForm.Piece))
 final class ArchiveClickHouseTest extends ArchiveContract(chronicle.storage.clickhouse.ClickHouseAdapter)

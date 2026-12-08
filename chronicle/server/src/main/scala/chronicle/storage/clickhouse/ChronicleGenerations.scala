@@ -133,7 +133,7 @@ private[clickhouse] object Generations {
     val embedded = ordinals(view, held, from, until, "r.embedding AS embedding", None, Some(vectors))(_.decimals("embedding")).toMap
     pieces.map { case (ordinal, (chunk, (passage, position))) =>
       val span = chunk.spans match { case List(value) => value; case _ => throw DomainError("internal", "a stored piece without its one source span") }
-      ProblemRows.Piece(passage, Math.toIntExact(ordinal), chunk, embedded.getOrElse(ordinal, missing).map(_.toDouble), ProblemPassages.SourceSpan(span.messageId, position, span.start, span.end))
+      ProblemRows.Piece(passage, Math.toIntExact(ordinal), chunk, ProblemRows.Embedded.Rewritten(chunk.id, Some(embedded.getOrElse(ordinal, missing).map(_.toDouble))), ProblemPassages.SourceSpan(span.messageId, position, span.start, span.end))
     }
   }
 
@@ -172,5 +172,6 @@ private[clickhouse] object Generations {
     StagedRow(piece.ordinal.toLong, List(text(encoded.noSpaces), text(words(piece.chunk)),
       text(chronicle.ReadBudget.bytes(Json.obj("value" -> encoded)).toString), text(s"${piece.passageOrdinal} ${piece.source.messagePosition}")))
   }
-  def vectorRow(piece: ProblemRows.Piece): StagedRow = StagedRow(piece.ordinal.toLong, List(StagedValue.Vector(piece.vector.iterator.map(_.toFloat).toVector)))
+  def vectorRow(piece: ProblemRows.Piece): StagedRow =
+    StagedRow(piece.ordinal.toLong, List(StagedValue.Vector(piece.vector.getOrElse(throw DomainError("internal", "a piece without its vector")).iterator.map(_.toFloat).toVector)))
 }

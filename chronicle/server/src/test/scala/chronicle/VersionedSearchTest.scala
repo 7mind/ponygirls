@@ -9,7 +9,12 @@ import java.net.http.{HttpClient,WebSocket}
 import java.util.UUID
 import java.util.concurrent.{LinkedBlockingQueue,TimeUnit,CompletionStage,CompletableFuture}
 
-class VersionedSearchTest extends munit.FunSuite {
+/** The case of the sole API over a corpus written by SQL, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class VersionedSearchCases(form: SpaceForm) extends munit.FunSuite {
+  /** The database on which the suite planted its form, for its end. */
+  private var formedOn=Option.empty[(Database,Config)]
+  override def afterAll(): Unit = try formedOn.foreach((db,config) => PostgresAdapter.unformed(db,config,form)) finally super.afterAll()
   private val corpusSize=1205
   private val pageSize=100
   private val timeoutSeconds=10
@@ -22,12 +27,16 @@ class VersionedSearchTest extends munit.FunSuite {
       Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE")
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
+    }
+    PostgresAdapter.formed(db,config,form); formedOn=Some((db,config))
+    db.transaction { c =>
       Sql.exec(c,s"CREATE TEMP TABLE fixture AS SELECT i,md5('vsource'||i)::uuid AS sid,md5('vgeneration'||i)::uuid AS gid,md5('vchunk'||i)::uuid AS cid FROM generate_series(1,$corpusSize)i")
       Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published) SELECT sid,'a',i::text,1,gid FROM fixture")
       Sql.exec(c,"INSERT INTO ch_revisions SELECT sid,1,?::jsonb FROM fixture",snapshot)
       Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format) SELECT gid,sid,1,?,'ContextAwareProblems' FROM fixture",config.profile)
       Sql.exec(c,"INSERT INTO ch_chunks SELECT cid,gid,?::jsonb || jsonb_build_object('id',cid,'sessionId',sid),to_tsvector('english','archive'),'[1,0,0]'::vector,0 FROM fixture",chunk)
       Sql.exec(c,"INSERT INTO ch_search_chunks SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation")
+      PostgresAdapter.settled(c,config)
       Sql.exec(c,"INSERT INTO ch_jobs(id,session_id,revision,profile,state) SELECT md5('vjob'||i)::uuid,sid,1,?,'Running' FROM fixture WHERE i=1",config.profile)
       Sql.exec(c,"ANALYZE")
     }
@@ -155,3 +164,5 @@ class VersionedSearchTest extends munit.FunSuite {
     }}.unsafeRunSync()
   }
 }
+class VersionedSearchTest extends VersionedSearchCases(SpaceForm.Text)
+class VersionedSearchPieceTest extends VersionedSearchCases(SpaceForm.Piece)

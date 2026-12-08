@@ -31,7 +31,7 @@ private[clickhouse] final class SyntheticRows(claim: Claim, passages: Int, each:
     write(step, Vector.tabulate(each) { index =>
       val ordinal = step * each + index
       ProblemRows.Piece(step, ordinal, Chunk(id(2, ordinal), claim.sessionId, f"piece $ordinal%08d " + "x" * (text - 15), "synthetic summary", List("synthetic", s"tag-${step % 7}"),
-        List(Span(s"m$step", index * text, (index + 1) * text)), 0.0), Vector.tabulate(dimensions)(dimension => ((ordinal * 31 + dimension) % 997) / 997.0), span(step))
+        List(Span(s"m$step", index * text, (index + 1) * text)), 0.0), ProblemRows.Embedded.Accepted(Vector.tabulate(dimensions)(dimension => ((ordinal * 31 + dimension) % 997) / 997.0)), span(step))
     })
   }
 }

@@ -292,8 +292,10 @@ abstract class PassageWorkerContract(adapter: StoreAdapter) extends munit.FunSui
   }}
 }
 class DummyPassageWorkerTest extends PassageWorkerContract(MemoryAdapter)
-class PostgresPassageWorkerTest extends PassageWorkerContract(PostgresAdapter) {
-  private def withDatabase(f: (Config,IndexProfileCatalog,Database) => Unit): Unit = PostgresAdapter.database(suiteConfig())(store => f(store.config,store.catalog,store.db))
+/** The PostgreSQL leg of the passage worker's contract, with the cases of PostgreSQL alone, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class PostgresPassageWorkerCases(form: SpaceForm) extends PassageWorkerContract(new PostgresFormAdapter(form)) {
+  private def withDatabase(f: (Config,IndexProfileCatalog,Database) => Unit): Unit = PostgresAdapter.database(suiteConfig(),form)(store => f(store.config,store.catalog,store.db))
   test("R-g part 1: an HTTP answer with points at fragments' scalar counts completes in one attempt and stores and publishes what a canonical answer does") { withDatabase { (config,catalog,db) =>
     val archive=new PostgresArchive(db,config)
     // Problems A, B, A in three one-fragment messages; an alias provider writes each fragment end at its scalar count.
@@ -327,3 +329,5 @@ class PostgresPassageWorkerTest extends PassageWorkerContract(PostgresAdapter) {
     assertEquals(canonical.map(_.takeWhile(_!='|')),"checkpoint" :: List("passage","chunk","search").flatMap(List.fill(3)(_)))
   }}
 }
+class PostgresPassageWorkerTest extends PostgresPassageWorkerCases(SpaceForm.Text)
+class PostgresPassageWorkerPieceTest extends PostgresPassageWorkerCases(SpaceForm.Piece)

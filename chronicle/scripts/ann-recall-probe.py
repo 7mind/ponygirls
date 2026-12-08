@@ -3,9 +3,23 @@
 exact scan of the same visible rows, for one reader, in one READ ONLY REPEATABLE READ transaction. See
 ann-recall-probe.md (what it measures, how to run it before and after a deployment, the comparison rule).
 
-  ann-recall-probe.py measure --reader USER [--queries 200] [--seed 20261122] --out BASELINE.json ...
-  ann-recall-probe.py measure --reader USER --queries-from BASELINE.json --out AFTER.json ...
+  ann-recall-probe.py measure --reader USER --work-mem MEMORY [--queries 200] [--seed 20261122] --out BASELINE.json ...
+  ann-recall-probe.py measure --reader USER --work-mem MEMORY --queries-from BASELINE.json --out AFTER.json ...
   ann-recall-probe.py compare BASELINE.json AFTER.json
+
+--work-mem is the work_mem of the service's role on the database that is probed. It has no default: the probe sets it
+for its own session, where it sizes the scan's memory, so it decides which regime of the leg is measured.
+
+The probe is of an embedding space whose vectors are stored in the form `piece`
+(docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R27 and A19). Its statements read a piece's vector in
+the piece's search row (`ch_search_chunks.embedding`: the sampled query vectors, the leg, the exact scan) and name the
+vector index over the search rows (`ch_search_hnsw_d<d>`). A piece of a space of the form `text` has no vector in its
+search row, and that space has an index of its own. Where the reader's target space is of the form `text` the probe
+measures nothing: without --dimensions its lookup of the space's dimensions finds no row and it ends there with a
+Python error ("IndexError: list index out of range", exit status 1), rolled back, with no file written; with
+--dimensions a baseline run finds no visible row to sample and is ABORTED ("only 0 visible rows for <reader>", exit
+status 2). Observed once, on 2026-12-07, against a cluster of the ANN budget check of the form `text` (300,100 search
+rows, none with a vector in the row). No probe of the leg of a `text` space is built.
 
 The connection is libpq's: PGHOST, PGPORT, PGDATABASE, PGUSER and a password file or service (`--dsn` instead); the probe
 never reads or prints credentials. It writes nothing to the database and makes no model call: its query vectors are
@@ -484,7 +498,10 @@ def main():
     m.add_argument('--schema', choices=('auto', 'pre-l5', 'l5'), default='auto', help='auto: l5 when ch_lineage_segments exists')
     m.add_argument('--space', help='the configured embedding space id (default: the reader\'s owner target\'s)')
     m.add_argument('--dimensions', type=int, help='the configured dimensions (default: of the space\'s rows)')
-    m.add_argument('--work-mem', default='4MB', help='the service role\'s work_mem (production: 4MB)')
+    m.add_argument('--work-mem', required=True,
+                   help='the work_mem of the service\'s role on the database that is probed, set for the probe\'s own session (no default). The team '
+                        'deployment\'s role: 64MB, by its chart and the operations text, since 2026-11-26. The default of the repository\'s PostgreSQL '
+                        'module, and what the role had when the probe was written: 4MB')
     m.add_argument('--max-seconds', type=float, default=900, help='time budget of the whole transaction')
     m.add_argument('--statement-seconds', type=float, default=300)
     m.add_argument('--lock-seconds', type=float, default=5)

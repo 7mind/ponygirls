@@ -24,8 +24,13 @@ import scala.concurrent.duration.*
   * short text.
   *
   * Through `Application`, with a browser session: the embedding requests and the search's budgets are the product's.
-  * PostgreSQL only: the rows a page is charged for are the backend's ([[ArchiveIndex.sourceSearch]]). */
-final class ArchiveSentenceSearchTest extends munit.FunSuite {
+  * PostgreSQL only: the rows a page is charged for are the backend's ([[ArchiveIndex.sourceSearch]]).
+  *
+  * The cases run once for each stored form of the configured embedding space
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26 as its section 17 amends it, A21): the form
+  * `text`, in which a start of this tree registers a space, and the form `piece`, on which the unit of these cases
+  * was built and is deployed. */
+abstract class ArchiveSentenceSearchCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=5.minutes
   private val sentence="which sessions worked on code quality reviews through lenses and subagents"
   /** The tags of the eleven sessions with the largest page rows of production. */
@@ -52,7 +57,7 @@ final class ArchiveSentenceSearchTest extends munit.FunSuite {
   /** The place of `sessions` in the first passage, the first item of the sentence that the word match asks for. */
   private val sessionsAt=holdingAt+holding.indexOf("sessions")
 
-  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(run)
   /** The generated tags of a session, each of 13 characters: in the port's order they are in the order of their numbers. */
   private def generated(count: Int): List[String] = List.tabulate(count)(number => f"topic-$number%07d")
   private final case class Stored(id: UUID,view: ContentView,tags: List[String])
@@ -169,3 +174,5 @@ final class ArchiveSentenceSearchTest extends munit.FunSuite {
     }
   }}
 }
+class ArchiveSentenceSearchTest extends ArchiveSentenceSearchCases(SpaceForm.Text)
+class ArchiveSentenceSearchPieceTest extends ArchiveSentenceSearchCases(SpaceForm.Piece)

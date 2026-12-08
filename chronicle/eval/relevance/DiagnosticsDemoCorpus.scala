@@ -14,6 +14,16 @@ import java.util.UUID
   * sessions through the archive's own publication (`publishProblems`), so that every stored row is one this tree
   * writes. No model is called: the pieces' texts and vectors are the ones below.
   *
+  * The space of the corpus is of the stored form `piece` (`ch_embedding_spaces.vector_form`, migration 044). A start
+  * of this tree registers the space of an empty database in the form `text`, of which the diagnostics and their
+  * demonstration are not: they read and plant vectors of search rows, which a space of that form does not have
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, section 17, A22). So before anything is published
+  * the program takes out what its start registered (the space's row, its profiles and its two tables, all empty),
+  * writes the row by the statement of the release before the forms, which names no form (`IndexProfiles.register` at
+  * 1936d9ca7), so that it is as migration 044 leaves a space that was registered before it, and starts the database
+  * again: that start finds the space registered, registers its profiles and builds the vector index over the search
+  * rows. It is what the suites' adapter does for a store of the form `piece` (`PostgresAdapter.planted`).
+  *
   * What the corpus is made to hold:
   *  - a piece with a plain word that one query has (`copper`), and a second one with the word twice;
   *  - a piece with a term that the word lists cut at its inner punctuation (`flake.lock`);
@@ -75,7 +85,7 @@ object DiagnosticsDemoCorpus {
       }
       def pieces(from: Int, read: ProblemRows.Stored)(write: (Int, Vector[ProblemRows.Piece]) => Unit): Unit =
         if(from == 0) write(0, chunks.zip(spans).zip(texts).zipWithIndex.map { case (((chunk, span), (_, _, angle)), ordinal) =>
-          ProblemRows.Piece(ordinal, ordinal, chunk, vector(angle), span)
+          ProblemRows.Piece(ordinal, ordinal, chunk, ProblemRows.Embedded.Accepted(vector(angle)), span)
         }.toVector)
     }
   }
@@ -102,6 +112,19 @@ object DiagnosticsDemoCorpus {
       }
       Check(relations == 0, "demo-input", "the database already holds relations: an empty one of the caller's own is required; nothing was started or written")
       db.initialize()
+      // The space in the form `piece` (the head of this file), in the place of the row that the start registered.
+      val space = EmbeddingSpaceDescriptor.from(config.embedding)
+      db.transaction { c =>
+        StoredVector.of(c, space.id).collect { case text: StoredVector.Text =>
+          Sql.exec(c, s"DROP TABLE ${text.pieces}")
+          Sql.exec(c, s"DROP TABLE ${text.vectors}")
+          Sql.exec(c, "DELETE FROM ch_index_profiles WHERE embedding_space=?", space.id)
+          Sql.exec(c, "DELETE FROM ch_embedding_spaces WHERE id=?", space.id)
+          Sql.exec(c, "INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(?,?::jsonb)", space.id, space.json.noSpaces)
+        }
+      }
+      db.initialize()
+      Check(db.transaction(c => StoredVector.of(c, space.id)).contains(StoredVector.Piece), "demo-corpus", "the corpus's embedding space is not of the stored form piece")
       val archive = new PostgresArchive(db, config)
       val sessions = documents.map(document => document -> archive.ingest(owner, snapshot(document)))
       // Chunk ids fall as (session id, ordinal) rises.

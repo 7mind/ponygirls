@@ -20,7 +20,9 @@ import ProblemPassages.{Decision,Part,Point}
   * finds of a staged generation (the search slice's), an earlier release's rows made by SQL, the maintenance pass, a lease
   * ended by a trigger inside the switch's transaction, a batch that waits for a row lock, stored vectors, and the
   * down-script through psql. */
-final class StagedGenerationTest extends munit.FunSuite {
+/** The cases of a staged generation, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class StagedGenerationCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=2.minutes
   private def database(f: (Config,Database,PostgresArchive) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
@@ -32,7 +34,8 @@ final class StagedGenerationTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
-    try f(config,db,new PostgresArchive(db,config)) finally db.close()
+    PostgresAdapter.formed(db,config,form)
+    try f(config,db,new PostgresArchive(db,config)) finally { try PostgresAdapter.unformed(db,config,form) finally db.close() }
   }
   private def request(text: String,source: Option[SourceIdentity]=None,revision: Int=0): IngestRequest = {
     val raw=Json.obj("id"->Json.fromString("m0"),"text"->Json.fromString(text)).noSpaces+"\n"
@@ -277,8 +280,24 @@ final class StagedGenerationTest extends munit.FunSuite {
       val accepted=returned.toList.flatten.map(_.mkString("[",",","]"))
       def stored(table: String): List[String] = Sql.rows(c,s"SELECT t.embedding::text FROM $table t JOIN ch_chunks ch ON ch.id=t.id WHERE ch.generation=? ORDER BY ch.ordinal",generation)(_.getString(1))
       assertEquals(stored("ch_chunks").size,pieces); assertEquals(stored("ch_search_chunks").size,pieces)
-      val expected=accepted.map(v => Sql.one(c,"SELECT ?::vector::text",v)(_.getString(1)).get)
-      assertEquals(stored("ch_chunks"),expected,"chunk vectors"); assertEquals(stored("ch_search_chunks"),expected,"search row vectors")
+      form match {
+        case SpaceForm.Piece =>
+          val expected=accepted.map(v => Sql.one(c,"SELECT ?::vector::text",v)(_.getString(1)).get)
+          assertEquals(stored("ch_chunks"),expected,"chunk vectors"); assertEquals(stored("ch_search_chunks"),expected,"search row vectors")
+        case SpaceForm.Text =>
+          // In a space of the form `text` the opposite holds, by SV.R6 and SV.R9: the fixture's pieces are of one text of
+          // one owner, which has one vector, the first that was stored for it. The run that staged the generation
+          // stored it (its first vector of the ring), and the vectors accepted again under the new grouping are stored
+          // nowhere: the first insertion of a key keeps its vector. No row of a chunk or of a search row holds one.
+          assertEquals((stored("ch_chunks").distinct,stored("ch_search_chunks").distinct),(List(null),List(null)),"no row holds a vector")
+          // A stored vector is its unit vector, by the store's conversion (the specification's section 17, A14); the
+          // text of one is as the stored type prints it.
+          val space=StoredVector.Text(EmbeddingSpaceDescriptor.from(config.embedding).id,config.embedding.dimensions)
+          def kept(vector: List[Double]): Option[String] = Sql.one(c,s"SELECT ?::${space.parameter}::text",space.unit(vector).mkString("[",",","]"))(_.getString(1))
+          val first=kept(List(1.0,0.3*math.sin(0.37+1),0.3*math.sin(0.37+2)))
+          assertEquals(PostgresAdapter.vectors(c,config,generation),List.fill(pieces)(first),"every piece's reference names the first vector of the owner's text")
+          assert(!returned.toList.flatten.map(kept).contains(first),"none of the vectors accepted again is that vector")
+      }
     }
   }}
 
@@ -400,3 +419,5 @@ final class StagedGenerationTest extends munit.FunSuite {
     } finally db.initialize()
   }}
 }
+class StagedGenerationTest extends StagedGenerationCases(SpaceForm.Text)
+class StagedGenerationPieceTest extends StagedGenerationCases(SpaceForm.Piece)

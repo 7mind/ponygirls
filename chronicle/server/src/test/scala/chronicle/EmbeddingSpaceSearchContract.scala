@@ -291,5 +291,33 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
       assertEquals((refused.code,refused.detail),("unauthorized","owner disabled"),reader)
     }
   }}
+
+  test("N1 of the stored vectors, SV.R14: with equal dimensions in both spaces, a waiting session's piece of a text that an embedded session of the same owner also has, published nearer to the query, is returned, ranked and counted by no semantic leg, and the embedded session's piece is ranked by the vector that it has in the configured space") { store { s =>
+    val next=space(s.config,"space-2")
+    assertEquals(next.embedding.dimensions,s.config.embedding.dimensions)
+    def same(): UUID = s.archive.ingest("a",request(List(message("m0",0,s"one text about the $word in two sessions")))).sessionId
+    val (embedded,waiting)=(same(),same())
+    // Under the first space the session that will wait has the nearer vector, and the other one the farther.
+    claimed(s,"a").foreach(taken => publish(s,taken,if(taken.sessionId==waiting) near else far))
+    val changed=s.under(next)
+    claimed(changed,"a").foreach(taken => if(taken.sessionId==embedded) publish(changed,taken,far) else changed.archive.fail(taken,unmatched,IndexingStage.Annotation))
+    assertEquals((job(changed,embedded).state,job(changed,waiting).state),(JobState.Complete,JobState.Failed))
+    routes(changed).foreach { route =>
+      assertEquals(answered(route.ask("a",List(embedded,waiting))),Right(if(route.reach==Reach.Worded) Set(embedded,waiting) else Set(embedded)),route.name)
+    }
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+      List(SessionScope.none,SessionScope(List(embedded,waiting),Nil)).foreach { scope =>
+        val found=changed.search.search("a",asking(mode),scope,Some(near),ReadBudget.unrestricted)
+        assertEquals((found.hits.map(_.session.id),found.total,found.countScope),(List(embedded),1,SearchCountScope.CandidateWindow),s"$mode $scope")
+      }
+    }
+    // Its score is that of the vector published under the configured space, 0.6 from the query, not of the nearer
+    // one that the same text has in the other space (a 2-byte float holds 0.6 and 0.8 within a thousandth).
+    val score=changed.search.search("a",asking(SearchMode.Semantic),Some(near)).hits.head.score
+    assert(math.abs(score-0.6)<1e-3,score.toString)
+  }}
 }
 final class EmbeddingSpaceSearchDummyTest extends EmbeddingSpaceSearchContract(MemoryAdapter)
+/** The contract on stores whose spaces are of the form `text`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R14, SV.R24, SV.R26). */
+final class EmbeddingSpaceSearchDummyPieceTest extends EmbeddingSpaceSearchContract(new MemoryFormAdapter(SpaceForm.Piece))

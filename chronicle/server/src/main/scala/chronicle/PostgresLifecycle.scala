@@ -71,7 +71,20 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountSql,ImperativeAccoun
   * not move: of another policy or descriptor, or on a profile that is not registered. `told` also receives, after the lines of the decision, one line for the
   * latest record of a retargeting that the database holds (ch_embedding_space_changes, migration 040), whether this
   * start retargeted or an earlier one did, and none on a database without a record: so the line of a start that
-  * retargeted and then failed in a later phase is told by the next start that succeeds. */
+  * retargeted and then failed in a later phase is told by the next start that succeeds.
+  *
+  * The first phase also acts by the form of the configured embedding space's stored vectors ([[StoredVector]];
+  * docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21 as its section 17 amends it). It reads
+  * the form once it has the start lock, before its first migration ([[configuredForm]]): the form of the space's row,
+  * or the one in which this start will register a space that has none. For a space of the form `piece` everything is
+  * as before: the gate of the vector index over the search rows and that index. For one of the form `text` the start
+  * asks for no index over the search rows and builds none; once the space is registered it makes the space's own two
+  * tables with their indexes and the trigger where the catalog has none of them and the space had no row
+  * before this start (the specification's amendment A15), finds them where it has all, and is
+  * refused in any other state ([[StoredVector.Text.establish]]). The space's row is read again after the
+  * registration: a start that finds another form there than it decided on fails, `internal`, and leaves nothing.
+  * Migration 044 makes what a space of either form needs of the schema; a database on which no space is of the form
+  * `text` is one that the release before this migration serves. */
 final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long,startupPlaceIndexBytes: Long) extends ArchiveLifecycle {
   def this(db: Database,config: Config,identity: EmbeddingResolution,told: String => Unit,startupCandidateIndexBytes: Long,startupWordRows: Int,startupWordHeads: Int,startupEmbeddingPartIndexBytes: Long,startupSearchIndexBytes: Long) =
     this(db,config,identity,told,startupCandidateIndexBytes,startupWordRows,startupWordHeads,startupEmbeddingPartIndexBytes,startupSearchIndexBytes,Database.startupPlaceIndexBytes)
@@ -109,32 +122,34 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     val remaining= !checked && Sql.one(c,s"SELECT 1 FROM ch_generations WHERE NOT retired AND (passage_format IS NULL OR passage_format NOT IN ${GenerationRows.formatsSql}) LIMIT 1")(_ => true).nonEmpty
     Check(!remaining,"migration-required","generations that are not retired remain in an old publication format; retire them with the legacy-retirement procedure before starting this release")
   }
-  /** The stored forms of the registered embedding spaces. A release later than this one records the form in which a
-    * space's vectors are stored in the space's row, in a column `vector_form` of ch_embedding_spaces that no release
-    * makes yet (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1). On a database where such a
-    * release has registered a space of a form that this release does not know, this release would, as that
-    * specification reads its code (SV.R23, read and not observed), answer semantic searches from the vectors of its
-    * own form alone, with no failure, and write vectors that nothing refers to. So a start refuses a database in
-    * which a space is registered whose row names a form outside [[StoredVector.forms]], whatever the name, or names
-    * none (a NULL, which the column as specified excludes and a release that this one knows nothing of may allow):
-    * it accepts exactly the forms that this release knows. Its text names what it found: the forms' names, which are
+  /** The stored forms of the registered embedding spaces. The form in which a space's vectors are stored is recorded
+    * in the space's row, in the column `vector_form` of ch_embedding_spaces, which migration 044 makes
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1), and a release serves a space only in a
+    * form that it knows: of another form it has neither the tables nor the statements. The release before that
+    * migration, on a database where a space of the form `text` is registered, would, as that specification reads
+    * its code (SV.R23, read and not observed), answer semantic searches from the vectors of its own form alone,
+    * with no failure, and write vectors that nothing refers to. So a start refuses a database in which a space is
+    * registered whose row names a form outside [[StoredVector.forms]], whatever the name, or names none (a NULL,
+    * which the column as the migration makes it excludes and a release that this one knows nothing of may allow):
+    * it accepts exactly the forms that this release knows, `piece` and `text`, and the gate stays for a form of a
+    * later release (the specification's section 17, A6). Its text names what it found: the forms' names, which are
     * the only values of the database in it and a release's own words, and fixed words for a row that names none.
     *
-    * Asked once, as the first statement after the start lock, before the first gate and the first migration: the
-    * start that it refuses has run no statement of a migration and has asked for no other table, and its
-    * transaction, rolled back, leaves nothing. First the catalogue is asked whether the table of the name has the
-    * column, in the schema where a start makes its relations and not along the search path, as [[indexAndSize]]
-    * looks: a table of the name in a later schema is another archive's. That reads the catalogue alone and takes no
-    * lock of the table. Without the column, as on every database on which no such release has started, nothing more
-    * is asked. With it, the forms are read from the table, as text whatever the column's type is and compared byte
-    * for byte whatever its collation is (`COLLATE "C"`: two names are one form only where they are the same bytes;
-    * `"C"` is PostgreSQL's own collation, named without its schema as every statement of this server names
-    * PostgreSQL's own objects, and a search path on which another schema's object of such a name comes before
-    * `pg_catalog` is not supported: docs/operations.md, "One archive per database"); the statement that names the
-    * column is sent only then, because one that names a missing column fails. That read takes the table's
-    * `ACCESS SHARE` lock, which the transaction keeps to its end: it waits only for a transaction that holds the
-    * table exclusively, and every start reads and writes the table in any case, where it registers its profiles
-    * (IndexProfiles.register). */
+    * Asked once, as the first statement after the start lock, before the first gate, the start's own read of the
+    * configured space's form ([[configuredForm]]) and the first migration: the start that it refuses has run no
+    * statement of a migration and has asked for no other table, and its transaction, rolled back, leaves nothing.
+    * First the catalogue is asked whether the table of the name has the column, in the schema where a start makes
+    * its relations and not along the search path, as [[indexAndSize]] looks: a table of the name in a later schema
+    * is another archive's. That reads the catalogue alone and takes no lock of the table. Without the column, as on
+    * a database that only releases before migration 044 have started on, nothing more is asked. With it, the forms
+    * are read from the table, as text whatever the column's type is and compared byte for byte whatever its
+    * collation is (`COLLATE "C"`: two names are one form only where they are the same bytes; `"C"` is PostgreSQL's
+    * own collation, named without its schema as every statement of this server names PostgreSQL's own objects, and
+    * a search path on which another schema's object of such a name comes before `pg_catalog` is not supported:
+    * docs/operations.md, "One archive per database"); the statement that names the column is sent only then,
+    * because one that names a missing column fails. That read takes the table's `ACCESS SHARE` lock, which the
+    * transaction keeps to its end: it waits only for a transaction that holds the table exclusively, and every
+    * start reads and writes the table in any case, where it registers its profiles (IndexProfiles.register). */
   private def requireKnownVectorForms(c: Connection): Unit = {
     val (table,column)=("ch_embedding_spaces","vector_form")
     val recorded=Sql.one(c,"SELECT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_class r ON r.oid=a.attrelid JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname=? AND n.nspname=current_schema() AND a.attname=?)",table,column)(_.getBoolean(1)).contains(true)
@@ -202,7 +217,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     Check(index!="invalid","migration-required",s"index ${Database.embeddingPartIndex} is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY ${Database.embeddingPartIndex}; ${Database.embeddingPartIndexBuild};")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_index_checkpoints has $bytes bytes, more than the $inlineBytes a start builds index ${Database.embeddingPartIndex} on; before starting this release, $psql ${Database.embeddingPartIndexBuild};")
   }
-  /** The vector index of the configured dimensions ([[StoredVector.index]]) is built inside the start's transaction
+  /** The vector index of the configured dimensions ([[StoredVector.Piece.index]]) is built inside the start's transaction
     * only over search rows of at most `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing
     * index, and an invalid one (an interrupted concurrent build) at any size, refuse the start with the operator's psql
     * commands (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R7). The build evaluates the
@@ -230,13 +245,28 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     *
     * The index is found by its name and its validity: a valid index of the name with another definition is not
     * detected. The name is the start's own, and the command of the refusal builds the definition a start builds
-    * ([[StoredVector.indexBuild]]). */
+    * ([[StoredVector.Piece.indexBuild]]). */
   private def requireSearchIndex(c: Connection,dimensions: Int,inlineBytes: Long): Unit = {
-    val name=StoredVector.index(dimensions); val build=StoredVector.indexBuild(dimensions)
+    val name=StoredVector.Piece.index(dimensions); val build=StoredVector.Piece.indexBuild(dimensions)
     val (index,bytes)=indexAndSize(c,name,"ch_search_chunks","pg_table_size")
     val psql="in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0;"
     Check(index!="invalid","migration-required",s"index $name is invalid (an interrupted concurrent build); before starting this release, $psql DROP INDEX CONCURRENTLY $name; $build;")
     Check(index=="valid" || bytes<=inlineBytes,"migration-required",s"ch_search_chunks has $bytes bytes, more than the $inlineBytes a start builds index $name on; before starting this release, $psql $build;")
+  }
+  /** The form of the configured embedding space `space` as the database has it before this start's migrations, or as
+    * this start will make it (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R21 as its section 17
+    * amends it, A1). The form of the space's row; `piece` for a row of a registry that has no column of forms, which
+    * a release before migration 044 wrote; and for a space without a row, also where the start's schema has no
+    * registry yet, the form in which this start registers it ([[IndexProfiles.registers]]). The registry and its
+    * column are looked for in the schema where the start makes its relations, as [[indexAndSize]] looks. Read under
+    * the start lock, which every writer of the registry's forms holds: a start reads the row again once it has
+    * registered the space, and fails, `internal`, where the two differ. With the form: whether the space has no row
+    * there, so that this start registers it (amendment A15: [[StoredVector.Text.establish]]). */
+  private def configuredForm(c: Connection,space: EmbeddingSpaceDescriptor): (StoredVector,Boolean) = {
+    val own="FROM pg_class r JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relname='ch_embedding_spaces' AND n.nspname=current_schema()"
+    val (registry,forms)=Sql.one(c,s"SELECT EXISTS(SELECT 1 $own),EXISTS(SELECT 1 FROM pg_attribute a WHERE a.attrelid=(SELECT r.oid $own) AND a.attname='vector_form' AND NOT a.attisdropped)")(r => (r.getBoolean(1),r.getBoolean(2))).get
+    val recorded=if(forms) StoredVector.of(c,space.id) else if(registry) Sql.one(c,"SELECT 1 FROM ch_embedding_spaces WHERE id=?",space.id)(_ => StoredVector.Piece) else None
+    (recorded.getOrElse(IndexProfiles.registers(space)),recorded.isEmpty)
   }
   /** The word lists (migration 036). Ledger row 36 says that every search row has its list, every head its metadata
     * lists and that [[Database.wordIndex]] is valid. With the row, the index must be there and valid; the migration file
@@ -378,7 +408,10 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     requireCandidateIndex(c,startupCandidateIndexBytes)
     requireEmbeddingPartIndex(c,startupEmbeddingPartIndexBytes)
     val dimensions=SearchPolicy.dimensions(config)
-    requireSearchIndex(c,dimensions,startupSearchIndexBytes)
+    // The vector index over the search rows, with its gate, is of a configured space of the form `piece` alone.
+    val space=EmbeddingSpaceDescriptor.from(config.embedding)
+    val (form,registers)=configuredForm(c,space)
+    if(form==StoredVector.Piece) requireSearchIndex(c,dimensions,startupSearchIndexBytes)
     requirePlaceIndex(c,startupPlaceIndexBytes)
     List("001.sql","002.sql","003_index_progress.sql","004_collector_progress.sql","005_static_tokens.sql","006_archive_projection.sql","007_owner_profiles.sql","008_problem_passages.sql","009_transient_security_epoch.sql","010_index_checkpoints.sql","011_context_coverage.sql","012_reindex_cohorts.sql","013_revision_bindings.sql","014_renewable_sessions.sql","015_annotation_attempts.sql","020_persistent_sessions.sql").foreach(migrate(c,_))
     requireRetiredModelIdentityMigrated(c)
@@ -405,19 +438,30 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"041_model_readings.sql")
     // The old search columns (word-search specification R24): the index ch_search_fts goes, both document columns are nullable.
     migrate(c,"043_old_search_columns.sql")
+    migrate(c,"044_text_vectors.sql")
     // After 001.sql's supersession (above): only the jobs that stay unfinished are filled. Reported once the start succeeded.
     filled=Some(ArchiveLifecycle.startFillLine(ClaimOrderSeed.startFill(c)))
     // 001.sql (above) ends the previous process's older jobs superseded: their kept parts go with them (ANNOT2).
     AnnotationPartials.supersededAtStart(c)
     // Again: the index can have been dropped, and the table have grown, since the first ask. Within the bound, or the
     // index is there: the build, or nothing.
-    requireSearchIndex(c,dimensions,startupSearchIndexBytes)
-    Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${StoredVector.index(dimensions)} ${StoredVector.indexDefinition(dimensions)}")
+    if(form==StoredVector.Piece) {
+      requireSearchIndex(c,dimensions,startupSearchIndexBytes)
+      Sql.exec(c,s"CREATE INDEX IF NOT EXISTS ${StoredVector.Piece.index(dimensions)} ${StoredVector.Piece.indexDefinition(dimensions)}")
+    }
     // The ledger of adopted manifests, before the space of the manifest is registered.
     EmbeddingLedger.record(c,identity)
     bound=Some(EmbeddingLedger.bound(c,identity))
     // The declaration's profiles, registered by this adapter's own statements (as IndexProfileCatalog.register runs them).
     declaration.profiles.profiles.foreach(IndexProfiles.register(c,_))
+    // The configured space has a row now: in the form that the gate above was decided on.
+    Check(StoredVector.of(c,space.id).contains(form),"internal","the configured embedding space is not registered in the form that the start read before its migrations")
+    // Of the form `text`: the space's two tables, their indexes and its trigger, made where the catalog has none of
+    // them and this start registered the space, and found where it has all; any other state refuses the start.
+    form match {
+      case text: StoredVector.Text => text.establish(c,registers)
+      case StoredVector.Piece => ()
+    }
     val configured=declaration.users
     // Refused before a user is written (the phase leaves nothing either way): the rule of every store's start.
     DeclaredDirectoryRule(configured.map(user => user.id -> user.login))

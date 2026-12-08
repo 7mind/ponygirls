@@ -21,8 +21,13 @@ import scala.concurrent.duration.*
   * this fixture), against production's 23 to 86 KB and about 386 KB.
   *
   * PostgreSQL only: the rows a page is charged for are the backend's ([[ArchiveIndex.sourceSearch]]). What a row
-  * carries on both stores is ArchiveIndexContract's. */
-final class ArchiveRowTagsTest extends munit.FunSuite {
+  * carries on both stores is ArchiveIndexContract's.
+  *
+  * The cases run once for each stored form of the configured embedding space
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26 as its section 17 amends it, A21): the form
+  * `text`, in which a start of this tree registers a space, and the form `piece`, on which the unit of these cases
+  * was built and is deployed. */
+abstract class ArchiveRowTagsCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=2.minutes
   /** The tags of the eleven sessions with the largest page rows of production. */
   private val productionTags=List(2761,1359,1066,901,822,801,765,755,726,709,563)
@@ -31,7 +36,7 @@ final class ArchiveRowTagsTest extends munit.FunSuite {
   private val word="quokka"
   private val east=List(1.0,0.0,0.0)
 
-  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(run)
   /** The generated tags of a session, each of 13 characters: in the port's order they are in the order of their numbers. */
   private def generated(count: Int): List[String] = List.tabulate(count)(number => f"topic-$number%07d")
   /** A session of `owner` with `tags` generated tags (none: its pieces carry no tag) and as many messages as that
@@ -174,3 +179,5 @@ final class ArchiveRowTagsTest extends munit.FunSuite {
     assertEquals(bytes,members.map(row => ReadBudget.bytes(Json.fromFields(row.filterNot((column,_) => uncharged(column))))).sum,s"the page's charge against the port's measure of the page relation's rows without $uncharged")
   }}
 }
+class ArchiveRowTagsTest extends ArchiveRowTagsCases(SpaceForm.Text)
+class ArchiveRowTagsPieceTest extends ArchiveRowTagsCases(SpaceForm.Piece)

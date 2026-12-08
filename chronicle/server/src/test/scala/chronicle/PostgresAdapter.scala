@@ -8,6 +8,16 @@ import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
 
+/** The form in which a store's configured embedding space is registered
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R26). */
+enum SpaceForm { case Piece,Text }
+object SpaceForm {
+  /** The form in which a start registers the embedding space of `config` where the space has no row. */
+  def registered(config: Config): SpaceForm = IndexProfiles.registers(EmbeddingSpaceDescriptor.from(config.embedding)) match {
+    case StoredVector.Piece => Piece
+    case _: StoredVector.Text => Text
+  }
+}
 /** PostgreSQL through the production adapters, on the database the runner owns (CHRONICLE_TEST_JDBC). The SQL a case needs
   * beside the ports to arrange or observe state is in this file, not in the suites. */
 object PostgresAdapter extends StoreAdapter {
@@ -118,14 +128,85 @@ object PostgresAdapter extends StoreAdapter {
     * names an unregistered one. Refused before its first statement on a connection of a database that the runner's
     * marker does not name ([[owned]]): the connection's own URL decides, as its driver reports it, whatever
     * configuration the caller built and whatever it asked before. */
-  def unregistered(c: java.sql.Connection,config: Config): Unit = { admit(own,c.getMetaData.getURL); registry(c,config); undeclared(c,config) }
+  def unregistered(c: java.sql.Connection,config: Config): Unit = { admit(own,c.getMetaData.getURL); registry(c,config); unstored(c,config); undeclared(c,config) }
   /** The registry's part of [[unregistered]]: the profiles, the embedding spaces and the records. Alone it is what
     * this adapter takes back when a case ends, for what the case's starts registered: the case's sources are still
     * there then, and no user is removed. */
   private def registry(c: java.sql.Connection,config: Config): Unit = {
+    val configured=EmbeddingSpaceDescriptor.from(config.embedding).id
+    // The tables of a space of the form `text` exist for as long as its row does: they go with the spaces that go.
+    // What a case left of the configured space's two tables after it took one away goes too, and then the space's
+    // profile and its row: the start that follows registers the space and makes its five objects, where it would
+    // refuse a space that had its row and not all of them, or none (SV.R21 as the specification's amendment A15 has
+    // it). Until that start the case's targets and generations name an unregistered profile, as those of every
+    // other profile that goes here do.
+    TextVectorInvariant.registered(c).filter(text => text.space!=configured || !TextVectorInvariant.established(c,text)).foreach(dropped(c,_))
     Sql.exec(c,"DELETE FROM ch_embedding_space_changes")
     Sql.exec(c,"DELETE FROM ch_index_profiles WHERE profile<>?",config.profile)
-    Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id<>?",EmbeddingSpaceDescriptor.from(config.embedding).id); ()
+    Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id<>?",configured)
+    TextVectorInvariant.registered(c).filterNot(TextVectorInvariant.established(c,_)).foreach { lost => Sql.exec(c,"DELETE FROM ch_index_profiles WHERE embedding_space=?",lost.space); Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id=?",lost.space) }
+  }
+  /** The two tables of a space of the form `text`, dropped where they are, with their indexes and the trigger. */
+  private def dropped(c: java.sql.Connection,text: StoredVector.Text): Unit = { Sql.exec(c,s"DROP TABLE IF EXISTS ${text.pieces}"); Sql.exec(c,s"DROP TABLE IF EXISTS ${text.vectors}"); () }
+  /** The stored vectors' part of [[unregistered]], where the sources are emptied: the vectors of the configured space,
+    * if it is of the form `text` (SV.R26), and the queue of the keys to erase. A vector belongs to an owner's text and
+    * to no source, so emptying the sources leaves it, and a later case that publishes the same text for the same
+    * owner would be served by an earlier case's vector (SV.R6). The space's references go with it: those that the
+    * emptied sources left are of no chunk a case reads. */
+  private def unstored(c: java.sql.Connection,config: Config): Unit = {
+    StoredVector.of(c,EmbeddingSpaceDescriptor.from(config.embedding).id).collect { case text: StoredVector.Text if TextVectorInvariant.established(c,text) => Sql.exec(c,s"TRUNCATE ${text.pieces},${text.vectors}") }
+    Sql.exec(c,"DELETE FROM ch_text_erasures"); ()
+  }
+  /** The configured embedding space of `config` taken out of the registry, with its profiles and, where it is of the
+    * form `text`, its tables: the next start registers it anew, in the form in which a start registers a space. Only
+    * on a store that [[empty]] has emptied: no target and no generation is left to name the profile. */
+  private def unplanted(c: java.sql.Connection,config: Config): Unit = {
+    val configured=EmbeddingSpaceDescriptor.from(config.embedding).id
+    TextVectorInvariant.registered(c).filter(_.space==configured).foreach(dropped(c,_))
+    Sql.exec(c,"DELETE FROM ch_index_profiles WHERE embedding_space=?",configured)
+    Sql.exec(c,"DELETE FROM ch_embedding_spaces WHERE id=?",configured); ()
+  }
+  /** The row of the configured embedding space of `config` in `form`, in place of the one that the fixture's start
+    * registered: the start that follows finds the space registered in `form`. Of the form `text` the row is as a start
+    * registers a space from the unit's slice 7 on; of the form `piece` it is written by the statement of the release
+    * before the unit, which names no form (IndexProfiles.register at 1936d9ca7), so that it is as migration 044 leaves
+    * a space that was registered before it. */
+  private def planted(c: java.sql.Connection,config: Config,form: SpaceForm): Unit = { unplanted(c,config); inserted(c,EmbeddingSpaceDescriptor.from(config.embedding),form) }
+  private def inserted(c: java.sql.Connection,space: EmbeddingSpaceDescriptor,form: SpaceForm): Unit = {
+    form match {
+      case SpaceForm.Text => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor,vector_form) VALUES(?,?::jsonb,'text')",space.id,space.json.noSpaces)
+      case SpaceForm.Piece => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(?,?::jsonb) ON CONFLICT DO NOTHING",space.id,space.json.noSpaces)
+    }
+    ()
+  }
+  /** The row of the embedding space of `declared` in `form`, where the space has no row: a process that a case starts
+    * beside its store, or a registration that it makes there (PostgresStore.under, register), then finds the space
+    * registered in `form`, as the case's own store finds its configured one ([[planted]]). A space that has a row
+    * keeps it: a form is of a space for good. Nothing is planted in the form in which a start registers a space:
+    * that start, or that registration, registers the space so itself, with its tables, and a start refuses a space
+    * of the form `text` that had its row before it and has none of them (the specification's amendment A15).
+    * Refused on a connection of a database that the runner's marker does not name, as [[unregistered]] is. */
+  private[chronicle] def planting(c: java.sql.Connection,declared: Config,form: SpaceForm): Unit = {
+    admit(own,c.getMetaData.getURL)
+    val space=EmbeddingSpaceDescriptor.from(declared.embedding)
+    if(form!=SpaceForm.registered(declared) && StoredVector.of(c,space.id).isEmpty) inserted(c,space,form)
+  }
+  /** A registration as a start makes one, for a case that registers a catalog by itself beside its store
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21): the registry's rows
+    * (IndexProfileCatalog.register) and, of each of its spaces that is of the form `text`, the space's two tables
+    * with their indexes and its trigger, by the start's own function: made for a space that this registration
+    * registers, refused for one that had its row before it and has not all of them (the specification's amendment
+    * A15). The tables of a
+    * registered space of the form `text` exist for as long as its row does, and the fixture's oracle of I1T names a
+    * space that is without them. A space of `catalog` that has no row is registered in `form`, as [[planting]]
+    * registers one: of the form `piece` by the statement of the release before the unit. In the caller's
+    * transaction; refused on a connection of a database that the runner's marker does not name. */
+  def registered(c: java.sql.Connection,catalog: IndexProfileCatalog,form: SpaceForm): Unit = {
+    admit(own,c.getMetaData.getURL)
+    val registers=catalog.profiles.map(_.embedding.id).distinct.filter(id => StoredVector.of(c,id).isEmpty).toSet
+    catalog.profiles.map(_.embedding).distinct.foreach(space => if(StoredVector.of(c,space.id).isEmpty) inserted(c,space,form))
+    catalog.register(c)
+    catalog.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c,registers(text.space)) })
   }
   /** Removes every user that `config` does not declare, with what refers to it. A start writes the users it is given
     * and never removes one: a user that an earlier case or suite declared (a store whose own configuration has more
@@ -161,23 +242,107 @@ object PostgresAdapter extends StoreAdapter {
     * So are the profiles and embedding spaces that the case's starts registered beyond `config`'s own, and the
     * records that they left of a retargeting ([[registry]]): the suite that follows may not reset them either,
     * and its first start would act on them. */
-  def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase),own)(run) }
+  def database(config: Config)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase),own,None)(run) }
+  /** [[database]] with the configured embedding space registered in `form`, whichever form a start registers a space
+    * in (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26). Where that is another form, the
+    * space's row is planted in `form` before the start that the case's store is made by ([[planted]]), which then
+    * finds the space registered: of the form `text` it makes the space's tables, of the form `piece` it builds the
+    * index over the search rows. When the case ends the store is emptied and the planted space is taken out of the
+    * registry with its tables ([[unplanted]]): the suite that follows in the group's database, whose own fixture may
+    * not reset the registry, starts on a space that it registers itself. */
+  def database(config: Config,form: SpaceForm)(run: PostgresStore => Unit): Unit = { required(); database(config,sys.env.get(runnerDatabase),own,Some(form))(run) }
+  /** For a suite that has a fixture of its own (its own start, and its own emptying of the tables): the configured
+    * embedding space of `config` in the form `form`, whichever form a start registers a space in
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26). Called after the fixture's start and its
+    * emptying of the sources: where `form` is not the form of a start's registration, the space's row is put in that
+    * form in the place of the registered one ([[planted]]) and the database is started again, so that a start makes
+    * the space's tables, or its index over the search rows. The fixture calls [[unformed]] when it ends. Refused on
+    * a database that the runner's marker does not name. */
+  def formed(db: Database,config: Config,form: SpaceForm): Unit = if(form!=SpaceForm.registered(config)) {
+    db.transaction { c => admit(own,c.getMetaData.getURL); planted(c,config,form) }
+    db.initialize()
+  }
+  /** What [[formed]] planted, taken back when the fixture ends: the configured space out of the registry, with its
+    * profiles and, of the form `text`, its tables, so that the suite that follows in the group's database starts on a
+    * space that it registers itself. The store is emptied first, as [[database]] does when a case of a planted form
+    * ends: no target and no generation is left to name the profile. */
+  def unformed(db: Database,config: Config,form: SpaceForm): Unit = if(form!=SpaceForm.registered(config)) { db.transaction(c => admit(own,c.getMetaData.getURL)); empty(db,config); db.transaction(unplanted(_,config)) }
+  /** For a suite's own SQL that wrote chunks and search rows with their vectors in their rows, as a space of the form
+    * `piece` holds them: where the configured space of `config` is of the form `text`, each such vector is moved to
+    * where that form stores it (SV.R5, SV.R6, SV.R26). The first chunk of each text of an owner, in the order of
+    * generations, places and ids, gives that owner's vector of the text; every chunk that had a vector has a
+    * reference; and no row of a chunk or of a search row holds a vector. Of the form `piece` nothing is done. In the
+    * caller's transaction.
+    *
+    * The vector is stored as the store converts one (the specification's section 17, A14: its unit vector, rounded
+    * to 2-byte floats), here by PostgreSQL's arithmetic and not by the server's function, since the rows are the
+    * suite's SQL: `l2_normalize` of the row's 4-byte value, which divides in 8-byte floats and rounds to a 4-byte
+    * one, then the cast, which rounds that to a 2-byte one. That is the value that the index of a space of the form
+    * `piece` is given for the row. */
+  def settled(c: java.sql.Connection,config: Config): Unit = {
+    admit(own,c.getMetaData.getURL)
+    val space=EmbeddingSpaceDescriptor.from(config.embedding).id
+    StoredVector.of(c,space) match {
+      case Some(text: StoredVector.Text) =>
+        val placed="FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation JOIN ch_index_profiles p ON p.profile=g.profile JOIN ch_sources s ON s.id=g.session_id WHERE p.embedding_space=? AND ch.embedding IS NOT NULL"
+        val key="sha256(convert_to(ch.value->>'text','UTF8'))"
+        Sql.exec(c,s"INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT DISTINCT ON(s.owner,$key) s.owner,$key,l2_normalize(ch.embedding)::${text.parameter} $placed ORDER BY s.owner,$key,ch.generation,ch.ordinal,ch.id ON CONFLICT(owner,text_key) DO NOTHING",space)
+        Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT ch.id,s.owner,$key $placed ON CONFLICT(chunk) DO NOTHING",space)
+        Sql.exec(c,s"UPDATE ch_search_chunks sc SET embedding=NULL FROM ${text.pieces} r WHERE r.chunk=sc.id AND sc.embedding IS NOT NULL")
+        Sql.exec(c,s"UPDATE ch_chunks ch SET embedding=NULL FROM ${text.pieces} r WHERE r.chunk=ch.id AND ch.embedding IS NOT NULL"); ()
+      case _ => ()
+    }
+  }
+  /** In a statement of a suite's own, the stored vector of the chunk that the row `alias` is of (a row of ch_chunks or
+    * of ch_search_chunks), as the text of its type, where `stored` keeps it (SV.R5, SV.R26): of the form `piece` the
+    * row's own column; of the form `text` the vector of the chunk's owner and text that the chunk's reference names,
+    * NULL for a chunk without a reference. */
+  def vectorText(stored: StoredVector,alias: String): String = stored match {
+    case StoredVector.Piece => s"$alias.embedding::text"
+    case text: StoredVector.Text => s"(SELECT v.embedding::text FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE r.chunk=$alias.id)"
+  }
+  /** The stored vector of each chunk of `generation`, as the text of its type and in the order of the chunks' places,
+    * read where the form of the configured embedding space of `config` stores it (SV.R5, SV.R26): of the form `piece`
+    * from the chunk's own row; of the form `text` the vector of the chunk's owner and text that the chunk's reference
+    * names, and none for a chunk without a reference. In the caller's transaction. */
+  def vectors(c: java.sql.Connection,config: Config,generation: UUID): List[Option[String]] =
+    StoredVector.of(c,EmbeddingSpaceDescriptor.from(config.embedding).id).getOrElse(throw DomainError("test","the configured embedding space is not registered")) match {
+      case StoredVector.Piece => Sql.rows(c,"SELECT ch.embedding::text FROM ch_chunks ch WHERE ch.generation=? ORDER BY ch.ordinal,ch.id",generation)(r => Option(r.getString(1)))
+      case text: StoredVector.Text => Sql.rows(c,s"SELECT (SELECT v.embedding::text FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE r.chunk=ch.id) FROM ch_chunks ch WHERE ch.generation=? ORDER BY ch.ordinal,ch.id",generation)(r => Option(r.getString(1)))
+    }
+  /** The stored form of the vectors of the configured embedding space of `config`, read from the space's row on `db`:
+    * what a suite gives the builders of the statements of a search by meaning, which the adapters take from the read
+    * that verifies the space's descriptor (IndexProfiles.semantic). */
+  def stored(db: Database,config: Config): StoredVector =
+    db.transaction(StoredVector.of(_,EmbeddingSpaceDescriptor.from(config.embedding).id)).getOrElse(throw DomainError("test","the configured embedding space is not registered"))
   /** The refusal of a configuration that names another database than the runner's. */
   val foreignDatabase = s"the configuration's JDBC URL is not the one $runnerDatabase names: this fixture starts and empties only the runner's database"
   /** [[database]] for a runner that names the JDBC URL `runner` (none: the variable is unset) and whose marker
     * decides `owned` ([[owned]]). The safety interlock: a start migrates and the reset empties, so `config` is refused
     * before its database is opened unless it names that URL exactly, whatever configuration a caller builds, and
     * unless the runner made that database. */
-  private[chronicle] def database(config: Config,runner: Option[String],owned: String => Boolean)(run: PostgresStore => Unit): Unit = {
+  private[chronicle] def database(config: Config,runner: Option[String],owned: String => Boolean)(run: PostgresStore => Unit): Unit = database(config,runner,owned,None)(run)
+  /** `form`: the form of the configured space that the case states; None: the one a start registers it in. */
+  private def database(config: Config,runner: Option[String],owned: String => Boolean,form: Option[SpaceForm])(run: PostgresStore => Unit): Unit = {
     Check(runner.contains(config.jdbcUrl),"test",foreignDatabase)
     admit(owned,config.jdbcUrl)
     val catalog=IndexProfileCatalog.current(config); val db=new Database(config,catalog)
+    val planting=form.filter(_!=SpaceForm.registered(config))
     try {
       db.initialize(); empty(db,config)
-      val store=new PostgresStore(config,catalog,db)
+      planting.foreach { stated => db.transaction(planted(_,config,stated)); db.initialize(); empty(db,config) }
+      db.transaction(TextVectorInvariant.watch)
+      val store=new PostgresStore(config,catalog,db,form)
       // A case of the accounts is taken back to what the database held before it ([[restore]]): not by [[forget]],
       // which deletes a user the case declared whether or not the database had it before. Every other case as before.
-      try run(store) finally { store.close(); store.accountsHeld.fold(forget(db,config,store.declaredBeyond))(held => restore(db,config,held)); db.transaction { c => unchosen(c); registry(c,config) } }
+      try {
+        run(store)
+        // Invariant I1T when a case ends (SV.R5), of every space of the form `text` that the case left registered.
+        if(!store.broke) { val broken=db.transaction(TextVectorInvariant.broken); if(broken.nonEmpty) throw new AssertionError(s"the case ended with invariant I1T of a text space broken: ${broken.mkString("; ")}") }
+      } finally {
+        store.close(); store.accountsHeld.fold(forget(db,config,store.declaredBeyond))(held => restore(db,config,held)); db.transaction { c => unchosen(c); registry(c,config); TextVectorInvariant.unwatch(c) }
+        planting.foreach { _ => empty(db,config); db.transaction(unplanted(_,config)) }
+      }
     } finally db.close()
   }
   /** The tables in which a unit of the account units writes a row that [[empty]] leaves, each with the key of its
@@ -230,6 +395,16 @@ object PostgresAdapter extends StoreAdapter {
     RevisionContent.request(c,RevisionContent.resolve(c,id,revision).get)
   }
 }
+/** [[PostgresAdapter]] with the configured embedding space of every store registered in the form `stated`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): the PostgreSQL leg of a contract suite on
+  * a stated form, whichever form a start registers a space in. The Activity and the hint fixtures are the adapter's:
+  * they hold no vector. */
+final class PostgresFormAdapter(stated: SpaceForm) extends StoreAdapter {
+  override def form(config: Config): SpaceForm = stated
+  def store(config: Config)(run: ContractStore => Unit): Unit = PostgresAdapter.database(config,stated)(run)
+  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = PostgresAdapter.activity(seed)(run)
+  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = PostgresAdapter.hints(seed)(run)
+}
 extension (archive: PostgresArchive) {
   /** The head revision as it was stored (no production read materializes a whole revision). */
   def headSnapshot(reader: String,id: UUID): IngestRequest = PostgresAdapter.headSnapshot(archive,reader,id)
@@ -237,8 +412,18 @@ extension (archive: PostgresArchive) {
 /** One emptied database for one case. `db` and `postgres` are for the cases that only PostgreSQL has. */
 final class PostgresStore private (val config: Config,val catalog: IndexProfileCatalog,val db: Database,shared: PostgresStore.Case) extends ContractStore {
   /** The store of a case: the process of `config` on the case's database. */
-  def this(config: Config,catalog: IndexProfileCatalog,db: Database) = this(config,catalog,db,new PostgresStore.Case(config))
+  def this(config: Config,catalog: IndexProfileCatalog,db: Database) = this(config,catalog,db,new PostgresStore.Case(config,None))
+  /** The same of a case that states the form of its store's spaces (PostgresAdapter.database with a form): the
+    * configured space is of that form, and so is each space that a process beside the store, or a registration,
+    * brings ([[under]], [[register]]). None: each space has the form in which a start registers one. */
+  def this(config: Config,catalog: IndexProfileCatalog,db: Database,form: Option[SpaceForm]) = this(config,catalog,db,new PostgresStore.Case(config,form))
   val postgres: PostgresArchive = new PostgresArchive(db,config)
+  /** Whether the case said that it leaves invariant I1T of a space of the form `text` broken on purpose
+    * ([[breaking]]), to this store or to one of a process beside it: the adapter then does not assert it when the
+    * case ends. */
+  private[chronicle] def broke: Boolean = shared.broke
+  /** A case that plants a break of I1T, or leaves one that it has asserted, says so. */
+  def breaking(): Unit = shared.broke=true
   def archive: SessionArchive & SessionReads = postgres
   /** The pool of the Lost faults, once a case asked for one: archives opened afterwards work on it. */
   private var lossy=Option.empty[(LossyConnections,Database)]
@@ -259,15 +444,32 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   private def ended(): Unit = synchronized { try db.transaction(PostgresFaults.drop) finally lossy.foreach(_._2.close()) }
   /** ContractStore.under: a store of `declared` on this database, on a pool of its own, its start made. Its faults
     * and its pool end with the case's store. */
-  def under(declared: Config): PostgresStore = {
+  def under(declared: Config): PostgresStore = beside(declared,shared.stated)
+  /** [[under]] with the embedding space of `declared` registered in `form`, where it has no row yet: a process whose
+    * space is of another form than the store's
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R16, SV.R22: a change between two forms). */
+  def under(declared: Config,form: SpaceForm): PostgresStore = beside(declared,Some(form))
+  private def beside(declared: Config,form: Option[SpaceForm]): PostgresStore = {
     Check(declared.jdbcUrl==config.jdbcUrl,"test","a process beside a store is one on the store's database")
     val executed=IndexProfileCatalog.current(declared); val pool=new Database(declared,executed)
     val process=new PostgresStore(declared,executed,pool,shared)
     shared.beside(() => try process.ended() finally pool.close())
+    form.foreach(stated => db.transaction(PostgresAdapter.planting(_,declared,stated)))
     process.lifecycle.start(process.declaration(declared),_ => ())
+    db.transaction(TextVectorInvariant.watch)
     process
   }
-  def register(declared: Config): Unit = db.transaction(IndexProfileCatalog.current(declared).register)
+  /** ContractStore.register. As a start, it makes the tables of a space of the form `text` that it registers and
+    * refuses one that had its row before it and has not all of them (StoredVector.Text.establish, the start's own
+    * function; the specification's amendment A15). */
+  def register(declared: Config): Unit = db.transaction { c =>
+    val declaring=IndexProfileCatalog.current(declared)
+    val registers=declaring.profiles.map(_.embedding.id).distinct.filter(id => StoredVector.of(c,id).isEmpty).toSet
+    shared.stated.foreach(PostgresAdapter.planting(c,declared,_))
+    declaring.register(c)
+    declaring.profiles.foreach(profile => StoredVector.of(c,profile.embedding.id).collect { case text: StoredVector.Text => text.establish(c,registers(text.space)) })
+    TextVectorInvariant.watch(c)
+  }
   def run(job: UUID): UUID = db.transaction(c => Sql.one(c,"SELECT run_id FROM ch_jobs WHERE id=?",job)(_.getObject(1,classOf[UUID])).get)
   def continuations: Map[(UUID,UUID),(UUID,UUID)] = db.transaction(c => Sql.rows(c,"SELECT job_id,run_id,ended_job,ended_run FROM ch_run_continuations") { r =>
     (r.getObject(1,classOf[UUID]),r.getObject(2,classOf[UUID])) -> (r.getObject(3,classOf[UUID]),r.getObject(4,classOf[UUID]))
@@ -278,6 +480,16 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   val search: PostgresSearch = new PostgresSearch(db,postgres,config)
   val archiveIndex: PostgresArchiveIndex = new PostgresArchiveIndex(db,postgres,config)
   def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit = TestPublications.stored(db,claim,chunks)
+  /** The stored form of the configured space, read from its row. */
+  private def stored(c: java.sql.Connection): StoredVector =
+    StoredVector.of(c,EmbeddingSpaceDescriptor.from(config.embedding).id).getOrElse(throw DomainError("test","the configured embedding space of the store is not registered"))
+  def form: SpaceForm = db.transaction(stored) match { case StoredVector.Piece => SpaceForm.Piece; case _: StoredVector.Text => SpaceForm.Text }
+  def textVectors: Set[(String,String)] = db.transaction { c =>
+    stored(c) match {
+      case StoredVector.Piece => Set.empty
+      case text: StoredVector.Text => Sql.rows(c,s"SELECT owner,encode(text_key,'hex') FROM ${text.vectors}")(r => (r.getString(1),r.getString(2))).toSet
+    }
+  }
   /** ContractStore.ingestLegacy. The port's ingest of the request with a start of the domain writes every row of the
     * revision; then, in one transaction, the request's own start is put wherever a release kept a revision's start,
     * each value from the production encoder of its column: the revision's snapshot (the layout before epochs) or its
@@ -325,7 +537,15 @@ final class PostgresStore private (val config: Config,val catalog: IndexProfileC
   def leftBehind(source: UUID): Int = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_epochs WHERE session_id=?",source)(_.getInt(1)).get)
   def retirements: Int = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_generation_retirements)+(SELECT count(*) FROM ch_lineage_retirements)+(SELECT count(*) FROM ch_search_retirements)")(_.getInt(1)).get)
   def searchRows: SearchRows = db.transaction(c => Sql.one(c,"SELECT (SELECT count(*) FROM ch_search_chunks),(SELECT count(*) FROM ch_lineage_tags)+(SELECT count(*) FROM ch_generation_tags t JOIN ch_generations g ON g.id=t.generation WHERE g.lineage IS NULL)")(r => SearchRows(r.getInt(1),r.getInt(2))).get)
-  def vectorWidths(session: UUID): Set[Int] = db.transaction(c => Sql.rows(c,s"SELECT DISTINCT ${StoredVector.dimensionsOf}(${StoredVector.column}) FROM ch_search_chunks WHERE session_id=?",session)(_.getInt(1)).toSet)
+  /** Of the search rows that hold a vector, the vector's width; and of those that have a reference in a registered
+    * space of the form `text`, the width of the vector that the reference names. */
+  def vectorWidths(session: UUID): Set[Int] = db.transaction { c =>
+    val inRows=Sql.rows(c,s"SELECT DISTINCT ${StoredVector.Piece.dimensionsOf}(${StoredVector.Piece.column}) FROM ch_search_chunks WHERE session_id=? AND ${StoredVector.Piece.column} IS NOT NULL",session)(_.getInt(1))
+    val referred=TextVectorInvariant.registered(c).filter(TextVectorInvariant.established(c,_)).flatMap { text =>
+      Sql.rows(c,s"SELECT DISTINCT vector_dims(v.embedding) FROM ch_search_chunks s JOIN ${text.pieces} r ON r.chunk=s.id JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE s.session_id=?",session)(_.getInt(1))
+    }
+    (inRows++referred).toSet
+  }
   def activity(view: ActivityClaimOrderView,clock: Clock): ActivityIndex = new PostgresActivity(db,clock,view)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit =
     scala.util.Using.resource(new Database(config,executed))(other => run((view,clock) => new PostgresActivity(other,clock,view)))
@@ -513,7 +733,8 @@ object PostgresStore {
     * (ContractStore.under): the users that their declarations named beyond the configuration `own` of the case's
     * store, which the adapter takes back when the case ends; and what ends each of those processes (its faults, its
     * pool), run when the case's store is closed. */
-  private[chronicle] final class Case(own: Config) {
+  private[chronicle] final class Case(own: Config,val stated: Option[SpaceForm]) {
+    @volatile var broke=false
     private val beyond=scala.collection.mutable.Set.empty[String]
     private val endings=scala.collection.mutable.ListBuffer.empty[() => Unit]
     def declaredBeyond: Set[String] = synchronized(beyond.toSet)
@@ -635,6 +856,8 @@ private object ActivitySchema {
           val sql=scala.util.Using.resource(scala.io.Source.fromInputStream(stream))(_.mkString)
           scala.util.Using.resource(c.createStatement())(_.execute(sql))
         }
+        // The registry as migration 044 leaves it: with the form of a space.
+        Sql.exec(c,"ALTER TABLE ch_embedding_spaces ADD COLUMN vector_form text NOT NULL DEFAULT 'piece' CHECK(vector_form IN('piece','text'))")
         db.profiles.register(c)
         List("a","b","c").foreach(owner => Sql.exec(c,"INSERT INTO ch_users VALUES(?,?,?,'synthetic')",owner,owner,!seed.disabled.contains(owner)))
         Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) SELECT id,? FROM ch_users",target)

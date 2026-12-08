@@ -83,7 +83,14 @@ trait SearchIndex {
     *  - '''Semantic''' and '''Hybrid''' need `vector`, the query's embedding in the configured space (`unavailable`
     *    without one, `invalid` for one of another dimension, not finite or all zero). The ''candidate window'' is at most
     *    [[SearchPolicy.candidatesPerLeg]] pieces of the corpus nearest to the vector; Hybrid with a non-empty text adds at
-    *    most as many pieces that match the text best. `total` is the count of distinct sessions in the window, not of
+    *    most as many pieces that match the text best. On a store that keeps an embedding space's vectors in the form
+    *    `text` (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R9, SV.R15), the pieces of one text
+    *    of one owner have one stored vector there, the first that the store kept for that owner's text: one distance
+    *    to any query and one score in a semantic leg, among which the order of exact ties decides
+    *    ([[SearchPolicy.tieBreak]]); pieces of one text of two owners have each owner's own vector. ''Nearest'' is
+    *    then by the cosine distance between that stored vector, of 2-byte floats, and the query's vector as the store
+    *    converts it once: scaled to unit length and rounded to the stored type. `total` is the count of distinct
+    *    sessions in the window, not of
     *    the corpus (`CandidateWindow`, `rankingLimit` the window's bound in pieces, [[SearchPolicy.rankingLimit]]); an
     *    `offset` at or above that bound is `invalid`. A semantic leg is complete or the read fails: when the corpus
     *    holds no more pieces than the leg's bound, every one of them is in the window, so every session of the corpus
@@ -279,8 +286,12 @@ object SearchPolicy {
     Check(n>0 && n<=maxDimensions,"config",s"indexed embeddings require 1..$maxDimensions dimensions")
     n
   }
+  /** The check of a query's vector, of an embedding space of `dimensions` dimensions, in its one place: that many
+    * components, each finite as a 4-byte float, not all zero as 4-byte floats; else `invalid`. */
+  def queryVector(values: List[Double],dimensions: Int): Unit =
+    Check(values.size==dimensions && values.forall(v => v.isFinite && v.toFloat.isFinite) && values.exists(_.toFloat!=0.0f),"invalid","invalid search vector dimension/value")
   def vector(values: List[Double],config: Config): String = {
-    Check(values.size==dimensions(config) && values.forall(v => v.isFinite && v.toFloat.isFinite) && values.exists(_.toFloat!=0.0f),"invalid","invalid search vector dimension/value")
+    queryVector(values,dimensions(config))
     values.mkString("[",",","]")
   }
   def configure(c: Connection): Unit = {
@@ -435,6 +446,22 @@ object PostgresSearch {
     * a quoted term of several lexemes, or a run that [[WordRule.websearch]] quotes, is a phrase; a quoted term of
     * which stemming and the stop words leave one lexeme is none. A lexeme holds no `<` ([[together]]). */
   private[chronicle] def phrased(query: String): String = s"$query::text ~ '<(-|[0-9]+)>'"
+  /** The stored form of the vectors of the space that a semantic leg compares in: every statement with such a leg is
+    * built by it, from the read that verified the space's descriptor (IndexProfiles.semantic). A statement without
+    * a leg is built without one. */
+  private[chronicle] def compared(stored: Option[StoredVector]): StoredVector =
+    stored.getOrElse(throw DomainError("internal","a semantic leg without the stored form of its embedding space"))
+  /** A query's vector as the parameter of a statement of a space whose vectors are stored as `stored` says, checked
+    * as the port says ([[SearchPolicy.queryVector]]). Of the form `piece`: its components as they were given, which
+    * the statement casts to `vector`. Of the form `text`: the one conversion of the server
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R15: scaled to unit length, then rounded as
+    * the stored type rounds), which the statement casts to the space's stored type. */
+  private[chronicle] def queryVector(stored: StoredVector,values: List[Double],config: Config): String = stored match {
+    case StoredVector.Piece => SearchPolicy.vector(values,config)
+    case text: StoredVector.Text => SearchPolicy.dimensions(config); text.query(values).mkString("[",",","]")
+  }
+  /** The type to which a statement of a space of that form casts the query's vector. */
+  private[chronicle] def vectorType(stored: StoredVector): String = stored match { case StoredVector.Piece => "vector"; case text: StoredVector.Text => text.parameter }
 }
 final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config,budget: SemanticLegBudget,ranking: LexicalRanking) extends SearchIndex {
   def this(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) = this(db,archive,config,budget,LexicalRanking.production)
@@ -493,10 +520,19 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val relation=corpus(reader,f,scope)
     SearchStatement("WITH "+relation.sql,relation.args)
   }
-  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchStatement = statement(reader,q,vector,LegPass.Index)
-  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass): SearchStatement = statement(reader,q,vector,pass,None)
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector]): SearchStatement = statement(reader,q,vector,stored,LegPass.Index)
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass): SearchStatement = statement(reader,q,vector,stored,pass,None)
   /** `scope`: the sessions the read is confined to ([[scoped]]). The predicate stands on the piece's own `session_id`,
     * beside the authorization of the piece's session, so that a plan reaches a scope's pieces through their index.
+    *
+    * `stored`: the stored form of the vectors of the configured embedding space, by which a semantic leg is built
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R11, SV.R22); None for a statement
+    * without one, the lexical mode's. Of the form `piece` every statement is the one of the release before the form
+    * `text`: a search row holds its piece's vector. Of the form `text` a search row holds none: the leg through the
+    * index scans the space's vector table, an entry an owner's text, and takes each entry's pieces that pass the
+    * leg's predicate, under the one limit ([[StoredVector.Text.nearest]]); the exact pass, a scope's ranking and the
+    * lexical leg's candidates reach a piece's vector through its reference ([[StoredVector.Text.referred]]); and
+    * every distance is between a stored vector and the query's converted one ([[PostgresSearch.queryVector]]).
     *
     * The text is matched against the pieces' word lists (`ch_search_words`: one row a search row, with the search
     * row's generation, session, revision and profile and the chunk's ordinal beside the list), rewritten term by term
@@ -603,10 +639,10 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * Nothing of this is forced: that each step is one intersection, and not the index of the place alone with the
     * words tested on every list of the reader's sessions, is the planner's choice among those estimates, held by
     * SearchManyMatchesTest on an archive it builds and measured on a copy of production's size. */
-  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String]): SearchStatement = statement(reader,q,vector,pass,scope,Ranked.Every)
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String]): SearchStatement = statement(reader,q,vector,stored,pass,scope,Ranked.Every)
   /** `many`: [[Ranked.Many]], else [[Ranked.Every]]. */
-  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String],many: Boolean): SearchStatement = statement(reader,q,vector,pass,scope,if(many) Ranked.Many else Ranked.Every)
-  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],pass: LegPass,scope: Option[String],ranked: Ranked): SearchStatement = {
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String],many: Boolean): SearchStatement = statement(reader,q,vector,stored,pass,scope,if(many) Ranked.Many else Ranked.Every)
+  private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String],ranked: Ranked): SearchStatement = {
     val many=ranked!=Ranked.Every
     val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
     // Where the text selects the list rows the scope is asked of a hashed set (`among`).
@@ -745,16 +781,31 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       SearchStatement(s"WITH candidates AS(SELECT $listed,ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) AS lex FROM ch_search_words ch WHERE ch.words @@ websearch_to_tsquery('english',?) AND $authorized$listedIn),$sessions",List[Sql.Param](text,text)++acl++listedIds)
     } else {
       val dimensions=SearchPolicy.dimensions(config)
-      val queryVector=SearchPolicy.vector(vector.getOrElse(throw DomainError("unavailable","query embedding unavailable")),config)
+      val asked=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
+      val form=PostgresSearch.compared(stored)
+      val queryVector=PostgresSearch.queryVector(form,asked,config)
       val hybrid=q.mode==SearchMode.Hybrid
-      val fields=if(hybrid) "ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding" else s"$listed,NULL::tsvector AS document,ch.embedding"
-      val (nearest,annArgs)=pass match {
-        case LegPass.Index =>
-          (s"SELECT $fields FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}",
+      // The leg's columns, with what it reads as a piece's stored vector.
+      def fields(embedding: String): String = if(hybrid) s"ch.id,ch.generation,ch.session_id,ch.revision,$embedding" else s"$listed,NULL::tsvector AS document,$embedding"
+      val (nearest,annArgs)=(form,pass) match {
+        case (StoredVector.Piece,LegPass.Index) =>
+          (s"SELECT ${fields("ch.embedding")} FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}",
             List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++acl++ids++List(queryVector))
-        case LegPass.Exact =>
-          (s"SELECT $fields FROM ${visibleChunks(fs)} AND vector_dims(ch.embedding)=$dimensions$in ORDER BY ch.embedding <=> ?::vector,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}",
+        case (StoredVector.Piece,LegPass.Exact) =>
+          (s"SELECT ${fields("ch.embedding")} FROM ${visibleChunks(fs,"")} AND vector_dims(ch.embedding)=$dimensions$in ORDER BY ch.embedding <=> ?::vector,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}",
             acl++List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++ids++List(queryVector))
+        case (text: StoredVector.Text,LegPass.Index) =>
+          (s"SELECT ${fields("v.embedding")} FROM ${text.nearest(s"${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)}",
+            List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++acl++ids++List(queryVector))
+        case (text: StoredVector.Text,LegPass.Exact) =>
+          (s"SELECT ${fields("ch.embedding")} FROM ${text.exact(s"$listed,v.embedding",s"${visibleChunks(fs,text.referred("ch.id"))}$in",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)}",
+            List[Sql.Param](queryVector)++acl++List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id)++ids)
+      }
+      // The stored vector of a candidate `best` of the lexical leg, and the join that reaches it: the candidate's
+      // search row, of the configured dimensions; or, where a search row holds none, its reference.
+      val (bestVector,bestJoin)=form match {
+        case StoredVector.Piece => ("vectors.embedding",s" JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions")
+        case text: StoredVector.Text => ("v.embedding",text.referred("best.id"))
       }
       // In hybrid both legs give a piece the same row, so that their union holds it once: the list row's ordinal (the
       // chunk's own; a search row of a release before migration 028 has none) and the list as `document`.
@@ -762,15 +813,15 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       val (legs,legArgs)=if(hybrid && q.query.nonEmpty && many) {
         // The leg's best pieces among the picked ones, each joined to its list and, as the other leg's are, to its vector.
         val chosen=picked(true)
-        (s",${chosen.sql},lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,list.words FROM picked p JOIN ch_search_words list ON list.id=p.id ORDER BY ts_rank_cd(list.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("p.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",chosen.args++List[Sql.Param](text))
+        (s",${chosen.sql},lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT p.id,p.generation,p.session_id,p.revision,p.ordinal,list.words FROM picked p JOIN ch_search_words list ON list.id=p.id ORDER BY ts_rank_cd(list.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("p.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best$bestJoin),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",chosen.args++List[Sql.Param](text))
       } else if(hybrid && q.query.nonEmpty) {
         // A list row has no vector: the leg takes its best pieces without the test of the vector's dimension, which
         // stands where the search rows are joined, so that no vector of another dimension reaches a distance.
-        (s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$listedIn ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id,text)++acl++listedIds++List(text))
+        (s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$listedIn ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best$bestJoin),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](EmbeddingSpaceDescriptor.from(config.embedding).id,text)++acl++listedIds++List(text))
       } else (",candidates AS(SELECT * FROM ann)",Nil)
       // Shared executable reranking retains the exact original-vector/RRF/entity algorithm.
       val mode=if(q.mode==SearchMode.Semantic) RetrievalMode.Semantic else RetrievalMode.Hybrid
-      SearchStatement(s"WITH $ann$legs,"+CandidateSql.rerankCtes(mode,"session_id",SearchPolicy.tieBreak),annArgs++legArgs++List(text,text,queryVector),ann=true)
+      SearchStatement(s"WITH $ann$legs,"+CandidateSql.rerankCtes(mode,"session_id",PostgresSearch.vectorType(form),SearchPolicy.tieBreak),annArgs++legArgs++List(text,text,queryVector),ann=true)
     }
   }
   /** The one count that chooses the statement of a search with a text ([[LexicalRanking]]): the word lists that hold
@@ -811,18 +862,36 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   }
   /** The leg's visible set from the source side (the session index, not the vector index): pieces of the published
     * generations of visible sessions passing the filters (read as the authorization reads them), of a compatible
-    * profile. Arguments: the ACL's and filters', then the space. */
-  private def visibleChunks(fs: String): String =
-    s"ch_sources s JOIN ch_search_chunks ch ON ch.session_id=s.id CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r WHERE ${archive.indexVisible}$fs AND ${IndexProfiles.compatibleSql("ch.profile")}"
-  private def visibleCount(c: Connection,reader: String,q: SearchQuery): Long = {
+    * profile. Arguments: the ACL's and filters', then the space. `vectors`: the joins by which a statement that
+    * ranks the set reaches each piece's stored vector where a search row holds none
+    * ([[StoredVector.Text.referred]]); nothing where the row holds it, and nothing in a count. */
+  private def visibleChunks(fs: String,vectors: String): String =
+    s"ch_sources s JOIN ch_search_chunks ch ON ch.session_id=s.id CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r$vectors WHERE ${archive.indexVisible}$fs AND ${IndexProfiles.compatibleSql("ch.profile")}"
+  /** The count of a leg's visible set, up to its cap. Of the form `piece`: the rows that hold a vector of the
+    * configured dimensions. Of the form `text`: every search row of a profile of the configured space, with or
+    * without a reference (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R12): a served piece that
+    * has lost its reference then makes a leg short, and the leg is refused, where a count of the rows with a
+    * reference would let it pass unseen. */
+  private def visibleCount(c: Connection,reader: String,q: SearchQuery,stored: StoredVector): Long = {
     val (fs,fp)=filter(q.filter,None)
-    Sql.one(c,s"SELECT count(*) FROM (SELECT 1 FROM ${visibleChunks(fs)} AND vector_dims(ch.embedding)=${SearchPolicy.dimensions(config)} LIMIT ?) visible",
+    val vector=stored match { case StoredVector.Piece => s" AND vector_dims(ch.embedding)=${SearchPolicy.dimensions(config)}"; case _: StoredVector.Text => "" }
+    Sql.one(c,s"SELECT count(*) FROM (SELECT 1 FROM ${visibleChunks(fs,"")}$vector LIMIT ?) visible",
       (List[Sql.Param](reader,reader,reader)++fp++List(EmbeddingSpaceDescriptor.from(config.embedding).id,SemanticLeg.visibleCap(budget)))*)(_.getLong(1)).get
   }
-  private[chronicle] def legacyStatement(reader: String,q: SearchQuery,vector: Option[List[Double]]): SearchStatement = {
+  /** `stored`: as [[statement]]'s. Of the form `text` and in a mode that ranks by meaning, the corpus has each
+    * piece's stored vector through its reference, and the distance is the space's. */
+  private[chronicle] def legacyStatement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector]): SearchStatement = {
     val (fs,fp)=filter(q.filter,Some("g"))
     val semantic=q.mode!=SearchMode.Lexical
-    val distance=if(semantic) "embedding <=> ?::vector" else "0.0"
+    // What the corpus reads as a piece's vector, the joins that reach it, the distance to the query's vector, and
+    // that vector as the statement's parameter.
+    val (embedding,vectors,distance,queryVector)=if(!semantic) ("ch.embedding","","0.0",Nil) else {
+      val asked=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
+      PostgresSearch.compared(stored) match {
+        case StoredVector.Piece => ("ch.embedding","","embedding <=> ?::vector",List[Sql.Param](SearchPolicy.vector(asked,config)))
+        case text: StoredVector.Text => ("v.embedding",text.referred("ch.id"),text.distance("embedding"),List[Sql.Param](PostgresSearch.queryVector(text,asked,config)))
+      }
+    }
     val score=q.mode match {
       case SearchMode.Lexical => "lex"
       case SearchMode.Semantic => "1.0-distance"
@@ -831,7 +900,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val matches=if(q.mode==SearchMode.Lexical && q.query.nonEmpty) "WHERE lex>0" else ""
     val compatibility=if(semantic) " AND "+IndexProfiles.compatibleSql("g.profile") else ""
     val ties=SearchPolicy.tieBreakSql("")
-    SearchStatement(s"WITH corpus AS MATERIALIZED(SELECT ch.id,ch.ordinal,ch_passage_words(ch.value) AS document,ch.embedding,s.id AS session_id,g.id AS generation,g.revision FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision CROSS JOIN LATERAL(${GenerationRows.members(GenerationRows.Kind.Piece,"g.id")}) m JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=m.lo AND ch.ordinal<m.hi WHERE ${archive.indexVisible}$fs$compatibility),ranked AS(SELECT *,ts_rank_cd(document,websearch_to_tsquery('english',?)) AS lex,$distance AS distance FROM corpus),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,$ties) AS lr,row_number() OVER(ORDER BY distance,$ties) AS vr FROM ranked),scored AS(SELECT *,$score AS score FROM ranked2 $matches),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,$ties)",List(reader,reader,reader)++fp++(if(semantic) List(EmbeddingSpaceDescriptor.from(config.embedding).id) else Nil)++List(WordRule.websearch(q.query))++(if(semantic) List(SearchPolicy.vector(vector.getOrElse(throw DomainError("unavailable","query embedding unavailable")),config)) else Nil))
+    SearchStatement(s"WITH corpus AS MATERIALIZED(SELECT ch.id,ch.ordinal,ch_passage_words(ch.value) AS document,$embedding,s.id AS session_id,g.id AS generation,g.revision FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision CROSS JOIN LATERAL(${GenerationRows.members(GenerationRows.Kind.Piece,"g.id")}) m JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=m.lo AND ch.ordinal<m.hi$vectors WHERE ${archive.indexVisible}$fs$compatibility),ranked AS(SELECT *,ts_rank_cd(document,websearch_to_tsquery('english',?)) AS lex,$distance AS distance FROM corpus),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,$ties) AS lr,row_number() OVER(ORDER BY distance,$ties) AS vr FROM ranked),scored AS(SELECT *,$score AS score FROM ranked2 $matches),sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,$ties)",List(reader,reader,reader)++fp++(if(semantic) List(EmbeddingSpaceDescriptor.from(config.embedding).id) else Nil)++List(WordRule.websearch(q.query))++queryVector)
   }
   private[chronicle] def pageStatement(plan: SearchStatement,q: SearchQuery): SearchStatement = {
     val annRows=if(plan.ann) "(SELECT count(*) FROM ann) AS ann_rows," else ""
@@ -854,9 +923,12 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   private def run(reader: String,q: SearchQuery,scope: SessionScope,vector: Option[List[Double]],legacy: Boolean,materialization: ReadMaterialization): SearchResult = IndexedRead.transaction(db) { c =>
     materialization.begin(c)
     SearchPolicy.validateQuery(q,legacy)
-    if(q.mode!=SearchMode.Lexical) {
-      IndexProfiles.semantic(c,reader,archive,IndexProfileCatalog.current(config).preferred,materialization)
+    // The stored form of the configured space's vectors comes with the check of the space's descriptor: a mode
+    // that ranks by meaning builds its statements by it, and the lexical mode reads no form.
+    val stored=Option.when(q.mode!=SearchMode.Lexical) {
+      val form=IndexProfiles.semantic(c,reader,archive,IndexProfileCatalog.current(config).preferred,materialization)
       SemanticLeg.configure(c,budget)
+      form
     }
     // A malformed scope or filter is refused before the store is asked for the scope's sessions.
     if(!scope.isEmpty) { SessionScopePolicy.validate(scope); SearchPolicy.validate(q.filter) }
@@ -871,7 +943,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       taken(c,q,within.isDefined)
     } else Ranked.Every
     def execute(pass: LegPass): List[(Int,Option[Reference],Long)] = {
-      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector) else { val every=statement(reader,q,vector,pass,within); if(ranked==Ranked.Every) every else statement(reader,q,vector,pass,within,ranked) },q)
+      val page=pageStatement(if(legacy) legacyStatement(reader,q,vector,stored) else { val every=statement(reader,q,vector,stored,pass,within); if(ranked==Ranked.Every) every else statement(reader,q,vector,stored,pass,within,ranked) },q)
       Sql.rows(c,page.sql,page.args*) { r =>
         // A null session ID is the LEFT JOIN padding row for an empty page, not a nullable hit.
         val reference=Option(r.getObject("session_id",classOf[UUID])).map { id =>
@@ -883,7 +955,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     // Under a scope the leg ranks the scope's pieces exactly: complete, whatever the vector index could reach.
     val rows=if(!semanticLeg) execute(LegPass.Index).map((total,reference,_) => (total,reference))
       else if(within.isDefined) SemanticLeg.scoped(execute(LegPass.Exact)).map((total,reference,_) => (total,reference)) else
-      SemanticLeg.complete(c,budget,List(()))(passes => execute(passes.getOrElse((),LegPass.Index)))(rows => Map(() -> rows.head._3))(_ => visibleCount(c,reader,q))
+      SemanticLeg.complete(c,budget,List(()))(passes => execute(passes.getOrElse((),LegPass.Index)))(rows => Map(() -> rows.head._3))(_ => visibleCount(c,reader,q,PostgresSearch.compared(stored)))
         .map((total,reference,_) => (total,reference))
     materialization.admit(ReadSources.sum(rows.map((total,reference) => referenceBytes(total,reference))))
     val references=rows.flatMap(_._2)

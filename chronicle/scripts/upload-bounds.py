@@ -41,6 +41,19 @@ PROXY = os.environ.get('UPLOAD_BOUNDS_PROXY') == '1'
 STAGES = ('prefix', 'l5')
 STAGE = os.environ.get('UPLOAD_BOUNDS_STAGE', 'prefix')
 assert STAGE in STAGES, f'UPLOAD_BOUNDS_STAGE must be one of {STAGES}'
+# The stored form of the vectors of a run's embedding space (chronicle/server/src/main/scala/chronicle/StoredVector.scala;
+# ch_embedding_spaces.vector_form; docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md). `piece`: a 4-byte vector
+# in each chunk's row and in each search row, and the vector index over the search rows: the form of a space that a
+# release before the forms registered, which every deployed archive has until its first model change; a leg plants it
+# before its first start (plant_piece). `text`: one 2-byte vector for each distinct text of an owner in the space's own
+# vector table, which the space's own index is over, a reference for each piece in its reference table, and the queue of
+# the keys whose references went: the form of every space that a start registers, for which nothing is planted. A leg
+# that is of one form takes it and refuses the other. Leg H is of both and is told which by UPLOAD_BOUNDS_FORM, without
+# a default. A leg that is not listed (D, G) plants nothing, reads no vector by SQL of its own and states no form: its
+# database's space is the one that its first start registers, and it refuses a stated one (run_form).
+FORMS = ('piece', 'text')
+LEG_FORMS = {'A': ('piece',), 'B': ('piece',), 'E': ('piece',), 'H': FORMS}
+FORM = os.environ.get('UPLOAD_BOUNDS_FORM')
 # B only: the JSON summary (last line of the output) of an A run of the same tree, for the Archive search comparison.
 COMPARE_A = Path(os.environ['UPLOAD_BOUNDS_COMPARE_A']) if os.environ.get('UPLOAD_BOUNDS_COMPARE_A') else None
 # Where the run's large data goes (fixtures, collector state, downloads; the wrapper's --data-root holds the cluster's data
@@ -50,10 +63,12 @@ WEB_ROOT = Path(os.environ['CHRONICLE_WEB_ROOT']).resolve(strict=True) if os.env
 CHROMIUM = Path(os.environ['CHRONICLE_CHROMIUM']).resolve(strict=True) if os.environ.get('CHRONICLE_CHROMIUM') else None
 
 # Production values (spec §9): the server at the 8 GiB container's native default heap (80 %) with the default indexing
-# budget (2^31 - 1, no configuration key); PostgreSQL with production's current settings (reports/deploy4/PREP.md).
+# budget (2^31 - 1, no configuration key); PostgreSQL with production's current settings (reports/deploy4/PREP.md; the
+# role's work_mem is the team deployment's 64 MB, by its chart since 2026-11-26 and the operations text, "Memory": it
+# was 4 MB here until 2026-12-07, which is the default of the repository's PostgreSQL module).
 PRODUCTION_HEAP = 6871947673
 PRODUCTION_BUDGET = 2147483647
-PRODUCTION_ROLE_SETTINGS = dict(statement_timeout='30s', lock_timeout='35s', idle_in_transaction_session_timeout='1min', work_mem='4MB')
+PRODUCTION_ROLE_SETTINGS = dict(statement_timeout='30s', lock_timeout='35s', idle_in_transaction_session_timeout='1min', work_mem='64MB')
 PRODUCTION_MAX_WAL_SIZE = '1GB'
 BODY_BYTES = 268435456
 DEPLOYMENT_FILE_BYTES = 8 * GiB
@@ -74,6 +89,8 @@ ANN_PROBE_QUERY, SEARCH_QUERY_CHARS = 'synthetic annotation of the session', 200
 # The sampled publication (first sample after W → first sample showing the switch) against the server's logged seconds
 # (truncated): each end up to one sampling period late, one second of truncation.
 PUBLICATION_TOLERANCE_S = 2 * INDEX_SAMPLE_S + 1
+# What the rate of the search rows that P3 inserts is, by the stored form of the space (phase_split).
+P3_RATE = {'piece': 'HNSW rows/s', 'text': 'search rows/s'}
 DISK_SAMPLE_S = 10
 SMOKE_BUDGET = 96 * MiB
 # Targets of spec §9: L3 Archive search of a rare literal, the 1 GiB and 4.4 GB runs' difference; L1 CLI download RSS;
@@ -89,6 +106,8 @@ NOT_RUN_EXIT = 3
 # H (ACC3b): appends of +0.5 % after the root, the stub's mean passage length in windows (E1X's bounded shape), the
 # longest wait for one append's publication.
 H_APPENDS, H_GROWTH, H_PASSAGE_WINDOWS, H_JOB_WAIT_S = 10, 0.005, 10, 3600
+# H in the stored form `text`: the pieces whose stored vectors the harness's conversion of a vector is checked against.
+H_CONVERSION_PROBES = 8
 # The server's `indexing` capacities when the key is absent (Core.scala IndexingCapacity.defaults): an explicit `indexing`
 # object must name them; the same embedding batch size keeps the checkpoints' grouping.
 INDEXING_DEFAULTS = dict(annotationSessions=4, embeddingRequests=8, embeddingBatchSize=16)
@@ -149,6 +168,29 @@ def skip(label, reason):
     """A leg of this stage that cannot run with these binaries: reported, and the run ends incomplete (never passed)."""
     not_run.append(f'{label}: {reason}')
     print('not run -', label, '-', reason, flush=True)
+
+
+def run_form(run):
+    """The stored form that the leg `run` states for its embedding space (FORMS): UPLOAD_BOUNDS_FORM for a leg of more
+    than one form, which has no default; the one form of a leg of one; None for a leg that states none. A form that is
+    not the leg's is refused, as a missing one is where the leg has two: a usage error (exit 2) before anything is
+    started."""
+    forms = LEG_FORMS.get(run, ())
+    if FORM is None and len(forms) == 1:
+        return forms[0]
+    if FORM is None and not forms:
+        return None
+    if FORM in forms:
+        return FORM
+    stated = 'UPLOAD_BOUNDS_FORM is not set' if FORM is None else f'UPLOAD_BOUNDS_FORM={FORM}'
+    if len(forms) > 1:
+        reason = f'the leg runs in the stored form {" or ".join(forms)} of its embedding space and has no default: set UPLOAD_BOUNDS_FORM to one of them'
+    elif forms:
+        reason = f'the leg is of the stored form {forms[0]} of its embedding space alone'
+    else:
+        reason = 'the leg states no stored form of its embedding space (its first start registers the space): unset UPLOAD_BOUNDS_FORM'
+    print(f'leg {run}: {stated}: {reason}', file=sys.stderr)
+    sys.exit(2)
 
 
 def smoke_budget():
@@ -1123,6 +1165,50 @@ class IndexWatch:
         return time.monotonic()
 
 
+def embedding_space(embedding):
+    """The embedding space of a server whose configuration has the block `embedding`, as the server derives it
+    (ponygirls.retrieval.EmbeddingSpace): its id, the SHA-256 of its descriptor, and the descriptor."""
+    descriptor = json.dumps(['embedding-space-v2', embedding['model'], embedding['revision'], embedding['dimensions'], embedding['sendDimensions'],
+                             embedding['queryPrefix'], embedding['documentPrefix'], 'cosine'], separators=(',', ':'))
+    return hashlib.sha256(descriptor.encode()).hexdigest(), descriptor
+
+
+def plant_piece(embedding):
+    """The row of the embedding space of `embedding`, written before a run's first start on its new database as the
+    release before the stored forms registered a space (Harness.prepare has the reasons)."""
+    space, descriptor = embedding_space(embedding)
+    sql("CREATE TABLE ch_embedding_spaces(id text PRIMARY KEY, descriptor jsonb NOT NULL); "
+        "INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(:'arg0',:'arg1'::jsonb) ON CONFLICT DO NOTHING", space, descriptor)
+
+
+def text_relations(space):
+    """Of the embedding space whose id is `space`, in the form `text` (StoredVector.Text): its vector table and that
+    table's index, which is the space's one vector index; its reference table, that table's index, and its trigger,
+    which queues the key of each reference that goes; all named by the first 32 hexadecimal digits of the id."""
+    vectors, references = f'ch_text_vectors_{space[:32]}', f'ch_text_pieces_{space[:32]}'
+    return dict(vectors=vectors, index=f'{vectors}_hnsw', references=references, referencesIndex=f'{references}_text', trigger=f'{references}_removed')
+
+
+def registered(label, embedding, form):
+    """After a start: the embedding space of `embedding` is the one registered, of the form `form`, and the database
+    has that form's objects and none of the other's (StoredVector.scala). `piece`: the vector index over the search
+    rows of the space's dimensions, and no table of the space's own. `text`: the space's two tables, each with its
+    index (valid, and on that table), and the reference table's trigger; and no vector index over the search rows,
+    which a start neither asks for nor builds for such a space (PostgresLifecycle)."""
+    space = embedding_space(embedding)[0]
+    names = text_relations(space)
+
+    def index(name, table):
+        return f"EXISTS(SELECT 1 FROM pg_index i WHERE i.indexrelid=to_regclass('{name}') AND i.indrelid=to_regclass('{table}') AND i.indisvalid)"
+    rows = sql(f"SELECT id, vector_form, to_regclass('ch_search_hnsw_d{embedding['dimensions']}') IS NOT NULL, to_regclass('{names['vectors']}') IS NOT NULL, "
+               f"{index(names['index'], names['vectors'])}, to_regclass('{names['references']}') IS NOT NULL, {index(names['referencesIndex'], names['references'])}, "
+               f"EXISTS(SELECT 1 FROM pg_trigger t WHERE t.tgrelid=to_regclass('{names['references']}') AND t.tgname='{names['trigger']}' AND NOT t.tgisinternal) "
+               "FROM ch_embedding_spaces")
+    objects = {'piece': ('with the vector index over the search rows and none of the objects of a space of the form text', ['t', 'f', 'f', 'f', 'f', 'f']),
+               'text': ('with its two tables, their indexes and its trigger, and no vector index over the search rows', ['f', 't', 't', 't', 't', 't'])}[form]
+    check(f'{label}: the run\'s embedding space is the one registered and of the form {form}, {objects[0]}', rows == [[space, form] + objects[1]], rows)
+
+
 class Harness:
     """One run's server side at the default bounds (spec §9): the default heap and indexing budget, the deployment limits."""
     def __init__(self, root, run):
@@ -1164,6 +1250,7 @@ class Harness:
                                    revision='upload-bounds', dimensions=DIMENSIONS, sendDimensions=False, timeoutSeconds=60, maxResponseBytes=4 * MiB)
         self.config.write_text(json.dumps(config))
         self.server = None
+        self.form = None  # the stored form of the run's embedding space, once the leg has stated it (prepare)
         self.collector = Collector(root, self.origin, self.token_file, max_file_bytes, DEPLOYMENT_MESSAGES)
         note(f'run {run} (stage {STAGE}): server heap {self.heap} B, indexing budget {self.budget}{" (default)" if SCALE == 1 else " (development scale)"}, '
              f'maxFileBytes {max_file_bytes} (server and collector), maxMessages {DEPLOYMENT_MESSAGES}, maxRecordBytes {RECORD_BYTES}, '
@@ -1199,6 +1286,41 @@ class Harness:
                 return response.status, json.loads(response.read())
         except urllib.error.HTTPError as error:
             return error.code, json.loads(error.read())
+
+    # --- the stored form of the embedding space's vectors
+
+    def embedding(self):
+        """The block `embedding` of the configuration of the run's server."""
+        return json.loads(self.config.read_text())['embedding']
+
+    def space(self):
+        """The embedding space of the run's server as the server derives it from its `embedding` block
+        (ponygirls.retrieval.EmbeddingSpace): its id, the SHA-256 of its descriptor, and the descriptor."""
+        return embedding_space(self.embedding())
+
+    def prepare(self, form):
+        """States the stored form of the run's embedding space (FORMS; StoredVector.scala), before the run's first start
+        on its new database.
+        `piece` (a vector in the rows of each chunk and of each search row, the vector index over the search rows) is
+        planted. The space's row is written as the release before the stored forms registered a space: into that
+        release's registry (migration 007's table, which has no column of forms), by its statement, which names no form
+        (IndexProfiles.register at 1936d9ca7). The start then finds the space registered, and migration 044 gives the
+        row the form `piece`: the form of every deployed archive until its first model change. For the legs whose own
+        SQL reads and counts the vectors of rows, B and, in this form, H; and for legs A and E (plant_piece), whose
+        assertions were validated in this form: they started the server of a release before the stored forms until
+        those halves were retired, start none now, and keep the form.
+        `text` (no vector in a row and no index over the search rows: the space's own tables, its own index and the
+        queue) needs nothing: without a row the run's first start registers the space in that form and makes its
+        objects (IndexProfiles.register, StoredVector.Text.establish). For leg H in this form."""
+        assert form in FORMS, form
+        self.form = form
+        if form == 'piece':
+            plant_piece(self.embedding())
+
+    def registered(self, label, form):
+        """After a start: the run's embedding space is the one registered, of the form `form`, with that form's objects
+        and none of the other's (registered)."""
+        registered(label, self.embedding(), form)
 
     # --- state
 
@@ -1297,6 +1419,7 @@ class Harness:
         time within two sampling periods. Then semantic and hybrid search, CLI and MCP, find the session by a query equal to
         one of its chunks' text, and STEADY_SEARCHES more of each answer."""
         ended = watch.finish(label)
+        assert self.form in FORMS, 'the leg states the stored form of its embedding space before it indexes (prepare)'
         job, samples, probes, started, sample = watch.job, watch.samples, watch.probes, watch.started, watch.samples[-1]
         (self.root / f'index-{label.split()[0]}.jsonl').write_text(''.join(json.dumps(x) + '\n' for x in samples))
         split = phase_split(samples)
@@ -1315,7 +1438,7 @@ class Harness:
         job_row = self.indexed(label, session, revision)
         check(f'{label}: the server logged the switch of that job ({switched})', len(switched) == 1, switched)
         if split['unresolved']:
-            skip(f'{label}: the phase split (claim, count, W, P1, P2, P3, switch) and HNSW rows/s',
+            skip(f'{label}: the phase split (claim, count, W, P1, P2, P3, switch) and {P3_RATE[self.form]}',
                  f'not measured: no sample shows the boundaries {split["unresolved"]} at {INDEX_SAMPLE_S} s sampling')
         else:
             logged_seconds = int(switched[0][1])
@@ -1373,9 +1496,10 @@ class Harness:
                        "JOIN ch_generations g ON g.id=r.generation WHERE g.session_id=:'arg0')", session)) == 0
 
     def reader_answers(self, session, queries):
-        """What readers see of the session's published head, normalized up to ids: lexical, semantic and hybrid search for
-        each query, chunk pages at the start, middle and end, the session's metadata, passage pages at the start and end of
-        the published view."""
+        """What readers see of the session's published head, as they get it, ids and all: lexical, semantic and hybrid
+        search for each query, chunk pages at the start, middle and end, the session's metadata, passage pages at the start
+        and end of the published view. A comparison of heads numbers the ids of the answers that it compares, over those
+        answers alone (normalized; H7 (4))."""
         answers = {}
         for query in queries:
             for mode in ('lexical', 'semantic', 'hybrid'):
@@ -1390,7 +1514,7 @@ class Harness:
         for offset in sorted({0, max(0, passages - PAGE)}):
             answers[f'passages @{offset}'] = self.reader().result('passages', session, '--revision', str(revision), '--generation', generation, '--offset', str(offset),
                                                                   '--limit', str(PAGE))[0]
-        return normalized(answers, session)
+        return answers
 
     def search_outcome(self, mode, query):
         """One CLI search: ok (with the result), unavailable, or another failure; its latency."""
@@ -1633,9 +1757,12 @@ def phase_split(samples):
     """The job's phases from the database samples, each boundary at the first sample showing it (so up to INDEX_SAMPLE_S
     late): the wait for a claim, the count pass (claimed, windows not yet counted), W (windows), P1 (staged phase
     Passages), P2 (phase Pieces until search rows are inserted), P3 (search rows, until the switch); HNSW rows per second
-    over P3 and per sample. A boundary no sample shows (a claim before the first sample, a phase shorter than the sampling
-    period — W included: it needs a sample with the windows counted and not all done —, a job that did not complete) is
-    listed in `unresolved` and every duration that depends on it is None: nothing falls back to a zero-length phase."""
+    over P3 and per sample (the search rows that P3 inserts: in a space of the form `piece` each is an insertion into the
+    index over the search rows; in one of the form `text` a search row holds no vector and the index's insertions are
+    P2's, with the vector rows: P3_RATE). A boundary no sample shows (a claim before the first sample, a phase shorter
+    than the sampling period — W included: it needs a sample with the windows counted and not all done —, a job that did
+    not complete) is listed in `unresolved` and every duration that depends on it is None: nothing falls back to a
+    zero-length phase."""
     def first(predicate, after=0):
         return next((i for i in range(after, len(samples)) if predicate(samples[i])), None)
     end = len(samples) - 1 if samples and samples[-1]['state'] == 'Complete' else None
@@ -1680,8 +1807,15 @@ def wal_per_raw_byte(phase_name, raw_bytes):
 def run_a(root):
     """A′ (1 GiB): replacement of 1,000,000,000 raw bytes, +5 % append (incremental with L2), the maxFileBytes boundary,
     a 16 MiB session that indexes, the head's indexing verdict, reads with the L3 search target, the L1 downloads; then the
-    S2 -> S1 rollback (down-025, the S1 binary with workers) and the same verdicts."""
-    s1 = Path(os.environ['CHRONICLE_S1_SERVER']).resolve(strict=True)
+    scripts of the S2 -> S1 way back of 2026-11 (down-025; at stage l5 the five before it), applied after the streamed
+    publication (A7).
+    The leg ended with the S1 binary on that database (A8). That is retired: the binary refuses the configuration that
+    this harness writes (annotation.requestPolicy is an object since 2a964acc7), and no release before migration 035 is
+    one to go back to. A7 stays for what it still shows: the scripts apply, in the order of docs/operations.md, after a
+    native server's streamed publication, each leaving the published generation. It starts no earlier release, and it
+    is no complete way back from this tree, which would begin with down-035 and down-034.
+    On an embedding space of the form `piece`, planted before the first start (Harness.prepare): the form in which the
+    leg's assertions were validated."""
     h = Harness(root, 'A')
     big = Fixture(h.collector.sessions('--u8-a--') / 'big.jsonl', 'u8-a-big')
     small = Fixture(h.collector.sessions('--u8-a-small--') / 'small.jsonl', 'u8-a-small')
@@ -1690,7 +1824,9 @@ def run_a(root):
     note(f'fixture big {json.dumps(big.summary())} in {time.monotonic() - started:.1f} s')
     # Stage l5: the uploads go to a server without workers, so revision 1's job is superseded by the append before any
     # lane claims it (a running job would index revision 1 whole, then revision 2 again).
+    h.prepare('piece')
     h.start('A-S2-uploads' if STAGE == 'l5' else 'A-S2', mode='serve-standby' if STAGE == 'l5' else 'serve')
+    h.registered('A', 'piece')
     with Phase('A1 replacement upload of the 1 GB session'):
         h.uploaded('A1', h.collector.once('A1 replacement'), 1, 1)
         session, first = h.stored('A1', big, 1, False)
@@ -1744,14 +1880,15 @@ def run_a(root):
     published = one("SELECT published FROM ch_sources WHERE id=:'arg0'", session)
     # Stage l5: down-036 (down-028 refuses while the word lists exist), down-031, down-028, down-027, down-026, then down-025, as
     # docs/operations.md orders them; 029's columns, which the earlier release ignores, stay (down-029 drops them, between
-    # down-031 and down-028).
+    # down-031 and down-028). No server is started after them (the docstring): the phase shows that the scripts apply
+    # in this order on the database of a streamed publication. The tokens' and the sessions' moves are not taken back.
     downs = [('036', 'chronicle/scripts/down-036-search-words.sql', "to_regclass('public.ch_search_words') IS NULL"),
              ('031', 'chronicle/scripts/down-031-annotation-partials.sql', "to_regclass('public.ch_annotation_partials') IS NULL"),
              ('028', 'chronicle/scripts/down-028-generation-lineage.sql', "to_regclass('public.ch_lineage_segments') IS NULL"),
              ('027', 'chronicle/scripts/down-027-window-reuse.sql', "to_regclass('public.ch_index_checkpoint_refs') IS NULL"),
              ('026', 'chronicle/scripts/down-026-staged-generations.sql', "to_regclass('public.ch_staged_generations') IS NULL"),
              ('025', 'chronicle/scripts/down-025-uploads.sql', "to_regclass('public.ch_uploads') IS NULL")][0 if STAGE == 'l5' else 5:]
-    with Phase(f'A7 down-{"/down-".join(n for n, _, _ in downs)} (S2 -> S1 rollback)'):
+    with Phase(f'A7 down-{"/down-".join(n for n, _, _ in downs)} (the scripts of the S2 -> S1 way back; no earlier release is started)'):
         env = dict(os.environ, PGPASSWORD=Path(DATABASE['passwordFile']).read_text().strip())
         for number, script, gone in downs:
             base = ['psql', '-X', '-q', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p', LOCATION[1], '-U', DATABASE['user'], '-d', LOCATION[2], '-f', script]
@@ -1763,33 +1900,19 @@ def run_a(root):
             check(f'A7: down-{number} applies ({script.rsplit("/", 1)[1]}: its tables dropped, committed revisions and published generations kept)',
                   applied.strip().splitlines()[-1] == f'DOWN{number}.result|applied' and lines[f'DOWN{number}.result'] == 'preflight-complete'
                   and sql(f"SELECT {gone}") == [['t']] and one("SELECT published FROM ch_sources WHERE id=:'arg0'", session) == published, applied)
-    h.start('A-S1', s1)
-    with Phase('A8 S1 binary with workers: the same verdicts'):
-        check('A8: the S1 binary serves the same heads', h.head(session)['revision'] == 2 and h.source_revision(small_session) == 1 and h.published(small_session) == 1)
-        a8 = h.reads('A8', big, session, 2, targets=False)
-        if STAGE == 'prefix':
-            job_id, fence = one("SELECT id, fence FROM ch_jobs WHERE session_id=:'arg0' AND revision=2", session)
-            h.reader().call('jobs', 'retry', job_id, '--yes', '--auth', 'session')
-            h.wait('A8 retried job claimed', lambda: one("SELECT state='Failed' AND fence>:'arg1'::bigint FROM ch_jobs WHERE id=:'arg0'", job_id, fence) == 't')
-            h.budget_verdict('A8 (S1, retried)', session, 2)
-        else:
-            check('A8: the S1 binary keeps the streamed publication: the head job Complete, its generation published',
-                  h.jobs(session)[-1]['state'] == 'Complete' and one("SELECT published FROM ch_sources WHERE id=:'arg0'", session) == published)
-            a8_search = h.search_outcome('semantic', ANN_PROBE_QUERY)
-            check(f'A8: the S1 binary answers a semantic search with the session ({a8_search["seconds"]} s)',
-                  a8_search['outcome'] == 'ok' and session in json.dumps(a8_search.get('result')), a8_search.get('error'))
-    s1_summary = h.stop()
     h.stub.stop()
     return dict(fixture=big.summary(), small=small.summary(), heads=dict(first=first, appended=head, small=small_head), smallJob=small_job, indexing=a5,
-                jobs=h.jobs(session), budget=h.budget, walPerRawByte=wal, reads=dict(S2=a6, S1=a8), downloads=a6_downloads,
-                servers=[x for x in (uploads, s2, s1_summary) if x])
+                jobs=h.jobs(session), budget=h.budget, walPerRawByte=wal, reads=dict(S2=a6), downloads=a6_downloads,
+                servers=[x for x in (uploads, s2) if x])
 
 
 def run_b(root):
     """B′ (≥ 4 GiB): 4,400,000,000 raw bytes with records of 9-20 MiB (large parts), appended to, the collector direct
     (U8 finding 1); pages holding the large records through the CLI; downloads ≥ 4 GiB byte-exact; the L3 search target
     and its spread against an A run (UPLOAD_BOUNDS_COMPARE_A); the head's indexing verdict while other sessions index;
-    stage l5: then a ≈ 1 % append to the indexed head and its incremental publication (incremental_append)."""
+    stage l5: then a ≈ 1 % append to the indexed head and its incremental publication (incremental_append).
+    On an embedding space of the form `piece`, planted before the first start (Harness.prepare): the append's accounting
+    is of that form."""
     h = Harness(root, 'B')
     if RESUME:
         return resume_b(h)
@@ -1807,7 +1930,9 @@ def run_b(root):
         fixture.write(int(3 * MiB * max(SCALE, 0.1)))
     note(f'fixture big {json.dumps(big.summary())} in {time.monotonic() - started:.1f} s')
     # Stage l5: the uploads go to a server without workers (as in A), then a server with workers indexes the head.
+    h.prepare('piece')
     h.start('B-S2-uploads' if STAGE == 'l5' else 'B-S2', mode='serve-standby' if STAGE == 'l5' else 'serve')
+    h.registered('B', 'piece')
     with Phase('B1 replacement upload of the 4.4 GB session and four small sessions'):
         h.uploaded('B1', h.collector.once('B1 replacement'), 5, 5)
         session, first = h.stored('B1', big, 1, False)
@@ -1952,17 +2077,20 @@ def resume_b(h):
     check(f'resume: the restored head is revision 2 published with the file\'s {big.bytes:,} bytes and digest',
           head['revision'] == 2 and head['rawBytes'] == big.bytes and head['digest'] == big.sha256() and h.published(session) == 2, head)
     h.start('B-S2-append')
+    h.registered('resume', 'piece')
     b6 = incremental_append(h, big, session, head)
     s2 = h.stop()
     h.stub.stop()
     return dict(resumed=True, fixture=big.summary(), append=b6, servers=[s2])
 
 
-def table_writes():
-    """Cumulative tuples inserted, updated and deleted per generation table (pg_stat_user_tables), once two reads 2 s apart
-    agree and at least PGSTAT_FLUSH_S passed: the server's idle backends have flushed their counters."""
+def table_writes(tables):
+    """Cumulative tuples inserted, updated and deleted per table of `tables` (pg_stat_user_tables; the generation tables,
+    and for a space of the form `text` its own two tables and the queue as well: Space.tables), once two reads 2 s
+    apart agree and at least PGSTAT_FLUSH_S passed: the server's idle backends have flushed their counters."""
     def read():
-        rows = sql("SELECT relname, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_user_tables WHERE relname IN (" + ','.join(f"'{t}'" for t in GENERATION_TABLES) + ")")
+        rows = sql("SELECT relname, n_tup_ins, n_tup_upd, n_tup_del FROM pg_stat_user_tables WHERE relname IN (" + ','.join(f"'{t}'" for t in tables) + ")")
+        assert sorted(row[0] for row in rows) == sorted(tables), (rows, tables)
         return {name: dict(ins=int(ins), upd=int(upd), dele=int(dele)) for name, ins, upd, dele in rows}
     started, last = time.monotonic(), read()
     while True:
@@ -2003,7 +2131,9 @@ def incremental_append(h, big, session, previous):
     at the new end equals the new generation's last pieces; the prefix (chunk pages below window K, a rare literal's hits)
     unchanged; semantic and hybrid search, CLI and MCP, find the session first by a chunk the append wrote and by one of the
     first index. Recorded: segment rows, retired search rows, the HNSW index's growth, the lag from the commit to the logged
-    switch, the peak heap, semantic probes while it published (none unavailable)."""
+    switch, the peak heap, semantic probes while it published (none unavailable).
+    Of the form `piece` (Harness.prepare): the chunk updates that it bounds are of vectors in rows, which the retirement of
+    a `text` space does not make (it deletes a reference), and the index it measures is the one over the search rows."""
     parent = one("SELECT published FROM ch_sources WHERE id=:'arg0'", session)
     names = ['lineage', 'version', 'parent', 'pieces', 'lastWindow', 'cutFirstOrdinal', 'cutOpenPassagePieces', 'cutWindows', 'cutBytes']
 
@@ -2021,7 +2151,7 @@ def incremental_append(h, big, session, previous):
         prefix_before = prefix_view(h, session, first_ordinal)
         absent = h.reader().result('search', MARKER_B6, '--mode', 'lexical', '--limit', '10')[0]['hits']
         check(f'B6: before the append a lexical search for its marker {MARKER_B6!r} finds nothing', not absent, absent[:1])
-    writes_before = table_writes()
+    writes_before = table_writes(GENERATION_TABLES)
     search_before, hnsw_before, calls_before, lsn, began = search_rows(), hnsw(), h.stub.counts(), wal_lsn(), time.monotonic()
     with Phase('B6 append (+44,000,000 bytes with one 10 MiB record) to the indexed head'):
         head = b_append(h, big, 'B6', previous, MARKER_B6)
@@ -2035,7 +2165,7 @@ def incremental_append(h, big, session, previous):
         check(f'B7: the job of revision {revision} completes ({sample["attempts"]} attempt(s))', sample['state'] == 'Complete', sample)
         job_row = h.indexed('B7', session, revision)
         h.wait('B7 search row retirement', lambda: one("SELECT count(*) FROM ch_search_retirements WHERE session_id=:'arg0'", session) == '0')
-        writes = writes_between(writes_before, table_writes())
+        writes = writes_between(writes_before, table_writes(GENERATION_TABLES))
         wal, calls = wal_since(lsn), {k: v - calls_before[k] for k, v in h.stub.counts().items()}
         generation = one("SELECT published FROM ch_sources WHERE id=:'arg0'", session)
         new = lineage(generation)
@@ -2196,7 +2326,11 @@ def run_d(root):
 
 def run_e(root):
     """Gate O (test-main-collector.sh, unchanged) against this tree's server: the server at the default heap, -XX:+PrintGC and
-    probed every 100 ms while it runs; the old collector's heap bounded with --trace-gc."""
+    probed every 100 ms while it runs; the old collector's heap bounded with --trace-gc.
+    On an embedding space of the form `piece`, planted before gate O's start of the server, the leg's first
+    (plant_piece): the form in which the leg's assertions were validated. test-raw-compat.sh, which follows, starts
+    this tree's server alone since its half with the base server was retired: the leg starts no server of another
+    release."""
     node, entry = packaged(os.environ['MAIN_COLLECTOR'])
     assert shutil.which('git') is not None, 'git on PATH (the collector reads repositories)'
     server_log, probe, probe_stop, collector_log = root / 'server-E.log', root / 'probe-E.txt', root / 'probe-E.stop', root / 'collector-E.log'
@@ -2223,12 +2357,17 @@ exit "${{PIPESTATUS[0]}}"
 """)
     for wrapper in (server_wrapper, collector_wrapper):
         wrapper.chmod(0o700)
+    # The space of the servers that the two scripts start: each writes the example configuration's `embedding` block
+    # with 3 dimensions (test-main-collector.sh, test-raw-compat.sh).
+    embedding = dict(json.loads(Path('chronicle/config.example.json').read_text())['embedding'], dimensions=3)
+    plant_piece(embedding)
     started = time.monotonic()
     result = subprocess.run(['bash', 'chronicle/scripts/test-main-collector.sh'], env=dict(os.environ, CHRONICLE_SERVER=str(server_wrapper), MAIN_COLLECTOR=str(collector_wrapper),
                             CHRONICLE_CLI=str(CLI)), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=1800)
     print(result.stdout, result.stderr[-4000:], sep='\n', flush=True)
     passed = [json.loads(line) for line in result.stdout.splitlines() if line.startswith('{')]
     check('E: gate O passes against the S2 server', result.returncode == 0 and passed and passed[-1]['status'] == 'passed', result.returncode)
+    registered('E', embedding, 'piece')
     # The probe runs in its own session, so gate O's stop of the server does not end it. The server's measured interval
     # runs from the probe's first 200 to gate O's stop request (SIGTERM, recorded by the wrapper in wall-clock time and
     # placed on the probe's monotonic clock through the last sample before it); the probe must outlive it.
@@ -2266,8 +2405,8 @@ exit "${{PIPESTATUS[0]}}"
           f'{probe_summary.get("maxMs")} ms), none was missing for more than {probe_summary["allowedGapMs"]} ms (longest {probe_summary["maxGapMs"]} ms), '
           f'and the probe outlived the server', probe_summary['maxGapMs'] is not None and probe_ok(probe_summary), probe_summary)
     check('E: no out-of-memory on either side', server['outOfMemory'] == 0 and not collector['outOfMemory'], (server, collector))
-    # R2's raw read compatibility on the same owned database after gate O: tree server × base CLI, base server × tree
-    # CLI, tree × tree byte-exact (its own servers, serve-standby, one after the other).
+    # R2's raw read compatibility on the same owned database after gate O: tree server × base CLI, and tree × tree
+    # byte-exact (its own server, serve-standby).
     compat_started = time.monotonic()
     compat = subprocess.run(['bash', 'chronicle/scripts/test-raw-compat.sh'], env=dict(os.environ, CHRONICLE_CLI=str(CLI)), stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=1800)
@@ -2338,6 +2477,35 @@ def run_g(root):
                 servers=[s2])
 
 
+class Space:
+    """The run's embedding space as leg H's own statements take it: its `id`, the stored `form` of its vectors (FORMS;
+    StoredVector.scala), and what the statements take from that form. `index`: the vector index that a leg of the form
+    scans (of `piece` the index over the search rows of the space's dimensions, of `text` the space's own). `cast`:
+    the type to which a statement casts the query's vector (`vector`, or the stored type of a `text` space). `tables`:
+    whose writes an append's accounting reads (the generation tables, and for `text` the space's vector table, its
+    reference table and the queue of the keys to erase). `vectors`, `references`, `queue`: those three relations of a
+    `text` space (text_relations; None for `piece`, which has none). `names` fills the statements' templates."""
+    def __init__(self, form, identifier):
+        assert form in FORMS, form
+        relations = text_relations(identifier)
+        self.form, self.id = form, identifier
+        self.vectors, self.references, self.queue = (relations['vectors'], relations['references'], 'ch_text_erasures') if form == 'text' else (None, None, None)
+        self.index = {'piece': f'ch_search_hnsw_d{DIMENSIONS}', 'text': relations['index']}[form]
+        self.cast = {'piece': 'vector', 'text': f'halfvec({DIMENSIONS})'}[form]
+        self.tables = GENERATION_TABLES + {'piece': (), 'text': (self.vectors, self.references, self.queue)}[form]
+        self.names = dict(vectors=self.vectors, references=self.references, index=self.index, cast=self.cast, dimensions=DIMENSIONS)
+
+    def queued(self):
+        """The rows of the queue of the keys to erase that are of the space (a space of the form `text`)."""
+        return int(one(f"SELECT count(*) FROM {self.queue} WHERE space=:'arg0'", self.id))
+
+
+# The words of leg H's checks that are of the stored form: what an exact leg is over, and the writes that an append's
+# accounting sums.
+EXACT_LEG_WORDS = {'piece': 'original-vector leg over every visible row', 'text': 'stored-vector leg over every visible piece'}
+ACCOUNTED_WRITES = {'piece': 'generation table writes', 'text': 'table writes (the generation tables, the space\'s two tables and the queue)'}
+
+
 # H (1): the session's visible indexed rows per kind, from the published generation's segment rows valid at its version
 # (GenerationRows.members); each row's text without the identifiers that legitimately differ between publications of
 # the same content, excluded by name (STORED_EXCLUDED, listed in the report); per kind the count and the MD5 over the
@@ -2351,14 +2519,27 @@ STORED_HELD = """WITH g AS (SELECT gg.id, gg.lineage, gg.lineage_version AS v FR
   held AS (SELECT m.kind, m.origin, m.lo_major, m.lo, m.hi_major, m.hi FROM g JOIN ch_lineage_segments m ON m.lineage=g.lineage AND m.since<=g.v AND (m.until IS NULL OR m.until>g.v))"""
 # A piece's fields: compared ones, and the excluded search-row revision, digested separately to show which differ. Not
 # among them: the old `document` columns of the chunk and of the search row, which no publication writes any more
-# (NULL; word-search specification R24).
-PIECE_FIELDS = {'chunk.value': "(c.value - 'id')::text", 'chunk.embedding': 'c.embedding::text',
-                'link.passage_ordinal': 'p.passage_ordinal::text', 'link.piece_ordinal': 'p.piece_ordinal::text', 'search.session_id': 'sc.session_id::text',
-                'search.profile': 'sc.profile', 'search.ordinal': 'sc.ordinal::text', 'search.embedding': 'sc.embedding::text'}
+# (NULL; word-search specification R24). By the stored form of the space (Space). `piece`: the vector is in the
+# chunk's row and in the search row, and both are compared. `text`: neither row holds one (asserted of every row:
+# references), and a piece's vector is its owner's text's, reached through the piece's reference
+# (StoredVector.Text.referred): the reference's owner and key and the stored 2-byte vector are compared, by content.
+PIECE_FIELDS = {
+    'piece': {'chunk.value': "(c.value - 'id')::text", 'chunk.embedding': 'c.embedding::text',
+              'link.passage_ordinal': 'p.passage_ordinal::text', 'link.piece_ordinal': 'p.piece_ordinal::text', 'search.session_id': 'sc.session_id::text',
+              'search.profile': 'sc.profile', 'search.ordinal': 'sc.ordinal::text', 'search.embedding': 'sc.embedding::text'},
+    'text': {'chunk.value': "(c.value - 'id')::text",
+             'link.passage_ordinal': 'p.passage_ordinal::text', 'link.piece_ordinal': 'p.piece_ordinal::text', 'search.session_id': 'sc.session_id::text',
+             'search.profile': 'sc.profile', 'search.ordinal': 'sc.ordinal::text',
+             'reference.owner': 'r.owner', 'reference.text_key': "encode(r.text_key, 'hex')", 'vector.embedding': 'x.embedding::text'}}
 PIECE_EXCLUDED_FIELDS = {'search.revision (excluded)': 'sc.revision::text'}
-PIECE_SOURCE = """held m JOIN ch_chunks c ON m.kind='piece' AND c.generation=m.origin AND c.ordinal>=m.lo AND c.ordinal<m.hi
-                 LEFT JOIN ch_problem_pieces p ON p.generation=c.generation AND p.chunk_id=c.id LEFT JOIN ch_search_chunks sc ON sc.id=c.id"""
-PIECE_TEXT = "concat_ws('|', c.ordinal, " + ', '.join(f"coalesce({expression}, '-')" for expression in PIECE_FIELDS.values()) + ")"
+PIECE_SOURCE = {
+    'piece': """held m JOIN ch_chunks c ON m.kind='piece' AND c.generation=m.origin AND c.ordinal>=m.lo AND c.ordinal<m.hi
+                 LEFT JOIN ch_problem_pieces p ON p.generation=c.generation AND p.chunk_id=c.id LEFT JOIN ch_search_chunks sc ON sc.id=c.id""",
+    'text': """held m JOIN ch_chunks c ON m.kind='piece' AND c.generation=m.origin AND c.ordinal>=m.lo AND c.ordinal<m.hi
+                 LEFT JOIN ch_problem_pieces p ON p.generation=c.generation AND p.chunk_id=c.id LEFT JOIN ch_search_chunks sc ON sc.id=c.id
+                 LEFT JOIN %(references)s r ON r.chunk=c.id LEFT JOIN %(vectors)s x ON x.owner=r.owner AND x.text_key=r.text_key"""}
+# What the stored content's pieces are made of, in the words of the comparison's check.
+PIECE_PARTS = {'piece': 'chunk, link and search row', 'text': 'chunk, link, search row, reference and stored vector'}
 STORED_ROWS = {
     'passage': ("pp.ordinal", "concat_ws('|', pp.ordinal, pp.initial_summary, (pp.value - 'id')::text, pp.span_count)",
                 "held m JOIN ch_problem_passages pp ON m.kind='passage' AND pp.generation=m.origin AND pp.ordinal>=m.lo AND pp.ordinal<m.hi"),
@@ -2370,16 +2551,19 @@ STORED_ROWS = {
 }
 
 
-def stored_content(session):
+def stored_content(session, space):
     """Count and digest per kind of the session's visible indexed rows — pieces (the compared fields of their chunk, link
-    and search row, one row MD5 each; every field also digested on its own, the excluded search-row revision included, to
-    name what differs), passages, spans, Context spans — and of the lineage's tag counts; and each piece's row MD5 by
-    ordinal (to name the first differing pieces). `compared` holds the digests the comparison uses."""
+    and search row, and in a space of the form `text` of their reference and its vector: PIECE_FIELDS; one row MD5 each;
+    every field also digested on its own, the excluded search-row revision included, to name what differs), passages,
+    spans, Context spans — and of the lineage's tag counts; and each piece's row MD5 by ordinal (to name the first
+    differing pieces). `compared` holds the digests the comparison uses."""
     assert one("SELECT gg.lineage_version IS NOT NULL FROM ch_sources s JOIN ch_generations gg ON gg.id=s.published WHERE s.id=:'arg0'", session) == 't'
-    fields = {**PIECE_FIELDS, **PIECE_EXCLUDED_FIELDS}
-    row = one(f"{STORED_HELD} SELECT count(*), md5(coalesce(string_agg(md5({PIECE_TEXT}), '' ORDER BY c.ordinal), '')), "
+    fields = {**PIECE_FIELDS[space.form], **PIECE_EXCLUDED_FIELDS}
+    piece_source = PIECE_SOURCE[space.form] % space.names
+    piece_text = "concat_ws('|', c.ordinal, " + ', '.join(f"coalesce({expression}, '-')" for expression in PIECE_FIELDS[space.form].values()) + ")"
+    row = one(f"{STORED_HELD} SELECT count(*), md5(coalesce(string_agg(md5({piece_text}), '' ORDER BY c.ordinal), '')), "
               + ', '.join(f"md5(coalesce(string_agg(md5(coalesce({expression}, '-')), '' ORDER BY c.ordinal), ''))" for expression in fields.values())
-              + f" FROM {PIECE_SOURCE}", session)
+              + f" FROM {piece_source}", session)
     compared = {'piece': dict(rows=int(row[0]), md5=row[1])}
     piece_fields = dict(zip(fields, row[2:]))
     for kind, (order, text, source) in STORED_ROWS.items():
@@ -2388,29 +2572,92 @@ def stored_content(session):
     count, digest = one("SELECT count(*), md5(coalesce(string_agg(md5(concat_ws('|', t.tag, t.pieces)), '' ORDER BY t.tag), '')) FROM ch_sources s "
                         "JOIN ch_generations g ON g.id=s.published JOIN ch_lineage_tags t ON t.lineage=g.lineage WHERE s.id=:'arg0'", session)
     compared['tags'] = dict(rows=int(count), md5=digest)
-    pieces = {int(ordinal): md5 for ordinal, md5 in sql(f"{STORED_HELD} SELECT c.ordinal, md5({PIECE_TEXT}) FROM {PIECE_SOURCE} ORDER BY c.ordinal", session)}
+    pieces = {int(ordinal): md5 for ordinal, md5 in sql(f"{STORED_HELD} SELECT c.ordinal, md5({piece_text}) FROM {piece_source} ORDER BY c.ordinal", session)}
     return dict(compared=compared, pieceFields=piece_fields), pieces
 
 
-def index_rows(session):
-    """The session's rows in the search index that no reader sees: live search rows that are not pieces of the published
-    generation, and dead tuples of the table (deleted, not yet vacuumed; the HNSW still holds their entries)."""
+# Of a space of the form `text`, the rows of its own index, which are the rows of its vector table (an entry of the
+# index is an owner's text): all of them; the distinct ones that a visible piece of the session refers to; those that
+# no reference names (a maintenance pass erases them: TextVectorErasure); the table's dead tuples; and beside them
+# the rows of the reference table and of the queue for the space (:'arg1').
+INDEX_ROWS_TEXT = STORED_HELD + """ SELECT (SELECT count(*) FROM %(vectors)s),
+  (SELECT count(DISTINCT (r.owner, r.text_key)) FROM held m JOIN ch_chunks c ON m.kind='piece' AND c.generation=m.origin AND c.ordinal>=m.lo AND c.ordinal<m.hi
+     JOIN %(references)s r ON r.chunk=c.id),
+  (SELECT count(*) FROM %(vectors)s x WHERE NOT EXISTS(SELECT 1 FROM %(references)s r WHERE r.owner=x.owner AND r.text_key=x.text_key)),
+  (SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname='%(vectors)s'), (SELECT count(*) FROM %(references)s),
+  (SELECT count(*) FROM ch_text_erasures WHERE space=:'arg1')"""
+
+
+def index_rows(session, space):
+    """The rows of the vector index that no reader of the session sees. Of the form `piece`, of the index over the search
+    rows: live search rows that are not pieces of the published generation, and dead tuples of the table (deleted, not
+    yet vacuumed; the HNSW still holds their entries). Of the form `text`, of the space's own index, whose rows are its
+    vector table's (INDEX_ROWS_TEXT): `live` vector rows, those that a `visible` piece refers to, their difference,
+    those `withoutReference`, the table's dead tuples; and the `references` and the `queued` keys of the space."""
+    if space.form == 'text':
+        live, visible, unreferenced, dead, referring, queued = (int(value) for value in one(INDEX_ROWS_TEXT % space.names, session, space.id))
+        return dict(live=live, visible=visible, invisibleLive=live - visible, withoutReference=unreferenced, deadTuples=dead, references=referring, queued=queued)
     live = int(one("SELECT count(*) FROM ch_search_chunks WHERE session_id=:'arg0'", session))
     visible = int(one("SELECT l.pieces FROM ch_sources s JOIN ch_generation_lineage l ON l.generation=s.published WHERE s.id=:'arg0'", session))
     dead = int(one("SELECT n_dead_tup FROM pg_stat_user_tables WHERE relname='ch_search_chunks'"))
     return dict(live=live, visible=visible, invisibleLive=live - visible, deadTuples=dead)
 
 
-def query_vector(text):
-    """The stub's embedding of a query (STUB `vector`: the server's queryPrefix dropped), as the server sends it to the
-    database: `[v1,...]` of the stub's floats."""
+def stub_vector(text):
+    """The stub's embedding of a text (STUB `vector`, which drops the space's prefix): its components, 8-byte floats, by
+    the stub's own arithmetic. The server reads these numbers from the stub's JSON as they are."""
     out, i = [], 0
     while len(out) < DIMENSIONS:
         out.extend(v / 2**31 - 1.0 for v in struct.unpack('>8I', hashlib.sha256(f'{i}:{text}'.encode()).digest()))
         i += 1
     out = out[:DIMENSIONS]
     norm = math.sqrt(sum(v * v for v in out))
-    return '[' + ','.join(repr(v / norm) for v in out) + ']'
+    return [v / norm for v in out]
+
+
+def half(value):
+    """`value` as a space of the form `text` stores a component (StoredVector.half): rounded to the nearest 4-byte float,
+    and that to the nearest 2-byte float, ties to the even one at each step."""
+    return struct.unpack('<e', struct.pack('<e', struct.unpack('<f', struct.pack('<f', value))[0]))[0]
+
+
+def unit(values):
+    """The one conversion of a space of the form `text`, of a vector that it stores and of a query's vector
+    (StoredVector.Text.unit; the specification's SV.R15 and its amendment A14): scaled to unit length in 8-byte floats,
+    then each component rounded as the stored type rounds (half). Step for step the server's arithmetic: the squares
+    are added one after another in the vector's order (Python's `sum` adds floats with a correction that the server's
+    sum does not make), the square root of that sum divides each component."""
+    total = 0.0
+    for value in values:
+        total += value * value
+    norm = math.sqrt(total)
+    return [half(value / norm) for value in values]
+
+
+def vector_text(values):
+    """A vector as a statement is given it: `[v1,...]`, each number by its shortest text that reads back as itself."""
+    return '[' + ','.join(repr(value) for value in values) + ']'
+
+
+def query_vector(text, space):
+    """A query's vector as the server sends it to the database for a space of the stored form: of `piece` the stub's
+    floats as they are (the statements cast them to `vector`); of `text` their conversion (unit), which the statements
+    cast to the space's stored type (PostgresSearch.queryVector)."""
+    values = stub_vector(text)
+    return vector_text(unit(values) if space.form == 'text' else values)
+
+
+def conversion_probes(session, space, probes):
+    """For `probes` pieces of the session's published generation, at ordinals spread from its first to its last: whether
+    the vector that the space stores for the piece's text (the row of the vector table that the piece's reference
+    names) equals this harness's conversion of the stub's vector of that text (vector_text of unit of stub_vector),
+    compared by PostgreSQL as two values of the stored type. (ordinal, equal) for each: the check of the conversion
+    that query_vector makes of a query's vector, by the same function, before the exact statements rely on it."""
+    rows = sql("WITH g AS (SELECT s.published AS id, l.pieces FROM ch_sources s JOIN ch_generation_lineage l ON l.generation=s.published WHERE s.id=:'arg0') "
+               "SELECT c.ordinal, c.id, encode(convert_to(c.value->>'text', 'UTF8'), 'hex') FROM g JOIN ch_chunks c ON c.generation=g.id "
+               "WHERE c.ordinal IN (SELECT (g.pieces - 1) * k / (:'arg1'::int - 1) FROM generate_series(0, :'arg1'::int - 1) k) ORDER BY c.ordinal", session, probes)
+    return [(int(ordinal), one(f"SELECT x.embedding = :'arg1'::{space.cast} FROM {space.references} r JOIN {space.vectors} x ON x.owner=r.owner AND x.text_key=r.text_key "
+                               "WHERE r.chunk=:'arg0'", chunk, vector_text(unit(stub_vector(bytes.fromhex(text).decode())))) == 't') for ordinal, chunk, text in rows]
 
 
 # The exact answer of the session's published head (H (2)): the production reranking (CandidateSql.rerankCtes with
@@ -2419,16 +2666,29 @@ def query_vector(text):
 # owner, no filters, one profile) ordered by the ORIGINAL-vector distance with the tie-break, LIMIT candidatesPerLeg — and,
 # for hybrid, the production lexical leg (the piece's word list @@ websearch_to_tsquery, ts_rank_cd DESC, tie-break,
 # LIMIT) in a UNION. A row's `document` is its word list (ch_search_words, by id), and :'arg2' is the query as the product
-# rewrites it (websearch_rewrite).
-# Run with index scans off in its own transaction, so neither leg can use the HNSW index.
+# rewrites it (websearch_rewrite). That join leaves out a search row that has no word list, in both forms and for the
+# semantic answers too: the leg holds at each head, before these statements, that the head has none (provenance's
+# `withWordList`; run_h, measure), so that "every visible row" is every visible piece.
+# The visible rows with their vectors, and the distance, are of the stored form of the space (EXACT_VISIBLE, Space.cast).
+# `piece`: the rows that hold a vector of the space's dimensions, by the vector in the row, against the query's vector
+# as it was given. `text`: a row holds none; each row is joined to its piece's reference and, by the reference's owner
+# and key, to the stored 2-byte vector of the piece's text (StoredVector.Text.referred; a row without a reference is
+# not in the set), and every distance is between that stored vector and the query's vector as the server converts it
+# (query_vector; StoredVector.Text.distance and .exact, CandidateSql.rerankCtes with the space's stored type).
+# Run with index scans off in its own transaction, so neither leg can use the HNSW index of the form (Space.index).
+EXACT_VISIBLE = {
+    'piece': """SELECT sc.id, sc.session_id, sc.ordinal, w.words AS document, sc.embedding FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id JOIN held m ON sc.generation=m.origin
+              AND sc.ordinal>=m.lo AND sc.ordinal<m.hi WHERE sc.session_id=:'arg0' AND vector_dims(sc.embedding)=%(dimensions)d""",
+    'text': """SELECT sc.id, sc.session_id, sc.ordinal, w.words AS document, x.embedding FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id JOIN held m ON sc.generation=m.origin
+              AND sc.ordinal>=m.lo AND sc.ordinal<m.hi JOIN %(references)s r ON r.chunk=sc.id JOIN %(vectors)s x ON x.owner=r.owner AND x.text_key=r.text_key
+              WHERE sc.session_id=:'arg0'"""}
 EXACT_SQL = """WITH g AS (SELECT gg.id, gg.lineage, gg.lineage_version AS v FROM ch_sources s JOIN ch_generations gg ON gg.id=s.published WHERE s.id=:'arg0'),
   held AS (SELECT m.origin, m.lo, m.hi FROM g JOIN ch_lineage_segments m ON m.kind='piece' AND m.lineage=g.lineage AND m.since<=g.v AND (m.until IS NULL OR m.until>g.v)),
-  visible AS (SELECT sc.id, sc.session_id, sc.ordinal, w.words AS document, sc.embedding FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id JOIN held m ON sc.generation=m.origin
-              AND sc.ordinal>=m.lo AND sc.ordinal<m.hi WHERE sc.session_id=:'arg0' AND vector_dims(sc.embedding)=%(dimensions)d),
-  ann AS MATERIALIZED (SELECT * FROM visible ORDER BY embedding <=> :'arg1'::vector, session_id, ordinal, id LIMIT %(limit)d),
+  visible AS (%(visible)s),
+  ann AS MATERIALIZED (SELECT * FROM visible ORDER BY embedding <=> :'arg1'::%(cast)s, session_id, ordinal, id LIMIT %(limit)d),
   %(legs)s
   ranked AS (SELECT *, CASE WHEN document @@ websearch_to_tsquery('english', :'arg2') THEN ts_rank_cd(document, websearch_to_tsquery('english', :'arg2')) ELSE 0 END AS lex,
-             embedding <=> :'arg1'::vector AS distance FROM candidates),
+             embedding <=> :'arg1'::%(cast)s AS distance FROM candidates),
   ranked2 AS (SELECT *, row_number() OVER (ORDER BY lex DESC, session_id, ordinal, id) AS lr, row_number() OVER (ORDER BY distance, session_id, ordinal, id) AS vr FROM ranked),
   scored AS (SELECT *, %(score)s AS score FROM ranked2)
 %(select)s"""
@@ -2472,53 +2732,75 @@ def websearch_rewrite(text):
     return ' '.join(out)
 
 
-def exact_answer(session, mode, query, vector, pieces=None):
+def exact_answer(session, mode, query, vector, space, pieces=None):
     """The EXACT_TOP best rows (ordinal, score, distance, lex) of the exact answer (EXACT_SQL), index scans off; with
     `pieces` (ordinals) instead the rows of those pieces in the exact candidate universe (absent when outside it)."""
     select = EXACT_SELECT_TOP % dict(top=EXACT_TOP) if pieces is None else EXACT_SELECT_PIECES
-    statement = EXACT_SQL % dict(dimensions=DIMENSIONS, limit=CANDIDATES_PER_LEG, legs=EXACT_LEGS[mode] % dict(limit=CANDIDATES_PER_LEG),
-                                 score=EXACT_SCORES[mode] % dict(k=RECIPROCAL_RANK_CONSTANT), select=select)
-    counter = HNSW_XACT_SCANS % dict(dimensions=DIMENSIONS)
+    statement = EXACT_SQL % dict(visible=EXACT_VISIBLE[space.form] % space.names, cast=space.cast, limit=CANDIDATES_PER_LEG,
+                                 legs=EXACT_LEGS[mode] % dict(limit=CANDIDATES_PER_LEG), score=EXACT_SCORES[mode] % dict(k=RECIPROCAL_RANK_CONSTANT), select=select)
+    counter = HNSW_XACT_SCANS % space.names
     rows, scans = scanned(sql(f"BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; {counter}; {statement}; {counter}; COMMIT",
                               session, vector, websearch_rewrite(query), ','.join(str(ordinal) for ordinal in pieces or [-1])))
     assert scans == 0, f'the exact answer scanned the HNSW index ({scans})'
     return [dict(ordinal=int(o), score=float(sc), distance=float(d), lex=float(lx)) for o, sc, d, lx in rows]
 
 
-def answer_chunk(session, answer, vector, query):
+# The stored vector of the search row `sc`, and the joins that reach it, by the stored form of the space: the row's own
+# vector, or the vector of its text through its piece's reference (StoredVector.Text.referred).
+ANSWER_VECTOR = {'piece': ('sc.embedding', ''),
+                 'text': ('x.embedding', ' JOIN %(references)s r ON r.chunk=sc.id JOIN %(vectors)s x ON x.owner=r.owner AND x.text_key=r.text_key')}
+
+
+def answer_chunk(session, answer, vector, query, space):
     """The best chunk of the session in a product search answer (its first hit's first chunk), with its content identity
     (the piece ordinal) and its exact distance and lexical rank to the query."""
     hit = next((h for h in answer.get('hits', []) if h['chunks'] and h['chunks'][0]['sessionId'] == session), None)
     if hit is None:
         return None
-    row = one("SELECT sc.ordinal, sc.embedding <=> :'arg1'::vector, CASE WHEN w.words @@ websearch_to_tsquery('english', :'arg2') "
-              "THEN ts_rank_cd(w.words, websearch_to_tsquery('english', :'arg2')) ELSE 0 END FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id WHERE sc.id=:'arg0'",
-              hit['chunks'][0]['id'], vector, websearch_rewrite(query))
+    embedding, joins = ANSWER_VECTOR[space.form]
+    row = one(f"SELECT sc.ordinal, {embedding} <=> :'arg1'::{space.cast}, CASE WHEN w.words @@ websearch_to_tsquery('english', :'arg2') "
+              "THEN ts_rank_cd(w.words, websearch_to_tsquery('english', :'arg2')) ELSE 0 END FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id"
+              f"{joins % space.names} WHERE sc.id=:'arg0'", hit['chunks'][0]['id'], vector, websearch_rewrite(query))
     return dict(ordinal=int(row[0]), distance=float(row[1]), lex=float(row[2]), score=hit['chunks'][0]['score'])
 
 
 # H (3), the ANN leg itself: the product's vector-leg statement (Search.scala LegPass.Index) mirrored — the rows that are
 # pieces of the reader's visible published sessions (GenerationRows.publishedInfo, Database.visible for reader alice, no
-# filters; the profile predicate as the visible rows' one profile), ordered by CandidateSql.annDistance (normalized
-# halfvec), LIMIT candidatesPerLeg — under SearchPolicy.configure and SemanticLeg's first-pass budget, the HNSW index
+# filters; the profile predicate as the visible rows' one profile: ANN_LEG_VISIBLE), LIMIT candidatesPerLeg — under
+# SearchPolicy.configure and SemanticLeg's first-pass budget, which do not depend on the stored form, the HNSW index
 # enabled; and the exact leg (EXACT_SQL's `ann`: original-vector distance over every visible row, production tie-break).
 # The hybrid's semantic leg is the same statement with the same query vector, so each query's leg is measured once.
+# The leg is of the stored form of the space (ANN_LEG_SQL). `piece`: the search rows that hold a vector of the space's
+# dimensions, ordered by CandidateSql.annDistance (normalized halfvec), through the index over the search rows; beside
+# each row its original-vector distance. `text` (StoredVector.Text.nearest): the entries of the space's vector table
+# nearest first to the query's converted vector (query_vector), through the space's own index, an entry being one
+# owner's text; each gives the search rows of the pieces that refer to it, by owner and key, and pass the same
+# predicate, in the tie-break's order; the limit counts pieces; beside each row the distance that such a leg gives out
+# (StoredVector.Text.output: the stored vector's distance to the query's, `+ 0`).
 ANN_LEG_SETTINGS = ("SET LOCAL hnsw.iterative_scan = strict_order", "SET LOCAL hnsw.ef_search = 1000", "SET LOCAL hnsw.max_scan_tuples = 200000",
                     "SET LOCAL hnsw.scan_mem_multiplier = 4")  # CandidateSql.configureStatements; SemanticLegBudget.production first pass 200,000
-ANN_LEG_SQL = """SELECT ch.ordinal, ch.embedding <=> :'arg1'::vector FROM ch_search_chunks ch
-  WHERE vector_dims(ch.embedding)=%(dimensions)d AND ch.profile=:'arg2' AND (SELECT true FROM ch_sources s CROSS JOIN LATERAL(
+ANN_LEG_VISIBLE = """(SELECT true FROM ch_sources s CROSS JOIN LATERAL(
       SELECT own.metadata FROM ch_revision_info own WHERE s.published=ch.generation AND own.session_id=s.id AND own.revision=ch.revision
       UNION ALL SELECT held.metadata FROM ch_generations p JOIN ch_revision_info held ON held.session_id=s.id AND held.revision=p.revision
         WHERE p.id=s.published AND s.published<>ch.generation AND (s.published=ch.generation OR (SELECT true FROM ch_lineage_segments held_m
           WHERE held_m.lineage=p.lineage AND held_m.origin=ch.generation AND held_m.since<=p.lineage_version AND (held_m.until IS NULL OR held_m.until>p.lineage_version)
           AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1))) r
     WHERE s.id=ch.session_id AND EXISTS(SELECT 1 FROM ch_users ou WHERE ou.id=s.owner AND ou.enabled) AND EXISTS(SELECT 1 FROM ch_users ru WHERE ru.id='alice' AND ru.enabled)
-      AND (s.owner='alice' OR EXISTS(SELECT 1 FROM ch_members a JOIN ch_members b ON a.group_id=b.group_id WHERE a.user_id='alice' AND b.user_id=s.owner)) AND NOT s.tombstone OFFSET 0)
-  ORDER BY l2_normalize(ch.embedding)::halfvec(%(dimensions)d) <=> l2_normalize(:'arg1'::vector)::halfvec(%(dimensions)d) LIMIT %(limit)d"""
+      AND (s.owner='alice' OR EXISTS(SELECT 1 FROM ch_members a JOIN ch_members b ON a.group_id=b.group_id WHERE a.user_id='alice' AND b.user_id=s.owner)) AND NOT s.tombstone OFFSET 0)"""
+ANN_LEG_SQL = {
+    'piece': """SELECT ch.ordinal, ch.embedding <=> :'arg1'::vector FROM ch_search_chunks ch
+  WHERE vector_dims(ch.embedding)=%(dimensions)d AND ch.profile=:'arg2' AND %(visible)s
+  ORDER BY l2_normalize(ch.embedding)::halfvec(%(dimensions)d) <=> l2_normalize(:'arg1'::vector)::halfvec(%(dimensions)d) LIMIT %(limit)d""",
+    'text': """SELECT ch.ordinal, (v.embedding <=> :'arg1'::%(cast)s) + 0 FROM %(vectors)s v CROSS JOIN LATERAL(
+    SELECT ch.* FROM %(references)s r JOIN ch_search_chunks ch ON ch.id=r.chunk
+    WHERE r.owner=v.owner AND r.text_key=v.text_key AND ch.profile=:'arg2' AND %(visible)s
+    ORDER BY ch.session_id, ch.ordinal, ch.id OFFSET 0) ch
+  ORDER BY v.embedding <=> :'arg1'::%(cast)s LIMIT %(limit)d"""}
 RECALL_KS = (10, 100, 1000)
 
 
-HNSW_XACT_SCANS = "SELECT 'hnsw-scans', pg_stat_get_xact_numscans(('ch_search_hnsw_d' || %(dimensions)d)::regclass)"
+# The scans of the HNSW index of the stored form (Space.index) in the asking transaction.
+HNSW_XACT_SCANS = "SELECT 'hnsw-scans', pg_stat_get_xact_numscans('%(index)s'::regclass)"
 
 
 def scanned(rows):
@@ -2529,20 +2811,22 @@ def scanned(rows):
     return [row for row in rows if row[0] != 'hnsw-scans'], counts[1] - counts[0]
 
 
-def ann_leg(session, vector):
+def ann_leg(session, vector, space):
     """The product's ANN leg (ANN_LEG_SQL under ANN_LEG_SETTINGS): ((ordinal, original-vector distance) in its order, the
-    HNSW index scans of that statement)."""
+    HNSW index scans of that statement); of the form `text` the distance is the stored vector's."""
     profile = one("SELECT min(profile) FROM ch_search_chunks WHERE session_id=:'arg0' HAVING count(DISTINCT profile)=1", session)
-    statement, counter = ANN_LEG_SQL % dict(dimensions=DIMENSIONS, limit=CANDIDATES_PER_LEG), HNSW_XACT_SCANS % dict(dimensions=DIMENSIONS)
+    statement, counter = ANN_LEG_SQL[space.form] % dict(space.names, limit=CANDIDATES_PER_LEG, visible=ANN_LEG_VISIBLE), HNSW_XACT_SCANS % space.names
     rows, scans = scanned(sql('BEGIN; ' + '; '.join(ANN_LEG_SETTINGS) + f'; {counter}; {statement}; {counter}; COMMIT', session, vector, profile))
     return [(int(o), float(d)) for o, d in rows], scans
 
 
-def exact_leg(session, vector):
-    """The exact leg (EXACT_SQL's `ann`, index scans off): (ordinal, original-vector distance) in exact order."""
-    statement = EXACT_SQL % dict(dimensions=DIMENSIONS, limit=CANDIDATES_PER_LEG, legs='', score='', select='')
-    statement = statement[:statement.index('  ranked AS')].rstrip().rstrip(',') + " SELECT ordinal, embedding <=> :'arg1'::vector FROM ann ORDER BY embedding <=> :'arg1'::vector, session_id, ordinal, id"
-    counter = HNSW_XACT_SCANS % dict(dimensions=DIMENSIONS)
+def exact_leg(session, vector, space):
+    """The exact leg (EXACT_SQL's `ann`, index scans off): (ordinal, original-vector distance) in exact order; of the form
+    `text` the distance is the stored vector's."""
+    statement = EXACT_SQL % dict(visible=EXACT_VISIBLE[space.form] % space.names, cast=space.cast, limit=CANDIDATES_PER_LEG, legs='', score='', select='')
+    statement = (statement[:statement.index('  ranked AS')].rstrip().rstrip(',')
+                 + f" SELECT ordinal, embedding <=> :'arg1'::{space.cast} FROM ann ORDER BY embedding <=> :'arg1'::{space.cast}, session_id, ordinal, id")
+    counter = HNSW_XACT_SCANS % space.names
     rows, scans = scanned(sql(f"BEGIN; SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off; {counter}; {statement}; {counter}; COMMIT", session, vector))
     assert scans == 0, f'the exact leg scanned the HNSW index ({scans})'
     return [(int(o), float(d)) for o, d in rows]
@@ -2594,7 +2878,10 @@ def provenance(session):
     """From EVERY visible piece (each chunk inside a piece segment of the published head valid at its version): its search
     row must exist and carry the chunk's origin generation, ordinal and session, and the writer's revision (the published
     revision for own rows, the origin generation's for retained rows). `checked` counts the pieces passing all of it; it
-    must equal the visible pieces and the published piece count, and be nonzero."""
+    must equal the visible pieces and the published piece count, and be nonzero. `withWordList` counts the visible pieces
+    whose search row has its word list (ch_search_words; migration 036 writes a list with every search row): the exact
+    statements take a piece's document from that table by an inner join (EXACT_VISIBLE), so the leg holds at each head,
+    before it uses them, that no visible piece is without one (run_h, measure)."""
     row = one("""WITH g AS (SELECT gg.id, gg.revision, gg.lineage, gg.lineage_version AS v, (SELECT l.pieces FROM ch_generation_lineage l WHERE l.generation=gg.id) AS pieces
                   FROM ch_sources s JOIN ch_generations gg ON gg.id=s.published WHERE s.id=:'arg0'),
         held AS (SELECT m.origin, m.lo, m.hi FROM g JOIN ch_lineage_segments m ON m.kind='piece' AND m.lineage=g.lineage AND m.since<=g.v AND (m.until IS NULL OR m.until>g.v)),
@@ -2605,15 +2892,73 @@ def provenance(session):
              count(*) FILTER (WHERE v.generation<>g.id), count(*) FILTER (WHERE v.generation<>g.id AND sc.revision IS DISTINCT FROM o.revision),
              count(*) FILTER (WHERE sc.generation=v.generation AND sc.ordinal=v.ordinal AND sc.session_id=:'arg0'
                               AND sc.revision=CASE WHEN v.generation=g.id THEN g.revision ELSE o.revision END),
-             max(g.pieces)
-      FROM g CROSS JOIN visible v JOIN ch_generations o ON o.id=v.generation LEFT JOIN ch_search_chunks sc ON sc.id=v.id""", session)
+             max(g.pieces), count(w.id)
+      FROM g CROSS JOIN visible v JOIN ch_generations o ON o.id=v.generation LEFT JOIN ch_search_chunks sc ON sc.id=v.id
+        LEFT JOIN ch_search_words w ON w.id=sc.id""", session)
     keys = ['visiblePieces', 'withSearchRow', 'wrongOrigin', 'wrongOrdinal', 'wrongSession', 'own', 'ownWrongRevision', 'retained', 'retainedWrongRevision',
-            'checked', 'publishedPieces']
+            'checked', 'publishedPieces', 'withWordList']
     return dict(zip(keys, (int(v) for v in row)))
 
 
 def provenance_ok(value):
     return 0 < value['checked'] == value['visiblePieces'] == value['publishedPieces'] == value['withSearchRow']
+
+
+# Of a space of the form `text` (the specification's SV.R3, SV.R5 and SV.R28; the unit's own suites read the same
+# invariant, I1T, in TextVectorInvariant): every visible piece of the session's published head has its reference, under
+# the key of its text (the SHA-256 of the text's bytes as UTF-8) and its session's owner, and the vector row that the
+# reference names; and no chunk and no search row of the database, visible or not, has a vector in its row. The key
+# and the owner are compared so that an absent one is a wrong one (IS DISTINCT FROM): a chunk without a text gives no
+# key, and a source's owner is a column that may be NULL; a piece without a reference counts in both, beside
+# `withReference`.
+REFERENCES_SQL = """WITH g AS (SELECT gg.id, gg.lineage, gg.lineage_version AS v, s.owner, (SELECT l.pieces FROM ch_generation_lineage l WHERE l.generation=gg.id) AS pieces
+                  FROM ch_sources s JOIN ch_generations gg ON gg.id=s.published WHERE s.id=:'arg0'),
+        held AS (SELECT m.origin, m.lo, m.hi FROM g JOIN ch_lineage_segments m ON m.kind='piece' AND m.lineage=g.lineage AND m.since<=g.v AND (m.until IS NULL OR m.until>g.v)),
+        visible AS (SELECT c.id, sha256(convert_to(c.value->>'text', 'UTF8')) AS key FROM held m JOIN ch_chunks c ON c.generation=m.origin AND c.ordinal>=m.lo AND c.ordinal<m.hi)
+      SELECT count(*), count(r.chunk), count(*) FILTER (WHERE r.text_key IS DISTINCT FROM v.key), count(*) FILTER (WHERE r.owner IS DISTINCT FROM g.owner), count(x.text_key), max(g.pieces),
+             (SELECT count(*) FROM ch_chunks WHERE embedding IS NOT NULL), (SELECT count(*) FROM ch_search_chunks WHERE embedding IS NOT NULL)
+      FROM g CROSS JOIN visible v LEFT JOIN %(references)s r ON r.chunk=v.id LEFT JOIN %(vectors)s x ON x.owner=r.owner AND x.text_key=r.text_key"""
+
+
+def references(session, space):
+    """REFERENCES_SQL's counts for the session's published head, in a space of the form `text`."""
+    keys = ['visiblePieces', 'withReference', 'wrongKey', 'wrongOwner', 'withVector', 'publishedPieces', 'chunksWithVector', 'searchRowsWithVector']
+    return dict(zip(keys, (int(v) for v in one(REFERENCES_SQL % space.names, session))))
+
+
+def references_ok(value):
+    return (0 < value['visiblePieces'] == value['publishedPieces'] == value['withReference'] == value['withVector']
+            and value['wrongKey'] == value['wrongOwner'] == value['chunksWithVector'] == value['searchRowsWithVector'] == 0)
+
+
+# The server's line of a call of its erasure that erased or kept a vector or passed an owner over (PostgresMaintenance,
+# eraseVectors), as logstage prints it: `text vectors erased space=space=<id> owners=counts=1 erased=counts.1=0 …`.
+ERASURE_LINE = r'text vectors erased space=(?:\w+=)?%s owners=(?:[\w.]+=)?(\d+) erased=(?:[\w.]+=)?(\d+) referred=(?:[\w.]+=)?(\d+) passedOver=(?:[\w.]+=)?(\d+)'
+
+
+def erasure_lines(log, space):
+    """What the server's own lines in `log` (a part of its log) say of the erasure in the space: their number, and the
+    sums of the vectors erased, of the keys kept because a reference names their vector, and of the owners passed
+    over. For the record of an append: nothing is asserted of a line."""
+    found = re.findall(ERASURE_LINE % space.id, re.sub(r'\x1b\[[0-9;]*m', '', log))
+    return dict(lines=len(found), erased=sum(int(line[1]) for line in found), referred=sum(int(line[2]) for line in found), passedOver=sum(int(line[3]) for line in found))
+
+
+# The session's retirements that are still to be made, read by one statement and so in one snapshot: its superseded
+# lineages (ch_lineage_retirements), its replaced generations and the superseded ranges of its search rows. A root's
+# switch queues, with the job's completion, the generation that it replaces and that generation's lineage
+# (Database.publishProblems, PassageStorage.switchRoot); the lineage's other generations are queued only by the
+# lineage's retirement (PassageStorage.retireLineageStep, which then deletes the lineage's row), in the job's own
+# retirement or in a later maintenance pass. Read one table after another, or the two without the first
+# (Harness.retired), the generations' can be none while a lineage still has its generations to queue.
+RETIREMENTS_SQL = """SELECT (SELECT count(*) FROM ch_lineage_retirements r JOIN ch_generations g ON g.id=r.lineage WHERE g.session_id=:'arg0'),
+  (SELECT count(*) FROM ch_generation_retirements r JOIN ch_generations g ON g.id=r.generation WHERE g.session_id=:'arg0'),
+  (SELECT count(*) FROM ch_search_retirements WHERE session_id=:'arg0')"""
+
+
+def retirements(session):
+    """RETIREMENTS_SQL's counts for the session: its lineages, its generations and its ranges of search rows to retire."""
+    return dict(zip(('lineages', 'generations', 'searchRanges'), (int(value) for value in one(RETIREMENTS_SQL, session))))
 
 
 def preserve(label):
@@ -2628,16 +2973,25 @@ def preserve(label):
 
 
 def normalized(answers, session):
-    """Answers up to ids: every UUID but the session's replaced by its rank of first appearance in the sorted dump."""
+    """Answers up to ids: every UUID but the session's replaced by its rank of first appearance in the sorted dump. An
+    id's number so depends on every answer given: the answers that a comparison compares are given alone."""
     ids = {}
     return json.loads(re.sub(r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}',
                              lambda m: m[0] if m[0] == session else ids.setdefault(m[0], f'<id{len(ids)}>'), json.dumps(answers, sort_keys=True)))
 
 
-def append_bounds(revision):
+def append_bounds(revision, space):
     """The work one append's publication may do, from its addition and the parent's cut: the tail T (window K and the added
     pieces) plus the open passage B's pieces before the cut, never the prefix. Each entry (what, measured, limit); write
-    deltas only when the revision has them (`writes`)."""
+    deltas only when the revision has them (`writes`).
+    By the stored form of the space. `piece`: the retirement clears the vector of each superseded piece, a chunk update.
+    `text` (PassageStorage.writePieces, writeReferences and unserve; migration 044's trigger; TextVectorErasure): no
+    chunk is updated or deleted; each piece written gets a reference, and the retirement deletes the reference of each
+    superseded piece with its search row; a vector is inserted only for a text of the pieces embedded (the tail) that
+    the owner had none of, and none is updated or deleted (a vector row is never updated; in this leg each superseded
+    piece's text is the text of the piece that supersedes it, so no vector is left without a reference); each
+    reference that goes puts its key into the queue, and the maintenance takes each off it (the leg waits for that
+    before it reads the counters: run_h)."""
     tail, open_passage, cut = revision['written']['tail'], revision['parentCut']['openPassagePieces'], revision['parentCut']
     work = tail + open_passage
     bounds = [('annotation calls (added windows + window K)', revision['calls']['annotation'], revision['addedWindows'] + 1),
@@ -2647,10 +3001,22 @@ def append_bounds(revision):
     if writes:
         def total(*names, kinds=('ins', 'upd', 'dele')):
             return sum(writes[name][kind] for name in names for kind in kinds)
-        bounds += [('chunk inserts', total('ch_chunks', kinds=('ins',)), work), ('chunk updates and deletes', total('ch_chunks', kinds=('upd', 'dele')), work),
-                   ('search row inserts (HNSW insertions)', total('ch_search_chunks', kinds=('ins',)), work),
-                   ('search row updates and deletes (retirement)', total('ch_search_chunks', kinds=('upd', 'dele')), work),
-                   ('piece link inserts', total('ch_problem_pieces', kinds=('ins',)), work), ('piece link updates and deletes', total('ch_problem_pieces', kinds=('upd', 'dele')), work),
+        if space.form == 'piece':
+            bounds += [('chunk inserts', total('ch_chunks', kinds=('ins',)), work), ('chunk updates and deletes', total('ch_chunks', kinds=('upd', 'dele')), work),
+                       ('search row inserts (HNSW insertions)', total('ch_search_chunks', kinds=('ins',)), work),
+                       ('search row updates and deletes (retirement)', total('ch_search_chunks', kinds=('upd', 'dele')), work)]
+        else:
+            bounds += [('chunk inserts', total('ch_chunks', kinds=('ins',)), work),
+                       ('chunk updates and deletes (none: the retirement deletes a reference)', total('ch_chunks', kinds=('upd', 'dele')), 0),
+                       ('search row inserts', total('ch_search_chunks', kinds=('ins',)), work),
+                       ('search row updates and deletes (retirement)', total('ch_search_chunks', kinds=('upd', 'dele')), work),
+                       ('reference inserts', total(space.references, kinds=('ins',)), work),
+                       ('reference updates and deletes (retirement)', total(space.references, kinds=('upd', 'dele')), work),
+                       ('vector inserts (HNSW insertions: texts of the tail\'s pieces that the owner had no vector of)', total(space.vectors, kinds=('ins',)), tail),
+                       ('vector updates and deletes (none)', total(space.vectors, kinds=('upd', 'dele')), 0),
+                       ('queue inserts (a key for each reference deleted)', total(space.queue, kinds=('ins',)), work),
+                       ('queue updates and deletes (the keys that the maintenance took off)', total(space.queue, kinds=('upd', 'dele')), work)]
+        bounds += [('piece link inserts', total('ch_problem_pieces', kinds=('ins',)), work), ('piece link updates and deletes', total('ch_problem_pieces', kinds=('upd', 'dele')), work),
                    ('segment row writes', total('ch_lineage_segments'), SEGMENT_WRITES_PER_SWITCH),
                    ('tag row writes', total('ch_lineage_tags', 'ch_lineage_tag_deltas', 'ch_generation_tags'), TAG_WRITES_PER_PIECE * work + SMALL_ROWS),
                    ('passage, span and Context span writes', total('ch_problem_passages', 'ch_problem_spans', 'ch_context_spans'), work + SMALL_ROWS)]
@@ -2674,19 +3040,44 @@ def run_h(root):
     deltas. Each append is an incremental version writing exactly the tail plus none or all of the passage open at the cut,
     every write and model call is bounded by that (append_bounds), and WAL, lag and writes do not grow over the versions.
     Then the head is republished twice as a root (RetryJob of its Complete job on another server instance with
-    indexing.incrementalPublication=false: a cached republication, no model call); the second root is the ANN baseline.
+    indexing.incrementalPublication=false: a republication from the job's accepted windows, with no annotation call;
+    every piece is embedded again); the second root is the ANN baseline.
     The incremental head and both roots must have (1) equal stored content (stored_content, identifiers excluded by name),
     (2) equal exact nearest-neighbour semantic and hybrid answers (exact_answer), (4) equal lexical answers, chunk
     and passage pages and session; (3) every ANN difference is a tie or an approximation (scores shown) and the incremental
     head's ANN recall is not below the two roots'. The stub's annotations make E1X's bounded passages (a passage ends before
-    about every H_PASSAGE_WINDOWS-th window; an open passage's summary changes in every window)."""
+    about every H_PASSAGE_WINDOWS-th window; an open passage's summary changes in every window).
+    In the stored form of its embedding space that the run states (UPLOAD_BOUNDS_FORM, no default; FORMS; Space), which
+    the leg prepares before its first start and asserts after it (Harness.prepare, registered); the assertions are the
+    same in both forms, each over that form's rows
+    (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md; its section 17, A4, owed this leg in the form `text`).
+    `piece`: the space's row is planted; the write accounting (append_bounds: a chunk update for each superseded piece),
+    the stored content, the exact answers and the ANN leg (stored_content, EXACT_SQL, ANN_LEG_SQL) are of vectors in
+    rows and of the index over the search rows.
+    `text`: nothing is planted, and the first start registers the space. A chunk and a search row hold no vector, and
+    every visible piece has its reference (references); the stored content compares each piece's reference and the
+    stored 2-byte vector of its text; the exact answers and the ANN leg take a piece's vector through its reference and
+    the query's vector as the server converts it (query_vector, checked against stored vectors first:
+    conversion_probes), the leg scanning the space's own index. The accounting has the space's two tables and the queue
+    of the keys to erase beside the generation tables. The erasure is the maintenance pass's, which the server runs a
+    minute after its last one ended: after each append's retirement, and before each head is measured, the leg waits
+    until the queue has no key of the space, so that an append's counters hold what that append caused; no vector is
+    erased, because each superseded piece's text is the text of the piece that supersedes it. The roots are published
+    into the vector rows that the incremental head has (a text's vector is stored once for its owner), so the three
+    heads are measured through one index; each root's window, from before its retry to the empty queue after its
+    retirement, is held to no insert, no update and no delete of a vector row, as an append's is to none of the last
+    two."""
     h = Harness(root, 'H')
+    space = Space(FORM, h.space()[0])
     h.stub.shape(f'bounded {H_PASSAGE_WINDOWS}')
     fixture = Fixture(h.collector.sessions('--acc-h--') / 'session.jsonl', 'acc-h')
     started = time.monotonic()
     fixture.write(int(GiB * SCALE), RARE)
-    note(f'fixture {json.dumps(fixture.summary())} in {time.monotonic() - started:.1f} s; stub shape {h.stub.shape_file.read_text()}')
+    note(f'fixture {json.dumps(fixture.summary())} in {time.monotonic() - started:.1f} s; stub shape {h.stub.shape_file.read_text()}; '
+         f'the embedding space {space.id} in the stored form {space.form}')
+    h.prepare(space.form)
     h.start('H-S2-upload', mode='serve-standby')
+    h.registered('H', space.form)
     with Phase('H1 root upload'):
         h.uploaded('H1', h.collector.once('H1 root upload'), 1, 1)
         session, head = h.stored('H1', fixture, 1, False)
@@ -2700,6 +3091,12 @@ def run_h(root):
         published = h.publications(session)
         check(f'H2: revision 1 published as a root ({rows["pieces"]:,} pieces, {rows["windows"]:,} windows, {rows["passages"]:,} passages; log {published.get(1)})',
               rows['root'] and rows['version'] == 0 and published.get(1) == ['root'], (rows, published.get(1)))
+        if space.form == 'text':
+            # Before any statement of the leg relies on its conversion of a query's vector.
+            probes = conversion_probes(session, space, H_CONVERSION_PROBES)
+            check(f'H2: the harness converts a vector as the text space stores one (scaled to unit length in 8-byte floats, each component rounded to a 2-byte '
+                  f'float): for {len(probes)} pieces, at the ordinals {[ordinal for ordinal, _ in probes]}, the stored vector of the piece\'s text equals the '
+                  f'conversion of the stub\'s vector of that text', len(probes) == H_CONVERSION_PROBES and all(equal for _, equal in probes), probes)
     revisions = [dict(revision=1, kind='root', **rows)]
     step = int(GiB * SCALE * H_GROWTH)
     growth_started = time.monotonic()
@@ -2707,8 +3104,10 @@ def run_h(root):
         number = head['revision'] + 1
         with Phase(f'H3.{k} append {k} of +{H_GROWTH:.1%} and its publication'):
             parent = one("SELECT published FROM ch_sources WHERE id=:'arg0'", session)
-            writes_before = table_writes()
-            search_before, hnsw_before, calls_before, lsn = h.search_rows(session), hnsw_bytes(), h.stub.counts(), wal_lsn()
+            writes_before = table_writes(space.tables)
+            if space.form == 'text':
+                queued_before, log_before = space.queued(), h.server.log_path.stat().st_size
+            search_before, hnsw_before, calls_before, lsn = h.search_rows(session), hnsw_bytes(space), h.stub.counts(), wal_lsn()
             fixture.write(step, RARE_APPENDED)
             h.uploaded(f'H3.{k}', h.collector.once(f'H3.{k} append'), 1, 0)
             committed = time.monotonic()
@@ -2722,14 +3121,23 @@ def run_h(root):
             check(f'H3.{k}: the job of revision {number} completes and publishes at the head ({lag:.0f} s from the upload)',
                   job['state'] == 'Complete' and h.published(session) == number, job)
             h.wait(f'H3.{k} retirement', lambda: h.retired(session), period=1)
-            writes = writes_between(writes_before, table_writes())
+            if space.form == 'text':
+                # The retirement queued the key of each reference that it deleted; a maintenance pass takes the keys off
+                # the queue at its own time (a pass begins a minute after the last one ended). The counters are read
+                # once the queue has no key of the space, so that this append's hold what it caused and the next
+                # append's nothing of it. The wait is the harness's; the specification promises no time (SV.R20).
+                h.wait(f'H3.{k} erasure', lambda: space.queued() == 0, period=1)
+            writes = writes_between(writes_before, table_writes(space.tables))
             calls = {key: value - calls_before[key] for key, value in h.stub.counts().items()}
             rows = h.generation_rows(session, parent)
             kinds = h.publications(session).get(number)
             revision = dict(revision=number, kind=kinds, lagSeconds=round(lag, 1), uploadWalBytes=upload_wal, indexingWalBytes=wal_since(lsn),
-                            searchRowsRetired=search_before + rows['written']['searchRows'] - h.search_rows(session), hnswBytesDelta=hnsw_bytes() - hnsw_before,
+                            searchRowsRetired=search_before + rows['written']['searchRows'] - h.search_rows(session), hnswBytesDelta=hnsw_bytes(space) - hnsw_before,
                             calls=calls, collectorCpuSeconds=collectors[-1]['cpuSeconds'], writes=writes, **rows)
-            revision['bounds'] = append_bounds(revision)
+            if space.form == 'text':
+                revision.update(queued=dict(before=queued_before, after=space.queued()),
+                                erasure=erasure_lines(h.server.log_path.read_bytes()[log_before:].decode(errors='replace'), space))
+            revision['bounds'] = append_bounds(revision, space)
             revisions.append(revision)
             note(f'H3.{k}: {json.dumps(revision)}')
             written, cut = rows['written'], rows['parentCut']
@@ -2743,10 +3151,23 @@ def run_h(root):
             check(f'H3.{k}: every write and model call within the addition and the open passage at the cut (tail {written["tail"]:,} + open passage '
                   f'{cut["openPassagePieces"]:,}; prefix {cut["firstOrdinal"]:,} pieces): {[(what, measured, limit) for what, measured, limit in revision["bounds"] if limit is not None]}',
                   not over, over)
+            if space.form == 'text':
+                # Where the server's statements give a number and not a bound (append_bounds has the statements).
+                references_written, vectors_written, queue = writes[space.references], writes[space.vectors], writes[space.queue]
+                check(f'H3.{k}: in the text space each of the {written["chunks"]:,} pieces written has its reference ({references_written["ins"]:,} inserted, none '
+                      f'updated) and {vectors_written["ins"]:,} texts their vector; the retirement deleted the references of the superseded pieces with their search '
+                      f'rows ({references_written["dele"]:,} references, {writes["ch_search_chunks"]["dele"]:,} search rows) and queued a key for each '
+                      f'({queue["ins"]:,}); the maintenance took each key off the queue ({queue["dele"]:,}; rows of the space before the upload '
+                      f'{revision["queued"]["before"]}, after the wait {revision["queued"]["after"]}) and erased no vector; no vector row and no chunk was '
+                      f'updated or deleted (the server\'s lines of its erasure: {revision["erasure"]})',
+                      references_written['ins'] == written['chunks'] and references_written['upd'] == 0
+                      and references_written['dele'] == writes['ch_search_chunks']['dele'] == revision['searchRowsRetired']
+                      and queue['ins'] == references_written['dele'] == queue['dele'] and queue['upd'] == 0 and revision['queued'] == dict(before=0, after=0)
+                      and vectors_written['upd'] == vectors_written['dele'] == 0 and writes['ch_chunks']['upd'] == writes['ch_chunks']['dele'] == 0, revision)
     growth_seconds = time.monotonic() - growth_started
     appends = revisions[1:]
     for what, key in (('indexing WAL', lambda a: a['indexingWalBytes']), ('lag from the upload to the switch', lambda a: a['lagSeconds']),
-                      ('generation table writes', lambda a: sum(sum(kinds.values()) for kinds in a['writes'].values()))):
+                      (ACCOUNTED_WRITES[space.form], lambda a: sum(sum(kinds.values()) for kinds in a['writes'].values()))):
         trend = no_growth(appends, key)
         check(f'H: {what} does not grow across the versions: median {trend["late"]:,} over the last third of the appends against {trend["early"]:,} over the first '
               f'(within {GROWTH_FACTOR}×)', trend['ok'], trend)
@@ -2758,24 +3179,36 @@ def run_h(root):
     # The needles, a chunk's text and phrases of the generator's vocabulary (a random query's nearest chunk is where an
     # approximate search differs).
     queries = [RARE, RARE_APPENDED, COMMON, chunk_text] + [' '.join(Fixture.POOL[j].split()[:4]) for j in H_POOL_QUERIES]
-    vectors = {query: query_vector(query) for query in queries}
+    vectors = {query: query_vector(query, space) for query in queries}
     vector_keys = [(mode, query) for mode in ('semantic', 'hybrid') for query in queries]
     measured = {}
 
     def measure(name, label):
         """One head: its stored content and revision provenance, the index rows no reader sees, the readers' answers
-        (normalized), each product semantic/hybrid answer's best chunk judged against the exact answer (index scans off;
-        the HNSW index must record no scan), and a preserved dump of the database."""
-        result = dict(stored=None, provenance=provenance(session), indexRows=index_rows(session))
-        result['stored'], result['pieces'] = stored_content(session)
+        (as they got them), each product semantic/hybrid answer's best chunk judged against the exact answer (index scans
+        off; the HNSW index must record no scan), and a preserved dump of the database."""
+        if space.form == 'text':
+            # A root's retirement deleted the references of every piece of the lineage that it replaced and queued their
+            # keys: the head is measured once the maintenance has taken them off the queue (as after each append).
+            h.wait(f'{label} erasure', lambda: space.queued() == 0, period=1)
+        result = dict(stored=None, provenance=provenance(session), indexRows=index_rows(session, space))
+        # Before the exact statements are used on this head: their universe is the visible search rows that have a word
+        # list (EXACT_VISIBLE's join), which is every visible piece only where none is without one. Not deferred: the
+        # statements are not used where it does not hold.
+        check(f'{label}: no visible piece of the head is outside the exact statements for want of its word list: {result["provenance"]["withWordList"]:,} of the '
+              f'{result["provenance"]["visiblePieces"]:,} visible pieces have their search row\'s word list (ch_search_words, which those statements join)',
+              0 < result['provenance']['visiblePieces'] == result['provenance']['withWordList'], result['provenance'])
+        if space.form == 'text':
+            result['references'] = references(session, space)
+        result['stored'], result['pieces'] = stored_content(session, space)
         result['answers'] = h.reader_answers(session, queries)
         products = {key: h.reader().result('search', key[1], '--mode', key[0], '--limit', '20')[0] for key in vector_keys}
         # Each exact statement asserts no HNSW scan in its own transaction (pg_stat_get_xact_numscans).
-        exact = {key: exact_answer(session, key[0], key[1], vectors[key[1]]) for key in vector_keys}
-        exact_legs = {query: exact_leg(session, vectors[query]) for query in queries}
-        check(f'{label}: {len(exact)} exact semantic and hybrid answers and {len(exact_legs)} exact legs (original-vector leg over every visible row), each '
+        exact = {key: exact_answer(session, key[0], key[1], vectors[key[1]], space) for key in vector_keys}
+        exact_legs = {query: exact_leg(session, vectors[query], space) for query in queries}
+        check(f'{label}: {len(exact)} exact semantic and hybrid answers and {len(exact_legs)} exact legs ({EXACT_LEG_WORDS[space.form]}), each '
               f'without an HNSW scan in its transaction', all(exact.values()) and all(exact_legs.values()))
-        ann_runs = {query: ann_leg(session, vectors[query]) for query in queries}
+        ann_runs = {query: ann_leg(session, vectors[query], space) for query in queries}
         ann_legs, scans = {q: run[0] for q, run in ann_runs.items()}, {q[:40]: run[1] for q, run in ann_runs.items()}
         check(f'{label}: each of the {len(ann_legs)} product ANN legs scanned the HNSW index in its own transaction ({scans})', all(n > 0 for n in scans.values()), scans)
         totals = {k: [sum(leg_recall(ann_legs[q], exact_legs[q], k)[i] for q in queries) for i in (0, 1)] for k in RECALL_KS}
@@ -2783,14 +3216,14 @@ def run_h(root):
         result['legRecallPerQuery'] = {query[:40]: {k: leg_recall(ann_legs[query], exact_legs[query], k) for k in RECALL_KS} for query in queries}
         result['answerShape'] = dict(hits=max(len(products[key].get('hits', [])) for key in vector_keys),
                                      piecesPerHit=max((len(hit.get('chunks', [])) for key in vector_keys for hit in products[key].get('hits', [])), default=0))
-        chunks = {key: answer_chunk(session, products[key], vectors[key[1]], key[1]) for key in vector_keys}
-        picked = {key: next(iter(exact_answer(session, key[0], key[1], vectors[key[1]], [chunks[key]['ordinal']])), None) if chunks[key] else None
+        chunks = {key: answer_chunk(session, products[key], vectors[key[1]], key[1], space) for key in vector_keys}
+        picked = {key: next(iter(exact_answer(session, key[0], key[1], vectors[key[1]], space, [chunks[key]['ordinal']])), None) if chunks[key] else None
                   for key in vector_keys}
         result.update(exact=exact, chunks=chunks, picked=picked, judged={key: judged(chunks[key], exact[key], picked[key]) for key in vector_keys})
         result['preserved'] = preserve(name)
         measured[name] = result
         note(f'{label}: {name}: stored {json.dumps(result["stored"])}; provenance {result["provenance"]}; index rows {result["indexRows"]}; '
-             f'judged {dict(collections.Counter(result["judged"].values()))}')
+             f'judged {dict(collections.Counter(result["judged"].values()))}' + (f'; references {result["references"]}' if space.form == 'text' else ''))
 
     with Phase('H4 the incremental head: stored content, answers (product and exact), preserved'):
         measure('incremental', 'H4')
@@ -2804,6 +3237,9 @@ def run_h(root):
         h.start(f'H-S2-{name}', config=full_config)
         with Phase(f'{label} the head republished as a root ({name}: RetryJob, incrementalPublication=false): stored content, answers, preserved'):
             job_id, fence = one("SELECT id, fence FROM ch_jobs WHERE session_id=:'arg0' AND revision=:'arg1'", session, head['revision'])
+            if space.form == 'text':
+                # The root's window for the space's tables: from before the retry to the empty queue after its retirement.
+                writes_before = table_writes(space.tables)
             calls_before, lsn, began = h.stub.counts(), wal_lsn(), time.monotonic()
             h.reader().call('jobs', 'retry', job_id, '--yes', '--auth', 'session')
             h.wait(f'{label} republication', lambda: one("SELECT state='Complete' AND fence>:'arg1'::bigint FROM ch_jobs WHERE id=:'arg0'", job_id, fence) == 't',
@@ -2814,14 +3250,48 @@ def run_h(root):
             rows = h.generation_rows(session, None)
             kinds = h.publications(session).get(head['revision'])
             full = dict(head=name, seconds=round(full_seconds, 1), walBytes=full_wal, calls=calls, kinds=kinds, **rows)
+            if space.form == 'text':
+                # The window's end, in this order. The job is Complete, and its switch queued in that transaction the
+                # generation that the root replaced and its lineage. Nothing of the session is left to retire, the
+                # lineage, the generations and the search rows read in one snapshot (retirements; the states that the
+                # wait saw are kept): the retirement of the lineage's last generation has then deleted the last
+                # reference and queued its key. Then the queue has no key of the space, as after an append. Then the
+                # counters.
+                seen = []
+
+                def retired_whole():
+                    now = retirements(session)
+                    if not seen or seen[-1] != now:
+                        seen.append(now)
+                    return not any(now.values())
+                h.wait(f'{label} retirement of the replaced lineage', retired_whole, period=1)
+                h.wait(f'{label} erasure', lambda: space.queued() == 0, period=1)
+                writes = writes_between(writes_before, table_writes(space.tables))
+                full['writes'] = {table: writes[table] for table in (space.vectors, space.references, space.queue)}
+                full['retirements'] = seen
             republications.append(full)
             note(f'{label}: {json.dumps(full)}')
             check(f'{label}: the retry republished revision {head["revision"]} as a root ({rows["pieces"]:,} pieces, {full_seconds:.0f} s, log {kinds}) reusing every '
                   f'window ({calls["annotation"]} annotation calls)', rows['root'] and rows['pieces'] == revisions[-1]['pieces'] and kinds and kinds[-1] == 'root'
                   and calls['annotation'] == 0, full)
+            if space.form == 'text':
+                # A root's pieces are embedded again and each text has its vector: the store inserts none (ON CONFLICT DO
+                # NOTHING), a vector row is never updated, and every key that the retirement queues is referred to by
+                # the root's own piece, so the erasure deletes none (PassageStorage.writeReferences, TextVectorErasure).
+                vectors_written, references_written, queue = (full['writes'][table] for table in (space.vectors, space.references, space.queue))
+                check(f'{label}: in the text space the root\'s republication, through its retirement and the empty queue after it, inserted, updated and deleted no '
+                      f'vector row ({vectors_written["ins"]:,} inserted, {vectors_written["upd"]:,} updated, {vectors_written["dele"]:,} deleted; its '
+                      f'{rows["pieces"]:,} pieces were embedded again, {calls["inputs"]:,} inputs; references inserted {references_written["ins"]:,} and deleted '
+                      f'{references_written["dele"]:,}; keys queued {queue["ins"]:,} and taken off {queue["dele"]:,}; the window ended once the session had no '
+                      f'lineage, no generation and no search rows left to retire, in one read of the three, and the queue no key: that wait saw {seen})',
+                      vectors_written == dict(ins=0, upd=0, dele=0), full)
             measure(name, label)
         servers_seen.append(h.stop())
     heads = list(measured)
+    # Kept with the run's evidence: each head's answers as the readers got them, ids as they are (so that a reader of
+    # the file can redo comparison (4): `normalized` over a head's answers but its semantic and hybrid ones, then
+    # equality of the three, an answer that a head lacks being a difference; and can look an id up in the head's
+    # preserved dump), its exact answers and judged chunks.
     (root / 'index-H-answers.jsonl').write_text(json.dumps({name: dict(answers=m['answers'], exact={f'{k[0]} {k[1]}': v for k, v in m['exact'].items()},
                                                                         chunks={f'{k[0]} {k[1]}': v for k, v in m['chunks'].items()}) for name, m in measured.items()}) + '\n')
     # (1) stored content, after the provenance that allows excluding the search rows' revision
@@ -2830,11 +3300,24 @@ def run_h(root):
     check(f'H7: every visible piece has its search row with the chunk\'s origin, ordinal and session and its writer\'s revision (own rows the published '
           f'revision, retained rows their origin\'s), checked = visible = published pieces > 0: {provenances}',
           all(provenance_ok(v) for v in provenances.values()), provenances, defer=True)
+    index_rows_seen = {name: m['indexRows'] for name, m in measured.items()}
+    if space.form == 'text':
+        referencing = {name: m['references'] for name, m in measured.items()}
+        check(f'H7: in the text space every visible piece has its reference, under the key of its text and its session\'s owner, and the vector that the '
+              f'reference names, and no chunk and no search row of the database has a vector in its row: {referencing}',
+              all(references_ok(v) for v in referencing.values()), referencing, defer=True)
+        check(f'H7: in the text space a root stored no vector that the owner had and nothing erased one (H5, H6: no vector row inserted, updated or deleted in '
+              f'a root\'s window, {[r["writes"][space.vectors] for r in republications]}): the vector rows number the same on the three heads '
+              f'({[v["live"] for v in index_rows_seen.values()]}); each is referred to by a visible piece and none is without a reference; the references '
+              f'number the visible pieces; the queue of the keys to erase is empty: {json.dumps(index_rows_seen)}',
+              all(r['writes'][space.vectors] == dict(ins=0, upd=0, dele=0) for r in republications) and len({v['live'] for v in index_rows_seen.values()}) == 1
+              and all(v['invisibleLive'] == 0 and v['withoutReference'] == 0 and v['queued'] == 0 and v['references'] == provenances[name]['visiblePieces']
+                      for name, v in index_rows_seen.items()), index_rows_seen, defer=True)
     first = sorted(o for o in measured['incremental']['pieces'].keys() | measured['root']['pieces'].keys()
                    if measured['incremental']['pieces'].get(o) != measured['root']['pieces'].get(o))[:5]
     differing_fields = [f for f in stored['incremental']['pieceFields'] if stored['incremental']['pieceFields'][f] != stored['root']['pieceFields'][f]]
     note(f'H7: stored content {json.dumps(stored)}; identifiers excluded by name {list(STORED_EXCLUDED)}')
-    check(f'H7: the stored content (visible indexed rows per kind: pieces with chunk, link and search row, passages, spans, Context spans, tags) of the '
+    check(f'H7: the stored content (visible indexed rows per kind: pieces with {PIECE_PARTS[space.form]}, passages, spans, Context spans, tags) of the '
           f'incremental head equals both roots\' ({", ".join(f"{k} {v['rows']:,}" for k, v in stored["incremental"]["compared"].items())}; piece fields differing '
           f'between the incremental head and the root: {differing_fields})' + (f'; first differing pieces {first}' if first else ''),
           stored['incremental']['compared'] == stored['root']['compared'] == stored['root2']['compared'], dict(stored=stored, firstDifferingPieces=first), defer=True)
@@ -2879,22 +3362,35 @@ def run_h(root):
     check(f'H7: the incremental head\'s answer hit@{EXACT_TOP} {recalls["incremental"]} is not below the two roots\' range ({recalls["root"]}, {recalls["root2"]}); index rows no '
           f'reader sees: {json.dumps({name: m["indexRows"] for name, m in measured.items()})}', at_least(hits['incremental'], hits['root']) or at_least(hits['incremental'], hits['root2']),
           dict(recalls=recalls, differences=differences), defer=True)
-    # (4) lexical answers, pages, session
-    others = [key for key in measured['incremental']['answers'] if not key.startswith(('search semantic', 'search hybrid'))]
-    plain = sorted(key for key in others if not measured['incremental']['answers'][key] == measured['root']['answers'][key] == measured['root2']['answers'][key])
+    # (4) lexical answers, pages, session: equal up to ids, the ids numbered over these answers alone. A semantic or
+    # hybrid answer of one head may show another piece first, which (3) judges; numbered with them, an id of a compared
+    # answer would take its number from an answer that is not compared. The answers compared are those that any of the
+    # heads has (a page's key names an offset that its head computed from its own counts: reader_answers): an answer
+    # that a head lacks is a difference, named with the others.
+    others = sorted({key for m in measured.values() for key in m['answers'] if not key.startswith(('search semantic', 'search hybrid'))})
+    lacking = {name: [key for key in others if key not in m['answers']] for name, m in measured.items()}
+    compared = {name: normalized({key: m['answers'][key] for key in others if key in m['answers']}, session) for name, m in measured.items()}
+    plain = sorted(key for key in others if any(key in keys for keys in lacking.values())
+                   or not compared['incremental'][key] == compared['root'][key] == compared['root2'][key])
     check(f'H7: {len(others)} lexical answers, chunk and passage pages and the session are identical up to ids on the incremental head and both roots'
-          + (f'; differing: {plain}' if plain else ''), not plain, plain, defer=True)
+          + (f'; differing: {plain}' if plain else '') + (f'; answers that a head lacks: {lacking}' if any(lacking.values()) else ''), not plain,
+          dict(differing=plain, lacking=lacking), defer=True)
     note(f'H: the {H_APPENDS} appends and their publications took {growth_seconds / 60:.1f} min')
     h.stub.stop()
     return dict(fixture=fixture.summary(), shape=h.stub.shape_file.read_text(), rootIndexing=root_indexing, revisions=revisions, growthSeconds=round(growth_seconds, 1),
                 republications=republications, queries=len(queries), stored=stored, provenance=provenances,
-                indexRows={name: m['indexRows'] for name, m in measured.items()}, hitAt5=recalls, legRecall=leg_recalls, answerShape=shapes, annDifferences=differences,
+                **({'references': referencing} if space.form == 'text' else {}),
+                indexRows=index_rows_seen, hitAt5=recalls, legRecall=leg_recalls, answerShape=shapes, annDifferences=differences,
                 judged={name: {f'{k[0]} {k[1][:40]!r}': v for k, v in m['judged'].items()} for name, m in measured.items()},
                 exactDiffering=unequal, plainDiffering=plain, preserved={name: m['preserved'] for name, m in measured.items()},
                 servers=[uploads] + servers_seen)
 
 
-def hnsw_bytes():
+def hnsw_bytes(space):
+    """The size of the vector index of the stored form: of `piece` the HNSW indexes over the search rows, of `text` the
+    space's own index."""
+    if space.form == 'text':
+        return int(one(f"SELECT pg_relation_size('{space.index}')"))
     return int(one("SELECT coalesce(sum(pg_relation_size(i.indexrelid)),0) FROM pg_index i JOIN pg_class c ON c.oid=i.indexrelid "
                    "WHERE i.indrelid='ch_search_chunks'::regclass AND c.relname LIKE 'ch_search_hnsw%'"))
 
@@ -2911,6 +3407,7 @@ def main():
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(128 + signum))
     run = sys.argv[1]
     function, space, wall_budget, disk_budget = RUNS[run]
+    form = run_form(run)
     data_root = DATA_ROOT or Path(tempfile.gettempdir())
     free = shutil.disk_usage(data_root).free
     check(f'{run}: {free / GiB:.0f} GiB free in {data_root} (needs {space * SCALE / GiB:.0f} GiB)', free >= space * SCALE)
@@ -2959,7 +3456,7 @@ def main():
             print('not run -', line, flush=True)
         status = 'failed' if deferred else 'incomplete' if not_run else 'passed'
         cli_peak = max(clis, key=lambda c: c['peakRssBytes'], default=None)
-        summary = dict(run=run, stage=STAGE, status=status, failed=deferred, notRun=not_run, outsideStage=outside_stage, scale=SCALE, wallSeconds=round(wall, 1),
+        summary = dict(run=run, stage=STAGE, form=form, status=status, failed=deferred, notRun=not_run, outsideStage=outside_stage, scale=SCALE, wallSeconds=round(wall, 1),
                        walBytes=wal_since(lsn), disk=disk(), workDirBytesAtEnd=fixtures, peakDiskBytes=consumed, budgets=dict(wallSeconds=wall_budget, diskBytes=disk_budget),
                        checks=len(checks), postgres=settings, phases=phases, servers=servers, collectors=collectors, cliPeak=cli_peak, cliCalls=len(clis), outcome=outcome,
                        server=str(SERVER), serverSha256=hashlib.sha256(SERVER.read_bytes()).hexdigest(), collector=str(COLLECTOR), cli=str(CLI),

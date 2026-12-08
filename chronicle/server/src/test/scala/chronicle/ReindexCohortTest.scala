@@ -7,6 +7,8 @@ import java.sql.Connection
 object CurrentIndexDatabase extends munit.Assertions {
   /** The emptied database of [[PostgresAdapter]] with the default configuration. */
   def withDatabase(run: (Config,Database,PostgresArchive) => Unit): Unit = PostgresAdapter.database(Fixtures.config())(store => run(store.config,store.db,store.postgres))
+  /** [[withDatabase]] with the configured embedding space registered in `form` (SV.R26). */
+  def withDatabase(form: SpaceForm)(run: (Config,Database,PostgresArchive) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(store => run(store.config,store.db,store.postgres))
   def publication(claim: Claim,contextOnly: Boolean): ProblemsPublication = {
     val source=ProblemPassages.Source(claim.messages.decoded); var state=ProblemPassages.State.start(claim.sessionId,claim.runId); var builder=ProblemsPublication.empty
     var next=source.next(state.nextSource)
@@ -23,8 +25,12 @@ object CurrentIndexDatabase extends munit.Assertions {
   def status(db: Database,id: UUID): ReindexStatusResult = db.transaction { c => c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ); ReindexCohort.status(c,"a",id) }
 }
 
-class ReindexCohortTest extends munit.FunSuite {
+/** The cases of a rebuild's cohort, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class ReindexCohortCases(form: SpaceForm) extends munit.FunSuite {
   import CurrentIndexDatabase.*
+  /** CurrentIndexDatabase.withDatabase, the configured space in the suite's form. */
+  private def withDatabase(run: (Config,Database,PostgresArchive) => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(store => run(store.config,store.db,store.postgres))
   // Regression-origin: observing an already committed ingest receipt must not need a current model executor.
   test("GoodCommunication: receipt replay survives an unexecutable target while new ingestion remains fail-closed") { withDatabase { (_,db,archive) =>
     val original=Fixtures.snapshot(); val receipt=archive.ingest("a",original)
@@ -37,7 +43,7 @@ class ReindexCohortTest extends munit.FunSuite {
     archive.ingest("a",Fixtures.snapshot())
     val retired=IndexProfileCatalog.current(config.copy(annotation=config.annotation.copy(revision="unconfigured-revision")))
     db.transaction { c =>
-      retired.register(c)
+      PostgresAdapter.registered(c,retired,form)
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'",retired.preferred.profile)
       Sql.exec(c,"UPDATE ch_jobs SET profile=?,state='Failed'",retired.preferred.profile)
     }
@@ -216,3 +222,5 @@ class ReindexCohortTest extends munit.FunSuite {
     assertEquals(summaries(changed,"a",receipt.sessionId),List("asked s0","asked s64"))
   }}
 }
+class ReindexCohortTest extends ReindexCohortCases(SpaceForm.Text)
+class ReindexCohortPieceTest extends ReindexCohortCases(SpaceForm.Piece)

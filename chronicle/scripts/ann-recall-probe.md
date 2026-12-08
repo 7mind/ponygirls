@@ -31,6 +31,19 @@ product's searches do, so the ANN legs and the exact scan see one snapshot. The 
 `--dsn`. It never reads or prints a credential. A read-only role that can read the `ch_*` tables suffices.
 
 ## What it measures
+**Stored form.** The probe is of an embedding space whose vectors are stored in the form `piece`
+(`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`, SV.R27 and A19). Its statements read a piece's vector
+in the piece's search row (`ch_search_chunks.embedding`: the sampled query vectors, the leg, the exact scan) and name
+the vector index over the search rows (`ch_search_hnsw_d<d>`). A piece of a space of the form `text` has no vector in
+its search row, and that space has an index of its own. Where the reader's target space is of the form `text` the
+probe measures nothing. Without `--dimensions` its lookup of the space's dimensions finds no row, and it ends there
+with a Python error (a traceback that ends `IndexError: list index out of range`, exit status 1), rolled back, with
+no file written. With `--dimensions` a baseline run finds no visible row to sample and is refused:
+`ABORTED (rolled back, nothing measured): only 0 visible rows for <reader>`, exit status 2. Both were observed once,
+on 2026-12-07, against a cluster of the ANN budget check of the form `text` (300,100 search rows, none with a vector
+in the row; the reader's target profile of that space). No probe of the leg of a `text` space is built: after a
+change of the model into such a space an operator has none for the new space.
+
 **Queries.** The **baseline** run samples N stored vectors (`--queries`, default 200, at least 200) of the reader's
 visible rows: the rows with the smallest `md5(seed || ':' || id)` (`--seed`, default 20261122). No query text, no
 embedding model.
@@ -60,7 +73,12 @@ embedding model.
 - `hnsw.ef_search = 1000`;
 - `hnsw.max_scan_tuples = 200000`;
 - `hnsw.scan_mem_multiplier = 4`;
-- the service role's `work_mem` (`--work-mem`, default production's `4MB`).
+- the `work_mem` of the service's role on the database that is probed (`--work-mem`, required, without a default).
+  The probe sets it for its own session, where it sizes the scan's memory (`hnsw.scan_mem_multiplier` times it), so
+  it decides which regime of the leg is measured: under 4 MB the memory ends a leg's walk of the index before
+  `hnsw.max_scan_tuples` can, under 64 MB the 200,000 entries end it. Whose each value is: 64 MB is the team
+  deployment's role's, by its chart and the operations text, since 2026-11-26; 4 MB is the default of the
+  repository's PostgreSQL module, and what the role had when the probe was written.
 
 **HNSW confirmation.** HNSW use is confirmed **per query**: the index's own counter in this transaction
 (`pg_stat_get_xact_numscans('ch_search_hnsw_d<d>')`) is read before and after each leg, and must grow. Otherwise the
@@ -103,11 +121,12 @@ Run it from a host with read-only database access to the Chronicle database. Use
 
 ```
 # Baseline: before the L5 deployment (the pre-L5 schema is detected). Saves the query vectors: keep the file private.
-PGSERVICE=chronicle-ro python3 chronicle/scripts/ann-recall-probe.py measure --reader <account> --out ann-recall-baseline.json
+PGSERVICE=chronicle-ro python3 chronicle/scripts/ann-recall-probe.py measure --reader <account> --work-mem 64MB \
+    --out ann-recall-baseline.json
 
 # After: 24–48 h after the L5 deployment, once the indexing backlog is empty (no indexing job queued or running),
 # reusing the baseline's query vectors.
-PGSERVICE=chronicle-ro python3 chronicle/scripts/ann-recall-probe.py measure --reader <account> \
+PGSERVICE=chronicle-ro python3 chronicle/scripts/ann-recall-probe.py measure --reader <account> --work-mem 64MB \
     --queries-from ann-recall-baseline.json --out ann-recall-after.json
 
 # The comparison: exit 0 no defect, 1 a defect, 3 refused (incompatible runs).
@@ -130,7 +149,9 @@ rather than fewer queries.
 - probe version 4;
 - at least 200 queries, and neither a `--trial`;
 - the same reader, owner-target profile, embedding space, dimensions, HNSW index, ANN GUCs including `work_mem`,
-  candidate limit, k set, seed and N.
+  candidate limit, k set, seed and N. A baseline that was made under another `work_mem` than the after run's is
+  refused by this, and is made again under the role's value: every baseline made before the option was required
+  and without it is of 4 MB.
 
 The schema variants must be the same, or pre-L5 → L5 (the deployment). The after run must have reused the baseline's
 query vectors: its `queriesFrom` and query digest must equal the baseline's digest.

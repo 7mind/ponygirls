@@ -37,6 +37,10 @@ import scala.concurrent.duration.*
 final class ClearUnservedVectorsTest extends munit.FunSuite {
   import VectorRetentionFixtures.*
   override val munitTimeout=5.minutes
+  /** The script is of rows of the form `piece`, and so is every case's database
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): its space is planted as a release
+    * before the unit registered one. */
+  private def archive(run: Archive => Unit): Unit = VectorRetentionFixtures.archive(SpaceForm.Piece)(run)
   private val script=Path.of("scripts","clear-unserved-vectors.sql")
   /** A run takes well under a second on a case's rows, a run that waits its waits; the bound only stops a hung child. */
   private val childLimit=2.minutes

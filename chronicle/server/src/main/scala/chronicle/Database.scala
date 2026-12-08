@@ -86,7 +86,7 @@ object Database {
   val startupEmbeddingPartIndexBytes: Long = 1024L*1024*1024
   /** The largest ch_search_chunks, as `pg_table_size` measures it (the heap and the out-of-line values, where the
     * stored vectors are, without the indexes), on which a start builds the vector index of the configured dimensions
-    * ([[StoredVector.index]]) inside its transaction, by the rule of [[startupCandidateIndexBytes]]. The build
+    * ([[StoredVector.Piece.index]]) inside its transaction, by the rule of [[startupCandidateIndexBytes]]. The build
     * evaluates the index's predicate for every search row, which reads the row's vector, and holds the table against
     * every writer of search rows until the start's transaction ends. A threshold of cost. */
   val startupSearchIndexBytes: Long = 1024L*1024*1024
@@ -835,6 +835,16 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     next
   }
   private def writePieces(claim: Claim,staged: StagedGeneration,counts: ProblemRows.Counts,rows: ProblemRows): Unit = {
+    // The form of the space of the claim's profile, read from its row in each transaction that acts by it: the form
+    // of a registered space never changes (StoredVector). The read names the registry, which the transaction did not
+    // name before the forms and of which a start of another process locks the profiles exclusively. So the
+    // transaction first asks, by a statement of its own, for `next`, the table that its next statement asks for
+    // first: it asks for the tables that a start locks in the order of the release before the forms, and reads the
+    // registry behind them (the stored-vectors specification, section 17, A10; the rule is StoredVector's).
+    def form(c: Connection,next: String): StoredVector = {
+      Sql.exec(c,s"LOCK TABLE $next IN ACCESS SHARE MODE")
+      StoredVector.ofProfile(c,claim.profile).getOrElse(throw DomainError("internal","a publication under a profile that is not registered"))
+    }
     val stored=new ProblemRows.Stored {
       private var finals=(0,Vector.empty[ProblemRows.Final])
       // A passage's pieces are consecutive: one batch of final passages read at a time.
@@ -846,12 +856,16 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
       def carried(ordinals: Vector[Long]): Vector[ProblemRows.Final] =
         staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.carried(c,parent.generation,ordinals))
       def members(from: Long,until: Long): Vector[ProblemRows.Piece] =
-        staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.members(c,parent.generation,claim.sessionId,claim.revision,from,until))
+        staging(claim,staged.generation,StagedLock.Share)(c => PassageStorage.members(c,parent.generation,claim.sessionId,claim.revision,from,until,form(c,"ch_generations")))
     }
     def written(step: Int)(batch: Vector[ProblemRows.Piece]): Unit = {
       staging(claim,staged.generation,StagedLock.Write) { c =>
-        Check(batch.forall(_.vector.size==config.embedding.dimensions),"invalid","publication embedding")
-        PassageStorage.writePieces(c,staged.generation,batch,rows.parent)
+        // A batch without a piece writes its resume point alone, as before the forms: it reads no form.
+        if(batch.nonEmpty) {
+          val vectors=form(c,"ch_chunks")
+          Check(batch.forall(PublicationRules.embedded(_,config.embedding.dimensions,vectors)),"invalid","publication embedding")
+          PassageStorage.writePieces(c,claim,staged.generation,batch,rows.parent,vectors)
+        }
         Check(PassageStorage.resume(c,claim,staged.copy(step=step)),"internal","staged generation resume point not recorded")
       }
       attemptOf(claim).advance()

@@ -639,30 +639,48 @@ final class EmbeddingSpaceJobDummyTest extends EmbeddingSpaceJobContract(MemoryA
 /** The contract on PostgreSQL, and the jobs of the states that no port writes
   * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, 10.1: N8, N10, N20, N21), each written by
   * SQL over rows that the ports made, as PublishedDecisionPostgresTest writes them for the read of one window. */
-final class EmbeddingSpaceJobTest extends EmbeddingSpaceJobContract(PostgresAdapter) {
+abstract class EmbeddingSpaceJobPostgresCases(adapter: StoreAdapter,form: SpaceForm) extends EmbeddingSpaceJobContract(adapter) {
   import ArchiveStateFixtures.claim
   import EmbeddingSpaceCases.{annotated,space}
   import EmbeddingSpaceJobCases.*
   import PublishedDecisionCases.{Lineage,Session,decisionOf,inputs,lease,lineage,plain,published}
   import IndexCheckpoints.annotation
-  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
-  /** U7.R7 and section 3.5 of the specification: over search rows within its bound a start builds the vector index
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(run)
+  /** Of a change to a space of the form `text`, which a start registers a new space in
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R21): the start makes the space's two
+    * tables and asks for no index over the search rows of its dimensions. Of the form `piece`, as before the unit:
+    * U7.R7 and section 3.5 of the specification: over search rows within its bound a start builds the vector index
     * of the configured dimensions itself, and it drops none: the index of the earlier dimensions stays the relation
     * that it was. The index of the other dimensions is the case's own: absent when the case begins, so that the start
     * is seen to build it, and dropped when it ends, in whatever state the case left it. */
-  protected def resized(dimensions: Int)(run: (ContractStore,ContractStore => Unit) => Unit): Unit = database { s =>
+  protected def resized(dimensions: Int)(run: (ContractStore,ContractStore => Unit) => Unit): Unit = form match {
+    case SpaceForm.Piece => resizedPiece(dimensions)(run)
+    case SpaceForm.Text => database { s =>
+      def indexed(): Option[Boolean] = s.db.transaction(c => Sql.one(c,"SELECT to_regclass(?) IS NOT NULL",StoredVector.Piece.index(dimensions))(_.getBoolean(1)))
+      val before=indexed()
+      run(s,changed => {
+        val made=s.db.transaction(c => StoredVector.of(c,EmbeddingSpaceDescriptor.from(changed.config.embedding).id))
+        made match {
+          case Some(text: StoredVector.Text) =>
+            assertEquals((text.dimensions,s.db.transaction(TextVectorInvariant.established(_,text)),indexed()),(dimensions,true,before),"the start made the space's tables, and no index over the search rows")
+          case other => fail(s"the changed space is registered as $other")
+        }
+      })
+    }
+  }
+  private def resizedPiece(dimensions: Int)(run: (ContractStore,ContractStore => Unit) => Unit): Unit = database { s =>
     /** The index of the search rows of `width` dimensions as the catalog has it: the relation, its definition and
       * whether it is valid. */
     def index(width: Int): Option[(Long,String,Boolean)] =
-      s.db.transaction(c => Sql.one(c,"SELECT i.indexrelid::bigint,pg_get_indexdef(i.indexrelid),i.indisvalid FROM pg_index i WHERE i.indexrelid=to_regclass(?)",StoredVector.index(width))(r => (r.getLong(1),r.getString(2),r.getBoolean(3))))
-    def dropped(): Unit = s.db.transaction { c => Sql.exec(c,s"DROP INDEX IF EXISTS ${StoredVector.index(dimensions)}"); () }
+      s.db.transaction(c => Sql.one(c,"SELECT i.indexrelid::bigint,pg_get_indexdef(i.indexrelid),i.indisvalid FROM pg_index i WHERE i.indexrelid=to_regclass(?)",StoredVector.Piece.index(width))(r => (r.getLong(1),r.getString(2),r.getBoolean(3))))
+    def dropped(): Unit = s.db.transaction { c => Sql.exec(c,s"DROP INDEX IF EXISTS ${StoredVector.Piece.index(dimensions)}"); () }
     val earlier=s.config.embedding.dimensions
     dropped()
     val before=index(earlier)
     assert(before.exists(_._3) && index(dimensions).isEmpty,s"the index of the fixture's $earlier dimensions, and none of $dimensions: $before")
     try run(s,_ => {
-      // As PostgreSQL states the index that StoredVector.indexDefinition builds.
-      val built=s"CREATE INDEX ${StoredVector.index(dimensions)} ON public.ch_search_chunks USING hnsw (((l2_normalize(embedding))::halfvec($dimensions)) halfvec_cosine_ops) WHERE (vector_dims(embedding) = $dimensions)"
+      // As PostgreSQL states the index that StoredVector.Piece.indexDefinition builds.
+      val built=s"CREATE INDEX ${StoredVector.Piece.index(dimensions)} ON public.ch_search_chunks USING hnsw (((l2_normalize(embedding))::halfvec($dimensions)) halfvec_cosine_ops) WHERE (vector_dims(embedding) = $dimensions)"
       assertEquals(index(dimensions).map(found => (found._2,found._3)),Some((built,true)),"the start built the index of the configured dimensions")
       assertEquals(index(earlier),before,"the index of the earlier dimensions stays the relation that it was")
     }) finally dropped()
@@ -826,3 +844,5 @@ final class EmbeddingSpaceJobTest extends EmbeddingSpaceJobContract(PostgresAdap
     failedUnmatched(changed,lane,job(changed,made.session),0,4,s"publishedGeneration=$generation governingVersion=none stored=none verified=none contentKey=false",name)
   }}
 }
+final class EmbeddingSpaceJobTest extends EmbeddingSpaceJobPostgresCases(PostgresAdapter,SpaceForm.Text)
+final class EmbeddingSpaceJobPieceTest extends EmbeddingSpaceJobPostgresCases(new PostgresFormAdapter(SpaceForm.Piece),SpaceForm.Piece)
