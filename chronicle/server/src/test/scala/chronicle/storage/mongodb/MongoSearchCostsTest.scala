@@ -3,7 +3,6 @@ package chronicle.storage.mongodb
 import chronicle.*
 import chronicle.api.*
 import java.util.UUID
-import org.bson.BsonDocument
 import scala.concurrent.duration.*
 
 /** What the reads of the search index and of the hints' tags cost on this store: the statements of each read with
@@ -21,7 +20,6 @@ final class MongoSearchCostsTest extends munit.FunSuite {
   private def started(config: Config)(run: (MongoFixture, MongoStorage) => Unit): Unit = MongoFixture { fixture =>
     val storage = fixture.storage(config)
     storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
-    MongoSearchCorpus.laid(storage)
     run(fixture, storage)
   }
   private val admitted = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = () })
@@ -35,7 +33,7 @@ final class MongoSearchCostsTest extends munit.FunSuite {
   private val Sessions = "ch_sources query"
   private val Carrying = "ch_sources aggregate"
   private val Described = "ch_revisions query"
-  private val Rows = "ch_pieces aggregate"
+  private val Rows = "ch_pieces query"
   private val ByWords = "IXSCAN { owner: 1, w: 1 }"
   private val ByOwner = "IXSCAN { owner: 1 }"
   private val ByKey = "IXSCAN { _id: 1 }"
@@ -44,7 +42,7 @@ final class MongoSearchCostsTest extends munit.FunSuite {
     val profile = storage.knownProfiles.head
     def published(owner: String, pieces: List[String]): UUID = {
       val id = UUID.randomUUID()
-      storage.writing(MongoSearchCorpus.published(_, owner, id, Fixtures.snapshot(), UUID.randomUUID(), profile, pieces.map(text => IndexedChunk(Chunk(UUID.randomUUID(), id, text, "summary", List("made"), Nil, 0.0), east))))
+      storage.writing { unit => MongoSearchCorpus.published(unit, owner, id, Fixtures.snapshot(), UUID.randomUUID(), profile, pieces.map(text => IndexedChunk(Chunk(UUID.randomUUID(), id, text, "summary", List("made"), Nil, 0.0), east))); () }
       id
     }
     // 30 sessions of ten pieces: every piece holds `copper`, four of ten `bridge`, and seven pieces in all `quarry`.
@@ -126,10 +124,11 @@ final class MongoSearchCostsTest extends munit.FunSuite {
         storage.limits.unit.admit(documents, entries)
         val batch = pending
         storage.writing { unit =>
-          batch.foreach(of => MongoSearchCorpus.source(unit, owner, of.id, of.request, Some(of.published)))
-          SearchReads.published.in(unit).insertAll(batch.map(_.scope))
-          SearchReads.words.in(unit).insertAll(batch.flatMap(_.pieces.map(_.words))); SearchReads.vectors.in(unit).insertAll(batch.flatMap(_.pieces.map(_.vector)))
-          SearchReads.pieces.in(unit).insertAll(batch.flatMap(_.pieces.map(_.piece)))
+          PieceWrite.insert(unit, batch.flatMap(_.pieces))
+          batch.foreach { of =>
+            MongoSearchCorpus.source(unit, owner, of.id, of.request)
+            MongoSearchCorpus.switched(unit, owner, of.id, of.generation, 1, profile, of.request, None, of.pieces.size, of.pieces.flatMap(_.tags))
+          }
         }
         pending = Vector.empty; documents = 0L; entries = 0L
       }
@@ -144,18 +143,21 @@ final class MongoSearchCostsTest extends munit.FunSuite {
           IndexedChunk(Chunk(UUID.randomUUID(), id, tokens.mkString(" "), tokens.take(12).mkString(" "), List(f"tag-${drawn(tags)}%04d"), Nil, 0.0), List.fill(dimensions)(random.nextGaussian()))
         }
         val pieces = written.zipWithIndex.map((indexed, ordinal) => MongoSearchCorpus.piece(owner, id, generation, ordinal, indexed))
-        val scope = MongoSearchCorpus.scope(owner, id, generation, 1, profile, request, List(PlantedRun(generation, 0L, pieces.size.toLong)), written.flatMap(_.chunk.tags), current = true, retired = false)
-        val (more, added) = (3L + 3L * pieces.size, pieces.map(_.entries.toLong).sum + Sources.collection.entries + Revisions.collection.entries + SearchReads.published.entries)
+        val (more, added) = (Planted.OfSource.size.toLong + PieceWrite.Documents.toLong * pieces.size, pieces.map(_.indexEntries.toLong).sum + Planted.OfSource.map(_.entries).sum)
         if (documents + more > storage.limits.unit.documents || entries + added > storage.limits.unit.indexEntries) flush()
-        pending :+= Planted.Source(id, request, PublishedGeneration(generation, 1, generation, 0), scope, pieces); documents += more; entries += added
+        pending :+= Planted.Source(id, generation, request, pieces); documents += more; entries += added
         sources :+= id
       }
       flush()
     }
   }
   private object Planted {
-    /** What a unit of the planting writes of one source. */
-    final case class Source(id: UUID, request: IngestRequest, published: PublishedGeneration, scope: BsonDocument, pieces: Vector[MongoSearchCorpus.Piece])
+    /** What a unit of the planting writes of one source: the pieces of its generation, with what makes them
+      * searchable. */
+    final case class Source(id: UUID, generation: UUID, request: IngestRequest, pieces: Vector[PieceWrite])
+    /** The collections that hold a document of a planted source beside its pieces: the source, its revision, its
+      * generation and its scope document. */
+    val OfSource: Vector[Collection] = Vector(Sources.collection, Revisions.collection, GenerationDocs.collection, Published.collection)
   }
 
   test("the reads of the search index at two sizes of an owner, 8 000 and 40 000 pieces of 1 024 dimensions in 500 and 2 500 published sessions: each read's statements with what the server examined for them, and its time, printed; every read is answered at both sizes") {

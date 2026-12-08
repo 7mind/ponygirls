@@ -1,31 +1,14 @@
 package chronicle.storage.mongodb
 
 import chronicle.{Check, DomainError, ProducerSession, SearchPolicy, TagSearchPolicy}
-import chronicle.api.{Facet, SearchFilter}
+import chronicle.api.{Chunk, Facet, SearchFilter}
+import com.mongodb.client.model.Filters
 import java.util.UUID
 import org.bson.{BsonDocument, BsonNull, BsonString, BsonValue}
-import ponygirls.mongodb.{Doc, Index, MongoFailure, ReadUnit, Stored}
+import org.bson.conversions.Bson
+import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Stored}
 import scala.concurrent.duration.FiniteDuration
-
-/** The collections of the publications that the search index reads, each under the name that its concern declares it
-  * by, with the indexes of it that a statement of the search index reads by. The search index writes none of them
-  * and declares no collection of its own: a publication's units write the entries, the vectors, the pieces and the
-  * scope documents. The sources and the revisions it reads are content's ([[Sources]], [[Revisions]]). */
-private[mongodb] object SearchReads {
-  /** The search entries, a document a piece under the piece's key ([[SearchEntry]]). */
-  val words: Collection = Collection("ch_words", Vector(SearchEntry.owned))
-  /** The vectors of the pieces, under the pieces' keys: `v`, a vector of single-precision numbers. A generation's are
-    * a range of `_id` in the order of their ordinals, so a run of a scope document is read by the collection's own
-    * index. */
-  val vectors: Collection = Collection("ch_vectors", Vector.empty)
-  /** The pieces, under their keys: `value`, the chunk as the text of its wire JSON, and `cost`, what its row costs a
-    * read. */
-  val pieces: Collection = Collection("ch_pieces", Vector.empty)
-  /** The scope documents of the published sources ([[SearchPublication]]), which a read takes by their owner. */
-  val published: Collection = Collection("ch_published", Vector(Index("owner", Doc(SearchPublication.Owner -> Doc.int(1)), unique = false)))
-  /** The key of a piece: the generation that wrote it and its ordinal. */
-  def key(generation: UUID, ordinal: Int): String = Keys.of(Keys.id(generation), Keys.number(ordinal))
-}
+import scala.jdk.CollectionConverters.*
 
 /** A statement of the search index: an aggregation over a collection, which writes nothing, and how its answer is
   * read. */
@@ -39,6 +22,11 @@ private[mongodb] final case class SearchStatement[A](collection: Collection, pip
   * inside the statement that ranks, counts or lists: the owners whose sessions the reader's corpus holds, the filter
   * and the scope stand in that one reading, before every limit and every count.
   *
+  * '''What they read''' is what a publication's units wrote, in the collections that the publications declare: the
+  * search entries and the vectors of the pieces ([[SearchDocs]]), the pieces ([[PieceDocs]]) and the scope documents
+  * of the published sources ([[Published]]), which a read takes by their owner; and content's sources
+  * ([[Sources]]). The search index writes none of them and declares no collection of its own.
+  *
   * '''What is published.''' A search entry and a vector are of the corpus exactly when a run of the scope document of
   * their source holds their generation and their ordinal ([[SearchPublication]]). An entry of a staged generation, of
   * a replaced lineage or of a piece that a later version wrote again is in no run, whether or not a retirement has
@@ -49,7 +37,10 @@ private[mongodb] final case class SearchStatement[A](collection: Collection, pip
   * types or whose folds are not as many as its tags, an entry that holds a word without its count. */
 private[mongodb] object SearchStatements {
   import SearchPublication.{Branch, Current, Folds, Generated, Metadata, Owner, Profile, Project, Retired, RunFrom, RunGeneration, RunUntil, Runs, Start}
-  import SearchReads.{pieces, published, vectors, words}
+  import SearchDocs.{vectors, words}
+  private val published: Collection = Published.collection
+  /** The field of a vector's document that holds the vector, as [[SearchDocs]] writes it. */
+  private val Embedding = "v"
 
   private def path(name: String): BsonValue = Doc.text("$" + name)
   private def call(operator: String, arguments: BsonValue*): BsonDocument = Doc(operator -> Doc.array(arguments))
@@ -204,13 +195,13 @@ private[mongodb] object SearchStatements {
       stage("$facet", Doc("total" -> Doc.array(List(counted)), "page" -> Doc.array(List(
         stage("$sort", Doc("_id" -> Yes)), stage("$skip", Doc.int(offset)), stage("$limit", Doc.int(limit)),
         stage("$project", Doc((SearchPublication.shown.map(_ -> Yes) :+ ("first" -> lowest))*)),
-        stage("$project", Doc((SearchPublication.shown.map(_ -> Yes) ++ List("g" -> path("first." + RunGeneration), "lo" -> Doc("$toLong" -> path("first." + RunFrom))))*)))))))
+        stage("$project", Doc((SearchPublication.shown.map(_ -> Yes) ++ List("g" -> path("first." + RunGeneration), "lo" -> path("first." + RunFrom)))*)))))))
     SearchStatement(published, pipeline, { found =>
       val row = one(published, found)
       total(row) -> listed(row, "page").map { hit =>
-        val lowest = hit.long("lo")
-        if (lowest < 0 || !lowest.isValidInt) throw MongoFailure.stored(published.name, Runs)
-        SearchPublication.of(hit) -> SearchReads.key(id(hit, "g"), lowest.toInt)
+        val lowest = hit.int("lo")
+        if (lowest < 0) throw MongoFailure.stored(published.name, Runs)
+        SearchPublication.of(hit) -> PieceDocs.key(id(hit, "g"), lowest)
       }
     })
   }
@@ -231,26 +222,25 @@ private[mongodb] object SearchStatements {
   /** The similarity that a statement answered as `s`, a zero without its sign. */
   private def similarity(row: Stored): Double = row.double("s") + 0.0
   /** The digits that a piece's key holds its ordinal in. */
-  private val OrdinalDigits: Int = { val any = new UUID(0L, 0L); SearchReads.key(any, 0).length - any.toString.length - Keys.Separator.length }
+  private val OrdinalDigits: Int = { val any = new UUID(0L, 0L); PieceDocs.key(any, 0).length - any.toString.length - Keys.Separator.length }
   /** A key's place for a number: its digits, zero-padded as [[Keys.number]] pads an ordinal. */
   private def padded(number: BsonValue): BsonDocument = {
     val text = Doc("$toString" -> number)
     call("$substrCP", call("$concat", Doc.text("0" * OrdinalDigits), text), Doc("$strLenCP" -> text), Doc.int(OrdinalDigits))
   }
-  /** The first ordinal that no piece has: the end of a run that is open. */
-  private val Ordinals: Long = Int.MaxValue.toLong + 1L
   /** The semantic leg: the `size` pieces of the corpus nearest to `wanted`, each with its cosine similarity, the
     * nearest first, pieces of one similarity by session and ordinal. Exact: the statement goes from the corpus's
-    * scope documents to the vectors of each of their runs, a range of keys, and compares every one of them, so the
-    * window is complete or the statement fails; a filter and a scope cut what it compares. */
+    * scope documents to the vectors of each of their runs, the keys from the run's first ordinal to below its end,
+    * which the vectors' own index answers, and compares every one of them, so the window is complete or the
+    * statement fails; a filter and a scope cut what it compares. */
   def window(corpus: Corpus, wanted: Array[Float], size: Int): SearchStatement[Vector[(Candidate, Double)]] = {
     def keyOf(ordinal: BsonValue): BsonDocument = call("$concat", path(Runs + "." + RunGeneration), Doc.text(Keys.Separator), padded(ordinal))
     val pipeline = List(
       stage("$match", corpus.documents()), stage("$project", Doc(Runs -> Yes)), stage("$unwind", path(Runs)),
-      stage("$set", Doc("from" -> keyOf(path(Runs + "." + RunFrom)), "until" -> keyOf(call("$min", path(Runs + "." + RunUntil), Doc.long(Ordinals))))),
+      stage("$set", Doc("from" -> keyOf(path(Runs + "." + RunFrom)), "until" -> keyOf(path(Runs + "." + RunUntil)))),
       stage("$lookup", Doc("from" -> Doc.text(vectors.name), "let" -> Doc("from" -> path("from"), "until" -> path("until")), "as" -> Doc.text("e"), "pipeline" -> Doc.array(List(
         stage("$match", Doc("$expr" -> call("$and", call("$gte", path("_id"), Doc.text("$$from")), call("$lt", path("_id"), Doc.text("$$until"))))),
-        stage("$project", Doc(SearchEntry.Ordinal -> Yes, "s" -> call("$similarityCosine", path("v"), Doc.vector(wanted)))))))),
+        stage("$project", Doc(SearchEntry.Ordinal -> Yes, "s" -> call("$similarityCosine", path(Embedding), Doc.vector(wanted)))))))),
       stage("$unwind", Doc.text("$e")),
       stage("$sort", Doc("e.s" -> Doc.int(-1), "_id" -> Yes, "e." + SearchEntry.Ordinal -> Yes)), stage("$limit", Doc.int(size)),
       stage("$project", Doc("key" -> path("e._id"), "ord" -> path("e." + SearchEntry.Ordinal), "s" -> path("e.s"))))
@@ -267,7 +257,7 @@ private[mongodb] object SearchStatements {
     })
   /** The cosine similarity to `wanted` of the vectors under `keys`, each that there is. */
   def similarities(keys: Vector[String], wanted: Array[Float]): SearchStatement[Map[String, Double]] = SearchStatement(vectors,
-    keyed(keys, Doc("s" -> call("$similarityCosine", path("v"), Doc.vector(wanted)))), found => rows(vectors, found).map(row => row.id -> similarity(row)).toMap)
+    keyed(keys, Doc("s" -> call("$similarityCosine", path(Embedding), Doc.vector(wanted)))), found => rows(vectors, found).map(row => row.id -> similarity(row)).toMap)
   /** Of the entries under `keys`, each that there is: its lexical score for `needles` where it holds every one of
     * them, None where it does not. */
   def scores(keys: Vector[String], needles: Vector[String]): SearchStatement[Map[String, Option[Double]]] = SearchStatement(words,
@@ -356,12 +346,14 @@ private[mongodb] object SearchStatements {
     List(owned(owners, "producer" -> among(producers)), stage("$limit", Doc.int(most))),
     _.map(Sources.source).map(source => source.producer -> ProducerSession(source.id, source.owner, source.subagent)))
 
-  // The rows of a page's hits.
+  // The rows of a page's hits: the pieces under their keys, by the projections and the readers of the pieces' own
+  // documents ([[PieceDocs]]).
 
-  /** What the rows `{"value"}` of the pieces under `keys` cost a read, each piece that there is. */
-  def costs(keys: Vector[String]): SearchStatement[Map[String, Long]] =
-    SearchStatement(pieces, keyed(keys, Doc("cost" -> Yes)), found => rows(pieces, found).map(row => row.id -> row.long("cost")).toMap)
-  /** The chunks of the pieces under `keys`, each as the text of its wire JSON. */
-  def chunks(keys: Vector[String]): SearchStatement[Map[String, String]] =
-    SearchStatement(pieces, keyed(keys, Doc("value" -> Yes)), found => rows(pieces, found).map(row => row.id -> row.text("value")).toMap)
+  private def pieces(unit: ReadUnit, keys: Vector[String], fields: Bson, within: Option[FiniteDuration]): Vector[Stored] =
+    PieceDocs.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", keys.asJava)).projected(fields), within)).map(Stored(PieceDocs.collection.name, _))
+  /** What the rows `{"value"}` of the pieces under `keys` cost a read, each piece that there is, by a statement that
+    * fetches no chunk. `within`: the statement's own time bound. */
+  def costs(unit: ReadUnit, keys: Vector[String], within: Option[FiniteDuration]): Map[String, Long] = pieces(unit, keys, PieceDocs.costFields, within).map(row => row.id -> PieceDocs.cost(row)).toMap
+  /** The chunks of the pieces under `keys`, each piece that there is. */
+  def chunks(unit: ReadUnit, keys: Vector[String], within: Option[FiniteDuration]): Map[String, Chunk] = pieces(unit, keys, PieceDocs.chunkFields, within).map(row => row.id -> PieceDocs.chunk(row)).toMap
 }

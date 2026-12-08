@@ -24,8 +24,8 @@ final class MongoSearchTest extends munit.FunSuite {
   private def recording(charges: ListBuffer[Long]): ReadBudget = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges += bytes; () } })
   /** The two stores of a case: the in-memory archive and this storage, started under one configuration. */
   private final class Both(val memory: ContractStore, val storage: MongoStorage) {
-    /** What this storage holds of each session's publication: its revision, the runs of its pieces and the pieces. */
-    private val held = scala.collection.mutable.Map.empty[UUID, (Int, Vector[PlantedRun], Vector[IndexedChunk])]
+    /** What this storage holds of each session's publication: its revision, its generation and the pieces. */
+    private val held = scala.collection.mutable.Map.empty[UUID, (Int, StoredGeneration, Vector[IndexedChunk])]
     private def stored(owner: String, request: IngestRequest, written: List[IndexedChunk]): (IngestReceipt, UUID) = {
       val receipt = memory.archive.ingest(owner, request)
       val taken = memory.archive.claim(Set(memory.config.profile), ClaimScope.Owner(owner), 300).get
@@ -42,31 +42,29 @@ final class MongoSearchTest extends munit.FunSuite {
       val written = pieces(receipt.sessionId)
       memory.storePublication(taken, written)
       val generation = memory.archive.session(owner, receipt.sessionId).view.generationId.get
-      storage.writing(MongoSearchCorpus.published(_, owner, receipt.sessionId, memory.headSnapshot(owner, receipt.sessionId), generation, memory.config.profile, written))
-      held(receipt.sessionId) = (1, if (written.isEmpty) Vector.empty else Vector(PlantedRun(generation, 0L, written.size.toLong)), written.toVector)
+      val planted = storage.writing(MongoSearchCorpus.published(_, owner, receipt.sessionId, memory.headSnapshot(owner, receipt.sessionId), generation, memory.config.profile, written))
+      held(receipt.sessionId) = (1, planted, written.toVector)
       receipt.sessionId
     }
     /** The next revision of the session `id`, whose metadata is `change` of the head's, published with the first
       * `kept` pieces of what the session has published and then `added`. In memory it is a publication of them all.
-      * Here it is what the switch of a version leaves (of a new root, where `kept` is 0): the added pieces under a
-      * generation of their own, and the scope document with the runs of the kept pieces and the run of the added
-      * ones. The entries of the pieces that are held no longer stay where they are. */
+      * Here it is what the switch of a version of the published generation's lineage leaves (of a new root, where
+      * `kept` is 0): the added pieces under a generation of their own, which holds the parent's runs below `kept` and
+      * its own pieces from there on. The entries of the pieces that are held no longer stay where they are. */
     def continued(owner: String, id: UUID, change: Metadata => Metadata, kept: Int, added: List[IndexedChunk]): Unit = {
-      val (revision, runs, pieces) = held(id)
+      val (revision, parent, pieces) = held(id)
       val head = memory.headSnapshot(owner, id)
       val request = Fixtures.snapshot().copy(source = head.source, expectedRevision = revision, metadata = change(head.metadata))
       val (receipt, generation) = stored(owner, request, pieces.take(kept).toList ++ added)
       assertEquals((receipt.sessionId, receipt.revision), (id, revision + 1))
-      val next = runs.filter(_.from < kept).map(run => run.copy(until = math.min(run.until, kept.toLong))) ++ Option.when(added.nonEmpty)(PlantedRun(generation, kept.toLong, kept.toLong + added.size))
       val all = pieces.take(kept) ++ added.map(indexed => indexed.copy(chunk = indexed.chunk.copy(sessionId = id)))
-      storage.writing { unit =>
+      val planted = storage.writing { unit =>
         MongoPlanting.revision(unit, id, receipt.revision, request, None)
         Sources.advance(unit, id, receipt.revision)
-        Sources.publish(unit, id, Some(PublishedGeneration(generation, receipt.revision, runs.headOption.fold(generation)(_.generation), if (kept == 0) 0 else 1)))
         MongoSearchCorpus.pieces(unit, owner, id, generation, kept, all.drop(kept))
-        SearchReads.published.in(unit).put(MongoSearchCorpus.scope(owner, id, generation, receipt.revision, memory.config.profile, request, next, all.flatMap(_.chunk.tags), current = true, retired = false))
+        MongoSearchCorpus.switched(unit, owner, id, generation, receipt.revision, memory.config.profile, request, Option.when(kept > 0)(parent -> kept), all.size, all.flatMap(_.chunk.tags))
       }
-      held(id) = (receipt.revision, next, all)
+      held(id) = (receipt.revision, planted, all)
     }
     /** A search of both stores, each with the charges it made: the answers and the charges are the same, and the
       * scores of a semantic search within what two computations of one cosine differ by. The answer. */
@@ -104,7 +102,6 @@ final class MongoSearchTest extends munit.FunSuite {
   private def both(config: Config)(run: Both => Unit): Unit = MongoFixture { fixture =>
     val storage = fixture.storage(config)
     storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
-    MongoSearchCorpus.laid(storage)
     MemoryAdapter.store(config)(memory => run(new Both(memory, storage)))
   }
   private val ascii: Vector[String] = (('a' to 'z') ++ ('0' to '9')).map(_.toString).toVector
@@ -121,7 +118,8 @@ final class MongoSearchTest extends munit.FunSuite {
     val tags = List.tabulate(ProblemPassages.maximumTags)(tag => Vector.tabulate(tagged)(word => letter(summary.size + tag * tagged + word)).mkString(" "))
     Chunk(UUID.randomUUID(), UUID.randomUUID(), (ascii ++ double).mkString(" "), summary.mkString(" "), tags, Nil, 0.0)
   }
-  private def document(entry: SearchEntry, key: String): BsonDocument = Doc((List("_id" -> Doc.text(key), SearchEntry.Owner -> Doc.text("a")) ++ entry.fields)*)
+  /** The document of the search entries of a piece of the owner `a` at an ordinal, as the unit of a part writes it. */
+  private def document(entry: SearchEntry, ordinal: Int): BsonDocument = SearchDocs.word("a", new UUID(0L, 1L), new UUID(0L, 2L), ordinal, entry)
 
   test("a piece of the largest size the profile admits has 1 707 words that differ, each once in its entry, and adds 1 708 index entries to the unit that writes it; its fields are under 64 KiB") {
     val piece = largest
@@ -134,10 +132,10 @@ final class MongoSearchTest extends munit.FunSuite {
     assertEquals(entry.words, SearchWords.of(SearchWords.document(piece)))
     assertEquals(entry.counted.map(_._2).distinct, Vector(1))
     assertEquals(entry.id, piece.id)
-    val stored = Stored("words", document(entry, "key"))
+    val stored = Stored(SearchDocs.words.name, document(entry, 0))
     assertEquals((stored.texts(SearchEntry.Words), stored.text(SearchEntry.Id)), (entry.words, piece.id.toString))
     assertEquals(entry.words.map(stored.nested(SearchEntry.Counts).int), entry.counted.map(_._2))
-    val bytes = new org.bson.RawBsonDocument(document(entry, "key"), new org.bson.codecs.BsonDocumentCodec()).getByteBuffer.remaining()
+    val bytes = new org.bson.RawBsonDocument(document(entry, 0), new org.bson.codecs.BsonDocumentCodec()).getByteBuffer.remaining()
     assert(bytes < 64 * 1024, s"$bytes bytes")
   }
 
@@ -164,16 +162,14 @@ final class MongoSearchTest extends munit.FunSuite {
     assertEquals((bare.counted, bare.entries), (Vector.empty[(String, Int)], 2))
   }
 
-  test("the index entries that an entry counts are the keys the server holds of its document: the `_id` and one of the words' index for each word, one for a piece without a word") { MongoFixture { fixture =>
-    val collection = "search_entries"
-    val store: MongoStore = fixture.store()
-    store.direct.prepare()
-    store.direct.ensure(collection, Seq(SearchEntry.owned))
+  test("the index entries that an entry counts are the keys the server holds of its document in the collection of the search entries: the `_id` and one of the words' index for each word, one for a piece without a word") { started(Fixtures.config(), Limits.production) { (fixture, storage) =>
+    val collection = SearchDocs.words
+    assertEquals(collection.indexes, Vector(SearchEntry.owned))
     val entries = List(largest, Chunk(UUID.randomUUID(), UUID.randomUUID(), "copper Copper bridge", "a copper bridge", List("bridge", "Tag"), Nil, 0.0), Chunk(UUID.randomUUID(), UUID.randomUUID(), "", "", Nil, Nil, 0.0)).map(SearchEntry.of)
     assertEquals(entries.map(_.entries), List(1708, 5, 2))
-    store.write(_.in(collection).insertAll(entries.zipWithIndex.map((entry, index) => document(entry, s"key-$index"))))
+    storage.writing(collection.in(_).insertAll(entries.zipWithIndex.map((entry, index) => document(entry, index))))
     val client = MongoClients.create(fixture.db.server.uri)
-    val keys = try client.getDatabase(fixture.db.name).runCommand(new BsonDocument("validate", new BsonString(collection)), classOf[BsonDocument]).getDocument("keysPerIndex") finally client.close()
+    val keys = try client.getDatabase(fixture.db.name).runCommand(new BsonDocument("validate", new BsonString(collection.name)), classOf[BsonDocument]).getDocument("keysPerIndex") finally client.close()
     assertEquals(keys.getNumber("_id_").longValue + keys.getNumber(SearchEntry.owned.name).longValue, entries.map(_.entries.toLong).sum)
     assertEquals(keys.getNumber("_id_").longValue, entries.size.toLong)
   }}
@@ -303,7 +299,7 @@ final class MongoSearchTest extends munit.FunSuite {
     List(versioned -> 9, replaced -> 3).foreach(unnamed(_, _))
     same("with generations staged after the switches")
     // What the store holds beside the published pieces: every entry that was ever written.
-    assertEquals(stores.storage.reading(unit => SearchReads.words.in(unit).count(Doc(), None)), (8 + 6 + 4 + 12 + 4 + 3 + 8).toLong)
+    assertEquals(stores.storage.reading(unit => SearchDocs.words.in(unit).count(Doc(), None)), (8 + 6 + 4 + 12 + 4 + 3 + 8).toLong)
   }}
 
   test("the tag catalog pages under a filter's lower bound of the start: the page after a tag keeps the bound, every tag of the sessions that pass is listed once and in order, and no tag of a session that began before the bound") { both(Fixtures.config()) { stores =>
@@ -328,21 +324,20 @@ final class MongoSearchTest extends munit.FunSuite {
     assertEquals(stores.storage.tags("a", TagSearchQuery("", none, Some("$early"), 2, SessionScope.none), ReadBudget.unrestricted).map(_.value), List("early-1", "early-2"))
   }}
 
-  /** A storage of a database of its own, started under `config` and `limits`, with the stand-in's collections. */
-  private def started(config: Config, limits: Limits)(run: MongoStorage => Unit): Unit = MongoFixture { fixture =>
+  /** A storage of a database of its own, started under `config` and `limits`, with its fixture. */
+  private def started(config: Config, limits: Limits)(run: (MongoFixture, MongoStorage) => Unit): Unit = MongoFixture { fixture =>
     val storage = fixture.storage(fixture.store(), config, limits, UnitSeam.none)
     storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
-    MongoSearchCorpus.laid(storage)
-    run(storage)
+    run(fixture, storage)
   }
   private val east = List(1.0, 0.0, 0.0)
   private def carrying(producer: String): IngestRequest = { val base = Fixtures.snapshot(); base.copy(source = base.source.copy(producerSessionId = producer)) }
   /** Sources of `owner` without a publication that carry the producer's session id, as an ingest of each leaves them. */
   private def unpublished(storage: MongoStorage, owner: String, producer: String, count: Int): Unit =
-    storage.writing(unit => (1 to count).foreach(_ => MongoSearchCorpus.source(unit, owner, UUID.randomUUID(), carrying(producer), None)))
+    storage.writing(unit => (1 to count).foreach(_ => MongoSearchCorpus.source(unit, owner, UUID.randomUUID(), carrying(producer))))
   private def published(storage: MongoStorage, owner: String, request: IngestRequest, pieces: List[(String, List[String])]): UUID = {
     val id = UUID.randomUUID()
-    storage.writing(MongoSearchCorpus.published(_, owner, id, request, UUID.randomUUID(), storage.knownProfiles.head, pieces.map((text, tags) => IndexedChunk(Chunk(UUID.randomUUID(), id, text, "summary", tags, Nil, 0.0), east))))
+    storage.writing { unit => MongoSearchCorpus.published(unit, owner, id, request, UUID.randomUUID(), storage.knownProfiles.head, pieces.map((text, tags) => IndexedChunk(Chunk(UUID.randomUUID(), id, text, "summary", tags, Nil, 0.0), east))); () }
     id
   }
   /** Every read of the port under a scope, by its name: a search of the empty text in each mode, the facets' tags and
@@ -359,7 +354,7 @@ final class MongoSearchTest extends munit.FunSuite {
     assertEquals(charges.toList, Nil)
   }
 
-  test("a scope names at most 1,000 sessions of the reader, both lists together: at the bound every read is answered, one over it is refused `invalid` in every read, in the port's words, and nothing is charged; never cut") { started(Fixtures.config(), Limits.production) { storage =>
+  test("a scope names at most 1,000 sessions of the reader, both lists together: at the bound every read is answered, one over it is refused `invalid` in every read, in the port's words, and nothing is charged; never cut") { started(Fixtures.config(), Limits.production) { (_, storage) =>
     val (one, other) = (published(storage, "a", carrying("p-many"), List("needle" -> List("tagged"))), published(storage, "a", carrying("p-other"), List("needle" -> Nil)))
     unpublished(storage, "a", "p-many", 999)
     // The other owner's sources of the id are no sessions of the reader's scope.
@@ -381,7 +376,7 @@ final class MongoSearchTest extends munit.FunSuite {
   }}
 
   test("a scope is bounded for an enabled reader whose indexing is off, by the sessions the reader may read and not by its corpus, which is empty: at 1,000 sessions every read answers nothing, one over it is refused `invalid` in every read and nothing is charged; a reader that is no enabled user names nothing") {
-    started({ val base = Fixtures.config(); base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = false)) }, Limits.production) { storage =>
+    started({ val base = Fixtures.config(); base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = false)) }, Limits.production) { (_, storage) =>
       published(storage, "a", carrying("p-many"), List("needle" -> List("tagged")))
       unpublished(storage, "a", "p-many", 999)
       val many = SessionScope(Nil, List("p-many"))
@@ -396,7 +391,7 @@ final class MongoSearchTest extends munit.FunSuite {
     }
   }
 
-  test("a stored document that this store's units do not write fails the read that reads it, a storage failure of the class Fault and the state stored-row, and no other read: a scope document whose folds are not as many as its tags, one whose label is no flag, an entry that holds a word without its count") { started(Fixtures.config(), Limits.production) { storage =>
+  test("a stored document that this store's units do not write fails the read that reads it, a storage failure of the class Fault and the state stored-row, and no other read: a scope document whose folds are not as many as its tags, one whose label is no flag, an entry that holds a word without its count") { started(Fixtures.config(), Limits.production) { (_, storage) =>
     def stored(read: => Any, what: String): Unit = {
       val failure = intercept[StorageFailure](read)
       assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("stored-row")), what)
@@ -411,18 +406,18 @@ final class MongoSearchTest extends munit.FunSuite {
     def lexical(reader: String, text: String): Int = storage.search(reader, SearchQuery(text, SearchMode.Lexical, none, 10, 0), SessionScope.none, None, ReadBudget.unrestricted).total
     assertEquals((tags("a"), tags("b"), lexical("a", "copper"), lexical("b", "copper")), (List(Facet("made", 1), Facet("synthetic", 1)), List(Facet("synthetic", 1)), 1, 1))
     // Folds that are not as many as the tags: the tag catalog reads them; the facets and a search do not.
-    changed(SearchReads.published, uneven.toString) { document => document.put(SearchPublication.Folds, Doc.texts(List("made"))); () }
+    changed(Published.collection, uneven.toString) { document => document.put(SearchPublication.Folds, Doc.texts(List("made"))); () }
     stored(tags("a"), "the tag catalog")
     assertEquals((storage.facets("a", none, SessionScope.none, ReadBudget.unrestricted).tags, lexical("a", "copper"), tags("b")), (List(Facet("made", 1), Facet("synthetic", 1)), 1, List(Facet("synthetic", 1))))
     // A label that is no flag: every read that asks the corpus as a whole.
-    changed(SearchReads.published, labelled.toString) { document => document.put(SearchPublication.Current, Doc.text("true")); () }
+    changed(Published.collection, labelled.toString) { document => document.put(SearchPublication.Current, Doc.text("true")); () }
     stored(tags("b"), "the tag catalog")
     stored(storage.facets("b", none, SessionScope.none, ReadBudget.unrestricted), "the facets")
     stored(storage.search("b", SearchQuery("", SearchMode.Semantic, none, 10, 0), SessionScope.none, Some(east), ReadBudget.unrestricted), "a semantic search")
     stored(lexical("b", "copper"), "the search that returns the session")
     // An entry that holds a word without its count: the searches for that word, and for no other.
-    val entry = storage.reading(unit => SearchReads.words.in(unit).first(ponygirls.mongodb.Query(Doc(SearchEntry.Source -> Doc.text(uneven.toString)))).get.getString("_id").getValue)
-    changed(SearchReads.words, entry) { document => document.getDocument(SearchEntry.Counts).remove("copper"); () }
+    val entry = storage.reading(unit => SearchDocs.words.in(unit).first(ponygirls.mongodb.Query(Doc(SearchEntry.Source -> Doc.text(uneven.toString)))).get.getString("_id").getValue)
+    changed(SearchDocs.words, entry) { document => document.getDocument(SearchEntry.Counts).remove("copper"); () }
     stored(lexical("a", "copper"), "a search for the word")
     stored(lexical("a", "copper bridge"), "a search for the word and another")
     stored(storage.search("a", SearchQuery("copper", SearchMode.Hybrid, none, 10, 0), SessionScope.none, Some(east), ReadBudget.unrestricted), "a hybrid search for the word")
@@ -432,13 +427,13 @@ final class MongoSearchTest extends munit.FunSuite {
   test("a statement of a read under an admitted budget is ended by the server at the bound of the storage's limits and the read fails DeadlineExceeded with nothing returned, where the same read without a budget answers; production's bound is five seconds") {
     assertEquals((SearchLimits.production, Limits.production.search), (SearchLimits(5.seconds), SearchLimits(5.seconds)))
     val config = { val base = Fixtures.config(); base.copy(embedding = base.embedding.copy(dimensions = 256)) }
-    started(config, Limits.production.copy(search = SearchLimits(1.milli))) { storage =>
+    started(config, Limits.production.copy(search = SearchLimits(1.milli))) { (_, storage) =>
       val random = new scala.util.Random(7L)
       def vector(): List[Double] = List.fill(256)(random.nextGaussian())
       val profile = storage.knownProfiles.head
       (1 to 40).foreach { _ =>
         val id = UUID.randomUUID()
-        storage.writing(MongoSearchCorpus.published(_, "a", id, Fixtures.snapshot(), UUID.randomUUID(), profile, List.fill(100)(IndexedChunk(Chunk(UUID.randomUUID(), id, "copper bridge", "summary", Nil, Nil, 0.0), vector()))))
+        storage.writing { unit => MongoSearchCorpus.published(unit, "a", id, Fixtures.snapshot(), UUID.randomUUID(), profile, List.fill(100)(IndexedChunk(Chunk(UUID.randomUUID(), id, "copper bridge", "summary", Nil, Nil, 0.0), vector()))); () }
       }
       val admitted = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = () })
       val reads = List[(String, ReadBudget => Int)]("a lexical search" -> (budget => storage.search("a", SearchQuery("copper", SearchMode.Lexical, none, 10, 0), SessionScope.none, None, budget).total),
@@ -463,7 +458,7 @@ final class MongoSearchTest extends munit.FunSuite {
       storage.writing { unit => MongoPlanting.revision(unit, second, 2, tagged(List("newer")), None); Sources.advance(unit, second, 2) }
       (first, second)
     }
-    started(Fixtures.config(), Limits.production) { storage =>
+    started(Fixtures.config(), Limits.production) { (_, storage) =>
       val (_, second) = planted(storage)
       val store = hints(storage)
       def read(field: HintField, prefix: String, limit: Int): (List[String], Boolean) = { val found = store.read("a", ExpressionHintTarget.Archive(), Some(field), prefix, limit); (found.values, found.truncated) }
@@ -476,22 +471,22 @@ final class MongoSearchTest extends munit.FunSuite {
       assertEquals(store.read("b", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("private", "theirs"))
       assertEquals(store.read("c", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, Nil)
       // A stale publication of the reader's corpus: the tag fields are refused, another field and another reader are not.
-      def labelled(current: Boolean, retired: Boolean): Unit = storage.writing { unit =>
-        val document = SearchReads.published.in(unit).get(second.toString).get
-        document.put(SearchPublication.Current, Doc.flag(current)); document.put(SearchPublication.Retired, Doc.flag(retired))
-        SearchReads.published.in(unit).put(document)
+      // The marks are written as the one place that changes them writes them, on the generation and on the scope document.
+      def marked(format: String, retired: Boolean): Unit = storage.writing { unit =>
+        val generation = Generations.get(unit, Published.get(unit, second).get.generation).get
+        Published.relabel(unit, generation.copy(format = format, retired = retired))
       }
-      labelled(current = false, retired = false)
+      marked(PassageFormat.LegacyAnnotations.toString, retired = false)
       List(HintField.Tag, HintField.Tags).foreach(field => assertEquals(intercept[DomainError](read(field, "", 20)).code, "unavailable"))
       assertEquals(read(HintField.Project, "", 20), (List("project"), false))
       assertEquals(store.read("b", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("private", "theirs"))
-      labelled(current = false, retired = true)
+      marked(PassageFormat.LegacyAnnotations.toString, retired = true)
       assertEquals(read(HintField.Tag, "", 20)._1, List("head-tag", "made", "Made-2", "newer", "Shared", "Zed"), "a retired publication is not stale")
       storage.writing(Users.enable(_, "a", false))
       assertEquals(intercept[DomainError](read(HintField.Tag, "", 20)).code, "unauthorized")
       assertEquals(intercept[DomainError](store.read("nobody", ExpressionHintTarget.Archive(), None, "", 20)).code, "unauthorized")
     }
-    started({ val base = Fixtures.config(); base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = false)) }, Limits.production) { storage =>
+    started({ val base = Fixtures.config(); base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = false)) }, Limits.production) { (_, storage) =>
       planted(storage)
       assertEquals(hints(storage).read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("head-tag", "newer", "Shared"))
     }

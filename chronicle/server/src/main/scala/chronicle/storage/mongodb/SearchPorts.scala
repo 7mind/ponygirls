@@ -1,12 +1,12 @@
 package chronicle.storage.mongodb
 
 import chronicle.{AccessEpochs, ActivityClaimOrderView, Check, CorpusExpressionHintIndex, DomainError, EmbeddingSpaceDescriptor, ExpressionHintIndex, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords,
-  SessionScope, SessionScopePolicy, TagSearchPolicy, TagSearchQuery, TextFold, Wire}
-import chronicle.api.{Chunk, ContentView, Facet, FacetsResult, SearchCountScope, SearchFilter, SearchHit, SearchMode, SearchQuery, SearchResult, SessionInfo}
+  SessionScope, SessionScopePolicy, TagSearchPolicy, TagSearchQuery, TextFold}
+import chronicle.api.{Facet, FacetsResult, SearchCountScope, SearchFilter, SearchHit, SearchMode, SearchQuery, SearchResult, SessionInfo}
 import io.circe.Json
 import java.time.Clock
 import java.util.UUID
-import ponygirls.mongodb.{MongoFailure, ReadUnit}
+import ponygirls.mongodb.ReadUnit
 import scala.concurrent.duration.*
 
 /** The ranking of a semantic and of a hybrid search over the pieces that their statements found
@@ -229,7 +229,7 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     // A piece's row `{"id","value"}` costs what its stored row `{"value"}` costs and the member `id`.
     def identified(piece: UUID): Long = ReadBudget.bytes(Json.obj("id" -> Json.fromString(piece.toString), "value" -> Json.Null)) - ReadBudget.bytes(Json.obj("value" -> Json.Null))
     budget.admit {
-      val costs = if (keys.isEmpty) Map.empty[String, Long] else SearchStatements.costs(keys).in(unit, within)
+      val costs = if (keys.isEmpty) Map.empty[String, Long] else SearchStatements.costs(unit, keys, within)
       viewed.iterator.map { (hit, source) =>
         val row = Math.addExact(costs.getOrElse(hit.key, throw DomainError("projection", "search chunk projection missing")), identified(hit.piece))
         Math.addExact(Revisions.description(hit.publication.described, source.owner, source.head, Some(hit.publication.revision)), row)
@@ -237,12 +237,11 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     }
     val hits = if (viewed.isEmpty) Nil else {
       val revisions = Content.descriptions(unit, viewed.map((hit, _) => hit.publication.source -> hit.publication.revision))
-      val chunks = SearchStatements.chunks(keys).in(unit, within)
+      val chunks = SearchStatements.chunks(unit, keys, within)
       viewed.toList.map { (hit, source) =>
         val publication = hit.publication
         val stored = revisions.getOrElse(publication.source -> publication.revision, throw DomainError("projection", "search session projection missing")).request
-        val value = chunks.getOrElse(hit.key, throw DomainError("projection", "search chunk projection missing"))
-        val chunk = try Wire.decode(Chunk.codecJson, Wire.parse(value)) catch { case _: DomainError => throw MongoFailure.stored(SearchReads.pieces.name, "value") }
+        val chunk = chunks.getOrElse(hit.key, throw DomainError("projection", "search chunk projection missing"))
         SearchHit(SessionInfo(publication.view, source.id, source.owner, source.head, Some(publication.revision), stored.metadata, stored.source, stored.completion, stored.redacted),
           List(chunk.copy(score = hit.score)), hit.score)
       }
