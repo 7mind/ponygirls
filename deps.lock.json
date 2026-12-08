@@ -830,12 +830,20 @@
       "sha256": "1pirrwr2n81yim158w2g2dibskjcg9i62l93hl9i24qq3s55jka3"
     },
     {
+      "url": "https://repo.maven.apache.org/maven2/io/micrometer/micrometer-bom/1.17.1/micrometer-bom-1.17.1.pom",
+      "sha256": "1k5lwb2c2l1dg1hqf77zca7vsw56jr8v457hk7w9chpj0fag6p7y"
+    },
+    {
       "url": "https://repo.maven.apache.org/maven2/io/netty/netty-bom/4.2.12.Final/netty-bom-4.2.12.Final.pom",
       "sha256": "03079ziphha3savikd4x8s3wyli58f1w1f1gkqys6cf9j63sq7jb"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/io/netty/netty-bom/4.2.15.Final/netty-bom-4.2.15.Final.pom",
       "sha256": "18h2ayz65alzv03vv8yim4c8hzycx0h06949s73h453nn9535j77"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/io/netty/netty-bom/4.2.9.Final/netty-bom-4.2.9.Final.pom",
+      "sha256": "10gs9n7k28czm72d11m4f6y3j2q138zh4pp45pdx927r53kcxd93"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/io/opentelemetry/opentelemetry-bom/1.49.0/opentelemetry-bom-1.49.0.pom",
@@ -1668,6 +1676,38 @@
     {
       "url": "https://repo.maven.apache.org/maven2/org/mapdb/mapdb/3.1.0/mapdb-3.1.0.pom",
       "sha256": "1az0dmqs92jdc7nj465fsnhbfnigzrq42rkqnnn4a5chv1q033n2"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/mongodb/bson-record-codec/5.16.0/bson-record-codec-5.16.0.jar",
+      "sha256": "1gzpks8csnbknrwphmagpw498h116zsf7v4ijphdy0ljbn03fid3"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/mongodb/bson-record-codec/5.16.0/bson-record-codec-5.16.0.pom",
+      "sha256": "1p63zgvfym2qzc912jsgxra9x5ypkfdsgs6y2g0zj856zz241jnf"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/mongodb/bson/5.16.0/bson-5.16.0.jar",
+      "sha256": "1q3hjj87al9gp16qlpcy7nvzwlwh1cfjig12a056lxvkqnssi3ip"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/mongodb/bson/5.16.0/bson-5.16.0.pom",
+      "sha256": "04pskc4rs4bb1ls5rf0mbvjvajzy1hi6f57jndhplmry58jxjb2m"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/mongodb/mongodb-driver-core/5.16.0/mongodb-driver-core-5.16.0.jar",
+      "sha256": "0g0xkb1i93p09msv9wdwmr4bmqgswfp9qss40gwxlhxhy5w3ncs1"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/mongodb/mongodb-driver-core/5.16.0/mongodb-driver-core-5.16.0.pom",
+      "sha256": "0snwpjdkhj2lzr8vapwhj1pn0x1919bzn1ghizyvzfs4nrg08yfj"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/mongodb/mongodb-driver-sync/5.16.0/mongodb-driver-sync-5.16.0.jar",
+      "sha256": "0vhavzccjjyxi3siw85is2l2w9b8qq5593vvm5y7q9wqsgr4rk0n"
+    },
+    {
+      "url": "https://repo.maven.apache.org/maven2/org/mongodb/mongodb-driver-sync/5.16.0/mongodb-driver-sync-5.16.0.pom",
+      "sha256": "1lfggaqxcrq5vqqjd5d2gg7gi6xc2532ipryd0zxyw97myb4n6dx"
     },
     {
       "url": "https://repo.maven.apache.org/maven2/org/nibor/autolink/autolink/0.6.0/autolink-0.6.0.jar",

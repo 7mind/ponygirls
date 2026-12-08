@@ -1,0 +1,162 @@
+# MongoDB runtime
+
+Namespace `ponygirls.mongodb`: one database of a MongoDB replica set as a store of units of work, for the storage
+adapters of the services. The one library it adds to the services' is the official sync driver
+(`org.mongodb:mongodb-driver-sync`). The Scaladoc of each type is its contract; this page says what there is and what
+was measured.
+
+- `MongoEndpoint(uri, database, login)`: the members of one replica set, the store's database and who asks. The URI
+  names no user, password or database (a URI that does is refused); the password is read from `MongoLogin.passwordFile`
+  when a store is opened. A replica set is required, one member is enough: MongoDB has multi-document transactions
+  on replica sets only.
+- `MongoLimits`: the bounds of a store, all required; `MongoLimits.production` is 5 s to connect and to find the
+  primary, 20 s a statement on the server and 25 s on the client, 45 s a unit, 10 s a commit on the server, 64 waiting
+  writers and 8 readers at once.
+- `MongoStore.open(endpoint, limits, application)` (or `resource`): one for a process and a database.
+  - `read(work: ReadUnit => A): A`: a unit that only reads. Everything it reads is of one state, whatever commits
+    meanwhile; it waits for no unit that writes.
+  - `write(work: WriteUnit => A): A`: a unit that may write. Its writes take effect together, when `work` has
+    returned, or not at all, and are durable when the call returns (acknowledged by a majority, from the journal).
+    Writing units of one process run one at a time, in the order they arrive.
+  - `direct`: calls outside any unit, for the layout alone. `prepare()` lays a database out as a store (its head,
+    where it has none) and `ensure(collection, indexes)` makes collections and indexes where they are missing, and
+    refuses a collection that exists with a collation of its own: a store's keys compare as their bytes. No other
+    document is written outside a unit.
+- `ReadUnit`, `WriteUnit`: `in(collection)` gives the collection as the unit sees it (`Reads`: `get`, `all`, `first`,
+  `foreach`, `count`, `aggregate`; `Writes` adds `insert`, `insertAll`, `put`, `update`, `updateAll`, `upsert`,
+  `updated`, `delete`, `deleteAll`); `now` is the server's clock, read once a unit; `head` counts the writing units
+  the store had committed in the unit's state; `wrote` (of a `WriteUnit`) says whether the unit has sent a write. A
+  unit that only reads cannot write: its view has no call that does.
+- `Doc` and `Stored`: the values of a stored document with explicit BSON types, and their reads, which fail
+  `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds. A vector of
+  single-precision numbers is BSON's binary vector (`Doc.vector`), which the server's `$similarityCosine` reads.
+
+## How writing units are serial
+
+MongoDB gives a transaction one snapshot and refuses the later of two transactions that change the same document
+(`WriteConflict`, at once: nothing waits). It does not refuse two transactions that read each other's documents and
+write different ones: both commit (write skew). A store therefore makes every unit that wrote change one document of
+its own, the head (`ponygirls_store`, `_id: "head"`), as its last write before the commit. Of two units that read the
+same head at most one commits, whatever the two write; so writing units are serial across processes, and a unit
+decides on nothing that another changed since its state. In one process they queue instead of meeting. Between
+processes nothing waits: of two units that are open at once the one that ends first commits, the other fails
+`conflict-with-writer` (`ponygirls.storage.StorageFailureClass`), nothing of it exists, and its caller makes it again.
+A unit that wrote nothing changes no head and cannot fail so.
+
+`MongoStoreSuite` holds each sentence as a case; with the head's change taken out of a unit, the cases of two
+processes fail (two units that read each other's documents both commit).
+
+## A transaction left open
+
+The server keeps a transaction whose client went away until it is as old as `transactionLifetimeLimitSeconds` (60 by
+default), and the documents it changed stay held against every other writer. The head is a unit's last write, so a
+unit holds it for the time of its commit alone. A unit of this process whose end the server did not confirm is settled
+before the store's next writing unit: the store ends that unit's session on the server (`killSessions`), so no writer
+waits for it. Such a unit is one whose commit failed, and every unit that failed after it had sent a write, whatever
+became of its abort: the driver tells no caller whether an abort reached the server (`ClientSessionImpl.abortTransaction`
+of the sync driver 5.16.0 catches every `RuntimeException` of the abort and returns). `MongoCommitSuite` cuts the
+connection at a commit, once after the server took it and once before: the caller is told `outcome-unknown` both times,
+the unit is whole in the first case and absent in the second, and the store's next unit commits at once; without the
+session's end that unit fails `conflict-with-writer`. It also cuts the connection at the abort of a unit that failed
+after a write: the server holds that unit's transaction open, a unit of another store that changes the same document
+is refused, and the store's own next unit changes it at once.
+
+What the settling costs: one command more before the writing unit that follows a unit that failed after a write, also
+where the server had ended the transaction already (the abort arrived, or the statement that failed ended it), which
+is every such unit but one whose abort was lost. The command ends nothing then, because the unit's session is no other
+unit's until the command is answered: the store keeps the session open until then, and the driver gives a session to
+another unit only once it is closed. A unit that failed before it sent a write holds no document, and nothing is asked
+for it.
+
+What is left: a process that dies between a unit's last write and its commit holds the head until the server ends its
+transaction; every writing unit of every process fails `conflict-with-writer` until then. And what a unit whose abort
+was lost had written is held against the units of other processes until its own process's next writing unit, or until
+the server ends the transaction.
+
+## Failures
+
+`MongoFailure.classify` has the table. In short: a document beyond 16 MiB or a transaction beyond what the server's
+cache takes is `unit-too-large`; a statement the server ended at its time bound, and a unit older than
+`MongoLimits.unit`, is `unit-too-long`; another writer is `conflict-with-writer`; a commit whose outcome no answer
+told is `outcome-unknown` (below); a deployment that is away is `store-unavailable`
+(`MongoFailure`); a database that no `prepare` laid out is `store-layout`, and so is a collection that `ensure` finds
+with a collation of its own; the queue's refusals are the runtime's (`admission-full`, `admission-timeout`,
+`runtime-closed`).
+
+`MongoLimits.commit` bounds the commit on the server, not the caller's wait. The server ends a commit that runs longer
+(the transaction's `maxCommitTimeMS`), which leaves its outcome open. The client waits for each answer as long as for
+a statement's (`statement` and `answerMargin`, 25 s in production), and an answer that arrives says the outcome,
+however long after the commit's bound: a commit that the server confirms late is committed, not `outcome-unknown`.
+Where a failure leaves the outcome open (the driver's label `UnknownTransactionCommitResult`), the store asks again,
+the same commit, until an answer tells the outcome or the bound has passed since the commit began. The unit fails
+`outcome-unknown` with the failure that leaves the outcome open then: not at the bound, but when the answer that was
+awaited at the bound has failed.
+
+## What a unit can hold
+
+A unit is one transaction, and the server keeps everything a transaction wrote in its cache until the commit. What
+that allows was measured with a cache of 1 GiB (the owned test server's; a deployment's default is half of the
+machine's memory less 1 GiB, and the bounds grow with it):
+
+| A transaction of | commits | fails |
+|---|---|---|
+| documents of 1 MiB | 128 MiB | 256 MiB (code 388) |
+| documents of 1 KiB, no index beside `_id` | | from 70 000 documents, 70 MiB (code 388) |
+| documents of 200 bytes, no index beside `_id` | 55 000 documents in 0.5 s | from 170 000 documents, 33 MiB (code 388) |
+| documents of 200 bytes, three more indexes of keys in no order | 25 000 documents in 0.4 s | at 45 000 documents a statement stalls until the server ends the transaction (code 290), 90 to 110 s after the unit began: in each of four runs |
+| small documents with one more index, into a collection of a million | 100 000 documents in 1.1 s | at 150 000 documents, each of three tries (code 112, "Transaction has the oldest pinned transaction ID", labelled transient) |
+| documents with an indexed array of 200 or 400 words | 500 documents, 200 000 index entries, in 1.1 s | at 210 000 index entries (code 112, the same) |
+
+So the bound is not one of bytes alone: a transaction fails from about 200 000 records and index entries together,
+and the failure is not one answer. The server tells code 388 (`unit-too-large` here) only for a transaction that
+holds most of what its cache has to free; otherwise it rolls the transaction back with the code of a writer's
+conflict and its label "transient" (`conflict-with-writer` here, which a caller answers by making the unit again: it
+fails again at the same place), or one of its statements stalls until the server ends it: the transaction 30 to
+50 s after the server's bound of 60 s, or the statement 14 s after a bound of 5 s of its own (experiment 11). Here
+that is `unit-too-long` where the server's answer arrives within the client's wait for an answer (a statement's
+bound and 5 s), and `store-unavailable` where it does not.
+
+A store on this runtime therefore bounds its units by what it puts into them, and refuses beyond its bound itself:
+**at most 25 000 documents and 100 000 index entries a unit (`_id` and every element of an indexed array count:
+`MongoStore.UnitDocuments`, `UnitIndexEntries`), and some tens of MiB**; what is larger is several units. A store
+declares what it is about to write to the unit (`WriteUnit.admit(documents, indexEntries)`); the unit adds up what
+its stores declare and fails `unit-too-large` beyond the bound of the store's limits, before the write is sent. The
+runtime counts nothing by itself.
+
+## What was measured
+
+MongoDB Community 8.3.17 (`mongodb-ce` of the flake's nixpkgs), one member, on the development host
+(`docs/drafts/20261208-0130-chronicle-mongodb-design/` has the scripts and their output; the table above is its
+experiments 05 and 07 to 11):
+
+- a transaction is ended by the server once it is older than `transactionLifetimeLimitSeconds` (60 by default): a
+  unit's bound must stay below it. A statement that is running then is interrupted (code 290, `unit-too-long` here);
+- any failed statement ends its transaction, a time bound's among them: a unit does not go on after a failure;
+- a document of exactly 16 MiB is stored and one byte more is refused (`MongoStore.DocumentBytes`);
+- a writing unit (the head, a read, an insert, the commit from the journal) took 1.4 and 2.3 ms at the median in two
+  runs (host load 34 and 39), a reading unit of two reads 1.1 and 1.9 ms, through the Python driver;
+- the settling of a unit that failed after a write took 0.4 ms in each of two runs, through the store: a writing unit
+  of one write took 3.1 and 2.1 ms at the median of 300, and the one that follows a failed unit 3.5 and 2.5 ms (host
+  load 82 and 59);
+- a `killSessions` of a session that the driver had given to another unit ended that unit: with the failed unit's
+  session closed before it was settled, a reading unit that opened next was given it, and the writing unit after that
+  ended the reading unit's transaction (`NoSuchTransaction`, code 251). `MongoStoreSuite` holds that a unit which is
+  open while a failed unit is settled goes on;
+- `create` of a collection that exists answers `ok` where the collection has the options asked for (none: a
+  collection that a store made, one that an insert made, one made with the simple collation) and `NamespaceExists`
+  (code 48) where it has others (a collation, a validator) or is a view. So `ensure` asks for a collection's options
+  only after that answer, and a start on a database that a store laid out asks for none (`MongoStoreSuite`, by the
+  server's count of its `listCollections`). In a collection made with the collation `{locale: "en", strength: 2}` the
+  key `A` finds the document `a`, and an insert of `A` is refused as a duplicate of it;
+- the plain server does not start in the Nix build sandbox, which has no `/sys`: its allocator aborts
+  (`nix/tests/sandboxed-mongod.nix` gives it the one file it reads).
+
+## Tests
+
+`nix develop .#chronicle --command shared/mongodb-runtime/scripts/test-mongodb.sh` runs the module's suites against a
+MongoDB server it owns (`nix/tests/with-owned-mongodb.py`: one member of a replica set of its own on a loopback port,
+data in a private temporary directory, removed with the run). A suite accepts only the server whose URI the fixture's
+marker file names, and each case works in a database of its own.
+
+Not covered: a login (the owned server has no access control). Not built: a start's bounded wait for the
+deployment.

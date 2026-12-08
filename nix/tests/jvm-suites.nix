@@ -9,6 +9,8 @@ let
   ownedPostgres = pkgs.lib.concatStringsSep " " (pkgs.lib.mapAttrsToList (name: value: "${name}=${pkgs.lib.escapeShellArg value}")
     (import ./owned-postgres-environment.nix { inherit pkgs; }));
   withOwnedPostgres = "env ${ownedPostgres} python3 ${./with-owned-postgres.py}";
+  # The server of the MongoDB suites: `mongod` as it starts in the build sandbox (sandboxed-mongod.nix).
+  ownedMongod = "${pkgs.callPackage ./sandboxed-mongod.nix { }}/bin/mongod";
   # The POSIX bridge through which Manure's suites claim their payload roots: the library of manure-backend.
   manurePosix = pkgs.callPackage ../pkg/manure/posix.nix { };
   # The fixture interlock of blabber/scripts/test-postgres.sh: outside the owned fixture, with an unmarked fixture
@@ -56,6 +58,17 @@ in {
     source = sources.chronicleClickhouseJvmTests;
     nativeBuildInputs = [ ];
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash chronicle/scripts/test-clickhouse.sh";
+    reports = [ "chronicle/target/test-reports" ];
+  };
+  # Chronicle's storage on MongoDB: the MongoDB legs of the server's contract suites and what only that store has
+  # (the configuration MongoSuites of chronicleServer), against MongoDB servers the runner owns, as mongodb-runtime-jvm
+  # owns one, each started through `ownedMongod`. The in-memory and PostgreSQL legs of the same suites are
+  # chronicle-backend-full.
+  chronicle-mongodb-jvm = suite {
+    name = "chronicle-mongodb-jvm";
+    source = sources.chronicleMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash chronicle/scripts/test-mongodb.sh";
     reports = [ "chronicle/target/test-reports" ];
   };
   haystack-jvm = suite {
@@ -131,6 +144,25 @@ in {
     runner = "bash ${./shared-jvm.sh}";
     reports = map (module: "shared/${module}/target/test-reports")
       [ "lossless-json" "service-runtime" "service-auth" "model-http" "retrieval-core" "retrieval-postgres" ];
+  };
+  # The MongoDB runtime's suites against a MongoDB server the runner owns: a process of nixpkgs' `mongodb-ce` on a
+  # loopback port, one member of a replica set of its own, data in a private temporary directory. The server is
+  # started through `ownedMongod`: the plain binary does not start in the build sandbox.
+  mongodb-runtime-jvm = suite {
+    name = "mongodb-runtime-jvm";
+    source = sources.mongodbRuntimeJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash shared/mongodb-runtime/scripts/test-mongodb.sh";
+    reports = [ "shared/mongodb-runtime/target/test-reports" ];
+  };
+  # The retrieval index on the MongoDB runtime: the contract suites of the index on MongoDB and what only that store
+  # has, against a MongoDB server the runner owns, started as mongodb-runtime-jvm starts its own.
+  retrieval-mongodb-jvm = suite {
+    name = "retrieval-mongodb-jvm";
+    source = sources.retrievalMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash shared/retrieval-mongodb/scripts/test-mongodb.sh";
+    reports = [ "shared/retrieval-mongodb/target/test-reports" ];
   };
   # The storage engine's suites against a ClickHouse server the runner owns: a process of nixpkgs' build on loopback
   # ports, data in a private temporary directory, killed with SIGKILL and started again by the fault cases.

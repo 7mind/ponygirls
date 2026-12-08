@@ -68,6 +68,8 @@
         } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
           # The server nix/tests/with-owned-clickhouse.py owns for the suites of shared/clickhouse-runtime.
           CLICKHOUSE_BIN = "${pkgs.clickhouse}/bin/clickhouse";
+          # The server nix/tests/with-owned-mongodb.py owns for the suites of shared/mongodb-runtime and of the storages on it.
+          MONGODB_BIN = "${pkgs.mongodb-ce}/bin/mongod";
           # What nix/tests/with-power-loss-clickhouse.py needs besides the server (the engine's power-loss acceptance, on demand).
           PONYGIRLS_POWER_LOSS_TOOLS = "${import ./nix/tests/power-loss/tools.nix { inherit pkgs; }}";
           # The managed provider's manifest for the server nix/tests/with-provisioned-clickhouse.py starts (the provisioned lane).
@@ -962,10 +964,10 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full chronicle-clickhouse-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
+            chronicle-backend-full chronicle-clickhouse-jvm chronicle-mongodb-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
             blabber-clickhouse-jvm manure-clickhouse-jvm shared-jvm
-            clickhouse-runtime-jvm
-            service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
+            clickhouse-runtime-jvm mongodb-runtime-jvm
+            service-auth-clickhouse-jvm retrieval-clickhouse-jvm retrieval-mongodb-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
           chronicle-account-e2e = pkgs.callPackage ./nix/tests/chronicle-account-e2e.nix {
             chroniclePackage = self.packages.${system}.chronicle;
@@ -1125,8 +1127,13 @@
                 models-web-browser
                 # Chronicle's ClickHouse storage, which no configuration selects yet, and the engine it is built on
                 # (shared/clickhouse-runtime).
-                chronicle-clickhouse-jvm clickhouse-runtime-jvm;
+                chronicle-clickhouse-jvm clickhouse-runtime-jvm
+                # Chronicle's MongoDB storage, which no configuration selects, and the runtime it is built on
+                # (shared/mongodb-runtime).
+                chronicle-mongodb-jvm mongodb-runtime-jvm;
               inherit (packages) chronicle-cli;
+              # The shared retrieval index on the MongoDB runtime (shared/retrieval-mongodb), which no service is wired to.
+              inherit (checks) retrieval-mongodb-jvm;
             };
             haystack = {
               inherit (checks) haystack haystack-jvm haystack-native haystack-browser haystack-proxy haystack-nixos-eval
