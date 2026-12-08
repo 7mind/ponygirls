@@ -1465,9 +1465,9 @@ its revision (`Content.claimed`).
   the pieces by two ranges of keys. A status page counts and pages by the jobs' index of their owners. Find is
   statements over the pieces' folds that the server matches by bytes, in the order of the keys. The context of a
   message is computed in the process from numbers: whether a byte continues a scalar, and what a part of a text
-  measures. Each statement of content in a read under an admitted budget, and in Find and the context whatever
-  their budget, is ended after 5 seconds (`DeadlineExceeded`; `deadline` from the two); the two reads of a user and
-  of the indexing epoch by their ids have the store's bound.
+  measures. Every statement of a read under an admitted budget, and of Find and the context whatever their budget,
+  is ended after 5 seconds (`DeadlineExceeded`; `deadline` from the two), the reads of the reader's user and of the
+  indexing epoch among them.
 - **Other than on ClickHouse.**
   - Nothing is staged: a revision's content is written inside units. So a unit of an ingest lasts as long as its
     content takes to write, the process's other writing units wait behind it (a renewal of a lease among them),

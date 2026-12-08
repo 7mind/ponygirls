@@ -6,7 +6,7 @@ import chronicle.api.{ContentView, MessageContextResult, MessageSearchHit, Sessi
 import java.util.UUID
 
 /** Find within a session and the context of a message (`StorePart.Find`, `StorePart.Context`): the two narrower
-  * traits of `SessionReads`, whole. Each is a read of a session ([[Reads]]) whose statements of content are ended
+  * traits of `SessionReads`, whole. Each is a read of a session ([[Reads]]) every statement of which is ended
   * after [[ContentLimits.admittedStatement]] whatever the caller's budget, as PostgreSQL's adapters give theirs five
   * seconds, and which answers a statement that was ended so as those adapters do: `deadline`, never an empty or a
   * partial answer. What they read of a revision's messages is [[Find]].
@@ -24,7 +24,7 @@ private[mongodb] trait FindPorts extends MessageSearchReader with ContextReader 
   def searchSessionMessages(reader: String, id: UUID, selector: ContentView, literal: String, cursor: Option[String], limit: Int, budget: ReadBudget): SessionMessageSearchResult = {
     SessionMessageSearchPolicy.validate(literal, cursor, limit)
     val statement = Some(limits.content.admittedStatement)
-    ended("message search")(Reads.answered(this, selector.generationId.nonEmpty) { unit =>
+    ended("message search")(Reads.answered(this, selector.generationId.nonEmpty, statement) { unit =>
       val (_, selected, _, extent) = Reads.paged(unit, ownersIndexing, reader, id, Some(selector), budget, statement)
       val after = searchCursors.decode(reader, id, selected, literal, cursor)
       val found = Find.matches(unit, extent, TextFold.fold(SnapshotProjection.text(literal)), after, limit + 1, statement)
@@ -44,7 +44,7 @@ private[mongodb] trait FindPorts extends MessageSearchReader with ContextReader 
     MessageContextPolicy.validate(anchor, beforeBytes, afterBytes)
     val bounded = MessageContextPolicy.budget(budget)
     val statement = Some(limits.content.admittedStatement)
-    ended("context")(Reads.answered(this, selector.generationId.nonEmpty) { unit =>
+    ended("context")(Reads.answered(this, selector.generationId.nonEmpty, statement) { unit =>
       val (_, selected, _, extent) = Reads.paged(unit, ownersIndexing, reader, id, Some(selector), bounded, statement)
       Find.context(unit, extent, id, selected, anchor, beforeBytes, afterBytes, bounded, statement)
     })

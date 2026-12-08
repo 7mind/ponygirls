@@ -15,11 +15,11 @@ import scala.concurrent.duration.FiniteDuration
   * computed, before the statement that fetches what was charged: a read whose charge is refused has fetched nothing
   * of the refused selection. A read without a budget skips the statements that only a charge needs.
   *
-  * '''The deadline class.''' A read under an admitted budget gives each statement of content the bound
-  * [[ContentLimits.admittedStatement]]; the server ends the statement there, the unit fails `unit-too-long`, and the
-  * caller gets a storage failure of the class `DeadlineExceeded`. A read without a budget runs under the store's
-  * bound of a statement. The reads of the reader's user and of the indexing epoch are the start's and the epochs'
-  * own, and run under the store's bound of a statement in either class. */
+  * '''The deadline class.''' A read under an admitted budget gives every statement of its own the bound
+  * [[ContentLimits.admittedStatement]], the reads of the reader's user and of the indexing epoch among them, the
+  * epoch's second read too; the server ends a statement there, the unit fails `unit-too-long`, and the caller gets a
+  * storage failure of the class `DeadlineExceeded`. A read without a budget runs under the store's bound of a
+  * statement. */
 private[mongodb] object Reads {
   def noSession: Nothing = throw DomainError("not-found", "session not found")
   def noView: Nothing = throw DomainError("not-found", "content view not found")
@@ -27,13 +27,18 @@ private[mongodb] object Reads {
   /** A read's unit and, for a read that can return indexed content (`indexed`), the port's last step: the indexing
     * epoch read again in a second unit of that one statement, and the read refused `unavailable` when it is another
     * than the one of the state that the read answered of (an owner's indexing was switched meanwhile). Nothing of
-    * this storage moves that epoch: an owner's choice is the account plane's. */
-  def answered[A](storage: StorageUnits, indexed: Boolean)(work: ReadUnit => A): A = {
-    val (answer, epoch) = storage.reading(unit => (work(unit), Option.when(indexed)(Epochs.indexing(unit))))
-    epoch.foreach(read => Check(storage.reading(Epochs.indexing) == read, "unavailable", "indexing policy changed during read; retry the request"))
+    * this storage moves that epoch: an owner's choice is the account plane's. `within` is the time bound of each of
+    * the two statements that read the epoch: the bound of the read's statements ([[bound]]). */
+  def answered[A](storage: StorageUnits, indexed: Boolean, within: Option[FiniteDuration])(work: ReadUnit => A): A = {
+    val (answer, epoch) = storage.reading(unit => (work(unit), Option.when(indexed)(Epochs.indexing(unit, within))))
+    epoch.foreach(read => Check(storage.reading(Epochs.indexing(_, within)) == read, "unavailable", "indexing policy changed during read; retry the request"))
     answer
   }
-  /** The time bound of a statement of content in a read under `budget`. */
+  /** [[answered]] for a read without a budget: its two statements that read the epoch run under the store's bound of
+    * a statement. */
+  def answered[A](storage: StorageUnits, indexed: Boolean)(work: ReadUnit => A): A = answered(storage, indexed, None)(work)
+  /** The time bound of a statement of a read under `budget`: an admitted read's is ended after
+    * [[ContentLimits.admittedStatement]]; a read without a budget has none of its own. */
   def bound(storage: StorageUnits, budget: ReadBudget): Option[FiniteDuration] = budget match {
     case ReadBudget.Unrestricted => None
     case _ => Some(storage.limits.content.admittedStatement)

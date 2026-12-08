@@ -260,15 +260,15 @@ final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with 
     assertEquals(storage.readMessageContext("a", id, view(5), Span("n1", 2, 8), 4, 4).excerpts.map(_.text), List("xt", "a needle els"))
   }}
 
-  test("what Find and the context of a message cost, and the bound of their statements: every statement of content of both travels with the limits' bound of an admitted statement whatever the budget; a statement that the server ended there, and a unit that outlived its store's bound, are answered `deadline`; a large envelope adds nothing to either read") { MongoFixture { fixture =>
+  test("what Find and the context of a message cost, and the bound of their statements: every statement of both travels with the limits' bound of an admitted statement whatever the budget; a statement that the server ended there, and a unit that outlived its store's bound, are answered `deadline`; a large envelope adds nothing to either read") { MongoFixture { fixture =>
     val storage = started(fixture)
     val all = (0 until 300).map(index => s"m$index" -> (s"message $index " + "lorem ipsum dolor " * 60 + (if (index % 50 == 0) "needle" else ""))).toList
     val plain = revision(identity(), 0, all)
     val id = storage.ingest("a", plain).sessionId
     val megabytes = 3 * 1024 * 1024
     val large = storage.ingest("a", revision(identity(), 0, all).copy(metadata = plain.metadata.copy(title = "t" * megabytes))).sessionId
-    val (own, stores) = (Some(5000L), Some(20000L))
-    val frame = Vector("ch_sources query" -> own, "ch_users query" -> stores, "ch_revisions query" -> own)
+    val own = Some(5000L)
+    val frame = Vector("ch_sources query" -> own, "ch_users query" -> own, "ch_revisions query" -> own)
     def cost(what: String, expected: Vector[String])(read: UUID => Any): Unit = {
       val (of, ofLarge) = (sent(fixture) { read(id); () }, sent(fixture) { read(large); () })
       println(s"chronicle-mongodb cost: $what: ${of.size} statements, bytes answered: ${of.map(statement => s"${statement.named} ${statement.bytes}").mkString(", ")}")

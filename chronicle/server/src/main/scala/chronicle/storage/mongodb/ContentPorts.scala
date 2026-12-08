@@ -49,21 +49,23 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
   }
   /** The session as its default view shows it. After the frame of a read of a session ([[Reads.viewed]]): the
     * description of the view's revision, by a statement that answers the envelope and nothing else of the document. */
-  def session(reader: String, id: UUID): SessionInfo = Reads.answered(this, indexed = true) { unit =>
+  def session(reader: String, id: UUID): SessionInfo = Reads.answered(this, indexed = true, None) { unit =>
     val (source, selected, _) = Reads.viewed(unit, ownersIndexing, reader, id, None, ReadBudget.unrestricted, None)
     Reads.info(source, selected, Content.description(unit, id, selected.revision, None).getOrElse(Reads.noView).request, ownersIndexing)
   }
   /** The description of the view and the first page of its chunks. The envelope and the chunks are fetched last: once
     * the reader may read the source and, in an admitted read, once the description, by its stored cost, and the
     * chunks, by theirs, are charged in one charge, of statements that answer nothing of either. */
-  def readSession(reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): SessionResult = Reads.answered(this, indexed = true) { unit =>
+  def readSession(reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): SessionResult = {
     val within = Reads.bound(this, budget)
-    val (source, selected, generation) = Reads.viewed(unit, ownersIndexing, reader, id, selector, budget, within)
-    val (charge, _, chunks) = Reads.chunkPage(unit, generation, 0, ContentPorts.FirstChunks, within)
-    if (budget != ReadBudget.Unrestricted) budget.admit(Math.addExact(charge,
-      Revisions.description(Content.described(unit, id, selected.revision, within).getOrElse(Reads.noView), source.owner, source.head, Reads.published(source, ownersIndexing).map(_.revision))))
-    val described = Content.description(unit, id, selected.revision, within).getOrElse(Reads.noView)
-    SessionResult(Reads.info(source, selected, described.request, ownersIndexing), chunks())
+    Reads.answered(this, indexed = true, within) { unit =>
+      val (source, selected, generation) = Reads.viewed(unit, ownersIndexing, reader, id, selector, budget, within)
+      val (charge, _, chunks) = Reads.chunkPage(unit, generation, 0, ContentPorts.FirstChunks, within)
+      if (budget != ReadBudget.Unrestricted) budget.admit(Math.addExact(charge,
+        Revisions.description(Content.described(unit, id, selected.revision, within).getOrElse(Reads.noView), source.owner, source.head, Reads.published(source, ownersIndexing).map(_.revision))))
+      val described = Content.description(unit, id, selected.revision, within).getOrElse(Reads.noView)
+      SessionResult(Reads.info(source, selected, described.request, ownersIndexing), chunks())
+    }
   }
   def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): MessagesResult =
     messages(reader, id, offset, limit, selector, budget, SessionReads.messagePageBytes)
@@ -74,8 +76,8 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     * charges the count alone and fetches nothing. */
   private[mongodb] def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget, pageBytes: Long): MessagesResult = {
     Check.contentPage(offset, limit)
-    Reads.answered(this, selector.forall(_.generationId.nonEmpty)) { unit =>
-      val within = Reads.bound(this, budget)
+    val within = Reads.bound(this, budget)
+    Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
       val (_, selected, _, extent) = Reads.paged(unit, ownersIndexing, reader, id, selector, budget, within)
       val asked = if (offset >= extent.messages) Vector.empty else Content.sizes(unit, extent, offset, math.min(extent.messages.toLong, offset.toLong + limit).toInt, within)
       // The longest run from the first whose rows cost at most the bound together, and never fewer than one.
@@ -88,8 +90,8 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     * its page charges nothing. */
   def pageChunks(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): ChunksResult = {
     Check.contentPage(offset, limit)
-    Reads.answered(this, selector.forall(_.generationId.nonEmpty)) { unit =>
-      val within = Reads.bound(this, budget)
+    val within = Reads.bound(this, budget)
+    Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
       val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, budget, within)
       val (charge, total, chunks) = Reads.chunkPage(unit, generation, offset, limit, within)
       budget.admit(charge)
@@ -100,7 +102,7 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     * count ([[Content.locate]]). An id is matched as it is written. */
   def locateMessage(reader: String, id: UUID, selector: ContentView, messageId: String): MessageLocation = {
     Check.text(messageId, 256)
-    Reads.answered(this, selector.generationId.nonEmpty) { unit =>
+    Reads.answered(this, selector.generationId.nonEmpty, None) { unit =>
       val (_, selected, _, extent) = Reads.paged(unit, ownersIndexing, reader, id, Some(selector), ReadBudget.unrestricted, None)
       val found = Content.locate(unit, extent, messageId, None).getOrElse(throw DomainError("not-found", "message not found"))
       MessageLocation(selected, found.position, extent.messages)
@@ -114,9 +116,9 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     * them with the count; and then fetches the page. The count reads every key of the reader's jobs in that index. */
   def statuses(reader: String, offset: Int, limit: Int, budget: ReadBudget): StatusResult = {
     Check.page(offset, limit)
-    Reads.answered(this, indexed = true) { unit =>
-      val within = Reads.bound(this, budget)
-      val readable = Users.readable(unit, reader)
+    val within = Reads.bound(this, budget)
+    Reads.answered(this, indexed = true, within) { unit =>
+      val readable = Users.readable(unit, reader, within)
       if (readable.isEmpty) { budget.admit(Reads.count("count", 0)); StatusResult(Nil, 0) } else {
         val owned = ContentRows.bounded(JobDocs.owned(readable), within)
         val total = Math.toIntExact(JobDocs.count(unit, owned))
