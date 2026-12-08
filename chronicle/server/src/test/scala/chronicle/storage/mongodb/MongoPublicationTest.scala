@@ -35,7 +35,6 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     val generation = Generations.get(unit, published.generation).getOrElse(fail("the published generation is not in the store"))
     Runs.ordinals(generation.holds.piece, 0L, generation.pieces.toLong).flatMap(run => (run.lo._2 until run.hi._2).map(ordinal => PieceDocs.key(run.origin, ordinal.toInt)))
   }
-  private def tagCounts(storage: MongoStorage, lineage: UUID): Map[String, Long] = storage.reading(TagCounts.counts.under(_, lineage, 100000)).toMap
   /** The rows of the passages' phase that a part of the port's size holds: how many parts the phase is, the last
     * one, which carries the counts, among them. */
   private def passageParts(outline: Outline): Int = {

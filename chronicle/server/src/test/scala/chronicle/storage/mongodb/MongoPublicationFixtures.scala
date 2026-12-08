@@ -11,9 +11,10 @@ import scala.collection.mutable
   * passage and `perWindow` to a window, and for each passage the label of its final summary and tags. A passage has
   * [[Outline.Spans]] spans: all but the last are final when it opens, the last when it closes, which is in the
   * window of the next passage's first piece or at the finishing step. A piece carries its passage's final summary
-  * and tags (the default metadata horizon). Everything that a reader is shown of the generation follows from these,
-  * up to the ids of the pieces, which name the runs that wrote them. */
-private[mongodb] final case class Outline(session: UUID, pieces: Int, perPassage: Int, perWindow: Int, labels: Vector[String], windows: Int) {
+  * and tags (the default metadata horizon) and, with `own`, that many tags of its own beside them, which name its
+  * passage's label. Everything that a reader is shown of the generation follows from these, up to the ids of the
+  * pieces, which name the runs that wrote them. */
+private[mongodb] final case class Outline(session: UUID, pieces: Int, perPassage: Int, perWindow: Int, labels: Vector[String], windows: Int, own: Int = 0) {
   val passages: Int = Outline.count(pieces, perPassage)
   require(labels.size == passages, s"$passages passages have ${labels.size} labels")
   require(windows >= math.max(1, Outline.count(pieces, perWindow)), "a revision has a window for its pieces, and at least one")
@@ -26,6 +27,10 @@ private[mongodb] final case class Outline(session: UUID, pieces: Int, perPassage
   def summary(passage: Int): String = s"${labels(passage)} passage $passage"
   def tags(passage: Int): List[String] = List(labels(passage), s"p$passage", "every")
   def finalOf(passage: Int): ProblemRows.Final = ProblemRows.Final(summary(passage), tags(passage))
+  /** The tags that the piece at `ordinal` carries: its passage's and its own. */
+  def pieceTags(ordinal: Int): List[String] = tags(ordinal / perPassage) ++ (0 until own).map(index => s"${labels(ordinal / perPassage)}-$ordinal-$index")
+  /** The summary and the tags that the piece at `ordinal` carries. */
+  def carriedBy(ordinal: Int): ProblemRows.Final = ProblemRows.Final(summary(ordinal / perPassage), pieceTags(ordinal))
   /** The passage as it stands once it holds `held` pieces. */
   private def passage(ordinal: Int, held: Int): ProblemPassages.Passage = ProblemPassages.Passage(id(ordinal), ordinal, s"initial $ordinal", summary(ordinal), tags(ordinal),
     ProblemPassages.SourcePoint(s"m${firstPiece(ordinal)}", firstPiece(ordinal), 0), ProblemPassages.SourcePoint(s"m${firstPiece(ordinal) + held - 1}", firstPiece(ordinal) + held - 1, 8), 8L * held,
@@ -39,7 +44,7 @@ private[mongodb] final case class Outline(session: UUID, pieces: Int, perPassage
   def piece(run: UUID, ordinal: Int, dimensions: Int): ProblemRows.Piece = {
     val passage = ordinal / perPassage
     val length = text(ordinal).getBytes(UTF_8).length
-    ProblemRows.Piece(passage, ordinal, Chunk(ProblemPassages.pieceId(run, ordinal.toLong), session, text(ordinal), summary(passage), tags(passage), List(Span(s"m$ordinal", 0, length)), 0.0),
+    ProblemRows.Piece(passage, ordinal, Chunk(ProblemPassages.pieceId(run, ordinal.toLong), session, text(ordinal), summary(passage), pieceTags(ordinal), List(Span(s"m$ordinal", 0, length)), 0.0),
       (0 until dimensions).map(component => if (component == 0) 1.0 else (ordinal + component) / 1024.0).toList, ProblemPassages.SourceSpan(s"m$ordinal", ordinal, 0, length))
   }
   /** The first piece of the last window, and the passage that is open before that window. */
@@ -75,7 +80,7 @@ private[mongodb] final case class Outline(session: UUID, pieces: Int, perPassage
   /** What a reader is shown of the generation. */
   def content: Outline.Content = Outline.Content((0 until passages).map(ordinal => PassageStorage.info(passage(ordinal))).toList,
     (0 until passages).map(ordinal => (0 until Outline.Spans).map { index => val of = span(ordinal, index).span; PassageSourceSpan(of.messageId, of.messagePosition, of.start, of.end) }.toList).toList,
-    (0 until pieces).map(ordinal => (text(ordinal), summary(ordinal / perPassage), tags(ordinal / perPassage))).toList)
+    (0 until pieces).map(ordinal => (text(ordinal), summary(ordinal / perPassage), pieceTags(ordinal))).toList)
   /** How many pieces of the generation carry each tag. */
   def tagCounts: Map[String, Long] = content.chunks.flatMap(_._3.distinct).groupMapReduce(identity)(_ => 1L)(_ + _)
 }
@@ -136,14 +141,14 @@ private[mongodb] final class OutlinedRows(outline: Outline, run: UUID, dimension
       val found = stored.carried(windows.map(_._2))
       carried ++= windows.map(_._2)
       windows.zip(found).foreach { case ((window, lo, hi), held) =>
-        if (held != old.finalOf(passage)) throw new AssertionError(s"the parent's piece $lo carries $held, not ${old.finalOf(passage)}")
-        if (held != outline.finalOf(passage)) {
+        if (held != old.carriedBy(Math.toIntExact(lo))) throw new AssertionError(s"the parent's piece $lo carries $held, not ${old.carriedBy(Math.toIntExact(lo))}")
+        if (held != outline.carriedBy(Math.toIntExact(lo))) {
           beforeMembers()
           val members = stored.members(lo, hi)
           if (members.map(_.ordinal.toLong) != (lo until hi).toVector || members.exists(_.passageOrdinal != passage)) throw new AssertionError(s"the parent's pieces $lo to $hi are not its members: ${members.map(_.ordinal)}")
           rewritten += ((lo, hi))
           beforePieces(window)
-          write(window, members.map(member => member.copy(chunk = member.chunk.copy(id = ProblemPassages.pieceId(run, member.ordinal.toLong), summary = outline.summary(passage), tags = outline.tags(passage)))))
+          write(window, members.map(member => member.copy(chunk = member.chunk.copy(id = ProblemPassages.pieceId(run, member.ordinal.toLong), summary = outline.summary(passage), tags = outline.pieceTags(member.ordinal)))))
         }
       }
     }
@@ -190,6 +195,8 @@ private[mongodb] trait MongoPublicationFixtures extends MongoJobFixtures { self:
   protected def publishedOf(storage: MongoStorage, source: UUID): Option[PublishedGeneration] = storage.reading(Sources.get(_, source)).flatMap(_.published)
   protected def viewOf(storage: MongoStorage, source: UUID): ContentView = publishedOf(storage, source).map(of => ContentView(of.revision, Some(of.generation))).getOrElse(fail(s"nothing of $source is published"))
   protected def stagedOf(storage: MongoStorage, claim: Claim): Option[StoredStaging] = storage.reading(StagedDocs.get(_, claim.jobId, claim.runId))
+  /** How many pieces of the latest version of `lineage` carry each tag, as the store counts them. */
+  protected def tagCounts(storage: MongoStorage, lineage: UUID): Map[String, Long] = storage.reading(TagCounts.counts.under(_, lineage, 100000)).toMap
   private def paged[A](read: Int => (List[A], Long)): List[A] = {
     val (first, total) = read(0)
     first ++ Iterator.iterate(page)(_ + page).takeWhile(_ < total).flatMap(offset => read(offset)._1)
