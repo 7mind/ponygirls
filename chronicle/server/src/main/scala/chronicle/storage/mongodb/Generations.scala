@@ -108,9 +108,9 @@ private[mongodb] object Generations {
 
   /** The published generation `generation` of the source `source` as a view of the revision `revision` names it
     * ([[PublicationPorts.forView]]): refused in the port's order (`SessionReads`, ''Views''). A staged generation
-    * has no version and is no view. */
-  def forView(unit: ReadUnit, source: UUID, generation: UUID, revision: Int): StoredGeneration = {
-    val stored = GenerationDocs.get(unit, generation, None).filter(found => found.source == source && found.revision == revision && found.version.nonEmpty)
+    * has no version and is no view. One statement, the generation's document by its id, under `within`. */
+  def forView(unit: ReadUnit, source: UUID, generation: UUID, revision: Int, within: Option[FiniteDuration]): StoredGeneration = {
+    val stored = GenerationDocs.get(unit, generation, within).filter(found => found.source == source && found.revision == revision && found.version.nonEmpty)
       .getOrElse(throw DomainError("not-found", "content view not found"))
     Check(!stored.retired, "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
     Check(stored.current, "unavailable", "indexed content view is not in the current passage format")
@@ -145,15 +145,17 @@ private[mongodb] object Generations {
     (charge, generation.pieces, () => page(PieceDocs.chunkFields).map(PieceDocs.chunk).toList)
   }
 
-  /** The passages of `generation` at the ordinals from `offset`, at most `limit` and no further than its passages. */
-  def passages(unit: ReadUnit, generation: ViewedGeneration, offset: Int, limit: Int): Vector[PassageInfo] =
-    dense(unit, PassageDocs.collection, PassageDocs.key, generation.holds.passage, offset.toLong, math.min(generation.passages.toLong, offset.toLong + limit), ContentRows.only(PublicationRows.Value), None)
+  /** The passages of `generation` at the ordinals from `offset`, at most `limit` and no further than its passages:
+    * one statement, under `within`. */
+  def passages(unit: ReadUnit, generation: ViewedGeneration, offset: Int, limit: Int, within: Option[FiniteDuration]): Vector[PassageInfo] =
+    dense(unit, PassageDocs.collection, PassageDocs.key, generation.holds.passage, offset.toLong, math.min(generation.passages.toLong, offset.toLong + limit), ContentRows.only(PublicationRows.Value), within)
       .map(stored => PassageDocs.info(stored.document))
   /** The passage of the id `id` that `generation` holds: of the rows of that id, which the generations that wrote
-    * the passage each have one of, the one that lies in a run of the generation's passages. */
-  def passage(unit: ReadUnit, generation: ViewedGeneration, id: UUID): Option[PassageInfo] = {
+    * the passage each have one of, the one that lies in a run of the generation's passages. One statement, under
+    * `within`. */
+  def passage(unit: ReadUnit, generation: ViewedGeneration, id: UUID, within: Option[FiniteDuration]): Option[PassageInfo] = {
     import scala.math.Ordering.Implicits.*
-    val found = PassageDocs.collection.in(unit).all(PassageDocs.ofId(id)).filter { document =>
+    val found = PassageDocs.collection.in(unit).all(ContentRows.bounded(PassageDocs.ofId(id), within)).filter { document =>
       val (origin, ordinal) = PassageDocs.named(document)
       generation.holds.passage.exists(run => run.origin == origin && run.lo <= (0, ordinal.toLong) && (0, ordinal.toLong) < run.hi)
     }
@@ -161,13 +163,14 @@ private[mongodb] object Generations {
     found.headOption.map(PassageDocs.info)
   }
   /** The spans of `passage`, a passage that `generation` holds, at the ordinals from `offset`, at most `limit` and
-    * no further than its spans. */
-  def spans(unit: ReadUnit, generation: ViewedGeneration, passage: PassageInfo, offset: Int, limit: Int): Vector[PassageSourceSpan] = {
+    * no further than its spans: one statement, under `within`. */
+  def spans(unit: ReadUnit, generation: ViewedGeneration, passage: PassageInfo, offset: Int, limit: Int, within: Option[FiniteDuration]): Vector[PassageSourceSpan] = {
     val until = math.min(passage.spanCount, offset.toLong + limit)
     if (offset.toLong >= until) Vector.empty else {
       val ranges = Runs.cut(generation.holds.span, (passage.ordinal, offset.toLong), (passage.ordinal, until))
         .map(part => ContentRows.between(SpanDocs.key(part.origin, passage.ordinal, part.lo._2), SpanDocs.key(part.origin, passage.ordinal, part.hi._2)))
-      val rows = if (ranges.isEmpty) Vector.empty else SpanDocs.collection.in(unit).all(Query(Filters.or(ranges.asJava))).map(document => SpanDocs.ordinal(document) -> document).sortBy(_._1)
+      val rows = if (ranges.isEmpty) Vector.empty
+        else SpanDocs.collection.in(unit).all(ContentRows.bounded(Query(Filters.or(ranges.asJava)), within)).map(document => SpanDocs.ordinal(document) -> document).sortBy(_._1)
       if (rows.map(_._1) != (offset.toLong until until).toVector) missing
       rows.map((_, document) => SpanDocs.span(document))
     }

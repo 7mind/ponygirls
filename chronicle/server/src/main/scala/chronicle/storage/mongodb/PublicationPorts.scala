@@ -25,8 +25,11 @@ import scala.concurrent.duration.FiniteDuration
 private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads with StorageUnits with ClaimUnits {
   /** What the units of the upkeep and of a retirement do ([[Retiring]]). */
   private[mongodb] lazy val retiring: Retiring = new Retiring(this)
+  /** One bounded step of the removal of what ended jobs kept for their windows, and whether anything is left after
+    * it: the jobs' concern (`CheckpointPorts.clearEnded`), which the upkeep calls. */
+  private[mongodb] def clearEnded(): Boolean
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring)
+  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, () => clearEnded())
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the
@@ -51,10 +54,11 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
         // which a completed switch refuses before it writes.
         val whole = if (valid.step < counts.steps) writePieces(claim, attempt, valid, counts, rows) else valid
         unit(Units.PublishSwitch) { unit =>
-          Publication.switch(unit, standing(unit, claim), StagedDocs.get(unit, claim.jobId, claim.runId), whole, rows.parent, limits.publications, limits.unit, job => supersede(unit, Seq(job)))
+          Publication.switch(unit, standing(unit, claim), StagedDocs.get(unit, claim.jobId, claim.runId), whole, rows.parent, limits.publications, limits.unit,
+            job => { supersedeLeased(unit, job, job); () })
         }
     }
-  } catch { case _: Publication.Stale => false }
+  } catch { case _: Publication.Stale | _: Publication.Lapsed => false }
 
   private def start(claim: Claim, parent: Option[PublicationParent]): Option[(StoredStaging, Int)] = unit(Units.PublishStart) { unit =>
     val found = standing(unit, claim)
@@ -211,26 +215,29 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
   /** A page of the passages of the view's generation, by their ordinals, with the count of the generation's
     * passages; a view without a generation has none. The frame of a session read ([[Reads]]): who may read, the
     * view, the view's revision, and the port's last step for a read that can return indexed content. It takes no
-    * budget (`PassageReader`). */
+    * budget (`PassageReader`): nothing is charged, and its statements, each of which is given the read's bound
+    * ([[PublicationPorts.unbudgeted]]), run under the store's bound of a statement. */
   def passages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassagesResult = {
     Check.contentPage(offset, limit)
-    Reads.answered(this, selector.forall(_.generationId.nonEmpty)) { unit =>
-      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, None)
+    val within = PublicationPorts.unbudgeted(this)
+    Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
+      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, within)
       generation.fold(PassagesResult(selected, PassageFormat.Unindexed, Nil, 0L, offset)) { held =>
-        PassagesResult(selected, PassageFormat.ContextAwareProblems, Generations.passages(unit, held, offset, limit).toList, held.passages.toLong, offset)
+        PassagesResult(selected, PassageFormat.ContextAwareProblems, Generations.passages(unit, held, offset, limit, within).toList, held.passages.toLong, offset)
       }
     }
   }
   /** A page of the spans of the passage of the id `passageId` that the view's generation holds, by their ordinals,
     * with the count of the passage's spans: `invalid` for a view without a generation, `not-found`, "passage not
-    * found", for an id that names no passage of the generation. */
+    * found", for an id that names no passage of the generation. As [[passages]], it takes no budget. */
   def passageSpans(reader: String, id: UUID, passageId: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassageSpansResult = {
     Check.contentPage(offset, limit)
-    Reads.answered(this, selector.forall(_.generationId.nonEmpty)) { unit =>
-      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, None)
+    val within = PublicationPorts.unbudgeted(this)
+    Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
+      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, within)
       val held = generation.getOrElse(throw DomainError("invalid", "passage spans require an indexed content view"))
-      val passage = Generations.passage(unit, held, passageId).getOrElse(throw DomainError("not-found", "passage not found"))
-      PassageSpansResult(selected, passageId, Generations.spans(unit, held, passage, offset, limit).toList, passage.spanCount, offset)
+      val passage = Generations.passage(unit, held, passageId, within).getOrElse(throw DomainError("not-found", "passage not found"))
+      PassageSpansResult(selected, passageId, Generations.spans(unit, held, passage, offset, limit, within).toList, passage.spanCount, offset)
     }
   }
 }
@@ -245,8 +252,15 @@ private[mongodb] object PublicationPorts {
     * the unit's state. It refuses, in the port's order (`SessionReads`, ''Views''): `not-found`, "content view not
     * found", a generation that is not a published generation of this source and this revision (one still staged is
     * none); `indexed-view-retired` one that an explicit rebuild retired; `unavailable` one that is not in a current
-    * passage format. That the owner's indexing is on is the caller's to require afterwards. */
-  def forView(unit: ReadUnit, source: UUID, generation: UUID, revision: Int): ViewedGeneration = Generations.forView(unit, source, generation, revision)
+    * passage format. That the owner's indexing is on is the caller's to require afterwards. One statement, the
+    * generation's document by its id: `within` is its time bound, the bound of the statements of the read that asks
+    * (`Reads.bound`). */
+  def forView(unit: ReadUnit, source: UUID, generation: UUID, revision: Int, within: Option[FiniteDuration]): ViewedGeneration = Generations.forView(unit, source, generation, revision, within)
+  /** [[forView]] under the store's bound of a statement: of a read without a budget. */
+  def forView(unit: ReadUnit, source: UUID, generation: UUID, revision: Int): ViewedGeneration = forView(unit, source, generation, revision, None)
+  /** The bound of the statements of a read of this concern that takes no budget (`PassageReader`): the bound of an
+    * unrestricted read, which has none of its own (`ReadBudget`, ''The deadline class''). */
+  def unbudgeted(storage: StorageUnits): Option[FiniteDuration] = Reads.bound(storage, ReadBudget.unrestricted)
   /** The page of the chunks of `generation` at the ordinals from `offset`, at most `limit` and no further than its
     * chunks: what the page charges a read (the stored costs of its chunks and the derived `{"count"}`), the count of
     * the generation's chunks, and the fetch of the page, which a read runs once it has charged. `bound` is the time

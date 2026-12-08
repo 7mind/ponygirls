@@ -38,9 +38,12 @@ import ponygirls.mongodb.WriteUnit
   * '''Authority.''' The start and the switch need a claim that is current and that its owner's indexing admits
   * (`Standing.current`). A part's record, and each read of a part's rows, needs what the port asks of a part: the
   * owner's indexing admits the claim, and the job is Running under the claim's fence and run with its lease not
-  * ended at the unit's judging instant ([[owned]]). The lease is judged once a unit: a part in flight when the lease
-  * ends is not written, and nothing of it is part of the generation. So no attempt that lost its job adds a part,
-  * and this storage never raises `LeftoverStaging`.
+  * ended at the unit's judging instant ([[owned]]). No other unit takes effect between a unit's reads and its
+  * writes, so the job that a unit judged is the job as its writes find it; only the clock moves. The start and a
+  * part judge the lease once, at that instant: the port asks that a part is ''begun'' under a lease that has not
+  * ended, and lets a store write a part that was in flight when the lease ended, which a later claim of the run
+  * would write alike. So no attempt that lost its job begins a part, and this storage never raises
+  * `LeftoverStaging`. The switch judges the lease a second time, at its last statement ([[switch]]).
   *
   * '''The parent's rows.''' An incremental publication reads rows of its parent between its units. A root that
   * replaces the parent meanwhile leaves the parent's lineage to a retirement, which removes the vectors of that
@@ -57,6 +60,9 @@ private[mongodb] object Publication {
   /** A read of the publication's parent found, in its own state, that the parent is no longer the source's
     * published generation: no further part is formed or recorded, and the switch decides. */
   final class Replaced extends RuntimeException("the publication's parent is no longer published", null, false, false)
+  /** The lease of the claim's job ended inside the switch's unit, after the unit had judged it valid: the unit is
+    * given up with everything it wrote, and the publication answers false ([[switch]], ''The lease at the write''). */
+  final class Lapsed extends RuntimeException("the claim's lease ended inside the switch", null, false, false)
 
   /** The states of the storage's refusals of a publication beyond a bound of `PublicationLimits`: more runs than a
     * generation holds, more changed tags than a switch changes, tag arrays beyond what a scope document holds, and a
@@ -231,9 +237,18 @@ private[mongodb] object Publication {
     * `call`: the one that the call holds. The staged generation is the call's to switch to, or to abandon, only
     * while `staged` is `call` ([[held]]'s comparison): any other is as one that its run no longer owns, and nothing
     * is published. A job that a published generation of a newer revision supersedes ends so whatever is staged
-    * (`superseded`: how the unit ends it, `ClaimUnits.supersede`), and its staged generation is left to the sweep. A
-    * version whose parent is no longer the source's published generation is marked abandoned. A completed switch is
-    * [[complete]]. Answers whether this unit published the generation. */
+    * (`superseded`: how the unit ends it, `ClaimUnits.supersedeLeased`), and its staged generation is left to the
+    * sweep. A version whose parent is no longer the source's published generation is marked abandoned. A completed
+    * switch is [[complete]]. Answers whether this unit published the generation.
+    *
+    * '''The lease at the write.''' "The claim must be current when the unit ends: a lease that ends inside it leaves
+    * nothing of it" (`SessionArchive`, ''The switch is all or nothing''). The unit decides for a claim that is
+    * current at its judging instant, and what it writes of the job it writes by a statement that judges the lease
+    * again, by the server's clock at that statement (`JobDocs.putLeased`). The job's completion is the last
+    * statement of a completed switch: where it finds the lease ended it writes nothing, and the unit is given up
+    * with everything it wrote ([[Lapsed]]). A supersession is its unit's one write, and writes nothing then. Either
+    * way the publication answers false, and the job, its staged generation and the source are as before the unit:
+    * the job's next claim, of the same run, switches to that generation. */
   def switch(unit: WriteUnit, standing: Standing, staged: Option[StoredStaging], call: StoredStaging, parent: Option[PublicationParent], limits: PublicationLimits, bounds: UnitBounds,
     superseded: StoredJob => Unit): Boolean = {
     val claim = standing.claim
@@ -274,7 +289,8 @@ private[mongodb] object Publication {
     * '''What the unit writes.''' Five documents of its own (the generation, the source, the scope document, the
     * staged generation deleted, the job); for each changed tag its count and the staged change deleted, two
     * documents, so 24 000 at production's bound of the tags; and an entry for what it leaves. All of it is decided,
-    * counted and admitted under the bounds of a unit before the first write. */
+    * counted and admitted under the bounds of a unit before the first write. The job is written last, and only
+    * while its lease has not ended at that statement ([[switch]], ''The lease at the write''). */
   private def complete(unit: WriteUnit, claim: Claim, job: StoredJob, source: StoredSource, staging: StoredStaging, parent: Option[PublicationParent], limits: PublicationLimits,
     bounds: UnitBounds): Unit = {
     Check(staging.phase == StagedPhase.Pieces && !staging.invalid && staging.counts.exists(_.steps <= staging.step), "internal", "a switch to a generation whose parts are not all recorded")
@@ -326,6 +342,6 @@ private[mongodb] object Publication {
     if (staged.nonEmpty) TagCounts.deltas.collection.in(unit).deleteAll(Keys.under(Keys.id(generation.id)))
     left.foreach(Leftovers.put(unit, _))
     StagedDocs.delete(unit, staging)
-    JobDocs.put(unit, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))
+    if (!JobDocs.putLeased(unit, job, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))) throw new Lapsed
   }
 }
