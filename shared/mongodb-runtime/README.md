@@ -49,14 +49,28 @@ processes fail (two units that read each other's documents both commit).
 
 The server keeps a transaction whose client went away until it is as old as `transactionLifetimeLimitSeconds` (60 by
 default), and the documents it changed stay held against every other writer. The head is a unit's last write, so a
-unit holds it for the time of its commit alone. Where the server did not confirm the end of a unit of this process (a
-commit of unknown outcome, an abort that did not arrive), the store ends that unit's session on the server before its
-next writing unit (`killSessions`), so no writer waits for it. `MongoCommitSuite` cuts the connection at a commit, once
-after the server took it and once before: the caller is told `outcome-unknown` both times, the unit is whole in the
-first case and absent in the second, and the store's next unit commits at once; without the session's end that unit
-fails `conflict-with-writer`. What is left: a process that dies between a unit's last write and its commit holds the
-head until the server ends its transaction; every writing unit of every process fails `conflict-with-writer` until
-then.
+unit holds it for the time of its commit alone. A unit of this process whose end the server did not confirm is settled
+before the store's next writing unit: the store ends that unit's session on the server (`killSessions`), so no writer
+waits for it. Such a unit is one whose commit failed, and every unit that failed after it had sent a write, whatever
+became of its abort: the driver tells no caller whether an abort reached the server (`ClientSessionImpl.abortTransaction`
+of the sync driver 5.16.0 catches every `RuntimeException` of the abort and returns). `MongoCommitSuite` cuts the
+connection at a commit, once after the server took it and once before: the caller is told `outcome-unknown` both times,
+the unit is whole in the first case and absent in the second, and the store's next unit commits at once; without the
+session's end that unit fails `conflict-with-writer`. It also cuts the connection at the abort of a unit that failed
+after a write: the server holds that unit's transaction open, a unit of another store that changes the same document
+is refused, and the store's own next unit changes it at once.
+
+What the settling costs: one command more before the writing unit that follows a unit that failed after a write, also
+where the server had ended the transaction already (the abort arrived, or the statement that failed ended it), which
+is every such unit but one whose abort was lost. The command ends nothing then, because the unit's session is no other
+unit's until the command is answered: the store keeps the session open until then, and the driver gives a session to
+another unit only once it is closed. A unit that failed before it sent a write holds no document, and nothing is asked
+for it.
+
+What is left: a process that dies between a unit's last write and its commit holds the head until the server ends its
+transaction; every writing unit of every process fails `conflict-with-writer` until then. And what a unit whose abort
+was lost had written is held against the units of other processes until its own process's next writing unit, or until
+the server ends the transaction.
 
 ## Failures
 
@@ -110,6 +124,13 @@ experiments 05 and 07 to 11):
 - a document of exactly 16 MiB is stored and one byte more is refused (`MongoStore.DocumentBytes`);
 - a writing unit (the head, a read, an insert, the commit from the journal) took 1.4 and 2.3 ms at the median in two
   runs (host load 34 and 39), a reading unit of two reads 1.1 and 1.9 ms, through the Python driver;
+- the settling of a unit that failed after a write took 0.4 ms in each of two runs, through the store: a writing unit
+  of one write took 3.1 and 2.1 ms at the median of 300, and the one that follows a failed unit 3.5 and 2.5 ms (host
+  load 82 and 59);
+- a `killSessions` of a session that the driver had given to another unit ended that unit: with the failed unit's
+  session closed before it was settled, a reading unit that opened next was given it, and the writing unit after that
+  ended the reading unit's transaction (`NoSuchTransaction`, code 251). `MongoStoreSuite` holds that a unit which is
+  open while a failed unit is settled goes on;
 - the plain server does not start in the Nix build sandbox, which has no `/sys`: its allocator aborts
   (`nix/tests/sandboxed-mongod.nix` gives it the one file it reads).
 

@@ -62,11 +62,17 @@ private[mongodb] final class Gate(config: AdmissionConfig) {
   * '''A transaction left open.''' The server keeps a transaction whose client went away until it is as old as its
   * `transactionLifetimeLimitSeconds` (60 by default), with the documents it changed held against every other
   * writer. A unit holds the head only from its last write to its commit, so that is where a lost client can hold
-  * every writer up. For a unit of this process whose end the server did not confirm (a commit of unknown outcome,
-  * an abort that did not arrive) the store ends the unit's session on the server before its next writing unit
-  * (`killSessions`): the unit is then whole or absent for good, and no writer waits for it. A process that dies
-  * between a unit's last write and its commit can do nothing: every writing unit of every process fails
-  * `conflict-with-writer` until the server ends that transaction, at most its lifetime limit later.
+  * every writer up. A unit of this process whose end the server did not confirm is settled before the store's next
+  * writing unit: the store ends the unit's session on the server (`killSessions`), so that the unit is whole or
+  * absent for good and no writer waits for it. Such a unit is one whose commit failed, and every unit that failed
+  * after it had sent a write, whatever became of its abort: the driver tells no caller whether an abort reached the
+  * server. So a unit that failed after a write costs the writing unit that follows it one command more, also where
+  * the server had ended the transaction already (the abort arrived, or the statement that failed ended it). The
+  * command ends nothing then: the unit's session is no other unit's until the command is answered, so it holds no
+  * transaction and no statement but the unit's own. A unit that failed before it sent a write holds no document,
+  * and nothing is asked for it. A process that dies between a unit's last write and its commit can do nothing: every
+  * writing unit of every process fails `conflict-with-writer` until the server ends that transaction, at most its
+  * lifetime limit later.
   *
   * The units are synchronous: [[read]] and [[write]] block the calling thread, which is a blocking thread of its
   * caller, and `work` runs on it. `work` uses nothing but its unit and must end; a unit inside a unit of the same
@@ -77,8 +83,9 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
   private val inside = new ThreadLocal[java.lang.Boolean]
   /** The latest operation time of a commit of this process: every later session reads no earlier state. */
   private val committed = new AtomicReference[Option[(BsonTimestamp, BsonDocument)]](None)
-  /** The sessions of units whose end the server did not confirm: each may hold a transaction open on the server. */
-  private val unsettled = new java.util.concurrent.ConcurrentLinkedQueue[BsonDocument]
+  /** The sessions of units whose end the server did not confirm: each may hold a transaction open on the server. A
+    * session stays open while it is here, so the driver gives it to no other unit before it is settled. */
+  private val unsettled = new java.util.concurrent.ConcurrentLinkedQueue[ClientSession]
   private val options = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(MongoStore.Durable).readPreference(ReadPreference.primary())
     .maxCommitTime(limits.commit.toMillis, TimeUnit.MILLISECONDS).build()
 
@@ -93,13 +100,13 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
   def write[A](work: WriteUnit => A): A = alone(writers.run { settle(); unit(writing = true)(work) })
 
   /** Ends on the server the sessions of the units whose end it did not confirm, so that no transaction of this process
-    * holds the head against the unit that follows. A deployment that is still away keeps them for the next call: the
-    * unit that follows then fails as the deployment fails. */
+    * holds the head against the unit that follows, and gives the sessions back to the driver. A deployment that is
+    * still away keeps them for the next call: the unit that follows then fails as the deployment fails. */
   private def settle(): Unit = if (!unsettled.isEmpty) {
-    val sessions = unsettled.toArray(Array.empty[BsonDocument]).toList
+    val sessions = unsettled.toArray(Array.empty[ClientSession]).toList
     try {
-      database.runCommand(new BsonDocument("killSessions", new org.bson.BsonArray(sessions.asJava)))
-      sessions.foreach(unsettled.remove)
+      database.runCommand(new BsonDocument("killSessions", new org.bson.BsonArray(sessions.map(_.getServerSession.getIdentifier).asJava)))
+      sessions.foreach(session => if (unsettled.remove(session)) session.close())
     } catch { case NonFatal(_) => () }
   }
 
@@ -129,18 +136,20 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
         answer
       } catch { case NonFatal(error) =>
         abort(session)
+        // What the unit wrote is held on the server until its transaction has ended there, and the abort does not say.
+        if (open.wrote) unsettled.add(session)
         throw MongoFailure.classify(error, MongoFailure.Phase.Work, open.aged)
       }
       // A unit that wrote nothing has nothing to commit: its transaction is ended, and no head moves.
       if (open.wrote) commit(session, open) else abort(session)
       answer
-    } finally session.close()
+    } finally if (!unsettled.contains(session)) session.close()
   }
 
-  /** Ends the unit's transaction without a commit. An abort that the server did not confirm leaves the session to be
-    * settled. */
+  /** Ends the unit's transaction without a commit, as far as the server can be told: the driver answers nothing where
+    * an abort did not arrive, and what an abort fails with is no failure of the unit. */
   private def abort(session: ClientSession): Unit =
-    try if (session.hasActiveTransaction) session.abortTransaction() catch { case NonFatal(_) => unsettled.add(session.getServerSession.getIdentifier); () }
+    try if (session.hasActiveTransaction) session.abortTransaction() catch { case NonFatal(_) => () }
 
   /** The commit. The driver asks once more by itself after a failure that leaves the outcome open; the store goes on
     * asking, the same commit and never a new one, until the server says what became of it or [[MongoLimits.commit]]
@@ -153,7 +162,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
         asked()
       case NonFatal(error) =>
         // Whatever the commit failed with, the server may still hold the transaction open.
-        unsettled.add(session.getServerSession.getIdentifier)
+        unsettled.add(session)
         throw MongoFailure.classify(error, MongoFailure.Phase.Commit, open.aged)
     }
     asked()

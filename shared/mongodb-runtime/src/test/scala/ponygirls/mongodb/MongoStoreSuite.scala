@@ -28,6 +28,43 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(ns(db.rows("t")), Vector("a" -> 1))
   }
 
+  database.test("a unit that failed after it sent a write is settled by one killSessions before the store's next writing unit; a unit that failed before it wrote, a unit that only reads and a unit that committed are settled by none") { db =>
+    val store = db.store()
+    store.write(_.in("t").insert(row("a", 1)))
+    def kills(work: => Any): Long = { val before = db.ran("killSessions"); work; db.ran("killSessions") - before }
+    def failing(work: WriteUnit => Any): Unit = { intercept[IllegalStateException](store.write { unit => work(unit); throw new IllegalStateException("the work's own") }); () }
+    assertEquals(kills(failing(_.in("t").put(row("a", 2)))), 0L, "the unit that fails sends none itself")
+    assertEquals(kills(store.read(_.in("t").get("a"))), 0L, "a unit that only reads settles nothing")
+    assertEquals(kills(store.write(_.in("t").put(row("a", 3)))), 1L, "the next writing unit")
+    assertEquals(kills(store.write(_.in("t").put(row("a", 4)))), 0L, "a unit is settled once")
+    assertEquals(kills { failing(_.in("t").get("a")); store.write(_.in("t").put(row("a", 5))) }, 0L, "a unit that failed before it wrote")
+    assertEquals(kills { intercept[IllegalStateException](store.read { unit => unit.in("t").get("a"); throw new IllegalStateException("the work's own") }); store.write(_.in("t").put(row("a", 6))) }, 0L,
+      "a unit that only reads and failed")
+    assertEquals(ns(db.rows("t")), Vector("a" -> 6))
+  }
+
+  database.test("the settling of a failed unit ends no unit that is open meanwhile, and the units after it run as before") { db =>
+    val store = db.store()
+    store.write(_.in("t").insert(row("a", 1)))
+    intercept[IllegalStateException](store.write { unit => unit.in("t").put(row("a", 2)); throw new IllegalStateException("the work's own") })
+    // A reading unit that opens after the failed unit has ended and is open while the next writing unit settles it.
+    val reading = new CountDownLatch(1); val written = new CountDownLatch(1)
+    val read = background(store.read { unit =>
+      val first = ns(unit.in("t").all(Query.all))
+      reading.countDown()
+      assert(written.await(30, TimeUnit.SECONDS))
+      (first, ns(unit.in("t").all(Query.all)))
+    })
+    assert(reading.await(30, TimeUnit.SECONDS))
+    store.write(_.in("t").put(row("a", 3)))
+    written.countDown()
+    assertEquals(read.get(30, TimeUnit.SECONDS), (Vector("a" -> 1), Vector("a" -> 1)))
+    (4 to 8).foreach { n =>
+      store.write(_.in("t").put(row("a", n)))
+      assertEquals(store.read(unit => ns(unit.in("t").all(Query.all))), Vector("a" -> n))
+    }
+  }
+
   database.test("a unit reads one state, its own writes among it, whatever commits meanwhile") { db =>
     val store = db.store()
     store.write(_.in("t").insertAll(List(row("a", 1), row("b", 1))))

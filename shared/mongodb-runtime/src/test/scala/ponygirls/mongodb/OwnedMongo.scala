@@ -46,6 +46,10 @@ final class TestDatabase(val server: OwnedMongo) extends AutoCloseable {
     admin.getDatabase(name).getCollection(collection, classOf[BsonDocument]).find().sort(new BsonDocument("_id", new org.bson.BsonInt32(1))).forEach(row => { found += row; () })
     found.result()
   }
+  /** How often the owned server has run the command `command` since it started, whoever sent it. The server is the
+    * suite's own, and its suites run one at a time: what a test adds to the count is what its stores sent. */
+  def ran(command: String): Long = admin.getDatabase("admin").runCommand(new BsonDocument("serverStatus", new org.bson.BsonInt32(1)), classOf[BsonDocument])
+    .getDocument("metrics").getDocument("commands").getDocument(command).getNumber("total").longValue
   /** Sets a parameter of the owned server and answers the value it had. The server is the suite's own, and its suites
     * run one at a time: a test that changes a parameter sets it back. */
   def parameter(parameter: String, value: Int): Int =
