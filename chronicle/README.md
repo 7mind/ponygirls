@@ -1454,15 +1454,15 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   its source, the owner's user and the owner's target, with the owners' indexing and the profiles the deployment
   executes. The source stands for the revision, whose document is written once and never changed. A unit judges
   the claim's lease at its judging instant. No other unit takes effect between a unit's reads and its writes, so
-  the job it writes is the job it read; but a lease ends by the clock and needs no writer, so **a failure's record
-  judges the lease again at the write itself**: its statement writes the job only while the job is Running under
-  the claim's fence and run and the stored end of the lease is later than the server's clock at that statement
-  (`JobDocs.putLeased`: `$$NOW`, which moves on inside a unit). A lease that ends while the record is made leaves
-  the job as it was, and the record answers what it answers a claim that is no longer current; its unit has then
-  sent a write that changed nothing, and ends as a unit that wrote. A renewal, a progress report and a deferral are
-  decided at the judging instant alone (the port asks no more of them; a renewed lease is counted from that
-  instant), and a parking needs no lease. A claim whose attempt this storage did not hand out is refused,
-  `internal`, by every operation that reads the attempt (`MongoAttempt.of`).
+  the job it writes is the job it read; but a lease ends by the clock and needs no writer, so **an operation that
+  writes the job on the strength of the claim's lease judges the lease again at the write itself** (a renewal, a
+  progress report, a deferral, a failure's record): its statement writes the job only while the job is Running
+  under the claim's fence and run and the stored end of the lease is later than the server's clock at that
+  statement (`JobDocs.putLeased`: `$$NOW`, which moves on inside a unit). A lease that ends while the unit runs
+  leaves the job as it was, and the operation answers what it answers a claim that is no longer current; its unit
+  has then sent a write that changed nothing, and ends as a unit that wrote. A parking needs no lease. A claim
+  whose attempt this storage did not hand out is refused, `internal`, by every operation that reads the attempt
+  (`MongoAttempt.of`).
 - **A claim is a unit that only reads, and then units that write only where that read found work** (`Claims`). The
   read asks the users and their targets (two reads by id for one owner, both collections whole for all), then for
   each target profile the Running jobs of the asked owners, whole, with the sources of those the rule can end or
@@ -1479,8 +1479,10 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
 - **The operations of a claim and the records of a failure** are one unit each: the authority's four reads and the
   job's one document. A unit that finds its claim no longer current, or nothing to change, writes nothing and moves
   no head. A record keeps the job's fence, so a repeated call finds the job as the record left it and answers the
-  record (a provider's record only while the owner's indexing admits the claim: `Ended` otherwise, as the port says
-  of it). A hold's end is the unit's reading of the store's clock and the delay. A hold is a try that its deadline
+  record. A provider's record that is repeated is answered as the in-memory archive and the other stores answer
+  it: the owner's indexing is asked of a claim whose owner is enabled and has the claim's target (parked, or `Ended`
+  where the claim no longer holds its job), and every other claim that is no longer current is answered with its
+  record. A hold's end is the unit's reading of the store's clock and the delay. A hold is a try that its deadline
   bounds (`within`): refused `Unavailable` before it begins, or answered, or cut with `OutcomeUnknown` while its
   unit goes on; the same call made again runs after it.
 - **A start and the renewal of the claim order.** The jobs' step of a start reads every unfinished job with its
@@ -1492,12 +1494,11 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   `UnitTooLarge` beyond the bounds of a unit: a job written is one document and five index entries, so production's
   bounds admit a renewal of the claim order of 20 000 unfinished jobs, and a start that ends or fills that many less
   what the rest of its unit writes. A claim judges at most `JobLimits.running` Running jobs of the owners it asks
-  (4096; `internal` beyond, because each decides what the rule may take), so its largest unit writes 4097 jobs; it
-  names at most `JobLimits.asked` owners in a statement (1000) and reads more in groups.
-- **Other than on ClickHouse.** A renewal, a progress report and a deferral judge the lease once, at their unit's
-  judging instant, and not again at the commit: one whose unit came to its write after the lease's end is written
-  (a unit lasts at most the store's bound of a unit), where the storage on ClickHouse answers false; a failure's
-  record judges it again at its write, as there. A lease of no seconds has ended for the next unit at once (there: once the store's millisecond has
+  (4096; `internal` beyond, because each decides what the rule may take), so its largest unit writes 4097 jobs,
+  and of what the jobs it ends kept for their windows what the ledger's bound of a supersession lets it remove
+  (`CheckpointLimits.superseded`, passed by every unit that ends a job); it names at most `JobLimits.asked` owners
+  in a statement (1000) and reads more in groups.
+- **Other than on ClickHouse.** A lease of no seconds has ended for the next unit at once (there: once the store's millisecond has
   passed). A claim reads every Running job of the owners it asks (there: those the rule can act on), which grows
   with the jobs in work, and its candidates of the waiting order pass by the Queued jobs of owners it does not ask.
   The renewal of the claim order and a start's jobs are bounded by the documents of one unit. A job is one document
@@ -1521,10 +1522,12 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   (what each of the four documents must say for a claim to be current), `MongoJobsTest` (two workers of a process and
   two processes never hold one job; a claim's unit that another process overtook is refused and has taken nothing; a
   claim decides again in its unit, and a take that ends a job takes the job that waited for it; the three answers
-  of a record with a deadline; a record whose lease ends inside its unit, and a renewal, a progress report and a
-  deferral in the same place; a provider's and a transient record repeated; a claim with another kind of attempt;
-  a hold by the store's clock; a lease of no seconds; parking; the bounds of a claim's reads and of its units; a
-  start's step and the renewal of the claim order with their bounds), `MongoClaimRuleTest` (over generated queues, a claim of either order does what
+  of a record with a deadline; a record, a renewal, a progress report and a deferral whose lease ends inside their
+  unit; a provider's and a transient record repeated, beside the in-memory archive's answers; a claim with another
+  kind of attempt;
+  a hold by the store's clock; a lease of no seconds; parking; the bounds of a claim's reads and of its units, and
+  the bound of a supersession at every unit that ends a job; a start's step and the renewal of the claim order with
+  their bounds), `MongoClaimRuleTest` (over generated queues, a claim of either order does what
   `ClaimRule` says of the whole queue and writes a unit only where the rule changes a job) and `MongoJobCostsTest`.
   Their sources, revisions and jobs are made by the storage's own ingest and its head switch.
 

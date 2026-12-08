@@ -13,7 +13,8 @@ private[mongodb] object QueueStart {
   /** The jobs' step of a start's first phase (`ArchiveLifecycle`, ''The first phase''), decided of the unit's state
     * and before the phase writes ([[JobPorts.startJobs]]): the unfinished jobs of revisions older than their source's
     * head end superseded as every supersession of this store ends a job ([[JobDocs.superseding]]: whatever lease they
-    * had, without the stage of a last failure, and without what the store kept for their windows); every other
+    * had, without the stage of a last failure, and without what the store kept for their windows, within
+    * `checkpoints`); every other
     * unfinished job without a time since which it waits, or without a class, is given the missing one, the phase's
     * one time and [[bulkWork]]. A value a job has is not changed.
     *
@@ -23,12 +24,12 @@ private[mongodb] object QueueStart {
     * that would end or fill more jobs than a unit may write is refused, `UnitTooLarge`, before it writes. A process
     * that starts ends the jobs that the previous process had in work under an older revision, which are few, and
     * fills none on a store that this release wrote: every job is queued with both values. */
-  def start(unit: ReadUnit): JobStart = {
+  def start(unit: ReadUnit, checkpoints: CheckpointLimits): JobStart = {
     val unfinished = JobDocs.read(unit, JobDocs.Unfinished)
     if (unfinished.isEmpty) JobStart.none else {
       val heads = Sources.all(unit, unfinished.map(_.source).distinct).map((id, source) => id -> source.head)
       val (older, current) = unfinished.partition(job => heads.get(job.source).exists(_ > job.revision))
-      val ended = JobDocs.superseding(unit, older)
+      val ended = JobDocs.superseding(unit, older, checkpoints)
       val missing = current.filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
       val at = unit.now
       JobStart(ended.documents + missing.size, ended.indexEntries + missing.size.toLong * JobDocs.collection.entries, missing.size, writing => {

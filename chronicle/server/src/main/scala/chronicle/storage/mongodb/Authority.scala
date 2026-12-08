@@ -44,12 +44,11 @@ private[mongodb] final case class Standing(claim: Claim, job: Option[StoredJob],
   * effect between a unit's reads and its writes (in a process the units that write run one at a time; between
   * processes the later of two is refused, `conflict-with-writer`, and nothing of it exists), so the job that a
   * unit writes is the job it read: Running under the claim's fence and run. A lease, though, ends by the clock and
-  * needs no writer. A unit that records a failure therefore judges the lease a second time, in the statement that
-  * writes the record and by the server's clock at that statement ([[JobDocs.putLeased]]): "a lease that ends while
-  * the record is made leaves the job as it was" (`SessionArchive`, ''Failure records''). A renewal, a progress
-  * report and a deferral are decided at the judging instant alone: their sentences of the port ask no more, a
-  * renewal counts the new end from that instant, and whatever a later claim does is decided after the unit and
-  * against it. */
+  * needs no writer. A unit that writes the job on the strength of the claim's lease (a renewal, a progress report,
+  * a deferral, a failure's record) therefore judges the lease a second time, in the statement that writes the job
+  * and by the server's clock at that statement ([[JobDocs.putLeased]]): "a lease that ends while the record is made
+  * leaves the job as it was" (`SessionArchive`, ''Failure records''), and a renewal that lost its claim so answers
+  * false, as on the other stores. */
 private[mongodb] object Authority {
   def stale: Nothing = throw DomainError("stale-claim", "indexing claim is no longer current")
   /** The claim's standing in the unit's state: four reads by id. `indexing`: the owner's indexing; `executed`: the
@@ -79,7 +78,7 @@ private[mongodb] trait ClaimUnits extends StorageUnits {
   /** Ends `jobs` superseded as everything that the unit writes ([[JobDocs.superseding]]): counted and admitted under
     * the bounds of a unit before the first write. */
   private[mongodb] def supersede(unit: WriteUnit, jobs: Seq[StoredJob]): Unit = {
-    val writes = JobDocs.superseding(unit, jobs)
+    val writes = JobDocs.superseding(unit, jobs, limits.jobs.checkpoints)
     limits.unit.admit(writes.documents, writes.indexEntries)
     writes.write(unit)
   }
@@ -89,7 +88,7 @@ private[mongodb] trait ClaimUnits extends StorageUnits {
     * ([[CheckpointPorts.superseding]]); everything is counted and admitted under the bounds of a unit before the
     * first write. */
   private[mongodb] def supersedeLeased(unit: WriteUnit, leased: StoredJob, ended: StoredJob): Boolean = {
-    val removal = CheckpointPorts.superseding(unit, Seq(leased.id))
+    val removal = CheckpointPorts.superseding(unit, Seq(leased.id), limits.jobs.checkpoints)
     limits.unit.admit(1L + removal.documents, JobDocs.collection.entries + removal.indexEntries)
     JobDocs.putLeased(unit, leased, ended.superseded) && { removal.write(unit); true }
   }
