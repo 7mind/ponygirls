@@ -243,6 +243,39 @@ final class MongoWindowLeftoversTest extends MongoCheckpointCases {
     assertEquals(kept(fixture), Map.empty)
   }}
 
+  /** A source of owner a whose first revision's job a claim took and kept the answers of `windows` windows for, and
+    * which a failure of the attempt queued again: the first request, the job and the claim that held it. */
+  private def kept(storage: MongoStorage, windows: Int): (chronicle.api.IngestRequest, UUID, Claim) = {
+    val first = Fixtures.snapshot()
+    val job = storage.ingest("a", first).jobId
+    val claim = storage.claim(IndexProfileCatalog.current(config).knownProfiles, ClaimScope.Owner("a"), lease).getOrElse(fail("the job is claimed"))
+    assertEquals(claim.jobId, job)
+    (0 until windows).foreach { number =>
+      val key = decision(claim, number)
+      assertEquals(storage.reserveAnnotation(claim, key, false), AnnotationReservation.Reserved(1))
+      storage.continueAnnotation(claim, key, 1, AnnotationPartial(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(2, 0), false, "goal", Nil))), 8, 2, 1,
+        Vector(2), UUID.randomUUID()))
+    }
+    storage.fail(claim, "synthetic-failure")
+    assertEquals(storage.reading(JobDocs.get(_, job)).map(_.state), Some(chronicle.api.JobState.Queued))
+    (first, job, claim)
+  }
+
+  test("an ingest that ends its source's job superseded removes what the job kept for its windows in the unit that names the revision: the hooks show no partial answer and no chain marker of the job, nothing is listed, and its ledger stays") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val (first, job, claim) = kept(storage, 3)
+    val view = hooks(storage)
+    assertEquals((view.partials(job).map(_.window), view.chainMarkers(job).map(_.nonEmpty), view.ledger(job, 0).map(_.reason)), (List(0, 1, 2), List(true, true, true), List(Some(AnnotationAttempts.continuedReason))))
+    val before = head(storage)
+    assertEquals(storage.ingest("a", first.copy(requestId = UUID.randomUUID(), expectedRevision = 1)).revision, 2)
+    assertEquals(head(storage), before + 1, "one unit names the revision and ends the job with what it kept")
+    assertEquals(storage.reading(JobDocs.get(_, job)).map(stored => stored.state -> stored.error), Some(chronicle.api.JobState.Failed -> Some(Jobs.supersededRevision)))
+    assertEquals((view.partials(job), view.chainMarkers(job), view.ledger(job, 0).map(_.reason)), (Nil, Nil, List(Some(AnnotationAttempts.continuedReason))))
+    assertEquals((rows(fixture, Windows.collection), rows(fixture, Values.collection), rows(fixture, leftovers)), (Vector.empty, Vector.empty, Vector.empty))
+    assertEquals(refusal(storage.loadPartial(claim, decision(claim, 0))), stale)
+    assertEquals(step(storage), (false, 0L))
+  }}
+
   test("two processes that clear at once leave what one leaves: a step whose unit took its state before another process's step committed is refused for the other writer where it writes, and nothing of it exists; made again it removes what is left; and a step that read a list which another process cleared before its unit finds none there, writes nothing and answers false") { MongoFixture { fixture =>
     val bounds = checkpoints(4)
     val seam = new Around
