@@ -1506,21 +1506,25 @@ its revision (`Content.claimed`).
   MiB read back in 166 ms. Find over 50 000 messages (59 MiB of folds): 126 ms where no message matches, 105 ms
   for a page of every 500th, 5.8 ms where every message matches. The context of a message, 2 048 bytes a side
   across four messages or 64 bytes a side inside the message of 20 MiB: 10 ms.
-- Tests: the legs `ArchiveMongoTest` (5 cases), `SessionReadsMongoTest` (4), `SessionReadsBoundaryMongoTest` (2,
-  one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (9) and `MessageContextMongoTest`
-  (12), declared in `MongoContentLegs.scala`: the contracts' cases that name Content, Find and Context and no other
-  part. `MongoContentRowsTest`: each document field by field, a document that is not this store's (`stored-row`),
-  who may read a source, the ranges of keys, what a document measures, and a revision cut and read back.
-  `MongoIngestTest`: what a first revision, an append, an equal and a replacing revision write; the refusals and
-  the replay; the jobs of a head switch; the decision of the unit that writes; two stores; the bound of a document
-  at its last byte; a message of 20 MiB; and an ingest larger than a unit under small bounds: its units, an
-  attempt abandoned for a source that exists and for one that does not, a take-over between two units in one
-  process and with two stores, and that every unit decides again. `MongoSessionReadsTest`: who reads, the views,
-  the charges and that the statements before a charge answer numbers, pages across the appends of an epoch, the
-  status page, the last step, a read beside a writer and beside an ingest in flight, a claim's reads, the bound
-  of an admitted statement. `MongoFindTest`: Find over generated texts and literals against the port's rule and
-  the context over generated anchors and budgets against the in-memory reader, in texts of many pieces; a
-  message of megabytes; one state while a revision lands; the costs, the bounds and `deadline`. `CaseSeam`
+- Tests: the legs `ArchiveMongoTest` (10 cases), `SessionReadsMongoTest` (22), `SessionReadsBoundaryMongoTest`
+  (2, one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (12) and
+  `MessageContextMongoTest` (13), declared in `MongoContentLegs.scala`: the contracts' cases whose parts this
+  storage states. `MongoContentRowsTest`: each document field by field, a document that is not this store's
+  (`stored-row`), who may read a source, the ranges of keys, what a document measures, and a revision cut and read
+  back. `MongoIngestTest`: what a first revision, an append, an equal and a replacing revision write; the refusals
+  and the replay; the jobs of a head switch, and that it reads none of the finished jobs of its source's history;
+  the decision of the unit that writes; two stores; the bound of a document at its last byte; a message of 20 MiB;
+  and an ingest larger than a unit under small bounds: its units, an attempt abandoned for a source that exists and
+  for one that does not, a take-over that asks nothing of a head that no revision may extend, a take-over between
+  two units in one process and with two stores, and that every unit decides again. `MongoSessionReadsTest`: who
+  reads, the views, the charges and that the statements before a charge answer numbers, pages across the appends
+  of an epoch, the status page, the last step, a read beside a writer and beside an ingest in flight, a claim's
+  reads and that its reader refuses a message beyond the fetch's budget at every read, octets that are no UTF-8,
+  the bound of an admitted statement, the read of a view's generation among them. `MongoFindTest`: Find over
+  generated texts and literals against the port's rule and the context over generated anchors and budgets against
+  the in-memory reader, in texts of many pieces; a message of megabytes, and one whose other fields are megabytes;
+  one state while a revision lands; the costs, the bounds and `deadline`. No case waits for the server to end a
+  statement at its bound: a case holds a read's unit beyond its store's bound of a unit instead. `CaseSeam`
   (`MongoIngestTest.scala`) is a case's place before a named unit or inside it before its commit.
 
 **Jobs: the queue, its claims, the operations of a claimed job and the records of a failure** (unit C3a of the build;
