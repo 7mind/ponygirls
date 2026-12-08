@@ -17,6 +17,9 @@ import scala.concurrent.duration.*
   * plants as a publication's units write them ([[MongoSearchCorpus]]), the same sessions by the same pieces with the
   * same scores, counts, facets, tags and charges. */
 final class MongoSearchTest extends munit.FunSuite {
+  /** The case over a corpus larger than a leg's bound takes 15 s on the development host at a load of 40, and the
+    * lane runs its groups side by side. */
+  override val munitTimeout: Duration = 2.minutes
   private val none = SearchFilter(None, None, None, None, Nil)
   private def recording(charges: ListBuffer[Long]): ReadBudget = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = { charges += bytes; () } })
   /** The two stores of a case: the in-memory archive and this storage, started under one configuration. */
