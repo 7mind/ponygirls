@@ -350,6 +350,17 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     val head = storage.reading(_.head)
     storage.retire(last); storage.maintenance.retire.unsafeRunSync(); storage.maintenance.sweepStaged.unsafeRunSync()
     assertEquals(storage.reading(_.head), head)
+    // The parent of the next append's publication is the published root, while it is in a current format and no
+    // rebuild has retired it; a retired generation is no view either.
+    storage.ingest("a", PublicationFixtures.request(PublicationFixtures.passages(4), Some(made.identity), 3))
+    val later = claimed(storage)
+    def parent: Option[(UUID, UUID, Int)] = storage.publicationParent(later).map(found => (found.generation, found.lineage, found.version))
+    assertEquals((later.revision, parent), (4, Some((replacing, replacing, 0))))
+    publications(storage).leftover(replacing)(assertEquals((parent, code(storage.passages("a", made.session, 0, 10, Some(otherView)))), (None, "unavailable")))
+    assertEquals(parent, Some((replacing, replacing, 0)))
+    publications(storage).retire(replacing)
+    assertEquals((parent, code(storage.passages("a", made.session, 0, 10, Some(otherView))), code(storage.passageSpans("a", made.session, other.id(0), 0, 10, Some(otherView)))), (None, "indexed-view-retired", "indexed-view-retired"))
+    assertEquals(storage.reading(Published.get(_, made.session)).map(scope => (scope.retired, scope.current)), Some((true, true)))
   }}
 
   test("the fixture's stored publication is a published generation as a switch leaves one: version 0 of a lineage of its own without passages and without a cut, so it is no parent; its chunks are read through the page of a generation's chunks and found by what a search reads, with their words, their vectors, the lineage's tag counts and the scope document; its job is Complete; and where it replaces a lineage the entry of that lineage is completed at once") { MongoFixture { fixture =>

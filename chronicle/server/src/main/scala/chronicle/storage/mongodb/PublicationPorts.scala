@@ -297,7 +297,9 @@ private[mongodb] trait ViewedGeneration {
   * @param tags the most tags whose counts one switch changes. Production: 12 000. A changed tag is two documents of
   *             the switch's unit, its change deleted and its count written, so 12 000 tags are 24 000 of the 25 000
   *             documents that a unit may write, and the rest holds the switch's own documents and what it leaves to
-  *             remove
+  *             remove. Measured at the bound, on the suites' server at a load of 45 (`MongoPublicationCostsTest`): a
+  *             root's switch is one unit of 24 005 documents and took 0.41 s; a version's, which removes 6 000
+  *             counts and inserts 6 000, is one of 24 006 documents and took 0.49 s
   * @param tagBytes the most bytes that the tag arrays of a scope document measure together ([[Published.tagBytes]]).
   *                 Production: 8 MiB, half of what a document may hold
   * @param cutBytes the most bytes of a generation's cut as its JSON text. Production: 4 MiB, a quarter of what a

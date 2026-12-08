@@ -1727,6 +1727,120 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   `AnnotationContinuationContract` and the rest wait for publications. `PublishedDecisionContract` has no leg, as on
   ClickHouse: its cases need a second embedding space.
 
+**Publications, the reads of a generation, the retirement and the upkeep** (unit C4 of the build; `Runs.scala`,
+`PublicationDocs.scala`, `Generations.scala`, `Published.scala`, `Publication.scala`, `PublicationPorts.scala`,
+`Retiring.scala`). Of `SessionArchive`, `publishProblems`, `publicationParent` and `retire` are built; of
+`SessionReads`, `passages` and `passageSpans`, and what `pageChunks` reads of a generation
+(`PublicationPorts.forView`, `chunkPage`); and `StorageMaintenance` (`MongoStorage.maintenance`). Not built: the
+removal of the embedding parts of ended runs, by `retire` or by the maintenance; the retirement of a source's
+earlier generations that an explicit rebuild's publication asks (no run of this store is a rebuild's); the Context
+spans of a publication, which no member of a port reads.
+
+- **Collections.** `ch_staged`, a run's staged generation under `<job>/<run>`: the generation, its source, lineage
+  and parent, the metadata horizon, the phase and the step at which a repeat starts, the last point that a recorded
+  part added of each kind of row, the passages that are open, and a revision that every unit of a call advances.
+  `ch_generations`, a generation under its id, staged (no version) or published (its version of its lineage and
+  what it holds), with its cut; an index on lineage and version. `ch_passages` (`<generation>/<ordinal>`; an index
+  on the passage's id), `ch_spans` (`<generation>/<passage>/<ordinal>`) and `ch_pieces` (`<generation>/<ordinal>`:
+  the chunk, what its row costs a read, its passage, where it lies in the source), each row under the generation
+  that wrote it. `ch_words` and `ch_vectors`: what makes a piece searchable, under the piece's key. `ch_tag_deltas`,
+  a staged generation's changes of its lineage's tag counts, and `ch_tag_counts`, the pieces of a lineage's latest
+  version that carry a tag: a document a tag, under the SHA-256 of the tag. `ch_published`, the scope document of a
+  source that has published. `ch_leftovers`, what is left to remove. A row is written once, by the unit that
+  records its part and under its final key: nothing is staged anywhere else, and nothing is renamed.
+- **What a generation holds** is runs (`Held`, `Runs`): for the pieces, the passages and the spans, ranges of
+  points, each with the generation that wrote the rows there. A root holds one open run of itself for each kind; a
+  version holds what its parent holds outside its own ranges (`PublicationRules.ownRanges`) and its own rows inside
+  them. The switch computes the runs once and writes them on the generation's document. A page of ordinals is one
+  statement over the ranges of keys of a few runs, by the collection's own index, and examines no more keys than
+  it answers documents, at 10 000 pieces as at 10 (`MongoPublicationCostsTest`); a passage by its id goes by the
+  index of the ids. A version shares its parent's rows and copies none: no row that a published generation holds
+  is ever removed, and a view of a replaced generation reads as before.
+- **A publication is units of work** (`Publication`), each a named unit: its start; the parts of its passages and
+  of its pieces; where embedding parts were discarded, the removal of the pieces it had written; its switch. A part
+  is the port's (500 rows or 8 MiB) and is written with the step at which a repeat starts in one unit. A part of
+  pieces is cut further by the bounds of a unit: a piece is three documents (the piece, its words, its vector) and
+  an index entry for each key and each word, and each tag whose count the unit's pieces change is one more
+  document. A unit writes the pieces above the last one recorded, as many as the bounds admit (500 of ordinary
+  size, 58 of the largest that the profile admits), and records the point above which the next unit writes; a
+  single piece that the bounds do not admit is refused `UnitTooLarge`. So a repeat after any unit, by the same
+  claim or by a later one of the run, asks its rows from the recorded step and writes no row twice. A passage's row
+  is written when the passage closes; while it is open the staged generation keeps its id and its ordinal.
+- **Invisible before the switch; the switch is one unit.** A view names a generation by its document, which has
+  no version before the switch; a session's default view is `published` of its source's document; a search
+  selects by the runs of the scope document. The switch writes all three, the lineage's tag counts, what it leaves
+  to remove, the staged generation's removal and the job's completion together. The job is the unit's last
+  statement and is written only while the claim's lease has not ended by the server's clock at that statement: a
+  switch whose lease ends inside its unit is given up whole and answers false (the port: "the claim must be current
+  when the unit ends"). The start and a part judge the lease once, when their unit begins: the port lets a store
+  write a part that was in flight when the lease ended. A call holds the staged generation by its revision:
+  another call of the claim, or discarded embedding parts, between two of its units make it stop, having written
+  nothing more. Of two processes that publish one job the later is refused `conflict-with-writer` and, made
+  again, finds the job published.
+- **The tags.** A part of pieces adds the tags of the pieces it writes to the staged generation's changes and, for
+  a version, takes the tags of the parent's pieces at their ordinals. The switch folds the changes into the
+  lineage's counts and writes the session's generated tags, those with a count, into the scope document.
+- **Limits of this store** (`PublicationLimits`; a publication beyond one is refused, a failure of the class
+  `UnitTooLarge`, before the unit that would write beyond it and as often as it is made; the parts it recorded
+  stay, and such a generation is never published). **One switch changes the counts of at most 12 000 tags** (state
+  `generation-tags`): a changed tag is two documents of the switch's unit, its staged change removed and its count
+  written, so 24 000 of the 25 000 documents of a unit. Measured at that bound on the suites' server, at a load of
+  45: a root's switch is one unit of 24 005 documents and took 0.41 s; a version's, which removes 6 000 counts and
+  inserts 6 000, is one of 24 006 and took 0.49 s. PostgreSQL and ClickHouse have no bound of a switch's tags. A
+  generation holds at most 16 384 runs (`generation-runs`), as the storage on ClickHouse bounds a lineage's
+  segments; the tag arrays of a scope document measure at most 8 MiB (`published-tags`); a generation's cut at
+  most 4 MiB as JSON (`generation-cut`). A start reads at most 64 staged generations of a job (`internal` beyond;
+  a job has one for each of its runs that staged).
+- **Retirement and upkeep** (`Retiring`, `MongoMaintenance`). A unit that deletes a name by which readers select
+  records what is left to remove as an entry of `ch_leftovers`: of a deleted staged generation, its rows; of a
+  lineage that a root's switch replaced, the words and the vectors of its versions' pieces and then its tag counts;
+  of the pieces of its parent that a version put pieces of its own in the place of, their words and their vectors.
+  `retire(claim)` completes the entries that the switches of the claim's source left. `StorageMaintenance.retire`
+  completes those of every source and then removes what ended jobs kept for their windows
+  (`CheckpointPorts.clearEnded`, step by step until nothing is left). `sweepStaged` deletes every staged
+  generation that no run continues, each in a unit that reads it and its job again and advances the security epoch
+  by one, and completes their entries. A unit of a removal takes at most 500 keys (`maintenanceRows`) and what the
+  bounds of every unit admit, counts the words of what it takes before it takes it, and moves its entry on or
+  deletes it: a pass may end between any two units, and a later pass does the rest. A replaced lineage is removed
+  only in a unit that reads the source's published generation off it, and a publication's read of its parent asks
+  that pointer in its own state before it reads a row: a version whose parent a root replaced under way reads
+  nothing of a retired lineage, stops its parts, and its switch abandons what it staged. `pruneCandidates`,
+  `deletePurged`, `sweepUploads` and `tune` have no work on this store and succeed.
+- **Other than on ClickHouse.** There are no stage tables: a part's rows and its record are one unit, so no rows
+  exist that nothing names, and a retirement deletes documents where ClickHouse renames stages. The lease at the
+  switch is judged by the statement that completes the job (there: the server refuses the unit's block). A switch
+  is bounded in the tags it changes (above). A search entry is two documents, the words and the vector, and a
+  retirement of a replaced lineage removes both and the lineage's tag counts.
+- What it costs, in statements of the storage's collections (`MongoPublicationCostsTest`; a claim's authority is
+  four reads by id, and every unit of a call reads the staged generation by its key): a root of one part of
+  passages and one of pieces is 50 (the start 7, the part of the passages 10, a read of the staged passages 6, the
+  part of the pieces 12, the switch 15); a version of one part of each that writes pieces of its parent again is 76
+  (two reads of the parent's pieces, 8 and 9; the part of its pieces 14; its switch 22, which reads the lineage's
+  latest version, the parent, the counts it changes and the scope document, and writes what it leaves); a
+  retirement of a range is 7 in its unit; a pass of the maintenance without work is 4 reads. `passages` is 7 and
+  `passageSpans` 8, each with the two reads of the indexing epoch, every statement under the store's bound: the
+  port gives the two reads no budget.
+- Tests: `MongoRunsTest` (5 cases, no server: a version's runs over generated lineages against a model that keeps
+  every version's rows whole, the superseded ranges, a page cut into runs), `MongoPublicationDocsTest` (14: the
+  documents and their types, the reads of a generation across runs, `projection` for a page that is not whole,
+  `stored-row`), `MongoPublicationCostsTest` (3: above) and `MongoPublicationTest` (25): a root in parts, read
+  whole; a part that the store refuses, in each phase, and the repeat; a part cut by small bounds of a unit, a
+  repeat after one of its units, and a piece that no unit admits; the worker's publications of a session that
+  grows, under the default horizon and under one of two windows, each read as a root of the same revision; a
+  version over a version; a root that replaces a lineage, its retirement ended between two units and completed by
+  the maintenance, with a reader beside it; the stored publication of the contract's hook; two processes that
+  publish one job; a lease that ends between two units of a part, and one that ends inside the switch's unit; a
+  superseded job and a replaced run; a newer published revision and a replaced parent at the switch; a parent that
+  a root replaced before a version read it, retired by the port and by the maintenance; two calls of one claim
+  that overlap, at each unit; discarded embedding parts; the sweep's bounded units; the four refusals beyond a
+  bound. After each of them the entries that a search may select are exactly the pieces of the published
+  generations, and after a retirement no other entry exists. The legs, declared in `MongoPublicationLegs.scala`
+  (121 cases): `PublicationContract` 5, `StorageMaintenanceContract` 3, `TransientRecordContract` 24,
+  `ProviderHoldContract` 46, `ProviderBackoffContract` 8, `ProviderCoolDownContract` 9, `ClaimOrderReplayContract`
+  1, `AnnotationContinuationContract` 12 under each claim order and `ClaimOrderLargeContinuationContract` 1. Their
+  other cases name accounts, uploads, the removal of embedding parts or a publication's last phase, which this
+  store does not have.
+
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
 
