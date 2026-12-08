@@ -1359,8 +1359,9 @@ new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
   `JobPorts`, `PublicationPorts`, `SearchPorts` and `ActivityPorts` (every member raises `NotBuilt` and names the unit
   that builds it: C1 content with Find and the context, C3 jobs, C4 publications, C5 the search index and the hints,
   C7 Activity and the collectors), and `UnbuiltPorts` (what this storage is not to have: `NotBuilt` without a unit).
-  The rest of the storage names three things of a concern's file: its trait, the collections that the trait's
-  companion declares, and the concern's limits. So a unit builds its concern in its own files.
+  The rest of the storage names little of a concern's file: its trait, the collections that the trait's companion
+  declares, the concern's limits, and of the jobs their step of a start (`JobPorts.startJobs`). So a unit builds its
+  concern in its own files.
 - The units (`StorageUnits`): `reading`, `writing`, `unit(name)`, `within(deadline, name)`, and `direct`, the calls
   outside any unit, which are for the layout alone: nothing of the archive is written outside a unit. A unit that
   only reads reads one state and waits for nobody; a unit that may write takes effect whole or not at all; in a
