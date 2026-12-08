@@ -159,6 +159,15 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(store.read(_.in("t").aggregate(slow, None)).size, 1)
   }
 
+  database.test("a statement that the server interrupts because its transaction outlived the server's bound fails the unit unit-too-long") { db =>
+    val store = db.store()
+    store.write(_.in("t").insert(row("a", 1)))
+    val was = db.parameter("transactionLifetimeLimitSeconds", 1)
+    try assertEquals(failureClass(store.write { unit => unit.in("t").put(row("a", 2)); unit.in("t").all(Query(Filters.where("sleep(5000); return true;"))) }), Some(StorageFailureClass.UnitTooLong))
+    finally { db.parameter("transactionLifetimeLimitSeconds", was); () }
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1))
+  }
+
   database.test("a document of DocumentBytes is stored by a unit; one byte more fails the unit unit-too-large, and nothing of the unit exists") { db =>
     val store = db.store()
     def sized(id: String, bytes: Int): org.bson.BsonDocument = {

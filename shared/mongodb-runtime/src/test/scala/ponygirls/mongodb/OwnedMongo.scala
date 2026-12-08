@@ -46,6 +46,10 @@ final class TestDatabase(val server: OwnedMongo) extends AutoCloseable {
     admin.getDatabase(name).getCollection(collection, classOf[BsonDocument]).find().sort(new BsonDocument("_id", new org.bson.BsonInt32(1))).forEach(row => { found += row; () })
     found.result()
   }
+  /** Sets a parameter of the owned server and answers the value it had. The server is the suite's own, and its suites
+    * run one at a time: a test that changes a parameter sets it back. */
+  def parameter(parameter: String, value: Int): Int =
+    admin.getDatabase("admin").runCommand(new BsonDocument("setParameter", new org.bson.BsonInt32(1)).append(parameter, new org.bson.BsonInt32(value)), classOf[BsonDocument]).getNumber("was").intValue
   def close(): Unit = {
     try stores.forEach(_.close())
     finally try admin.getDatabase(name).drop() finally admin.close()
