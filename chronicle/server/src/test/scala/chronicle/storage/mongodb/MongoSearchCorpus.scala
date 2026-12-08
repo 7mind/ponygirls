@@ -54,13 +54,11 @@ object MongoSearchCorpus {
       SearchPublication.Runs -> Doc.array(runs.map(run => Doc(SearchPublication.RunGeneration -> Doc.text(run.generation.toString), SearchPublication.RunFrom -> Doc.long(run.from), SearchPublication.RunUntil -> Doc.long(run.until)))),
       SearchPublication.Generated -> Doc.texts(own), SearchPublication.Metadata -> Doc.texts(metadata), SearchPublication.Folds -> Doc.texts((own ++ metadata).map(TextFold.fold)))
   }
-  /** A revision of a source without content, as an ingest of `request` describes it. */
-  def revision(unit: WriteUnit, source: UUID, number: Int, request: IngestRequest): Unit =
-    Revisions.insert(unit, StoredRevision(source, number, UUID.randomUUID(), number, 0, Nil, Vector.fill(32)(0.toByte), extendable = false, None, Revisions.described(request), Revisions.envelope(request)))
-  /** A source at its first revision, which `request` describes, with what it has published. */
+  /** A source at its first revision, which `request` describes and which holds no content, with what it has
+    * published. */
   def source(unit: WriteUnit, owner: String, id: UUID, request: IngestRequest, published: Option[PublishedGeneration]): Unit = {
-    Sources.insert(unit, StoredSource(id, owner, s"planted-$id", 1, tombstone = false, request.source.producerSessionId, request.source.subagentId, published))
-    revision(unit, id, 1, request)
+    Sources.insert(unit, StoredSource(id, owner, Wire.hash(s"planted $id"), 1, tombstone = false, request.source.producerSessionId, request.source.subagentId, published))
+    MongoPlanting.revision(unit, id, 1, request, None)
   }
   /** A source whose first revision is published as a generation of these pieces, as a switch leaves it: the source
     * with its revision, the pieces under the generation, and the scope document with the one run of them (none for a

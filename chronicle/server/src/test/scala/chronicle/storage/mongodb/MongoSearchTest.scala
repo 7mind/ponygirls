@@ -57,7 +57,7 @@ final class MongoSearchTest extends munit.FunSuite {
       val next = runs.filter(_.from < kept).map(run => run.copy(until = math.min(run.until, kept.toLong))) ++ Option.when(added.nonEmpty)(PlantedRun(generation, kept.toLong, kept.toLong + added.size))
       val all = pieces.take(kept) ++ added.map(indexed => indexed.copy(chunk = indexed.chunk.copy(sessionId = id)))
       storage.writing { unit =>
-        MongoSearchCorpus.revision(unit, id, receipt.revision, request)
+        MongoPlanting.revision(unit, id, receipt.revision, request, None)
         Sources.advance(unit, id, receipt.revision)
         Sources.publish(unit, id, Some(PublishedGeneration(generation, receipt.revision, runs.headOption.fold(generation)(_.generation), if (kept == 0) 0 else 1)))
         MongoSearchCorpus.pieces(unit, owner, id, generation, kept, all.drop(kept))
@@ -444,6 +444,53 @@ final class MongoSearchTest extends munit.FunSuite {
         assertEquals(intercept[StorageFailure](read(admitted)).failureClass, StorageFailureClass.DeadlineExceeded, name)
         assertEquals(read(ReadBudget.unrestricted), 40, name)
       }
+    }
+  }
+
+  test("the hints of the archive's tag fields offer the tags of what is published beside the heads' own: those whose fold begins with the prefix's, by fold and then by value, the first of the limit, with a tag left out for its size told; unavailable while a publication of the reader's corpus is stale, and the heads' tags alone while indexing is off") {
+    val clock = java.time.Clock.fixed(java.time.Instant.parse("2026-12-08T00:00:00Z"), java.time.ZoneOffset.UTC)
+    def tagged(tags: List[String]): IngestRequest = { val base = Fixtures.snapshot(); base.copy(metadata = base.metadata.copy(tags = tags)) }
+    def hints(storage: MongoStorage): MongoExpressionHints = new MongoExpressionHints(storage, storage.activity(ActivityClaimOrderView.default, clock), clock)
+    val long = "tag-" + "x" * ExpressionHintBounds.literalBytes
+    def planted(storage: MongoStorage): (UUID, UUID) = {
+      val first = published(storage, "a", tagged(List("head-tag", "Shared")), List("one" -> List("made", "Shared", long, ""), "two" -> List("Zed")))
+      val second = published(storage, "a", tagged(List("other")), List("three" -> List("Made-2")))
+      published(storage, "b", tagged(List("theirs")), List("four" -> List("private")))
+      // A head newer than its publication: the head's own tags are the new revision's, the published ones stay.
+      storage.writing { unit => MongoPlanting.revision(unit, second, 2, tagged(List("newer")), None); Sources.advance(unit, second, 2) }
+      (first, second)
+    }
+    started(Fixtures.config(), Limits.production) { storage =>
+      val (_, second) = planted(storage)
+      val store = hints(storage)
+      def read(field: HintField, prefix: String, limit: Int): (List[String], Boolean) = { val found = store.read("a", ExpressionHintTarget.Archive(), Some(field), prefix, limit); (found.values, found.truncated) }
+      assertEquals(read(HintField.Tag, "", 20), (List("head-tag", "made", "Made-2", "newer", "Shared", "Zed"), true), "the empty tag and the long one are left out, and told")
+      assertEquals(read(HintField.Tags, "", 20), read(HintField.Tag, "", 20))
+      assertEquals(read(HintField.Tag, "MA", 20), (List("made", "Made-2"), false))
+      assertEquals(read(HintField.Tag, "tag-", 20), (Nil, true))
+      assertEquals(read(HintField.Tag, "", 2), (List("head-tag", "made"), true))
+      assertEquals(read(HintField.Tag, "z", 1), (List("Zed"), false))
+      assertEquals(store.read("b", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("private", "theirs"))
+      assertEquals(store.read("c", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, Nil)
+      // A stale publication of the reader's corpus: the tag fields are refused, another field and another reader are not.
+      def labelled(current: Boolean, retired: Boolean): Unit = storage.writing { unit =>
+        val document = SearchReads.published.in(unit).get(second.toString).get
+        document.put(SearchPublication.Current, Doc.flag(current)); document.put(SearchPublication.Retired, Doc.flag(retired))
+        SearchReads.published.in(unit).put(document)
+      }
+      labelled(current = false, retired = false)
+      List(HintField.Tag, HintField.Tags).foreach(field => assertEquals(intercept[DomainError](read(field, "", 20)).code, "unavailable"))
+      assertEquals(read(HintField.Project, "", 20), (List("project"), false))
+      assertEquals(store.read("b", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("private", "theirs"))
+      labelled(current = false, retired = true)
+      assertEquals(read(HintField.Tag, "", 20)._1, List("head-tag", "made", "Made-2", "newer", "Shared", "Zed"), "a retired publication is not stale")
+      storage.writing(Users.enable(_, "a", false))
+      assertEquals(intercept[DomainError](read(HintField.Tag, "", 20)).code, "unauthorized")
+      assertEquals(intercept[DomainError](store.read("nobody", ExpressionHintTarget.Archive(), None, "", 20)).code, "unauthorized")
+    }
+    started({ val base = Fixtures.config(); base.copy(indexingPolicy = base.indexingPolicy.copy(defaultEnabled = false)) }, Limits.production) { storage =>
+      planted(storage)
+      assertEquals(hints(storage).read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("head-tag", "newer", "Shared"))
     }
   }
 }

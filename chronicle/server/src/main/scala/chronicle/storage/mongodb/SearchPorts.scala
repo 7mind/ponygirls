@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccessEpochs, ActivityClaimOrderView, Check, DomainError, EmbeddingSpaceDescriptor, ExpressionHintIndex, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords,
+import chronicle.{AccessEpochs, ActivityClaimOrderView, Check, CorpusExpressionHintIndex, DomainError, EmbeddingSpaceDescriptor, ExpressionHintIndex, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords,
   SessionScope, SessionScopePolicy, TagSearchPolicy, TagSearchQuery, TextFold, Wire}
 import chronicle.api.{Chunk, ContentView, Facet, FacetsResult, SearchCountScope, SearchFilter, SearchHit, SearchMode, SearchQuery, SearchResult, SessionInfo}
 import io.circe.Json
@@ -136,13 +136,7 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
   import SearchStatements.{Corpus, Facts, Found, Page}
 
   private def bound(budget: ReadBudget): Option[FiniteDuration] = budget match { case ReadBudget.Unrestricted => None; case _ => Some(limits.search.admittedStatement) }
-  /** A read of indexed content: `work` in one unit, and then the port's last step, the indexing epoch of that unit's
-    * state read again by a second one. */
-  private def indexed[A](work: ReadUnit => A): A = {
-    val (answer, epoch) = reading { unit => val observed = Epochs.indexing(unit); (work(unit), observed) }
-    Check(reading(Epochs.indexing) == epoch, "unavailable", AccessEpochs.indexingChanged)
-    answer
-  }
+  private def indexed[A](work: ReadUnit => A): A = SearchPorts.indexed(this)(work)
   private def space: String = EmbeddingSpaceDescriptor.from(deployment.embedding).id
   private def compatible(profile: String): Boolean = executable.profiles.exists(known => known.profile == profile && known.embedding.id == space)
 
@@ -295,15 +289,22 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     }
   }
 
-  private def later(what: String): Nothing = throw new NotBuilt(what, Some("C5"))
-  /** The hints of an expression over this store, of a deployment that runs the claim order `order`; each read is
-    * judged at `clock`'s instant. */
-  def hints(order: ActivityClaimOrderView, clock: Clock): ExpressionHintIndex = later("ExpressionHintIndex")
+  /** The hints of an expression over this store ([[MongoExpressionHints]]), of a deployment that runs the claim order
+    * `order`; each read is judged at `clock`'s instant. */
+  def hints(order: ActivityClaimOrderView, clock: Clock): ExpressionHintIndex =
+    new CorpusExpressionHintIndex(new MongoExpressionHints(this, new MongoActivity(this, executable, order, clock), clock))
 }
 private[mongodb] object SearchPorts {
   /** The collections of the concern, which a start makes with their indexes ([[Catalogue]]): none. The search index
     * writes nothing and reads the collections of the publications and of content. */
   val collections: Vector[Collection] = Vector.empty
+  /** A read of indexed content: `work` in one unit, and then the port's last step, the indexing epoch of that unit's
+    * state read again by a second one, `unavailable` where it is another. */
+  def indexed[A](storage: StorageUnits)(work: ReadUnit => A): A = {
+    val (answer, epoch) = storage.reading { unit => val observed = Epochs.indexing(unit); (work(unit), observed) }
+    Check(storage.reading(Epochs.indexing) == epoch, "unavailable", AccessEpochs.indexingChanged)
+    answer
+  }
 }
 
 /** The bounds that the reads of the search index and of the expression hints keep ([[Limits.search]]), given to the
