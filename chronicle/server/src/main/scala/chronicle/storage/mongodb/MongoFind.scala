@@ -4,7 +4,6 @@ import chronicle.{Check, DomainError, MessageContextPolicy, ReadBudget}
 import chronicle.api.{ContentView, ContextExcerpt, MessageContextResult, PassageSourceSpan, Span}
 import com.mongodb.client.model.Filters
 import io.circe.Json
-import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import org.bson.{BsonBoolean, BsonValue}
 import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored}
@@ -242,7 +241,7 @@ private[mongodb] object Find {
       held.foreach(part => text.write(texts(part._1)))
       if (text.size != until - from) missing
       val (id, role) = heads(message.position)
-      ContextExcerpt(PassageSourceSpan(id, message.position, from, until), role, new String(text.toByteArray, UTF_8))
+      ContextExcerpt(PassageSourceSpan(id, message.position, from, until), role, Content.decoded(text.toByteArray))
     }
     val (head, last) = (read.head.source, read.last.source)
     val previous = if (head.start > 0 || head.messagePosition > 0) Some(Span(head.messageId, head.start, head.start)) else None

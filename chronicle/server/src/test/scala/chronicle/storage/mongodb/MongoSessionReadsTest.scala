@@ -422,6 +422,26 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     }
   }}
 
+  test("stored octets that are no UTF-8, which no writer of this storage stores, are the store's fault where a text is read, never a replacement character: a page of messages, a claim's read and the context of a message fail as a stored row that this storage does not write, and the message beside it reads as it did") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val id = storage.ingest("a", request(List("h\u00e9llo", "second"))).sessionId
+    val extent = revisionOf(storage, id, 1).extent
+    // The piece of the first text with the second byte of its two-byte letter replaced: a byte that begins a scalar of
+    // two bytes, and no byte that continues it.
+    val key = Pieces.key(extent.epoch, 0, 0)
+    val piece = fixture.db.rows("ch_message_pieces").find(_.getString("_id").getValue == key).getOrElse(fail("the piece of the first text"))
+    assertEquals(piece.getString("octets").getValue, "h\u00c3\u00a9llo")
+    piece.put("octets", Doc.text("h\u00c3Xllo"))
+    storage.writing(_.in("ch_message_pieces").put(piece))
+    val fault = (Some(StorageFailureClass.Fault), Some("stored-row"))
+    def claimed: ProblemPassages.SourceMessages = Content.claimed(storage, extent).reader(MessageFetch(1L << 30, new LargeDecodes { def apply[A](decode: => A): A = decode }))
+    assertEquals(failure(storage.messages("a", id, 0, 10, None)), fault, "a page of messages")
+    assertEquals(failure(storage.readMessageContext("a", id, view(1), Span("m0", 0, 6), 0, 0)), fault, "the context of a message")
+    assertEquals(failure(claimed.read(0)), fault, "a claim's read")
+    assertEquals(storage.messages("a", id, 1, 10, None).messages.map(_.text), List("second"))
+    assertEquals(storage.readMessageContext("a", id, view(1), Span("m1", 0, 6), 0, 0).excerpts.map(_.text), List("second"))
+  }}
+
   test("a read of a view with a generation bounds the read of the generation as its other statements: every statement of an admitted read of a session, and of Find and of the context of a message whatever their budget, travels with the admitted bound when the view is indexed") { MongoFixture { fixture =>
     val storage = started(fixture)
     val id = storage.ingest("a", request(List("first source text", "second source text", "third source text"))).sessionId

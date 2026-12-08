@@ -5,6 +5,8 @@ import chronicle.{ArchiveProjection, Check, ClaimedMessages, DomainError, Indexi
 import chronicle.api.{IngestRequest, Message}
 import com.mongodb.client.model.Filters
 import io.circe.Json
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, CodingErrorAction}
 import java.nio.charset.StandardCharsets.{ISO_8859_1, UTF_8}
 import java.security.MessageDigest
 import java.time.Instant
@@ -235,7 +237,8 @@ private[mongodb] object Content {
   /** The stored messages `messages`, consecutive positions that [[sizes]] gave, in their order: of each its head's
     * rest and the bytes of its text from its pieces. Two statements, each over a range of keys; the pieces answer
     * their octets and not their folds. `projection` when the store does not hold exactly these heads, or the pieces
-    * of a message do not hold exactly the bytes that its head states. */
+    * of a message do not hold exactly the bytes that its head states; `stored-row` when those bytes are no UTF-8
+    * ([[decoded]]). */
   def values(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], within: Option[FiniteDuration]): Vector[Message] = if (messages.isEmpty) Vector.empty else {
     val (from, until) = (messages.head.position, messages.last.position + 1)
     require(messages.map(_.position) == (from until until).toVector && until <= extent.messages, "the messages of one fetch are consecutive positions of the revision")
@@ -256,9 +259,15 @@ private[mongodb] object Content {
     }
     messages.lazyZip(rests).lazyZip(texts).map { (message, rest, text) =>
       if (text.size.toLong != message.size) missing
-      stored(rest._2).copy(text = new String(text.toByteArray, UTF_8))
+      stored(rest._2).copy(text = decoded(text.toByteArray))
     }
   }
+  /** The text whose UTF-8 form the stored octets `bytes` are: a whole text, or the part of one between two points at
+    * which it may be cut. Octets that are no UTF-8, which no writer of this storage stores, are the store's
+    * `stored-row`: a read answers no replacement character for them. */
+  def decoded(bytes: Array[Byte]): String =
+    try UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString
+    catch { case _: CharacterCodingException => ContentRows.broken(Pieces.collection, "octets") }
   /** The largest code point of a stored octet. */
   private val Octet = '\u00ff'
   /** The bytes that the field `field` of a piece's document holds as octets: the field `octets`, or a part of it
