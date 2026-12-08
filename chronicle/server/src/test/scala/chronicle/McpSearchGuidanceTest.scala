@@ -115,7 +115,7 @@ class McpSearchGuidanceTest extends munit.FunSuite {
   test("Blackbox-GoodCommunication: MCP discovery tells by which passages a session is ranked when a query matches more passages than a search ranks") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
     val listed=rpc(f,"tools/list",Json.obj()).hcursor.get[List[Json]]("tools").toOption.get
     val description=listed.find(_.hcursor.get[String]("name").contains("search_sessions")).get.hcursor.get[String]("description").toOption.get
-    includes(description,"A lexical query that matches more than 200000 passages still finds and counts every matching session but ranks each session by its first 8 matching passages; hybrid's lexical leg then takes its candidates among each session's first 8 matching passages: add a word to rank by all.")
+    includes(description,"A lexical query that matches more than 200000 passages still finds and counts every matching session but ranks each session by its first 8 matching passages: add a word to rank by all. Hybrid adds passages found by the query's words alone only while at most 10000 passages match them among those the search is confined to (your filters and scope); above that the words only raise matching passages among the nearest by meaning: add a word, a filter or a scope.")
     // What holds of lexical mode alone is not said of hybrid, whose count is its candidate window's.
     assert(!description.contains("hybrid's lexical leg, that matches"),description)
   }}
