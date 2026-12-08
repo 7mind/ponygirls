@@ -443,10 +443,13 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       for(bound <- List(3,4)) {
         val above=bounded(bound).search("a",copper,Some(east))
         assertEquals((above.total,above.hits.map(_.session.id).toSet,above.countScope,above.rankingLimit),(meant.total,window,SearchCountScope.CandidateWindow,Some(2*SearchPolicy.candidatesPerLeg)),s"a bound of $bound")
-        // The one piece of the window that holds the word is first in both ranks; no other hit has a lexical credit.
+        // The one piece of the window that holds the word is the first by its words and stands where its distance
+        // puts it among the reader's pieces; no other hit has a lexical credit.
         val k=SearchPolicy.reciprocalRankConstant
         assertEquals(above.hits.filter(_.score>1.0/(k+1)+1e-12).map(_.session.id),List(f.near),s"a bound of $bound")
-        assert(math.abs(above.hits.head.score-2.0/(k+1))<1e-12,s"a bound of $bound: ${above.hits.head.score}")
+        val every=pieces(s,"a",none,"copper")
+        val place=1+every.count(_.distance<every.find(_.session==f.near).get.distance)
+        assert(place<=10 && math.abs(above.hits.head.score-(1.0/(k+1)+1.0/(k+place)))<1e-12,s"a bound of $bound: ${above.hits.head.score}, the piece is the ${place}th nearest")
         assertNothingHidden(above,f.hidden,f.hiddenPieces,s"a bound of $bound")
       }
       for(bound <- List(5,SearchPolicy.hybridPieces)) {
@@ -546,7 +549,10 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         val steady=shown(s.search.search("a",q,Some(east)))
         assert(Set(f.rare,f.sharedRare).subsetOf(steady._2.map(_._1).toSet),s"$mode: the sessions of the project")
         var late=Option.empty[UUID]
-        val acting=new ActingOnce(_.endsWith("LIMIT ?) visible"),() => late=Some(publish(s,"a",s"late $mode","rare",List(s"needle thread late $mode"),if(mode==SearchMode.Semantic) 0.003 else 0.002,0.0)._1))
+        // The piece that is published meanwhile is the nearest of all and holds the word more often than any other:
+        // the first by both ranks, so the first hit of the next search in either mode.
+        val (held,nearer)=if(mode==SearchMode.Semantic) ("needle needle thread late",0.003) else ("needle needle needle thread late",0.002)
+        val acting=new ActingOnce(_.endsWith("LIMIT ?) visible"),() => late=Some(publish(s,"a",s"late $mode","rare",List(held),nearer,0.0)._1))
         val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),acting)
         try {
           val result=new PostgresSearch(db,new PostgresArchive(db,s.config),s.config).search("a",q,Some(east))
@@ -585,10 +591,11 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertPage(shown(result),model(admitted,q,bound),clue)
         assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
       }
-      // The bound decides on this fixture: four pieces of the last session of `rare`, outside the window, hold `quad`.
+      // The bound decides on this fixture: four pieces of one session of `rare`, outside the window, hold `quad`.
       val quad=pieces(s,"a",project("rare"),"quad")
-      def last(bound: Int): Boolean = model(quad,asked("quad",SearchMode.Hybrid),bound)._2.map(_._1).contains(f.rare.last)
-      assertEquals((quad.count(_.holds),last(SearchPolicy.hybridPieces),last(3)),(4,true,false))
+      val worded=quad.filter(_.holds).map(_.session).distinct
+      def found(bound: Int): Boolean = model(quad,asked("quad",SearchMode.Hybrid),bound)._2.map(_._1).exists(worded.contains)
+      assertEquals((quad.count(_.holds),worded.size,found(SearchPolicy.hybridPieces),found(3)),(4,1,true,false))
       // More than the exact bound: the walk, which the statement of before makes too.
       val smaller=budget.copy(exactScanChunks=5000)
       for(q <- List(asked("",SearchMode.Semantic,project("rare")),asked("trio",SearchMode.Hybrid,project("rare")),asked("needle -half",SearchMode.Hybrid,project("rare")))) {
@@ -606,7 +613,8 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val meant=d.product.search("a",asked("",SearchMode.Semantic),Some(east))
       val window=meant.hits.map(_.session.id).toSet
       assertEquals(shown(meant),before(s,"a",asked("",SearchMode.Semantic)))
-      assert(!window(f.rare.last),"the fixture: the last session of rare is outside the window")
+      val worded=pieces(s,"a",project("rare"),"trio").filter(_.holds).map(_.session).distinct match { case List(one) => one; case other => fail(s"the fixture: ${other.size} sessions hold the words") }
+      assert(!window(worded),"the fixture: the session of the rare words is outside the window")
       // Under the bound: 2,880, 3, 4, 2 and 2 of the reader's 28,800 pieces match.
       for(text <- List("tenth","trio","quad","\"amber lantern\"","-needle")) {
         val q=asked(text,SearchMode.Hybrid)
@@ -614,7 +622,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(sequence(s,d.product,ranking,budget,"a",q,None,sent),List("lock","Index"),text)
         assertEquals(shown(result),before(s,"a",q),text)
         assertNothingHidden(result,hiddenSessions,hiddenRows,text)
-        if(text!="tenth") assert(result.hits.exists(_.session.id==f.rare.last),s"`$text`: the session that only the words find")
+        if(text!="tenth") assert(result.hits.exists(_.session.id==worded),s"`$text`: the session that only the words find")
       }
       // Above it: 28,798, 14,400 and 28,797 match.
       for(text <- List("needle","half","-trio")) {
