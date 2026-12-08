@@ -151,9 +151,15 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
   private def abort(session: ClientSession): Unit =
     try if (session.hasActiveTransaction) session.abortTransaction() catch { case NonFatal(_) => () }
 
-  /** The commit. The driver asks once more by itself after a failure that leaves the outcome open; the store goes on
-    * asking, the same commit and never a new one, until the server says what became of it or [[MongoLimits.commit]]
-    * has passed: then the unit's outcome is unknown. */
+  /** The commit. [[MongoLimits.commit]] is the server's bound of it (the transaction's `maxCommitTimeMS`): the server
+    * ends a commit that runs longer, which leaves the outcome open. The client waits for the answer as long as for
+    * any statement's (`statement` and `answerMargin`), and an answer that arrives says the outcome: no wait is cut at
+    * the commit's bound, and a commit that the server confirms after it is committed. After a failure that the driver
+    * marks as leaving the outcome open the driver asks once more by itself; the store goes on asking, the same commit
+    * and never a new one, until an answer says what became of it or [[MongoLimits.commit]] has passed since the
+    * commit began: such a failure then fails the unit `outcome-unknown`, not before that bound and later than it by
+    * what the wait for the last answer took. Any other failure of the commit is told at once
+    * ([[MongoFailure.classify]]). */
   private def commit(session: ClientSession, open: OpenUnit): Unit = {
     val deadline = System.nanoTime() + limits.commit.toNanos
     def asked(): Unit = try session.commitTransaction() catch {

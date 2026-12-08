@@ -58,8 +58,11 @@ object MongoEndpoint {
   * @param unit how long a unit of work lasts at the most, from its opening to the start of its commit: a statement of
   *   an older unit is not sent, and the unit fails `unit-too-long`. It must be shorter than the deployment's
   *   `transactionLifetimeLimitSeconds` (60 by default), at which the server ends a transaction by itself
-  * @param commit how long a commit may take on the server, and for how long the store asks again about a commit
-  *   whose outcome it was not told, before the unit fails `outcome-unknown`
+  * @param commit how long the server lets a commit run before it ends it (the transaction's `maxCommitTimeMS`), and
+  *   for how long, from the commit's start, the store asks again about a commit whose outcome an answer left open: an
+  *   outcome that is open after that time fails the unit `outcome-unknown`. It is no bound of the client's wait for an
+  *   answer, which is `statement` and `answerMargin` each time the commit is asked: an answer that arrives says the
+  *   outcome, however long after this bound it arrives
   * @param writers the queue of writing units: its `maxActive` is 1 (one unit at a time per process), `maxQueued` units
   *   wait in arrival order, and one that waited `queueTimeout` fails `admission-timeout`
   * @param readers how many reading units and direct calls run at once, and how many wait */
@@ -75,7 +78,7 @@ final case class MongoLimits(connect: FiniteDuration, selection: FiniteDuration,
 }
 object MongoLimits {
   /** The production bounds: 5 s to connect and to find the primary, 20 s a statement on the server and 25 s on the
-    * client, 45 s a unit (under the server's 60 s for a transaction), 10 s a commit, 64 waiting writers, 8 readers at
+    * client, 45 s a unit (under the server's 60 s for a transaction), 10 s a commit on the server, 64 waiting writers, 8 readers at
     * once, and what the stores of a unit may declare to write in it ([[WriteUnit.admit]]): [[MongoStore.UnitDocuments]]
     * documents and [[MongoStore.UnitIndexEntries]] index entries. */
   val production: MongoLimits = MongoLimits(5.seconds, 5.seconds, 20.seconds, 5.seconds, 45.seconds, 10.seconds, AdmissionConfig(1, 64, 30.seconds), AdmissionConfig(8, 64, 30.seconds),

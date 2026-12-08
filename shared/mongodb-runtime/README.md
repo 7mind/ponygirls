@@ -10,8 +10,8 @@ was measured.
   when a store is opened. A replica set is required, one member is enough: MongoDB has multi-document transactions
   on replica sets only.
 - `MongoLimits`: the bounds of a store, all required; `MongoLimits.production` is 5 s to connect and to find the
-  primary, 20 s a statement on the server and 25 s on the client, 45 s a unit, 10 s a commit, 64 waiting writers and
-  8 readers at once.
+  primary, 20 s a statement on the server and 25 s on the client, 45 s a unit, 10 s a commit on the server, 64 waiting
+  writers and 8 readers at once.
 - `MongoStore.open(endpoint, limits, application)` (or `resource`): one for a process and a database.
   - `read(work: ReadUnit => A): A`: a unit that only reads. Everything it reads is of one state, whatever commits
     meanwhile; it waits for no unit that writes.
@@ -77,11 +77,20 @@ the server ends the transaction.
 
 `MongoFailure.classify` has the table. In short: a document beyond 16 MiB or a transaction beyond what the server's
 cache takes is `unit-too-large`; a statement the server ended at its time bound, and a unit older than
-`MongoLimits.unit`, is `unit-too-long`; another writer is `conflict-with-writer`; a commit whose outcome the server
-did not tell within `MongoLimits.commit` is `outcome-unknown`; a deployment that is away is `store-unavailable`
+`MongoLimits.unit`, is `unit-too-long`; another writer is `conflict-with-writer`; a commit whose outcome no answer
+told is `outcome-unknown` (below); a deployment that is away is `store-unavailable`
 (`MongoFailure`); a database that no `prepare` laid out is `store-layout`, and so is a collection that `ensure` finds
 with a collation of its own; the queue's refusals are the runtime's (`admission-full`, `admission-timeout`,
 `runtime-closed`).
+
+`MongoLimits.commit` bounds the commit on the server, not the caller's wait. The server ends a commit that runs longer
+(the transaction's `maxCommitTimeMS`), which leaves its outcome open. The client waits for each answer as long as for
+a statement's (`statement` and `answerMargin`, 25 s in production), and an answer that arrives says the outcome,
+however long after the commit's bound: a commit that the server confirms late is committed, not `outcome-unknown`.
+Where a failure leaves the outcome open (the driver's label `UnknownTransactionCommitResult`), the store asks again,
+the same commit, until an answer tells the outcome or the bound has passed since the commit began. The unit fails
+`outcome-unknown` with the failure that leaves the outcome open then: not at the bound, but when the answer that was
+awaited at the bound has failed.
 
 ## What a unit can hold
 
