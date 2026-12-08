@@ -659,6 +659,60 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     }
   )
 
+  private final case class Paged(pairs: List[(UUID,UUID)],level: List[UUID],rest: List[UUID]) {
+    val ofC: List[UUID] = pairs.flatMap((nearer,worded) => List(nearer,worded))++level++rest
+  }
+  private val pagePairs=6
+  private val pageLevel=6
+  /** The pages: 22 sessions of owner `c`, one piece each, so that a page of fewer sessions is full and its edge
+    * falls between equal scores, in each mode.
+    *
+    *  - `pairs`, nearest the query, each piece at a distance of its own: the nearer session of a pair holds
+    *    `pageword` once less than the other, and a pair holds it more often than the next one. So the nearer is one
+    *    place ahead by the vector and one behind by the words, and the two fused scores of a pair are one number.
+    *  - `level`, farther: six sessions at one vector, without the word: by meaning their scores are one number.
+    *  - `rest`: four more, farther still. */
+  private def paged(s: PostgresStore): Paged = {
+    def words(count: Int): String = List.fill(count)("pageword").mkString(" ")
+    val pairs=List.tabulate(pagePairs) { pair =>
+      val (nearer,_)=publish(s,"c",s"pair $pair nearer","main",List(s"${words(2*(pagePairs-pair)-1)} nearer $pair"),0.1+0.02*(2*pair),0.0)
+      val (worded,_)=publish(s,"c",s"pair $pair worded","main",List(s"${words(2*(pagePairs-pair))} worded $pair"),0.1+0.02*(2*pair+1),0.0)
+      (nearer,worded)
+    }
+    val level=List.tabulate(pageLevel)(n => publish(s,"c",s"level $n","main",List(s"plain level $n"),0.5,0.0)._1)
+    val rest=List.tabulate(4)(n => publish(s,"c",s"rest $n","main",List(s"plain rest $n"),0.7+0.05*n,0.0)._1)
+    s.db.transaction { c => Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE") }
+    Paged(pairs,level,rest)
+  }
+
+  cases("the pages",paged)(
+    "specified: ruling 6, 2a: a full page: of 22 sessions found, the pages of 1, of 5 and of 7 sessions at every offset are the model's and are the slices of the whole answer, in semantic and in hybrid mode, where the two scores at an edge of a page are equal: six sessions at one vector, and six pairs of sessions whose places by the words and by the vector are exchanged" -> { (s,f) => door(s) { d =>
+      val admitted=pieces(s,"c",none,"pageword")
+      assertEquals((admitted.size,admitted.map(_.session).toSet,admitted.count(_.holds)),(f.ofC.size,f.ofC.toSet,2*pagePairs))
+      // The places after which two neighbours of the whole answer have one score: a place k is the edge of a page
+      // where the hits before it number a multiple of the page's size.
+      val tied=Map(SearchMode.Semantic -> (2*pagePairs+1 until 2*pagePairs+pageLevel).toList,SearchMode.Hybrid -> List.tabulate(pagePairs)(pair => 2*pair+1))
+      for((mode,text) <- List(SearchMode.Semantic -> "",SearchMode.Hybrid -> "pageword")) {
+        val whole=d.product.search("c",asked(text,mode),Some(east))
+        val scores=whole.hits.map(_.score)
+        assertEquals((whole.total,whole.hits.size),(f.ofC.size,f.ofC.size),mode.toString)
+        assertPage(shown(whole),model(admitted,asked(text,mode),SearchPolicy.hybridPieces),mode.toString)
+        assertEquals((1 until scores.size).filter(place => scores(place-1)==scores(place)).toList,tied(mode),s"$mode: the neighbours of one score")
+        for(limit <- List(1,5,7)) {
+          assert((limit until whole.total by limit).exists(tied(mode).contains),s"$mode, pages of $limit: no edge between equal scores")
+          for(offset <- 0 until whole.total by limit) {
+            val q=asked(text,mode).copy(limit=limit,offset=offset)
+            val clue=s"$mode, a page of $limit at $offset"
+            val result=d.product.search("c",q,Some(east))
+            assertEquals((result.total,result.hits.size),(whole.total,math.min(limit,whole.total-offset)),clue)
+            assertPage(shown(result),model(admitted,q,SearchPolicy.hybridPieces),clue)
+            assertEquals(shown(result)._2,shown(whole)._2.slice(offset,offset+limit),clue)
+          }
+        }
+      }
+    }}
+  )
+
   private val archive=new PieceArchive(form)
   /** The rows of the archive that no reader is admitted to: the pieces of the owner the reader may not read, and
     * the rows of a staged and of a retired generation, of a session without a published one and of a tombstone. */
