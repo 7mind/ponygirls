@@ -371,6 +371,35 @@ final class MongoLedgerTest extends MongoCheckpointCases {
     assertEquals((storage.checkpoint(claim, key), keys(fixture, Windows.collection)), (Some(value("decision")), Vector.empty))
   }}
 
+  test("a claim whose attempt this storage did not hand out is taken by no operation of the ledger or of accepted work: each refuses it internal, while its job is Running under its fence and once the job has ended, and writes nothing; the same claim with the attempt that the take handed out is served") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val held = claimed(storage)
+    val key = decision(held.claim, 0)
+    keep(storage, held.claim, key, partial(Vector(2), UUID.randomUUID()))
+    storage.checkpoint(held.claim, part(held.claim, 0, 0), value("vectors"))
+    val foreign = held.claim.copy(attempt = ClaimAttempt.unclaimed())
+    val refused = DomainError("internal", "the claim's attempt was not handed out by this archive")
+    val operations = List[(String, Claim => Any)](
+      "reserveAnnotation" -> (storage.reserveAnnotation(_, key)), "reserveAnnotation, a prefix" -> (storage.reserveAnnotation(_, key, true)),
+      "rejectAnnotation" -> (storage.rejectAnnotation(_, key, 1, reason)), "rejectAnnotation, a prefix" -> (storage.rejectAnnotation(_, key, 1, reason, true)),
+      "loadPartial" -> (storage.loadPartial(_, key)), "discardPartial" -> (storage.discardPartial(_, key)),
+      "continueAnnotation" -> (storage.continueAnnotation(_, key, 1, partial(Vector(2, 5), UUID.randomUUID()))), "acceptAnnotation" -> (storage.acceptAnnotation(_, key, 1, 1, value("decision"))),
+      "checkpoint, read" -> (claim => storage.checkpoint(claim, part(claim, 0, 0))), "checkpoint" -> (claim => storage.checkpoint(claim, part(claim, 0, 1), value("vectors"))),
+      "windowWork" -> (storage.windowWork(_, key)), "windowDecision" -> (storage.windowDecision(_, key, false)), "publishedContent" -> (storage.publishedContent(_)),
+      "discardCheckpoints" -> (storage.discardCheckpoints(_, IndexingStage.Embedding, 0)), "discardCheckpoints, no stage of accepted work" -> (storage.discardCheckpoints(_, IndexingStage.Publication, 0)))
+    def all(): Unit = {
+      val before = (kept(fixture), head(storage))
+      operations.foreach((name, operation) => assertEquals(refusal(operation(foreign)), refused, name))
+      assertEquals((kept(fixture), head(storage)), before)
+    }
+    all()
+    assert(storage.loadPartial(held.claim, key).isInstanceOf[PartialLoad.Found])
+    assertEquals(storage.checkpoint(held.claim, part(held.claim, 0, 0)), Some(value("vectors")))
+    storage.writing(storage.supersede(_, List(held.job)))
+    all()
+    assertEquals(refusal(storage.loadPartial(held.claim, key)), stale)
+  }}
+
   test("what a unit of the ledger writes is admitted under the bounds of a unit before its first write: a kept answer whose documents are more than a unit holds is refused unit-too-large and nothing of it exists; within the bounds it is kept") { MongoFixture { fixture =>
     val checkpoints = CheckpointLimits(chunkChars = 16, valueChunks = 64, windowParts = 10, candidates = 10, superseded = 4096)
     val storage = started(fixture, bounded(checkpoints))
