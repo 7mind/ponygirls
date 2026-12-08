@@ -220,8 +220,6 @@ private[mongodb] object JobDocs {
     * else it writes ([[UnitBounds.admit]]) and then runs them. */
   def superseding(unit: ReadUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): JobWrites = if (jobs.isEmpty) JobWrites.none else
     JobWrites(jobs.size.toLong, jobs.size.toLong * collection.entries, writing => jobs.foreach(job => put(writing, job.superseded))).and(CheckpointPorts.superseding(unit, jobs.map(_.id), bounds))
-  /** [[superseding]] under production's bounds, for the callers that do not yet pass their storage's. */
-  def superseding(unit: ReadUnit, jobs: Seq[StoredJob]): JobWrites = superseding(unit, jobs, CheckpointLimits.production)
   /** Ends `jobs` superseded ([[superseding]]) in a unit that is bounded otherwise: the few unfinished jobs of one
     * source, or the job of one claim. */
   def superseded(unit: WriteUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): Unit = superseding(unit, jobs, bounds).write(unit)
