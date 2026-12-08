@@ -209,7 +209,7 @@ private[mongodb] trait MongoPublicationFixtures extends MongoJobFixtures { self:
     val spans = passages.map(passage => paged { offset => val result = storage.passageSpans(reader, source, passage.id, offset, page, Some(view)); (result.spans, result.total) })
     val chunks = paged { offset =>
       storage.reading { unit =>
-        val (_, total, fetch) = PublicationPorts.chunkPage(unit, PublicationPorts.forView(unit, source, view.generationId.getOrElse(fail("a view without a generation has no chunks")), view.revision), offset, page, None)
+        val (_, total, fetch) = PublicationPorts.chunkPage(unit, PublicationPorts.forView(unit, source, view.generationId.getOrElse(fail("a view without a generation has no chunks")), view.revision, None), offset, page, None)
         (fetch(), total.toLong)
       }
     }

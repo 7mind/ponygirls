@@ -56,7 +56,7 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     seam.outside { case (Units.PublishSwitch, 0) =>
       val staged = stagedOf(storage, claim).getOrElse(fail("nothing is staged before the switch"))
       val pin = ContentView(1, Some(staged.generation))
-      before = Some((publishedOf(storage, made.session), code(storage.passages("a", made.session, 0, 10, Some(pin))), code(storage.reading(PublicationPorts.forView(_, made.session, staged.generation, 1))),
+      before = Some((publishedOf(storage, made.session), code(storage.passages("a", made.session, 0, 10, Some(pin))), code(storage.reading(PublicationPorts.forView(_, made.session, staged.generation, 1, None))),
         selected(fixture, storage).size))
     }
     assert(storage.publishProblems(claim, written))
