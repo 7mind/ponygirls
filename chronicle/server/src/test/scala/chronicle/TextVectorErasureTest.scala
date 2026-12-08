@@ -167,8 +167,25 @@ final class TextVectorErasureTest extends munit.FunSuite {
     assertEquals((keys(f,space,"a"),keys(f,space,"b"),queue(f).map(_._2).distinct),(Set.empty[String],findings(0 until 5),List("b")))
     // b publishes two of the texts again before its unit: they stay, by b's first vector of them.
     val again=published(f,"b",3 until 5)
-    assertEquals(unit(f.db,space,"b",2,5.seconds),TextVectorErasure.Taken(2,2,0),"a unit takes the queue's first rows of its owner, in the order of their ids, and no more than its bound")
-    assertEquals(unit(f.db,space,"b",1000,5.seconds),TextVectorErasure.Taken(3,1,2))
+    val kept=findings(3 until 5)
+    // b's five queue rows, in the order of their ids. Which text has which id is the order in which the purge's one
+    // statement deleted the session's chunks, and that is its plan's: the order of the heap by one plan, of the chunks'
+    // ids by another (ch_chunks_generation_identity). Nothing promises it; SV.R19 promises the order of the ids, so
+    // the case reads them and holds the units to them.
+    val waiting=queue(f)
+    assertEquals((waiting.map(_._2).distinct,waiting.size,waiting.map(_._3).toSet),(List("b"),5,findings(0 until 5)))
+    /** What a unit of b that takes the queue rows `rows` answers: a key's vector is erased, or kept because a reference names it. */
+    def taking(rows: List[(String,String,String)]): TextVectorErasure.Taken = TextVectorErasure.Taken(rows.size,rows.count(row => !kept(row._3)),rows.count(row => kept(row._3)))
+    val (lowest,rest)=waiting.splitAt(2)
+    val bounded=unit(f.db,space,"b",2,5.seconds)
+    assertEquals(bounded,taking(lowest),"a unit takes the queue's first rows of its owner, in the order of their ids, and no more than its bound")
+    assertEquals((queue(f),keys(f,space,"b")),(rest,findings(0 until 5)--lowest.map(_._3).filterNot(kept)),"the rows of the two lowest ids are off the queue and no other; of their vectors those without a reference are gone, and no other")
+    val last=unit(f.db,space,"b",1000,5.seconds)
+    assertEquals(last,taking(rest))
+    // The two units together, whichever rows the first took: all five rows, the three vectors without a reference
+    // erased, the two of the texts published again kept.
+    val both=List(bounded,last).collect { case TextVectorErasure.Taken(queued,erased,referred) => (queued,erased,referred) }
+    assertEquals((both.map(_._1).sum,both.map(_._2).sum,both.map(_._3).sum),(5,3,2))
     assertEquals((keys(f,space,"b"),queue(f),search(f,"b",4)),(findings(3 until 5),Nil,List(again -> 1.0)))
     // 2,500 queued keys of one owner and a pass whose units take 1,000: three units, the last of 500; one line.
     // The vectors that the case plants, here and below, are [1,0,0]: a unit vector that a 2-byte float holds, which
