@@ -26,13 +26,16 @@ object CandidateSql {
   }
   /** Input candidates: id, entity key, document (tsvector), embedding (the stored vector, of the type `stored`) and the
     * `tieBreak` columns, which order exactly equal scores (ascending, NULLs last; the last one unique). The distance
-    * is between a candidate's stored vector and the query's vector, the statement's parameter cast to `stored`. */
+    * is between a candidate's stored vector and the query's vector, the statement's parameter cast to `stored`.
+    * `lexical`: a column of the candidates of the type `tsquery` that holds the word query; none: the typed text,
+    * bound twice before the query's vector. */
   def rerankCtes(mode: RetrievalMode,entityColumn: String,stored: String,tieBreak: List[String]=List("id"),lexical: Option[String]=None): String = {
     val entity=column(entityColumn)
     RetrievalChecks(tieBreak.nonEmpty,"config","invalid ranking tie-break")
     val ties=tieBreak.map(column).mkString(",")
-    val lexical="CASE WHEN document @@ websearch_to_tsquery('english',?) THEN ts_rank_cd(document,websearch_to_tsquery('english',?)) ELSE 0 END"
-    s"ranked AS(SELECT *,$lexical AS lex,embedding <=> ?::${vectorType(stored)} AS distance FROM candidates),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,$ties) AS lr,row_number() OVER(ORDER BY distance,$ties) AS vr FROM ranked),scored AS(SELECT *,${score(mode)} AS score FROM ranked2),sessions AS(SELECT DISTINCT ON($entity) * FROM scored ORDER BY $entity,score DESC,$ties)"
+    val query=lexical.fold("websearch_to_tsquery('english',?)")(column)
+    val credit=s"CASE WHEN document @@ $query THEN ts_rank_cd(document,$query) ELSE 0 END"
+    s"ranked AS(SELECT *,$credit AS lex,embedding <=> ?::${vectorType(stored)} AS distance FROM candidates),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,$ties) AS lr,row_number() OVER(ORDER BY distance,$ties) AS vr FROM ranked),scored AS(SELECT *,${score(mode)} AS score FROM ranked2),sessions AS(SELECT DISTINCT ON($entity) * FROM scored ORDER BY $entity,score DESC,$ties)"
   }
   val configureStatements: List[String] = List(
     "SET LOCAL hnsw.iterative_scan = strict_order",
