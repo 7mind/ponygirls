@@ -19,9 +19,9 @@ trait MongoContentHooks {
     storage.messages(reader, id, offset, limit, Some(view), ReadBudget.unrestricted, pageBytes)
 }
 object MongoContentHooks {
-  /** The parts of the archive that this concern has built (`MongoAdapter.parts`): content. Unit C1 states here
-    * `StorePart.Find` and `StorePart.Context` too, each once the storage has it. */
-  val parts: Set[StorePart] = Set(StorePart.Content)
+  /** The parts of the archive that this concern has built (`MongoAdapter.parts`): content, Find within a session
+    * and the context of a message. */
+  val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Find, StorePart.Context)
   /** The positions of one read of a revision's messages. */
   private val Page = 1000
   /** The revision `stored` as the request that it was: its envelope, its messages by the storage's own reads of

@@ -258,9 +258,10 @@ private[mongodb] object Content {
   }
   /** The largest code point of a stored octet. */
   private val Octet = '\u00ff'
-  /** The bytes that the field `octets` of a piece's document holds. */
-  def octets(piece: Stored): Array[Byte] = {
-    val held = piece.text("octets")
+  /** The bytes that the field `field` of a piece's document holds as octets: the field `octets`, or a part of it
+    * that a statement answered under another name. */
+  def octets(piece: Stored, field: String = "octets"): Array[Byte] = {
+    val held = piece.text(field)
     if (held.exists(_ > Octet)) ContentRows.broken(Pieces.collection, "octets")
     held.getBytes(ISO_8859_1)
   }
