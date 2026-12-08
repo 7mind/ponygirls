@@ -147,7 +147,7 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * space than the claim's the read is refused, [[NotBuilt]]: this storage does not have the rule of that state,
     * and the answer of the state with one space would be a wrong answer there. A unit that refuses has written
     * nothing. The candidates are read for a key with a content hash alone, and the published lineage is asked only
-    * between candidates of several runs. */
+    * between several candidates. */
   private def finding(unit: ReadUnit, claim: Claim, key: CheckpointKey, decision: Boolean): (StoredJob, Either[Option[WindowWork], StoredCheckpoint]) = {
     val claimed = standing(unit, claim)
     val job = authorized(claimed, prefix = false)
@@ -317,12 +317,13 @@ private[mongodb] object CheckpointPorts {
     registered.find(_.profile == profile).exists(own => registered.exists(other => identifies(own, other) && other.space != own.space))
   /** Which of the candidates of a reuse the published lineage of `source` accepted (`IndexCheckpoints.windowWork`):
     * one that the run of a version of the lineage accepted, of the versions up to the published one, or one that
-    * the run of the lineage's root took by reference. It is asked only where the source has published and the
-    * candidates are of more than one run, between which alone the lineage decides: then one statement reads the
+    * the run of the lineage's root took by reference: the candidate at the coordinates that a reference of the
+    * root's run names. It is asked only where the source has published and there is more than one candidate, also
+    * where all are of one run, of whose decisions the root may have taken one: then one statement reads the
     * lineage's versions with their runs, and one the root run's references of the stage that name a candidate, a
     * range of that run's work. */
   def lineage(unit: ReadUnit, source: Option[StoredSource], stage: IndexingStage)(candidates: Vector[StoredCheckpoint]): StoredCheckpoint => Boolean =
-    source.flatMap(_.published).filter(_ => candidates.map(_.at.run).distinct.size > 1) match {
+    source.flatMap(_.published).filter(_ => candidates.size > 1) match {
       case None => _ => false
       case Some(published) =>
         val versions = Generations.versions(unit, published.lineage, published.version)
