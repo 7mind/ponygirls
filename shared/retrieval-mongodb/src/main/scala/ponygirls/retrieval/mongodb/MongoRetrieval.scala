@@ -1,0 +1,255 @@
+package ponygirls.retrieval.mongodb
+
+import cats.effect.IO
+import java.time.Instant
+import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, ReadUnit, Stored, WriteUnit}
+import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import ponygirls.runtime.RuntimeFailure
+import ponygirls.storage.StorageFailure
+import scala.concurrent.duration.*
+
+/** Where an account-controlled index finds the accounts' indexing preferences: documents of a collection of the
+  * same store, which the service's account adapter writes in units of that store. What `PreferenceRows` is to the
+  * ClickHouse index. This type is all the index knows of the account adapter: the service that wires both gives it.
+  *
+  * '''The documents.''' At most one for an account: the document of the account `owner` has the `_id`
+  * `prefix + key(owner)`. Its fields: `choice`, the account's own choice, a boolean or null; `override`, an
+  * administrator's, a boolean or null, which is before the account's own; `epoch`, a 64-bit integer, 0 or more, that
+  * grows at each change of what the account effectively allows and never falls (the account library's
+  * `IndexingPreference(choice, overrideChoice, epoch)`, field for field). '''A missing document''', and one whose
+  * `choice` and `override` are both null, is an account that has made no choice: the service's default
+  * (`defaultEnabled`) decides for it; a missing document's epoch is 0. The fence of a claim is the sum of its
+  * source's owners' epochs.
+  *
+  * '''How they are read.''' In the unit of work that asks, never outside one, and at each call: a preference
+  * committed before the unit's state decides, one committed later does not, and what the unit itself wrote before
+  * the call is read with it. A call about one source reads its owners' documents by their `_id`s. A call about many
+  * sources (a query, the state of the index, a claim) reads once which accounts decide against the default, by the
+  * range of `_id`s that begin with `prefix`, and puts them into its statement: its cost grows with the accounts that
+  * made a choice against the default. Nothing of a preference is kept between calls.
+  *
+  * @param collection the collection of the preference documents
+  * @param prefix the beginning of their `_id`s; no other document of the collection begins so
+  * @param key the rest of an account's `_id`. It must be injective on account ids (the index keeps these keys with a
+  *   source and with a publication, never the ids, and decides by comparing them), the same for the same id for ever
+  *   (a key that changes leaves what was attributed under the earlier one to nobody), and made of `A-Z a-z 0-9 _ -`
+  *   (a digest of the id does all three, as `IndexingPreferenceSql.ownerKey` is one)
+  * @param defaultEnabled the service's default for an account that has made no choice (`IndexingPolicy.defaultEnabled`)
+  */
+final case class PreferenceDocuments(collection: String, prefix: String, key: String => String, defaultEnabled: Boolean)
+
+/** The bounds of an index on MongoDB; all fields required.
+  *
+  * @param unitDocuments the most documents the calls of one view write and delete in their unit together
+  * @param unitIndexEntries the most index entries those documents have together (a source's document: its `_id`, its
+  *   place in the queue's index and one for each label of its audience; a page: its `_id`)
+  * @param unitBytes the most bytes of the documents those calls write, by an upper estimate of their encoding
+  * @param pageChunks the most chunks a page of chunks holds
+  * @param pageBytes the most bytes a page of chunks has, by an upper estimate of its encoding; at most what a document
+  *   may hold (`MongoStore.DocumentBytes`). A chunk whose text does not fit is cut over several pages */
+final case class RetrievalLimits(unitDocuments: Int, unitIndexEntries: Int, unitBytes: Int, pageChunks: Int, pageBytes: Int) {
+  /** `config` for bounds no index can have. */
+  def validate(): Unit = RetrievalChecks(unitDocuments >= 1 && unitIndexEntries >= 1 && unitBytes >= 1 && pageChunks >= 1 && pageBytes >= 1 && pageBytes <= MongoStore.DocumentBytes,
+    "config", "the bounds of a retrieval index are positive, and a page is no larger than a document")
+}
+object RetrievalLimits {
+  /** The production bounds. Documents and index entries of a unit: the runtime's (`MongoStore.UnitDocuments`,
+    * `MongoStore.UnitIndexEntries`: 25 000 and 100 000, half of what a transaction was measured to fail from and
+    * less). Bytes of a unit: 32 MiB, a quarter of the 128 MiB that were measured to commit in one transaction at a
+    * cache of 1 GiB; a head of 12 MiB and an acceptance of 15 MiB committed in 3.6 s and 2.0 s. A page of chunks:
+    * 256 chunks, so that a source of the most chunks the port takes (100 000) is 391 pages, and 8 MiB, half of what
+    * a document may hold. */
+  val production: RetrievalLimits = RetrievalLimits(MongoStore.UnitDocuments, MongoStore.UnitIndexEntries, 32 * 1024 * 1024, 256, 8 * 1024 * 1024)
+}
+
+/** The retrieval index of one namespace on the MongoDB runtime (`shared/mongodb-runtime`): the whole of
+  * [[RetrievalUnit]] over a unit of a `MongoStore`, as `PostgresRetrieval.on(connection)` is over a connection and
+  * `ClickHouseRetrieval.on(view)` over a view of the ClickHouse engine.
+  *
+  * '''How it is used.''' [[on]] and [[reads]] take part in the unit of work they are given and open none of their
+  * own: a service that commits its own documents with a projection puts both into one unit of the store. [[units]]
+  * is the index as a [[RetrievalStore]] for code with units of its own (the indexing worker).
+  * [[MongoRetrieval.prepare]] makes the collections and indexes, once a database, at a start.
+  *
+  * '''What it stores''' ([[MongoRetrieval.Collections]]; one set of collections serves every namespace of a
+  * database). A source is one document of `retrieval_sources`: its head, its scope, its job and its publication
+  * ([[SourceDoc]]). A head's chunks are pages of `retrieval_chunks`, a job's accepted vectors pages of
+  * `retrieval_vectors`; a page is read by its `_id`, which the source's document gives, and neither collection has
+  * another index. No word has an index entry: a query by words reads the chunks of the sources in its scope.
+  * Every document is written by a unit's own writes, and every page is named by a source's document of the same
+  * unit; the unit that takes a page's last name away deletes the page.
+  *
+  * '''The port's guarantees, and how each is kept.'''
+  *  - ''One unit, one state.'' Every statement of a call is a statement of the caller's unit, which reads one state
+  *    with its own writes (the runtime). So every call, and every call of one unit, answers from one state.
+  *  - ''A refusal leaves nothing.'' A call makes its checks and reads first and writes last: a `RetrievalError`, and
+  *    the refusal of a unit beyond its bound, is raised before the call's first write.
+  *  - ''At most one current claim of a job.'' A claim is the job with a greater fence and a lease on the store's
+  *    clock. Every call with a claim reads the source's document and compares epoch, version, the digest of the
+  *    chunks, profile, eligibility, expiry, the owners' preferences, the job's id, fence and run, and the lease, at
+  *    the unit's instant (`unit.now`). Writing units are serial (the runtime), so no other unit changed the document
+  *    between this unit's read and its commit. A lease is judged once a unit: a unit that began inside the lease
+  *    commits also when the lease ends before its commit, which is at most the store's bound of a unit later.
+  *  - ''A stale claim writes nothing.'' The check precedes every write of the call.
+  *  - ''A publication is all or nothing.'' It is one write of the source's document, which comes to name the head's
+  *    pages and the job's pages; nothing is copied.
+  *  - ''Scope before every limit, count and `pending`.'' Scope and the owners' preferences are the first stage of
+  *    each statement that ranks or counts.
+  *  - ''A call that changes nothing writes nothing'': the same projection again, an unknown id, a claim that finds
+  *    no job, a `fail` of a claim that is not current. A unit of such calls moves no head and cannot be refused for
+  *    another writer.
+  *
+  * '''Search rules of this store''' (the port leaves them to the store).
+  *  - ''Words:'' [[Words]], rule `words-v1`: every word of the text, folded, no stemming, no query syntax; a chunk's
+  *    score is the number of its words that are words of the text. The cost of a query by words grows with the
+  *    sources in its scope, whatever its words.
+  *  - ''The semantic leg is exact:'' a scan of every vector that the publications in the query's scope name, by the
+  *    server's `$similarityCosine` in double precision over the single-precision components. No source is missed.
+  *  - ''Order:'' by score, then by the source's id in the port's order. Of a source's chunks with equal scores the
+  *    first in the source's order is the hit; where a hybrid query ranks equal candidates, it takes them in the order
+  *    of their sources and then of their chunks.
+  *  - ''A query's id prefixes'' (`RetrievalQuery.under`) are ignored: every query reads its scope.
+  *
+  * '''The bound of a unit.''' A view counts what its calls write and delete: documents, index entries and bytes. A
+  * call that would take the count beyond a bound of `limits` fails `unit-too-large`
+  * (`ponygirls.storage.StorageFailureClass`) before its first write, and the unit is to be abandoned as after any
+  * failed call. The count is the view's: what the caller writes besides in the same unit, and what another view of
+  * the unit writes, is not in it. The largest unit of one call that cannot exceed by itself is a purge of a source of
+  * 100 000 chunks with a publication and a job of its own: 4 300 documents. `putAll` and `purgeAll` exceed with the
+  * sources they are given (beyond 12 500 small new sources, beyond 8 333 small published ones): their caller gives
+  * fewer a unit. A source whose audience has 99 998 labels or more, or whose chunks are more than `limits.unitBytes`,
+  * cannot be projected on this store; nor can one whose document (audience, attributes, owners, and a number for each
+  * page of its chunks) is beyond what a document holds, nor one with a chunk whose words do not fit a page.
+  *
+  * `candidatesPerLeg`: the candidate window of a leg of a semantic or hybrid query. `preferences`: the accounts'
+  * indexing preferences; None for an index that is not account-controlled. `limits`: the bounds
+  * ([[RetrievalLimits.production]] in a service).
+  */
+final class MongoRetrieval(val namespace: String, val profile: Option[RetrievalProfile], private[mongodb] val candidatesPerLeg: Int,
+  private[mongodb] val preferences: Option[PreferenceDocuments], private[mongodb] val limits: RetrievalLimits) {
+  RetrievalChecks(candidatesPerLeg > 0, "config", "candidate window must be positive")
+  RetrievalChecks.text(namespace, 128)
+  profile.foreach(_.validate())
+  limits.validate()
+  val controlsIndexing: Boolean = preferences.nonEmpty
+  private[mongodb] val ns: String = Keys.base64(namespace)
+  private[mongodb] val queries = new RetrievalQueries(ns)
+  private[mongodb] def rankingLimit(mode: RetrievalMode): Int = if (mode == RetrievalMode.Hybrid) candidatesPerLeg * 2 else candidatesPerLeg
+
+  /** The index inside the caller's unit of work: every call reads and writes through `unit` and takes part in it.
+    * Nothing here opens or ends a unit. The view counts what its own calls write against the bound of a unit. */
+  def on(unit: WriteUnit): RetrievalUnit = new RetrievalWrites(this, unit)
+  /** As [[on]], for a unit of the caller that only reads: the view has no call that writes. */
+  def reads(unit: ReadUnit): RetrievalReads = new RetrievalViews(this, unit)
+
+  /** The state of the index at `now`, for the models' readings: `MemoryRetrieval.indexState` states the four
+    * numbers, and this is the same call on MongoDB, in the caller's unit. It is no call of the port. One statement
+    * at the unit's state (after the read of the accounts' preferences, in an account-controlled index), which the
+    * server ends at the store's bound of a statement; nothing is written. `config` for an index without a profile. */
+  def indexState(unit: ReadUnit, now: Instant): IndexState = new RetrievalViews(this, unit).indexState(now, None)
+  /** The index's probe for a writer loop of the models' readings: each `state` is [[indexState]] at the instant
+    * `clock` gives, in one unit of `store` that only reads, which waits for no unit that writes. `deadline` is the
+    * statement's own bound on the server: the server ends a statement that has run that long, and the probe fails
+    * `unit-too-long`. It answers numbers or fails, never None. `config` for an index without a profile (a service
+    * without an embedding block gives `IndexProbe.none`), for a deadline that is not whole milliseconds, at least
+    * one, and for one beyond the store's bound of a statement, after which the client gives a statement up. */
+  def probe(store: MongoStore, clock: IO[Instant], deadline: FiniteDuration): IndexProbe = {
+    RetrievalChecks(profile.nonEmpty, "config", IndexState.NoProfile)
+    RetrievalChecks(deadline >= 1.milli && deadline.toMicros % MongoRetrieval.MicrosPerMilli == 0 && deadline <= store.limits.statement, "config",
+      "the probe of an index needs a deadline of whole milliseconds, at least one and at most the store's bound of a statement")
+    val index = this
+    new IndexProbe {
+      def state: IO[Option[IndexState]] = clock.flatMap(now => IO.blocking(store.read(unit => Some(new RetrievalViews(index, unit).indexState(now, Some(deadline))))))
+    }
+  }
+
+  /** The index as a store: each unit of work is one unit of `store`, a unit that only reads one that waits for no
+    * unit that writes.
+    *
+    * '''The store's own claim''' (`RetrievalStore.claim`, the indexing worker's poll) looks before it claims. A unit
+    * that only reads asks what a claim asks first: the claim's refusals, then the claim's read of the queue, at that
+    * unit's state and instant. Where it found no job due, the call answers None: it wrote nothing, opened no unit
+    * that writes and did not enter the process's queue of writers. Where it found one, a unit that writes makes
+    * `claim`, which decides again at its own state: it takes the first due job by id that it finds itself, which is
+    * another one when the job the look found was claimed, finished or withdrawn meanwhile, or none. A job that
+    * becomes due after the look is found by the next call. Nothing here repeats by itself.
+    *
+    * '''Failures.''' The four classes every storage port names reach the caller as the runtime raises them
+    * (`ponygirls.storage.StorageFailure`: of two processes' units that are open at once the one that ends later
+    * fails `conflict-with-writer`, which the worker answers by making the unit again). The runtime's own
+    * (`MongoFailure`: `store-unavailable`, `store-fault`, `store-layout`, `stored-row`) and those of its admission
+    * (`RuntimeFailure`) are passed on as they are; nothing of such a unit exists. `failureCode` names all of them. */
+  def units(store: MongoStore): RetrievalStore = units(store, IO.unit)
+  /** [[units]] with an effect between the two units of a claim that found a job due: it runs after the look has
+    * ended and before the unit that writes is asked for, and not at all where the look found none. A service's store
+    * has none; the suites put another writer there. */
+  private[mongodb] def units(store: MongoStore, found: IO[Unit]): RetrievalStore = {
+    val index = this
+    new RetrievalStore {
+      def namespace: String = index.namespace
+      def controlsIndexing: Boolean = index.controlsIndexing
+      def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(store.write(unit => work(index.on(unit))))
+      def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(store.read(unit => work(index.reads(unit))))
+      def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] =
+        IO.blocking(store.read(unit => new RetrievalViews(index, unit).due(leaseSeconds, now).nonEmpty)).flatMap(due => if (due) found *> unit(_.claim(leaseSeconds, now)) else IO.pure(None))
+      def failureCode(error: Throwable): Option[String] = error match {
+        case failure: StorageFailure => Some(failure.failureClass.code)
+        case failure: MongoFailure => Some(failure.code)
+        case failure: RuntimeFailure => Some(failure.code)
+        case _ => None
+      }
+    }
+  }
+}
+object MongoRetrieval {
+  private val MicrosPerMilli = 1000L
+  /** The production candidate window. */
+  val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg
+  /** The vectors a page of vectors can hold: the page of the ordinal `n` begins at `n - n % PageVectors`. It is part
+    * of the layout: every reader finds a vector's page by it. A page of the widest vectors the port takes (4 000
+    * dimensions) is 1 MiB. */
+  val PageVectors: Int = 64
+
+  /** One document a source ([[SourceDoc]]). Its indexes: `audience`, the access path of a query's scope, and
+    * `queue`, the jobs that can be claimed in the order of their sources' ids. */
+  val Sources = "retrieval_sources"
+  /** The pages of the heads' chunks ([[ChunkPages]]), read by `_id` alone. */
+  val Chunks = "retrieval_chunks"
+  /** The pages of the jobs' accepted vectors, read by `_id` alone. */
+  val Vectors = "retrieval_vectors"
+  /** One document an adoption of a manifest ([[MongoManifestLedger]]), read by ranges of `_id`. */
+  val Manifests = "retrieval_manifests"
+  /** The one document that holds the number of the layout. */
+  val Layouts = "retrieval_layout"
+  /** Every collection of the library with its indexes, as [[prepare]] makes them. A store that holds no document of
+    * them holds nothing of an index. */
+  val Collections: List[(String, List[Index])] = List(
+    Sources -> List(Index("audience", Doc("ns" -> Doc.int(1), "audience" -> Doc.int(1)), unique = false), Index("queue", Doc("ns" -> Doc.int(1), "queue" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)),
+    Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil)
+
+  /** The layout of the library's documents that this code reads and writes: a number for a database, in the one
+    * document of [[Layouts]]. */
+  val Layout: Int = 1
+  private val LayoutId = "layout"
+  /** What [[prepare]] is refused with (`config`) on a database of another layout than this binary's. */
+  val OtherLayout = "the retrieval index is laid out by a version this binary does not know"
+
+  /** Lays the library's part of a store's database out: its collections and indexes, made where they are missing
+    * (`store.direct.ensure`, which leaves what exists as it is), and the number of the layout, written where the
+    * database has none. What a service calls at its start, after `store.direct.prepare()` and before it opens an
+    * index or a ledger; repeatable, and blocking as the runtime's own calls are. `config` for a database whose
+    * layout is another number than [[Layout]]. A database that has the number costs one read of one document
+    * beside the calls that make nothing. The number is written in a unit of the store: of two processes that lay
+    * one database out for the first time at once, one can fail `conflict-with-writer`, and finds the number when it
+    * calls again. */
+  def prepare(store: MongoStore): Unit = {
+    Collections.foreach((name, indexes) => store.direct.ensure(name, indexes))
+    store.write { unit =>
+      val layouts = unit.in(Layouts)
+      layouts.get(LayoutId) match {
+        case Some(held) => if (Stored(Layouts, held).int("n") != Layout) throw RetrievalError("config", OtherLayout)
+        case None => layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
+      }
+    }
+  }
+}
