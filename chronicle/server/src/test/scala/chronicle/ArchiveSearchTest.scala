@@ -71,7 +71,7 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
   private def whole(request: IngestRequest,position: Int): Span = Span(s"m$position",0,request.messages(position).text.getBytes(UTF_8).length)
   // PostgreSQL-only: the stem and the typed forms are this store's rule of words. That a word's evidence is a place in
   // a published piece is ArchiveIndexContract's.
-  test("specified: hybrid evidence of a word is the bytes where it stands in the lowest matching piece's text, the piece for a match by stem or in a summary, and none for a metadata value") { database { f =>
+  test("specified: hybrid evidence of a word is the bytes where it stands in a piece's text, in each of the session's best pieces that hold it, the piece for a match by stem or in a summary, and none for a metadata value") { database { f =>
     val east: Int => List[Double] = _ => List(1.0,0.0,0.0)
     val path=snapshot(List("prelude without it","ünïcode İ path deploy/GatewayDeploy.scala then gateway_deploy.py end","gateway_deploy.py again"))
     val placed=publishPieces(f,"a",path,_ => "a passage",east)
@@ -80,16 +80,22 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
     val titled=f.archive.ingest("a",{ val base=snapshot(List("unrelated")); base.copy(metadata=base.metadata.copy(title="quasar notes")) }).sessionId
     def view(session: UUID): ContentView = f.archive.session("a",session).view
     def evidence(expression: String,session: UUID): List[ArchiveSourceMatch] = f.search(query(expression),"a").evidence.find(_.sessionId==session).getOrElse(fail(s"$expression does not select the session")).matches
-    def typed(operand: String,bytes: String): Unit = {
+    /** `bytes`, `later`: what the place marks in the second and in the third message. */
+    def typed(operand: String,bytes: String,later: String): Unit = {
       val found=evidence(Json.fromString(operand).noSpaces,placed)
-      // The piece of the second message is the lowest that matches; then the nearest semantic piece that is not shown: the first.
-      assertEquals(found.map(_.copy(span=Span("",0,0))),List(ArchiveSourceMatch(view(placed),Span("",0,0),ArchiveMatchKind.Literal,operand,None),ArchiveSourceMatch(view(placed),Span("",0,0),ArchiveMatchKind.Semantic,operand,Some("a passage"))),operand)
-      assertEquals((found.head.span.messageId,new String(path.messages(1).text.getBytes(UTF_8).slice(found.head.span.start,found.head.span.end),UTF_8)),("m1",bytes),operand)
-      assertEquals(found(1).span,whole(path,0),operand)
+      // The pieces of the second and of the third message hold the item: they are the session's two best pieces, each a
+      // word's place. Which of the two is the better is the store's: its rank of the words, and the pieces' places
+      // among the equally near ones.
+      assertEquals(found.map(_.copy(span=Span("",0,0))),List.fill(2)(ArchiveSourceMatch(view(placed),Span("",0,0),ArchiveMatchKind.Literal,operand,None)),operand)
+      def marked(position: Int): String = {
+        val place=found.find(_.span.messageId==s"m$position").getOrElse(fail(s"$operand: no place in the message $position: $found")).span
+        new String(path.messages(position).text.getBytes(UTF_8).slice(place.start,place.end),UTF_8)
+      }
+      assertEquals((marked(1),marked(2)),(bytes,later),operand)
     }
-    typed("gateway_deploy.py","gateway_deploy.py")
-    typed("GatewayDeploy","GatewayDeploy")
-    typed("gateway deploy","GatewayDeploy")
+    typed("gateway_deploy.py","gateway_deploy.py","gateway_deploy.py")
+    typed("GatewayDeploy","GatewayDeploy","gateway_deploy")
+    typed("gateway deploy","GatewayDeploy","gateway_deploy")
     // A match by stem, and a match in the summary: the piece. It is the session's only piece, and is not shown twice.
     assertEquals(evidence("turbine",stemmed),List(ArchiveSourceMatch(view(stemmed),whole(stem,0),ArchiveMatchKind.Literal,"turbine",None)))
     assertEquals(evidence("zeppelin",summarized),List(ArchiveSourceMatch(view(summarized),whole(summary,0),ArchiveMatchKind.Literal,"zeppelin",None)))
@@ -183,7 +189,7 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(wire,java.nio.file.Files.readString(java.nio.file.Path.of("tests","archive-search-word-place.json")))
   }}
   // PostgreSQL-only: the number of charges of the adapter's own selections.
-  test("specified: hybrid evidence shows the places of the operands' words first, one an operand in their order, then semantic pieces not shown already, two in all; a word's piece is charged as a semantic witness is") { database { f =>
+  test("specified: hybrid evidence shows the session's two best pieces in the order of their scores, whichever clauses found them: a word's place for a piece that holds its clause's words, else the piece; a word's piece is charged as a semantic witness is") { database { f =>
     val request=snapshot(List("alpha only","beta here","gamma"))
     // The last piece is at every operand's vector, the others farther from it in their order.
     val id=publishPieces(f,"a",request,_ => "a passage",ordinal => if(ordinal==2) List(1.0,0.0,0.0) else List(1.0,0.1*(ordinal+1),0.0))
@@ -191,10 +197,13 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
     def evidence(expression: String): List[ArchiveSourceMatch] = f.search(query(expression),"a").evidence.head.matches
     def word(operand: String,position: Int,start: Int,end: Int): ArchiveSourceMatch = ArchiveSourceMatch(view,Span(s"m$position",start,end),ArchiveMatchKind.Literal,operand,None)
     def piece(operand: String,position: Int): ArchiveSourceMatch = ArchiveSourceMatch(view,whole(request,position),ArchiveMatchKind.Semantic,operand,Some("a passage"))
-    assertEquals(evidence("beta AND alpha"),List(word("beta",1,0,4),word("alpha",0,0,5)),"the operands' order, each in its lowest piece")
-    assertEquals(evidence("beta OR alpha OR gamma"),List(word("beta",1,0,4),word("alpha",0,0,5)),"two in all")
-    assertEquals(evidence("alpha"),List(word("alpha",0,0,5),piece("alpha",2)),"then the nearest semantic piece")
-    assertEquals(evidence("gamma"),List(word("gamma",2,0,5),piece("gamma",0)),"the nearest piece is shown as the word's place: the next one follows")
+    // A written AND is one clause of both words, which no piece holds: its two nearest pieces.
+    assertEquals(evidence("beta AND alpha"),List(piece("beta alpha",2),piece("beta alpha",0)),"no piece holds both: the nearest pieces")
+    // Three clauses, each with one piece that holds its word: the nearest of the three pieces scores best, by its
+    // clause, then the second nearest by its own; the third piece is not shown.
+    assertEquals(evidence("beta OR alpha OR gamma"),List(word("gamma",2,0,5),word("alpha",0,0,5)),"the two best pieces over the clauses")
+    assertEquals(evidence("alpha"),List(word("alpha",0,0,5),piece("alpha",2)),"the piece that holds the word, then the nearest piece")
+    assertEquals(evidence("gamma"),List(word("gamma",2,0,5),piece("gamma",0)),"the nearest piece holds the word: the next one follows")
     // The charges of a search whose one row has one piece: the page, the view, the piece; the last two as in Semantic mode.
     val single=publishPieces(f,"b",snapshot(List("delta")),_ => "a passage",_ => List(1.0,0.0,0.0))
     def search(expression: String,admission: ReadAdmission): ArchiveSearchResult = { val parsed=ArchiveExpression.parse(expression); f.index.sourceSearch("b",query(expression),parsed,f.vectors(parsed),ReadBudget.admitted(admission)) }
