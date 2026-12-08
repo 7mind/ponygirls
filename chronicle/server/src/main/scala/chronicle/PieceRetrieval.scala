@@ -115,6 +115,16 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     relation(CandidateSql.rerankCtes(mode,"session_id",PostgresSearch.vectorType(stored),SearchPolicy.tieBreak,lexical=Some("query")),List(queryVector))
     SearchStatement("WITH "+relations.result().mkString(","),args.result(),ann=true)
   }
-  /** Chooses the way, sends `select(candidates(…))` and completes the leg or refuses. */
-  def run[A](c: Connection,admission: Admission,text: PieceText,stored: StoredVector)(select: SearchStatement => SearchStatement)(read: ResultSet => A)(annRows: List[A] => Long): List[A] = ???
+  /** Chooses the way, sends `select(candidates(…))` and completes the leg or refuses, in the door's transaction
+    * after the reads before a leg. Under a scope: the scope's ranking, complete or `unavailable` at the deadline.
+    * Under a filter without a scope: the count first, then the leg as [[SemanticLeg.counted]] decides. Else as
+    * [[SemanticLeg.complete]] decides. `annRows`: the rows of the leg in an execution's rows. */
+  def run[A](c: Connection,admission: Admission,text: PieceText,stored: StoredVector)(select: SearchStatement => SearchStatement)(read: ResultSet => A)(annRows: List[A] => Long): List[A] = {
+    def execute(way: VectorWay): List[A] = { val statement=select(candidates(admission,text,stored,way)); Sql.rows(c,statement.sql,statement.args*)(read) }
+    def way(pass: LegPass): VectorWay = pass match { case LegPass.Index => VectorWay.Index; case LegPass.Exact => VectorWay.Sessions }
+    def visible: Long = { val counted=count(admission,stored); Sql.one(c,counted.sql,counted.args*)(_.getLong(1)).get }
+    if(admission.scope.isDefined) SemanticLeg.scoped(execute(VectorWay.Scope))
+    else if(admission.filtered) SemanticLeg.counted(c,budget,visible)(pass => execute(way(pass)))(annRows)
+    else SemanticLeg.complete(c,budget,List(()))(passes => execute(way(passes.getOrElse((),LegPass.Index))))(rows => Map(() -> annRows(rows)))(_ => visible)
+  }
 }

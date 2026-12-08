@@ -61,6 +61,22 @@ private[chronicle] object SemanticLeg {
       second
     }
   }
+  /** A leg whose visible set was counted before its first execution, `visible` of it up to [[visibleCap]] (a leg
+    * under a filter, docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.8): `execute(pass)` runs the
+    * statement with the leg in that pass, `rows` reports the leg's rows. It makes no count and decides as
+    * [[complete]] decides once it has one. A set of at most `exactScanChunks` is ranked exactly, and no index pass
+    * is sent. A larger one goes through the index, and once more under the second pass's budget and deadline
+    * where the leg came back short. A leg that is short in its last execution fails the request: never a
+    * silently partial window. */
+  def counted[A](c: Connection,budget: SemanticLegBudget,visible: Long)(execute: LegPass => A)(rows: A => Long): A = {
+    def whole(result: A): Boolean = rows(result)>=needed(visible)
+    val last=if(visible<=budget.exactScanChunks) execute(LegPass.Exact) else {
+      val first=execute(LegPass.Index)
+      if(whole(first)) first else secondPass(c,budget)(execute(LegPass.Index))
+    }
+    if(!whole(last)) throw DomainError("unavailable",incompleteDetail)
+    last
+  }
   /** The second pass's index scan: larger tuple and memory budgets under its own deadline, in a savepoint so that a
     * cancelled pass leaves the transaction usable; the settings are restored afterwards. */
   private def secondPass[A](c: Connection,budget: SemanticLegBudget)(run: => A): A = {
