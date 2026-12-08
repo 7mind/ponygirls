@@ -280,6 +280,65 @@ final class MongoContentRowsTest extends munit.FunSuite {
     assertEquals(strides(epoch.all).size, 3 * offsets.size)
   }}
 
+  test("the content that a revision is cut into is read back as the revision's: its messages by their positions, whole and in runs, a message by its id below the revision's count, its raw files by their strides, and a claim's reader of its messages; a message of an empty text has no piece, and one whose text is steps and slices of a few bytes has several") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val small = ContentLimits.production.copy(pieceBytes = 16, foldBytes = 8, rawBytes = 32)
+    val texts = List("plain ascii text that is longer than a step", "", "\u00c9COLE \u0130 \u03a3\u03a3 \ud83d\ude42 \u754c\u754c\u754c\u754c\u754c\u754c mixed", "x", "\u00e9" * 40)
+    val original = request()
+    val raw = ("{\"type\":\"session\",\"id\":\"s\"}" :: texts.indices.toList.map(index => Json.obj("id" -> Json.fromString(s"m$index"), "text" -> Json.fromString(texts(index))).noSpaces)).mkString("", "\n", "\n")
+    val snapshot = original.copy(messages = texts.zipWithIndex.map((text, index) => chronicle.api.Message(s"m$index", None, if (index % 2 == 0) "user" else "assistant", text, None, index + 1)),
+      files = List(chronicle.api.RawFile("session.jsonl", Wire.hash(raw), raw)), digest = Wire.hash(raw))
+    val id = UUID.randomUUID()
+    val cut = Cut.revision(id, 1, None, snapshot, small)
+    assertEquals((cut.epoch, cut.position, cut.raw, cut.revision.base, cut.revision.messages, cut.revision.extendable), (ContentEpoch(id, 1), 0, List(0L), 1, 5, true))
+    val written = cut.content().toVector
+    assertEquals(written.map(_.bytes), written.map(document => ContentRows.size(document.document)))
+    storage.writing { unit =>
+      written.groupBy(_.collection).foreach((collection, documents) => collection.in(unit).insertAll(documents.map(_.document)))
+      Revisions.insert(unit, cut.revision)
+    }
+    val extent = cut.revision.extent
+    val pieces = fixture.db.rows("ch_message_pieces").map(Pieces.piece)
+    // The octets of a message are its text's bytes in steps of 16; its fold is cut into slices of at most 8 bytes.
+    texts.zipWithIndex.foreach { (text, position) =>
+      val of = pieces.filter(_.position == position)
+      assertEquals(of.map(_.number), of.indices.toVector)
+      val bytes = text.getBytes(java.nio.charset.StandardCharsets.UTF_8)
+      assertEquals(of.flatMap(_.octets.map(_.toByte)).toList, bytes.toList, s"message $position")
+      assert(of.forall(_.octets.length <= 16) && of.filter(_.octets.nonEmpty).dropRight(1).forall(_.octets.length == 16))
+      val fold = TextFold.fold(text)
+      // Each piece's fold begins where the slice before it ended, and holds what follows its slice, to the fold's end here.
+      val slices = of.map(_.fold).filter(_.nonEmpty)
+      assert(slices.forall(fold.endsWith), s"message $position: $slices")
+      assertEquals(slices.headOption.getOrElse(""), fold)
+      val starts = slices.map(slice => fold.length - slice.length)
+      assert(starts.zip(starts.drop(1)).forall((one, next) => next > one && fold.substring(one, next).getBytes(java.nio.charset.StandardCharsets.UTF_8).length <= 8), s"message $position: $starts")
+      assertEquals(of.size, math.max((bytes.length + 15) / 16, slices.size))
+    }
+    assertEquals(pieces.count(_.position == 1), 0)
+    assert(pieces.count(_.position == 2) > 3 && pieces.exists(piece => piece.octets.isEmpty))
+    val stored = SnapshotProjection(snapshot).messages
+    val sizes = storage.reading(Content.sizes(_, extent, 0, 5, None))
+    assertEquals(sizes.map(sized => (sized.position, sized.cost, sized.size, sized.step)), stored.zipWithIndex.map((message, position) =>
+      (position, ReadBudget.bytes(Json.obj("value" -> Wire.encode(chronicle.api.Message.codecJson, message))), message.text.getBytes(java.nio.charset.StandardCharsets.UTF_8).length.toLong, 16)).toVector)
+    assertEquals(sizes.map(sized => (sized.idCost, sized.roleCost)), stored.map(message => (4, if (message.role == "user") 6 else 11)).toVector)
+    assertEquals(storage.reading(Content.values(_, extent, sizes, None)).toList, stored)
+    assertEquals(storage.reading(unit => Content.values(unit, extent, sizes.slice(1, 3), None) ++ Content.values(unit, extent, sizes.drop(4), None)).toList, List(stored(1), stored(2), stored(4)))
+    assertEquals(storage.reading(unit => (Content.sizes(unit, extent, 5, 5, None), Content.values(unit, extent, Vector.empty, None))), (Vector.empty, Vector.empty))
+    assertEquals(storage.reading(unit => List("m0", "m4", "M4", "absent").map(Content.locate(unit, extent, _, None).map(_.position))), List(Some(0), Some(4), None, None))
+    // A revision of fewer messages has no message at a position from its count on, whatever the epoch holds there.
+    assertEquals(storage.reading(unit => List("m2", "m3").map(Content.locate(unit, extent.copy(messages = 3), _, None).map(_.position))), List(Some(2), None))
+    assertEquals(new String(storage.reading(Content.raw(_, extent, 0, cut.revision.files.head.bytes)), java.nio.charset.StandardCharsets.UTF_8), raw)
+    assert(fixture.db.rows("ch_raw").size > 3 && fixture.db.rows("ch_raw").map(RawStrides.stride).forall(_.bytes.length <= 32))
+    assertEquals(Content.claimed(storage, extent).decoded, stored)
+    // What the store does not hold as the revision states it is no answer of another shape.
+    assertEquals(intercept[DomainError](storage.reading(Content.sizes(_, extent.copy(messages = 6), 0, 6, None))).code, "projection")
+    assertEquals(intercept[DomainError](storage.reading(Content.raw(_, extent, 0, cut.revision.files.head.bytes + 1))).code, "projection")
+    assertEquals(intercept[DomainError](Content.claimed(storage, extent.copy(messages = 6)).decoded).code, "stale-claim")
+    storage.writing(_.in("ch_message_pieces").delete(Pieces.key(cut.epoch, 2, 1)))
+    assertEquals(intercept[DomainError](storage.reading(Content.values(_, extent, sizes, None))).code, "projection")
+  }}
+
   test("what a document measures is the bytes of its BSON form, as the server's bound of a document counts them") {
     val texts = List("", "ascii", "\u00e9\u00ff", "\u0800\uffff", "\ud83d\ude42", "\u0000\u007f\u0080", "a" * 70000)
     val values = texts.map(Doc.text) ++ List(Doc.int(Int.MinValue), Doc.long(Long.MaxValue), Doc.double(1.5), Doc.flag(true), BsonNull.VALUE, Doc.bytes(Array.fill[Byte](300)(7)), Doc.bytes(Array.emptyByteArray),

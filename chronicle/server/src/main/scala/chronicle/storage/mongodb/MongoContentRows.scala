@@ -221,15 +221,15 @@ private[mongodb] object Revisions {
     "files" -> Doc.array(revision.files.map(file => Doc("path" -> Doc.text(file.path), "sha256" -> Doc.text(file.sha256), "bytes" -> Doc.long(file.bytes)))),
     "chain" -> Doc.bytes(revision.chain.toArray), "extendable" -> Doc.flag(revision.extendable), Last -> Doc.optional(revision.last)(Doc.text),
     "described" -> Doc.long(revision.described), Envelope -> Doc.text(revision.envelope))
+  private def files(stored: Stored): List[StoredFile] = stored.array("files").toList.map {
+    case file: BsonDocument => val of = Stored(collection.name, file); StoredFile(of.text("path"), of.text("sha256"), of.long("bytes"))
+    case _ => ContentRows.broken(collection, "files")
+  }
   /** The revision that a whole document of the collection holds. */
   def revision(document: BsonDocument): StoredRevision = {
     val stored = Stored(collection.name, document)
     val (source, number) = named(stored.id)
-    val files = stored.array("files").toList.map {
-      case file: BsonDocument => val of = Stored(collection.name, file); StoredFile(of.text("path"), of.text("sha256"), of.long("bytes"))
-      case _ => ContentRows.broken(collection, "files")
-    }
-    StoredRevision(source, number, ContentRows.uuid(collection, "binding", stored.text("binding")), stored.int("base"), stored.int("messages"), files, stored.bytes("chain").toVector,
+    StoredRevision(source, number, ContentRows.uuid(collection, "binding", stored.text("binding")), stored.int("base"), stored.int("messages"), files(stored), stored.bytes("chain").toVector,
       stored.flag("extendable"), stored.textOption(Last), stored.long("described"), stored.text(Envelope))
   }
   /** The fields of an extent, and the extent that a document of at least those fields holds. */
@@ -238,6 +238,13 @@ private[mongodb] object Revisions {
     val stored = Stored(collection.name, document)
     val (source, number) = named(stored.id)
     RevisionExtent(source, number, stored.int("base"), stored.int("messages"))
+  }
+  /** Every field of a revision's document but its envelope, its binding and what its description costs, and what a
+    * document of at least those fields holds: what an ingest reads of a head that its request may extend. */
+  val layoutFields: Bson = ContentRows.only("base", "messages", "files", "chain", "extendable", Last)
+  def layout(document: BsonDocument): HeadLayout = {
+    val stored = Stored(collection.name, document)
+    HeadLayout(extent(document), files(stored), stored.bytes("chain").toVector, stored.flag("extendable"), stored.textOption(Last))
   }
   /** The fields of a description, and the description that a document of at least those fields holds: the members
     * `metadata`, `source`, `completion` and `redacted` of its request are the revision's, as the wire wrote them. */
