@@ -28,16 +28,17 @@ import scala.concurrent.duration.FiniteDuration
   * themselves, both in the order of their code points, the first `limit`; `truncated` tells that a candidate was left
   * out for its size (the port's sentence). `clock`: the instant a read observes at.
   *
-  * '''A hint's own statements end after 5 seconds''' ([[SearchLimits.admittedStatement]]), whatever else bounds the
-  * read, as PostgreSQL's hint store ends each of its statements: the reader's sources, the descriptions of their head
-  * revisions, a thousand a statement, the published tags, and Activity's own statements. One that the server ended
-  * fails the read `DeadlineExceeded`. The read of the reader's user by its id runs under the store's bound.
+  * '''A hint's own statements end after 5 seconds''' (the bound of a statement of a read under an admitted budget,
+  * [[ContentLimits.admittedStatement]]), whatever else bounds the read, as PostgreSQL's hint store ends each of its
+  * statements: the reader's sources, the descriptions of their head revisions, a thousand a statement, the published
+  * tags, and Activity's own statements. One that the server ended fails the read `DeadlineExceeded`. The read of the
+  * reader's user by its id runs under the store's bound.
   *
   * '''What a read holds has no bound:''' it reads the description of every head of the reader at every call and
   * keeps them until it answers, as Activity's reads do and as on ClickHouse. */
 final class MongoExpressionHints private[mongodb] (storage: StorageUnits, activity: MongoActivity, clock: Clock) extends ExpressionHintStore {
   /** After how long the server ends a statement of a hint's own. */
-  private def statement: FiniteDuration = storage.limits.search.admittedStatement
+  private def statement: FiniteDuration = storage.limits.content.admittedStatement
   private val received = DateTimeFormatter.ofPattern("uuuu-MM-dd'T'HH:mm:ss.SSSSSS'Z'").withZone(ZoneOffset.UTC)
   /** What a description offers of `field`. */
   private def described(owner: String, metadata: Metadata, source: SourceIdentity, last: Option[String], field: HintField): List[String] = field match {

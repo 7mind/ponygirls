@@ -1592,11 +1592,11 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   its target and the profiles of the corpus; a malformed scope or filter; the scope's bound; the vector. Then the
   page's references, each hit's view (charged, then refused as a read of the session refuses it), and the hits' rows
   from stored costs, before a revision or a chunk is fetched. Each statement of this concern's own in a read under
-  an admitted budget, and each of a hint's own, is ended by the server after `SearchLimits.admittedStatement` (5
-  seconds in production), any other at the store's bound of a statement (20 seconds): the read fails
-  `DeadlineExceeded` and returns nothing. A document of these collections that this store's units do not write
-  (folds that are not as many as the tags, a label that is no flag, a word without its count) fails the read that
-  reads it, `Fault` with the state `stored-row`.
+  an admitted budget, and each of a hint's own, is ended by the server at the bound of a statement of every such
+  read (`ContentLimits.admittedStatement`, 5 seconds in production), any other at the store's bound of a statement
+  (20 seconds): the read fails `DeadlineExceeded` and returns nothing. A document of these collections that this
+  store's units do not write (folds that are not as many as the tags, a label that is no flag, a word without its
+  count) fails the read that reads it, `Fault` with the state `stored-row`.
 - **Limits of this store** (accepted for now and reported to the owner; the figures are of the table below, at a
   load of 31 to 51):
   - *The semantic leg is linear in the vectors it compares, on one thread*: 40 to 46 µs a vector of 1 024

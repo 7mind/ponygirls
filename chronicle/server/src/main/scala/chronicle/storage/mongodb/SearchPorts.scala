@@ -126,17 +126,17 @@ private[mongodb] object SearchPages {
   * that came short.
   *
   * '''Bounds.''' Each statement of this concern's own in an admitted read, and the read of the hits' descriptions,
-  * is ended by the server after [[SearchLimits.admittedStatement]], and in any read at the store's bound of a
-  * statement: the read then fails `DeadlineExceeded` and returns nothing. The reads of the reader's user and target,
-  * of the indexing epoch and of sources by their ids (a scope's and a page's) run under the store's bound. A lexical
-  * read costs the entries that hold its rarest word, and the semantic leg every vector of the filtered corpus, on one
-  * thread: beyond some hundred thousand of either a read ends at its bound (the README has the measured costs). What
-  * reaches the process is a page: at most 100 hits, 300 facet values or 100 tags, the pieces of two legs, 1 000 each,
-  * and the ids of a scope's sessions. */
+  * is ended by the server at the bound of a statement of every read under an admitted budget ([[Reads.bound]]), and
+  * in any read at the store's bound of a statement: the read then fails `DeadlineExceeded` and returns nothing. The
+  * reads of the reader's user and target, of the indexing epoch and of sources by their ids (a scope's and a page's)
+  * run under the store's bound. A lexical read costs the entries that hold its rarest word, and the semantic leg
+  * every vector of the filtered corpus, on one thread: beyond some hundred thousand of either a read ends at its
+  * bound (the README has the measured costs). What reaches the process is a page: at most 100 hits, 300 facet values
+  * or 100 tags, the pieces of two legs, 1 000 each, and the ids of a scope's sessions. */
 private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
   import SearchStatements.{Corpus, Facts, Found, Page}
 
-  private def bound(budget: ReadBudget): Option[FiniteDuration] = budget match { case ReadBudget.Unrestricted => None; case _ => Some(limits.search.admittedStatement) }
+  private def bound(budget: ReadBudget): Option[FiniteDuration] = Reads.bound(this, budget)
   /** A read's unit, with the port's last step of a read that can return indexed content ([[Reads.answered]]). */
   private def indexed[A](work: ReadUnit => A): A = Reads.answered(this, indexed = true)(work)
   private def space: String = EmbeddingSpaceDescriptor.from(deployment.embedding).id
@@ -295,19 +295,11 @@ private[mongodb] object SearchPorts {
   val collections: Vector[Collection] = Vector.empty
 }
 
-/** The bounds that the reads of the search index and of the expression hints keep ([[Limits.search]]), given to the
-  * storage's constructor so that a suite can make them small. No unit of the concern writes, so it has no bound of
-  * what a unit holds.
-  *
-  * @param admittedStatement after how long the server ends a statement of the search index's own in a read under an
-  *                          admitted budget, and every statement of a hint's read, whatever else bounds the read: the
-  *                          read then fails `DeadlineExceeded`. An unrestricted read's statements run under the
-  *                          store's bound of a statement */
-final case class SearchLimits(admittedStatement: FiniteDuration) {
-  require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of a statement is whole milliseconds")
-}
+/** The bounds that the reads of the search index and of the expression hints keep ([[Limits.search]]): none of their
+  * own. No unit of the concern writes, so it has no bound of what a unit holds; and the bound of a statement of its
+  * reads is the one of every read under an admitted budget ([[Reads.bound]], [[ContentLimits.admittedStatement]]),
+  * which a hint's read gives each of its statements whatever else bounds it. */
+final case class SearchLimits()
 object SearchLimits {
-  /** 5 s: the bound that `chronicle.ReadBudget` states for a statement of an admitted read on every backend, and that
-    * PostgreSQL's hint store gives each of its statements. */
-  val production: SearchLimits = SearchLimits(5.seconds)
+  val production: SearchLimits = SearchLimits()
 }

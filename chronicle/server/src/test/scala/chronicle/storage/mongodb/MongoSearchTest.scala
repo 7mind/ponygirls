@@ -425,9 +425,9 @@ final class MongoSearchTest extends munit.FunSuite {
   }}
 
   test("a statement of a read under an admitted budget is ended by the server at the bound of the storage's limits and the read fails DeadlineExceeded with nothing returned, where the same read without a budget answers; production's bound is five seconds") {
-    assertEquals((SearchLimits.production, Limits.production.search), (SearchLimits(5.seconds), SearchLimits(5.seconds)))
+    assertEquals(Limits.production.content.admittedStatement, 5.seconds)
     val config = { val base = Fixtures.config(); base.copy(embedding = base.embedding.copy(dimensions = 256)) }
-    started(config, Limits.production.copy(search = SearchLimits(1.milli))) { (_, storage) =>
+    started(config, Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 1.milli))) { (_, storage) =>
       val random = new scala.util.Random(7L)
       def vector(): List[Double] = List.fill(256)(random.nextGaussian())
       val profile = storage.knownProfiles.head
