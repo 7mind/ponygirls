@@ -1444,7 +1444,8 @@ has a part of its own below):
   collections, 9 of them with indexes beside the one of `_id`, 13 in all. Every collection begins with `ch_`. The
   `_id` of a document is its key as text: a key of one component as it is, a key of several as `Keys` writes it (the
   components joined by `/`, a text with `%` as `%25` and `/` as `%2F`, a number zero-padded so that keys order as the
-  numbers do). The start's own collections: `ch_layout` (one document, `chronicle`: the layout's number,
+  numbers do, in the digits `0` to `9` whatever the locale of the process).
+  The start's own collections: `ch_layout` (one document, `chronicle`: the layout's number,
   `Layout.Number`, 1), `ch_epochs` (`security` and `indexing`: `value`), `ch_users` (under the user's id: login,
   enabled, admin, credential hash; a unique index on the login), `ch_targets` (under the owner's id: profile, epoch),
   `ch_profiles` (under the profile's name: space, policy, descriptor) and `ch_spaces` (under the space's id:

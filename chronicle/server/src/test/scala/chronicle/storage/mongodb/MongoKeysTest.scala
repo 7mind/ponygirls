@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.Fixtures
-import java.util.UUID
+import java.util.{Locale, UUID}
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Query, Stored}
 
@@ -30,6 +30,17 @@ final class MongoKeysTest extends munit.FunSuite {
     assertEquals(Keys.of(Keys.text("a/b"), Keys.id(id), Keys.number(7), Keys.number(7L)), s"a%2Fb/$id/0000000007/0000000000000000007")
     intercept[IllegalArgumentException](Keys.number(-1))
     intercept[IllegalArgumentException](Keys.number(-1L))
+  }
+
+  test("a number of a key is its ASCII digits whatever the locale of the process: under a locale whose own digits are others, a key is the key that every process writes and reads") {
+    val (general, display, format) = (Locale.getDefault, Locale.getDefault(Locale.Category.DISPLAY), Locale.getDefault(Locale.Category.FORMAT))
+    Locale.setDefault(Locale.forLanguageTag("ar-EG"))
+    try {
+      // What a number is formatted with under this locale where no locale is named: its own digits.
+      assertEquals(String.format("%d", Integer.valueOf(7)), "\u0667")
+      assertEquals(Keys.of(Keys.text("a"), Keys.number(7), Keys.number(7L)), "a/0000000007/0000000000000000007")
+      assertEquals(Keys.of(Keys.number(Int.MaxValue), Keys.number(Long.MaxValue)), "2147483647/9223372036854775807")
+    } finally { Locale.setDefault(general); Locale.setDefault(Locale.Category.DISPLAY, display); Locale.setDefault(Locale.Category.FORMAT, format) }
   }
 
   test("the keys under some components are exactly the keys of those components, as the server compares them") { MongoFixture { fixture =>

@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.TextOrder
 import com.mongodb.client.model.Filters
-import java.util.UUID
+import java.util.{Locale, UUID}
 import org.bson.conversions.Bson
 
 /** How the `_id` of a document is written where its key has several components: the components joined by `/`, each
@@ -10,8 +10,9 @@ import org.bson.conversions.Bson
   * exactly the keys of those values ([[Keys.under]]), whatever a user's id or a tag holds. A key of one component is
   * the component as it is and is not written by these: a user's id, a UUID in its canonical form.
   *
-  * Keys order by their UTF-8 bytes, as the server orders text. A number inside a key is zero-padded, so keys order as
-  * the numbers do. A text that holds `%` or `/` is written otherwise than it is, so keys order as their texts do only
+  * Keys order by their UTF-8 bytes, as the server orders text. A number inside a key is zero-padded, in the digits
+  * `0` to `9` whatever the locale of the process, so keys order as the numbers do and every process writes and reads
+  * the same key. A text that holds `%` or `/` is written otherwise than it is, so keys order as their texts do only
   * among texts that hold neither: what a read orders by is a field of its own. */
 private[mongodb] object Keys {
   /** A component as a key holds it: written by one of the forms below, and by nothing else. */
@@ -35,7 +36,7 @@ private[mongodb] object Keys {
   def number(value: Long): Part = padded(value, LongDigits)
   private def padded(value: Long, digits: Int): String = {
     require(value >= 0, "a number of a key is not negative")
-    String.format("%0" + digits + "d", java.lang.Long.valueOf(value))
+    String.format(Locale.ROOT, "%0" + digits + "d", java.lang.Long.valueOf(value))
   }
   /** The key of these components, in their order. */
   def of(first: Part, second: Part, more: Part*): String = (first +: second +: more).mkString(Separator)
