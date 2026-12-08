@@ -18,17 +18,39 @@ private[mongodb] final case class Change(key: String, old: Option[SourceDoc], ne
   /** The keys of the pages of chunks, and of vectors, that no document names once the change is made. */
   def chunksGone: Set[String] = named(_.chunkPages)
   def vectorsGone: Set[String] = named(_.vectorPages)
+  /** The index entries of the source's own document that the change writes and deletes: every entry of the document
+    * it leaves, and of the document it found those that the one it leaves has not ([[SourceDoc.entriesGone]]); every
+    * entry of a document it deletes. An entry that is deleted counts as one that is written. */
+  def entries: Long = next match {
+    case Some(left) => left.entries.toLong + old.fold(0)(_.entriesGone(left))
+    case None => old.fold(0)(_.entries).toLong
+  }
 }
 
-/** What the calls of one view have written and deleted in their unit: documents, their index entries, and the bytes
-  * of what was written, by an upper estimate. */
-private[mongodb] final case class Written(documents: Long, entries: Long, bytes: Long)
+/** The bytes that the library's calls have written in the units that are open, by an upper estimate. The count of
+  * bytes is a unit's, as its count of documents and index entries is (`WriteUnit.admit`): whichever view, and
+  * whichever index of the library, a call is made through, it adds to the count of its unit. The runtime counts no
+  * bytes, so this count is the library's own, and what the caller writes besides in the unit is not in it. A unit
+  * is held weakly: its count ends with it. */
+private[mongodb] object UnitBytes {
+  private val counted = new java.util.WeakHashMap[WriteUnit, java.lang.Long]
+  /** Adds `bytes` to the count of `unit`, or fails `unit-too-large` where the count would pass `bound`. */
+  def admit(unit: WriteUnit, bytes: Long, bound: Long): Unit = synchronized {
+    val next = Math.addExact(Option(counted.get(unit)).fold(0L)(_.longValue), bytes)
+    if (next > bound) throw StorageFailure(StorageFailureClass.UnitTooLarge, None)
+    counted.put(unit, next)
+    ()
+  }
+  /** The count of `unit` so far. */
+  def of(unit: WriteUnit): Long = synchronized(Option(counted.get(unit)).fold(0L)(_.longValue))
+}
 
 /** The whole index over a unit of the store that may write.
   *
-  * Every call that writes plans first: it reads, makes its checks and builds what it will write ([[Change]]); then the
-  * view admits the plan against the bound of a unit ([[admit]]); then it writes. So a refusal, of the port or of the
-  * bound, is raised before the call's first write, and a call whose plan changes nothing sends no write.
+  * Every call that writes plans first: it reads, makes its checks and builds what it will write ([[Change]]); then it
+  * declares the plan to the unit, which holds it against the bound of a unit ([[admit]]); then it writes. So a
+  * refusal, of the port or of the bound, is raised before the call's first write, and a call whose plan changes
+  * nothing sends no write and declares nothing.
   *
   * A change of a source writes its document once and deletes, in the same unit, the pages that the document it found
   * named and the document it leaves does not: no page outlives its last name. A page that a document names need not
@@ -38,16 +60,15 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   import MongoRetrieval.{Chunks, Sources, Vectors}
   private val limits = index.limits
   private def newId(): String = UUID.randomUUID().toString
-  private var counted = Written(0L, 0L, 0L)
-  /** What this view's calls have written and deleted so far. */
-  private[mongodb] def written: Written = counted
 
-  /** Takes what a call is about to write into the view's count, or fails `unit-too-large` where the count would pass
-    * a bound of the index's limits: before the call's first write, so that the refused call has written nothing. */
+  /** Declares what a call is about to write, before its first write, so that a refused call has written nothing.
+    * Documents (written, changed and deleted) and their index entries are declared to the unit (`WriteUnit.admit`),
+    * which adds them to what every view of every index, and the caller for its own writes, declared in it before,
+    * and fails `unit-too-large` beyond the store's bound of a unit. The bytes are added to the library's count of
+    * the unit ([[UnitBytes]]), which fails the same beyond `limits.unitBytes`. */
   private def admit(documents: Long, entries: Long, bytes: Long): Unit = {
-    val next = Written(counted.documents + documents, counted.entries + entries, counted.bytes + bytes)
-    if (next.documents > limits.unitDocuments || next.entries > limits.unitIndexEntries || next.bytes > limits.unitBytes) throw StorageFailure(StorageFailureClass.UnitTooLarge, None)
-    counted = next
+    UnitBytes.admit(unit, bytes, limits.unitBytes)
+    unit.admit(documents, entries)
   }
   /** Documents in runs that one insert carries: at most [[RetrievalWrites.BytesPerInsert]] by `bytes`, a document
     * larger than that alone. */
@@ -66,7 +87,10 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   /** Makes the changes of one call, all of them or, where they are beyond the bound of a unit, none: the pages they
     * add, the documents they leave (new ones by one insert, changed ones each by itself), then the deletion of the
     * pages that lost their last name and of the documents of deleted sources. A change that changes nothing is
-    * passed over. `unit-too-large` also for a source's document beyond what a document holds. */
+    * passed over. What is declared: a document for each source's document that is written or deleted and for each
+    * page that is added or deleted, by its name; the index entries of the sources' documents ([[Change.entries]]) and
+    * one for each page; the bytes of the documents and pages that are written. `unit-too-large` also for a source's
+    * document beyond what a document holds. */
   private def make(changes: Vector[Change]): Unit = {
     val effective = changes.filterNot(_.nothing)
     if (effective.nonEmpty) {
@@ -80,9 +104,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
       val pages = effective.flatMap(_.pages)
       val (chunksGone, vectorsGone) = (effective.flatMap(_.chunksGone), effective.flatMap(_.vectorsGone))
       val unnamed = chunksGone.size.toLong + vectorsGone.size
-      admit(left.size + gone.size + pages.size + unnamed,
-        left.iterator.map(_._2.entries.toLong).sum + gone.iterator.map(_.old.fold(0)(_.entries).toLong).sum + pages.size + unnamed,
-        left.iterator.map(_._4).sum + pages.iterator.map(_._2).sum)
+      admit(left.size + gone.size + pages.size + unnamed, effective.iterator.map(_.entries).sum + pages.size + unnamed, left.iterator.map(_._4).sum + pages.iterator.map(_._2).sum)
       inserted(Chunks, pages)
       val (fresh, changed) = left.partition(_._1.old.isEmpty)
       inserted(Sources, fresh.map((_, _, document, bytes) => document -> bytes))

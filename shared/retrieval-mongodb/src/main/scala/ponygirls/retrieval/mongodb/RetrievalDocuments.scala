@@ -228,6 +228,13 @@ private[mongodb] final case class SourceDoc(version: String, digest: String, tar
   /** The entries the document has in the collection's indexes: its `_id`, its place in the queue's index, and one
     * for each label of its audience (one for an audience without a label). */
   def entries: Int = 2 + math.max(audience.size, 1)
+  /** Of those entries, the ones that the document `next` of the same source has not: an entry for each label that
+    * `next` has not (the one entry of an audience without a label, where `next` has labels), and the place in the
+    * queue's index where that of `next` is another. What a replacement of this document by `next` deletes. */
+  def entriesGone(next: SourceDoc): Int = {
+    val labels = if (audience.isEmpty) (if (next.audience.isEmpty) 0 else 1) else { val kept = next.audience.toSet; audience.count(label => !kept(label)) }
+    labels + (if (queue == next.queue) 0 else 1)
+  }
   def document(key: String, ns: String): BsonDocument = Doc("_id" -> Doc.text(key), "ns" -> Doc.text(ns), "version" -> Doc.text(version), "digest" -> Doc.text(digest),
     "target" -> Doc.text(target), "epoch" -> Doc.long(epoch), "head" -> Doc.optional(head)(_.document), "parked" -> Doc.flag(parked), "indexed" -> Doc.optional(indexed)(_.document),
     "eligible" -> Doc.flag(eligible), "archived" -> Doc.flag(archived), "expires" -> Doc.optional(expires)(Doc.text), "audience" -> Doc.texts(audience),

@@ -42,28 +42,26 @@ import scala.concurrent.duration.*
   */
 final case class PreferenceDocuments(collection: String, prefix: String, key: String => String, defaultEnabled: Boolean)
 
-/** The bounds of an index on MongoDB; all fields required.
+/** The bounds of an index on MongoDB that are the library's own; all fields required. How many documents and index
+  * entries a unit may write is no bound of the library: it is the store's (`MongoLimits.unitDocuments`,
+  * `unitIndexEntries`), held by the unit, to which every call declares what it writes.
   *
-  * @param unitDocuments the most documents the calls of one view write and delete in their unit together
-  * @param unitIndexEntries the most index entries those documents have together (a source's document: its `_id`, its
-  *   place in the queue's index and one for each label of its audience; a page: its `_id`)
-  * @param unitBytes the most bytes of the documents those calls write, by an upper estimate of their encoding
+  * @param unitBytes the most bytes of the documents that the library's calls write in one unit, by an upper estimate
+  *   of their encoding: counted for the unit, whichever of the library's views and indexes the calls are made through
   * @param pageChunks the most chunks a page of chunks holds
   * @param pageBytes the most bytes a page of chunks has, by an upper estimate of its encoding; at most what a document
   *   may hold (`MongoStore.DocumentBytes`). A chunk whose text does not fit is cut over several pages */
-final case class RetrievalLimits(unitDocuments: Int, unitIndexEntries: Int, unitBytes: Int, pageChunks: Int, pageBytes: Int) {
+final case class RetrievalLimits(unitBytes: Int, pageChunks: Int, pageBytes: Int) {
   /** `config` for bounds no index can have. */
-  def validate(): Unit = RetrievalChecks(unitDocuments >= 1 && unitIndexEntries >= 1 && unitBytes >= 1 && pageChunks >= 1 && pageBytes >= 1 && pageBytes <= MongoStore.DocumentBytes,
+  def validate(): Unit = RetrievalChecks(unitBytes >= 1 && pageChunks >= 1 && pageBytes >= 1 && pageBytes <= MongoStore.DocumentBytes,
     "config", "the bounds of a retrieval index are positive, and a page is no larger than a document")
 }
 object RetrievalLimits {
-  /** The production bounds. Documents and index entries of a unit: the runtime's (`MongoStore.UnitDocuments`,
-    * `MongoStore.UnitIndexEntries`: 25 000 and 100 000, half of what a transaction was measured to fail from and
-    * less). Bytes of a unit: 32 MiB, a quarter of the 128 MiB that were measured to commit in one transaction at a
-    * cache of 1 GiB; a head of 12 MiB and an acceptance of 15 MiB committed in 3.6 s and 2.0 s. A page of chunks:
-    * 256 chunks, so that a source of the most chunks the port takes (100 000) is 391 pages, and 8 MiB, half of what
-    * a document may hold. */
-  val production: RetrievalLimits = RetrievalLimits(MongoStore.UnitDocuments, MongoStore.UnitIndexEntries, 32 * 1024 * 1024, 256, 8 * 1024 * 1024)
+  /** The production bounds. Bytes of a unit: 32 MiB, a quarter of the 128 MiB that were measured to commit in one
+    * transaction at a cache of 1 GiB; a head of 12 MiB and an acceptance of 15 MiB committed in 3.6 s and 2.0 s. A
+    * page of chunks: 256 chunks, so that a source of the most chunks the port takes (100 000) is 391 pages, and
+    * 8 MiB, half of what a document may hold. */
+  val production: RetrievalLimits = RetrievalLimits(32 * 1024 * 1024, 256, 8 * 1024 * 1024)
 }
 
 /** The retrieval index of one namespace on the MongoDB runtime (`shared/mongodb-runtime`): the whole of
@@ -114,22 +112,35 @@ object RetrievalLimits {
   *    of their sources and then of their chunks.
   *  - ''A query's id prefixes'' (`RetrievalQuery.under`) are ignored: every query reads its scope.
   *
-  * '''The bound of a unit.''' A view counts what its calls write and delete: documents, index entries and bytes. A
-  * call that would take the count beyond a bound of `limits` fails `unit-too-large`
-  * (`ponygirls.storage.StorageFailureClass`) before its first write, and the unit is to be abandoned as after any
-  * failed call. The count is the view's: what the caller writes besides in the same unit, and what another view of
-  * the unit writes, is not in it. Under the production bounds the largest unit of one call that cannot exceed by
-  * itself is the purge of a source of 100 000 chunks whose head, indexed chunks and publication are three heads and
-  * whose publication is of another job than its own: its document, three times 391 pages of chunks and twice 1 563
-  * pages of vectors by their names, 4 300 documents (a few more where bytes, and not their number, end a head's
-  * pages). `putAll` and `purgeAll` exceed with the sources they are given (beyond 12 500 small new sources, beyond
-  * 8 333 small ones): their caller gives fewer a unit. A source of 99 999 labels or more (fewer by the pages of a
-  * new head), or whose new head's chunks are more than `limits.unitBytes`, cannot be projected on this store; nor
-  * can one whose document (its audience, attributes and owners, and a number for each page of its chunks) is beyond
-  * what a document holds (`MongoStore.DocumentBytes`), nor one with a chunk whose words do not fit a page.
+  * '''The bound of a unit.''' The count of what a unit writes is the unit's, not a view's. Before its first write
+  * every call declares to its unit what it is about to write (`WriteUnit.admit`): the documents it writes, changes
+  * and deletes, and their index entries (a source's document: its `_id`, its place in the queue's index and one for
+  * each label of its audience; a page: one). An entry that a call deletes counts as one that it writes: a
+  * replacement of a source's document counts the entries of the document it leaves and, of the document it found,
+  * those that the one it leaves has not. The unit adds up what is declared in it, by every view of every index and
+  * by the caller for its own writes, and fails `unit-too-large` (`ponygirls.storage.StorageFailureClass`) beyond the
+  * store's bound of a unit (`MongoLimits.unitDocuments`, `unitIndexEntries`; production's are 25 000 and 100 000);
+  * the unit is to be abandoned, as after any failed call. A write of the caller that the caller does not declare is
+  * counted by nobody. Beside it the library bounds the bytes of what its own calls write in a unit
+  * (`limits.unitBytes`), counted for the unit over all its views and indexes, with the same failure.
+  *
+  * Under the production bounds of the store the documents of one call about one source are 4 300 at the most (the
+  * purge of a source of 100 000 chunks whose head, indexed chunks and publication are three heads and whose
+  * publication is of another job than its own: its document, three times 391 pages of chunks and twice 1 563 pages
+  * of vectors by their names; a few more where bytes, and not their number, end a head's pages). `putAll` and
+  * `purgeAll` exceed with the sources they are given (beyond 12 500 small new sources, beyond 8 333 small ones):
+  * their caller gives fewer a unit. A call about one source exceeds by the source's labels, which every such call
+  * counts again. A new source of 99 999 labels less its pages cannot be projected. A source of fewer can, and then
+  * its publication exceeds from 99 998 labels less the pages it deletes, its removal from 99 997 less the pages it
+  * deletes, and its purge from 99 999 less the pages it names (from 95 700 for a source of the most pages). Its
+  * caller projects such a source with fewer labels first, which is one unit: a projection that only takes labels
+  * away counts each label once, and one that puts other labels in their place counts both. A source whose new
+  * head's chunks are more than `limits.unitBytes` cannot be projected on this store; nor can one whose document (its
+  * audience, attributes and owners, and a number for each page of its chunks) is beyond what a document holds
+  * (`MongoStore.DocumentBytes`), nor one with a chunk whose words do not fit a page.
   *
   * `candidatesPerLeg`: the candidate window of a leg of a semantic or hybrid query. `preferences`: the accounts'
-  * indexing preferences; None for an index that is not account-controlled. `limits`: the bounds
+  * indexing preferences; None for an index that is not account-controlled. `limits`: the library's own bounds
   * ([[RetrievalLimits.production]] in a service).
   */
 final class MongoRetrieval(val namespace: String, val profile: Option[RetrievalProfile], private[mongodb] val candidatesPerLeg: Int,
@@ -144,7 +155,8 @@ final class MongoRetrieval(val namespace: String, val profile: Option[RetrievalP
   private[mongodb] def rankingLimit(mode: RetrievalMode): Int = if (mode == RetrievalMode.Hybrid) candidatesPerLeg * 2 else candidatesPerLeg
 
   /** The index inside the caller's unit of work: every call reads and writes through `unit` and takes part in it.
-    * Nothing here opens or ends a unit. The view counts what its own calls write against the bound of a unit. */
+    * Nothing here opens or ends a unit. Every call declares what it writes to `unit`: any number of views of one
+    * unit, of this index and of others, share the unit's one count. */
   def on(unit: WriteUnit): RetrievalUnit = new RetrievalWrites(this, unit)
   /** As [[on]], for a unit of the caller that only reads: the view has no call that writes. */
   def reads(unit: ReadUnit): RetrievalReads = new RetrievalViews(this, unit)
@@ -246,16 +258,18 @@ object MongoRetrieval {
     * database has none. What a service calls at its start, after `store.direct.prepare()` and before it opens an
     * index or a ledger; repeatable, and blocking as the runtime's own calls are. `config` for a database whose
     * layout is another number than [[Layout]]. A database that has the number costs one read of one document
-    * beside the calls that make nothing. The number is written in a unit of the store: of two processes that lay
-    * one database out for the first time at once, one can fail `conflict-with-writer`, and finds the number when it
-    * calls again. */
+    * beside the calls that make nothing. The number is written in a unit of the store, which is told of the one
+    * document: of two processes that lay one database out for the first time at once, one can fail
+    * `conflict-with-writer`, and finds the number when it calls again. */
   def prepare(store: MongoStore): Unit = {
     Collections.foreach((name, indexes) => store.direct.ensure(name, indexes))
     store.write { unit =>
       val layouts = unit.in(Layouts)
       layouts.get(LayoutId) match {
         case Some(held) => if (Stored(Layouts, held).int("n") != Layout) throw RetrievalError("config", OtherLayout)
-        case None => layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
+        case None =>
+          unit.admit(1L, 1L)
+          layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
       }
     }
   }

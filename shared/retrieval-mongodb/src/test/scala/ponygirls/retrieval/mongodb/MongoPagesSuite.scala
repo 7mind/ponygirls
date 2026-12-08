@@ -25,12 +25,9 @@ final class MongoPagesSuite extends ServerSuite {
     def claim(): WorkClaim = index.unit(_.claim(600, Instant.now())).getOrElse(fail("no job is due"))
     def head(id: String): Head = backend.sources(namespace).collectFirst { case (`id`, held) => held.head }.flatten.getOrElse(fail(s"no head of $id"))
     def keys(collection: String): Vector[String] = db.rows(collection).map(Stored(collection, _).id)
-    /** A unit of the adapter's calls: whether it sent a write, and what the view counted. */
-    def unit(work: RetrievalUnit => Any): (Boolean, Written) = backend.store.write { opened =>
-      val view = new RetrievalWrites(adapter, opened)
-      work(view)
-      (opened.wrote, view.written)
-    }
+    /** A unit of the adapter's calls, held to declare exactly so many documents and index entries to its unit
+      * ([[MongoBackend.counted]]): whether it sent a write, and the bytes the library counted in it. */
+    def unit(documents: Long, entries: Long)(work: RetrievalUnit => Any): (Boolean, Long) = backend.counted(adapter, documents, entries)(work)
     def semantic(n: Int): RetrievalPage = index.read(_.search(query(RetrievalMode.Semantic), Some(leaning(n))))
     def hybrid(text: String, n: Int): RetrievalPage = index.read(_.search(query(RetrievalMode.Hybrid).copy(text = text), Some(leaning(n))))
   }
@@ -134,13 +131,14 @@ final class MongoPagesSuite extends ServerSuite {
     val job = opened.backend.sources("vectors").head._2.job.get
     assertEquals(job.pages, Vector(0, 64, 128).map(first => s"${job.id}/$first"))
     def held: Vector[(String, Vector[Int])] = db.rows(MongoRetrieval.Vectors).map(Stored(MongoRetrieval.Vectors, _)).map(page => page.id -> Fields.documents(page, "held").map(_.int("n")))
-    def accept(ordinals: Range): (Boolean, Written) = opened.unit(_.accept(claim, ordinals.start, ordinals.toList.map(leaning)))
+    /** An acceptance that writes so many pages: a document and an index entry each. */
+    def accept(ordinals: Range, pages: Int): (Boolean, Long) = opened.unit(pages, pages)(_.accept(claim, ordinals.start, ordinals.toList.map(leaning)))
     // The end first: the page of 64 to 127 is made with its last ordinals, and gets the earlier ones afterwards.
-    assertEquals(accept(120 until Count), (true, Written(2, 2, 2 * RetrievalWrites.PageFraming + 30L * (3 * RetrievalWrites.ComponentBytes + RetrievalWrites.VectorFraming))))
+    assertEquals(accept(120 until Count, 2), (true, 2 * RetrievalWrites.PageFraming + 30L * (3 * RetrievalWrites.ComponentBytes + RetrievalWrites.VectorFraming)))
     assertEquals(held.sortBy(_._2.head), Vector(s"${job.id}/64" -> (120 until 128).toVector, s"${job.id}/128" -> (128 until Count).toVector))
     assertEquals(opened.index.read(_.accepted(claim, 0, Count)), None)
-    assertEquals(accept(0 until 100)._2.documents, 2L)
-    assertEquals(accept(100 until 120)._2.documents, 1L)
+    assertEquals(accept(0 until 100, 2)._1, true)
+    assertEquals(accept(100 until 120, 1)._1, true)
     assertEquals(held.sortBy(_._2.head), Vector(s"${job.id}/0" -> (0 until 64).toVector, s"${job.id}/64" -> (64 until 128).toVector, s"${job.id}/128" -> (128 until Count).toVector))
     val all = opened.index.read(_.accepted(claim, 0, Count))
     assertEquals(all.map(_.size), Some(Count))
@@ -148,8 +146,8 @@ final class MongoPagesSuite extends ServerSuite {
     assertEquals(opened.index.read(_.accepted(claim, 60, 10)), all.map(_.slice(60, 70)))
     // The same vectors again, whole and in batches of another size: nothing is written.
     val written = opened.backend.store.read(_.head)
-    assertEquals(accept(0 until Count), (false, Written(0, 0, 0)))
-    (0 until Count).grouped(37).foreach(batch => assertEquals(accept(batch.head to batch.last), (false, Written(0, 0, 0))))
+    assertEquals(accept(0 until Count, 0), (false, 0L))
+    (0 until Count).grouped(37).foreach(batch => assertEquals(accept(batch.head to batch.last, 0), (false, 0L)))
     assertEquals(opened.backend.store.read(_.head), written)
     assertEquals(intercept[RetrievalError](opened.index.unit(_.accept(claim, 70, List(vector)))).code, "conflict")
     // A batch that holds an accepted vector and a new one's conflict writes neither.
@@ -209,23 +207,25 @@ final class MongoPagesSuite extends ServerSuite {
     val other = opened.claim()
     assertEquals(opened.index.unit(_.fail(other, t0)), Some(t0.plusSeconds(2)))
     val before = (opened.backend.store.read(_.head), opened.backend.held("unchanged"))
-    val nothing = (false, Written(0, 0, 0))
-    assertEquals(opened.unit(_.put(held.head)), nothing)
-    assertEquals(opened.unit(_.putAll(held)), nothing)
-    assertEquals(opened.unit(_.putAll(held.reverse ++ held)), nothing)
-    assertEquals(opened.unit(_.remove("absent")), nothing)
-    assertEquals(opened.unit(_.purge("absent")), nothing)
-    assertEquals(opened.unit(_.purgeAll(List("absent", "nor-this", "absent"))), nothing)
-    assertEquals(opened.unit(_.purgeAll(Nil)), nothing)
-    assertEquals(opened.unit(_.backfillPublishedOwners("one")(_ => fail("an index without account control asks for no owners"))), nothing)
-    assertEquals(opened.unit(unit => assertEquals(unit.claim(30, t0), None)), nothing)
-    assertEquals(opened.unit(unit => assertEquals(unit.publish(claim), published)), nothing)
-    assertEquals(opened.unit(unit => assertEquals(unit.fail(other, t0), None)), nothing)
-    assertEquals(opened.unit(unit => assertEquals(unit.outstanding(held), Outstanding(Set.empty, Set.empty))), nothing)
+    // No write was sent, no byte counted, and nothing declared: the unit admits the call beside the whole of its bound.
+    val nothing = (false, 0L)
+    def unchanged(work: RetrievalUnit => Any): (Boolean, Long) = opened.unit(0, 0)(work)
+    assertEquals(unchanged(_.put(held.head)), nothing)
+    assertEquals(unchanged(_.putAll(held)), nothing)
+    assertEquals(unchanged(_.putAll(held.reverse ++ held)), nothing)
+    assertEquals(unchanged(_.remove("absent")), nothing)
+    assertEquals(unchanged(_.purge("absent")), nothing)
+    assertEquals(unchanged(_.purgeAll(List("absent", "nor-this", "absent"))), nothing)
+    assertEquals(unchanged(_.purgeAll(Nil)), nothing)
+    assertEquals(unchanged(_.backfillPublishedOwners("one")(_ => fail("an index without account control asks for no owners"))), nothing)
+    assertEquals(unchanged(unit => assertEquals(unit.claim(30, t0), None)), nothing)
+    assertEquals(unchanged(unit => assertEquals(unit.publish(claim), published)), nothing)
+    assertEquals(unchanged(unit => assertEquals(unit.fail(other, t0), None)), nothing)
+    assertEquals(unchanged(unit => assertEquals(unit.outstanding(held), Outstanding(Set.empty, Set.empty))), nothing)
     assertEquals((opened.backend.store.read(_.head), opened.backend.held("unchanged")), before)
-    // Beside them, a call that changes something writes once, and the head moves by one.
-    val changed = opened.unit(_.put(held.head.copy(archived = true)))
-    assertEquals(changed, (true, Written(1, 3, Encoded.bytes(opened.backend.document("unchanged", "one").get).toLong)))
+    // Beside them, a call that changes something writes once, and the head moves by one: its document, with its three index entries.
+    val changed = opened.unit(1, 3)(_.put(held.head.copy(archived = true)))
+    assertEquals(changed, (true, Encoded.bytes(opened.backend.document("unchanged", "one").get).toLong))
     assertEquals(opened.backend.store.read(_.head), before._1 + 1)
   }
 }

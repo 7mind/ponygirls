@@ -17,7 +17,7 @@ index.indexState(unit: ReadUnit, now): IndexState       // the state of the inde
 index.probe(store, clock, deadline): IndexProbe
 val ledger = new MongoManifestLedger(namespace)         // current(unit), history(unit, limit), on(unit: WriteUnit), units(store)
 PreferenceDocuments(collection, prefix, key: String => String, defaultEnabled)
-RetrievalLimits.production                              // the bounds a service gives; MongoRetrieval.CandidatesPerLeg is the production window (1000)
+RetrievalLimits.production                              // the library's own bounds a service gives; MongoRetrieval.CandidatesPerLeg is the production window (1000)
 ```
 
 `on` and `reads` are the counterparts of `PostgresRetrieval.on(connection)` and `ClickHouseRetrieval.on(view)`: they
@@ -105,34 +105,68 @@ source's all. After `remove` the job, superseded, still names its vectors until 
 ## The bound of a unit
 
 The runtime's units are transactions, and a transaction fails from about 200 000 documents and index entries together
-(`shared/mongodb-runtime/README.md`, "What a unit can hold"). A view (`index.on(unit)`) therefore counts what its
-calls write and delete in the unit: documents, index entries (a source's document: its `_id`, its place in `queue`
-and one for each label of its audience; a page: one) and the bytes of what it writes, by an upper estimate. A call
-that would take the count beyond a bound of the index's `RetrievalLimits` fails `unit-too-large`
-(`ponygirls.storage.StorageFailureClass`) **before its first write**; the unit is to be abandoned, as after any
-failed call. The production bounds (`RetrievalLimits.production`): 25 000 documents and 100 000 index entries
-(`MongoStore.UnitDocuments`, `UnitIndexEntries`) and 32 MiB, a quarter of the 128 MiB that were measured to commit.
-A page that a document names need not exist (a job names the pages of the vectors it may yet be given); it counts as
-a deleted document all the same, since the count is taken before anything is written.
+(`shared/mongodb-runtime/README.md`, "What a unit can hold"). So a store on the runtime bounds what a unit writes: at
+most `MongoLimits.unitDocuments` documents and `unitIndexEntries` index entries, in production 25 000 and 100 000
+(`MongoStore.UnitDocuments`, `UnitIndexEntries`).
+
+**The count is the unit's, not a view's.** Before its first write every call of this library declares to its unit
+what it is about to write (`WriteUnit.admit`). The unit adds up what is declared in it: by every view of every index
+(`index.on(unit)` any number of times, two indexes, the ledger's adoptions) and by the caller. A declaration that
+takes the unit beyond the store's bound fails `unit-too-large` (`ponygirls.storage.StorageFailureClass`) **before the
+write**; the unit is to be abandoned, as after any failed call. **A caller's own writes in the same unit count if the
+caller declares them** (`unit.admit(documents, indexEntries)` before it writes them); a write that nobody declares is
+counted by nobody.
+
+What a call declares:
+
+- **documents:** one for each source's document that it writes or deletes, and one for each page that it adds or
+  deletes. A page that a document names need not exist (a job names the pages of the vectors it may yet be given); it
+  counts as a deleted document all the same, since the count is taken before anything is written.
+- **index entries:** of a source's document its `_id`, its place in `queue` and one for each label of its audience
+  (one for an audience without a label); of a page, one. **An entry that a call deletes counts as one that it
+  writes.** A replacement of a source's document counts every entry of the document it leaves and, of the document it
+  found, the entries that the one it leaves has not: each label that is gone, and its place in the queue where that
+  changes. A deleted document counts all its entries.
+
+**Bytes are the library's own bound**, since the runtime counts none: `RetrievalLimits.unitBytes`, in production
+32 MiB, a quarter of the 128 MiB that were measured to commit. It bounds the documents and pages that the library's
+calls write in one unit, by an upper estimate, and is counted for the unit over all its views and indexes. What the
+caller writes besides is not in it.
 
 With C the chunks of a source, P its pages of chunks (391 for 100 000 small chunks), Q = ⌈C/64⌉ its pages of vectors
-(1 563 at the most) and E = 2 + its audience labels (at least 3):
+(1 563 at the most), A the labels of its audience and E = 2 + A (3 without a label):
 
-| Call | Documents | Index entries | Can it exceed alone |
-|---|---|---|---|
-| `put`, head kept | 0 or 1, and deleted: up to P where a parked head becomes the indexed one | E + as many | from 99 999 labels |
-| `put`, new head | 1 + P, and deleted: up to 2 P + Q of what it replaces | E + as many | by its labels, or by its chunks beyond 32 MiB: such a source cannot be projected on this store |
-| `putAll` | the sum of its sources (a small new source: 2) | the sum | beyond 12 500 small new sources: the caller gives fewer a unit |
-| `backfillPublishedOwners`, `claim`, `renew`, `fail` | 1 | E | no |
-| `accept` of m vectors | at most ⌈m/64⌉ + 1 | as many | by more than 32 MiB of vectors (about 2 080 of 4 000 dimensions); a worker's batch is at most 1 024 |
-| `publish` | 1, and deleted: up to 2 P + Q, of the earlier publication and of what was indexed before a parked head | E + as many | no |
-| `remove` | 1, and deleted: up to 3 P + Q | E + as many | no |
-| `purge` | 1 + up to 3 P + 2 Q: 4 300 at the most | E + as many | no |
-| `purgeAll` | the sum of its sources (a small one: 3) | the sum | beyond 8 333 small sources: the caller gives fewer ids a unit (the port gives a purge no steps) |
+| Call | Documents | Index entries |
+|---|---|---|
+| `put`, head kept | 0 or 1, and deleted: up to P where a parked head becomes the indexed one | E, each label it takes away, 1 where the job enters or leaves the queue, and the deleted pages |
+| `put`, new head | 1 + P, and deleted: up to 2 P + Q of what it replaces | the same, and P |
+| `putAll` | the sum of its sources (a small new source: 2) | the sum (a small new source: 4) |
+| `claim`, `renew`, `fail` | 1 | E |
+| `backfillPublishedOwners` | 1 | E, and 1 where it queues a job |
+| `accept` of m vectors | at most ⌈m/64⌉ + 1 | as many |
+| `publish` | 1, and deleted: up to 2 P + Q, of the earlier publication and of what was indexed before a parked head | E + 1 and the deleted pages |
+| `remove` | 1, and deleted: up to 3 P + Q | 3 + A, 1 where the job was in the queue, and the deleted pages |
+| `purge` | 1 + up to 3 P + 2 Q: 4 300 at the most | E and the named pages |
+| `purgeAll` | the sum of its sources (a small one: 3) | the sum (a small one: 5) |
+| `adopt` (the ledger) | 1 | 1 |
 
-The count is the view's: what the caller writes besides in the same unit, and what another view of the unit writes,
-is not in it. Beside the bound of a unit, one document holds 16 MiB (`MongoStore.DocumentBytes`): a source whose
-audience, attributes and owners (with a number for each page of its chunks) do not fit its document is refused
+What exceeds under the production bounds, and what its caller does:
+
+- **`putAll` beyond 12 500 small new sources, `purgeAll` beyond 8 333 small ones:** the caller gives fewer a unit (the
+  port gives a purge no steps).
+- **A source by its labels.** A new source of 99 999 labels less its pages cannot be projected. A source of fewer
+  can, and a later call about it can still exceed, since every such call counts the labels again: its publication
+  from 99 998 labels less the pages it deletes, its removal from 99 997 less the pages it deletes, its purge from
+  99 999 less the pages it names (from 95 700 for a source of the most pages). So a source of that many labels can be
+  projected and then not published, not removed or not purged in one unit. Its caller projects it with fewer labels
+  first: a projection that only takes labels away counts each label once, so it is one unit. A projection that puts
+  other labels in the place of labels counts both.
+- **A source by its bytes:** a new head whose chunks are more than 32 MiB cannot be projected on this store; an
+  acceptance of more than 32 MiB of vectors (about 2 080 of 4 000 dimensions) is refused, and a worker's batch is at
+  most 1 024.
+
+Beside the bound of a unit, one document holds 16 MiB (`MongoStore.DocumentBytes`): a source whose audience,
+attributes and owners (with a number for each page of its chunks) do not fit its document is refused
 `unit-too-large`, and so is a chunk whose distinct words do not fit a page (a query by words needs them in one place).
 
 ## Claims, and the worker's poll
@@ -240,7 +274,9 @@ where PostgreSQL and ClickHouse fail with an `IllegalStateException`.
 
 ## What a start calls, and in which order
 
-1. `MongoStore.open(...)` and `store.direct.prepare()`: the runtime's own.
+1. `MongoStore.open(...)` and `store.direct.prepare()`: the runtime's own. The store's `MongoLimits` hold the bound
+   of a unit that every call of the index is counted against (`MongoLimits.production`: 25 000 documents, 100 000
+   index entries).
 2. `MongoRetrieval.prepare(store)`: the collections, the indexes and the layout's number. It is blocking and
    repeatable; of two processes that lay one database out for the first time at once, one can fail
    `conflict-with-writer` and finds the number when it calls again.
@@ -253,19 +289,20 @@ where PostgreSQL and ClickHouse fail with an `IllegalStateException`.
 ## Failures
 
 A refusal of the port is a `RetrievalError`. The store's own failures reach a caller as the runtime raises them: the
-four classes every storage port names (`ponygirls.storage.StorageFailure`: `unit-too-large`, also from the view's own
-count; `unit-too-long`; `conflict-with-writer`; `outcome-unknown`), the runtime's own (`MongoFailure`:
-`store-unavailable`, `store-fault`, `store-layout`, `stored-row`) and those of its admission (`RuntimeFailure`).
-`RetrievalStore.failureCode` names each by its code. After each of them but `outcome-unknown` nothing of the unit
-exists.
+four classes every storage port names (`ponygirls.storage.StorageFailure`: `unit-too-large`, also from the unit's
+count and from the library's count of bytes; `unit-too-long`; `conflict-with-writer`; `outcome-unknown`), the
+runtime's own (`MongoFailure`: `store-unavailable`, `store-fault`, `store-layout`, `stored-row`) and those of its
+admission (`RuntimeFailure`). `RetrievalStore.failureCode` names each by its code. After each of them but
+`outcome-unknown` nothing of the unit exists.
 
 ## Limits, and where this store differs from the ClickHouse index
 
 - No index of words, and a query's id prefixes are ignored ("Search rules"): ClickHouse has the server's text index
   over the words and reads the sources under a query's prefixes.
-- A unit is bounded by what this module counts ("The bound of a unit"): `putAll` beyond 12 500 small new sources and
-  `purgeAll` beyond 8 333 fail `unit-too-large`, and a source of 99 999 audience labels, or of more than 32 MiB of
-  chunks, cannot be projected. ClickHouse bounds a unit by its engine's block.
+- A unit is bounded by what its calls declare to it ("The bound of a unit"): `putAll` beyond 12 500 small new sources
+  and `purgeAll` beyond 8 333 fail `unit-too-large`; a source of 99 999 audience labels, or of more than 32 MiB of
+  chunks, cannot be projected; and a source of nearly as many labels can be projected and then not published,
+  removed or purged until it is projected with fewer. ClickHouse bounds a unit by its engine's block.
 - Audience, attributes and owners are kept as written, in the source's document, which holds 16 MiB; ClickHouse keeps
   digests of them, which always fit and are exact up to SHA-256. A chunk's text of any size the unit admits is kept
   (cut over pages); a chunk whose distinct words do not fit a page of 8 MiB is refused.
@@ -302,7 +339,8 @@ and as many vectors of 1 024 dimensions, in the documents and pages above:
   2.0 s; the count for a publication 14 ms; `purgeAll` of 5 000 published sources 0.27 s.
 
 In this module's suites, on the owned server: `putAll` of 12 500 small new sources (25 000 documents, 50 000 index
-entries) and a source of 99 998 labels (100 000 index entries) commit, each in one unit at the production bounds.
+entries), a source of 99 998 labels (100 000 index entries), and a projection that takes 20 000 labels away and
+writes 79 998 others, commit, each in one unit at the production bounds.
 
 Not measured: the read of the preference documents and the owners' filter with many accounts; a cache other than
 1 GiB; whether the planner keeps the statements' plans at other sizes; `$similarityCosine` against the in-memory
@@ -325,17 +363,24 @@ own.
   processes). After every case of the index's suites the database is held to be consistent: every page is named by
   a source's document, every named page of chunks exists, and each document's `queue` is what its job and scope
   imply.
-- **What only this store has:** `MongoSearchSuite` (`words-v1` and the ranking against the in-memory index on the
-  corpora the ClickHouse index is held on, the port's longest text, the order of equal candidates of sources whose
-  keys begin alike), `MongoPagesSuite` (a head of several pages, a chunk cut over pages, a chunk of 9 MiB under the
-  production bounds, a chunk whose words do not fit a page, vectors in pages of their ordinals in any order of
-  batches, a page deleted with its last name, calls that change nothing and send no write), `MongoBoundsSuite` (the production bounds; what each call counts; the
-  refusals at the production bounds for `putAll`, `purgeAll`, a source's labels, its chunks and its document, and at
-  small bounds elsewhere), `MongoPollSuite` (a poll beside a held unit that writes, a job taken between the look and
-  the unit, two stores that poll one index, the look against the claim), `MongoAccountSuite` (choice, override,
-  default and epoch over the preference documents; preferences read in the asking unit),
-  `MongoIndexProbeSuite` (the probe as a unit that only reads, its deadline on the server, its refusals) and
-  `MongoManifestLedgerSuite` (the ledger's documents, units of two stores, a document `adopt` did not write).
+- **What only this store has:**
+  - `MongoSearchSuite`: `words-v1` and the ranking against the in-memory index on the corpora the ClickHouse index is
+    held on, the port's longest text, the order of equal candidates of sources whose keys begin alike.
+  - `MongoPagesSuite`: a head of several pages, a chunk cut over pages, a chunk of 9 MiB under the production bounds,
+    a chunk whose words do not fit a page, vectors in pages of their ordinals in any order of batches, a page deleted
+    with its last name, calls that change nothing, send no write and declare nothing.
+  - `MongoBoundsSuite`: what each call declares to its unit, to the document and the index entry; the refusals at the
+    store's production bounds for `putAll`, `purgeAll`, a source's labels, its chunks and its document; the entries
+    that a call deletes; one count for the views, the indexes, the ledger and the caller's own writes of a unit; the
+    library's bytes of a unit.
+  - `MongoPollSuite`: a poll beside a held unit that writes, a job taken between the look and the unit, two stores
+    that poll one index, the look against the claim, a lease at its own instant, instants that microseconds do not
+    hold.
+  - `MongoAccountSuite`: choice, override, default and epoch over the preference documents; preferences read in the
+    asking unit; a document that is not as stated, in a call about one source and in a statement over many; an
+    attribution whose callback uses its view.
+  - `MongoIndexProbeSuite`: the probe as a unit that only reads, its deadline on the server, its refusals.
+  - `MongoManifestLedgerSuite`: the ledger's documents, units of two stores, a document `adopt` did not write.
 
 ## What is not built
 

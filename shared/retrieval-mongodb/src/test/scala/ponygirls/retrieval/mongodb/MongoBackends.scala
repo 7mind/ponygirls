@@ -6,8 +6,9 @@ import java.util.concurrent.atomic.AtomicInteger
 import org.bson.{BsonDocument, BsonNull}
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.mongodb.{Doc, MongoStore, OwnedMongo, Query, ReadUnit, Stored, TestDatabase, WriteUnit}
-import ponygirls.retrieval.{CandidatePolicy, IndexProbe, ManifestLedgerStore, RetrievalChecks, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.{CandidatePolicy, IndexProbe, ManifestLedgerStore, RetrievalChecks, RetrievalProfile, RetrievalStore, RetrievalUnit}
 import ponygirls.retrieval.contract.{Backend, BackendSuite, LedgerBackend}
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
 /** The accounts' indexing preferences as the cases keep them in the test's database: the stand-in of the account
@@ -23,7 +24,8 @@ private[mongodb] object TestPreferences {
   private def flag(choice: IndexingChoice) = choice.setting.fold(BsonNull.VALUE)(Doc.flag)
   private def choice(setting: Option[Boolean]): IndexingChoice = IndexingChoice.values.find(_.setting == setting).get
   /** Changes the account's preference in the caller's unit: nothing where `select` leaves it as it is; else the
-    * epoch advances exactly when the change turns the account's effective indexing on or off under `policy`. */
+    * epoch advances exactly when the change turns the account's effective indexing on or off under `policy`. The
+    * one document is declared to the unit, as an adapter declares what it writes. */
   def change(unit: WriteUnit, policy: IndexingPolicy, owner: String)(select: IndexingPreference => IndexingPreference): Unit = {
     val id = Prefix + key(owner)
     val before = unit.in(Collection).get(id).map(Stored(Collection, _)).fold(IndexingPreference.inherited) { held =>
@@ -32,6 +34,7 @@ private[mongodb] object TestPreferences {
     val requested = select(before)
     if (before != requested) {
       val epoch = if (before.enabled(policy) == requested.enabled(policy)) before.epoch else before.epoch + 1
+      unit.admit(1L, 1L)
       unit.in(Collection).put(Doc("_id" -> Doc.text(id), "choice" -> flag(requested.choice), "override" -> flag(requested.overrideChoice), "epoch" -> Doc.long(epoch)))
     }
   }
@@ -67,6 +70,26 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
     unit.in(Sources).updateAll(Doc("ns" -> Doc.text(Keys.base64(namespace)), "job.state" -> Doc.text(JobState.Running.code)),
       Doc("$set" -> Doc("job.lease" -> Doc.long(Doc.micros(unit.now) - MongoBackend.PastMicros))))
     ()
+  }
+
+  /** Makes the calls of `work` in one unit, through one view of `adapter`, and holds that together they declare
+    * exactly `documents` documents and `entries` index entries to the unit. A unit in which the caller has declared
+    * all of the store's bound of a unit but that much admits them; one in which it has declared one document more,
+    * or one index entry more, is refused `unit-too-large` and moves no head. Answers whether the unit that was kept
+    * sent a write, and the bytes the library counted in it. */
+  def counted(adapter: MongoRetrieval, documents: Long, entries: Long)(work: RetrievalUnit => Any): (Boolean, Long) = {
+    val (most, mostEntries) = (store.limits.unitDocuments.toLong, store.limits.unitIndexEntries.toLong)
+    def beside(declared: (Long, Long)): (Boolean, Long) = store.write { unit =>
+      unit.admit(declared._1, declared._2)
+      work(adapter.on(unit))
+      (unit.wrote, UnitBytes.of(unit))
+    }
+    val head = store.read(_.head)
+    List((most - documents + 1, mostEntries - entries), (most - documents, mostEntries - entries + 1)).foreach { declared =>
+      munit.Assertions.assertEquals(munit.Assertions.intercept[StorageFailure](beside(declared)).failureClass, StorageFailureClass.UnitTooLarge, s"with $declared declared beside")
+      munit.Assertions.assertEquals(store.read(_.head), head, "a refused unit moves no head")
+    }
+    beside((most - documents, mostEntries - entries))
   }
 
   private def ordered: Query = Query.all.sorted(Doc("_id" -> Doc.int(1)))
