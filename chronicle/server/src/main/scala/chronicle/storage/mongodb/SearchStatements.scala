@@ -37,10 +37,8 @@ private[mongodb] final case class SearchStatement[A](collection: Collection, pip
   * types or whose folds are not as many as its tags, an entry that holds a word without its count. */
 private[mongodb] object SearchStatements {
   import SearchPublication.{Branch, Current, Folds, Generated, Metadata, Owner, Profile, Project, Retired, RunFrom, RunGeneration, RunUntil, Runs, Start}
-  import SearchDocs.{vectors, words}
+  import SearchDocs.{Embedding, vectors, words}
   private val published: Collection = Published.collection
-  /** The field of a vector's document that holds the vector, as [[SearchDocs]] writes it. */
-  private val Embedding = "v"
 
   private def path(name: String): BsonValue = Doc.text("$" + name)
   private def call(operator: String, arguments: BsonValue*): BsonDocument = Doc(operator -> Doc.array(arguments))
