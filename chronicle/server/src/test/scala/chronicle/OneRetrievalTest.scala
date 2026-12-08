@@ -15,7 +15,8 @@ import scala.util.Try
   * here as RankedSearches.manyBefore keeps the statement for many matches of before its two steps. The authorization
   * and the filter are a sub-select for each row a leg reads; a text's lexical leg takes the best of every matching
   * piece. OneRetrievalTest holds the door's answers to it where the specification says they are today's
-  * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, OR.R19), and pins its texts by their digests. */
+  * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, OR.R19), and pins its texts by their digests, which
+  * it took where it held this builder equal to the product's (that suite at commit 7914b1c8b). */
 private[chronicle] object SearchBefore {
   private def filter(f: SearchFilter): (String,List[Sql.Param]) = {
     SearchPolicy.validate(f)
@@ -167,6 +168,10 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   /** A search's answer or its refusal. */
   private def outcome(search: => SearchResult): Either[(String,String),SearchResult] = Try(search).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other }
 
+  /** The typed text of `q` as the door is to give it to the retrieval: in hybrid mode a text that is not empty has
+    * its word query, the agents' own; no exclusion. */
+  private def typed(q: SearchQuery): PieceText =
+    PieceText(q.mode,east,Option.when(q.mode==SearchMode.Hybrid && q.query.nonEmpty)(WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(q.query)))),Nil)
   /** The statements of the sequence of a search by meaning among `sent`, each by its name: the lock statement, the
     * count of the admitted pieces, and the page statement of each way, known by their whole texts as the retrieval
     * builds them for this search. A statement that reads the search rows, the lists or a space's vectors and is
@@ -174,8 +179,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def sequence(s: PostgresStore,index: PostgresSearch,ranking: LexicalRanking,budget: SemanticLegBudget,reader: String,q: SearchQuery,scope: Option[Iterable[UUID]],sent: List[String]): List[String] = {
     val module=new PieceRetrieval(s.config,budget,ranking)
     val admission=index.admitted(reader,q.filter,scope.map(literal))
-    val words=Option.when(q.mode==SearchMode.Hybrid && q.query.nonEmpty)(WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(q.query))))
-    val text=PieceText(q.mode,east,words,Nil)
+    val text=typed(q)
     val ways=VectorWay.values.toList.filter(way => way!=VectorWay.Scope || scope.isDefined)
     val known=Map(lock -> "lock",module.count(admission,stored(s)).sql -> "count")++ways.map(way => index.pageStatement(module.candidates(admission,text,stored(s),way),q).sql -> way.toString)
     sent.flatMap(statement => known.get(statement).orElse(Option.when(List("ch_search_chunks","ch_search_words","ch_text_").exists(statement.contains))(s"another statement: $statement")))
@@ -368,12 +372,25 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val built=for((name,q) <- List("semantic" -> asked("",SearchMode.Semantic),"semantic, a filter" -> asked("",SearchMode.Semantic,filtered),"hybrid" -> asked("copper",SearchMode.Hybrid),
           "hybrid, a filter" -> asked("copper",SearchMode.Hybrid,filtered),"hybrid, no text" -> asked("",SearchMode.Hybrid));
           (way,pass,within) <- List(("the index",LegPass.Index,None),("exactly",LegPass.Exact,None),("the index, a scope",LegPass.Index,scope),("exactly, a scope",LegPass.Exact,scope))) yield {
-        val kept=SearchBefore.statement(s.postgres,s.config,"a",q,east,stored(s),pass,within)
-        // The builder of the base: this line stands while the product still builds that statement.
-        assertEquals(kept,s.search.statement("a",q,Some(east),Some(stored(s)),pass,within),s"$name, $way")
-        s"$name, $way" -> sha256(kept.sql)
+        s"$name, $way" -> sha256(SearchBefore.statement(s.postgres,s.config,"a",q,east,stored(s),pass,within).sql)
       }
       assertEquals(built,OneRetrievalPins.before(form))
+    }
+  }
+
+  test("specified: 5.2: for a mode that ranks by meaning the search's builder of a statement gives the retrieval's relations in the way that its arguments name: the pass through the index the walk, the exact pass the admitted sessions' pieces and under a scope the scope's ranking; no ranking chooses another statement; a missing vector is refused as before") {
+    PostgresAdapter.database(Fixtures.config(),form) { s =>
+      val module=new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production)
+      val filtered=none.copy(project=Some("alpha"),tags=List("gen-tag"),after=Some("2026-01-01T00:00:00Z"))
+      val scope=Some("{00000000-0000-0000-0000-000000000001}")
+      for(q <- List(asked("",SearchMode.Semantic),asked("",SearchMode.Semantic,filtered),asked("copper -zinc",SearchMode.Hybrid),asked("copper",SearchMode.Hybrid,filtered),asked("",SearchMode.Hybrid));
+          (pass,within,way) <- List((LegPass.Index,None,VectorWay.Index),(LegPass.Exact,None,VectorWay.Sessions),(LegPass.Index,scope,VectorWay.Index),(LegPass.Exact,scope,VectorWay.Scope))) {
+        val clue=s"${q.mode} `${q.query}`, ${q.filter}, $pass, $within"
+        val built=s.search.statement("a",q,Some(east),Some(stored(s)),pass,within)
+        assertEquals(built,module.candidates(s.search.admitted("a",q.filter,within),typed(q),stored(s),way),clue)
+        for(ranked <- Ranked.values) assertEquals(s.search.statement("a",q,Some(east),Some(stored(s)),pass,within,ranked),built,s"$clue, $ranked")
+        assertEquals(outcome { s.search.statement("a",q,None,Some(stored(s)),pass,within); fail(s"$clue: built without a vector") },Left(("unavailable","query embedding unavailable")),clue)
+      }
     }
   }
 
