@@ -31,10 +31,12 @@ object ArchiveRanking {
     * PostgresArchiveIndex.ranking), with scores as decimal fractions of at most 40 digits. */
   val unnamed: ArchiveRanking = new ArchiveRanking(3,None,"0(\\.[0-9]{1,40})?")
 }
-/** The archive: every session a reader may read, by its head, with what is published of it ([[browse]]), and the same
-  * page with the places in the sources that made each row a result ([[sourceSearch]]). Unlike [[SearchIndex]], whose
-  * corpus is what is published, the archive lists heads whether or not anything is published of them. Whatever its
-  * backend:
+/** The archive: every session a reader may read, by its head, with what is published of it ([[browse]]), and a search
+  * of it with the places in the sources that made each row a result ([[sourceSearch]]: [[browse]]'s page, or, by
+  * clauses, a page of its own). Unlike [[SearchIndex]], whose corpus is what is published, the archive lists heads
+  * whether or not anything is published of them. The expression, the count and `matchedView` below are said of
+  * [[browse]] and of a [[sourceSearch]] that is not answered by clauses ([[ArchiveClauses.route]]); what a search by
+  * clauses selects, counts and shows is said at [[sourceSearch]]. Whatever its backend:
   *
   *  - '''One state.''' The universe, the page, its count and its evidence come from one state of the store. A read fails
   *    `unavailable`, "indexing policy changed during read; retry the request", when an owner's indexing was switched off
@@ -115,9 +117,14 @@ trait ArchiveIndex {
     * `parsed` is `query.expression` parsed; `vectors` holds the vector of the text of each of its terms
     * (`parsed.textOperands`) when its mode is not `Lexical`. Charges nothing. */
   def browse(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector]): ArchiveResult
-  /** The page [[browse]] answers for the same arguments (at most [[ArchiveSearchPolicy.maximumPageSize]] rows, else
-    * `invalid`), with one entry of evidence for each of its rows, in their order: at most
-    * [[ArchiveSearchPolicy.maximumMatches]] places in the session's sources where a text operand that is not negated
+  /** A search of the archive: a page (at most [[ArchiveSearchPolicy.maximumPageSize]] rows, else `invalid`) with one
+    * entry of evidence for each of its rows, in their order: at most [[ArchiveSearchPolicy.maximumMatches]] places in
+    * the session's sources. [[ArchiveClauses.route]] says how a request is answered: by the statements of its whole
+    * expression, or by its clauses.
+    *
+    * '''Not by clauses''' (`Lexical`, a request that does not prefer relevance, a clause without a text, more clauses
+    * or a longer text than the route's bounds). The page [[browse]] answers for the same arguments, with the places
+    * where a text operand that is not negated
     * was found. A row of an owner whose indexing is off, and a row that no such operand selected, has none.
     *
     *  - ''Literal'' evidence (`Lexical` mode): of the head's messages that contain an operand under Find's rule
@@ -138,12 +145,48 @@ trait ArchiveIndex {
     *  - Word or literal places first, then semantic pieces not already shown, up to the bound. The operand a place
     *    shows is the text of its term.
     *
+    * '''By clauses''' ([[ClauseRoute.Clauses]]: `Semantic` or `Hybrid`, by relevance, every clause with a text). The
+    * page is of its own rule, and `vectors` holds the vector of each clause's text ([[ArchiveClause.text]]:
+    * `unavailable` without one; an expression of which no clause is left needs none and is answered with no row and a
+    * total of zero). The read fails as [[SearchIndex.search]] does for a reader that is no enabled user, while a
+    * session of the reader is pending after a change of the embedding model, and for a profile that is not registered.
+    *
+    *  - ''A clause's candidates'', among the pieces of the published generations of the sessions that the reader
+    *    may read, whose owner's indexing is on and whose head passes the clause's fields ([[ArchiveRows.holds]]): at
+    *    most [[SearchPolicy.candidatesPerLeg]] pieces nearest to the vector of the clause's text and, in `Hybrid`,
+    *    pieces that hold every item of the clause in the backend's language of words; each has the score that
+    *    [[SearchIndex.search]] gives a piece of such a window in the expression's mode. Every score
+    *    is the backend's, and so is whether its lexical part adds pieces of its own where very many match
+    *    (PostgreSQL: [[LexicalRanking]]; the in-memory index always adds its best). A piece that holds every item of
+    *    a text the clause excludes is no candidate. In `Hybrid` a piece of a session that waits after a change of
+    *    the embedding model (published, without a vector of the deployed space) stays a candidate by its words
+    *    alone, scored by its lexical part ([[WordReach.Every]]; owner's answer Q142); in `Semantic` it is none.
+    *  - ''The match by a head's metadata'' (`Hybrid` alone): a head, published or not, whose owner's indexing is
+    *    on and that passes the clause's fields, is the clause's match when ONE of its metadata values holds every
+    *    item of the clause and none holds every item of an excluded text.
+    *  - ''The score and the rows.'' A row is a session with a candidate of a clause or a head that is a clause's
+    *    match. Its score is, over the clauses, the largest of its best candidate's score and, where its head is the
+    *    clause's match, the backend's flat score of a metadata match: matching more clauses, or by a piece and by a
+    *    metadata value, adds nothing. The page is `relevanceOrdered`, in the order the header says, and its cursor
+    *    names [[searchRanking]]. `total` counts those sessions; `textScope` is `BoundedCandidateSets` with
+    *    `annChunkLimitPerOperand`.
+    *  - ''`matchedView` and the evidence.'' A row with a candidate is matched in its published view, and its
+    *    evidence is of its best candidates, a piece that several clauses found once, at its best score: a piece that
+    *    holds its clause's items (`Hybrid`) is one place of kind `Literal`, found as the word evidence above finds a
+    *    term's place in a piece, without a summary; any other piece gives its spans in their order with its summary;
+    *    up to the bound. The operand a place shows is its clause's text. A piece is read through the row's published
+    *    view and checked as a witness above is; one that fails a check fails the read `projection`, and so does a
+    *    candidate whose score is no finite number. A row that only its head's metadata selected is matched in the
+    *    head's view and has no evidence.
+    *
     * Budget: every charge is made to a budget of the read's own of at most [[ArchiveSearchPolicy.maximumSourceBytes]],
     * whatever the caller's, and passed on to `readBudget`; a refusal of either fails the read `read-budget` with
     * nothing returned. Charged, each before it leaves the store: what the backend selects for the page with its
     * lookahead (of a session's tags the list its row carries, [[ArchiveRows.shown]], once, whatever the backend) and
     * for a cursor's anchor, the view of each session evidence is read from ([[SessionReads]]) and the
-    * rows of the evidence. The measure is the port's ([[ReadBudget.bytes]], [[JsonUtf8Size]]) and so is the bound; which
+    * rows of the evidence; by clauses the page's rows alone, which have no lookahead and no anchor, with the views and
+    * the rows of the evidence, and nothing for the candidates and the heads that never leave the read. The measure is
+    * the port's ([[ReadBudget.bytes]], [[JsonUtf8Size]]) and so is the bound; which
     * rows a backend selects to build a page is its own, so two backends may charge one search differently, while one
     * store charges the same search of the same state the same. The serialized result is at most
     * [[ArchiveSearchPolicy.maximumResultBytes]] (`read-budget`). A read the store cannot finish within
