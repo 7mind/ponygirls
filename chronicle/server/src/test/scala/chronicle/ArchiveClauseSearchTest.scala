@@ -309,15 +309,18 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     }
   }}
 
-  // ---- A word's place and the stored piece: the check is of the length (rulings 3 and 4 of the unit) ----
+  // ---- A word's place and the stored piece: the check is of the length (rulings 3, 4 and 5 of the unit) ----
 
-  /** The stored pieces that a search refuses when it shows them as a word's place: those that the place's check
-    * refuses ([[ArchiveSearchWitnesses.places]], today's check of a word witness: exactly one span, its offsets in
-    * order, and the text as many bytes as the span) and those that the read refuses before it (a value without its
-    * spans or without its text, or with a value of another kind in their place). It counts every piece that is not
-    * shown to pass and raises for none: the statement that is counted on production before a deployment, to the
-    * character. The text's bytes are no part of the check, so they are no part of the count. A piece's value is a
-    * row of `ch_chunks` in both stored forms. */
+  /** What this statement measures of the stored pieces: it counts a piece whose `text` or `spans` is absent or of
+    * another kind, that has not exactly one span, whose offsets are no numbers in order within the bound (a whole
+    * start that is not negative, an end after it and within 32 bits), or whose text has another length in bytes than
+    * its span. A search that shows such a piece as a word's place refuses it: by the place's check
+    * ([[ArchiveSearchWitnesses.places]], today's check of a word witness) or, where the `text` or the `spans` cannot
+    * be read, by the read before it. It is not a count of every value that the read refuses: a value that lacks
+    * another member that the codec requires (`summary`; a span's `messageId`) is refused `invalid` and is not
+    * counted (ruling 5 of the unit). Nor does it compare the text's bytes, which are no part of the check. It raises
+    * for no value, and is the statement that is counted on production before a deployment, to the character. A
+    * piece's value is a row of `ch_chunks` in both stored forms. */
   private val refusedAsWordPlace=
     """SELECT count(*) FROM ch_chunks ch
       |WHERE (CASE WHEN jsonb_typeof(ch.value->'text') = 'string' AND jsonb_typeof(ch.value->'spans') = 'array' THEN
@@ -328,7 +331,7 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       |    AND (ch.value#>>'{spans,0,end}')::numeric > (ch.value#>>'{spans,0,start}')::numeric
       |    AND octet_length(ch.value->>'text') = (ch.value#>>'{spans,0,end}')::numeric - (ch.value#>>'{spans,0,start}')::numeric
       |  END END) IS NOT TRUE""".stripMargin
-  test("rulings 3 and 4 of the unit: each of a session's two best pieces that holds the clause's words is shown as a word's place and passes that place's check, today's, which is of the length: exactly one span, and a text of that span's length in bytes. Where one of the two has another length the whole request is refused `projection`; a third piece of the session that is so is not read, and the request is answered; by meaning the piece is a place of its span as stored. The text's bytes are not compared with the source's: a stored text of the span's length and other bytes is answered, and its place is where the item stands in the stored text. A value without its spans or without its text is refused by the read, before the check. The statement that is counted on production counts each piece that is refused and none that is answered") { database { s =>
+  test("rulings 3 and 4 of the unit: each of a session's two best pieces that holds the clause's words is shown as a word's place and passes that place's check, today's, which is of the length: exactly one span, and a text of that span's length in bytes. Where one of the two has another length the whole request is refused `projection`; a third piece of the session that is so is not read, and the request is answered; by meaning the piece is a place of its span as stored. The text's bytes are not compared with the source's: a stored text of the span's length and other bytes is answered, and its place is where the item stands in the stored text. A value without its spans or without its text is refused by the read, before the check. The statement that is counted on production measures the stored value: a piece whose `text` or `spans` is absent or of another kind, that has not exactly one span, whose offsets are no numbers in order within the bound, or whose text has another length in bytes than its span; it counts each piece of this case while it is so, and not the text of other bytes. It is not a count of every value that the read refuses") { database { s =>
     // `gate`: three pieces, which hold the word three times, twice and once, the nearer the more often: its two best
     // pieces are the first two, in both modes. `kettle`: one piece, farther than all of them.
     val kettle=publish(s,"a",head("kettle notes",List("a copper kettle")),_ => at(0.3))
@@ -367,8 +370,8 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       val answered=search(s,card("copper"))
       assertEquals((refusable,ids(answered),places(answered,gate)),(0L,List(gate,kettle),List(word(view,"m0",0,6,"copper"),word(view,"m1",6,12,"copper"))))
     }
-    // What the read refuses before the check, and the statement counts: a value without its spans, and one without
-    // its text.
+    // Two values that the read refuses before the check and that the statement counts: one without its spans, one
+    // without its text. (Not every value that the read refuses is counted: the comment at the statement.)
     for(member <- List("spans","text")) during(stored(1),s"value-'$member'") {
       assertEquals(refusable,1L,member)
       val refused=intercept[DomainError](search(s,card("copper")))
