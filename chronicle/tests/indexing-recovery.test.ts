@@ -1,8 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { createServer as tcpServer } from 'node:net';
-import { access, mkdtemp, open, writeFile, rm } from 'node:fs/promises';
+import { createServer as netServer, type ListenOptions, type Server } from 'node:net';
+import { access, mkdtemp, open, readFile, writeFile, rm } from 'node:fs/promises';
 import { constants, createWriteStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,12 +26,51 @@ function run(executable: string, args: string[], input: string | undefined): str
   assert.equal(result.status, 0, `${executable} failed: ${result.stderr}`);
   return result.stdout;
 }
+// PostgreSQL and the native server bind their loopback ports seconds after the numbers are chosen, the server again at
+// its restart. So the numbers are taken as nix/tests/with-owned-clickhouse.py takes its own (free_port there): outside
+// the kernel's range of automatic ports as read now (a number that port 0 gave and that was released is any other
+// socket's by then: "Address already in use"), held until the test ends by a socket on the abstract Unix name
+// portHold+number, bound once on 127.0.0.1, never the kernel's own choice (port 0). The name is that fixture's, on
+// purpose: a number has one name, so the two fixtures never hand out the same one. The one bind is not that fixture's:
+// Node sets SO_REUSEADDR on it, so it shows only that a listen on 127.0.0.1 succeeds for such a socket at that moment.
+// A number on which nothing is left but an earlier server's closed connections (TIME_WAIT) is passed over where that
+// server had bound without SO_REUSEADDR, and taken where it had bound with it; whether PostgreSQL or the native server
+// can then bind such a number is their own way of binding, which the probe does not show.
+const portRangeFile = '/proc/sys/net/ipv4/ip_local_port_range';
+const portBand = { start: 20_000, stop: 30_000 }, portsEnd = 65_536;
+const portHold = 'ponygirls-owned-clickhouse-port-';
+const heldPorts = new Map<number, Server>();
+const listening = (server: Server, where: ListenOptions) => new Promise<NodeJS.ErrnoException | undefined>(done => {
+  server.once('error', done); server.listen(where, () => done(undefined));
+});
+const closed = (server: Server) => new Promise<void>(done => server.close(() => done()));
+async function automaticPorts(): Promise<[number, number]> {
+  let found: string;
+  try { found = await readFile(portRangeFile, 'utf8'); } catch (failure) { throw new Error(`the kernel's range of automatic ports cannot be read: ${failure}`); }
+  const fields = found.trim().split(/\s+/); const [first, last] = fields.map(Number);
+  assert.ok(fields.length === 2 && fields.every(field => /^[0-9]{1,5}$/.test(field)) && 1 <= first && first <= last && last < portsEnd,
+    `the kernel's range of automatic ports cannot be read: ${portRangeFile} holds ${JSON.stringify(found.slice(0, 64))}, not two decimal numbers "first last" with 1 <= first <= last <= ${portsEnd - 1}`);
+  return [first, last];
+}
 async function port(): Promise<number> {
-  const server = tcpServer();
-  await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
-  const address = server.address(); assert.ok(address !== null && typeof address !== 'string');
-  await new Promise<void>((done, fail) => server.close(error => error === undefined ? done() : fail(error)));
-  return address.port;
+  const [first, last] = await automaticPorts();
+  const numbers = (from: number, end: number) => Array.from({ length: Math.max(0, end - from) }, (_, index) => from + index);
+  const rooms = [numbers(portBand.start, portBand.stop).filter(number => number < first || number > last), numbers(Math.max(last + 1, portBand.stop), portsEnd)];
+  const taken = rooms[0].length + rooms[1].length; let elsewhere = 0, refused = 0, reason = '';
+  for (const room of rooms) {
+    for (let left = room.length; left > 0; left--) {
+      const at = Math.floor(Math.random() * left); const number = room[at]; room[at] = room[left - 1];
+      if (heldPorts.has(number)) continue;
+      const hold = netServer(); const held = await listening(hold, { path: `\0${portHold}${number}` });
+      if (held !== undefined) { if (held.code !== 'EADDRINUSE') throw held; elsewhere++; continue; }
+      const probe = netServer(); const bound = await listening(probe, { host: '127.0.0.1', port: number });
+      if (bound !== undefined) { await closed(hold); refused++; reason = bound.message; continue; }
+      await closed(probe); heldPorts.set(number, hold.unref()); return number;
+    }
+  }
+  throw new Error(`no loopback port for the test: the kernel hands out ${first}..${last} by itself (${portRangeFile}), and of the ${taken} numbers the test takes `
+    + `(${portBand.start}..${portBand.stop - 1} outside that range, then those above both) none is left: ${heldPorts.size} are this test's, ${elsewhere} held by other fixtures, `
+    + `${refused} refused by a bind on 127.0.0.1${refused > 0 ? ` (the last: ${reason})` : ''}`);
 }
 async function eventually<T>(read: () => Promise<T>, accept: (value: T) => boolean): Promise<T> {
   const end = Date.now() + guardMs;
@@ -106,6 +145,7 @@ test('native annotation budgets survive claims/restart and owner retry retains c
   await access(join(pg, 'psql'), constants.X_OK);
   const directory = await mkdtemp(join(tmpdir(), 'chronicle-native-recovery-'));
   const db = join(directory, 'postgres'); const dbPort = await port(); const base = `http://127.0.0.1:${await port()}`;
+  console.error(`indexing-recovery: ports ${[...heldPorts.keys()].join(' ')} on 127.0.0.1 (PostgreSQL's, then the native server's), held by this test, outside the kernel's automatic ports ${(await automaticPorts()).join('..')}`);
   const annotations = new Map<string, number>(); const embeddings = new Map<string, number>(); const inputHashes = new Map<string, string>();
   const audit: { source: string; call: number; status: number; outcome: string }[] = [];
   let rejected = 0, accepted = 0, outage = 0, persistentCalls = 0, repair = false, fixtureFailure: unknown;
@@ -145,6 +185,7 @@ test('native annotation budgets survive claims/restart and owner retry retains c
     finally {
       model.closeAllConnections(); await new Promise<void>(done => model.close(() => done())); log.end();
       if (databaseStarted) run(join(pg, 'pg_ctl'), ['-D', db, '-m', 'immediate', '-w', 'stop'], undefined);
+      for (const hold of heldPorts.values()) await closed(hold);
       if (successful) await rm(directory, { recursive: true, force: true }); else console.error(`Synthetic native acceptance artifacts retained: ${directory}`);
     }
   });

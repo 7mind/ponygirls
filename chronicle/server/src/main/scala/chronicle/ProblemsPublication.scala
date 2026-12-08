@@ -38,9 +38,27 @@ object ProblemRows {
     * next window may extend it) and Context spans with their ordinals. */
   final case class Passages(opened: Vector[ProblemPassages.Passage],closed: Vector[ProblemPassages.Passage],spans: Vector[ProblemPassages.SpanUpdate],context: Vector[(Long,ProblemPassages.SourceSpan)])
   final case class Final(summary: String,tags: List[String])
+  /** What a piece's stored vector is taken from: a piece is of one of two kinds by what it carries
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R6, SV.R8). */
+  enum Embedded {
+    /** The vector that phase W accepted for the piece: a piece of the windows from the cut on. */
+    case Accepted(vector: Seq[Double])
+    /** A piece of the open passage that an append writes again under the run's ids, with another summary or other
+      * tags: phase W embedded nothing for it. `parent` is the parent's chunk that it is written from, whose text it
+      * has. `vector` is that chunk's vector where the space stores a vector in a chunk's row (the form `piece`), and
+      * None where a piece has a reference to its text's vector instead (the form `text`): the piece then takes the
+      * reference of its parent's chunk. */
+    case Rewritten(parent: UUID,vector: Option[Seq[Double]])
+  }
   /** A piece's chunk carries its passage's summary and tags under the metadata horizon; `source` is where it lies in the
-    * source. */
-  final case class Piece(passageOrdinal: Int,ordinal: Int,chunk: Chunk,vector: Seq[Double],source: ProblemPassages.SourceSpan)
+    * source; `embedded` is where its stored vector comes from. */
+  final case class Piece(passageOrdinal: Int,ordinal: Int,chunk: Chunk,embedded: Embedded,source: ProblemPassages.SourceSpan) {
+    /** The vector that the piece carries; None for a piece written again in a space of the form `text`. */
+    def vector: Option[Seq[Double]] = embedded match {
+      case Embedded.Accepted(vector) => Some(vector)
+      case Embedded.Rewritten(_,vector) => vector
+    }
+  }
   /** `steps`: the windows and the finishing step. */
   final case class Counts(steps: Int,passages: Int,pieces: Int)
   /** P1's result: the counts and, for a publication of at least one window, the cut its lineage's next version continues

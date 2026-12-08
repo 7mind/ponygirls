@@ -391,9 +391,57 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     }
     written(start.copy(phase=StagedPhase.Pieces,step=0,counts=Some(replayed.counts)),replayed.cut)(batches.drain())
   }
-  /** The pieces of a switched generation by ordinal, as a publication stages them. */
-  private def pieces(content: ProblemsPublication): Vector[ProblemRows.Piece] =
-    content.chunks.toVector.zip(content.links).zipWithIndex.map { case ((indexed,link),ordinal) => ProblemRows.Piece(link.passageOrdinal,ordinal,indexed.chunk,indexed.vector,link.source) }
+  /** The pieces of a switched generation by ordinal, as a publication stages them: each as a piece that an append
+    * writes again from that chunk, with the chunk's vector where the space stores a vector with a piece (`stored`: the
+    * form `piece`), and with none where a piece takes its text's vector (the form `text`; PassageStorage.members). */
+  private def pieces(content: ProblemsPublication,stored: StoredVector): Vector[ProblemRows.Piece] =
+    content.chunks.toVector.zip(content.links).zipWithIndex.map { case ((indexed,link),ordinal) =>
+      val carried=stored match { case StoredVector.Piece => Some(indexed.vector); case _: StoredVector.Text => None }
+      ProblemRows.Piece(link.passageOrdinal,ordinal,indexed.chunk,ProblemRows.Embedded.Rewritten(indexed.chunk.id,carried),link.source)
+    }
+  // The vectors of the spaces of the form `text` (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md,
+  // SV.R6, SV.R24; ch_text_vectors_<s>).
+  /** By space, owner and the key of a text (StoredVector.key): the vector that the store keeps for that owner's
+    * text, the first that a publication of the owner stored for it, as the stored type holds it (StoredVector.half). */
+  private val textVectors=mutable.Map.empty[(String,String,String),List[Double]]
+  /** The vector that the space `text` keeps for `owner`'s text `value` once a piece of it with the newly accepted
+    * vector `accepted` is written: the one it has, or `accepted` as the stored type rounds it, which it then has. */
+  def kept(text: StoredVector.Text,owner: String,chunk: UUID,value: String,accepted: Seq[Double]): List[Double] = {
+    val key=(text.space,owner,StoredVector.key(value))
+    vectorReferences(chunk)=key
+    textVectors.getOrElseUpdate(key,text.unit(accepted).toList.map(_.toDouble))
+  }
+  /** By chunk: the space, the owner and the key that the chunk's reference names (ch_text_pieces_<s>), written with
+    * the piece. A chunk has its reference for as long as it is staged or has a search entry: a retirement, a purge
+    * and the removal of a staged generation take the reference with what they remove ([[erase]] reads it so). */
+  private val vectorReferences=mutable.Map.empty[UUID,(String,String,String)]
+  /** The erasure of a maintenance pass (TextVectorErasure; SV.R19, SV.R20, SV.R24): every stored vector that no
+    * reference names goes, those of an owner's text that no staged piece and no piece with a search entry of that
+    * owner has in the space. PostgreSQL erases what its queue names, and every reference that went left its key
+    * there: the same vectors. */
+  def erase(): Unit = {
+    val live=entries.keySet.toSet++stagings.valuesIterator.flatMap(_.pieces.valuesIterator.map(_.chunk.id))
+    vectorReferences.filterInPlace((chunk,_) => live(chunk))
+    val referred=vectorReferences.valuesIterator.toSet
+    textVectors.filterInPlace((key,_) => referred(key))
+  }
+  /** The owners and the keys of the texts that have a stored vector in the space `space` (ContractStore.textVectors). */
+  def textVectors(space: String): Set[(String,String)] = textVectors.keysIterator.collect { case (`space`,owner,key) => (owner,key) }.toSet
+  /** A batch's piece as the store keeps it. Of the form `piece`: as it is. Of the form `text`: with its owner's
+    * vector of its text, whatever was accepted for the piece itself (SV.R6): for a piece with a newly accepted
+    * vector the one that [[kept]] answers; for a piece written again the one that its text has, which its parent's
+    * piece refers to (SV.R8), and a text without one fails the batch as PassageStorage.unserved does. */
+  private def held(claim: Claim,piece: ProblemRows.Piece,stored: StoredVector): ProblemRows.Piece = stored match {
+    case StoredVector.Piece => piece
+    case text: StoredVector.Text => piece.embedded match {
+      case ProblemRows.Embedded.Accepted(accepted) => piece.copy(embedded=ProblemRows.Embedded.Accepted(kept(text,claim.owner,piece.chunk.id,piece.chunk.text,accepted)))
+      case ProblemRows.Embedded.Rewritten(parent,_) =>
+        val key=(text.space,claim.owner,StoredVector.key(piece.chunk.text))
+        val vector=textVectors.getOrElse(key,throw DomainError("internal","a published piece has no reference"))
+        vectorReferences(piece.chunk.id)=key
+        piece.copy(embedded=ProblemRows.Embedded.Rewritten(parent,Some(vector)))
+    }
+  }
   /** The parent's rows, read while it is its lineage's latest version. */
   private def held(parent: PublicationParent): ProblemsPublication = {
     latest(parent)
@@ -415,14 +463,15 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
       }
       def members(from: Long,until: Long): Vector[ProblemRows.Piece] = {
         owned(claim,staging)
-        pieces(held(parent)).filter(piece => piece.ordinal>=from && piece.ordinal<until)
+        pieces(held(parent),archive.stored(claim.profile)).filter(piece => piece.ordinal>=from && piece.ordinal<until)
       }
     }
     def written(step: Int)(batch: Vector[ProblemRows.Piece]): Unit = {
       owned(claim,staging)
-      Check(batch.forall(_.vector.size==archive.dimensions),"invalid","publication embedding")
+      val vectors=archive.stored(claim.profile)
+      Check(batch.forall(PublicationRules.embedded(_,archive.dimensions,vectors)),"invalid","publication embedding")
       archive.refuse { case StoreOperation.StagePieces(ordinal) => batch.exists(_.ordinal==ordinal); case _ => false }
-      batch.foreach(piece => staging.pieces.getOrElseUpdate(piece.ordinal,piece))
+      batch.foreach(piece => staging.pieces.getOrElseUpdate(piece.ordinal,held(claim,piece,vectors)))
       staging.point=staging.point.copy(step=step)
       attempt.advance()
     }
@@ -453,7 +502,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   private def content(passages: Vector[ProblemPassages.Passage],spans: Vector[(UUID,Long,ProblemPassages.SourceSpan)],context: Vector[(Long,ProblemPassages.SourceSpan)],pieces: Vector[ProblemRows.Piece],staging: Staging): ProblemsPublication = {
     val ordered=passages.sortBy(_.ordinal); val ordinals=ordered.map(passage => passage.id->passage.ordinal).toMap
     val members=pieces.sortBy(_.ordinal)
-    new ProblemsPublication(members.map(piece => IndexedChunk(piece.chunk,piece.vector)).toList,ordered,
+    new ProblemsPublication(members.map(piece => IndexedChunk(piece.chunk,piece.vector.getOrElse(throw DomainError("internal","a piece without its vector")))).toList,ordered,
       spans.map((passage,ordinal,span) => ProblemSourceSpan(ordinals.getOrElse(passage,throw DomainError("internal","a staged span without its passage")),ordinal,span)).sortBy(span => (span.passageOrdinal,span.ordinal)),
       members.map(piece => ProblemPieceLink(piece.chunk.id,piece.passageOrdinal,piece.source)),context.sortBy(_._1).map(_._2))
   }
@@ -471,7 +520,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     val spans=before.spans.filterNot(span => own(Kind.Span,(span.passageOrdinal,span.ordinal))).map(span => (before.passages(span.passageOrdinal).id,span.ordinal,span.source))++
       staging.spans.values.filter(span => ids.get(span.passageId).exists(ordinal => own(Kind.Span,(ordinal,span.ordinal)))).map(span => (span.passageId,span.ordinal,span.span))
     val context=before.context.zipWithIndex.map((span,ordinal) => (ordinal.toLong,span)).filterNot((ordinal,_) => own(Kind.Context,(0,ordinal)))++staging.context.filter((ordinal,_) => own(Kind.Context,(0,ordinal)))
-    val members=pieces(before).filterNot(piece => own(Kind.Piece,(0,piece.ordinal.toLong)))++staging.pieces.values.filter(piece => own(Kind.Piece,(0,piece.ordinal.toLong)))
+    val members=pieces(before,StoredVector.Piece).filterNot(piece => own(Kind.Piece,(0,piece.ordinal.toLong)))++staging.pieces.values.filter(piece => own(Kind.Piece,(0,piece.ordinal.toLong)))
     content(passages,spans,context,members,staging)
   }
   /** The switch (PostgresArchive.switch): what PublicationRules.switch says of the claim's authority, the source's
@@ -519,6 +568,9 @@ object MemoryPublications {
     /** The dimensions of the embedding space of the archive's process: the width of every piece that a publication
       * of that process stages (PostgresArchive.writePieces judges a piece by its own process's configuration). */
     def dimensions: Int
+    /** The stored form of the vectors of the embedding space of the registered profile `profile`
+      * (StoredVector.ofProfile). */
+    def stored(profile: String): StoredVector
     def job(id: UUID): Option[Queued]
     def published(session: UUID): Option[Published]
     /** The rows of a switched generation that still has them. */

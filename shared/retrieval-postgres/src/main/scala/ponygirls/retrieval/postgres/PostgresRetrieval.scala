@@ -424,7 +424,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val (legs,legArgs)=if(query.mode==RetrievalMode.Hybrid && query.text.nonEmpty) {
         (s",lexical AS MATERIALIZED(SELECT $fields FROM pony_retrieval_chunks ch JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation WHERE $base AND ch.document @@ websearch_to_tsquery('english',?) ORDER BY ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) DESC,ch.id LIMIT $candidatesPerLeg),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",baseArgs++List[Value](query.text,query.text))
       } else (",candidates AS(SELECT * FROM ann)",Nil)
-      (s"WITH $ann$legs,"+CandidateSql.rerankCtes(query.mode,"source_id"),scanArgs++List[Value](ns)++legArgs++List[Value](query.text,query.text,v),pending)
+      (s"WITH $ann$legs,"+CandidateSql.rerankCtes(query.mode,"source_id","vector"),scanArgs++List[Value](ns)++legArgs++List[Value](query.text,query.text,v),pending)
     }
     // One statement: the pending count shares the snapshot of the ranked page.
     val page=sql+s",result_entities AS MATERIALIZED(SELECT * FROM sessions),pending AS(${pending.sql}) SELECT counted.total,pending.n AS pending,page.* FROM pending,(SELECT count(*) AS total FROM result_entities) counted LEFT JOIN LATERAL(SELECT * FROM result_entities ORDER BY score DESC,source_id LIMIT ? OFFSET ?) page ON true ORDER BY page.score DESC,page.source_id"

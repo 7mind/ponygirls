@@ -194,6 +194,14 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
     * each search entry of the session's pieces ([[SearchRows]]), whatever generation wrote it. A case reads it while
     * no generation of the session is staged. */
   def vectorWidths(session: UUID): Set[Int]
+  /** The stored form of the vectors of the store's configured embedding space
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1): a vector for each piece, or one for each
+    * distinct text of an owner. */
+  def form: SpaceForm
+  /** The vectors that the store keeps for the configured embedding space where its form is `text` (SV.R24): for each
+    * the owner and the key of the text (StoredVector.key), a pair for each distinct text of an owner that has a
+    * stored vector. None in a space of the form `piece`, whose vectors are of pieces. */
+  def textVectors: Set[(String,String)]
   /** An owner rebuild: its plan, confirmed. */
   def rebuild(owner: String): OwnerReindexOutcome = { val plan=reindex.preview(owner); reindex(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true) }
 
@@ -403,6 +411,12 @@ enum StorePart {
     * window's decision where a second space is registered, until a slice of its own builds the rule of that state
     * there (A3-4). */
   case SecondSpace
+  /** The stored form of the vectors of an embedding space
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R1, SV.R24): `ContractStore.form` and
+    * `ContractStore.textVectors`, and what a store does by the form, a vector for each piece or one for each distinct
+    * text of an owner. A case of a space of the form `text` needs it. The in-memory and the PostgreSQL store have
+    * it; the store on ClickHouse has none, and that specification builds nothing there (SV.R24). */
+  case StoredForm
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
   * and runs as a `...DummyTest` on [[MemoryAdapter]] and as a `...PostgresTest` on [[PostgresAdapter]]; the suites of the
@@ -414,6 +428,9 @@ trait StoreAdapter {
   def parts: Set[StorePart] = StorePart.values.toSet
   /** Whether a case that needs `needed` is a case of this backend. */
   final def has(needed: StorePart*): Boolean = needed.forall(parts)
+  /** The form in which a store of this backend has the configured embedding space of `config`
+    * (ContractStore.form): the form in which a start registers a space, unless the backend states another. */
+  def form(config: Config): SpaceForm = SpaceForm.registered(config)
   /** The bound of a case of a contract suite on this backend, given the suite's own: munit's default, or the value the
     * suite declares. The bound is a value of the leg (owner decision Q323), so every contract class takes its
     * `munitTimeout` from here. The suite's own, unless the backend says otherwise: the in-memory and the PostgreSQL
@@ -453,13 +470,24 @@ object MemoryAdapter extends StoreAdapter {
   def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = run(new DummyActivity(seed,Clock.fixed(seed.observedAt,ZoneOffset.UTC)))
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = run(new DummyHints(seed))
 }
+/** [[MemoryAdapter]] with the spaces of every store in the form `stated`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26): the in-memory leg of a contract
+  * suite on a stated form, whichever form a start registers a space in. */
+final class MemoryFormAdapter(stated: SpaceForm) extends StoreAdapter {
+  override def form(config: Config): SpaceForm = stated
+  def store(config: Config)(run: ContractStore => Unit): Unit = run(new MemoryStore(config,stated))
+  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = MemoryAdapter.activity(seed)(run)
+  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = MemoryAdapter.hints(seed)(run)
+}
 /** A store object of one in-memory archive: `value`, with its clock and its collector reports. The archive is built
   * as the first start of a configuration left it; a store object of another configuration over the same archive is
   * the process that started under that one ([[ContractStore.under]]). */
 final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive,val collectors: CollectorProgressStore) extends ContractStore {
-  private def this(config: Config,clock: StoreClock) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock),new DummyCollectorProgressStore)
-  /** An empty archive as the first start of `config` left it. */
-  def this(config: Config) = this(config,new StoreClock(MemoryStore.start))
+  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form),new DummyCollectorProgressStore)
+  /** An empty archive as the first start of `config` left it, its spaces of the form in which a start registers one. */
+  def this(config: Config) = this(config,new StoreClock(MemoryStore.start),SpaceForm.registered(config))
+  /** The same with the spaces of the archive in `form`. */
+  def this(config: Config,form: SpaceForm) = this(config,new StoreClock(MemoryStore.start),form)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   def archive: SessionArchive & SessionReads = value
   def opened(): SessionArchive = value
@@ -475,6 +503,8 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def retirements: Int = value.pendingRetirements
   def searchRows: SearchRows = value.searchRows
   def vectorWidths(session: UUID): Set[Int] = value.vectorWidths(session)
+  def form: SpaceForm = value.form
+  def textVectors: Set[(String,String)] = value.textVectors
   def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = new MemoryActivity(value,collectors,catalog,view,observed)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)

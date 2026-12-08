@@ -41,7 +41,7 @@ class McpSourceBoundaryTest extends munit.FunSuite {
       if(field=="descriptor") {
         // Registered as a start of an earlier release left it: a declared identity outside an embedding manifest's bounds
         // (a prefix of 50,000 characters of U+0080) is refused where the configuration is read, and no start records one.
-        f.db.transaction(c => IndexProfileCatalog.current(selected).register(c))
+        f.db.transaction(c => PostgresAdapter.registered(c,IndexProfileCatalog.current(selected),SpaceForm.Piece))
         f.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'",selected.profile))
       } else f.db.transaction(c => Sql.exec(c,"UPDATE ch_owner_targets SET profile=? WHERE owner='a'","opaque"*20000))
       val tools=new LiveMcpRunTools(new Mcp(f.application(selected),new OperationRecord(logstage.IzLogger(),cats.effect.Clock[IO])))
@@ -183,6 +183,12 @@ class McpSourceBoundaryTest extends munit.FunSuite {
       Sql.exec(c,s"GRANT USAGE ON SCHEMA public TO $role")
       Sql.exec(c,s"GRANT SELECT ON ch_sources,ch_users,ch_members,ch_generations,ch_staged_generations,ch_revision_info,ch_messages,ch_epoch_messages,ch_chunks,ch_generation_tags,ch_lineage_tags,ch_lineage_segments,ch_generation_lineage,ch_search_chunks,ch_search_words,ch_jobs,ch_owner_targets,ch_index_profiles,ch_embedding_spaces,ch_security_epoch,ponygirls_indexing_preferences TO $role")
       Sql.exec(c,s"GRANT SELECT(session_id,revision,epoch,message_count,raw_bytes) ON ch_revisions TO $role")
+      // A search by meaning of a space of the form text reads the space's two tables (SV.R9 to SV.R14): a role that
+      // serves the read tools has SELECT on them, as on the search rows.
+      PostgresAdapter.stored(f.db,f.config) match {
+        case StoredVector.Piece => ()
+        case text: StoredVector.Text => Sql.exec(c,s"GRANT SELECT ON ${text.vectors},${text.pieces} TO $role"); ()
+      }
     }
     try {
       val denied=f.database(f.config.copy(databaseUser=role))

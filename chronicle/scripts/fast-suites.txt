@@ -7,6 +7,7 @@ chronicle.AnnotationContinuationDummyTest
 chronicle.ApiVersionCompatibilityTest
 chronicle.ArchiveDummyTest
 chronicle.ArchiveExpressionTest
+chronicle.ArchiveIndexDummyPieceTest
 chronicle.ArchiveIndexDummyTest
 chronicle.ArchiveLifecycleDummyTest
 chronicle.ClaimFactsTest
@@ -34,6 +35,7 @@ chronicle.DummyRebuildRetirementTest
 chronicle.DummyRunAuthorizationTest
 chronicle.EmbeddingProfileIdsTest
 chronicle.EmbeddingSpaceJobDummyTest
+chronicle.EmbeddingSpaceSearchDummyPieceTest
 chronicle.EmbeddingSpaceSearchDummyTest
 chronicle.EmbeddingSpaceStartDummyTest
 chronicle.ExpressionHintContextTest
@@ -72,12 +74,14 @@ chronicle.ReadBudgetTest
 chronicle.ReadSourcesTest
 chronicle.RecordedYoloProfileTest
 chronicle.RevisionSortAnchorTest
+chronicle.SearchIndexDummyPieceTest
 chronicle.SearchIndexDummyTest
 chronicle.SearchMaintenanceDummyTest
 chronicle.SessionMessageSearchDummyTest
 chronicle.SessionReadsBoundaryDummyTest
 chronicle.SessionReadsDummyTest
 chronicle.StorageFailureTest
+chronicle.StorageMaintenanceDummyPieceTest
 chronicle.StorageMaintenanceDummyTest
 chronicle.StoreFailureDummyTest
 chronicle.TextFoldTest

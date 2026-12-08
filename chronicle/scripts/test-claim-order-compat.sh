@@ -1,20 +1,24 @@
 #!/usr/bin/env bash
 # Claim-order observability: the existing replies and an older CLI, on demand. Base = main fe4f69f7 (before the claim
-# order). On one owned database, servers run serve-standby (no workers: no job changes state) one after the other:
-#   base server: two owners' synthetic jobs in the stored states the claim order reads (planted with SQL), and the raw
-#     replies of the existing reads — Activity and ActivityJobs over the browser WebSocket (sorts, scopes, filters, a
-#     page and its continuation, both owners) and ActivityJobs / PreviewRetryFailed over POST /api/jobs/v1 — recorded;
-#   tree server with indexing.claimOrder "source-id" (flag OFF; its start applies migration 033 and the start fill), then
-#     "waiting" (flag ON): the same requests answer byte-identical replies (status, the windows header and the body; only
-#     the observation instant `observedAt` differs between reads);
+# order), its CLI alone. On one owned database, the tree server runs serve-standby (no workers: no job changes state)
+# twice, one start after the other:
+#   with indexing.claimOrder "source-id" (flag OFF): two owners' synthetic jobs in the stored states the claim order
+#     reads (planted with SQL), and the raw replies of the existing reads — Activity and ActivityJobs over the browser
+#     WebSocket (sorts, scopes, filters, a page and its continuation, both owners) and ActivityJobs / PreviewRetryFailed
+#     over POST /api/jobs/v1 — recorded;
+#   then with "waiting" (flag ON): the same requests answer byte-identical replies (status, the windows header and the
+#     body; only the observation instant `observedAt` differs between reads);
 #   base CLI (fe4f69f7) × tree server, both orders: activity, jobs, rpc Activity and ActivityJobs, retry-failed preview
 #     (session and bearer), jobs --auth bearer, and with the flag ON jobs retry (session and bearer) — all succeed, none
 #     answers protocol-error.
+# The script recorded the replies from that release's server, on which it also made the jobs. That is retired: its
+# server could not start since 2026-12-04 (it refuses a configuration written from this tree's example), and no release
+# before migration 035 is one to go back to. The jobs are made on the tree's first server, and the replies under
+# "waiting" are held against the tree's own under "source-id".
 # From the repository root, inside the development shell (node for the WebSocket client):
 #
 #   nix develop .#chronicle --command env \
 #   CHRONICLE_SERVER="$(nix build --no-link --print-out-paths .#chronicle.nativeArtifact)/libexec/chronicle-server" \
-#   BASE_SERVER="$(nix build --no-link --print-out-paths "git+file://$PWD?rev=fe4f69f75c8f904473ddcb1c1fd6c8a21dcbda6e#chronicle.nativeArtifact")/libexec/chronicle-server" \
 #   BASE_CLI="$(nix build --no-link --print-out-paths "git+file://$PWD?rev=fe4f69f75c8f904473ddcb1c1fd6c8a21dcbda6e#chronicle-cli")/bin/chronicle" \
 #   "$(nix build --no-link --print-out-paths .#service-test-fixture-tools)/bin/with-service-postgres" \
 #     bash chronicle/scripts/test-claim-order-compat.sh
@@ -24,7 +28,6 @@
 # final clean-up. If interrupted, check the process group it prints at start and stop only those PIDs.
 set -euo pipefail
 : "${CHRONICLE_SERVER:?set CHRONICLE_SERVER to the server executable built from this tree}"
-: "${BASE_SERVER:?set BASE_SERVER to the server executable built from fe4f69f7}"
 : "${BASE_CLI:?set BASE_CLI to the chronicle CLI built from fe4f69f7}"
 : "${PONYGIRLS_OWNED_FIXTURE_ROOT:?run via the owned with-service-postgres wrapper}"
 command -v node >/dev/null || { echo 'node (the development shell) is required for the WebSocket client' >&2; exit 2; }
@@ -35,7 +38,7 @@ import hashlib, json, os, re, secrets, signal, socket, subprocess, tempfile, tim
 from pathlib import Path
 
 TREE_SERVER = Path(os.environ['CHRONICLE_SERVER']).resolve(strict=True)
-BASE_SERVER, BASE_CLI = Path(os.environ['BASE_SERVER']).resolve(strict=True), Path(os.environ['BASE_CLI']).resolve(strict=True)
+BASE_CLI = Path(os.environ['BASE_CLI']).resolve(strict=True)
 OWNED = Path(os.environ['PONYGIRLS_OWNED_FIXTURE_ROOT']).resolve(strict=True)
 assert (OWNED / '.owned-test-only').read_text() == 'ponygirls-owned-test-v1\n'
 DATABASE = json.loads(os.environ['PONYGIRLS_TEST_DATABASE_CHRONICLE'])
@@ -204,8 +207,7 @@ def main():
                          staticTokens=[dict(id=token_ids['ingest-alice'], userId='alice', name='compat-ingest-alice', scopes=['Ingest'], tokenFile=str(root / 'ingest-alice-token')),
                                        dict(id=token_ids['ingest-bob'], userId='bob', name='compat-ingest-bob', scopes=['Ingest'], tokenFile=str(root / 'ingest-bob-token')),
                                        dict(id=token_ids['operator'], userId='alice', name='compat-operator', scopes=['Read', 'OperateJobs'], tokenFile=str(root / 'operator-token'))])
-            if claim_order is not None:
-                value['indexing'].update(claimOrder=claim_order, annotationSessions=4, bulkLanes=1)
+            value['indexing'].update(claimOrder=claim_order, annotationSessions=4, bulkLanes=1)
             value['annotation'].update(endpoint='http://127.0.0.1:1/chat', credentialFile=str(root / 'empty-credential'))
             value['embedding'].update(endpoint='http://127.0.0.1:1/embed', credentialFile=str(root / 'empty-credential'), dimensions=3)
             path = root / f'{label}.json'
@@ -258,7 +260,7 @@ def main():
             for user in ('alice', 'bob'):
                 first = [envelope(r) for r in requests]
                 answers = ws(user, first)
-                # The continuation pages, with the cursors of this reply (the base's cursors must be the tree's).
+                # The continuation pages, with the cursors of this reply (the cursors under one order must be the other's).
                 follow = []
                 for request, answer in zip(first, answers):
                     result = next(iter(json.loads(answer)['result'].values()))['result']
@@ -277,30 +279,30 @@ def main():
 
         observed = re.compile(r'"observedAt":"[^"]*"')
 
-        def same(label, base, tree):
-            check(f'{label}: the same {len(base)} requests', base.keys() == tree.keys(), sorted(set(base) ^ set(tree))[:3])
-            different = [key for key in base if observed.sub('"observedAt":"…"', base[key]) != observed.sub('"observedAt":"…"', tree[key])]
+        def same(label, reference, replies):
+            check(f'{label}: the same {len(reference)} requests', reference.keys() == replies.keys(), sorted(set(reference) ^ set(replies))[:3])
+            different = [key for key in reference if observed.sub('"observedAt":"…"', reference[key]) != observed.sub('"observedAt":"…"', replies[key])]
             for key in different[:3]:
-                print('   base:', base[key][:1500], '\n   tree:', tree[key][:1500], flush=True)
-            expect(f'{label}: every reply byte-identical to the base server\'s ({len(base)} replies; observedAt aside)', not different, f'{len(different)} differ, e.g. ' + '; '.join(k[1][:100] for k in different[:3]))
+                print('   source-id:', reference[key][:1500], '\n   this order:', replies[key][:1500], flush=True)
+            expect(f'{label}: every reply byte-identical to the one under source-id ({len(reference)} replies; observedAt aside)', not different, f'{len(different)} differ, e.g. ' + '; '.join(k[1][:100] for k in different[:3]))
 
         servers = []
         try:
-            # Base server: the synthetic jobs and the recorded replies.
-            servers.append(Server(root, 'base', BASE_SERVER, config('base', None), env))
+            # The tree's first server (claim order source-id): the synthetic jobs and the recorded replies.
+            servers.append(Server(root, 'tree-source-id', TREE_SERVER, config('tree-source-id', 'source-id'), env))
             sessions = {}
             for owner, names in (('alice', [f'a{n}' for n in range(1, 10)]), ('bob', ['b1', 'b2', 'b3'])):
                 for name in names:
                     # Two collectors for alice, so that the collector list has a second page.
                     namespace = 'claim-order-compat-2' if name in ('a5', 'a6', 'a7', 'a8', 'a9') else 'claim-order-compat'
                     status, _, body = post(origin, '/api/ingest', ingest_request(name, f'synthetic claim-order compatibility {name}', namespace), {'Authorization': f'Bearer {secret["ingest-" + owner]}'})
-                    check(f'base server: {name} is ingested', status == 200, body)
+                    check(f'tree server: {name} is ingested', status == 200, body)
                     sessions[name] = json.loads(body)
             # A second revision of a9: its first job becomes historical.
             second = ingest_request('a9', 'synthetic claim-order compatibility a9, second revision', 'claim-order-compat-2')
             second['expectedRevision'] = 1
             status, _, body = post(origin, '/api/ingest', second, {'Authorization': f'Bearer {secret["ingest-alice"]}'})
-            check('base server: a9 revision 2 is ingested', status == 200, body)
+            check('tree server: a9 revision 2 is ingested', status == 200, body)
             job = {name: receipt['jobId'] for name, receipt in sessions.items()}
             planted = {
                 'a1': "state='Running',attempts=1,lease_until='2100-01-01T00:00:00Z'",
@@ -317,13 +319,13 @@ def main():
             }
             for name, assignment in planted.items():
                 sql(f"UPDATE ch_jobs SET {assignment} WHERE id='{job[name]}'")
-            check('base server: the jobs are planted (Running active/expired/unleased/exhausted, held, failed, sized, complete, historical)', True)
-            base = record('base server')
-            servers.pop().stop()
+            check('tree server: the jobs are planted (Running active/expired/unleased/exhausted, held, failed, sized, complete, historical)', True)
+            reference = record('tree server (source-id)')
 
             for flag, order in (('OFF', 'source-id'), ('ON', 'waiting')):
-                servers.append(Server(root, f'tree-{order}', TREE_SERVER, config(f'tree-{order}', order), env))
-                same(f'tree server, claim order {order} (flag {flag})', base, record(f'tree server ({order})'))
+                if flag == 'ON':
+                    servers.append(Server(root, f'tree-{order}', TREE_SERVER, config(f'tree-{order}', order), env))
+                    same(f'tree server, claim order {order} (flag {flag})', reference, record(f'tree server ({order})'))
                 state = f'cli-{order}'
                 login_result = cli(state, 'login', '--login', 'alice', '--password-file', str(root / 'password'))
                 check(f'base CLI × tree server ({order}): login', login_result.returncode == 0, login_result.stderr)
@@ -359,7 +361,7 @@ def main():
     if failures:
         print(json.dumps(dict(status='failed', checks=len(checks), failures=failures)), flush=True)
         raise SystemExit(1)
-    print(json.dumps(dict(status='passed', checks=len(checks), treeServer=str(TREE_SERVER), baseServer=str(BASE_SERVER), baseCli=str(BASE_CLI))), flush=True)
+    print(json.dumps(dict(status='passed', checks=len(checks), treeServer=str(TREE_SERVER), baseCli=str(BASE_CLI))), flush=True)
 
 
 main()

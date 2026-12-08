@@ -5,7 +5,13 @@ import java.util.UUID
 import scala.util.Using
 import scala.concurrent.duration.*
 
-class IndexedSearchTest extends munit.FunSuite {
+/** The search statements over an indexed corpus, on a space of the form `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26). The corpus is written by SQL of the
+  * suite's own with a vector in each chunk's row, and moved to where the form stores it (PostgresAdapter.settled).
+  * On the form `text` each piece has a text of its own, so that each is an entry of the space's index, as each
+  * search row is one of the index of a `piece` space: a corpus of two texts would be six entries there. What a case
+  * reads of a plan or of a stored vector it reads by the form ([[hnsw]], [[exactScore]]). */
+abstract class IndexedSearchCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=2.minutes
   private val corpusSize=12000
   private val testDimensions=32
@@ -22,7 +28,21 @@ class IndexedSearchTest extends munit.FunSuite {
   private def clear(db: Database): Unit = db.transaction(c => Sql.exec(c,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks,ch_groups,ch_invites,ch_members,ponygirls_account_tokens,ponygirls_account_sessions,ch_mutations CASCADE"))
   private def clearCorpus(): Unit = {
     val previous=seededCorpus; seededCorpus=None
-    previous.foreach(corpus => clear(corpus.database.db))
+    previous.foreach(corpus => unseeded(corpus.database))
+  }
+  private def unseeded(database: SearchDatabase): Unit = { clear(database.db); PostgresAdapter.unformed(database.db,database.config,form) }
+  /** The vector index that a leg of the corpus's space scans: of the form `piece` the one over the search rows of
+    * the space's dimensions, of the form `text` the space's own. */
+  private def hnsw(db: Database,config: Config): String = PostgresAdapter.stored(db,config) match { case StoredVector.Piece => StoredVector.Piece.index(config.embedding.dimensions); case text: StoredVector.Text => text.index }
+  /** The cosine similarity of the stored vector of the chunk `id` and `asked`, computed by PostgreSQL where the
+    * form keeps the vector: of the form `piece` from the chunk's row and the query's vector as it is given; of the
+    * form `text` from the vector that the chunk's reference names and the query's vector as the form converts it
+    * (SV.R15). */
+  private def exactScore(db: Database,config: Config,asked: List[Double],id: UUID): Double = db.transaction { c =>
+    PostgresAdapter.stored(db,config) match {
+      case StoredVector.Piece => Sql.one(c,"SELECT 1.0-(embedding <=> ?::vector) FROM ch_chunks WHERE id=?",asked.mkString("[",",","]"),id)(_.getDouble(1)).get
+      case text: StoredVector.Text => Sql.one(c,s"SELECT 1.0-(${text.distance("v.embedding")}) FROM ch_chunks ch${text.referred("ch.id")} WHERE ch.id=?",PostgresSearch.queryVector(text,asked,config),id)(_.getDouble(1)).get
+    }
   }
   override def afterAll(): Unit = try clearCorpus() finally super.afterAll()
   private def openDatabase(dimensions: Int): SearchDatabase = {
@@ -34,6 +54,7 @@ class IndexedSearchTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
+    PostgresAdapter.formed(db,config,form)
     val archive=new PostgresArchive(db,config)
     SearchDatabase(config,db,archive,new PostgresSearch(db,archive,config))
   }
@@ -42,7 +63,11 @@ class IndexedSearchTest extends munit.FunSuite {
     List("ch_sources","ch_revisions","ch_generations","ch_chunks","ch_search_chunks","ch_revision_info","ch_messages").foreach { table =>
       assertEquals(Sql.one(c,s"SELECT count(*) FROM $table")(_.getInt(1)),Some(corpus.key.size),table)
     }
-    assertEquals(Sql.one(c,"SELECT count(*) FROM ch_search_chunks WHERE vector_dims(embedding)=?",corpus.key.dimensions)(_.getInt(1)),Some(corpus.key.size))
+    val vectors=PostgresAdapter.stored(corpus.database.db,corpus.database.config) match {
+      case StoredVector.Piece => "SELECT count(*) FROM ch_search_chunks WHERE vector_dims(embedding)=?"
+      case text: StoredVector.Text => s"SELECT count(*) FROM ch_search_chunks sc${text.referred("sc.id")} WHERE sc.embedding IS NULL AND vector_dims(v.embedding)=?"
+    }
+    assertEquals(Sql.one(c,vectors,corpus.key.dimensions)(_.getInt(1)),Some(corpus.key.size))
     assertEquals(Sql.one(c,"SELECT count(*) FROM ch_revision_info WHERE lexical_version=?",ArchiveProjection.lexicalVersion)(_.getInt(1)),Some(corpus.key.size))
     assertEquals(Sql.rows(c,"SELECT version FROM ch_schema_migrations WHERE version IN(2,6) ORDER BY version")(_.getInt(1)),List(2,6))
     assertEquals(Sql.one(c,"SELECT count(*) FROM ch_revision_info i JOIN ch_revisions r USING(session_id,revision) WHERE (i.metadata,i.source,i.completion,i.redacted,i.message_count) IS DISTINCT FROM (r.snapshot->'metadata',r.snapshot->'source',r.snapshot->>'completion',(r.snapshot->>'redacted')::boolean,jsonb_array_length(r.snapshot->'messages'))")(_.getInt(1)),Some(0))
@@ -62,7 +87,7 @@ class IndexedSearchTest extends munit.FunSuite {
         assertCorpus(prepared)
         seededCorpus=Some(prepared)
         prepared
-      } catch { case error: Throwable => clear(database.db); throw error }
+      } catch { case error: Throwable => unseeded(database); throw error }
     }
     assertCorpus(current)
     assertEquals(members(current.database.db),current.members)
@@ -81,7 +106,10 @@ class IndexedSearchTest extends munit.FunSuite {
   private val ownerB=1
   private val needleTemplate=37
   // Production backfill projects one template revision per project class and the rest are copied (identical snapshots);
-  // the HNSW index is dropped so that Database.initialize() builds it in one pass instead of one insert per row.
+  // the HNSW index is dropped so that Database.initialize() builds it in one pass instead of one insert per row. That
+  // is of the form `piece`: a start builds no index of a `text` space over a filled table, so there the space's
+  // index stays and takes one insertion for each piece, when the vectors that the start's backfill copied into the
+  // search rows are moved to the space's tables.
   private def seed(config: Config,db: Database,size: Int): Unit = {
     val snapshot=Wire.encode(IngestRequest.codecJson,Fixtures.snapshot()).noSpaces
     val chunk=Wire.encode(Chunk.codecJson,Fragments.split(Fixtures.snapshot().messages).head).noSpaces
@@ -93,9 +121,10 @@ class IndexedSearchTest extends munit.FunSuite {
       Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published) SELECT sid,owner,i::text,1,gid FROM fixture")
       Sql.exec(c,s"$revision WHERE $templates",snapshot)
       Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format) SELECT gid,sid,1,?,'ContextAwareProblems' FROM fixture",config.profile)
-      Sql.exec(c,s"INSERT INTO ch_chunks SELECT cid,gid,?::jsonb || jsonb_build_object('id',cid,'sessionId',sid,'text',CASE WHEN i%61=0 THEN 'targetterm synthetic' ELSE 'commonterm synthetic' END),to_tsvector('english',CASE WHEN i%61=0 THEN 'targetterm synthetic' ELSE 'commonterm synthetic' END),(SELECT array_agg(sin(i*d*0.031)+cos(i*d*0.017))::vector FROM generate_series(1,${config.embedding.dimensions})d),0 FROM fixture",chunk)
+      val own=form match { case SpaceForm.Piece => ""; case SpaceForm.Text => "||' piece '||i" }
+      Sql.exec(c,s"INSERT INTO ch_chunks SELECT cid,gid,?::jsonb || jsonb_build_object('id',cid,'sessionId',sid,'text',CASE WHEN i%61=0 THEN 'targetterm synthetic' ELSE 'commonterm synthetic' END$own),to_tsvector('english',CASE WHEN i%61=0 THEN 'targetterm synthetic' ELSE 'commonterm synthetic' END),(SELECT array_agg(sin(i*d*0.031)+cos(i*d*0.017))::vector FROM generate_series(1,${config.embedding.dimensions})d),0 FROM fixture",chunk)
       Sql.exec(c,"DELETE FROM ch_schema_migrations WHERE version=2")
-      Sql.exec(c,s"DROP INDEX ch_search_hnsw_d${config.embedding.dimensions}")
+      form match { case SpaceForm.Piece => Sql.exec(c,s"DROP INDEX ch_search_hnsw_d${config.embedding.dimensions}"); case SpaceForm.Text => () }
       val ab=UUID.randomUUID(); val bc=UUID.randomUUID()
       Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'a','AB'),(?,'b','BC')",ab,bc)
       Sql.exec(c,"INSERT INTO ch_members VALUES(?,'a'),(?,'b'),(?,'b'),(?,'c')",ab,ab,bc,bc)
@@ -107,6 +136,7 @@ class IndexedSearchTest extends munit.FunSuite {
       ProjectionFixture.copy(c,s"SELECT md5('source'||CASE WHEN i%37=0 THEN $needleTemplate ELSE $haystackTemplate END)::uuid,sid FROM fixture WHERE NOT($templates)")
     }
     db.initialize()
+    db.transaction(PostgresAdapter.settled(_,config))
     db.transaction(c => Sql.exec(c,"ANALYZE"))
   }
   private val emptyFilter=SearchFilter(None,None,None,None,Nil)
@@ -126,40 +156,44 @@ class IndexedSearchTest extends munit.FunSuite {
     Sql.rows(c,s"EXPLAIN (ANALYZE,BUFFERS) EXECUTE \"${cached._1}\"(${statement.args.map(literal).mkString(",")})")(_.getString(1)).mkString("\n")
   }
   test("Effectual-GoodCommunication regression: production SQL naturally uses HNSW and GIN, including generic JDBC plans; disabled-index control does not") { corpus(testDimensions,corpusSize) { (config,db,archive,index) =>
-    val semantic=query(SearchMode.Semantic); val embedding=Some(vector(42,testDimensions))
-    val page=index.pageStatement(index.statement("c",semantic,embedding),semantic)
+    val semantic=query(SearchMode.Semantic); val embedding=Some(vector(42,testDimensions)); val stored=Some(PostgresAdapter.stored(db,config))
+    val vectorIndex=hnsw(db,config)
+    // Without its indexes a leg reads every row of the relation whose index it scans: the search rows of a `piece`
+    // space, the vector table of a `text` space.
+    val scanned=stored.get match { case StoredVector.Piece => "ch_search_chunks"; case text: StoredVector.Text => text.vectors }
+    val page=index.pageStatement(index.statement("c",semantic,embedding,stored),semantic)
     db.transaction { c =>
       SearchPolicy.configure(c)
       val natural=explain(c,page); println("PRODUCTION NATURAL HNSW\n"+natural)
-      assert(natural.contains("ch_search_hnsw_d32"),natural)
-      val count=index.statement("c",semantic,embedding)
+      assert(natural.contains(vectorIndex),natural)
+      val count=index.statement("c",semantic,embedding,stored)
       val countPlan=explain(c,SearchStatement(count.sql+" SELECT count(*) FROM sessions",count.args))
-      println("PRODUCTION NATURAL ANN COUNT\n"+countPlan); assert(countPlan.contains("ch_search_hnsw_d32"),countPlan)
+      println("PRODUCTION NATURAL ANN COUNT\n"+countPlan); assert(countPlan.contains(vectorIndex),countPlan)
       val lexical=query(SearchMode.Lexical)
-      val lexicalPage=index.pageStatement(index.statement("c",lexical,None),lexical)
+      val lexicalPage=index.pageStatement(index.statement("c",lexical,None,None),lexical)
       val gin=explain(c,lexicalPage); println("PRODUCTION NATURAL GIN\n"+gin)
       // Lexical mode reads the word lists alone: their index, and neither the search rows nor the old index.
       assert(gin.contains("ch_search_words_fts"),gin); assert(!gin.contains("ch_search_fts") && !gin.contains("ch_search_chunks"),gin)
       val hybrid=query(SearchMode.Hybrid)
-      val hybridPlan=explain(c,index.pageStatement(index.statement("c",hybrid,embedding),hybrid)); println("PRODUCTION NATURAL HYBRID\n"+hybridPlan)
-      assert(hybridPlan.contains("ch_search_hnsw_d32") && hybridPlan.contains("ch_search_words_fts") && !hybridPlan.contains("ch_search_fts"),hybridPlan)
+      val hybridPlan=explain(c,index.pageStatement(index.statement("c",hybrid,embedding,stored),hybrid)); println("PRODUCTION NATURAL HYBRID\n"+hybridPlan)
+      assert(hybridPlan.contains(vectorIndex) && hybridPlan.contains("ch_search_words_fts") && !hybridPlan.contains("ch_search_fts"),hybridPlan)
       // The empty lexical query under a scope has no word to start from: it reaches the scope's pieces through the
       // index of their sessions and reads no list. Planned, not executed: the subject is the planner's choice.
       val scope=Sql.rows(c,"SELECT id FROM ch_sources WHERE owner='c' ORDER BY id LIMIT 3")(_.getObject(1,classOf[UUID])).mkString("{",",","}")
       val browse=SearchQuery("",SearchMode.Lexical,emptyFilter,resultSize,0)
-      val scopedPage=index.pageStatement(index.statement("c",browse,None,LegPass.Index,Some(scope)),browse)
+      val scopedPage=index.pageStatement(index.statement("c",browse,None,None,LegPass.Index,Some(scope)),browse)
       val scoped=Sql.rows(c,"EXPLAIN "+scopedPage.sql,scopedPage.args*)(_.getString(1)).mkString("\n"); println("PRODUCTION SCOPED EMPTY LEXICAL\n"+scoped)
       assert(scoped.contains("ch_search_session") && !scoped.contains("ch_search_words"),scoped)
       val generic=genericExplain(c,page)
-      println("PRODUCTION GENERIC HNSW\n"+generic); assert(generic.contains("ch_search_hnsw_d32"),generic)
+      println("PRODUCTION GENERIC HNSW\n"+generic); assert(generic.contains(vectorIndex),generic)
       val genericGin=genericExplain(c,lexicalPage)
       println("PRODUCTION GENERIC GIN\n"+genericGin); assert(genericGin.contains("ch_search_words_fts") && !genericGin.contains("ch_search_fts"),genericGin)
       Sql.exec(c,"SET LOCAL enable_indexscan = off"); Sql.exec(c,"SET LOCAL enable_bitmapscan = off")
       // Planned, not executed: the control asserts the shape of the plan, and without its indexes the statement runs
       // for 19 to 24 s under the 30 s statement deadline.
       val disabled=Sql.rows(c,"EXPLAIN "+page.sql,page.args*)(_.getString(1)).mkString("\n"); println("PRODUCTION INDEX-DISABLED CONTROL\n"+disabled)
-      assert(!disabled.contains("ch_search_hnsw_d32"),disabled)
-      assert(disabled.contains("Seq Scan on ch_search_chunks"),disabled)
+      assert(!disabled.contains(vectorIndex),disabled)
+      assert(disabled.contains(s"Seq Scan on $scanned"),disabled)
     }
   }}
   test("Blackbox-GoodCommunication: ANN recall against exact full-vector oracle survives selective ACL, filters and nontransitive groups") { corpus(testDimensions,corpusSize) { (config,db,archive,index) =>
@@ -175,8 +209,7 @@ class IndexedSearchTest extends munit.FunSuite {
       assertEquals(ann.countScope,SearchCountScope.CandidateWindow); assertEquals(ann.rankingLimit,Some(SearchPolicy.candidatesPerLeg))
       ann.hits.foreach { h =>
         assert(h.session.ownerId==reader || (reader=="a" && h.session.ownerId=="b") || reader=="b" || (reader=="c" && h.session.ownerId=="b"))
-        val exactScore=db.transaction(c => Sql.one(c,"SELECT 1.0-(embedding <=> ?::vector) FROM ch_chunks WHERE id=?",embedding.get.mkString("[",",","]"),h.chunks.head.id)(_.getDouble(1)).get)
-        assertEquals(h.score,exactScore)
+        assertEquals(h.score,exactScore(db,config,embedding.get,h.chunks.head.id))
       }
     }
     val lexical=index.search("a",query(SearchMode.Lexical),None)
@@ -238,8 +271,8 @@ class IndexedSearchTest extends munit.FunSuite {
     val highQuery=query(SearchMode.Semantic)
     db.transaction { c =>
       SearchPolicy.configure(c)
-      val plan=explain(c,index.pageStatement(index.statement("b",highQuery,Some(vector(17,2048))),highQuery))
-      println("PRODUCTION NATURAL 2048D HNSW\n"+plan); assert(plan.contains("ch_search_hnsw_d2048"),plan)
+      val plan=explain(c,index.pageStatement(index.statement("b",highQuery,Some(vector(17,2048)),Some(PostgresAdapter.stored(db,config))),highQuery))
+      println("PRODUCTION NATURAL 2048D HNSW\n"+plan); assert(plan.contains(hnsw(db,config)),plan)
     }
     val exact=index.searchLegacy("b",highQuery,Some(vector(17,2048)))
     val approximate=index.search("b",highQuery,Some(vector(17,2048)))
@@ -253,10 +286,22 @@ class IndexedSearchTest extends munit.FunSuite {
     val result=index.search("a",query(SearchMode.Semantic),Some(values))
     assertEquals(result.hits.head.session.id,out.sessionId); assert(math.abs(result.hits.head.score-1.0)<0.000001)
     db.transaction { c =>
-      assertEquals(Sql.one(c,"SELECT vector_dims(embedding),pg_typeof(embedding)::text FROM ch_search_chunks WHERE id=?",chunk.id)(r => (r.getInt(1),r.getString(2))),Some((2048,"vector")))
-      val definition=Sql.one(c,"SELECT indexdef FROM pg_indexes WHERE indexname='ch_search_hnsw_d2048'")(_.getString(1)).get
-      assert(definition.contains("halfvec(2048)"),definition)
+      PostgresAdapter.stored(db,config) match {
+        // The row keeps the 4-byte floats that it was given; the index is over their 2-byte form.
+        case StoredVector.Piece =>
+          assertEquals(Sql.one(c,"SELECT vector_dims(embedding),pg_typeof(embedding)::text FROM ch_search_chunks WHERE id=?",chunk.id)(r => (r.getInt(1),r.getString(2))),Some((2048,"vector")))
+          val definition=Sql.one(c,"SELECT indexdef FROM pg_indexes WHERE indexname='ch_search_hnsw_d2048'")(_.getString(1)).get
+          assert(definition.contains("halfvec(2048)"),definition)
+        // The piece's one stored vector is its owner's of its text, 2-byte floats of the space's dimensions, which the
+        // space's index holds as they are; its search row holds none (SV.R2, SV.R5).
+        case text: StoredVector.Text =>
+          assertEquals(Sql.one(c,s"SELECT vector_dims(v.embedding),pg_typeof(v.embedding)::text,sc.embedding IS NULL FROM ch_search_chunks sc${text.referred("sc.id")} WHERE sc.id=?",chunk.id)(r => (r.getInt(1),r.getString(2),r.getBoolean(3))),Some((2048,"halfvec",true)))
+          val definition=Sql.one(c,"SELECT indexdef FROM pg_indexes WHERE indexname=?",text.index)(_.getString(1)).get
+          assert(definition.contains(text.vectors) && definition.contains("hnsw (embedding halfvec_cosine_ops)"),definition)
+      }
     }
     assertEquals(intercept[DomainError](config.copy(embedding=config.embedding.copy(dimensions=4001)).validate()).code,"config")
   }}
 }
+class IndexedSearchTest extends IndexedSearchCases(SpaceForm.Text)
+class IndexedSearchPieceTest extends IndexedSearchCases(SpaceForm.Piece)

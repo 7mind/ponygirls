@@ -235,7 +235,9 @@ object ClickHouseAdapter extends StoreAdapter {
     * what it keeps of a published generation (slice A4b-1). Not yet: the archive index (A4b-2), the account plane
     * (A5), uploads (A6), the removal of the embedding parts of ended runs (StorePart.PartRetirement) and what a
     * store does where a second embedding space of an annotation identity is registered (StorePart.SecondSpace,
-    * slice A3-4: this storage refuses the read of a window's decision there). */
+    * slice A3-4: this storage refuses the read of a window's decision there). And in no slice: the stored form of
+    * a space's vectors (StorePart.StoredForm): this storage keeps a vector for each piece, and the specification of
+    * the forms builds nothing here (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24). */
   override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
@@ -528,7 +530,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     * vectors staged, and one unit that names them. */
   def storePublication(claim: Claim, chunks: List[IndexedChunk]): Unit = {
     val generation = UUID.randomUUID()
-    val pieces = chunks.zipWithIndex.map((indexed, ordinal) => ProblemRows.Piece(0, ordinal, indexed.chunk, indexed.vector, ProblemPassages.SourceSpan("", 0, 0, 0)))
+    val pieces = chunks.zipWithIndex.map((indexed, ordinal) => ProblemRows.Piece(0, ordinal, indexed.chunk, ProblemRows.Embedded.Accepted(indexed.vector), ProblemPassages.SourceSpan("", 0, 0, 0)))
     val stages = Option.when(pieces.nonEmpty)(storage.staging { staging =>
       val staged = staging.open(ChronicleTables.Pieces, claim.owner, claim.sessionId.toString)
       staged.insert(pieces.map(Generations.pieceRow))
@@ -592,6 +594,10 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
     SearchRows(Math.toIntExact(published.iterator.flatMap(_.runs).map(run => run.hi - run.lo).sum), Users.rest(view, ChronicleKinds.LTag, view.range(ChronicleKinds.LTag.page()(None, Users.PageRows))).size)
   }
   def vectorWidths(session: UUID): Set[Int] = later("the widths of a session's vectors", "A4b-3")
+  /** This store has no stored form of a space's vectors (StorePart.StoredForm): a read of one is refused, as a
+    * fault of a last phase is ([[failing]]). */
+  def form: SpaceForm = throw DomainError("test", "an embedding space on this store has no stored form")
+  def textVectors: Set[(String, String)] = throw DomainError("test", "an embedding space on this store has no stored form")
   val collectors: CollectorProgressStore = new ClickHouseCollectorProgress(storage)
   def activity(view: ActivityClaimOrderView, clock: Clock): ActivityIndex = new ClickHouseActivity(storage, catalog, view, clock)
   def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView, Clock) => ActivityIndex) => Unit): Unit = {

@@ -445,7 +445,7 @@ private[clickhouse] trait PublicationPorts extends SessionArchive with ClaimUnit
         reads(claim, start.generation)((view, _, published) => Generations.members(view, held(view, published), ChronicleTables.vectors(dimensions), from, until))
     }
     def record(batch: Vector[ProblemRows.Piece], step: Int): Unit = {
-      Check(batch.forall(_.vector.size == dimensions), "invalid", "publication embedding")
+      Check(batch.forall(_.vector.exists(_.size == dimensions)), "invalid", "publication embedding")
       val stages = Option.when(batch.nonEmpty)(staging { staging =>
         val source = claim.sessionId.toString
         val pieces = staging.open(ChronicleTables.Pieces, claim.owner, source)

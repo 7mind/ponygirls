@@ -75,7 +75,17 @@ trait StorageMaintenance {
     * not hold (what its jobs had accepted and its generations were made of), in bounded units. Nothing of it can be
     * selected by any port once the purge took effect. The source stays purged (its tombstone stays, and its identity
     * takes no new revision). Content that an ingest or an upload is still writing when the step reaches it is left
-    * for a later pass (that writer fails at its commit). */
+    * for a later pass (that writer fails at its commit).
+    *
+    * And the vectors of a `text` space to which no reference is left, on a store that keeps an embedding space's
+    * vectors in that form, one for each distinct text of an owner
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R19, SV.R20): an owner's vector of a text
+    * that no piece of that owner refers to any more, whichever statement removed the last reference. No port
+    * returns such a vector from the commit that removed that reference on (SV.R17), so the step changes no answer;
+    * nothing is promised of when it reaches one. Where that erasure fails, the step still makes its removal of the
+    * purged sources' stored content, as after an erasure that succeeded, and then fails with the erasure's failure;
+    * where the removal fails itself, the step fails with that failure instead, which is then what the pass reports,
+    * and purged content can remain for a later pass (the specification's section 17, A18). */
   def deletePurged: IO[Unit]
   /** Part uploads: an attempt whose lease has passed by the store's clock, and which no operation of its own has
     * found so yet, ends Expired at the step; one whose lease has not passed is left as it is. Of an attempt that
@@ -104,6 +114,9 @@ trait StorageMaintenance {
     * (above). It also removes the embedding parts of ended runs, of every source and whichever way the run ended
     * ([[IndexCheckpoints]], ''What is kept''), with the references that name them: never a decision, never a part of
     * a run that has not ended or one that a reference of such a run names. Of those parts a store may remove a
-    * bounded amount a call, where one is large; later calls remove the rest. */
+    * bounded amount a call, where one is large; later calls remove the rest.
+    *
+    * And the vectors of a `text` space to which no reference is left, as [[deletePurged]] says of them: the
+    * retirements that this step completes remove such references. */
   def retire: IO[Unit]
 }

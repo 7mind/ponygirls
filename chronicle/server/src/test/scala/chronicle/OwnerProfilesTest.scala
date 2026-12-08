@@ -85,6 +85,9 @@ final class OwnerProfilesPostgresTest extends OwnerProfileContract(PostgresAdapt
 private[chronicle] object OwnerProfilePostgres extends munit.Assertions {
   def withDatabase(f: (Config,Database,PostgresArchive,IndexProfileCatalog) => Unit): Unit =
     PostgresAdapter.database(Fixtures.config())(store => f(store.config,store.db,store.postgres,store.catalog))
+  /** [[withDatabase]] with the configured embedding space registered in `form` (SV.R26). */
+  def withDatabase(form: SpaceForm)(f: (Config,Database,PostgresArchive,IndexProfileCatalog) => Unit): Unit =
+    PostgresAdapter.database(Fixtures.config(),form)(store => f(store.config,store.db,store.postgres,store.catalog))
 }
 final class OwnerProfilePostgresTest extends munit.FunSuite {
   private def applyPlan(db: Database,owner: String): OwnerReindexOutcome = {
@@ -215,7 +218,7 @@ final class OwnerProfilePostgresTest extends munit.FunSuite {
     db.transaction(x => Sql.exec(x,"UPDATE ch_generations SET profile='opaque-same-dimensions' WHERE session_id=?",out.sessionId)); rejected()
     assertEquals(intercept[DomainError](a.claim(Set("opaque-same-dimensions"),ClaimScope.Owner("a"),300)).code,"unavailable")
     val incompatible=c.copy(embedding=c.embedding.copy(revision="different-space-same-dimensions"))
-    db.transaction { x => IndexProfileCatalog.current(incompatible).register(x); Sql.exec(x,"UPDATE ch_generations SET profile=? WHERE session_id=?",incompatible.profile,out.sessionId); served(x,incompatible.profile) }
+    db.transaction { x => PostgresAdapter.registered(x,IndexProfileCatalog.current(incompatible),SpaceForm.Text); Sql.exec(x,"UPDATE ch_generations SET profile=? WHERE session_id=?",incompatible.profile,out.sessionId); served(x,incompatible.profile) }
     waits()
     // The configured model on a v1 space (a transport hash prepended): no approval can bridge it any more.
     val v1=Json.arr((Vector(Json.fromString("embedding-space-v1"),Json.fromString("e"*64))++catalog.preferred.embedding.json.asArray.get.tail)*)

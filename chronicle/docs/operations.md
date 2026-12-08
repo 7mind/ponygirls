@@ -164,7 +164,9 @@ connection pool), each statement of 500 rows committed.
   rows sit in less than 2 % of the table's pages, PostgreSQL skips the index and their entries stay until a later vacuum
   crosses that line — at the production table's ≈ 11 rows per page that is fewer than ≈ 20,000 entries, below the scan
   budget, while `vacuum_index_cleanup = on` would make every vacuum of the table (also those its inserts trigger) walk
-  the whole index.
+  the whole index. This paragraph is of an embedding space of the form `piece`, whose vector index holds the search
+  rows. A search row of a space of the form `text` holds no vector and is an entry of no vector index: that space's
+  index has one entry for each stored vector ("Vectors of a `text` space (migration 044)").
 - **Disk.** A re-published session's staged rows exist beside its published ones until the switch (twice its index rows
   during its publication). Earlier generations' chunk and passage rows stay, as before, without their vectors (from
   migration 039 on: "Vectors of pieces that search no longer serves" below); those an explicit rebuild retires are
@@ -177,6 +179,9 @@ connection pool), each statement of 500 rows committed.
   ones) until the source's next revision. Generations published by this release are ordinary rows to the previous one;
   jobs too large for its estimate end `index-budget-exceeded` again there. Before an older rollback (part uploads,
   epoch layout) run this script first, then `down-025`, then `down-024`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Window reuse (migration 027)
 
@@ -204,6 +209,9 @@ together.
   jobs that are not Complete into their own checkpoints (the preflight prints how many and their bytes), so such a job
   resumes from exactly the work it accepted, then drops the reference table, the index and the column. Before an older
   rollback run it first, then `down-026`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Incremental publication (migration 028)
 
@@ -226,7 +234,9 @@ written with its rows before it.
   decides), and nothing else before the cut: **append publication work = the addition plus the passage still open at the
   cut (clone: p99 20 windows / 1,210 pieces, max 64 windows / 3,858 pieces)**; such an append costs that passage's
   pieces (about 64 a window) in rows, HNSW insertions, retired search rows and their vacuum. Passages end where the
-  annotator closes them; nothing bounds their length.
+  annotator closes them; nothing bounds their length. In an embedding space of the form `text` a piece that is written
+  again takes the reference of the piece that it is written from: no vector is copied, and no entry of the vector
+  index is added for it ("Vectors of a `text` space (migration 044)").
 - **Finite metadata horizon (behaviour change for newly published content):** opt-in; its effect on real-model relevance
   is not measured (scripted mechanism result only: reports/ingest-c/REL/RESULTS.md); on the clone it would save ≈ 2 % of
   append work. With `metadataHorizonWindows` H (for example 16) a piece carries its passage's summary and tags as they
@@ -252,6 +262,9 @@ written with its rows before it.
   start while a lineage version exists: per source it flattens the published version into rows of its own generation
   (and retires the source's other lineage versions: their pins answer `indexed-view-retired`), restartable after an
   interruption. Before an older rollback run it first, then `down-027`, then `down-026`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Publication after a database restart (migration 029)
 
@@ -336,6 +349,9 @@ rebuild reset it. Every other failure is charged as before.
   job at once. To drop them, stop the server and run `chronicle/scripts/down-029-transient-failures.sql` (read-only
   preflight, then `mode=apply` with the confirmation it names): it clears the holds and drops the columns. Before an
   older rollback run it first, then `down-028`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **Migration 030** (applied by the start) adds `ch_tokens.operate_jobs` and `ch_mutations.token` (metadata-only, no
   rewrite): the OperateJobs grant of a token and the token that executed a mutation first (job operations for tokens,
   CONTRACT.md). Since migration 035 the tokens are rows of the shared account table and the grant is the scope
@@ -344,6 +360,9 @@ rebuild reset it. Every other failure is charged as before.
   that names it), then deploy the earlier release. No data step and no down script: the earlier release ignores both
   columns. Issued tokens with OperateJobs act with their typed scopes and regain OperateJobs if OPS returns; revoke them
   first if that is unwanted. For an older rollback, 030 needs nothing: run `down-029`, then `down-028`.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Resumable annotation continuations (migration 031)
 
@@ -412,6 +431,9 @@ ignores the key but refuses an `indexing` section without the three capacities.
   031 objects, stop the server and run `chronicle/scripts/down-031-annotation-partials.sql` (read-only preflight, then
   `mode=apply` with the confirmation it names). Before an older rollback run it first; then 030 needs nothing:
   `down-029`, then `down-028` (the connection pool adds no migration).
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Claim order columns (migration 033)
 
@@ -455,6 +477,9 @@ ignores the key but refuses an `indexing` section without the three capacities.
   (full revert only), stop the server and run `chronicle/scripts/down-033-claim-order.sql` (read-only preflight, then
   `mode=apply` with the confirmation it names); a later start migrates again (ages lost). Before an older rollback run it
   first.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Session start times and the time filters of search
 
@@ -477,6 +502,9 @@ offset under 16 hours and no second 60 with a fraction of a microsecond or more.
   once more an hour later: an upload attempt that the earlier release opened with such a start still commits within
   its lease (an hour, which each part renews), and the script's `uploads.open.outside` counts those that can.
 - **Rollback.** The previous release reads the same rows and fails as before while such a start is stored.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## The shared account tables, before the credential store moves
 
@@ -491,6 +519,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   stored row changes.
 - **Rollback to a release before the tables.** It starts on a database that has the tables and ignores them. Nothing is
   to be removed. (From a database whose sessions have moved, see the rollback of migration 034.)
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **What the moves will find.** `psql -X -q -v ON_ERROR_STOP=1 -f chronicle/scripts/check-shared-credentials.sql` counts
   the sessions and tokens that the moves carry and those they do not, and the users whose id or login the shared
   library's rule refuses (read-only; counts only: no id, login, owner, name or hash; its header names every line).
@@ -574,6 +605,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   view of its own session. Like the other down scripts it addresses the schema `public`. If the view was removed by hand
   and the previous release served without the script, the next start of this release ends every session the shared table
   held (it cannot know which of them that release revoked) and carries those made in between.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **A process and its declaration.** A server process serves a configured user's session only while its own
   configuration of that user (id, login, password hash, enabled) is the one the last start installed. A stand-by that
   keeps running while a start installs another declaration of a user answers `401` to that user's sessions and sign-ins,
@@ -680,12 +714,15 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   (a start that cannot take it fails and leaves nothing). An earlier server that is still running afterwards answers
   every bearer request with a `503` or `500` `unavailable` (the view has none of the table's columns: it accepts no
   token and calls none invalid, so a collector retries), as it answers every browser request since migration 034.
-  A start states no isolation level for its transactions: where `default_transaction_isolation` is repeatable read
-  or serializable for the server, the database, the role or the connection, its first transaction reads the tokens
-  (and, at migration 034, the sessions) as they were at its first statement, before it holds their table, so that
-  what an earlier server committed in between would be carried as it was before (a token revoked then, as active)
-  or lost with the table (a token issued then), and the stop of the earlier release, not the migration's lock, is
-  then what the move rests on.
+  A start sets its first transaction to READ COMMITTED itself, whatever `default_transaction_isolation` is for the
+  server, the database, the role or the connection, so that each of its statements reads what is committed when it
+  begins. The migration locks the table before the statements that check and carry the tokens (as migration 034 locks
+  `ch_sessions` before the one that carries the sessions): they read the rows as they are once the start holds the
+  table, with what an earlier server committed while the start waited for it, and nothing is written to the table
+  afterwards. It was observed so for the tokens, where the role's default level in the database was repeatable read: a
+  transaction that had issued one token and revoked another held the table while a start waited for it, and committed
+  then; after the start the shared table had the first, and the second as revoked. So the move rests on the
+  migration's lock; the earlier release is stopped for the wait above and for what it answers afterwards.
 - **The previous release cannot start on a moved database.** Its start fails in its migrate stage, at the column it
   adds to `ch_tokens` (migration 005), which is a view now, and leaves nothing: `chronicle failure stage=migrate
   code=jdbc-42809 error=JdbcFailure message="database-unavailable"` (42809: the object is of the wrong kind). This is
@@ -760,6 +797,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   removed by hand and the previous release served without the script, the next start of this release ends no token
   (that release could neither list nor revoke a token of the shared table), carries the tokens issued in between, and
   keeps the shared table's row of a configured token that the previous release wrote again.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **A view under the name.** Migration 035 takes any view under the name `ch_tokens` for the moved state, as 034 does
   for `ch_sessions`: a view put there by hand keeps a start from moving anything, and only the way back tells the
   migration's view from another.
@@ -807,9 +847,11 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   database holds. A mint is 15 statements in its two transactions on the account route where it was 16, and 13 over
   the WebSocket where it was 10; a revocation 16 where it was 16, and 14 where it was 10. A mint reads its user's
   token rows once and a revocation twice (the limit; the removal of the revoked tokens beyond the 100 newest), where a
-  count was read. A start that changes nothing sends no more statements than before (80 where it sent 94 with three
-  configured tokens, and 80 without any, as before): it reads the shared token table once, whole, where the
-  reconciliation locked `ch_tokens` and read and wrote each configured token. Measured on the test host with one caller
+  count was read. A start that changes nothing sent no more statements with this migration than before it (80 where it
+  had sent 94 with three configured tokens, and 80 without any, as before): it reads the shared token table once,
+  whole, where the reconciliation locked `ch_tokens` and read and wrote each configured token. The two counts, like
+  the start's times below, are of the commit that brought this migration: the start of a later release sends the
+  statements of later units beside them, and no count was taken of one. Measured on the test host with one caller
   (medians of three pairs of runs): a resolution took 0.3 to 0.4 ms before and 0.4 to 0.6 ms after, and 3 ms with 1,000
   imperative accounts stored; a mint or a revocation 1.0 to 1.6 ms before and 1.5 to 2.1 ms after; a job operation's
   mutation 2.9 to 4.0 ms before and 3.3 to 4.2 ms after; a start that changes nothing 29 to 35 ms before and 31 to 37 ms
@@ -1026,6 +1068,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
   From the release with migration 043 on there is a step before all of that: a release before migration 043 starts on a
   large archive only where an index `ch_search_fts` exists ("Rollback." under
   [The old search columns and their index](#the-old-search-columns-and-their-index-migration-043)).
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## The place index of the word lists (migration 042)
 
@@ -1141,8 +1186,32 @@ specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R80 
   From the release with migration 043 on the earlier release needs one thing after all: an index `ch_search_fts`, which
   it builds inside its start otherwise ("Rollback." under
   [The old search columns and their index](#the-old-search-columns-and-their-index-migration-043)).
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## The old search columns and their index (migration 043)
+
+**Which release this section speaks of, and what has happened since it was written** (a paragraph of the unit of
+"Vectors of a `text` space (migration 044)", added on 2026-12-07). In this section "this release" is the release that
+brought migration 043, and "the release before" is the release without that migration, as the paragraph below that
+begins "When this section was written" says. It is not the release of "Vectors of a `text` space (migration 044)",
+whose start runs the file of migration 043 and then the file of migration 044. The release that brought migration 043
+runs on the team's deployment since 2026-12-07 (the deployment's Helm revision 76; the service's pod started at
+19:15:38 UTC). Read there at 19:46:49 UTC of that day: the ledger had row 43, no relation was named `ch_search_fts`,
+and the database was 482,292,586,175 bytes; at 19:04:45 UTC, before that start, it had been 485,816,571,583 bytes.
+Both are read-only readings of the embedding-models campaign, one statement each:
+`docs/drafts/20261205-0030-embedding-models/production-readings/out/66-chronicle-database-size-and-role-sessions.tsv`
+(reading 66, the earlier: the database's size and the sessions of the service's role) and
+`docs/drafts/20261205-0030-embedding-models/production-readings/out/67-size-ledger-and-old-index-after-helm-76.tsv`
+(reading 67, the later: the size, the ledger's rows from 40 on, the relations of that name and the registry of
+embedding spaces), each with its statement of the same name under `sql/` beside `out/`; the pod's start is in
+`67-restarts-before.txt` beside the second. How long that start took was not read, and no way back was tried there.
+The times of whole starts in this section (319 ms, 476 ms and 490 ms of this release, 418 ms and 394 ms of the release
+before, and the starts that failed) are the reviewer's and are of starts without migration 044. A start of the release
+that has both migrations also runs the file of migration 044, which on a database that has not had it takes the
+registry's `ACCESS EXCLUSIVE` lock ("The first start of this release" under "Vectors of a `text` space (migration
+044)"): no such start was timed by that review, and no record of the release with migration 044 times one.
 
 From this release on no publication writes the two old `tsvector` columns named `document` (`ch_chunks.document`,
 `ch_search_chunks.document`), and the full-text index `ch_search_fts` over the second is dropped. No statement of the
@@ -1150,8 +1219,9 @@ server reads either (the reading of its sources by the unit's author and by its 
 lists ([Word lists](#word-lists-migration-036)). No answer of a search, a publication, a read or a count changes. The
 specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R24 and O6.
 
-**This release has not run on production, and nothing of this section was tried there:** no start, no drop, no build and
-no way back. What is called measured below was measured by the unit's reviewer on 2026-12-07, with the code of this
+**When this section was written this release had not run on production, and nothing of this section had been tried
+there** (the paragraph under the section's heading has what has happened since): no start, no drop, no build and no
+way back. What is called measured below was measured by the unit's reviewer on 2026-12-07, with the code of this
 release and of the release before it, on one test cluster of his own: a local disk, `fsync` off, 128 MB of shared
 buffers, small or synthetic data, a host loaded by other work. Its times are that cluster's and say nothing of
 production's. Sizes in MB are as PostgreSQL prints them. "The release before" is the release without migration 043; what
@@ -1213,9 +1283,17 @@ commit (`afe87354e` of 2026-10-25, by `git log -S`), and the migration file's he
   Without one its start builds the index, which is the next item.
 - **Rollback.** The migration has no down-script. Where the build of the index outlasts the statement timeout, the
   release before does not start until an operator has built the index again. Nothing of this item was tried on
-  production: the unit has not run there. The item rests on the review of the unit (2026-12-07), which ran the way back
-  with the code of both releases on the cluster described above; every time is that cluster's and none is production's,
-  and a sentence that has another source names it.
+  production: when this was written the unit had not run there; since then its start and the drop have happened there,
+  and the way back has not (the paragraph under the section's heading). The item rests on the review of the unit
+  (2026-12-07), which ran the way back with the code of both releases on the cluster described above; every time is
+  that cluster's and none is production's, and a sentence that has another source names it.
+  **Two ways back, told apart.** This item is of a way back to a release before migration 043. From the release of
+  "Vectors of a `text` space (migration 044)" back to the release that brought migration 043, nothing of this item is
+  needed: that release has no statement that makes the index, it starts without one, and the index stays dropped.
+  Either way is closed as the next sentence says.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
   - *Why a step is needed.* `002.sql` of the release before has `CREATE INDEX IF NOT EXISTS ch_search_fts ON
     ch_search_chunks USING gin(document)`. On a database without a relation of that name its start builds the index:
     inside the start's first transaction, not concurrently, with no bound of size, under the start's statement timeout
@@ -1550,6 +1628,9 @@ run can still present a claim.
   runs that have not ended are all there. A part that this release stored has no content hash and is never taken by
   that release's lookup. `down-027-window-reuse.sql` finds the part of every reference that is left. The index stays,
   and that release runs with it. Nothing brings the removed parts back, and nothing needs them.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Vectors of pieces that search no longer serves (migration 039)
 
@@ -1562,6 +1643,11 @@ run can still present a claim.
   that is valid at its version. Every earlier view of a session reads its chunks, passages and spans as before; search
   reads vectors from `ch_search_chunks` only, which this release does not change. An earlier generation cannot be made
   searchable again without embedding its texts again. A rebuild's retirement deletes the chunks themselves, as before.
+  What this section says of a piece's vector is said of an embedding space of the form `piece`. A piece of a space of
+  the form `text` has NULL in `ch_chunks.embedding` from its first write, whether search serves it or not: where a
+  retirement of this section clears a vector, it deletes that piece's reference, by the same rule and in the same
+  units, and the script below counts such a piece under `chunks.cleared` and finds nothing of it to clear ("Vectors
+  of a `text` space (migration 044)").
 - **Migration 039** (applied by the start) drops `NOT NULL` from `ch_chunks.embedding`: a change of the catalog alone,
   no scan and no rewrite. The statement needs the table's ACCESS EXCLUSIVE lock, which is no new lock: every start
   takes it already, in migration 001 (`ALTER TABLE ch_chunks ADD COLUMN IF NOT EXISTS ordinal`, which asks for it
@@ -1817,6 +1903,9 @@ run can still present a claim.
   and the script have changed: it reads the vector of a staged chunk and of a published piece only, and those are
   there; it never writes NULL; its start does not restore `NOT NULL`. Its retirements leave vectors behind again, so
   after the next upgrade the script is run once more. `NOT NULL` cannot be restored once a vector is cleared.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Provider back-off (`indexing.providerBackoff`)
 
@@ -1850,6 +1939,9 @@ run can still present a claim.
   `Hold ends HH:MM (back-off)` with `Prior: <error>`. Rolling back only the image needs no order: an older release ignores
   the extra `providerBackoff` key. Rolling back the NixOS module itself needs the option removed from the host
   configuration before or with it (an older module has no such option).
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 
 ## Models
 
@@ -1963,11 +2055,17 @@ first start that did not logs no such line.
    change writes a new row of `ch_chunks` for every piece that it embeds again, and the space that the clearing and
    the vacuum free inside the table is what those rows can use. The script is run before the change, not during it,
    when the change's publications and retirements write the same table.
-5. **The unit that gives a new space's vectors their stored form has landed.** The owner decided that vectors written
-   from the first change of the model on are 2-byte floats, with no conversion of the existing archive. **That unit
-   is not built.** It is specified (`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`); this release
-   stores the vectors of every space as 4-byte floats, in the columns it has. A change performed before that unit
-   writes 4-byte vectors, and the decision can then be met only by the conversion that it excludes.
+5. **The change is performed by a release that has the stored form `text`** (migration 044: "Vectors of a `text`
+   space" below). The owner decided that vectors written from the first change of the model on are 2-byte floats,
+   with no conversion of the existing archive. That release keeps the decision: every space that its start
+   registers has the form `text`, one stored 2-byte vector for each distinct text of an owner, and the archive's
+   earlier space keeps its 4-byte vectors in rows. A release before it stores the vectors of every space as 4-byte
+   floats, in the columns it has: a change performed by such a release writes 4-byte vectors, and the decision can
+   then be met only by the conversion that it excludes. The start that registers the new space is a one-way step
+   of its own, beside the retargeting's: after it no release without that form is started on the database, and
+   what such a release would do there depends on whether it has the gate of the stored form ("The one-way step" of
+   that section, with the order of a rollout). What that section lists as not built includes one check that is
+   owed before a rollout that performs a change.
 6. **A change was measured, and the expected length of the refusal is stated from it.** **No measurement exists.**
    How long a change takes on a deployment, and so for how long its readers' semantic and hybrid searches are refused,
    is not known until one is made; "How long" below names what bounds it.
@@ -2265,7 +2363,8 @@ retargeting's own statement and with a job's own read of a published decision, o
    database then, tells whether the installation is itself past the one-way step.
 2. This release is installed, every process of an earlier release stopped first (precondition 7). Whether its first
    start retargeted is read in its lines (the head of the preconditions). Where the statement of step 1 returned no
-   row, the installation is rolled back like any release for as long as it returns none ("The one-way step"). Then
+   row, the installation is rolled back like any release for as long as it returns none and no space of the form
+   `text` is registered ("The one-way step"). Then
    the count is taken (precondition 1; where the first start of this release would itself retarget, before that
    start: "The count before a change" above).
 3. The dashboard's progress (precondition 3: the Models view), or the owner's waiver.
@@ -2280,11 +2379,17 @@ retargeting's own statement and with a job's own read of a published decision, o
    preflight prints `UNSERVED.chunks.to_clear|0` (`chronicle/scripts/clear-unserved-vectors.sql:224`). The vacuum is
    the step's end, also where the first preflight prints that line: the line counts what is left to clear, and says
    nothing of whether the space of what was cleared can be used again.
-7. The stored form of a new space's vectors (precondition 5; not built).
+7. The stored form of a new space's vectors (precondition 5): the release that performs the change has migration
+   044. A start of such a release leaves the ledger's row (`SELECT version FROM ch_schema_migrations WHERE
+   version=44;`), and the start of step 10 registers the new space as `text`, which is the one-way step of "Vectors
+   of a `text` space" below.
 8. The measurement (precondition 6; not made).
-9. For another number of dimensions: the vector index of the new dimensions is built concurrently, while the process
-   of the earlier identity serves ("The vector index of the configured dimensions" below). Over more than 1 GiB of
-   search rows a start refuses without it; within that bound the start builds it itself.
+9. For a start under a space of the form `piece` whose index of its dimensions is missing, as on a return to an
+   earlier space whose index was dropped (step 11): the vector index of those dimensions is built concurrently,
+   while the process of the earlier identity serves ("The vector index of the configured dimensions" below). Over
+   more than 1 GiB of search rows a start refuses without it; within that bound the start builds it itself. A
+   change into a new space needs no such build, whatever its dimensions: the space is of the form `text`, and the
+   start makes its tables with their index, empty ("Vectors of a `text` space" below).
 10. A backup again (precondition 2). Then the embedding server serves the new model (a reported identity: every
     serving process of Chronicle then holds), or every process is stopped and the endpoint and the `embedding` block
     are changed (a declared identity). Then
@@ -2295,9 +2400,11 @@ retargeting's own statement and with a job's own read of a published decision, o
     comes with that process's next question for the manifest: every 30 seconds, or at once after an answer with
     another stamp; "The embedding identity" above). A process that has not held yet has stored nothing of the other
     model: it takes no vector from an answer that does not carry the stamp of its own manifest.
-11. After the change, when no return to the earlier model is intended: the index of the earlier dimensions is
-    dropped ("The vector index of the configured dimensions"), or, after a change between two spaces of the same
-    dimensions, the index is built again ("Two spaces of the same dimensions"). Nothing tells an operator that a
+11. After the change, when no return to the earlier model is intended, and where the space that was left is of the
+    form `piece`: the index of its dimensions is dropped ("The vector index of the configured dimensions"), or,
+    where the new space is a `piece` space of the same dimensions, the index is built again ("Two spaces of the
+    same dimensions"). Of a space of the form `text` that was left nothing is dropped: its emptied tables and its
+    index stay ("Vectors of a `text` space" below). Nothing tells an operator that a
     change has ended: the server logs no line for it, and the notice of the dashboard's Models view goes when no
     session of the archive is pending, which can be before the end ("The Models view" below). The end is read in
     the database, as "How far the change is" below says.
@@ -2345,12 +2452,16 @@ retargeting's own statement and with a job's own read of a published decision, o
     target gets none. The third row arises where a session was rebuilt under another annotation identity and its
     owner then switched back without backfill: nothing of the deployment's annotation identity is published there to
     embed again, and it becomes a waiting session (below).
-  - Nothing else is written for the change. What is published stays published, and every stored vector stays as it
-    is until its session's own new publication replaces it. The staged generations of the ended jobs are removed by
-    the maintenance pass, and the embedding parts of the runs that the ended and the failed jobs had are removed as
-    those of any ended run ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)).
-- **All of it or nothing.** The adoption, the registered profile, the moved targets, the ended and the new jobs and
-  the record of the retargeting are written in that one transaction. A start that fails in it (a refusal, the
+  - Nothing else is written for the change, but that a start which registers a new space makes that space's
+    tables, empty, in the same transaction ("Vectors of a `text` space" below). What is published stays published,
+    and every stored vector stays as it is until its session's own new publication replaces it (in a space of the
+    form `text`: until no piece of its owner refers to it any more and a maintenance pass erases it). The staged
+    generations of the ended jobs are removed by the maintenance pass, and the embedding parts of the runs that the
+    ended and the failed jobs had are removed as those of any ended run
+    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)).
+- **All of it or nothing.** The adoption, the registered profile, the tables of a space that the start registers as
+  `text`, the moved targets, the ended and the new jobs and the record of the retargeting are written in that one
+  transaction. A start that fails in it (a refusal, the
   `conflict` of a start that another start's adoption overtook, a failure of the database, a deadlock beside a serving
   process) leaves the ledger of manifests, the targets and the jobs as they were, and the start made again decides
   anew and retargets. A start that fails after it (the projection's backfill, the last phase) leaves the retargeting
@@ -2387,9 +2498,13 @@ retargeting's own statement and with a job's own read of a published decision, o
   | `chainsDropped` | the windows whose kept answers of an unfinished annotation chain (`indexing.annotationContinuations`) were deleted with the ended jobs |
 
   The numbers are of the moment of the retargeting, not of the progress since.
-- **The vector index of the configured dimensions.** The semantic legs go through `ch_search_hnsw_d<d>`, one index
-  for each number of dimensions `<d>`. A start builds it in its first transaction only while `ch_search_chunks`
-  measures at most 1 GiB (`pg_table_size`: the rows with their out-of-line vectors, without the indexes). The build
+- **The vector index of the configured dimensions.** This index, its gate and its build are of a configured space
+  of the form `piece`: a space that a release before migration 044 registered. Under a space of the form `text` a
+  start asks for no index over `ch_search_chunks` and builds none; it makes the space's own tables with their index
+  ("Vectors of a `text` space" below). The semantic legs of a `piece` space go through `ch_search_hnsw_d<d>`, one
+  index for each number of dimensions `<d>`. A start under such a space builds it in its first transaction only
+  while `ch_search_chunks` measures at most 1 GiB (`pg_table_size`: the rows with their out-of-line vectors, without
+  the indexes). The build
   reads every stored vector, also for a number of dimensions that no row has yet, under a lock that stops every
   writer of search rows until the start's transaction ends. Over a larger table a start that finds the index missing
   is refused `migration-required`, with the message `ch_search_chunks has <bytes> bytes, more than the 1073741824 a
@@ -2407,10 +2522,11 @@ retargeting's own statement and with a job's own read of a published decision, o
   gate is asked twice**, by the same rule: before the start's first migration, and again immediately before the
   build. A start that the second ask refuses (the index is invalid by then, or missing over a table of more than the
   bound) rolls back with what its migrations did. A refused start leaves nothing: no adoption, no registered space,
-  no moved target and no record. **The gate is no safeguard against an adoption**: on an archive within the bound a
-  start under another number of dimensions builds the index itself and goes on, and it can adopt and retarget. The
-  build, with the new space's number of dimensions for `<d>` (the refusal's message holds it with the number filled
-  in), in psql as the owner of the table, without the service's timeouts:
+  no moved target and no record. **The gate is no safeguard against an adoption**: a start under a space that
+  the registry does not have registers it as `text` and is not asked for the index at all, and on an archive within
+  the bound a start under a `piece` space of another number of dimensions builds the index itself and goes on;
+  either can adopt and retarget. The build, with the `piece` space's number of dimensions for `<d>` (the refusal's
+  message holds it with the number filled in), in psql as the owner of the table, without the service's timeouts:
 
   ```sql
   SET statement_timeout = 0;
@@ -2418,19 +2534,20 @@ retargeting's own statement and with a job's own read of a published decision, o
   CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_hnsw_d<d> ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec(<d>)) halfvec_cosine_ops) WHERE vector_dims(embedding)=<d>;
   ```
 
-  So before a change to another number of dimensions on an archive above the bound the operator builds the index
-  while the process of the earlier identity still serves. A process that is restarted first is refused there, and
+  So before a return to a `piece` space whose index is missing, on an archive above the bound, the operator builds
+  the index while the process of the earlier identity still serves; a change into a new space, which is of the form
+  `text`, needs no build. A process that is restarted first is refused there, and
   serves nothing until the build has ended. While the build runs the index is invalid, and a start made then is
   refused with the message of an interrupted build (inferred from the gate's check and PostgreSQL's concurrent build;
   no case runs a start beside a build): the index is dropped only if the build was in fact interrupted. The start
   finds the index by its name and its validity, and does not detect a valid index of that name with another
   definition.
 
-  No start drops an index. After a change to another number of dimensions the index of the earlier dimensions stays,
-  and no semantic leg of a process of the new identity goes through it. When no return to the earlier model is
-  intended, it is dropped, in psql as the owner of the table and with the two `SET` lines above:
-  `DROP INDEX CONCURRENTLY ch_search_hnsw_d<the earlier d>;`. A later start under a space of those dimensions needs
-  the index again, by the rule above.
+  No start drops an index. After a change away from a `piece` space the index of its dimensions stays, and no
+  semantic leg of a process of the new identity goes through it, unless the new space is a `piece` space of the
+  same dimensions. When no return to the earlier model is intended, it is dropped, in psql as the owner of the
+  table and with the two `SET` lines above: `DROP INDEX CONCURRENTLY ch_search_hnsw_d<the earlier d>;`. A later
+  start under a `piece` space of those dimensions needs the index again, by the rule above.
 
 #### While the archive is embedded again
 
@@ -2439,6 +2556,9 @@ retargeting's own statement and with a job's own read of a published decision, o
   part and no vector of the earlier generation) and publishes a whole generation. The generation that this replaces
   keeps its text, so that its earlier views stay readable, and loses its search rows and its vectors
   ([Vectors of pieces that search no longer serves](#vectors-of-pieces-that-search-no-longer-serves-migration-039)).
+  A replaced generation of a `text` space loses its search rows and its pieces' references; an owner's vector of
+  a text goes by a later maintenance pass, once no piece of that owner refers to it ("The erasure" under "Vectors
+  of a `text` space" below).
   For a window of published content (every fragment of it is of a message of the published revision) the job takes
   the decision that the published generation was built from, when a hash computed again from stored rows shows that
   the decision was made for that window's input (its text and the passage carried into it); otherwise the window
@@ -2626,21 +2746,30 @@ retargeting's own statement and with a job's own read of a published decision, o
 - **How long.** Not known: no change was measured (precondition 6), and a change's duration on a deployment is not
   known until one is. A reader who can read most of the archive is refused for about as long as the change takes.
   What bounds it: the embedding server's rate (one request for each `indexing.embeddingBatchSize` pieces of a
-  window, at most 16); an insertion into the vector index for every piece; the large-job lane, which takes the
+  window, at most 16); an insertion into the vector index for every piece of a `piece` space and, in a `text`
+  space, for every text that is new to its owner; the large-job lane, which takes the
   sessions of more than 100 windows one after another; new sessions, which the lanes that prefer fresh work take
   first under `waiting`; a hold, or the back-off of a failing model server; and, after each job that fails, its
   lane's wait of 2 s before the next claim. The sessions of the earlier revision format are the slow ones: where a
   published head is stored without an epoch (a whole snapshot, from before the epoch layout of migration 024), the
   job's reads of a published decision read that whole stored snapshot again for each window of published content
   (not measured on a server; the model-change specification's amendment B12 has the sizes read on the team's
-  database).
+  database). Of what bounds it the timed rehearsal ("Vectors of a `text` space" below) has one figure, and none of a
+  change (measured on 2026-12-07 before the old search columns stopped being written; not measured again): batches of
+  309 pieces of texts new to their owner were written into a `text` space in 1.8 to 2.2 s each, the time for which a
+  batch held its owner's lock (142 to 170 pieces a second by that quotient), into an index that held 1.6 million
+  vectors of 768 dimensions, the vectors given at once by a stub, on a synced disk and a host under load. A change
+  writes into a space whose index is empty when it begins, which no run measured.
 
 - **Space.** A change writes every piece of every session that it embeds again as new rows of `ch_chunks` and of
-  `ch_search_chunks`, with their entries in the indexes and their word lists. A session's earlier and new rows exist
-  together from its new publication's first batch until the retirement of the replaced generation has ended, and the
-  replaced generation's text stays, so every change adds the text of what it embeds again once more. The files do not
-  shrink by themselves. The model-change specification (section 8.4) has estimates for the team's database; none of
-  them is measured on a change.
+  `ch_search_chunks`, with their entries in the indexes and their word lists. Into a space of the form `text` those
+  rows hold no vector, and the change writes beside them a reference for each piece and, for each distinct text of
+  an owner, one vector with its entry of the space's index ("Vectors of a `text` space" below). A session's earlier
+  and new rows exist together from its new publication's first batch until the retirement of the replaced
+  generation has ended, and the replaced generation's text stays, so every change adds the text of what it embeds
+  again once more. The files do not shrink by themselves. The model-change specification (section 8.4) has
+  estimates for the team's database; none of them is measured on a change, and its rows for the vectors and for
+  their index are of 4-byte vectors in both tables, which a change into a `text` space does not write.
 
 #### The two job errors of a change
 
@@ -2742,16 +2871,24 @@ Nothing above is of a first change alone: a start decides on stored rows.
   that start on. A reader is answered semantic and hybrid searches again only once no session that it can read is
   pending, under a scope of sessions as without one. A session that the change had replaced is pending while its
   job is queued or running, and is embedded again from its decisions: its generation of the earlier space lost its
-  search rows and its vectors when it was replaced. A session whose head moved during the change gets the job of its
-  head under the earlier profile.
+  search rows and its vectors when it was replaced (of a `text` space its search rows and its references). A
+  session whose head moved during the change gets the job of its head under the earlier profile. In which form a
+  return writes, and what it finds of a `text` space: "A return, and a change into a `text` space" under "Vectors
+  of a `text` space" below.
   So a return costs nothing before any session was replaced, costs a change again for exactly the sessions that
   were, and is a whole change once the change had ended. While a process only holds and has not been started again,
   nothing was replaced: putting the earlier model back ends the hold.
 
 #### Two spaces of the same dimensions
 
-A change that keeps the number of dimensions (another revision text, another model of the same width) needs no new
-index: `ch_search_hnsw_d<d>` holds the rows of every space of `<d>` dimensions. What
+This subsection is of two spaces of the form `piece` that have the same number of dimensions, so of a change
+between two spaces that releases before migration 044 registered: under the release of that migration, a return to
+one of them. A space of the form `text` has a vector index of its own, over a table of its own, also at the
+dimensions of another space; a leg through it compares no vector of another space, and nothing below is of it
+("Vectors of a `text` space" below).
+
+A change between two `piece` spaces that keeps the number of dimensions (another revision text, another model of the
+same width) needs no new index: `ch_search_hnsw_d<d>` holds the rows of every `piece` space of `<d>` dimensions. What
 holds then: no row of another embedding space is returned, ranked or counted by a semantic leg, because every leg
 tests the row's dimensions and that its profile is a registered profile of the space that the deployment searches.
 What does not hold: that no vector of another space is compared. The first pass of a leg goes through a graph that
@@ -2800,12 +2937,14 @@ SET lock_timeout = 0;
 REINDEX INDEX CONCURRENTLY ch_search_hnsw_d<d>;
 ```
 
-The unit that gives a new space's vectors their stored form (precondition 5) is not built; with it a new space's
-vectors will have an index of their own, also at the dimensions of the earlier space.
+From migration 044 on a new space is of the form `text` and has an index of its own, also at the dimensions of the
+earlier space, so a rebuild of `ch_search_hnsw_d<d>` after a change is of a change between two `piece` spaces
+alone.
 
 #### The one-way step
 
-- **While no second embedding space of an annotation identity is registered**, this release changes nothing that an
+- **While no second embedding space of an annotation identity is registered**, and no space of the form `text`
+  ("The gate of the stored form" below), this release changes nothing that an
   earlier release meets: no start retargets, the two tables of migration 040 (`ch_run_continuations`,
   `ch_embedding_space_changes`) stay empty, and a job reads and records annotation decisions as the release before
   did. The installation is then rolled back like any release: every process of this release is stopped, and the
@@ -2840,8 +2979,12 @@ vectors will have an index of their own, also at the dimensions of the earlier s
 - **The way back is the backup** (precondition 2). No undo exists, and none is specified. The repository has no
   command of a restore: it is made with the deployment's own tool ("Failure recovery" below), with every process of
   the deployment stopped. For a return to the release before, what is restored is the backup of the order's step 1,
-  taken before this release was installed (a backup taken later serves the release before only if the statement
-  above returned no row on it). Three things hold before the release before is started on the restored database.
+  taken before this release was installed (a backup taken later serves the release before only if it passes two tests,
+  each made on the restored database before that release is started on it: the statement above returns no row; and the
+  statement that tells a space of the form `text`, `SELECT id FROM ch_embedding_spaces WHERE vector_form='text';`
+  ("The one-way step" under "Vectors of a `text` space" below), returns no row, or fails because the column is missing
+  (`ERROR:  column "vector_form" does not exist`), as it does where no start of the release of migration 044 has run).
+  Three things hold before the release before is started on the restored database.
   The deployment's configuration names that database. The service's role is admitted to it and holds its privileges
   there, those on the database itself among them: the rehearsal restored into a database that it had made, and had
   to give the role `CONNECT` and `TEMPORARY` on it. And the embedding identity is the one of the backup's manifest:
@@ -2853,17 +2996,689 @@ vectors will have an index of their own, also at the dimensions of the earlier s
   statement above returns what it returned when the backup was taken (no row, where the installation was not itself
   past the step); the start logs `embedding manifest kept id=…` with the id of the backup's manifest; and a semantic
   search answers.
-- **From this release on, a start is refused on a database in which an embedding space is registered whose vectors
-  are stored in a form that the release does not know**: `serve`, `serve-standby` and `migrate` end before the start
-  has changed anything, with the one line `chronicle failure stage=migrate code=migration-required error=DomainError
-  message="this database holds an embedding space whose vectors are stored in a form that this release does not know
-  (text); start the release that registered it, or a later one"`, which names in its brackets the forms that it found
-  (here `text`; `no form recorded` for a space whose row names none) and says what to start instead. A release older
-  than this one has no such check, and no release registers such a space yet: the unit that gives a new space's
-  vectors their stored form (precondition 5) is not built.
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
+- **The gate of the stored form.** From the release of `main` that brought the gate and migration 041 together on, a
+  start is refused on a database in which an embedding space is registered whose vectors are stored in a form that the
+  release does not know: `serve`, `serve-standby` and `migrate` end before the start has changed anything, with the
+  one line `chronicle failure stage=migrate code=migration-required error=DomainError message="this database holds an
+  embedding space whose vectors are stored in a form that this release does not know (text); start the release that
+  registered it, or a later one"`, which names in its brackets the forms that it found (here `text`; `no form
+  recorded` for a space whose row names none, which the column of migration 044 does not admit: a run saw the line so
+  only with such a row planted) and says what to start instead. A release built from `main` before that one has no
+  such check. The release of migration 044 registers every new space in the form `text`, which a release that has the
+  gate and not that migration does not know, and knows `piece` and `text` itself: its own gate stays for a form of a
+  later release. So the start that registers a `text` space is a second one-way step: "Vectors of a `text` space"
+  below has its rule, what a release with the gate and a release without it do after it, and the order of a rollout.
 
 Chronicle's storage on ClickHouse retargets nobody: a start there leaves an owner of another embedding space as it
 is. It has no Models view either ("The Models view" below).
+
+### Vectors of a `text` space (migration 044)
+
+From this release on an embedding space has one of two *stored forms*, recorded with its row for good. A space of the
+form `text` keeps one stored vector, as 2-byte floats, and one entry of its vector index for each distinct text of an
+owner, in two tables of the space's own; every space that a start of this release registers has that form. A space
+that an earlier release registered keeps the form `piece`, a 4-byte vector in each piece's rows, and nothing of the
+archive is converted. The first start that registers a `text` space is a one-way step for the release ("The one-way
+step" below), beside the one of a change of the model. The specification is
+`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`. In a quotation below `<id>` stands for the 64
+hexadecimal digits of a space's id and `<s>` for the first 32 of them. *The native run* below is one run, made once on
+2026-12-07, of three native servers on a scratch cluster with an archive of invented sessions: an earlier build of
+this release's code (`d682a6f70`, from before the merges with `main` that brought the word search's migration 043:
+this release's own migration carried the number 043 then, and the word search's was not in it); `main` at `6551bc573`,
+which has the gate of "The one-way step" and not the word search's migration 043; and `main` at `1936d9ca7`, a build
+without the gate. No run in this release's records starts the release that is deployed today (`main` at `8477286fa`,
+which has migration 043) natively beside this code; the rollback rehearsal does
+(`chronicle/scripts/test-rollback-rehearsal.sh`), and the landing's verification runs it. What the native run showed
+is in `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/native/RESULTS.md`. *The timed rehearsal*
+below is another run, made once on 2026-12-07 on a scratch cluster, with a native server of this release's code as it
+stood that day, before the old search columns stopped being written (migration 043). It ran on a sample that is a
+third of the team's archive by its search rows: 1,858,117 pieces of 3,953 sessions with 1,598,610 distinct texts, at
+768 dimensions, all loaded as one owner's, by SQL, each search row with an invented value of the archive's mean width
+in the old `document` column, once into a `piece` space that a release before the stored forms had registered and once
+into a `text` space that the measured server's start registered; each space's vector index was built at once over the
+loaded rows, and both databases were read into memory. The service's role had 64 MB of `work_mem` and a statement
+timeout of 30 s; one search ran at a time, its query's vector given at once by a stub; other work shared the host
+throughout. The searches ran in two rounds, the forms in the opposite order in the second: a pair of figures below is
+of the first round and of the second. What it showed is in
+`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/RESULTS-two.md`. A sentence below that says "the
+run" or "a run" without one of the two names is of an earlier run.
+
+- **The two forms.** `ch_embedding_spaces.vector_form` says how a space's vectors are stored. No statement of the
+  service changes it once the space is registered.
+  - `piece`: a piece's vector is in the piece's own rows, as 4-byte floats (pgvector's `vector`), in
+    `ch_chunks.embedding` and in `ch_search_chunks.embedding`, and the semantic legs of the space go through
+    `ch_search_hnsw_d<d>`, the index over the search rows of its `<d>` dimensions. What the sections of earlier
+    migrations say of a piece's vector, of its clearing and of that index ("Upgrading to streamed indexing",
+    "Incremental publication", "Vectors of pieces that search no longer serves") is said of this form, as each of
+    them says at its place.
+  - `text`: an owner's pieces of one text have one stored vector, as 2-byte floats (pgvector's `halfvec`), in the
+    space's *vector table*, with one entry of the space's own vector index. A second table, the *reference table*,
+    has a row for each piece that has a vector: the piece's chunk, its owner and the key of its text. A piece has a
+    reference while search serves it, while its generation is being published and while a published generation
+    holds it: the states in which a piece of a `piece` space keeps its vector. Its rows of `ch_chunks` and of
+    `ch_search_chunks` hold no vector (`embedding` is NULL from the piece's first write), and no index over the
+    search rows belongs to the space.
+  - *A text* is the piece's text alone, byte for byte: its key is the SHA-256 of the text's bytes as UTF-8, and the
+    piece's summary, its tags and the space's document prefix are no part of it. A vector is found by its owner and
+    that key, so pieces of one text of two owners have a vector each and no vector serves two owners. All owners'
+    vectors of a space are entries of the space's one index ("Not built" below).
+- **Which form a space has, and how to tell.** A start registers the space of its configuration where the registry
+  has no row of it, and from this release on registers it as `text`; a space that has a row keeps the form of its
+  row. So every space that a release before this one registered is `piece` (migration 044 adds the column with that
+  default), every space registered since is `text`, and the first space of a new database is `text`. A session's
+  vectors are in the form of the space that it is published under. No line of a start says in which form it
+  registered a space, or that it made tables. The database does:
+
+  ```sql
+  SELECT id, vector_form FROM ch_embedding_spaces;
+  ```
+
+  It returns a row for each registered space: its id, which for the space of the configuration is the id of the
+  start's line of its manifest, and `piece` or `text`. That line is one of three ("What a start does" under "The
+  embedding identity" above): `embedding manifest adopted id=…`; `embedding manifest kept id=…`; or `embedding
+  manifest unverified id=…`, where the block is a reported one whose server could not be asked and the database has a
+  manifest saved, with which the start goes on. A start with the embedding server stopped logged `embedding manifest
+  unverified id=<id> code=model-transport: the saved manifest stays bound` and ended with status 0, and `<id>` was the
+  id of the registry's row. On a database on which no start of this release has run the column is missing and the
+  statement fails (`ERROR:  column "vector_form" does not exist`); `SELECT version FROM ch_schema_migrations WHERE
+  version=44;` returns a row once a start has applied the migration.
+- **The tables of a `text` space.** The start that registers the space makes them, in its first transaction:
+
+  | Object | What it is |
+  |---|---|
+  | `ch_text_vectors_<s>` | the vector table: `owner`, `text_key` (the key, 32 bytes), `embedding halfvec(<d>)`. Its primary key is the owner and the key; it refuses a vector of norm zero; it has the autovacuum settings that migration 026 gave `ch_search_chunks` |
+  | `ch_text_vectors_<s>_hnsw` | the space's one vector index, over that table (`hnsw`, `halfvec_cosine_ops`, pgvector's default parameters) |
+  | `ch_text_pieces_<s>` | the reference table: `chunk`, its primary key, with which the row goes when the chunk is deleted; `owner` and `text_key`, which name a row of the vector table |
+  | `ch_text_pieces_<s>_text` | the references by owner and key |
+  | `ch_text_pieces_<s>_removed` | the reference table's row trigger, which queues the key of every reference that goes ("The erasure" below) |
+
+  psql's `\d ch_text_vectors_<s>` and `\d ch_text_pieces_<s>` show them. A vector row holds its owner's id, the 32
+  bytes of the key and 2 bytes for each of the vector's components beside the type's header; a reference holds a
+  chunk's id, its owner's id and the key. What they occupy on a deployment is read there:
+
+  ```sql
+  SELECT c.relname, pg_size_pretty(pg_total_relation_size(c.oid)) AS with_indexes, pg_size_pretty(pg_relation_size(c.oid)) AS heap
+  FROM pg_class c WHERE c.relname IN ('ch_text_vectors_<s>','ch_text_pieces_<s>') ORDER BY 1;
+  ```
+
+  The one measurement of it is of neither a deployment nor the timed rehearsal, which measured no size and built no
+  table at 256 dimensions, but of that rehearsal's first run (measured on 2026-12-07 before the old search columns
+  stopped being written; not measured again;
+  `docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/RESULTS.md`, section 7): tables of these
+  definitions that a start of an earlier build of this release's code had made, filled by SQL with the sample as one
+  owner's and indexed at once, with no dead row, once at 768 dimensions and once at 256, beside search rows that held
+  the loader's invented documents at the archive's mean width. For 1,598,613 texts at 768 dimensions the vector table
+  held 3.05 GiB (2,048.0 bytes a row, four rows a page; with an owner's id of 22 bytes five rows fit a page and it is
+  2.44 GiB, by that document's arithmetic), its vector index 3.05 GiB and the index of its key 0.19 GiB, and the
+  reference table 0.20 GiB with indexes of 0.19 and 0.07 GiB: 6.75 GiB together, where the same pieces' vectors in the
+  rows of a `piece` space, with their index, held 13.73 GiB. At 256 dimensions the vector table held 0.94 GiB (630.2
+  bytes a row) and its vector index 1.24 GiB, with keys and references of the same sizes: 2.83 GiB together, where the
+  `piece` space's vectors with their index held 4.82 GiB.
+
+  The reference's foreign key to its vector takes no action: a statement that would delete a vector to which a
+  reference exists fails as a whole (`ERROR:  update or delete on table "ch_text_vectors_<s>" violates foreign key
+  constraint …`).
+- **What a start does with them.** A start under a `text` space builds no index over `ch_search_chunks` and is
+  not asked for one: the gate of "The vector index of the configured dimensions" above is of a configured space of
+  the form `piece`. Under the start lock it looks for the space's five objects in the catalogue, in the schema
+  where it makes its relations, and it knows whether the space had its row before this start:
+
+  | The catalogue has | The start |
+  |---|---|
+  | none of the five, and the start itself registers the space | makes the five, empty, in its first transaction: nothing is scanned or built over rows |
+  | all five, both indexes valid | executes none of the five statements and asks for no lock of the tables |
+  | both tables and the trigger, an index of the two missing or invalid | is refused `migration-required`, with the operator's statements in the refusal. Nothing is made |
+  | a table or the trigger missing while another of the five is there | is refused `migration-required`, with which of the two tables and the trigger the catalogue has, and the remedy: the database restored from a backup that has them. Nothing is made |
+  | none of the five, for a space that had its row before this start | is refused as in the row before it. Nothing is made, by this start or by a later one |
+
+  The refusals as a start prints them, of a missing vector index and of an invalid one (an interrupted concurrent
+  build):
+
+  ```
+  chronicle failure stage=migrate code=migration-required error=DomainError message="index ch_text_vectors_<s>_hnsw of the embedding space <id> is missing; before starting this release, in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0; CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_text_vectors_<s>_hnsw ON ch_text_vectors_<s> USING hnsw (embedding halfvec_cosine_ops);"
+  chronicle failure stage=migrate code=migration-required error=DomainError message="index ch_text_vectors_<s>_hnsw is invalid (an interrupted concurrent build); before starting this release, in psql as the table's owner (the serving release may keep running): SET statement_timeout=0; SET lock_timeout=0; DROP INDEX CONCURRENTLY ch_text_vectors_<s>_hnsw; CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_text_vectors_<s>_hnsw ON ch_text_vectors_<s> USING hnsw (embedding halfvec_cosine_ops);"
+  ```
+
+  For the references' index they name `ch_text_pieces_<s>_text` and its build, `CREATE INDEX CONCURRENTLY IF NOT
+  EXISTS ch_text_pieces_<s>_text ON ch_text_pieces_<s>(owner,text_key);`. In the run each refusal's statements,
+  executed as the role that owns the tables, were followed by a start that succeeded. Where an index of another
+  relation has the name of one of the space's two indexes, the start is refused `migration-required` likewise, and
+  its text says how to free the name.
+
+  The refusal for a table or the trigger, as `migrate` printed it where the reference table had been dropped by hand
+  (it went with its trigger; where both tables had been dropped, `serve` printed the line that `migrate` printed):
+
+  ```
+  chronicle failure stage=migrate code=migration-required error=DomainError message="the embedding space <id> of the form text has not all of its two tables and its trigger: the vector table ch_text_vectors_<s> exists, the reference table ch_text_pieces_<s> is missing, its trigger ch_text_pieces_<s>_removed is missing; a start makes them together, with their indexes, when it registers a space, and gives none of them back; before starting this release, restore the database from a backup that has them"
+  ```
+
+  Each of the three is `exists` or `is missing` as the catalogue has it. Where the trigger alone had been dropped
+  the line had `exists`, `exists`, `is missing`; where both tables had been dropped and none of the five was left it
+  had `is missing` three times, at a first start and at a second, and neither start made anything. What the catalogue
+  has of a space's five is read with two statements, which test what a start tests: the schema where the service's
+  sessions make their relations (`current_schema()`), the table that an index is on, and the table that the trigger is
+  on. They are sent in a session of that schema (the run sent them after `SET ROLE` to the service's role; `SELECT
+  current_schema();` says which schema a session has):
+
+  ```sql
+  SELECT c.relname, c.relkind, i.indisvalid, i.indrelid::regclass AS on_table FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace LEFT JOIN pg_index i ON i.indexrelid=c.oid WHERE n.nspname=current_schema() AND c.relname IN ('ch_text_vectors_<s>','ch_text_vectors_<s>_hnsw','ch_text_pieces_<s>','ch_text_pieces_<s>_text') ORDER BY 1;
+  SELECT t.tgname FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid JOIN pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname=current_schema() AND c.relname='ch_text_pieces_<s>' AND t.tgname='ch_text_pieces_<s>_removed' AND NOT t.tgisinternal;
+  ```
+
+  The first returns a row for each of the four names that the schema has (`r` for a table, `i` for an index, with `t`
+  where the index is valid and, as `on_table`, the table that the index is on); the second returns the trigger's name
+  where the reference table has it. An index is the space's own only on the space's table: `on_table` is
+  `ch_text_vectors_<s>` for `ch_text_vectors_<s>_hnsw` and `ch_text_pieces_<s>` for `ch_text_pieces_<s>_text`. What
+  the two returned in a run, on copies of one database:
+
+  | The state | The first statement | The second |
+  |---|---|---|
+  | the space has its five | four rows: the two tables `r`; the two indexes `i`, `t`, each with its own table as `on_table` | the trigger's name |
+  | the trigger dropped | the same four rows | no row |
+  | the reference table dropped (its index and its trigger went with it) | two rows: the vector table and its index | no row |
+  | both tables dropped | no row | no row |
+  | the vector index dropped, and an index of its name made on another table | four rows: the row of `ch_text_vectors_<s>_hnsw` has `i`, `t` and that other table as `on_table` | the trigger's name |
+  | both tables dropped, and the five names made in another schema | no row | no row |
+
+  A start on each state after the first was refused: on the fifth with the refusal of a name that an index of another
+  relation has taken, on the others with the line of the two tables and the trigger.
+
+  A second `text` space whose id begins with the same 32 digits as a registered one's is refused `internal` at
+  every start under it; a start's line carries the text of a `migration-required` or a `config` refusal only, so
+  that line has the code alone.
+- **The tables are not dropped by hand.** Nothing of the service drops a table or an index of a `text` space, and
+  nothing of this release gives a dropped table back: the next start under that space is refused (the table above),
+  `migrate` and `serve` alike, and the remedy that its line names is the only one. A start under another space is no
+  test of it. The gate's check, which is of every registered space ("The gate of the stored form" above), is of the
+  form alone, and a start looks for the objects of its configuration's space and of no other: it is not refused for
+  the damaged space, which stays registered and damaged, and it repairs nothing. A queued key of that space still
+  fails the erasure, and a queued retirement of search rows of one of its generations still fails, as below. (In a run
+  a start under another embedding identity ended with status 0 and registered its own space. The session that was left
+  was then embedded again and found by meaning; the worker that replaced its generation logged `retirement left to
+  maintenance` with the SQLSTATE `42P01`, and each pass failed with the line below.) What runs on scratch databases
+  showed after a hand's `DROP TABLE` beside a serving process, before any start was made (the vector table cannot go
+  alone: PostgreSQL refuses the statement while the reference table's foreign key names it):
+  - Every statement that names a dropped table fails. A reader's search by meaning (the MCP tool `search_sessions`
+    in the semantic and the hybrid mode) was answered `unavailable`, "operation failed"; word search answered. A
+    text operand of the archive search in the Semantic and the Hybrid mode sends a statement of the same tables
+    (read in the code, not run in that state).
+  - A publication into the space fails at its batch: its job was `Failed` with the error `worker-fault` at the
+    failure stage `Publication`, its five attempts spent.
+  - A maintenance pass fails at its first step that reads the tables, while the erasure's queue or a queued
+    retirement of search rows names the space; and a pass ends at its first step that fails, so no pass runs the steps
+    after it, pass after pass, for as long as that lasts. With a key of the space queued, the first erasing unit names
+    the vector table, in `deletePurged`, the pass's second step: each pass that the run waited for failed and logged
+    `epoch maintenance pass failed, next pass in interval=60 seconds: error=ponygirls.runtime.JdbcFailure:
+    database-unavailable`, and no line of the erasure. After the failed erasure the step still makes its deletion of
+    the purged sessions' stored content, as it makes it after an erasure that succeeded, and then fails with the
+    erasure's failure. Where that deletion fails itself, the step fails with the deletion's failure instead: the
+    pass's line is then of the deletion, and purged content can remain for a later pass. In the run the purged
+    session's epoch and its rows of messages, raw bytes, records and fragments were gone after the first failed pass,
+    and its three keys stayed queued; in the native run likewise, with 60 keys, after the one failed pass that it
+    waited for, which logged the same line and no line of the erasure. The steps after `deletePurged` are not run: no
+    upload is swept, the pending list of the fragments' index is not merged, no staged generation is removed (the
+    run's one stayed through both failed passes, the native run's through its one) and nothing is retired. A queued
+    retirement of search rows of a generation of the space names the reference table in `retire`, the pass's last
+    step. The native run showed that on a copy whose space had lost both tables, with no key of the space queued,
+    after a start under another space: each of the eight jobs that replaced a session's generation logged `retirement
+    left to maintenance` with the SQLSTATE `42P01`, and the first pass after the start failed in `retire`, at the
+    retirement of a generation, with the line above; the eight retirements stayed queued. A pass that reached no such
+    statement did not fail.
+  - With the reference table alone gone, nothing queues a key while the process serves: a purge deleted a
+    session's pieces and queued nothing, so the vectors of its texts stay.
+
+  A repair without a backup that has the tables is not built. It would need the space's tables and every
+  published session of the space embedded again.
+- **A left space's tables stay.** When a change leaves a `text` space, its pieces' references go as its sessions are
+  replaced and their generations retired, and its vectors are erased text by text by the passes ("The erasure"). Its
+  two tables and its index stay, emptied: nothing of this release drops them, and a return to the space finds them by
+  its id. They are not dropped by hand either: a session that still waits under the space has its vectors there, and
+  the retirement of each generation of the space names its reference table. What an emptied table and its index still
+  occupy was not measured.
+- **The stored value, and what a publication refuses.** A job embeds as before this release. Its embedding phase reads
+  no form and sends the requests that it sends for a `piece` space, and no call is saved for a text that its owner
+  already has. The publication then stores a text's vector only where its owner has none in the space: of a batch's
+  pieces of one new text the first one's vector is stored, and every later piece of that owner's text, in that batch
+  or in a later publication, refers to that row for as long as it is stored, whatever its own request returned. So an
+  owner's pieces of one text have one distance to a query, and the order of exact ties decides among them. The stored
+  value is the accepted vector scaled to unit length, computed in 8-byte floats, and then rounded to 2-byte floats:
+  the conversion of a query's vector, by the same function, so that both sides of every distance of the space are
+  converted alike. A cosine distance is of the two vectors' directions, and the scaling keeps a vector's direction. A
+  batch is refused `invalid`, "publication embedding", as a batch with a vector of other dimensions is, where a vector
+  has a component that is not finite as a 4-byte float, or no component other than zero as 4-byte floats, and nothing
+  of the batch is stored. These are the conditions of the check of a query's vector. Nothing else is refused: a vector
+  with a component beyond the 2-byte type's range, and one whose components are all below its smallest value, are
+  stored as the unit vector of their direction.
+  This refusal is named from the code, and the suite's case holds it; no run showed it. The service's embedding client
+  refuses an answer with such a vector first, by the same two conditions: in a run a job one of whose texts was
+  answered with a component of 1e39, and a job one of whose texts was answered 1e-46 in every component, were `Failed`
+  with the error `model-output` at the failure stage `Embedding`, their five attempts spent, and no chunk, search row,
+  reference or vector of them was stored.
+- **The erasure.** A vector belongs to an owner's text and to no piece, so it does not go with a piece. Every
+  deletion of a reference, by whatever statement (a retirement's unit, a purge's cascade, the removal of a staged
+  generation, a row deleted by hand), leaves the reference's space, owner and key in the queue `ch_text_erasures`,
+  in the transaction that removes the reference: the reference table's trigger writes it. The maintenance pass
+  takes the queue up at two places: as the first work of its step `deletePurged`, and in its step `retire`, after
+  the three retirements and before the embedding parts. At each it reads which spaces and owners have keys queued
+  and runs *erasing units* for each owner, one after another, each a transaction of its own. A unit takes its
+  owner's lock ("The owner's lock" below); then, in one statement, it takes at most 1,000 of the owner's queued
+  keys in the order in which they were queued, deletes the owner's vector of each key to which no reference
+  exists, and takes those keys off the queue. A key whose vector a reference names is taken off the queue and its
+  vector stays. A unit updates no row and deletes nothing else, and a unit that fails has changed nothing.
+  - *The line.* A call that erased a vector, kept one for a reference or passed an owner over logs one line at
+    INFO for the space, also when a later unit of the call failed; a call that did none of the three logs nothing.
+    The code's text is `text vectors erased space=<id> owners=<n> erased=<n> referred=<n> passedOver=<n>`, and the
+    server's log prints each value after the name of the expression that it is of, as in its other lines. After a
+    purge of one of two sessions that shared two texts:
+
+    ```
+    text vectors erased space=space=<id> owners=counts=1 erased=counts.1=3 referred=counts.2=2 passedOver=counts.3=0
+    ```
+
+    `owners`: the owners whose queued keys the call took up, the passed-over ones among them. `erased`: the vectors
+    deleted. `referred`: the keys taken off the queue whose vector a reference names. Each unit counts its distinct
+    keys, and the line has the sum over its call's units: a key that two units take, which stands in the queue more
+    than once, is counted twice. `passedOver`: the owners whose lock the call was not granted. A pass has the two
+    calls, so it can log two lines for a space.
+  - *What is promised.* A vector whose last reference a commit removed is erased by the next maintenance pass that
+    reaches its owner's queued keys, is granted the owner's lock and whose unit succeeds, if no reference names it
+    when that unit decides. **No time is promised.** A pass begins 60 s after the one before it has ended, the
+    first one 60 s after the process began, and lasts as long as its steps do. What puts an erasure off, each time
+    by a pass: a step that fails before the erasure is reached (in `deletePurged` the erasure is the first work of
+    the pass's second step); the owner's lock not granted within the unit's wait; the unit failing.
+  - *Until then.* While no reference names a vector, no statement of the service returns it, as a hit or as a
+    visible piece's distance: every statement that reads a stored vector reaches it through a piece's reference
+    and that piece's search row, so it is in no answer and in no count. Not promised, because it is the index's
+    working and no answer: a scan passes the entry of such a vector as it passes every entry, at the cost of its
+    budget, and after the erasure the entry stays in the index until a vacuum of the vector table removes it.
+  - *A publication before the pass keeps the vector.* A batch of the same owner that publishes the same text
+    while its vector is still stored finds the row and refers to it. It is then a referred-to vector again, the
+    new piece is ranked by it, and the pass keeps it. No piece of another owner comes to refer to it.
+  - *What waits* is read in the queue, where a key can stand more than once:
+    `SELECT space, owner, count(*) FROM ch_text_erasures GROUP BY space, owner;` returns no row when nothing waits.
+- **What the erasure costs a pass.**
+  - *A call's work is not bounded.* An owner's units follow one another for as long as each takes a full 1,000
+    queued keys, and the pass's later work waits for them. So after the purge of an owner with many texts the
+    first work of `deletePurged` lasts as long as that owner's queue. (A run with 2,500 keys planted for one owner
+    showed three units one after another in one call.)
+  - *In the timed rehearsal* (measured on 2026-12-07 before the old search columns stopped being written; not measured
+    again), after the purge of 14 sessions the queue held 6,720 rows and 3,360 vectors of the owner had no reference.
+    Seven erasing units took the rows, 1,000 a unit and 720 the last, and erased the 3,360 vectors. A unit took 0.08
+    to 0.93 s, with its owner's lock held as long, and wrote 1.1 to 4.8 MB of write-ahead log, nearly all of it images
+    of whole pages; groups of four writers published new texts of the same owner beside the units.
+  - *A pass on a database whose spaces are all `piece`* reads the queue twice, one statement in a transaction of
+    its own at each of the two places, finds it empty and runs no erasing unit: nothing but a reference table's
+    trigger writes the queue. That is all that this release adds to a pass there.
+  - *A unit that fails* fails its step, and a pass ends at its first step that fails. In `deletePurged` the step still
+    makes its deletion of the purged sessions' stored content after such a failure, as after an erasure that
+    succeeded, and then fails with the unit's failure; where the deletion fails itself, the step fails with the
+    deletion's failure instead, the pass's line is of the deletion, and purged content can remain for a later pass.
+    The steps after `deletePurged` are not run in that pass. A queued key of a space that is not registered as `text`
+    is such a failure, `internal`, at every pass.
+- **The owner's lock.** For a space and an owner, a publication's batch and an erasing unit exclude each other by one
+  advisory lock of a transaction, on `hashtextextended('text-vectors:<id>:<owner>', 0)`. A batch that writes pieces of
+  a `text` space takes it shared before it reads or writes a vector or a reference and holds it to the end of its
+  transaction: one batch of at most 500 pieces or 8 MiB, not a publication. An erasing unit takes it exclusively,
+  before it reads a row, and waits for it at most 5 s (`TextVectorErasure.vectorLockWait`), never more than a quarter
+  of its session's lock timeout and never more than half of its session's statement timeout, in whole milliseconds and
+  at least one: 5 s under the service module's defaults of 35 s and 30 s. A timeout that is not set (0) is no bound.
+  At the floor of one millisecond the two other bounds are not kept: with a lock timeout below 4 ms the unit waits 1
+  ms, which is more than a quarter of it, and with a statement timeout of 1 or 2 ms the statement timeout can end the
+  request first, which is a cancellation and no pass-over (`57014`, below). So while a batch lasts no vector of its
+  owner is erased, and while a unit decides no reference of its owner is being written. No batch of another owner or
+  of another space waits for the lock, and a purge, a retirement and a search take none. In the timed rehearsal
+  (measured on 2026-12-07 before the old search columns stopped being written; not measured again) a batch of 309
+  pieces of texts new to their owner held the lock for 1.8 to 2.2 s and one of 171 for 0.9 to 1.1 s; batches of as
+  many pieces of texts that the owner had, for 0.29 to 0.50 s and 0.15 to 0.26 s (seven batches of each kind, from
+  groups of one, two and four writers of the one owner, who hold its lock together: the hold did not grow with the
+  writers, and no batch waited for the lock). Seven erasing units beside groups of four such writers were each granted
+  the lock at once; the longest hold of a batch beside them was 2.9 s of the 5 s at which a unit is passed over, and
+  no unit was passed over. These are figures of a synced disk and of a host whose 1-minute load was 37 to 53.
+  - *A unit whose wait runs out is passed over.* It has changed nothing, its owner's keys stay queued, and the
+    call goes on with its next owner and the pass with the rest of its step and its later steps. The owner is asked
+    for again at the pass's other place and at both places of every later pass. The call's line counts it. In the
+    run a session of psql held an owner's lock as a batch does while the owner's session was purged, and the pass
+    logged this line at each of its two places, 5 s apart; the pass after the lock was released logged
+    `erased=counts.1=2 referred=counts.2=0 passedOver=counts.3=0`:
+
+    ```
+    text vectors erased space=space=<id> owners=counts=1 erased=counts.1=0 referred=counts.2=0 passedOver=counts.3=1
+    ```
+
+    Where the batches of an owner in flight outlast the wait at every request, the unit is passed over pass after
+    pass, for as long as that lasts: the promise above then says no more than its words.
+  - *A request that is cancelled* (SQLSTATE `57014`: an operator's `pg_cancel_backend`, or the session's statement
+    timeout where it is so short that it ends the request before the lock's wait has run out) is no pass-over: it
+    fails the unit, and with it the step and the pass.
+  - *A batch that arrives while a unit waits* for the same owner's lock is served after that unit. This and the
+    order of the three requests are held by the suite's cases; no run of this text showed them.
+- **The first start of this release.** Migration 044 is run by every start and is DDL alone: it writes no row of
+  `ch_chunks` or `ch_search_chunks`, builds no index over them and rewrites no table. Its first application adds the
+  column to `ch_embedding_spaces` and drops `NOT NULL` from `ch_search_chunks.embedding`, each under the table's
+  ACCESS EXCLUSIVE lock, and creates on `ch_sources` the trigger of "A session's owner does not change" below, under a
+  SHARE ROW EXCLUSIVE lock; the start holds the three to the end of its first transaction. (In runs the migration's
+  file was applied in one transaction to a database from which what it makes had been taken away: `pg_locks` showed
+  the three locks, and each of the three tables had the file that it had before.) For `ch_search_chunks` and
+  `ch_sources` that is no new lock: every start holds both exclusively by then, from migrations 028 and 009 (each of
+  the two files, applied again to a database that had it, left its session with the table's ACCESS EXCLUSIVE lock).
+  The lock of `ch_embedding_spaces` is new. The start waits for a transaction of another process that holds that table
+  against it, a read included, until that transaction ends or a timeout of the start's own session ends its statement
+  (under the service module's defaults the statement timeout, 30 s, which is below its lock timeout). Beside another
+  serving process the wait can be a cycle: the start holds the tables that its earlier migrations lock at every start,
+  and a transaction that has read the registry and then asks for one of those tables, as a worker's claim does, waits
+  for the start while the start waits for it. PostgreSQL then ends one of the two (`deadlock detected`). That was seen
+  with two sessions of psql, and not with a start beside a serving process: one session read the registry as a claim
+  does, the other applied migration 009's file and then this migration's for the first time, and the first then asked
+  for `ch_users` as a claim does next. PostgreSQL ended the second with `ERROR:  deadlock detected`; it had changed
+  nothing, and the first went on. A start that is ended so, like one that times out, has changed nothing and is
+  started again. So the first start of this release on a database is made while no other process of the deployment
+  serves, where that can be arranged. A repeated application of the migration reads the catalogue and asks for none of
+  the three locks (seen in the same way), so no later start asks for the registry's lock.
+  - *A start that applies migration 042 for the first time as well*: an installation that goes from a release before
+    "The place index of the word lists (migration 042)" to this one. Both migrations are applied in the start's first
+    transaction: 044 after 041 and after the file of migration 043, which stands between those two ("The old search
+    columns and their index"), and 042 later, after the word lists' step. So the three locks above are taken
+    while the start holds nothing of migration 042, and the start still holds them, the registry's among them, while
+    it does that migration's work and to the end of the transaction. What that migration builds, which lock of the
+    lists' table it takes and what that lock waits for is its own section's to say ("Migration 042 and a start" and
+    "The order on a large archive" there). Its commands for a large archive come before this start as before any: a
+    start that is refused for that index is refused before its first migration, so it has applied migration 044 no
+    more than any other. The order is read in the start's code. The locks were observed with psql and not with a
+    start, by the merge of the two units: every file of the first transaction applied in the start's order to a
+    database from which what both migrations make had been taken away, and each of the two files applied again, which
+    asked for no lock.
+- **The one-way step.** Once a start has registered a space as `text`, no release before this one is started on the
+  database, as a rollback, a stand-by or a second process. A new database is in that state from its first start; a
+  database of an earlier release enters it at the first start of this release that registers another space, which is
+  the start of a change of the embedding model. Until then this release changes nothing that an earlier release meets:
+  a start under an unchanged embedding identity, whose space the registry has, applies migration 044, registers
+  nothing, leaves the space `piece` and makes no table for it, and the installation is rolled back like any release.
+  Whether a database is past the step:
+
+  ```sql
+  SELECT id FROM ch_embedding_spaces WHERE vector_form='text';
+  ```
+
+  A row is a registered `text` space, and it stays when the space is left: the step is passed for good. What a
+  release before this one does on such a database depends on whether it has *the gate*, the check of a start
+  that "The one-way step" of a change of the model describes.
+  - **A release that has the gate** is refused at its start (`serve`, `serve-standby`, `migrate`), before the
+    start has changed anything, with the forms that it found:
+
+    ```
+    chronicle failure stage=migrate code=migration-required error=DomainError message="this database holds an embedding space whose vectors are stored in a form that this release does not know (text); start the release that registered it, or a later one"
+    ```
+
+    In the run the database's schema and its counts were the same before and after that start, and in the native run
+    before and after each of `serve`, `serve-standby` and `migrate`, each refused with that line. The gate reached
+    `main` in the landing that brought migration 041 (the Models view), so a release built from `main` has the
+    gate exactly when it applies that migration: a database on which `SELECT version FROM ch_schema_migrations
+    WHERE version=41;` returned a row before this release was installed has been started by a release that
+    applies it, which built from `main` has the gate. The row says that such a release once started there, not
+    which executable a rollback would start, and not that it was built from `main`.
+  - **A release without the gate** is not refused for the space. What it does was read in the code of one such
+    build, `main` at `1936d9ca7` (the model change landed, the gate not yet), and of no other. The native run then
+    started that build's server on five copies of its archive, each with a space of the form `text`: on each copy as
+    it was, and again after the rollback past migration 035 (the paragraph under the table). The last column has what
+    the native run showed of a case, or that it did not make the case. `<d>` is the number of dimensions that such a
+    release is configured with.
+
+    | The case | What that release does (read in its code) | In the native run |
+    |---|---|---|
+    | Its start; `ch_search_hnsw_d<d>` is invalid | refused `migration-required`, with the statements that drop and build the index | refused so, before the rollback past migration 035 and after it |
+    | Its start; that index is missing and `ch_search_chunks` measures more than 1 GiB | refused `migration-required`, with the statement that builds it | not made: the archive's table was far smaller |
+    | Its start; that index is missing and the table measures at most 1 GiB | it starts and builds the index | it started, and the index was there and valid afterwards |
+    | Its start; that index is valid | it starts. The index holds the search rows that have a vector of `<d>` dimensions: none that was published in the form `text` | it started, on three copies |
+    | A semantic or hybrid search; a session that the reader can read is pending, or is published under a profile that is not registered, or has an owner without a target of a registered profile | refused `unavailable`, as on any database | refused `unavailable` in both modes on two copies of a change under way, where sessions were pending. The two other cases were not made |
+    | A semantic search that is not refused so | **answered, with no failure, from the search rows that hold a vector**: no piece that was published in the form `text`, so at first no hit and `total` 0, later the pieces that this release wrote itself. Its leg, its exact pass and its count test the row's vector, so no leg is short and none is refused. The archive search's semantic operand likewise | answered with no hit and `total` 0: two queries on each of two copies whose sessions were all published in the form `text`. Not made: a search after that build had published a piece itself; the archive search's operand |
+    | A hybrid search that is not refused so | its text leg drops every candidate whose search row has no vector | answered with no hit and `total` 0 on the same copies, for the two queries, to each of which its word search answered a session |
+    | A publication | writes each piece's 4-byte vector into both of its rows, under a space whose row says `text`, and no reference | so: the 20 pieces of a session that it indexed had a vector in both rows, and their texts neither a reference nor a vector row |
+    | A retirement | deletes search rows and clears their chunks' vectors, and leaves the references: no key is queued, and nothing erases a vector | the 60 search rows of a generation that it replaced were deleted and its 60 references left; the queue stayed empty and no vector row went. The generation's chunks, published in the form `text`, held no vector to clear |
+    | A purge | its cascade deletes the references and the trigger queues their keys, which nothing takes | so: the purged session's 60 references went and 60 keys were queued; 20 s later the keys and every vector row were there |
+    | An append that writes pieces of an open passage again | finds no vector in a published piece of the form `text`: `internal`, which ends the worker and with it the server | so: the process ended with `chronicle failure stage=serve code=internal error=DomainError message="internal"`; the job was left `Running`, and nothing of the new revision was published |
+
+    That build has no migration 035: the tokens' move reached `main` after it. On a database on which this release has
+    started, its start therefore gets no further than its migration 005 while the view that the move leaves under
+    `ch_tokens` is there: the migration fails on it, and the start ends with the line of "The previous release cannot
+    start on a moved database" under "Tokens on the shared account tables (migration 035)" and has changed nothing. A
+    refusal that it makes before its first migration comes before that, and the first two rows' is one. In the native
+    run its start ended with that line on four copies, and with the first row's refusal on the fifth, whose index was
+    invalid, each time with the schema and every table's count as before. What the rows from the third on say was seen
+    after `chronicle/scripts/down-035-shared-tokens.sql` had been applied to the copy, as that migration's "Rollback"
+    gives it: an instruction that "Every way back to an earlier release is closed by it" below closes on a database
+    with a space of the form `text`. The build's word search, of which the table has no row, answered after the change
+    and during one (for the phrase of one session: that session, `total` 1). A build without the gate that has
+    migration 035, as `main` was between the landing of the tokens' move and the landing of the gate, does not fail at
+    migration 005, which there leaves a view alone (read at `c82c1bd50`, `main` before the landing of the gate); the
+    native run started no such build, and nothing else of one was read.
+
+  - **The rule for a rollout.** A release that has the gate is rolled out, and started on the database, before a
+    release that has this one's stored form. A rollback from this release then meets a release that refuses to
+    start. Where this release follows a release without the gate, nothing but this text keeps that release from
+    being started on the database after a `text` space is registered, but for a build without migration
+    035, whose start the tokens' move stops at its migration 005 until that migration's rollback has
+    been applied (the paragraph under the table above); and the way back from such a start is a backup
+    of the whole database taken before the start that registers the first space of the form `text`, whether or not
+    that start retargets anybody. A start registers the space of its configuration where the registry has no row of it
+    ("Which form a space has" above): the first start under an embedding space that the database does not have. Where
+    such a start retargets, the backup is the one that a change of the model requires before every start that
+    retargets (precondition 2 of "A change of the embedding model" above). Where it retargets nobody, that
+    precondition asks for a backup before the installation alone, so this rule asks for the one before the start
+    itself. A start retargets nobody where no owner's target is a registered profile of the deployment's annotation
+    identity on another embedding space ("Who is retargeted" there): as on a database that has no user yet, and where
+    the annotation identity is changed for the same start, so that every owner's target is of another annotation
+    identity. A new database, whose first start registers such a space, has nothing before that start to go back to.
+  - **Every way back to an earlier release is closed by it, whether or not the place that gives it says so.** Every
+    instruction of this document, of `chronicle/README.md` and of the contract (`chronicle/CONTRACT.md`) that ends in
+    the start, or the deployment, of a release before this one is closed on a database on which a space of the form
+    `text` is registered: no release before this one is started there. The rule does not rest on a pointer: it is of
+    an instruction that carries the sentence "Closed once a space of the form `text` is registered" and equally of one
+    that does not. The places that a search found, and that were read, carry it. In this document: the paragraphs
+    headed "Rollback" (under migrations 026, 027, 028, 029, 031, 033, 034, 035, 036, 038, 039 and 043 and under "Session
+    start times and the time filters of search"), "Rollback past OPS" (migration 030), "Rollback to a release before
+    the tables" under "The shared account tables, before the credential store moves", "The way back" under "The place
+    index of the word lists" (migration 042), "The way back is the backup" under "A change of the embedding model"
+    (a restored backup and the release before), "Switching it off" under "Provider back-off" (rolling back the image)
+    and "Where it is kept, and for how long" under "The Models view" (migration 041 has no rollback script). In the
+    README and the contract: a clause at each rollback that they give. A place that names an earlier release without
+    sending an operator to one has no such sentence, as where a section says that an earlier release ignores what its
+    migration made. On a database that has no space of the form `text` this unit adds no restriction to those
+    instructions: what restricted them before it still does (a start that retargets: "The one-way step" of "A change
+    of the embedding model" above). The statement above tells which of the two a database is: a new database has a
+    space of the form `text` from its first start, an existing one from the start that registered another space. None
+    of the scripts that those instructions name (`down-024` to `down-036` in `chronicle/scripts`) names the registry
+    of spaces, a space's form or a table of a `text` space: none is refused for the form, and none takes a
+    registration back. `chronicle/scripts/down-035-shared-tokens.sql`, for one, puts `ch_tokens` back as the release
+    before migration 035 has it, copies the tokens back, empties the shared table of tokens, removes the ledger's row
+    35 and commits, and touches no row of `ch_embedding_spaces`. After it the space is registered as `text` as before,
+    and the release that the script made the database ready for is one that is not started there. (The native run
+    applied the script to five scratch copies that had such a space, in a session of the
+    service's role with the server stopped: its preflight and its apply ended with status 0,
+    and a copy had as many spaces of the form `text` afterwards as before.) Which release such
+    an instruction leads to decides what happens there. The way back of migration 042 and the "Rollback" of migration
+    043 lead to the release before that migration: built from `main` it has migration 041 and the gate, and its start
+    is refused. Every other of these
+    instructions leads to a release that lacks the migration or the change that the instruction goes back past, and
+    with it migration 041: built from `main` it has no gate, so its start is not refused for the space, and nothing
+    but this text keeps it from being started. The rows of "A release without the gate" above are of one build, which
+    has the migrations before 041 without migration 035, so that on such a database its own start cannot pass the
+    tokens' move until that migration's rollback has been applied (the paragraph under the table there). What an older
+    build does on such a database was not read, and of a build without the gate that has migration 035 no more than
+    that paragraph says.
+- **A return, and a change into a `text` space.** A space that is adopted again has the form of its row.
+  - A return to a space that a release before this one registered writes 4-byte vectors in rows again, for the
+    sessions that it embeds again: the form is the space's, and the owner decided that an earlier space keeps its
+    form on a return. A start under such a space is asked for `ch_search_hnsw_d<d>` again, by the rule of "The
+    vector index of the configured dimensions".
+  - A return to a `text` space finds its tables by its id, with the vectors that the passes had not yet erased. A
+    piece that is embedded again there, of a text whose vector its owner still has, refers to that stored vector.
+  - A change into a `text` space needs no index built before it, whatever the archive's size: the start makes the
+    space's tables with their index, empty, and each batch of a publication adds to that index the vectors of the
+    texts that are new to their owner. The operator's concurrent build before a change (the order's step 9) is of
+    a return to a `piece` space whose index is missing, and of nothing else.
+- **A session's owner does not change.** A vector and a reference carry the owner of their piece's session, so
+  migration 044 puts a trigger on `ch_sources` that refuses an update which changes `owner` (`ERROR:  immutable
+  source owner`, SQLSTATE `23514`); an update that names the column with its own value passes. No statement of the
+  service sets the column after the row is inserted. Moving a session to another owner is not built: it would
+  have to lift that refusal for its own statement and, in one transaction under both owners' locks, move each
+  reference of the session to the new owner's key, give the new owner a vector for each text that it has none of
+  (the earlier owner's copied, or the session embedded again), and queue the earlier owner's keys.
+- **A read-only role.** A database role of its own that runs the read tools with `SELECT` alone ("Roles" under
+  [Word lists](#word-lists-migration-036)) needs `SELECT` on the two tables of every `text` space that it
+  searches by meaning, as on the service's other tables. A start makes the two tables at the first start under
+  the space, so a grant by name that was made before that start does not cover them. Without it the role's
+  semantic and hybrid `search_sessions` fail on PostgreSQL's refusal (SQLSTATE `42501`), which the storage reports
+  as `database-unavailable` and a reader is answered as `unavailable`, "operation failed", with
+  `outcome=unavailable` in the operation record; its lexical search and its other read tools are answered. In the
+  native run the server's log had of each such search that record alone, and no line of the search
+  with the SQLSTATE or with `database-unavailable`; PostgreSQL's log, set there to take the role's
+  errors, had `permission denied for table ch_text_vectors_<s>` with the search's statement. The
+  tables belong to the owner of the service's tables, so the service's own role needs nothing.
+- **The Models view and the count before a change.** Neither tells the two forms apart: this is read in the code, and
+  the suites of both pass on a store of each form. The native run asked both of one archive that held a space of each
+  form: a `piece` space with 1,210 pieces and, from the start that adopted a second model on, a `text` space. The
+  count walked 8 of 8 sessions during that change and after it. During it it had `verified=6`, `carriedFailed=2` and
+  `carriedFailedPublished=1`, the numbers that it had had before that start, when the archive held the `piece` space
+  alone, and after it `verified=8`. The view answered at each of four reads, with the adoption of the `text` space as
+  the current one and that of the `piece` space among the earlier models with its 1,210 pieces. The numbers of its
+  index went from 0 embedded, 1,060 waiting and 150 failed of 1,210 pieces at its first reading to 1,480 embedded of
+  1,480 after the change: the pieces published under the `text` space, whose vector table then held 1,111 rows.
+  The dashboard's Models view ("The Models view" below) classes a session by the embedding space of the profile that
+  it is published under, and counts the pieces of its published generation by the count that the publication recorded,
+  or by the generation's rows of `ch_chunks` where it recorded none. It reads no search row, no vector and no
+  reference, and a piece of a `text` space has its row of `ch_chunks` as a piece of a `piece` space has, without a
+  vector in it. The count before a change (`chronicle-server count-embedding-change`) reads no chunk, no search row
+  and no vector, and not the registry of spaces. So neither shows what a space's two tables hold or how many keys wait
+  to be erased: "The tables of a `text` space" has the statement for the tables' sizes and "The erasure" the one for
+  the queue.
+- **What the timed rehearsal measured.**
+  - *What was asked.* The MCP tool `search_sessions` in the semantic mode, 20 hits a search: 1,435 searches with every
+    session of the reader visible; 287 with half of the sessions visible and 287 with a fiftieth (33,402 pieces), each
+    by a `project` filter; 144 with a 250th and 144 with a 1000th visible by that filter (16 sessions with 4,375
+    pieces; 4 sessions with 2,232); and each of the three smaller shares named as a scope of sessions as well. A
+    *first pass* below is the first statement of a search's semantic leg, the one through the vector index. The hybrid
+    mode sends the same leg (read in the code) and was not asked; nor were the lexical mode and the archive search.
+  - *Every session visible, and half.* With every session visible a first pass took 58.0 and 59.4 ms at the median in
+    the `text` space and 53.0 and 56.8 ms in the `piece` space, 1.08 and 1.02 times by the rounds' totals; with half
+    visible, 104 and 114 ms against 84.4 and 91.8 ms, 1.26 and 1.25 times. No first pass of the `text` space came back
+    short. One of the `piece` space did, with every session visible, in both rounds: its scan ended for want of a
+    candidate with 340 pieces, the pass was run again through the index under the wider budget and returned 340 again,
+    and the search was refused `unavailable`.
+  - *A filter that leaves a fiftieth.* Under the `project` filter that left 33,402 pieces visible a first pass took
+    1.74 and 1.85 s at the median in the `text` space and 0.95 and 1.08 s in the `piece` space, 1.87 and 1.71 times,
+    and at most 3.98 s and 2.11 s. The scan walked to the 200,000 entries that a first pass may visit, which under 64
+    MB of `work_mem` end a walk before the scan's memory does (told by the pages of the index that a pass read: in
+    every search of the `text` space and in 286 of the 287 of the `piece` space), and examined about 59,000 pieces
+    before 1,000 had passed the filter; the `text` space's pass read 1.64 times the buffers of the other, by the
+    references and search rows that it reads before the filter rejects a piece ("Not built" below). Every first pass
+    returned its 1,000 pieces: none was run again, and no search was refused. Of the first ten sessions of the exact
+    ranking of the same pieces such an answer held 7.70 in the `text` space and 7.67 in the `piece` space, at the mean
+    of the 287 searches, and the two forms' answers had 9.18 of the ten in common. The same sessions named as a scope,
+    which each form ranks exactly, took 0.57 and 0.63 s in the `text` space and 0.36 and 0.38 s in the `piece` space.
+  - *A filter that leaves too few pieces for a first pass.* A first pass that returns fewer than 1,000 pieces has its
+    leg's visible set counted, up to 20,001 pieces. Where the pass has returned as many pieces as the set holds, the
+    answer stands and nothing more is sent. Where it has returned fewer and the set holds at most 20,000 pieces, the
+    statement is run again with an exact ranking of the set; where the set is larger, it is run again through the
+    index under the wider budget, as for the one search of the `piece` space above; and a leg that is still short
+    after its second execution is refused `unavailable` (`CONTRACT.md`). In the timed rehearsal, with 4,375 and with
+    2,232 pieces visible by the `project` filter, a first pass ended its walk at its 200,000 entries with fewer pieces
+    than its set held, and a count and an exact pass followed, in 143 and in 144 of the 144 searches, in each form and
+    round. A search of those sets, as the client timed it, took 28.6 to 31.3 s at the median in the `text` space and
+    22.2 to 23.9 s in the `piece` space, at most 39.6 s and 29.2 s: at the median, the forms in that order, a first
+    pass of 6.0 to 6.7 s and of 2.8 to 3.1 s, a count of 4.3 to 4.5 s and of 9.8 to 10.6 s, and an exact pass of 18.2
+    to 20.0 s and of 9.6 to 10.4 s. No search was refused and no statement was cancelled: the longest statement, an
+    exact pass of the `text` space, took 25.9 s, where the role's statement timeout was 30 s. A search under a scope
+    that named the same sessions took 0.06 to 0.15 s at the median: one statement, an exact ranking, and no count.
+  - *Where that time goes.* In the timed rehearsal it was the count's and the exact pass's, in both forms: each of the
+    two statements read all 1,858,117 search rows of the sessions that the reader could see, of which 4,375 or 2,232
+    passed the filter (seen in the rehearsal's log, for a `project` filter). The statements' text has the reason: each
+    tests the filter on metadata that it brings for each search row, so a search row is read before its session's
+    filter is known (by the code the other filters of a search are tested so too). The count stops at its cap, so
+    under a filter that more than 20,000 pieces pass it need not read every row, and what follows it then is the index
+    again and no exact pass. So under a filter that fewer pieces pass than the count's cap, what the two statements
+    read follows what the reader may see and not what the filter leaves; the sample is a third of the team's archive,
+    and what the statements take on the whole of it, and whether each stays under the statement timeout there, was not
+    measured. The exact pass of the `text` space also joined every reference by a hash that outgrew the role's 64 MB
+    and wrote 393 MiB of temporary files a statement, the only statement of the rehearsal that did. The release before
+    this one builds the count and the exact pass of a `piece` space over the same join (read in its code; it answered
+    no search in the rehearsal). The hybrid mode has the same count and exact pass (read in the code; not asked). The
+    archive search (the dashboard's list and its search with evidence) has a count and an exact pass of its own for an
+    operand whose first pass comes back short. Its restrictions are conditions on the session rows of the statement's
+    corpus and name no search row, so the lookup of metadata for each search row, which the rehearsal showed for
+    `search_sessions`, is not in its statements; how often a restriction is evaluated, and which search rows its count
+    and its exact pass read, is PostgreSQL's choice of a plan, and the timed rehearsal asked no archive search. On
+    2026-12-07 the plans of these two statements were read on the timed rehearsal's sample for the specification of a
+    remedy (typed statements on a loaded host, no server; not part of this release's records): under each narrow
+    restriction that was tried, in both forms, each read every search row of the table and matched it against the
+    corpus by a hash. The lexical mode has no such leg and sends neither statement (read in the code); the rehearsal
+    asked no word search, and what a word search for a text of many matches does under a filter is in "Very frequent
+    words in the MCP search" under [Word lists](#word-lists-migration-036). On the team's deployment on 2026-12-07,
+    which ran the release before this one, a search by meaning with one tag as its filter was answered `unavailable`,
+    "operation failed", twice: the second call took 47.7 s between the caller's clocks before and after it, the
+    caller's own time included, and the first was not timed. A word search with the same tag was answered at once,
+    with a total of 20: one deployment, one tag, one day, and no figure of the archive beyond that.
+  - *A text of very many pieces as the query.* With the sample's text of the most pieces as the query (3,137 pieces of
+    987 sessions; 30 searches a form), each form answered every search from its first pass. The `text` space's pass
+    gave out at most 83 entries of its index for its 1,000 pieces, where the `piece` space's gave out up to 1,884, and
+    took 1.4 to 2.2 times the `piece` space's (five searches a figure, at a 1-minute load of 37 to 49). In the
+    rehearsal's first run, on another build of the `piece` space's index over the same sample, that space answered
+    none of its 30 searches and each was refused, where the `text` space answered all 30
+    (`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec/rehearsal/RESULTS.md`, section 5): whether a `piece`
+    space answers such a query is of the build of its index, and two builds do not say how often.
+  - *Writing a session* (measured on 2026-12-07 before the old search columns stopped being written; not measured
+    again). A session of 480 pieces of texts new to their owner took 0.79 to 0.97 of the time that it took in the
+    `piece` space, by the statements that write its vectors, references and search rows, and wrote 1.02 to 1.11 times
+    the write-ahead log; a session of texts that the owner had took a fifth of the time and wrote 1.00 to 1.11 times
+    the log (one to four sessions a figure; each group began after a checkpoint, so images of whole pages are most of
+    the bytes). In a `text` space more of the log is written with the batches and less at the publication: a session
+    of new texts wrote 37 to 58 MB in its batches and 19 to 22 MB at its publication, where the `piece` space wrote 7
+    MB in the transactions of its chunks and 46 to 67 MB at its publication.
+  - *What the rehearsal did not measure.* The hybrid and the lexical mode, and the archive search; more than one
+    owner; another number of dimensions; more than one search at a time; the whole archive; a database in use, with
+    rows being published, staged or dead while a search runs; an index that was built by insertion, as a deployment's
+    is; a quiet host; a model's time; what a deployment sets of the planner beside the role's `work_mem`; the release
+    before this one under the narrow filters; rows as this release writes them, with nothing in the old `document`
+    column; and a change of the model (a space left, a space begun, a write into an empty index). The 7.70 of ten
+    above is of one build of each index over this sample: no recall of a `text` space on a deployed database was
+    measured, and with every session or half of them visible there is no exact answer to hold an answer against.
+- **Not built.**
+  - *An index for each owner.* All owners' vectors of a space are entries of the space's one index, as the owner
+    decided. Its stated limits: a scan passes other owners' entries, which spend its budget, so its reach and its
+    time are shared between owners, as they are in a `piece` space; and a text that many owners each hold has an
+    entry of equal or nearly equal value for each of them, which can bring back for a search near that text the
+    short window that the form removes for one owner's repeated text. One index for each owner is on record as a
+    later unit, built only if a deployment with many owners needs it; it would convert no stored vector.
+  - *A remedy for the cost of a search by meaning under a narrow filter.* A leg of a `text` space reads an entry's
+    references and their search rows before the reader's predicate rejects a piece, so a search whose filter rejects
+    most pieces near its query does that work for each of them: with a fiftieth of the sessions visible the timed
+    rehearsal has that leg's first pass at 1.87 and 1.71 times the `piece` space's. In the timed rehearsal, under a
+    filter that left a set within 20,000 pieces which the first pass did not fill, a search of either form waited for
+    a count and an exact pass that each read every search row of the sessions that the reader could see ("What the
+    timed rehearsal measured" above). No remedy for either is built.
+  - *Reclaiming a left space's tables.* They stay ("A left space's tables stay").
+  - *Leg H of the upload harness at its own size* (`chronicle/scripts/upload-bounds.py`). The leg is built for both
+    forms: it runs in the one that `UPLOAD_BOUNDS_FORM` names, `piece` or `text`, with no default, its assertions
+    over that form's rows. (The harness's legs A, B and E are of the form `piece` and plant it before their first
+    start; its legs D and G state no form, and their space is the one that their first start registers.) In both
+    forms leg H was run at a hundredth of its size and, before the corrections of its review, at the scale just
+    above it at which four of its ten appends write pieces of an open passage again (`UPLOAD_BOUNDS_SCALE=0.01`,
+    `0.0101`), on this release's native server, the service's role with 64 MB of `work_mem`. No assertion of these
+    runs of the leg failed, and each ended `incomplete`: the split of the first indexing's phases is not run where
+    they are shorter than the 15 s between its samples. At such a scale the leg leaves open what only its own size
+    shows, such as whether it keeps its bounds on time and disk, and its comparison of the heads' approximate
+    answers where those differ. At its own size the leg was run in neither form on this release. The leg's last
+    run at that size, on a release before the stored forms and on a host shared with other work, took 13 h 30 min,
+    beyond the leg's own bound of 9 hours; whether the leg keeps that bound on a quiet host is not established.
+    The leg at its own size, once in each form on the tree to be rolled out, is owed before a rollout that
+    performs a change into a `text` space. The check of the semantic legs' budget
+    (`chronicle/scripts/test-ann-budget.sh`) runs once for each form under each of two regimes of the service
+    role's `work_mem` (64 MB, the team deployment's, and 4 MB, the default of the repository's PostgreSQL module):
+    four runs.
+  - *The storage on ClickHouse.* The two forms are of the PostgreSQL storage. Chronicle's storage on ClickHouse
+    keeps a vector with each piece, and nothing of this section is built for it.
 
 ### The Models view (migration 041)
 
@@ -3010,6 +3825,9 @@ modules.
   the migration: it is DDL only and idempotent, reads and locks no table of the archive, and has no rollback
   script, because a release before this one neither reads nor writes the three tables (so the migration says; no
   such release was run beside them).
+  **Closed once a space of the form `text` is registered:** on such a database no release before the unit of
+  "Vectors of a `text` space (migration 044)" is started, whatever this paragraph says of the previous release; "The
+  one-way step" of that section says how to tell, and what such a release would do.
 - **What is not written is a gap, never a zero.** A minute that no process recorded, as every minute is while no
   process runs, is a gap of the charts ("not recorded"), and a minute that was recorded without a reading of the
   index has no point in the index's chart. While the database does not take a minute's rows they wait in the
@@ -3132,7 +3950,7 @@ A role requires an immutable 40-character repository revision, a complete relati
 
 ## Indexed retrieval and SSD tuning
 
-API 1.1 retrieves only currently published chunks through a dedicated projection, replaced atomically with publication. Lexical search uses GIN with `@@`; vector candidates use normalized half-precision HNSW and are reranked by full-precision cosine distance. Indexed dimensions are explicitly bounded to 4000, including Nemotron's 2048 dimensions. Stored original vectors and historical source generations remain intact. Filtered ANN uses iterative scanning and live ACLs, but approximation/scan budgets can omit candidates: semantic/hybrid counts describe the returned ranking window, not a global archive total. API 1.0 is an explicit legacy exact-search compatibility path, not a fallback from failed ANN.
+API 1.1 retrieves only currently published chunks through a dedicated projection, replaced atomically with publication. Lexical search uses GIN with `@@`; vector candidates use normalized half-precision HNSW and are reranked by the cosine distance of their stored vectors, full precision in an embedding space of the form `piece` and half precision in one of the form `text` ("Vectors of a `text` space (migration 044)"). Indexed dimensions are explicitly bounded to 4000, including Nemotron's 2048 dimensions. Stored original vectors, which a space of the form `piece` has and one of the form `text` has not (it stores each vector scaled to unit length, as 2-byte floats), and historical source generations remain intact. Filtered ANN uses iterative scanning and live ACLs, but approximation/scan budgets can omit candidates: semantic/hybrid counts describe the returned ranking window, not a global archive total. API 1.0 is an explicit legacy exact-search compatibility path, not a fallback from failed ANN.
 
 Set host-wide tuning on the shared provider, not an application's retired local-cluster options: `ponygirls.servicePostgres.randomPageCost = 1.1`, `effectiveIoConcurrency = 200` and `maintenanceIoConcurrency = 100` are SSD-oriented starting values. Provider options also expose explicit buffer/cache/maintenance memory budgets. These settings affect every database in that cluster; external databases are not modified. No RAM size is guessed, and fsync/synchronous-commit durability must remain enabled. This is not a storage benchmark: measure query plans/recall and the actual workload.
 

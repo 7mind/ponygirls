@@ -8,7 +8,9 @@ import java.nio.charset.StandardCharsets.UTF_8
 /** What only PostgreSQL has of the archive index: the SQL twins of two predicates, corpora written by SQL beyond the
   * candidate bound, and the plans of its statements. The cases that assert what the port fixes (fields, text
   * operands, column orders, cursors and their anchors, provenance) run on both stores in ArchiveIndexContract. */
-class ArchiveIndexTest extends munit.FunSuite {
+/** The cases of the Archive index over rows written by SQL, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class ArchiveIndexSqlCases(form: SpaceForm) extends munit.FunSuite {
   private def database(f: (Config,Database,PostgresArchive,PostgresArchiveIndex) => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val config=Fixtures.config(); val db=Fixtures.database(config,IndexProfileCatalog.current(config)); db.initialize()
@@ -17,8 +19,9 @@ class ArchiveIndexTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
+    PostgresAdapter.formed(db,config,form)
     val archive=new PostgresArchive(db,config)
-    try f(config,db,archive,new PostgresArchiveIndex(db,archive,config)) finally db.close()
+    try f(config,db,archive,new PostgresArchiveIndex(db,archive,config)) finally { try PostgresAdapter.unformed(db,config,form) finally db.close() }
   }
   private def snapshot(texts: List[String]): IngestRequest = {
     val original=Fixtures.snapshot()
@@ -81,6 +84,12 @@ class ArchiveIndexTest extends munit.FunSuite {
         Sql.exec(c,"INSERT INTO ch_chunks SELECT cid,gid,?::jsonb || jsonb_build_object('id',cid,'sessionId',sid),to_tsvector('english','needlealpha'),'[1,0,0]'::vector,0 FROM fixture",chunk)
         Sql.exec(c,"INSERT INTO ch_search_chunks SELECT cid,gid,sid,1,?,to_tsvector('english','needlealpha'),'[1,0,0]'::vector FROM fixture",config.profile)
         Sql.exec(c,"UPDATE ch_sources s SET published=f.gid FROM fixture f WHERE s.id=f.sid")
+        PostgresAdapter.settled(c,config)
+        // On `text` the fixture's pieces are of one text, so one entry of the index has them all, and the case that
+        // switches index scans off joins that entry's references to the search rows without an index: without
+        // statistics the planner tests every search row once for each reference, and the case's statements ran
+        // beyond its time. So the rows written here are analyzed, as a case that reads a plan analyzes its fixture.
+        if(form==SpaceForm.Text) Sql.exec(c,"ANALYZE")
       }
     }
     // An autovacuum pass that reads these tables while the transaction above is open records them as "0 rows in N pages";
@@ -153,7 +162,7 @@ class ArchiveIndexTest extends munit.FunSuite {
     // Candidate fragments of a multi-trigram literal are matched once, in a plan node of their own, before the corpus join; single-key patterns keep their per-session probe.
     def candidateScanFirst(operand: String): Boolean = {
       val literal=query("mode:lexical \""+operand+"\"",ArchiveSort.LastTimestamp,SortDirection.Desc,None,10)
-      val statement=exactIndex.statement("a",literal,ArchiveExpression.parse(literal.expression),Nil,None)
+      val statement=exactIndex.statement("a",literal,ArchiveExpression.parse(literal.expression),Nil,None,None)
       val plan=exactDb.transaction(c => Sql.rows(c,"EXPLAIN "+statement.text,statement.args*)(_.getString(1))).map(_.trim)
       plan.zip(plan.drop(1)).exists { case (header,node) => header.startsWith("CTE ") && node.contains("ch_archive_fragments") }
     }
@@ -170,10 +179,12 @@ class ArchiveIndexTest extends munit.FunSuite {
       Sql.exec(c,"ALTER TABLE ch_revisions ENABLE TRIGGER ch_immutable_revision")
     }
     val q=query("",ArchiveSort.LastTimestamp,SortDirection.Desc,None,100)
-    val statement=index.statement("a",q,ArchiveExpression.parse(""),Nil,None)
+    val statement=index.statement("a",q,ArchiveExpression.parse(""),Nil,None,None)
     val plan=db.transaction(c => Sql.rows(c,"EXPLAIN (ANALYZE,BUFFERS) "+statement.text,statement.args*)(_.getString(1)).mkString("\n"))
     println("ARCHIVE100MiB PROJECTION PLAN\n"+plan)
     assert(!plan.contains("ch_revisions"),plan); assert(!plan.contains("ch_messages"),plan); assert(!plan.contains("ch_archive_fragments"),plan)
     assertEquals(browse(index,"a",q).rows.head.head.id,out.sessionId)
   }}
 }
+class ArchiveIndexTest extends ArchiveIndexSqlCases(SpaceForm.Text)
+class ArchiveIndexPieceTest extends ArchiveIndexSqlCases(SpaceForm.Piece)

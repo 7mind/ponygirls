@@ -691,7 +691,7 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
   }
   test("a pass removes at most statementsPerPass statements of at most partsPerStatement parts and later passes remove the rest") { database(Fixtures.config()) { (s,db) => import s.*
     val job=ended(s,db,0)
-    val maintenance=new PostgresMaintenance(db.maintenance,logstage.IzLogger(),3,2)
+    val maintenance=new PostgresMaintenance(db.maintenance,logstage.IzLogger(),3,2,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait)
     /** One pass: the parts left after it, and the removal statements it made. */
     def pass(): (Int,Int) = { val statements=deletions(db)(maintenance.retire.unsafeRunSync()); (accepted(job)._2,statements) }
     // Two statements of three parts a pass. The third pass's first statement removes the last part, fewer than its
@@ -732,7 +732,7 @@ final class EmbeddingPartRetirementTest extends EmbeddingPartRetirementContract(
     assertEquals(stored(db),(parts,12))
     val log=new WorkerLog
     def lines: List[String] = log.lines.filter(_.startsWith("embedding parts removed"))
-    val maintenance=new PostgresMaintenance(db.maintenance,log.logger,2,8)
+    val maintenance=new PostgresMaintenance(db.maintenance,log.logger,2,8,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait)
     // The second part of the third statement cannot be deleted.
     db.transaction { c =>
       Sql.exec(c,"CREATE SEQUENCE ch_test_refusals")

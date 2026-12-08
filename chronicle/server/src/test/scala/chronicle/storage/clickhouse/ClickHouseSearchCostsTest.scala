@@ -82,7 +82,7 @@ final class ClickHouseSearchCostsTest extends munit.FunSuite {
     ids.zipWithIndex.grouped(40).foreach { group =>
       val staged = group.map { (id, index) =>
         val rows = Vector.tabulate(pieces)(ordinal => ProblemRows.Piece(0, ordinal, Chunk(UUID.randomUUID(), id, List.fill(12)(word()).mkString(" "), "summary of " + word(), List(s"tag-${random.nextInt(50)}", s"tag-${random.nextInt(50)}").distinct, Nil, 0.0),
-          Vector.fill(dimensions)(random.nextGaussian()), ProblemPassages.SourceSpan("", 0, 0, 0)))
+          ProblemRows.Embedded.Accepted(Vector.fill(dimensions)(random.nextGaussian())), ProblemPassages.SourceSpan("", 0, 0, 0)))
         val stages = storage.staging { staging =>
           val held = staging.open(ChronicleTables.Pieces, owner, id.toString); held.insert(rows.map(Generations.pieceRow))
           val vectors = staging.open(ChronicleTables.vectors(dimensions), owner, id.toString); vectors.insert(rows.map(Generations.vectorRow))

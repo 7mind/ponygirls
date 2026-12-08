@@ -144,7 +144,7 @@ object ProblemsPublication {
     }
     def pieces(from: Int,stored: ProblemRows.Stored)(write: (Int,Vector[ProblemRows.Piece]) => Unit): Unit =
       if(from==0) write(0,publication.chunks.zip(publication.links).zipWithIndex.map { case ((indexed,link),ordinal) =>
-        ProblemRows.Piece(link.passageOrdinal,ordinal,indexed.chunk,indexed.vector,link.source)
+        ProblemRows.Piece(link.passageOrdinal,ordinal,indexed.chunk,ProblemRows.Embedded.Accepted(indexed.vector),link.source)
       }.toVector)
   }
   /** The publication `rows` stage, in memory (the dummy archive's staging). */
@@ -164,7 +164,7 @@ object ProblemsPublication {
       def members(from: Long,until: Long): Vector[ProblemRows.Piece] = throw new AssertionError("an in-memory publication is a root")
     }) { (_,step) => pieces++=step }
     val values=pieces.result()
-    new ProblemsPublication(values.map(piece => IndexedChunk(piece.chunk,piece.vector)).toList,ordered,
+    new ProblemsPublication(values.map(piece => IndexedChunk(piece.chunk,piece.vector.getOrElse(throw DomainError("internal","a piece without its vector")))).toList,ordered,
       spans.result().map(span => ProblemSourceSpan(ordinals(span.passageId),span.ordinal,span.span)).sortBy(span => (span.passageOrdinal,span.ordinal)),
       values.map(piece => ProblemPieceLink(piece.chunk.id,piece.passageOrdinal,piece.source)),
       context.result())

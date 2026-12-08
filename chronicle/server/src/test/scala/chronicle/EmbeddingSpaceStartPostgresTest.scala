@@ -19,9 +19,14 @@ import scala.util.Using
   * second process whose configuration states another embedding space of the same annotation identity (for the
   * index's cases of a width that no other suite configures, so that the vector index of that width is this suite's
   * alone). */
-final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(PostgresAdapter) {
+abstract class EmbeddingSpaceStartPostgresCases(adapter: StoreAdapter,form: SpaceForm) extends EmbeddingSpaceStartContract(adapter) {
   import IdentityCases.{ledger,registered,targets}
-  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
+  private def database(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config(),form)(run)
+  /** A case of U7.R7's gate, the index over the search rows of the configured dimensions. A start asks it for a
+    * space of the form `piece` alone (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R21), and a
+    * start registers a space without a row in the form `text` (SV.R1): the gate is met by a start under a space that
+    * a release before the unit registered, which the suite of the form `piece` plants ([[published]]). */
+  private def gate(name: String)(body: => Unit): Unit = form match { case SpaceForm.Piece => test(name)(body); case SpaceForm.Text => () }
   private val width=7
   private val index="ch_search_hnsw_d7"
   private val build="CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_search_hnsw_d7 ON ch_search_chunks USING hnsw ((l2_normalize(embedding)::halfvec(7)) halfvec_cosine_ops) WHERE vector_dims(embedding)=7"
@@ -67,11 +72,15 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
     assert(ArchiveStateFixtures.switched(store,ArchiveStateFixtures.claim(store,"a")))
     assert(store.searchRows.entries>0 && indexed(store.db).isEmpty)
     val fixture=store.config
-    try run(store,fixture.copy(embedding=fixture.embedding.copy(revision="embedding-space-start",dimensions=width)))
+    val next=fixture.copy(embedding=fixture.embedding.copy(revision="embedding-space-start",dimensions=width))
+    // In the suite of the form piece the other space has its row as a release before the unit registered it, before
+    // the start that would register it in the form text: the gate is asked for it.
+    form match { case SpaceForm.Piece => store.db.transaction(PostgresAdapter.planting(_,next,SpaceForm.Piece)); case SpaceForm.Text => () }
+    try run(store,next)
     finally operator(fixture,s"DROP INDEX CONCURRENTLY IF EXISTS $index")
   }
 
-  test("a start under a space whose index is missing is refused over search rows above the bound, with the operator's command, and leaves no adoption, no registered space, no moved target, no record and no index") { published { (store,next) =>
+  gate("a start under a space whose index is missing is refused over search rows above the bound, with the operator's command, and leaves no adoption, no registered space, no moved target, no record and no index") { published { (store,next) =>
     assertEquals(Database.startupSearchIndexBytes,1024L*1024*1024)
     val before=left(store.db); val bytes=searchBytes(store.db)
     assert(bytes>0 && bytes<Database.startupSearchIndexBytes && before._5.isEmpty)
@@ -85,7 +94,7 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
     }
   }}
 
-  test("an invalid index of the configured dimensions, which an interrupted concurrent build leaves, refuses the start at any size, with the commands that drop it and build it") { published { (store,next) =>
+  gate("an invalid index of the configured dimensions, which an interrupted concurrent build leaves, refuses the start at any size, with the commands that drop it and build it") { published { (store,next) =>
     // The operator's build waits for this open writer of search rows until its lock timeout ends it.
     store.db.transaction { writer =>
       Sql.exec(writer,"UPDATE ch_search_chunks SET revision=revision")
@@ -99,7 +108,7 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
     }
   }}
 
-  test("over search rows within the bound a start builds the index itself, and adopts") { published { (store,next) =>
+  gate("over search rows within the bound a start builds the index itself, and adopts") { published { (store,next) =>
     // The bound is the largest size a start builds on: search rows of exactly that size are within it.
     start(next,searchBytes(store.db))
     assertEquals(indexed(store.db).map(found => (found._2,found._3)),Some((built,true)))
@@ -107,19 +116,22 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
     assert(registered(store.db)._1.contains(space(next)))
   }}
 
-  test("the command of a refusal's text, run by the operator, builds the index; a start then finds it over search rows above the bound, builds nothing and adopts") { published { (store,next) =>
+  gate("the command of a refusal's text, run by the operator, builds the index; a start then finds it over search rows above the bound, builds nothing and adopts") { published { (store,next) =>
+    // The space's row is the one that a release before the unit registered; the refused start and the operator's
+    // command register nothing: no profile of the space.
+    val before=registered(store.db)
     val commands=remedy(refused(next,0L))
     assertEquals(commands,List("SET statement_timeout=0","SET lock_timeout=0",build))
     operator(store.config,commands*)
     val found=indexed(store.db)
     assertEquals(found.map(index => (index._2,index._3)),Some((built,true)))
-    assert(!registered(store.db)._1.contains(space(next)))
+    assertEquals((registered(store.db),before._2.contains(next.profile)),(before,false))
     start(next,0L)
     assertEquals(indexed(store.db),found,"the start keeps the relation that the operator built")
     assertEquals(ledger(store.db).last,(space(next),"declared",false))
   }}
 
-  test("the command in a refusal's text builds the index that a start builds: one name, one definition") { published { (store,next) =>
+  gate("the command in a refusal's text builds the index that a start builds: one name, one definition") { published { (store,next) =>
     operator(store.config,remedy(refused(next,0L))*)
     val byOperator=indexed(store.db)
     assertEquals(byOperator.map(_._3),Some(true))
@@ -131,12 +143,16 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
     assert(byStart.map(_._1)!=byOperator.map(_._1),"the start built an index of its own")
   }}
 
-  test("the gate looks where the start builds: an own table above the bound without its index refuses the start, naming its size, although the search path has another archive's valid index of the name behind it") { published { (store,next) =>
+  gate("the gate looks where the start builds: an own table above the bound without its index refuses the start, naming its size, although the search path has another archive's valid index of the name behind it") { published { (store,next) =>
     operator(store.config,build)
     assertEquals(indexed(store.db).map(_._3),Some(true),"the other archive: its index valid")
     val other=searchBytes(store.db)
     Fixtures.ownSchema(next,IndexProfileCatalog.current(next)) { (schema,scoped) =>
-      // The own archive, started under the space: its table of search rows, and its index, which then goes.
+      // The own archive as a release before the unit left it under the space: a schema that a start has made, and in
+      // it the space's row as that release registered one. Started under the space: its table of search rows, and
+      // its index, which then goes.
+      started(scoped,store.config,Database.startupSearchIndexBytes)
+      scoped.transaction { c => Sql.exec(c,"INSERT INTO ch_embedding_spaces(id,descriptor) VALUES(?,?::jsonb) ON CONFLICT DO NOTHING",space(next),EmbeddingSpaceDescriptor.from(next.embedding).json.noSpaces); () }
       started(scoped,next,Database.startupSearchIndexBytes)
       assertEquals(own(scoped),Some(true))
       scoped.transaction { c => Sql.exec(c,s"DROP INDEX $schema.$index"); () }
@@ -149,20 +165,28 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
     }
   }}
 
-  test("the gate looks where the start builds: a fresh schema of its own starts and gets its index, although the other archive behind it on the search path has a table above the bound without its index") { published { (store,next) =>
-    val other=searchBytes(store.db)
-    Fixtures.ownSchema(next,IndexProfileCatalog.current(next)) { (schema,scoped) =>
-      assertEquals(scoped.transaction(c => Sql.one(c,"SELECT to_regclass('ch_search_chunks')='public.ch_search_chunks'::regclass")(_.getBoolean(1))),Some(true),"the name resolves to the other archive's table along the path")
-      // The other archive's table is above this bound; the table that the start makes in its own schema is within it.
-      started(scoped,next,other-1)
-      assertEquals(own(scoped),Some(true))
-      val bytes=searchBytes(scoped,schema)
-      assert(bytes<other,s"own $bytes, the other archive's $other")
-    }
-    assertEquals(indexed(store.db),None,"the other archive's table got no index")
-  }}
+  // A fresh schema has no space that a release before the unit registered: its first space is registered in the form
+  // text (SV.R1), for which a start asks no gate and builds no index over the search rows (SV.R21). So this case is of
+  // the suite of the form text, where it was of a start that got its index: the start is not refused by the other
+  // archive's table along the path, and neither archive gets an index.
+  form match {
+    case SpaceForm.Piece => ()
+    case SpaceForm.Text =>
+      test("a fresh schema of its own starts under a space that it registers in the form text and gets no index over its search rows, although the other archive behind it on the search path has a table above the bound without its index") { published { (store,next) =>
+        val other=searchBytes(store.db)
+        Fixtures.ownSchema(next,IndexProfileCatalog.current(next)) { (schema,scoped) =>
+          assertEquals(scoped.transaction(c => Sql.one(c,"SELECT to_regclass('ch_search_chunks')='public.ch_search_chunks'::regclass")(_.getBoolean(1))),Some(true),"the name resolves to the other archive's table along the path")
+          // The other archive's table is above this bound; the table that the start makes in its own schema is within it.
+          started(scoped,next,other-1)
+          assertEquals((own(scoped),scoped.transaction(c => Sql.one(c,"SELECT vector_form FROM ch_embedding_spaces WHERE id=?",space(next))(_.getString(1)))),(None,Some("text")))
+          val bytes=searchBytes(scoped,schema)
+          assert(bytes<other,s"own $bytes, the other archive's $other")
+        }
+        assertEquals(indexed(store.db),None,"the other archive's table got no index")
+      }}
+  }
 
-  test("the gate is asked again before the build: an index dropped after the start's first ask refuses the start, which builds none and leaves nothing") { published { (store,next) =>
+  gate("the gate is asked again before the build: an index dropped after the start's first ask refuses the start, which builds none and leaves nothing") { published { (store,next) =>
     operator(store.config,build)
     assertEquals(indexed(store.db).map(_._3),Some(true))
     val before=left(store.db)
@@ -431,3 +455,5 @@ final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartContract(
     }
   }}
 }
+final class EmbeddingSpaceStartPostgresTest extends EmbeddingSpaceStartPostgresCases(PostgresAdapter,SpaceForm.Text)
+final class EmbeddingSpaceStartPostgresPieceTest extends EmbeddingSpaceStartPostgresCases(new PostgresFormAdapter(SpaceForm.Piece),SpaceForm.Piece)

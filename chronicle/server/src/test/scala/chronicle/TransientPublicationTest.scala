@@ -27,7 +27,9 @@ import scala.jdk.CollectionConverters.*
   *    do not come, and a try's deadline kept by aborting its connection (a COMMIT's reply or a ROLLBACK cut by it);
   *  - hold: a lease that ends between the record's read and its write, inside the record's own statement (a trigger);
   *  - down-029: the down-migration of the hold's columns. */
-final class TransientPublicationTest extends munit.FunSuite {
+/** The cases of a publication that a transient failure interrupts, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class TransientPublicationCases(form: SpaceForm) extends munit.FunSuite {
   private final class Annotator extends ScriptedAnnotator {
     val calls=new AtomicInteger(0)
     def annotate(owner: String,window: ProblemPassages.Window,previous: Option[ProblemPassages.Carry]): IO[ProblemPassages.Decision] =
@@ -89,7 +91,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   private val recordTry=10.seconds
 
   test("A1: a publication statement runs under the publication timeout while request transactions keep the statement timeout") {
-    CurrentIndexDatabase.withDatabase { (fixture,_,archive) => database(bounded(fixture,4.seconds)) { (db,publisher) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,_,archive) => database(bounded(fixture,4.seconds)) { (db,publisher) =>
       archive.ingest("a",Fixtures.snapshot())
       val claim=publisher.claim(publisher.knownProfiles,ClaimScope.Owner("a"),300).get
       val publication=CurrentIndexDatabase.publication(claim,false)
@@ -109,7 +111,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("A2: a publication statement cut by its timeout holds the job with back-off, visibly, until the consecutive limit fails it; a retry starts again") {
-    CurrentIndexDatabase.withDatabase { (fixture,_,archive) => database(bounded(fixture,1.second)) { (db,publisher) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,_,archive) => database(bounded(fixture,1.second)) { (db,publisher) =>
       val config=bounded(fixture,1.second); val log=new WorkerLog
       val worker=lane(publisher,config,log.logger,Worker.Leases.production)
       val receipt=archive.ingest("a",Fixtures.snapshot())
@@ -139,7 +141,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("A3: an attempt that commits the range its job last stopped in, or a staged step, restarts the count; one that stops there again adds to it") {
-    CurrentIndexDatabase.withDatabase { (fixture,_,archive) => database(bounded(fixture,1.second)) { (db,publisher) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,_,archive) => database(bounded(fixture,1.second)) { (db,publisher) =>
       val size=PostgresArchive.searchRowsPerStatement; val (a,b,c)=(0,size,2*size)
       val receipt=archive.ingest("a",messages(3*size))
       val rows=ProblemsPublication.rows(CurrentIndexDatabase.publication(publisher.claim(publisher.knownProfiles,ClaimScope.Owner("a"),300).get,false))
@@ -187,7 +189,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("A3 parallel: under production's publication gate the recorded range commits alone first (B and C start only after its commit), then two writers write the other ranges at once; the switch follows every range") {
-    CurrentIndexDatabase.withDatabase { (fixture,_,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,_,archive) =>
       // Production sizing (maxConnections 12): the gate's 3 permits, so 3 writers for the ranges after the recorded one.
       val config=fixture.copy(databaseLimits=fixture.databaseLimits.copy(maxConnections=12))
       val db=Database.service(config,IndexProfileCatalog.current(config))
@@ -251,7 +253,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("55P03: a lock timeout on the job's staging lock while an earlier attempt's staging transaction still runs holds the job, not charged") {
-    CurrentIndexDatabase.withDatabase { (fixture,_,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,_,archive) =>
       // Publication statements may run a minute; any lock wait ends after 500 ms (requests keep 30 s statements).
       val config=fixture.copy(databaseLimits=fixture.databaseLimits.copy(lockTimeout=500.millis),indexing=fixture.indexing.copy(publicationStatementTimeout=Some(1.minute)))
       database(config) { (db,publisher) =>
@@ -283,7 +285,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("55P03: a live writer's lock on the job's staged rows and a deterministic failure are charged as today and end a run of transient failures") {
-    CurrentIndexDatabase.withDatabase { (fixture,_,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,_,archive) =>
       val config=fixture.copy(databaseLimits=fixture.databaseLimits.copy(lockTimeout=500.millis))
       database(config) { (db,publisher) =>
         val worker=lane(publisher,config,logstage.IzLogger(),Worker.Leases.production)
@@ -312,7 +314,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("connection-unavailable without a SQLSTATE (a pool that gets no connection by its deadline) is transient: the failure and a refused record try, then a fenced hold and one refund") {
-    CurrentIndexDatabase.withDatabase { (config,db,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (config,db,archive) =>
       // The work and its record run on a runtime with no connection yet whose logins take longer than its 1 s budget, so
       // each borrow ends at the deadline with no login failure recorded; the second record try lets the logins through.
       val logins=new java.util.concurrent.CountDownLatch(1)
@@ -373,7 +375,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }.get)
 
   test("T2 shutdown: a record try in flight on the production budget, past a wait for the shared permit and one in SQL, ends by its deadline + 0.5 s, within 5 s of its start; no second try, no refund") {
-    CurrentIndexDatabase.withDatabase { (fixture,db,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,db,archive) =>
       // Two connections: the shared permit (publication gate 1) and the renewal permit. Publication statements end after
       // 1 s; requests' (and the record's) statement and lock timeouts stay 30 s and 35 s, so only D bounds the record's wait.
       val config=fixture.copy(databaseLimits=fixture.databaseLimits.copy(maxConnections=Database.controlConnections+1,queueTimeout=10.seconds),
@@ -426,7 +428,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("T3 a record whose COMMIT took effect but whose reply was cut by the try's abort (deadline-expired) is read again under the fence: held once, exhausted once, a later claim untouched") {
-    CurrentIndexDatabase.withDatabase { (config,db,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (config,db,archive) =>
       // Try 1's COMMIT reaches the server; once the test has seen the committed hold, the reply is withheld until the try's
       // watch aborts the connection, then the driver fails without a SQLSTATE.
       val cut=new AtomicBoolean(false); val seen=new java.util.concurrent.atomic.AtomicReference[() => Unit](() => ())
@@ -495,7 +497,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("T4a each record try's deadline is min(its start + recordTry, the tracked lease end), no try starts with less than minimumTry left, then the failure is not recorded") {
-    CurrentIndexDatabase.withDatabase { (config,db,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (config,db,archive) =>
       val leases=Worker.Leases(2.seconds,30.seconds,Duration.Zero,1.second,Worker.Leases.production.minimumTry)
       // Every login of the record's pool is refused at once.
       val unreachable=Database.withFactory(config,db.profiles,new ponygirls.runtime.JdbcConnectionFactory {
@@ -530,7 +532,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("T4c a permanent error raised before the try's deadline but delivered after it (its ROLLBACK cut by the abort) is not retried: one try, reported at once") {
-    CurrentIndexDatabase.withDatabase { (config,db,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (config,db,archive) =>
       val leases=Worker.Leases(5.seconds,30.seconds,Duration.Zero,1.second,Worker.Leases.production.minimumTry)
       // The record's ROLLBACK reaches the driver only once the try's watch aborted the connection (at most 10 s).
       val rollbacks=new AtomicInteger(0)
@@ -572,7 +574,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("hold: a lease that ends between the record's read and its write leaves the job as it was, in both branches") {
-    CurrentIndexDatabase.withDatabase { (config,db,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (config,db,archive) =>
       List("a"->0,"b"->(Jobs.transientBackoff.limit-1)).foreach { (owner,previous) =>
         val receipt=archive.ingest(owner,Fixtures.snapshot())
         val claim=archive.claim(archive.knownProfiles,ClaimScope.Owner(owner),300).get
@@ -595,7 +597,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("55P03: a lock timeout at the leftover barrier keeps the range the job last stopped in") {
-    CurrentIndexDatabase.withDatabase { (fixture,_,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,_,archive) =>
       val published=bounded(fixture,1.second)
       val config=published.copy(databaseLimits=published.databaseLimits.copy(lockTimeout=500.millis))
       database(config) { (db,publisher) =>
@@ -626,7 +628,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("A6: the lease stays valid while one publication statement runs up to the publication timeout") {
-    CurrentIndexDatabase.withDatabase { (fixture,_,archive) => database(bounded(fixture,4.seconds)) { (db,publisher) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,_,archive) => database(bounded(fixture,4.seconds)) { (db,publisher) =>
       val leases=Worker.Leases(2.seconds,200.millis,Duration.Zero,recordTry,Worker.Leases.production.minimumTry)
       val receipt=archive.ingest("a",Fixtures.snapshot())
       withTrigger(db,"STATEMENT","PERFORM pg_sleep(3.5); RETURN NULL;") {
@@ -643,7 +645,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("control connection: renewals keep the lease while publication statements hold every other connection; one connection is one admission for everything") {
-    CurrentIndexDatabase.withDatabase { (fixture,sampling,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (fixture,sampling,archive) =>
       // Two connections: the control one for renewals, and one other, which each of the two search-row statements
       // holds in turn for 3.5 s.
       val published=bounded(fixture,4.seconds)
@@ -678,7 +680,7 @@ final class TransientPublicationTest extends munit.FunSuite {
   }
 
   test("down-029 clears the holds and drops the counters; a start migrates again") {
-    CurrentIndexDatabase.withDatabase { (config,db,archive) =>
+    CurrentIndexDatabase.withDatabase(form) { (config,db,archive) =>
       val receipt=archive.ingest("a",Fixtures.snapshot())
       db.transaction(c => Sql.exec(c,"UPDATE ch_jobs SET lease_until=clock_timestamp()+interval '10 minutes',transient_failures=2,transient_range=0,error='database-transient' WHERE id=?",receipt.jobId))
       val name=config.jdbcUrl.drop(config.jdbcUrl.lastIndexOf('/')+1)
@@ -706,3 +708,5 @@ final class TransientPublicationTest extends munit.FunSuite {
     }
   }
 }
+class TransientPublicationTest extends TransientPublicationCases(SpaceForm.Text)
+class TransientPublicationPieceTest extends TransientPublicationCases(SpaceForm.Piece)

@@ -910,7 +910,126 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     val both=s.search.search("a",SearchQuery("",SearchMode.Semantic,none,100,0),scope(small,crowd),Some(east),ReadBudget.unrestricted)
     assertEquals((ids(both),both.total,both.countScope,both.rankingLimit),(List(crowd),1,SearchCountScope.CandidateWindow,Some(SearchPolicy.candidatesPerLeg)))
   }}
+
+  // The stored vectors of a space (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R9, SV.R15,
+  // SV.R24): one for each piece in a space of the form `piece`, one for each distinct text of an owner in one of the
+  // form `text`. The cases below state both where the forms differ (ContractStore.form).
+  private def meaning(filter: SearchFilter=none): SearchQuery = SearchQuery("",SearchMode.Semantic,filter,100,0)
+  private def scored(result: SearchResult): List[(UUID,Double)] = result.hits.map(hit => hit.session.id -> hit.score)
+  /** The hits of `found` are the sessions of `expected` in its order, each with its score within a millionth: the
+    * stores compute a cosine in other arithmetic. */
+  private def assertScored(found: SearchResult,expected: List[(UUID,Double)],clue: String): Unit = {
+    assertEquals(ids(found),expected.map(_._1),clue); assertEquals(found.total,expected.size,clue)
+    scored(found).zip(expected).foreach { case ((session,score),(_,wanted)) => assert(math.abs(score-wanted)<1e-6,s"$clue: the score of $session is $score, not $wanted") }
+  }
+  private def cosine(left: List[Double],right: List[Double]): Double = left.zip(right).map(_*_).sum/math.sqrt(left.map(v => v*v).sum*right.map(v => v*v).sum)
+  /** `value` rounded to the nearest number of eleven significant binary digits, a tie to the even one: the nearest
+    * 2-byte float of a value between the smallest normal one and 1, written out here and not taken from the server. */
+  private def twoBytes(value: Double): Double = if(value==0.0) 0.0 else { val exponent=Math.getExponent(value); Math.scalb(Math.rint(Math.scalb(value,10-exponent)),exponent-10) }
+  /** The session order of equal scores: the ids' texts. */
+  private def byId(sessions: UUID*): List[UUID] = sessions.toList.sortBy(_.toString)
+
+  on(searched++List(StorePart.StoredForm)*)("N16, SV.R9: two pieces of one text of one owner that were published with two vectors have, in a space of the form text, one vector, the first that was stored for the owner's text, and so one distance; in a space of the form piece each its own") { withStore { s =>
+    // Vectors whose direction a 2-byte unit vector holds exactly: a stored one has the accepted one's direction in
+    // both forms (of the form text it is the unit vector, A14: 0.5, 0.5, 0 is stored as 0.70703125 twice and 0).
+    val (first,second,between)=(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.5,0.5,0.0))
+    val diagonal=cosine(between,first)
+    val (one,_)=published(s,"a",List("the same text"),List(first))
+    val (two,_)=published(s,"a",List("the same text"),List(second))
+    val (other,_)=published(s,"a",List("another text"),List(between))
+    // One session with both vectors for one text of its own: its pieces are one text too.
+    val (both,_)=published(s,"a",List("a third text","a third text"),List(second,first))
+    val asked=s.search.search("a",meaning(),Some(second))
+    s.form match {
+      case SpaceForm.Text =>
+        assertEquals(s.textVectors,Set("the same text","another text","a third text").map(text => ("a",StoredVector.key(text))))
+        // `two` is ranked by the vector of `one`, at a right angle to the query; both pieces of `both` by its first's.
+        assertScored(asked,List(both -> 1.0,other -> diagonal)++byId(one,two).map(_ -> 0.0),"text")
+        assertScored(s.search.search("a",meaning(),Some(first)),byId(one,two).map(_ -> 1.0)++List(other -> diagonal,both -> 0.0),"text, the first vector")
+      case SpaceForm.Piece =>
+        assertEquals(s.textVectors,Set.empty)
+        assertScored(asked,byId(two,both).map(_ -> 1.0)++List(other -> diagonal,one -> 0.0),"piece")
+    }
+    // The exact ranking of a scope has the same vectors.
+    val scoped=s.search.search("a",meaning(),SessionScope(List(one,two),Nil),Some(second),ReadBudget.unrestricted)
+    assertScored(scoped,if(s.form==SpaceForm.Text) byId(one,two).map(_ -> 0.0) else List(two -> 1.0,one -> 0.0),"under a scope")
+  }}
+
+  on(searched++List(StorePart.Accounts,StorePart.StoredForm)*)("N17, SV.R28: a piece is ranked by its own owner's vector of its text: of one text that two owners published privately with two vectors, each owner's piece has that owner's, under a scope and through the index") { withStore { s =>
+    val (east,north)=(List(1.0,0.0,0.0),List(0.0,1.0,0.0))
+    val (first,_)=published(s,"a",List("a text of two owners"),List(east))
+    val (second,_)=published(s,"b",List("a text of two owners"),List(north))
+    assertEquals(s.textVectors,if(s.form==SpaceForm.Text) Set("a","b").map(owner => (owner,StoredVector.key("a text of two owners"))) else Set.empty)
+    // Owner b asks with owner a's vector: its piece is at a right angle to it, scored 0 and not 1.
+    assertScored(s.search.search("b",meaning(),SessionScope(List(second),Nil),Some(east),ReadBudget.unrestricted),List(second -> 0.0),"b under a scope of its session")
+    assertScored(s.search.search("b",meaning(),Some(east)),List(second -> 0.0),"b through the index")
+    assertScored(s.search.search("b",meaning(),Some(north)),List(second -> 1.0),"b, its own vector")
+    assertScored(s.search.search("a",meaning(),Some(east)),List(first -> 1.0),"a through the index")
+    assertScored(s.search.search("a",SearchQuery("",SearchMode.Hybrid,none,100,0),Some(north)),List(first -> 1.0/61),"a, hybrid: the one candidate, at rank 1 whatever its distance")
+    // After owner a's purge, before the pass that erases a's vector and after it (SV.R17, SV.R20): owner b's piece is
+    // ranked by b's vector as before, under a scope and through the index, and owner a finds nothing.
+    val both=Set("a","b").map(owner => (owner,StoredVector.key("a text of two owners")))
+    s.purge(first)
+    def after(clue: String): Unit = {
+      assertScored(s.search.search("b",meaning(),SessionScope(List(second),Nil),Some(east),ReadBudget.unrestricted),List(second -> 0.0),s"b under a scope of its session, $clue")
+      assertScored(s.search.search("b",meaning(),Some(east)),List(second -> 0.0),s"b through the index, $clue")
+      assertScored(s.search.search("b",meaning(),Some(north)),List(second -> 1.0),s"b, its own vector, $clue")
+      assertScored(s.search.search("a",meaning(),Some(east)),Nil,s"a, $clue")
+    }
+    after("after a's purge and before the pass")
+    assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both else Set.empty,"a purge erases nothing")
+    s.maintenance.deletePurged.unsafeRunSync()
+    after("after the pass")
+    assertEquals(s.textVectors,if(s.form==SpaceForm.Text) both.filter(_._1=="b") else Set.empty,"the pass erases the purged owner's vector alone")
+  }}
+
+  on(searched++List(StorePart.StoredForm)*)("N2, SV.R10: of one text in a session that a reader's search reaches and in one that it does not, only the first's piece is returned and counted: another owner's private session, a session that the reader's filter leaves out, and one outside the reader's scope") { withStore { s =>
+    val east=List(1.0,0.0,0.0)
+    val (kept,_)=published(s,"a",List("one text in three sessions"),List(east),_.copy(project=Some("kept")))
+    val (left,_)=published(s,"a",List("one text in three sessions"),List(east),_.copy(project=Some("left")))
+    val (foreign,_)=published(s,"b",List("one text in three sessions"),List(east),_.copy(project=Some("kept")))
+    List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+      def asked(reader: String,filter: SearchFilter,scope: SessionScope): (List[UUID],Int) = { val found=s.search.search(reader,SearchQuery("",mode,filter,100,0),scope,Some(east),ReadBudget.unrestricted); (ids(found),found.total) }
+      assertEquals(asked("a",none,SessionScope.none),(byId(kept,left),2),s"$mode: the reader's two sessions, and not the other owner's")
+      assertEquals(asked("a",none.copy(project=Some("kept")),SessionScope.none),(List(kept),1),s"$mode: under the reader's filter")
+      assertEquals(asked("a",none,SessionScope(List(kept),Nil)),(List(kept),1),s"$mode: under a scope")
+      assertEquals(asked("a",none,SessionScope(List(kept,foreign),Nil)),(List(kept),1),s"$mode: a scope that names the other owner's session")
+      assertEquals(asked("b",none,SessionScope.none),(List(foreign),1),s"$mode: the other owner")
+    }
+  }}
+
+  on(searched++List(StorePart.StoredForm)*)("N21, SV.R15: a query's vector with a component of 100,000 is answered as the unit vector of its direction is, and in a space of the form text so is one whose components are all far below the smallest 2-byte float: the scores are those of that unit vector, rounded to 2-byte floats, and the stored vectors; a vector that is not finite or is all zero as 4-byte floats is refused invalid") { withStore { s =>
+    // Stored vectors whose direction a 2-byte unit vector holds exactly (A14).
+    val stored=List(List(1.0,0.0,0.0),List(0.0,1.0,0.0),List(0.5,0.5,0.0))
+    val sessions=stored.zipWithIndex.map((vector,index) => published(s,"a",List(s"a text of its own $index"),List(vector))._1)
+    def expected(query: List[Double]): List[(UUID,Double)] = {
+      val norm=math.sqrt(query.map(v => v*v).sum); val unit=query.map(_/norm)
+      val compared=if(s.form==SpaceForm.Text) unit.map(twoBytes) else unit
+      sessions.zip(stored).map((session,vector) => session -> cosine(compared,vector)).sortBy((session,score) => (-score,session.toString))
+    }
+    val large=List(100000.0,33333.0,0.0)
+    // The rounding moves this direction: the scores of the rounded unit vector differ from the unrounded one's by more than the tolerance.
+    assert(math.abs(cosine(large.map(_/math.sqrt(large.map(v => v*v).sum)).map(twoBytes),stored(0))-cosine(large,stored(0)))>1e-5)
+    assertScored(s.search.search("a",meaning(),Some(large)),expected(large),"a component of 100,000")
+    assertScored(s.search.search("a",meaning(),SessionScope(sessions,Nil),Some(large),ReadBudget.unrestricted),expected(large),"a component of 100,000, under a scope")
+    if(s.form==SpaceForm.Text) {
+      val small=List(1e-30,3e-30,0.0)
+      assertScored(s.search.search("a",meaning(),Some(small)),expected(small),"components far below the smallest 2-byte float")
+      assertScored(s.search.search("a",meaning(),SessionScope(sessions,Nil),Some(small),ReadBudget.unrestricted),expected(small),"the same under a scope")
+    }
+    List(List(Double.NaN,0.0,0.0),List(1e39,0.0,0.0),List(Double.PositiveInfinity,0.0,0.0),List(1e-46,0.0,0.0),List(0.0,0.0,0.0),List(1.0,0.0),List(1.0,0.0,0.0,0.0)).foreach { refused =>
+      List(SearchMode.Semantic,SearchMode.Hybrid).foreach { mode =>
+        val error=intercept[DomainError](s.search.search("a",SearchQuery("",mode,none,100,0),Some(refused)))
+        assertEquals((error.code,error.detail),("invalid","invalid search vector dimension/value"),s"$mode $refused")
+      }
+    }
+  }}
 }
 final class SearchIndexDummyTest extends SearchIndexContract(MemoryAdapter)
 final class SearchIndexPostgresTest extends SearchIndexContract(PostgresAdapter)
 final class SearchIndexClickHouseTest extends SearchIndexContract(chronicle.storage.clickhouse.ClickHouseAdapter)
+/** The contract on stores whose spaces are of the form `text`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26): until a start registers a space in
+  * that form, the fixtures plant it. */
+final class SearchIndexDummyPieceTest extends SearchIndexContract(new MemoryFormAdapter(SpaceForm.Piece))
+final class SearchIndexPostgresPieceTest extends SearchIndexContract(new PostgresFormAdapter(SpaceForm.Piece))

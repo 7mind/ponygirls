@@ -46,8 +46,9 @@ final class OldSearchColumnsTest extends munit.FunSuite {
       FROM pg_attribute a JOIN pg_class t ON t.oid=a.attrelid WHERE t.oid IN('ch_chunks'::regclass,'ch_search_chunks'::regclass) AND a.attnum>0 AND NOT a.attisdropped
     UNION ALL SELECT 'index '||pg_get_indexdef(i.indexrelid)||CASE WHEN i.indisvalid THEN '' ELSE ' INVALID' END FROM pg_index i WHERE i.indrelid IN('ch_chunks'::regclass,'ch_search_chunks'::regclass)""").sorted
   /** [[listing]] after a start of the release before this one on a new database: read at `aff4db316` with the
-    * fixture's configuration (3 dimensions, PostgreSQL 18.7). */
-  private val before: List[String] = List(
+    * fixture's configuration (3 dimensions, PostgreSQL 18.7), and then as the unit of the stored vectors, which this
+    * tree has beside this unit, leaves the two tables on a new database ([[storedVectors]]). */
+  private val before: List[String] = storedVectors(List(
     "column ch_chunks.document #4 tsvector NOT NULL",
     "column ch_chunks.embedding #5 vector",
     "column ch_chunks.generation #2 uuid",
@@ -68,7 +69,18 @@ final class OldSearchColumnsTest extends munit.FunSuite {
     "index CREATE INDEX ch_search_session ON public.ch_search_chunks USING btree (session_id)",
     "index CREATE UNIQUE INDEX ch_chunks_generation_identity ON public.ch_chunks USING btree (generation, id)",
     "index CREATE UNIQUE INDEX ch_chunks_pkey ON public.ch_chunks USING btree (id)",
-    "index CREATE UNIQUE INDEX ch_search_chunks_pkey ON public.ch_search_chunks USING btree (id)")
+    "index CREATE UNIQUE INDEX ch_search_chunks_pkey ON public.ch_search_chunks USING btree (id)"))
+  /** What the unit of the stored vectors changes of the two tables on a new database, named by its two lines of a
+    * listing and no other (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R5, SV.R21): its migration
+    * drops NOT NULL from the search row's vector, and the first embedding space of a new database is of the stored
+    * form `text`, for which a start builds no vector index over the search rows. Every database of this suite is a
+    * new one that this tree started. */
+  private def storedVectors(read: List[String]): List[String] = {
+    val vector="column ch_search_chunks.embedding #7 vector"
+    val index="index CREATE INDEX ch_search_hnsw_d3 ON public.ch_search_chunks USING hnsw (((l2_normalize(embedding))::halfvec(3)) halfvec_cosine_ops) WHERE (vector_dims(embedding) = 3)"
+    assert(read.contains(s"$vector NOT NULL") && read.contains(index),read.mkString("\n"))
+    read.filterNot(_==index).map(line => if(line==s"$vector NOT NULL") vector else line)
+  }
   private val oldIndex="index CREATE INDEX ch_search_fts ON public.ch_search_chunks USING gin (document)"
   private val oldColumns=List("column ch_chunks.document #4 tsvector","column ch_search_chunks.document #6 tsvector")
   /** [[before]] with the unit's three differences and no other: the index is not there, the two columns are nullable. */

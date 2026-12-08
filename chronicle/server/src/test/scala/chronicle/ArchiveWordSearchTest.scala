@@ -68,9 +68,11 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
     def found(expression: String): Set[UUID] = rows(s,expression).map(_.head.id).toSet-filler
     def row(expression: String,session: UUID): ArchiveRow = rows(s,expression).find(_.head.id==session).getOrElse(fail(s"$expression does not select the session"))
   }
+  /** The stored form of the vectors of the store's configured space, by which a statement with a window is built. */
+  private def stored(s: PostgresStore): Option[StoredVector] = Some(PostgresAdapter.stored(s.db,s.config))
   private def statement(s: PostgresStore,expression: String): String = {
     val parsed=ArchiveExpression.parse(expression)
-    s.archiveIndex.statement("a",query(expression),parsed,vectors(parsed),None).text
+    s.archiveIndex.statement("a",query(expression),parsed,vectors(parsed),None,stored(s)).text
   }
   private def count(s: PostgresStore,sql: String,args: Sql.Param*): Int = s.db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)
   private def published(s: PostgresStore,owner: String,session: UUID): ContentView = { val view=s.postgres.session(owner,session).view; assert(view.generationId.nonEmpty); view }
@@ -269,7 +271,7 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
     }
     // The lists stay out of a page: a hybrid page has the columns of a semantic one.
     def columns(expression: String): List[String] = s.db.transaction { c =>
-      val parsed=ArchiveExpression.parse(expression); val sql=s.archiveIndex.statement("a",query(expression),parsed,vectors(parsed),None)
+      val parsed=ArchiveExpression.parse(expression); val sql=s.archiveIndex.statement("a",query(expression),parsed,vectors(parsed),None,stored(s))
       Sql.exec(c,"CREATE TEMP TABLE ch_test_page ON COMMIT DROP AS "+sql.text,sql.args*)
       Sql.rows(c,"SELECT attname FROM pg_attribute WHERE attrelid='pg_temp.ch_test_page'::regclass AND attnum>0 ORDER BY attnum")(_.getString(1))
     }
@@ -280,7 +282,7 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
     // An operand of one word, one with parts of its own (the guard's form), and both in one statement.
     for(expression <- List("needle","ArchiveIndex","needle OR ArchiveIndex"); mode <- List(generic,automatic)) {
       val parsed=ArchiveExpression.parse(expression)
-      val page=s.archiveIndex.statement("a",query(expression),parsed,vectors(parsed),None)
+      val page=s.archiveIndex.statement("a",query(expression),parsed,vectors(parsed),None,stored(s))
       val plan=s.db.transaction(c => preparedPlan(c,page,mode)).linesIterator.toList
       val conditional=plan.filter(line => conditions.exists(line.contains))
       // The pieces part and the metadata part compare with the query, in a condition that does not compute it.
@@ -301,11 +303,14 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
         SELECT md5('plan-chunk'||i)::uuid,?,?::jsonb||jsonb_build_object('id',md5('plan-chunk'||i)::uuid,'text','everyword '||(SELECT string_agg('w'||((i*31+j*17)%20000),' ') FROM generate_series(1,100) j)),''::tsvector,'[1,0,0]'::vector,i
         FROM generate_series(0,?) i""",generation,chunk,passages-1)
       Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=?",generation)
+      // The rows above have their vectors in them, as a space of the form piece keeps one: they are moved to where the
+      // configured space's form keeps a vector (SV.R5).
+      PostgresAdapter.settled(c,s.config)
       Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",generation,session)
     }
     assertEquals(count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ phraseto_tsquery('english','everyword')"),passages)
     val parsed=ArchiveExpression.parse("everyword")
-    val page=s.archiveIndex.statement("a",query("everyword"),parsed,vectors(parsed),None)
+    val page=s.archiveIndex.statement("a",query("everyword"),parsed,vectors(parsed),None,stored(s))
     s.db.transaction { c =>
       // The copy differs from the table in one thing: its column has the default statistics target.
       Sql.exec(c,"CREATE TEMP TABLE ch_test_words_copy ON COMMIT DROP AS SELECT * FROM ch_search_words")

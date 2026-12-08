@@ -28,7 +28,8 @@ object PassageStorage {
     * that an explicit rebuild retired, tag rows). */
   val rowsPerStatement = 10000
   /** The bound of a unit of a retirement of search rows, in which each chunk loses its search row and, in the same
-    * statement, its vector (`unserve`). A generation's unit (`retireStep` without payload) takes at most this many
+    * statement, its vector or, in a space of the form `text`, its reference (`unserve`). A generation's unit
+    * (`retireStep` without payload) takes at most this many
     * chunks. A range's unit (`retireRangeStep`) takes at most this many consecutive ordinals of its origin, which is as
     * many chunks while the origin's ordinals are unique. The writer keeps them so: a piece's ordinal is a counter that
     * goes up by one a piece, its chunk's id is the name-based UUID of its run and that ordinal (ProblemPassages.applied),
@@ -75,7 +76,13 @@ object PassageStorage {
     * holds its retirement's row by then, is in no cycle of row locks: not with a purge, not with the operator's script
     * chronicle/scripts/clear-unserved-vectors.sql, not with another unit. The chunks passed over are those of `todo`
     * that are not in `free`, the kept ones among them: they keep their search rows and their vectors. A chunk that has
-    * neither is not in `todo`, and is neither locked nor written. */
+    * neither is not in `todo`, and is neither locked nor written.
+    *
+    * All of this is said of a space of the form `piece`. Where it says a chunk's vector, a space of the form `text`
+    * has the chunk's reference to its owner's vector of its text: `todo` selects by it ([[holds]]), and the last
+    * clause deletes it, which leaves its key in the queue of the vectors to erase (`unserve(stored)` below;
+    * docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R16, SV.R18). The rule, the locks and what
+    * is passed over are the same in both forms. */
   private val unserve = """holding AS MATERIALIZED(SELECT m.lo,m.hi FROM ch_sources s JOIN ch_generations p ON p.id=s.published
         JOIN ch_lineage_segments m ON m.lineage=p.lineage AND m.kind='piece' AND m.since<=p.lineage_version AND (m.until IS NULL OR m.until>p.lineage_version)
       WHERE m.origin=?),
@@ -86,7 +93,39 @@ object PassageStorage {
     taken AS MATERIALIZED(SELECT s.id FROM ch_search_chunks s JOIN held h ON h.id=s.id FOR UPDATE OF s SKIP LOCKED),
     free AS MATERIALIZED(SELECT h.id FROM held h WHERE EXISTS(SELECT 1 FROM taken t WHERE t.id=h.id) OR NOT EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=h.id)),
     deleted AS(DELETE FROM ch_search_chunks s USING taken t WHERE s.id=t.id),
-    cleared AS(UPDATE ch_chunks ch SET embedding=NULL FROM free f WHERE ch.id=f.id AND ch.embedding IS NOT NULL)"""
+    """
+  /** The form of the space of the generation that a unit retires, read in the unit's transaction
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R16): the form of the generation's own space,
+    * whatever the configured one is, so that after a change of the embedding space a generation of the earlier space
+    * is retired as that space stores its vectors. A generation whose profile has no row of the registry is retired
+    * as one of the form `piece`: it has no table of references and so no reference.
+    *
+    * The read stands before the unit's statement, which is built from the form, and names ch_generations and the
+    * registry. Before it the unit asks, by a statement of its own, for the tables that its statement (`todo` and
+    * [[unserve]]) asks for before ch_generations, in that statement's order: ch_chunks, ch_search_chunks,
+    * ch_sources. So the unit asks for the tables that a start locks in the order in which the release before the
+    * forms asked for them, and holds ch_chunks when it reads the registry (that specification's section 17, A10; the
+    * rule is [[StoredVector]]'s). A start of another process locks ch_chunks exclusively before ch_generations and
+    * the registry's profiles, at every start: a unit that read the form first would hold those two while it waits
+    * for ch_chunks, and the start, which holds ch_chunks, would wait for the unit. */
+  private def form(c: Connection,generation: UUID): StoredVector = {
+    Sql.exec(c,"LOCK TABLE ch_chunks,ch_search_chunks,ch_sources IN ACCESS SHARE MODE")
+    StoredVector.ofGeneration(c,generation).getOrElse(StoredVector.Piece)
+  }
+  /** The test by which `todo` selects a chunk `ch` beside "it has a search row": it still has what a unit takes
+    * from a chunk that it frees. Of the form `piece` a vector in its row; of the form `text` a reference. */
+  private def holds(stored: StoredVector): String = stored match {
+    case StoredVector.Piece => "ch.embedding IS NOT NULL"
+    case text: StoredVector.Text => s"EXISTS(SELECT 1 FROM ${text.pieces} r WHERE r.chunk=ch.id)"
+  }
+  /** [[unserve]] with its last clause, what the unit takes from the chunks that it frees. Of the form `piece` their
+    * vectors are set to NULL, by the text of the release before the form `text`. Of the form `text` their
+    * references are deleted, each of which leaves its key in the queue through the reference table's trigger
+    * (SV.R18): at no commit has a chunk a search row and no reference. Nothing else of the unit differs. */
+  private def unserve(stored: StoredVector): String = unserve+(stored match {
+    case StoredVector.Piece => "cleared AS(UPDATE ch_chunks ch SET embedding=NULL FROM free f WHERE ch.id=f.id AND ch.embedding IS NOT NULL)"
+    case text: StoredVector.Text => s"cleared AS(DELETE FROM ${text.pieces} r USING free f WHERE r.chunk=f.id)"
+  })
   /** Segment rows of the latest version of a lineage (parameters: lineage, kind, major, ordinal) whose ranges end after
     * (major, ordinal): open (`until` NULL) and switched (`since` set). Read through ch_lineage_segments_open, so the switch
     * examines the rows its own ranges (which extend to the end) overlap, never the lineage's history (closed rows, the
@@ -334,21 +373,95 @@ object PassageStorage {
       rows.flatMap(_.spans).map(span => List(generation,span.passageId,span.ordinal,span.span.messageId,span.span.messagePosition,span.span.start,span.span.end)))
     batch(c,"INSERT INTO ch_context_spans VALUES(?,?,?,?,?,?) ON CONFLICT DO NOTHING",rows.flatMap(_.context).map((ordinal,span) => List(generation,ordinal,span.messageId,span.messagePosition,span.start,span.end)))
   }
+  /** The owner's lock of a space of the form `text`, taken in share mode for the caller's transaction
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R29): a publication's batch holds it from
+    * before it reads or writes a vector row or a reference of the space to its end, and the unit that erases an
+    * owner's unreferenced vectors takes it exclusively. So no vector row of the owner is deleted while a batch lasts,
+    * and a key that the batch found or inserted stays. The transaction must be READ COMMITTED, so that a statement
+    * after the lock sees what was committed before the lock was granted: a connection of another level is refused,
+    * `internal`, before the lock is asked for. */
+  private def shareOwnerLock(c: Connection,text: StoredVector.Text,owner: String): Unit = {
+    Check(c.getTransactionIsolation==Connection.TRANSACTION_READ_COMMITTED,"internal","a batch of a space of the form text is written in a read-committed transaction")
+    Sql.exec(c,"SELECT pg_advisory_xact_lock_shared(hashtextextended(?,0))",text.lock(owner)); ()
+  }
+  /** The vector rows and the references of a batch's pieces in a space of the form `text`, after the batch's chunks
+    * (SV.R6's statements 3 to 5, SV.R8), under the owner's lock ([[shareOwnerLock]]).
+    *
+    * A piece written again takes the reference of the parent's chunk that it is written from: its owner and its key,
+    * whatever the piece's own text hashes to. Where the parent's chunks have fewer references than the batch has
+    * such pieces, a parent's piece has lost its own reference, and the batch fails as a whole ([[unserved]]): that
+    * another piece, or a row not yet erased, keeps the same key present does not stand for it. The count is of the
+    * parents' references and not of the rows inserted, so a batch written again counts the same.
+    *
+    * For the pieces with a newly accepted vector: one statement inserts a vector row for each distinct key of theirs
+    * that the owner has none for, with the vector of the batch's first piece of that text, the keys in ascending
+    * order; then their references. So the first vector committed for an owner's text is that text's vector for that
+    * owner, and a later piece of it refers to that row whatever its own request returned. A batch that inserts a key
+    * which another batch of the same owner has inserted and not committed waits there for that batch's end, holding
+    * only smaller keys of its own, so no chain of such waits returns to its start; it then inserts nothing for the
+    * key. Batches of two owners have no key in common. Every statement is written to be run again.
+    *
+    * A vector is stored as the space converts one ([[StoredVector.Text.unit]]: its unit vector, by the conversion
+    * of a query's vector; SV.R4 as the specification's section 17 amends it, A14): the statement is given the text
+    * of that value, and casts it to the stored type. */
+  private def writeReferences(c: Connection,claim: Claim,text: StoredVector.Text,pieces: Seq[ProblemRows.Piece],parent: Option[PublicationParent]): Unit = {
+    def array(values: Iterable[String]): String = values.mkString("{",",","}")
+    val rewritten=pieces.collect { case ProblemRows.Piece(_,_,chunk,ProblemRows.Embedded.Rewritten(from,_),_) => chunk.id -> from }
+    if(rewritten.nonEmpty) {
+      val referred=Sql.one(c,s"""WITH written AS(SELECT * FROM unnest(?::uuid[],?::uuid[]) AS w(chunk,parent)),
+        found AS(SELECT w.chunk,r.owner,r.text_key FROM written w JOIN ${text.pieces} r ON r.chunk=w.parent),
+        inserted AS(INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT chunk,owner,text_key FROM found ON CONFLICT(chunk) DO NOTHING)
+        SELECT count(*) FROM found""",array(rewritten.map(_._1.toString)),array(rewritten.map(_._2.toString)))(_.getInt(1)).get
+      if(referred<rewritten.size) unserved(c,parent.getOrElse(throw DomainError("internal","a root publication writes no piece again")).generation,claim.sessionId,"reference")
+    }
+    val accepted=pieces.collect { case ProblemRows.Piece(_,_,chunk,ProblemRows.Embedded.Accepted(vector),_) => (chunk.id,StoredVector.key(chunk.text),vector) }
+    if(accepted.nonEmpty) {
+      val first=accepted.groupBy(_._2).toList.map((key,of) => key -> of.head._3).sortBy(_._1)
+      Sql.exec(c,s"""INSERT INTO ${text.vectors}(owner,text_key,embedding) SELECT ?,decode(k.key,'hex'),k.embedding::${text.parameter}
+        FROM unnest(?::text[],?::text[]) AS k(key,embedding) ORDER BY decode(k.key,'hex') ON CONFLICT(owner,text_key) DO NOTHING""",
+        claim.owner,array(first.map(_._1)),array(first.map((_,vector) => text.unit(vector).mkString("\"[",",","]\""))))
+      Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) SELECT p.chunk,?,decode(p.key,'hex') FROM unnest(?::uuid[],?::text[]) AS p(chunk,key) ON CONFLICT(chunk) DO NOTHING",
+        claim.owner,array(accepted.map(_._1.toString)),array(accepted.map(_._2)))
+    }
+  }
   /** P2 rows: chunks as the in-memory publication stored them (its JSON and vector text; the old `document` column
     * gets no value, which no search reads: word-search specification R24) and their pieces, the
     * generation tags of a root (the distinct tags of its chunks, as the in-memory publication stored them), and the tag
     * counts of the chunks this batch inserts (a resumed step writes rows again that an earlier batch committed with their
     * counts): a root's lineage tag counts (pieces per tag), an incremental publication's staged changes of its lineage's
     * counts (spec §5.6.2: + the tags of its pieces, - those of the parent's pieces they replace). A generation staged by a
-    * release before 028 (no lineage) has no counts. */
-  def writePieces(c: Connection,generation: UUID,pieces: Seq[ProblemRows.Piece],parent: Option[PublicationParent]): Unit = if(pieces.nonEmpty) {
+    * release before 028 (no lineage) has no counts.
+    *
+    * `stored` is the form of the space of the claim's profile, read in this transaction, and decides where a piece's
+    * vector goes (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R5, SV.R6, SV.R22). Of the form
+    * `piece`: into the chunk's row, by the statement of the release before the form `text`; every piece carries one.
+    * Of the form `text`: the batch first takes its owner's lock in share mode ([[shareOwnerLock]]); its chunks have
+    * no vector in their rows; and after them come the vector rows that the owner's texts lack and each piece's
+    * reference ([[writeReferences]]). The owner is the claim's, which is the owner of the claim's session. */
+  def writePieces(c: Connection,claim: Claim,generation: UUID,pieces: Seq[ProblemRows.Piece],parent: Option[PublicationParent],stored: StoredVector): Unit = if(pieces.nonEmpty) {
+    stored match {
+      case text: StoredVector.Text => shareOwnerLock(c,text,claim.owner)
+      case StoredVector.Piece => ()
+    }
     val ordinals=pieces.map(_.ordinal)
     val present=Sql.rows(c,"SELECT id FROM ch_chunks WHERE generation=? AND ordinal>=? AND ordinal<=?",generation,ordinals.min,ordinals.max)(_.getObject(1,classOf[UUID])).toSet
-    batch(c,"INSERT INTO ch_chunks(id,generation,value,embedding,ordinal) VALUES(?,?,?::jsonb,?::vector,?) ON CONFLICT DO NOTHING",pieces.map { piece =>
-      val chunk=piece.chunk
-      List(chunk.id,generation,Wire.encode(Chunk.codecJson,chunk).noSpaces,piece.vector.mkString("[",",","]"),piece.ordinal)
-    })
+    stored match {
+      case StoredVector.Piece =>
+        batch(c,"INSERT INTO ch_chunks(id,generation,value,embedding,ordinal) VALUES(?,?,?::jsonb,?::vector,?) ON CONFLICT DO NOTHING",pieces.map { piece =>
+          val chunk=piece.chunk
+          List(chunk.id,generation,Wire.encode(Chunk.codecJson,chunk).noSpaces,piece.vector.getOrElse(throw DomainError("internal","a piece of a space of the form piece without its vector")).mkString("[",",","]"),piece.ordinal)
+        })
+      case _: StoredVector.Text =>
+        batch(c,"INSERT INTO ch_chunks(id,generation,value,embedding,ordinal) VALUES(?,?,?::jsonb,NULL,?) ON CONFLICT DO NOTHING",pieces.map { piece =>
+          val chunk=piece.chunk
+          List(chunk.id,generation,Wire.encode(Chunk.codecJson,chunk).noSpaces,piece.ordinal)
+        })
+    }
     batch(c,"INSERT INTO ch_problem_pieces(generation,chunk_id,passage_ordinal,piece_ordinal) VALUES(?,?,?,?) ON CONFLICT DO NOTHING",pieces.map(piece => List(generation,piece.chunk.id,piece.passageOrdinal,piece.ordinal)))
+    stored match {
+      case text: StoredVector.Text => writeReferences(c,claim,text,pieces,parent)
+      case StoredVector.Piece => ()
+    }
     val inserted=pieces.filterNot(piece => present(piece.chunk.id))
     def counts(tags: Seq[List[String]]): Map[String,Long] = tags.flatMap(_.distinct).groupMapReduce(identity)(_ => 1L)(_+_)
     parent match {
@@ -368,27 +481,34 @@ object PassageStorage {
       case Some(_) => ()
     }
   }
-  /** The parent's pieces (its member chunks) with ordinals in [from, until), in ordinal order, with their passage ordinals,
-    * vectors and source positions (an epoch revision's message positions). A piece without a vector (`unserved`) ends
-    * the read. */
-  def members(c: Connection,parent: UUID,session: UUID,revision: Int,from: Long,until: Long): Vector[ProblemRows.Piece] = {
-    val query=membersQuery(latest(c,parent),session,revision,from,until)
+  /** The parent's pieces (its member chunks) with ordinals in [from, until), in ordinal order, with their passage ordinals
+    * and source positions (an epoch revision's message positions), each as a piece that an append writes again from
+    * that chunk (ProblemRows.Embedded.Rewritten). `stored` is the form of the parent's space, the space of the
+    * claim's profile. Of the form `piece` a piece comes with its chunk's vector, and one without a vector
+    * (`unserved`) ends the read. Of the form `text` no vector is read: the piece written again takes its parent's
+    * chunk's reference when it is written, and a missing one fails that batch ([[writeReferences]]). */
+  def members(c: Connection,parent: UUID,session: UUID,revision: Int,from: Long,until: Long,stored: StoredVector): Vector[ProblemRows.Piece] = {
+    val query=membersQuery(latest(c,parent),session,revision,from,until,stored)
     Sql.rows(c,query.sql,query.args*) { r =>
       val chunk=Wire.decode(Chunk.codecJson,Sql.json(r,"value"))
-      val vector=Option(r.getString(3)).getOrElse(unserved(c,parent,session)).stripPrefix("[").stripSuffix("]").split(',').toVector.map(_.toDouble)
+      val vector=stored match {
+        case StoredVector.Piece => Some(Option(r.getString(3)).getOrElse(unserved(c,parent,session,"vector")).stripPrefix("[").stripSuffix("]").split(',').toVector.map(_.toDouble))
+        case _: StoredVector.Text => None
+      }
       val span=chunk.spans match { case List(value) => value; case _ => throw DomainError("internal","a stored piece without its one source span") }
-      ProblemRows.Piece(r.getInt(4),r.getInt(1),chunk,vector,ProblemPassages.SourceSpan(span.messageId,r.getInt(5),span.start,span.end))
+      ProblemRows.Piece(r.getInt(4),r.getInt(1),chunk,ProblemRows.Embedded.Rewritten(chunk.id,vector),ProblemPassages.SourceSpan(span.messageId,r.getInt(5),span.start,span.end))
     }.toVector
   }
-  /** A piece that `members` selected has no vector (migration 039): a retirement took it with the piece's search row, so
-    * search no longer serves the piece. The source's published generation, read in the caller's transaction, tells
-    * which of two states that is. It is no longer the parent: the parent was replaced, and the attempt ends
-    * `stale-claim`, as when the parent is no longer its lineage's latest version (`latest`); the job's next attempt
-    * chooses its parent again. It is still the parent: a piece that search serves has lost its vector, which no
-    * statement of this release does, an internal fault. */
-  private def unserved(c: Connection,parent: UUID,session: UUID): Nothing = {
+  /** A piece that `members` selected has no vector (migration 039), or, in a space of the form `text`, a parent's
+    * piece that a batch writes again has no reference (`lost` names which): a retirement took it with the piece's
+    * search row, so search no longer serves the piece. The source's published generation, read in the caller's
+    * transaction, tells which of two states that is. It is no longer the parent: the parent was replaced, and the
+    * attempt ends `stale-claim`, as when the parent is no longer its lineage's latest version (`latest`); the job's
+    * next attempt chooses its parent again. It is still the parent: a piece that search serves has lost its vector or
+    * its reference, which no statement of this release does, an internal fault. */
+  private def unserved(c: Connection,parent: UUID,session: UUID,lost: String): Nothing = {
     val published=Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",session)(r => Option(r.getObject(1,classOf[UUID]))).flatten
-    throw (if(published.contains(parent)) DomainError("internal","a published piece has no vector") else DomainError("stale-claim","the parent is no longer its source's published generation"))
+    throw (if(published.contains(parent)) DomainError("internal",s"a published piece has no $lost") else DomainError("stale-claim","the parent is no longer its source's published generation"))
   }
   /** The summary and tags of the parent's pieces (its member chunks) at `ordinals`, in their order. */
   def carried(c: Connection,parent: UUID,ordinals: Vector[Long]): Vector[ProblemRows.Final] = if(ordinals.isEmpty) Vector.empty else {
@@ -409,14 +529,17 @@ object PassageStorage {
   private[chronicle] def replacedQuery(lineage: UUID,from: Long,until: Long): ReadSources.Query =
     ReadSources.Query(s"""WITH m AS MATERIALIZED $pieceRanges SELECT ch.ordinal,ch.value->'tags' FROM m JOIN ch_chunks ch ON ch.generation=m.origin
       AND ch.ordinal>=greatest(m.lo,?) AND ch.ordinal<least(m.hi,?) WHERE m.lo<?""",pieceRangeArgs(lineage,from,until)++List(from,until,until))
-  /** `members`' statement: the latest version of `lineage`. */
-  private[chronicle] def membersQuery(lineage: UUID,session: UUID,revision: Int,from: Long,until: Long): ReadSources.Query =
-    ReadSources.Query(s"""WITH m AS MATERIALIZED $pieceRanges SELECT ch.ordinal,ch.value,ch.embedding::text,pc.passage_ordinal,em.position FROM m
+  /** `members`' statement: the latest version of `lineage`. Of the form `piece` it reads each chunk's vector, by the
+    * text of the release before the form `text`; of the form `text` it reads none. */
+  private[chronicle] def membersQuery(lineage: UUID,session: UUID,revision: Int,from: Long,until: Long,stored: StoredVector): ReadSources.Query = {
+    val vector=stored match { case StoredVector.Piece => "ch.embedding::text"; case _: StoredVector.Text => "NULL::text" }
+    ReadSources.Query(s"""WITH m AS MATERIALIZED $pieceRanges SELECT ch.ordinal,ch.value,$vector,pc.passage_ordinal,em.position FROM m
       JOIN ch_chunks ch ON ch.generation=m.origin AND ch.ordinal>=greatest(m.lo,?) AND ch.ordinal<least(m.hi,?)
       JOIN ch_problem_pieces pc ON pc.generation=ch.generation AND pc.chunk_id=ch.id
       JOIN ch_revisions r ON r.session_id=? AND r.revision=?
       JOIN ch_epoch_messages em ON em.epoch=r.epoch AND em.message_id=ch.value->'spans'->0->>'messageId'
       WHERE m.lo<? ORDER BY ch.ordinal""",pieceRangeArgs(lineage,from,until)++List(from,until,session,revision,until))
+  }
   /** The switch's statement for the segment rows of `kind` of the latest version of `lineage` ending after `start`. */
   private[chronicle] def tailSegments(lineage: UUID,kind: GenerationRows.Kind,start: (Int,Long)): ReadSources.Query =
     ReadSources.Query(s"SELECT ctid::text,origin,lo_major,lo,hi_major,hi,staged_by FROM ch_lineage_segments WHERE $openSegments",List(lineage,kind.sql,start._1,start._2))
@@ -475,7 +598,8 @@ object PassageStorage {
   }
   /** One unit of a superseded range's retirement: the origin's pieces [lo, lo+vectorRowsPerStatement) inside the pending
     * range starting at `lo` (found through ch_chunks (generation, ordinal)) lose their search rows and their vectors
-    * (`unserve`); the range shrinks, or goes once empty. The unit is bounded by that interval of ordinals, not by a
+    * (`unserve`; in a space of the form `text`, their references); the range shrinks, or goes once empty. The unit is
+    * bounded by that interval of ordinals, not by a
     * number of rows: `vectorRowsPerStatement` says when the two are the same and what happens when they are not.
     * Returns where the call continues; None when the range is done (its row deleted), and when the unit passed a chunk
     * over: the range's row then stays as it was, neither shrunk nor deleted, for the next call. A range has no guard of
@@ -485,9 +609,10 @@ object PassageStorage {
     Sql.one(c,"SELECT piece_hi FROM ch_search_retirements WHERE origin=? AND piece_lo=? FOR UPDATE",origin,lo)(_.getInt(1)).fold(Step(Option.empty[Int],None)) { hi =>
       val until=math.min(hi.toLong,lo.toLong+vectorRowsPerStatement).toInt
       // The chunks of the unit that it passed over, and those of them that it kept for a staged or a published generation.
+      val stored=form(c,origin)
       val (passedOver,kept)=Sql.one(c,s"""WITH todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch WHERE ch.generation=? AND ch.ordinal>=? AND ch.ordinal<?
-          AND (ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))),
-        $unserve SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",origin,lo,until,origin,origin,origin)(r => (r.getLong(1),r.getLong(2))).get
+          AND (${holds(stored)} OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id))),
+        ${unserve(stored)} SELECT (SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",origin,lo,until,origin,origin,origin)(r => (r.getLong(1),r.getLong(2))).get
       if(passedOver>0) Step(None,Option.when(kept>0)(Kept(origin,Some((lo,hi)),kept)))
       else if(until<hi) { Sql.exec(c,"UPDATE ch_search_retirements SET piece_lo=? WHERE origin=? AND piece_lo=?",until,origin,lo); Step(Some(until),None) }
       else { Sql.exec(c,"DELETE FROM ch_search_retirements WHERE origin=? AND piece_lo=?",origin,lo); Step(None,None) }
@@ -498,8 +623,9 @@ object PassageStorage {
     case None => Sql.rows(c,"SELECT generation FROM ch_generation_retirements ORDER BY generation")(_.getObject(1,classOf[UUID]))
   }
   /** One unit of a retirement. Of a search-row retirement: the next `vectorRowsPerStatement` chunks of the generation
-    * after the cursor lose their search rows and their vectors (`unserve`); a chunk whose search row an earlier release's
-    * unit deleted loses its vector too. Of an explicit rebuild's retirement (`payload`): the next `rowsPerStatement` chunks
+    * after the cursor lose their search rows and their vectors (`unserve`; in a space of the form `text`, their
+    * references); a chunk whose search row an earlier release's unit deleted loses its vector too. Of an explicit
+    * rebuild's retirement (`payload`): the next `rowsPerStatement` chunks
     * are deleted themselves (their search rows and pieces with them); once no chunk is left, the passages' spans, the
     * passages, Context spans and tags, `rowsPerStatement` at a time. A cursor taken in a search-row retirement that a
     * rebuild has since made a payload retirement starts again from the first chunk (the chunks behind it still exist).
@@ -521,10 +647,13 @@ object PassageStorage {
         val (last,passedOver,kept)=if(!retired) (None,0L,0L)
           else if(payload) (Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $rowsPerStatement),
             deleted AS(DELETE FROM ch_chunks t USING batch b WHERE t.id=b.id) SELECT id FROM batch ORDER BY id DESC LIMIT 1""",generation,after)(_.getObject(1,classOf[UUID])),0L,0L)
-          else Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $vectorRowsPerStatement),
-            todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch JOIN batch b ON b.id=ch.id WHERE ch.embedding IS NOT NULL OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)),
-            $unserve SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),(SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",generation,after,generation,generation,generation)(r =>
+          else {
+            val stored=form(c,generation)
+            Sql.one(c,s"""WITH batch AS MATERIALIZED(SELECT id FROM ch_chunks WHERE generation=? AND id>? ORDER BY id LIMIT $vectorRowsPerStatement),
+            todo AS MATERIALIZED(SELECT ch.id,ch.ordinal FROM ch_chunks ch JOIN batch b ON b.id=ch.id WHERE ${holds(stored)} OR EXISTS(SELECT 1 FROM ch_search_chunks s WHERE s.id=ch.id)),
+            ${unserve(stored)} SELECT (SELECT id FROM batch ORDER BY id DESC LIMIT 1),(SELECT count(*) FROM todo)-(SELECT count(*) FROM free),(SELECT count(*) FROM kept)""",generation,after,generation,generation,generation)(r =>
             (Option(r.getObject(1,classOf[UUID])),r.getLong(2),r.getLong(3))).get
+          }
         def rest: Boolean = retired && payload && List("ch_problem_spans","ch_problem_passages","ch_context_spans","ch_generation_tags").exists(table =>
           Sql.exec(c,s"DELETE FROM $table WHERE ctid=ANY(ARRAY(SELECT ctid FROM $table WHERE generation=? LIMIT $rowsPerStatement))",generation)>0)
         if(passedOver>0) Step(None,Option.when(kept>0)(Kept(generation,None,kept)))

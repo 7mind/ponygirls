@@ -18,14 +18,21 @@ object CandidateSql {
     case RetrievalMode.Semantic => "1.0-distance"
     case RetrievalMode.Hybrid => s"(CASE WHEN lex>0 THEN 1.0/(${CandidatePolicy.reciprocalRankConstant}+lr) ELSE 0 END)+1.0/(${CandidatePolicy.reciprocalRankConstant}+vr)"
   }
-  /** Input candidates: id, entity key, document (tsvector), embedding (original vector) and the `tieBreak` columns, which
-    * order exactly equal scores (ascending, NULLs last; the last one unique). */
-  def rerankCtes(mode: RetrievalMode,entityColumn: String,tieBreak: List[String]=List("id")): String = {
+  /** The type of a stored vector, to which a statement casts the query's vector that it is given as a parameter:
+    * pgvector's `vector`, or its `halfvec` of a stated number of dimensions. A type's name, not an SQL fragment. */
+  private def vectorType(value: String): String = {
+    RetrievalChecks(value.matches("vector|halfvec\\([1-9][0-9]{0,3}\\)"),"config","invalid vector type")
+    value
+  }
+  /** Input candidates: id, entity key, document (tsvector), embedding (the stored vector, of the type `stored`) and the
+    * `tieBreak` columns, which order exactly equal scores (ascending, NULLs last; the last one unique). The distance
+    * is between a candidate's stored vector and the query's vector, the statement's parameter cast to `stored`. */
+  def rerankCtes(mode: RetrievalMode,entityColumn: String,stored: String,tieBreak: List[String]=List("id")): String = {
     val entity=column(entityColumn)
     RetrievalChecks(tieBreak.nonEmpty,"config","invalid ranking tie-break")
     val ties=tieBreak.map(column).mkString(",")
     val lexical="CASE WHEN document @@ websearch_to_tsquery('english',?) THEN ts_rank_cd(document,websearch_to_tsquery('english',?)) ELSE 0 END"
-    s"ranked AS(SELECT *,$lexical AS lex,embedding <=> ?::vector AS distance FROM candidates),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,$ties) AS lr,row_number() OVER(ORDER BY distance,$ties) AS vr FROM ranked),scored AS(SELECT *,${score(mode)} AS score FROM ranked2),sessions AS(SELECT DISTINCT ON($entity) * FROM scored ORDER BY $entity,score DESC,$ties)"
+    s"ranked AS(SELECT *,$lexical AS lex,embedding <=> ?::${vectorType(stored)} AS distance FROM candidates),ranked2 AS(SELECT *,row_number() OVER(ORDER BY lex DESC,$ties) AS lr,row_number() OVER(ORDER BY distance,$ties) AS vr FROM ranked),scored AS(SELECT *,${score(mode)} AS score FROM ranked2),sessions AS(SELECT DISTINCT ON($entity) * FROM scored ORDER BY $entity,score DESC,$ties)"
   }
   val configureStatements: List[String] = List(
     "SET LOCAL hnsw.iterative_scan = strict_order",

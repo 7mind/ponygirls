@@ -13,7 +13,9 @@ import ProblemPassages.{Decision,Part,Point}
   * indexed again.
   *
   * PostgreSQL only: it compares two ways of writing PostgreSQL's generation tables, table by table. */
-final class StreamedPublicationDifferentialTest extends munit.FunSuite {
+/** The case of a streamed publication against its oracle, on a store whose configured embedding space is registered in `form`
+  * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
+abstract class StreamedPublicationDifferentialCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=scala.concurrent.duration.DurationInt(3).minutes
   private def database(config: Config)(f: Database => Unit): Unit = {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
@@ -23,7 +25,8 @@ final class StreamedPublicationDifferentialTest extends munit.FunSuite {
       Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",config.profile)
       PostgresAdapter.unregistered(c,config)
     }
-    try f(db) finally db.close()
+    PostgresAdapter.formed(db,config,form)
+    try f(db) finally { try PostgresAdapter.unformed(db,config,form) finally db.close() }
   }
   /** About twelve windows: empty messages, one message of six windows, then several hundred short multibyte messages. */
   private def request(): IngestRequest = {
@@ -85,9 +88,25 @@ final class StreamedPublicationDifferentialTest extends munit.FunSuite {
     publication.validate(claim,config.embedding.dimensions,ProblemPassages.Source(claim.messages.reader(TestFetch.unadmitted)))
     publication
   }
+  /** A chunk's vector as text, in a statement over the chunks of the tables named `prefix` + the table, by the form of
+    * the configured space (SV.R5, SV.R26). Of the form `piece` the row's own. Of the form `text` a published chunk's
+    * row holds none: its vector is its owner's vector of its text, which its reference names, a 2-byte one. The
+    * oracle's rows (ProblemsPublication.persist) hold each piece's accepted 4-byte vector, and the fixture's embedder
+    * gives every piece another one, also where a text repeats: there the oracle's vector of a piece is that of the
+    * first piece of its text in the order of places, the first that the publication stored for the owner's text
+    * (SV.R6, SV.R9), shown as the store converts one (the specification's section 17, A14): its unit vector in
+    * 2-byte floats, here by PostgreSQL's arithmetic of the conversion over the oracle's 4-byte value
+    * (`l2_normalize`, then the cast), where the store converts the 8-byte value that was accepted. The two differ
+    * in a last place of a component where the scaled value lies at a rounding boundary: in none of this fixture's. */
+  private def vector(c: java.sql.Connection,prefix: String): String = form match {
+    case SpaceForm.Piece => "embedding::text"
+    case SpaceForm.Text =>
+      val text=StoredVector.of(c,EmbeddingSpaceDescriptor.from(Fixtures.config().embedding).id).collect { case text: StoredVector.Text => text }.getOrElse(fail("the configured space is not of the form text"))
+      if(prefix.isEmpty) s"(SELECT v.embedding::text FROM ${text.pieces} r JOIN ${text.vectors} v ON v.owner=r.owner AND v.text_key=r.text_key WHERE r.chunk=ch_chunks.id)" else s"(SELECT l2_normalize(first.embedding)::${text.parameter}::text FROM ${prefix}ch_chunks first WHERE first.generation=${prefix}ch_chunks.generation AND first.value->>'text'=${prefix}ch_chunks.value->>'text' ORDER BY first.ordinal LIMIT 1)"
+  }
   /** Every generation table's rows of `generation` as text, from tables named `prefix` + the table. */
   private def tables(c: java.sql.Connection,prefix: String,generation: UUID): Map[String,List[String]] = Map(
-    "chunks"->s"SELECT concat_ws('|',id,value::text,document::text,embedding::text,ordinal) FROM ${prefix}ch_chunks WHERE generation=? ORDER BY ordinal",
+    "chunks"->s"SELECT concat_ws('|',id,value::text,document::text,${vector(c,prefix)},ordinal) FROM ${prefix}ch_chunks WHERE generation=? ORDER BY ordinal",
     "passages"->s"SELECT concat_ws('|',id,ordinal,initial_summary,value::text,span_count) FROM ${prefix}ch_problem_passages WHERE generation=? ORDER BY ordinal",
     "spans"->s"SELECT concat_ws('|',passage_id,ordinal,message_id,message_position,start_byte,end_byte) FROM ${prefix}ch_problem_spans WHERE generation=? ORDER BY passage_id,ordinal",
     "context"->s"SELECT concat_ws('|',ordinal,message_id,message_position,start_byte,end_byte) FROM ${prefix}ch_context_spans WHERE generation=? ORDER BY ordinal",
@@ -134,8 +153,10 @@ final class StreamedPublicationDifferentialTest extends munit.FunSuite {
           val (streamed,expected)=(tables(c,"",staged._1),tables(c,"oracle_",oracleGeneration))
           expected.foreach((table,rows) => assertEquals(streamed(table),rows,table))
           // The search rows are the chunks' (today's INSERT…SELECT), and the generation row is what the release wrote.
+          // Of the form `text` a search row holds no vector (SV.R5): the chunks' vectors are compared above.
+          val held=form match { case SpaceForm.Piece => "ch.embedding::text"; case SpaceForm.Text => "NULL::text" }
           assertEquals(Sql.rows(c,"SELECT concat_ws('|',id,session_id,revision,profile,document::text,embedding::text,ordinal) FROM ch_search_chunks WHERE generation=? ORDER BY id",staged._1)(_.getString(1)),
-            Sql.rows(c,"SELECT concat_ws('|',ch.id,?::uuid,1,?,ch.document::text,ch.embedding::text,ch.ordinal) FROM oracle_ch_chunks ch WHERE generation=? ORDER BY ch.id",receipt.sessionId,claim.profile,oracleGeneration)(_.getString(1)))
+            Sql.rows(c,s"SELECT concat_ws('|',ch.id,?::uuid,1,?,ch.document::text,$held,ch.ordinal) FROM oracle_ch_chunks ch WHERE generation=? ORDER BY ch.id",receipt.sessionId,claim.profile,oracleGeneration)(_.getString(1)))
           // A root's lineage tags count its pieces per tag, each once although the resumed step wrote its rows again.
           assertEquals(Sql.rows(c,"SELECT tag||':'||pieces FROM ch_lineage_tags WHERE lineage=? ORDER BY tag",staged._1)(_.getString(1)),
             Sql.rows(c,"SELECT tag||':'||count(*) FROM oracle_ch_chunks ch CROSS JOIN LATERAL(SELECT DISTINCT jsonb_array_elements_text(ch.value->'tags') AS tag) tags WHERE generation=? GROUP BY tag ORDER BY tag",oracleGeneration)(_.getString(1)))
@@ -146,3 +167,5 @@ final class StreamedPublicationDifferentialTest extends munit.FunSuite {
     }
   }
 }
+class StreamedPublicationDifferentialTest extends StreamedPublicationDifferentialCases(SpaceForm.Text)
+class StreamedPublicationDifferentialPieceTest extends StreamedPublicationDifferentialCases(SpaceForm.Piece)
