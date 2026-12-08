@@ -964,7 +964,7 @@
           chronicle-backend = self.packages.${system}.chronicle.backendValidation;
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
-            chronicle-backend-full chronicle-clickhouse-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
+            chronicle-backend-full chronicle-clickhouse-jvm chronicle-mongodb-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
             blabber-clickhouse-jvm manure-clickhouse-jvm shared-jvm
             clickhouse-runtime-jvm mongodb-runtime-jvm
             service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
@@ -1128,8 +1128,9 @@
                 # Chronicle's ClickHouse storage, which no configuration selects yet, and the engine it is built on
                 # (shared/clickhouse-runtime).
                 chronicle-clickhouse-jvm clickhouse-runtime-jvm
-                # The runtime that Chronicle's MongoDB storage is built on (shared/mongodb-runtime).
-                mongodb-runtime-jvm;
+                # Chronicle's MongoDB storage, which no configuration selects, and the runtime it is built on
+                # (shared/mongodb-runtime).
+                chronicle-mongodb-jvm mongodb-runtime-jvm;
               inherit (packages) chronicle-cli;
             };
             haystack = {
