@@ -1,6 +1,6 @@
 package ponygirls.mongodb
 
-import com.mongodb.client.model.{Filters, Indexes, Updates}
+import com.mongodb.client.model.{Collation, CollationStrength, Filters, Indexes, Updates}
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import org.bson.BsonDocument
 import ponygirls.runtime.{AdmissionConfig, RuntimeFailure}
@@ -247,6 +247,27 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(kind(store.write { unit => unit.in("t").insert(row("b", 2)); unit.in("t").insert(row("c", 1)) }), Some(MongoFailure.Kind.Fault))
     assertEquals(ns(db.rows("t")), Vector("a" -> 1))
     assertEquals(kind(store.direct.ensure("t", List(Index("t_n", Indexes.ascending("n"), unique = false)))), Some(MongoFailure.Kind.Fault))
+  }
+
+  database.test("a collection that was made with a collation of its own is refused store-layout where it is ensured, and no index of it is made: the keys of a store compare as their bytes; a collection that a store made costs no listing") { db =>
+    val store = db.store()
+    def listings(work: => Any): Long = { val before = db.ran("listCollections"); work; db.ran("listCollections") - before }
+    db.create("t", Collation.builder().locale("en").collationStrength(CollationStrength.SECONDARY).build())
+    assertEquals(listings {
+      val refused = intercept[MongoFailure](store.direct.ensure("t", List(Index("t_n", Indexes.ascending("n"), unique = false))))
+      assertEquals((refused.kind, refused.origin.map(_.getMessage)), (MongoFailure.Kind.Layout, Some("the collection t was made with a collation of its own")))
+    }, 1L)
+    assertEquals(kind(store.direct.ensure("t", Nil)), Some(MongoFailure.Kind.Layout))
+    assertEquals(db.indexes("t"), Set("_id_"))
+    // A collection that is not there, one that a store made and one that was made with the simple collation are a
+    // store's, and the server is asked for the options of none of them.
+    db.create("s", Collation.builder().locale("simple").build())
+    assertEquals(listings {
+      store.direct.ensure("u", List(Index("u_n", Indexes.ascending("n"), unique = false)))
+      store.direct.ensure("u", List(Index("u_n", Indexes.ascending("n"), unique = false)))
+      store.direct.ensure("s", List(Index("s_n", Indexes.ascending("n"), unique = false)))
+    }, 0L)
+    assertEquals((db.indexes("u"), db.indexes("s")), (Set("_id_", "u_n"), Set("_id_", "s_n")))
   }
 
   database.test("the writes of a unit: put, update, upsert, the updated document, delete") { db =>

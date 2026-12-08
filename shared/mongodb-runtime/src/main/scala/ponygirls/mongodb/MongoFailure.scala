@@ -30,8 +30,9 @@ object MongoFailure {
       * privilege, a duplicate of a unique key that the unit's adapter did not look for), or the driver failed
       * otherwise. Nothing of the unit exists. */
     case Fault extends Kind("store-fault")
-    /** The database is not laid out as a store: no call of [[Direct.prepare]] has ended on it, or its layout is not
-      * one this release reads. Waiting does not change it. */
+    /** The database is not laid out as a store: no call of [[Direct.prepare]] has ended on it, its layout is not one
+      * this release reads, or a collection that a store is to have exists with a collation of its own
+      * ([[Direct.ensure]]). Waiting does not change it. */
     case Layout extends Kind("store-layout")
     /** A stored document is not what its adapter writes: a field is missing or of another type. Never read as a
       * default. */

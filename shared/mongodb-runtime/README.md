@@ -19,8 +19,9 @@ was measured.
     returned, or not at all, and are durable when the call returns (acknowledged by a majority, from the journal).
     Writing units of one process run one at a time, in the order they arrive.
   - `direct`: calls outside any unit, for the layout alone. `prepare()` lays a database out as a store (its head,
-    where it has none) and `ensure(collection, indexes)` makes collections and indexes where they are missing. No
-    other document is written outside a unit.
+    where it has none) and `ensure(collection, indexes)` makes collections and indexes where they are missing, and
+    refuses a collection that exists with a collation of its own: a store's keys compare as their bytes. No other
+    document is written outside a unit.
 - `ReadUnit`, `WriteUnit`: `in(collection)` gives the collection as the unit sees it (`Reads`: `get`, `all`, `first`,
   `foreach`, `count`, `aggregate`; `Writes` adds `insert`, `insertAll`, `put`, `update`, `updateAll`, `upsert`,
   `updated`, `delete`, `deleteAll`); `now` is the server's clock, read once a unit; `head` counts the writing units
@@ -78,8 +79,9 @@ the server ends the transaction.
 cache takes is `unit-too-large`; a statement the server ended at its time bound, and a unit older than
 `MongoLimits.unit`, is `unit-too-long`; another writer is `conflict-with-writer`; a commit whose outcome the server
 did not tell within `MongoLimits.commit` is `outcome-unknown`; a deployment that is away is `store-unavailable`
-(`MongoFailure`); a database that no `prepare` laid out is `store-layout`; the queue's refusals are the runtime's
-(`admission-full`, `admission-timeout`, `runtime-closed`).
+(`MongoFailure`); a database that no `prepare` laid out is `store-layout`, and so is a collection that `ensure` finds
+with a collation of its own; the queue's refusals are the runtime's (`admission-full`, `admission-timeout`,
+`runtime-closed`).
 
 ## What a unit can hold
 
@@ -131,6 +133,12 @@ experiments 05 and 07 to 11):
   session closed before it was settled, a reading unit that opened next was given it, and the writing unit after that
   ended the reading unit's transaction (`NoSuchTransaction`, code 251). `MongoStoreSuite` holds that a unit which is
   open while a failed unit is settled goes on;
+- `create` of a collection that exists answers `ok` where the collection has the options asked for (none: a
+  collection that a store made, one that an insert made, one made with the simple collation) and `NamespaceExists`
+  (code 48) where it has others (a collation, a validator) or is a view. So `ensure` asks for a collection's options
+  only after that answer, and a start on a database that a store laid out asks for none (`MongoStoreSuite`, by the
+  server's count of its `listCollections`). In a collection made with the collation `{locale: "en", strength: 2}` the
+  key `A` finds the document `a`, and an insert of `A` is refused as a duplicate of it;
 - the plain server does not start in the Nix build sandbox, which has no `/sys`: its allocator aborts
   (`nix/tests/sandboxed-mongod.nix` gives it the one file it reads).
 

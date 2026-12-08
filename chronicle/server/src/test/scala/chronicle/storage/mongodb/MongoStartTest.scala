@@ -2,6 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.*
 import chronicle.api.Scope
+import com.mongodb.client.model.{Collation, CollationStrength}
 import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
@@ -131,6 +132,15 @@ final class MongoStartTest extends munit.FunSuite {
     put(storage, "ch_layout", layout(Doc.int(Layout.Number)))
     val failure = intercept[StorageFailure](storage.start(base, _ => ()))
     assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("stored-row")))
+  }}
+
+  test("a start on a database in which a collection of the catalogue exists with a collation of its own fails as the store fails, with the code of a database that is not laid out, and writes nothing: under such a collation two users' ids that differ are one key") { MongoFixture { fixture =>
+    val storage = fixture.storage(config)
+    fixture.db.create("ch_users", Collation.builder().locale("en").collationStrength(CollationStrength.SECONDARY).build())
+    val failure = intercept[StorageFailure](storage.start(base, line => fail(s"a refused start reported $line")))
+    assertEquals((failure.failureClass, failure.state, failure.origin.getCause.getMessage), (StorageFailureClass.Fault, Some("store-layout"), "the collection ch_users was made with a collation of its own"))
+    assertEquals((state(fixture), head(storage), fixture.indexes("ch_users")), (Map.empty[(String, String), BsonDocument], 0L, Set.empty[(String, BsonDocument, Boolean)]))
+    assertEquals(intercept[StorageFailure](storage.start(base, _ => ())).state, Some("store-layout"), "made again")
   }}
 
   test("a refused start writes nothing: a declaration whose users or whose tokens cannot be read, a registered profile or space described otherwise, a login another user holds; the next start does all of it") { MongoFixture { fixture =>

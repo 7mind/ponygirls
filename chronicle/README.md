@@ -1476,7 +1476,10 @@ has a part of its own below):
   entries for a user that differs, the counter where a user changed, a document for each profile and space it
   registers, three where it lays the store out, and what the jobs' step writes; beyond the unit's bounds it is
   refused `UnitTooLarge` before it writes, and the start fails so until its unit fits. Production's bounds admit a
-  first start of some 12 000 declared users.
+  first start of some 12 000 declared users. **A collection that exists with a collation of its own** is refused
+  where the start makes the catalogue's collections, a `StorageFailure` of the class `Fault` (state `store-layout`),
+  and the unit does not run: the keys of this storage compare as their bytes, and under another collation two ids
+  that differ can be one key (the runtime's `Direct.ensure`).
 - Where the account plane would attach: who may read a source is one function (`Users.readable`: a reader its own
   sessions while it is an enabled user), every owner's indexing is one value (`StorageUnits.ownersIndexing`, an
   `Indexing`: the configuration's default, in epoch 0), and a source's removal is one flag of its document

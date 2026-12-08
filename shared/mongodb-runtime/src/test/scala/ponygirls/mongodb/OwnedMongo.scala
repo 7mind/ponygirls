@@ -1,6 +1,7 @@
 package ponygirls.mongodb
 
 import com.mongodb.client.{MongoClient, MongoClients}
+import com.mongodb.client.model.{Collation, CreateCollectionOptions}
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import org.bson.BsonDocument
@@ -46,6 +47,14 @@ final class TestDatabase(val server: OwnedMongo) extends AutoCloseable {
     admin.getDatabase(name).getCollection(collection, classOf[BsonDocument]).find().sort(new BsonDocument("_id", new org.bson.BsonInt32(1))).forEach(row => { found += row; () })
     found.result()
   }
+  /** The names of the indexes of a collection as the server holds them now, the one of `_id` among them. */
+  def indexes(collection: String): Set[String] = {
+    val found = Set.newBuilder[String]
+    admin.getDatabase(name).getCollection(collection, classOf[BsonDocument]).listIndexes(classOf[BsonDocument]).forEach(index => { found += index.getString("name").getValue; () })
+    found.result()
+  }
+  /** Makes `collection` outside any store, by the fixture's own client, with the collation `collation`. */
+  def create(collection: String, collation: Collation): Unit = admin.getDatabase(name).createCollection(collection, new CreateCollectionOptions().collation(collation))
   /** How often the owned server has run the command `command` since it started, whoever sent it. The server is the
     * suite's own, and its suites run one at a time: what a test adds to the count is what its stores sent. */
   def ran(command: String): Long = admin.getDatabase("admin").runCommand(new BsonDocument("serverStatus", new org.bson.BsonInt32(1)), classOf[BsonDocument])
