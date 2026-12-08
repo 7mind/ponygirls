@@ -26,7 +26,8 @@ import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { BackendSlot, type BackendRegistry } from "./backends.ts";
 import { parseParentModel, parseProviderRequestAuth, type ParentModels } from "./parent-models.ts";
 import { GateController, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
-import type { ChildContextContributor, ChildContextEvidence, WorkspaceReadResult } from "../../child-context/contract.ts";
+import type { ChildContextContributor, ChildContextEvidence, WorkspaceFileGroup, WorkspaceReadResult } from "../../child-context/contract.ts";
+import { checkoutDirectories, directoryChain } from "../../child-context/filesystem.ts";
 import { ChildContextReceipts, parseContextStart, planChildContext } from "./child-context.ts";
 import { EMPTY_INSTRUCTIONS, instructionHash, parseSelection } from "./instructions.ts";
 import { ISOLATION_LEVELS } from "./types.ts";
@@ -43,6 +44,7 @@ import type {
   AgentId,
   AgentRecord,
   GrantSet,
+  ContextFile,
   InstructionSet,
   Isolation,
   JournalEventView,
@@ -606,8 +608,7 @@ export class Supervisor implements GateHost {
   private gate!: GateController;
   private externalDispatcher!: GoverningToolDispatcher;
   private chain: Promise<void> = Promise.resolve();
-  private readonly pendingSpawns = new Set<{ caller: CallerId; workspace: PendingWorkspace; cancel(): Promise<void> }>();
-  private readonly spawnCommands = new Map<string, { digest: string; result: Promise<SpawnResult> }>();
+  private readonly pendingSpawns = new Map<string, { caller: CallerId; digest: string; workspace: PendingWorkspace; cancel(): Promise<void>; replay(): Promise<SpawnResult> }>();
   private cumulativeUsage: UsageTotals = { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, reasoningTokens: null, cost: 0, unknown: false };
   // Definite-assignment: the constructor assigns these exactly once through
   // constructOwned (post-lease construction); `!` carries that invariant.
@@ -1439,22 +1440,17 @@ export class Supervisor implements GateHost {
   // -- serialized controller transitions ------------------------------------
 
   async serialized<T>(fn: () => Promise<T> | T): Promise<T> {
-    const slot = this.queueTransition();
-    await slot.previous;
-    try { return await fn(); } finally { slot.release(); }
-  }
-
-  private queueTransition(): { previous: Promise<void>; release: () => void } {
-    const previous = this.chain;
-    const next = Promise.withResolvers<void>();
-    this.chain = next.promise;
-    return { previous, release: next.resolve };
-  }
-
-  private async spawnTransition(prepare: () => Promise<{ result: SpawnResult | Promise<SpawnResult> }>): Promise<SpawnResult> {
-    const slot = this.queueTransition();
-    await slot.previous;
-    try { return (await prepare()).result; } finally { slot.release(); }
+    const prev = this.chain;
+    let release!: () => void;
+    this.chain = new Promise<void>((r) => {
+      release = r;
+    });
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
   }
 
   /** Run a controller transition from a callback; failures are journaled, never unhandled. */
@@ -1640,7 +1636,7 @@ export class Supervisor implements GateHost {
   // -- spawn -----------------------------------------------------------------
 
   private async cancelPendingSpawns(caller?: CallerId): Promise<void> {
-    const pending = [...this.pendingSpawns].filter(p => caller === undefined || p.caller === caller);
+    const pending = [...this.pendingSpawns.values()].filter(p => caller === undefined || p.caller === caller);
     const cancelled = await Promise.allSettled(pending.map(p => p.cancel()));
     for (const outcome of cancelled) if (outcome.status === "rejected") throw outcome.reason;
   }
@@ -1656,18 +1652,16 @@ export class Supervisor implements GateHost {
   }
 
   async spawn(caller: CallerId, params: SpawnParams, requestId: string, signal?: AbortSignal): Promise<SpawnResult> {
-    const digest = payloadDigest({ caller, params });
-    const committed = this.replaySpawn(requestId, digest);
-    if (committed) return committed;
-    const inFlight = this.spawnCommands.get(requestId);
-    if (inFlight) {
-      if (digest !== inFlight.digest) throw err("DUPLICATE_REQUEST", `conflicting reuse of requestId ${requestId}`);
-      return inFlight.result;
-    }
     const ownerRun = this.agents.get(caller)?.activeRun;
-    const result = this.spawnTransition(async () => {
+    const { result } = await this.serialized(async () => {
+      const digest = payloadDigest({ caller, params });
       const committed = this.replaySpawn(requestId, digest);
       if (committed) return { result: committed };
+      const reservation = this.pendingSpawns.get(requestId);
+      if (reservation) {
+        if (digest !== reservation.digest) throw err("DUPLICATE_REQUEST", `conflicting reuse of requestId ${requestId}`);
+        return { result: reservation.replay() };
+      }
       // Admission hold: no new agents while held (billing uncommitted,
       // retained faults, or suspend/dispose) — before capacity or records.
       const spawnHold = this.admissionHoldError();
@@ -1883,7 +1877,6 @@ export class Supervisor implements GateHost {
           this.agents.set(agentId, rt);
           if (parentRt) parentRt.record.activeDescendants++;
           this.store.recordCommand(requestId, spawnedRecord);
-          clear();
           record.lastEventSeq = spawnedRecord.seq;
           if (gateSpec) {
             // Every panel identity exists before the main agent is dispatched.
@@ -1907,7 +1900,7 @@ export class Supervisor implements GateHost {
           try { return { result: await publishSpawn({ files: [] }) }; } finally { release(); }
         }
         preparation.validate();
-        const root = preparation.workspace.ancestorNames.length ? allocation.git?.workTree ?? prepared?.path ?? checkout?.workTree ?? this.workspace.describeCheckout(allocation.workdir)?.workTree ?? allocation.workdir : allocation.workdir;
+        const root = allocation.git?.workTree ?? prepared?.path ?? checkout?.workTree ?? this.workspace.describeCheckout(allocation.workdir)?.workTree ?? allocation.workdir;
         const sandbox = this.sandboxOf({ grants: granted.grants, allocation }, allocation.readRoots);
         const controller = new AbortController();
         const lifetime = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
@@ -1915,16 +1908,20 @@ export class Supervisor implements GateHost {
         this.store.append("workspace.staged", { agentId, workspace });
         staged = workspace;
         const checkWorkspace = publicationCheck(workspace, allocation.workdir, agentId);
-        const lookup = this.broker.readWorkspace({ ...allocation, agentId, sandbox }, { kind: "checkout", root }, preparation.workspace, lifetime);
-        const pending = { caller, workspace, cancel: async () => { controller.abort(); await lookup.catch(() => {}); release(); } };
+        const workspaceRead = preparation.workspace;
+        const lookup = (async () => {
+          const groups = workspaceRead(checkoutDirectories(root, allocation.workdir));
+          preparation.validate();
+          return this.broker.readWorkspace({ ...allocation, agentId, sandbox }, { kind: "checkout", root }, groups, lifetime);
+        })();
+        const cancel = async () => { controller.abort(); await lookup.catch(() => {}); release(); };
         const epoch = this.epoch, generation = parentRt?.record.executionGeneration, revision = this.policy.revision;
-        this.pendingSpawns.add(pending);
         const finish = (read: WorkspaceReadResult) => this.serialized(async () => {
           try {
             lifetime.throwIfAborted();
             const hold = this.admissionHoldError();
             if (hold) throw hold;
-            if (released || !this.pendingSpawns.has(pending) || epoch !== this.epoch || revision !== this.policy.revision || this.store.loadCommand(requestId)) throw err("CONFLICT", "spawn reservation superseded during workspace preparation");
+            if (released || epoch !== this.epoch || revision !== this.policy.revision || this.store.loadCommand(requestId)) throw err("CONFLICT", "spawn reservation superseded during workspace preparation");
             if (parentRt && (parentRt.record.executionGeneration !== generation || parentRt.activeRun !== ownerRun || ownerRun?.interruptRequested || parentRt.record.desiredLifecycle !== "open" || parentRt.record.grants !== ownerGrants)) throw err("STALE_GENERATION", "spawn owner no longer admitted");
             if (parentRt && this.isPhaseLocked(parentRt) && params.profile === "writer") throw err("CONFLICT", "owner workspace is locked for review");
             const external = new Set(this.governingExternalConcrete());
@@ -1932,15 +1929,19 @@ export class Supervisor implements GateHost {
             this.assertLatestModel(model);
             checkWorkspace();
             this.assertReusableDirectories(reused);
-            return await publishSpawn(read);
-          } finally { this.pendingSpawns.delete(pending); release(); }
+            try { return await publishSpawn(read); }
+            catch (error) {
+              const committed = this.replaySpawn(requestId, digest);
+              if (!committed) throw error;
+              return { committed, error };
+            }
+          } finally { this.pendingSpawns.delete(requestId); release(); }
         });
-        return { result: lookup.then(files => finish({ files }), error => finish({ error })) };
+        const completion = lookup.then(files => finish({ files }), error => finish({ error }));
+        this.pendingSpawns.set(requestId, { caller, digest, workspace, cancel, replay: () => completion.then(outcome => "error" in outcome ? outcome.committed : outcome) });
+        return { result: completion.then(outcome => { if ("error" in outcome) throw outcome.error; return outcome; }) };
       } catch (error) { release(); throw error; }
     });
-    const clear = () => { if (this.spawnCommands.get(requestId)?.result === result) this.spawnCommands.delete(requestId); };
-    void result.then(clear, clear);
-    this.spawnCommands.set(requestId, { digest, result });
     return result;
   }
 
@@ -1969,17 +1970,17 @@ export class Supervisor implements GateHost {
   childContextEvidence(contributorId: string): ChildContextEvidence[] {
     const rows: ChildContextEvidence[] = [];
     for (const { record, context } of this.agents.values()) {
-      if (this.gate.isReviewer(record.id)) continue;
-      const sources = [...this.historySources.values()].filter(s => s.agentId === record.id && s.kind === "agent");
+      const sources = [...this.historySources.values()].filter(s => s.agentId === record.id);
       const owned = record.childContext?.contributorId === contributorId;
-      rows.push({ agentId: record.id, parentId: record.parentId, label: basename(record.path), state: record.desiredLifecycle === "closed" ? "closed" : record.observed,
+      rows.push({ agentId: record.id, parentId: record.parentId, path: record.path, kind: this.gate.isReviewer(record.id) ? "reviewer" : "ordinary",
+        desiredLifecycle: record.desiredLifecycle, observed: record.observed,
         startupPaths: record.instructions.contextFiles.map(f => f.path), expectedHash: record.instructionHash, installedHashes: sources.map(s => s.installedInstructionHash ?? null),
         acceptedKeys: owned ? context.accepted.map(f => f.key) : [], pendingOffers: owned ? context.pendingCount : 0, storageFailed: this.storageFailure !== null });
     }
     return rows;
   }
 
-  private async nativeTool(rt: AgentRuntime, caller: BrokerCaller, tool: string, args: Record<string, unknown>, authenticated: boolean): Promise<Awaited<ReturnType<ToolBroker["execute"]>> & { contextRevision?: number }> {
+  private async nativeTool(rt: AgentRuntime, caller: BrokerCaller, tool: string, args: Record<string, unknown>, toolCallId: string, authenticated: boolean): Promise<Awaited<ReturnType<ToolBroker["execute"]>> & { contextRevision?: number }> {
     const request = { tool, args };
     const source = this.opts.childContext;
     const contributor = authenticated && tool !== SHELL_TOOL && rt.record.childContext ? source?.() : undefined;
@@ -1987,33 +1988,58 @@ export class Supervisor implements GateHost {
     if (!contributor?.onAccess || !run || !worker) return this.broker.execute(caller, request);
     const current = () => source?.() === contributor && !this.disposed && !this.suspended && rt.activeRun === run && rt.worker === worker && !run.interruptRequested &&
       rt.record.desiredLifecycle === "open" && revision === this.policy.revision && caller.grants === rt.record.grants;
+    const fault = (stage: string, error: unknown) => this.publish("recovery.event", { phase: "controller_error", agentId: rt.record.id, taskRunId: run.taskRunId,
+      error: `Child context ${contributor.id} (${tool}, ${stage}): ${error instanceof Error ? error.message : typeof error === "string" ? error : "Unknown contributor fault"}`.slice(0, 500) });
+    const callback = <T>(stage: string, call: () => T): T | undefined => {
+      try { return call(); } catch (error) { fault(stage, error); return undefined; }
+    };
     const observed = () => {
       if (!current()) return undefined;
       const view = rt.context.access(contributor, tool, caller.workdir, run.taskRunId, run.generation);
-      return view && contributor.observes?.(view) === true && current() ? view : undefined;
+      return view && callback("observes", () => !contributor.observes || contributor.observes(view) === true) && current() ? view : undefined;
     };
     const track = observed() !== undefined;
     const result = await this.broker.execute(caller, request, track);
-    if (!track || !result.accessDirectory || result.exitCode !== 0 || result.timedOut) return result;
+    const directory = result.accessDirectory;
+    if (!track || !directory || result.exitCode !== 0 || result.timedOut) return result;
     const view = observed();
     if (!view) return result;
-    const plan = contributor.onAccess(view, result.accessDirectory.path);
+    const plan = callback("onAccess", () => contributor.onAccess!(view, { ...directory }));
     if (!plan || !observed()) return result;
-    try {
-      const files = await this.broker.readWorkspace(caller, { kind: "access", directory: result.accessDirectory }, { ancestorNames: plan.ancestorNames, knownPaths: plan.knownPaths, relativeFiles: [] });
-      const latest = observed();
-      if (!latest) return result;
-      const offer = plan.finish(files, latest);
-      if (!offer || !observed()) return result;
-      const contextRevision = rt.context.offer(this.store, run.taskRunId, run.generation, offer.fragments, offer.prefix, TOOL_RESULT_MAX);
-      return { ...result, contextRevision, stdout: offer.prefix + result.stdout };
-    } catch (error) {
-      if (this.storageFailure) throw error;
+    const failure = (stage: string, error: unknown) => {
+      fault(stage, error);
       if (!observed()) return result;
-      const prefix = plan.failure();
-      if (typeof prefix !== "string" || prefix.length > TOOL_RESULT_MAX) throw err("INVALID", "Child context diagnostic exceeds the tool reply limit");
-      return current() ? { ...result, stdout: prefix + result.stdout } : result;
+      const prefix = callback("failure", () => {
+        if (!plan.failure) return;
+        const text = plan.failure();
+        if (typeof text !== "string" || text.length > TOOL_RESULT_MAX) throw err("INVALID", "Child context diagnostic exceeds the tool reply limit");
+        return text;
+      });
+      return prefix && observed() ? { ...result, stdout: prefix + result.stdout } : result;
+    };
+    let files: ContextFile[] = [], groups: readonly WorkspaceFileGroup[] = [];
+    try {
+      if (plan.workspace) {
+        groups = plan.workspace(directoryChain(directory.cwd, directory.path));
+        if (!Array.isArray(groups)) throw err("INVALID", "Invalid workspace read groups");
+      }
+    } catch (error) { return failure("workspace", error); }
+    if (groups.length) {
+      if (!observed()) return result;
+      try { files = await this.broker.readWorkspace(caller, { kind: "access", directory, cwd: directory.cwd }, groups); }
+      catch (error) { return current() ? failure("workspace", error) : result; }
     }
+    const latest = observed();
+    if (!latest) return result;
+    let commit: (store: RunStore) => number, prefix: string;
+    try {
+      const offer = plan.finish(files, latest);
+      if (!offer || !current()) return result;
+      prefix = offer.prefix;
+      commit = rt.context.prepareOffer(run.taskRunId, run.generation, toolCallId, offer.fragments, prefix, TOOL_RESULT_MAX);
+    } catch (error) { return failure("finish", error); }
+    if (!observed()) return result;
+    return { ...result, contextRevision: commit(this.store), stdout: prefix + result.stdout };
   }
 
   private selectSourceRepository(path: string, ownerWorkdir: string): CheckoutInfo {
@@ -2063,7 +2089,7 @@ export class Supervisor implements GateHost {
     for (const path of reused) {
       const resolved = realDirectory(path);
       if (resolved === null) continue;
-      for (const { workspace } of this.pendingSpawns) {
+      for (const { workspace } of this.pendingSpawns.values()) {
         if (workspace.worktree && pathWithin(resolved, workspace.worktree.tree.path)) throw err("CONFLICT", `cannot reuse a staged workspace before its spawn is published: ${resolved}`);
       }
       for (let dir = resolved; !checked.has(dir); dir = dirname(dir)) {
@@ -3368,7 +3394,7 @@ export class Supervisor implements GateHost {
     const admission = check();
     // Every admission but the authentication of a request already counted stands before a new request.
     if (admission.ok && payload.reason !== "auth") rt.providerRequestStartedAt = Date.now();
-    if (admission.ok && payload.reason === "stream" && rt.context.accepted.length) return { ...admission, retainedFragments: rt.context.accepted.map(f => f.text) };
+    if (admission.ok && payload.reason === "stream" && rt.context.retainedFragments.length) return { ...admission, retainedFragments: rt.context.retainedFragments };
     if (!admission.ok || rt.parentModel === null || rt.backend !== null || payload.reason !== "auth") return admission;
     const source = this.opts.parentModels;
     if (source === undefined) return { ok: false, code: "MODEL_UNAVAILABLE", error: "parent model authentication source is unavailable" };
@@ -3493,7 +3519,7 @@ export class Supervisor implements GateHost {
       const billingHold = this.admissionHoldError();
       if (billingHold) return { content: `${billingHold.code}: ${billingHold.message}`, isError: true };
       if (([...FILE_TOOLS, ...WRITE_TOOLS, SHELL_TOOL] as readonly string[]).includes(payload.tool)) {
-        const result = await this.nativeTool(rt, caller, payload.tool, payload.args, envelope?.taskRunId === rt.activeRun.taskRunId && envelope?.executionGeneration === rt.activeRun.generation);
+        const result = await this.nativeTool(rt, caller, payload.tool, payload.args, payload.toolCallId, envelope?.taskRunId === rt.activeRun.taskRunId && envelope?.executionGeneration === rt.activeRun.generation);
         const text = result.timedOut
           ? `tool timed out${result.stdout ? `\n${result.stdout.slice(0, 4000)}` : ""}`
           : `${result.stdout}${result.stderr ? `\n[stderr]\n${result.stderr.slice(0, 2000)}` : ""}${result.truncated ? "\n[output truncated by the sandbox]" : ""}`;

@@ -10,7 +10,7 @@ import { DummyToolExecutor, HostToolExecutor, type ToolJobSpec, type ToolJobResu
 import { defaultSupervisorPolicy } from "../../ponygirls-subagents/src/policy.ts";
 import { Supervisor } from "../../ponygirls-subagents/src/supervisor.ts";
 import { FileRunStore } from "../../ponygirls-subagents/src/store.ts";
-import { CtlWorker } from "../../ponygirls-subagents/tests/ctl-worker.ts";
+import { CtlWorker, gateSpec, mkSup } from "../../ponygirls-subagents/tests/ctl-worker.ts";
 import { testGovernor } from "../../ponygirls-subagents/tests/fake-worker.ts";
 
 test("global instructions use the instruction root while sandbox masking retains the host root", async t => {
@@ -220,6 +220,20 @@ test("enabling root nested discovery cannot widen a denied child or its descenda
   assert.equal(f.host.tracked, 0);
   assert.equal(f.host.lookups, 0);
   assert.equal(f.offers(), 0);
+});
+
+test("inventory keeps ordinary children with the same label and shows retirement instead of the last execution state", async t => {
+  const { sup, dir } = mkSup({ policy: p => { p.nesting = true; p.maxDepth = 2; } });
+  t.after(async () => { try { await sup.shutdown(); } finally { rmSync(dir, { recursive: true, force: true }); } });
+  const work = { taskName: "scan", profile: "reader", isolation: "none", message: "Read." } as const;
+  const parent = await sup.spawn("governor", { ...work, review: gateSpec() }, "parent");
+  const child = await sup.spawn(parent.agentId, work, "child");
+  await sup.close("governor", child.agentId, "close");
+  assert.ok(sup.list("governor").some(row => row.managedGateFor === parent.taskRunId));
+  assert.deepEqual(inventory(sup), [
+    { agentId: parent.agentId, parentId: null, label: "scan", state: "running", paths: [], complete: false },
+    { agentId: child.agentId, parentId: parent.agentId, label: "scan", state: "closed", paths: [], complete: false },
+  ]);
 });
 
 test("queued and rejected initialization never report selected files as installed", async t => {

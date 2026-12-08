@@ -17,7 +17,7 @@ import { readContribution, REGISTER, rootSelection } from "./contribution-fixtur
 import { DISCOVERY_OFF } from "../rules.ts";
 
 const extension = fileURLToPath(new URL("../index.ts", import.meta.url));
-const cases = ["direct", "progressive", "codemode", "codemode-replaced", "direct-replaced", "direct-final-error", "codemode-final-error", "codemode-caught-error", "disabled", "disabled-mid-batch", "enabled-mid-response", "codemode-enabled-mid-script", "blocked", "abort", "override"] as const;
+const cases = ["direct", "progressive", "codemode", "codemode-replaced", "direct-replaced", "direct-final-error", "codemode-final-error", "codemode-caught-error", "disabled", "disabled-mid-batch", "enabled-mid-response", "codemode-enabled-mid-script", "blocked", "abort", "override", "occupied-host", "late-occupied-host"] as const;
 for (const mode of cases) test(`standalone model requests: ${mode}`, async t => {
   const root = mkdtempSync(join(tmpdir(), "context-junkie-")), cwd = join(root, 'project &<"\t'), agent = join(root, "agent");
   t.after(() => rmSync(root, { recursive: true, force: true }));
@@ -63,7 +63,21 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   });`;
   const patch = mode === "codemode-caught-error" ? { isError: true, content: [{ type: "text", text: "fixture rejection" }] } : { isError: true };
   const late = mode.endsWith("error") ? `pi.on("tool_result", e => e.toolName === "read" ? ${JSON.stringify(patch)} : undefined);` : hooks[mode];
-  writeFileSync(hook, `import { Type } from 'typebox'; import { renameSync } from 'node:fs'; export default pi => { ${late ?? ""} }`);
+  const conflict = mode === "occupied-host" || mode === "late-occupied-host";
+  const bridge = new URL("../../child-context/contract.ts", import.meta.url).href;
+  const occupied = `import { hostChildContext, registerChildContext } from ${JSON.stringify(bridge)};
+    export default pi => {
+      const host = hostChildContext(pi.events, () => undefined);
+      let stop;
+      pi.on('session_start', (_event, ctx) => {
+        const scope = { rootSessionId: ctx.sessionManager.getSessionId(), cwd: ctx.cwd };
+        stop = registerChildContext(pi.events, scope, { id: 'build-label', plan() {} }, reason => { throw Error(reason) });
+        if (${mode === "occupied-host"}) host.attach(scope);
+        else pi.on('before_agent_start', () => host.attach(scope));
+      });
+      pi.on('session_shutdown', () => { stop(); host.close() });
+    }`;
+  writeFileSync(hook, conflict ? occupied : `import { Type } from 'typebox'; import { renameSync } from 'node:fs'; export default pi => { ${late ?? ""} }`);
   const requests: string[] = [];
   const toolResults: string[] = [];
   const call = (name: string, args: unknown) => ({ name, arguments: JSON.stringify(args) });
@@ -92,10 +106,11 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
   const bin = process.env.PI_BIN; assert.ok(bin);
   const session = join(root, "session.jsonl");
   async function run(args: string[], workdir = cwd) {
-    const cli = promisify(execFile)(bin!, ["--offline", "--model", "fixture/model", "-ne", "-e", extension, "-e", hook, ...(code ? ["-e", "builtin:codemode", "--tools", "+codemode"] : []), ...args, "-p", "Inspect."], { cwd: workdir, timeout: 45000, env: { PATH: process.env.PATH, HOME: root, PI_CODING_AGENT_DIR: agent, PI_TELEMETRY: "0" } });
+    const cli = promisify(execFile)(bin!, ["--offline", "--model", "fixture/model", "-ne", "-e", conflict ? hook : extension, "-e", conflict ? extension : hook, ...(code ? ["-e", "builtin:codemode", "--tools", "+codemode"] : []), ...args, "-p", "Inspect."], { cwd: workdir, timeout: 45000, env: { PATH: process.env.PATH, HOME: root, PI_CODING_AGENT_DIR: agent, PI_TELEMETRY: "0" } });
     cli.child.stdin!.end();
     const { stderr } = await cli;
     assert.doesNotMatch(stderr, /failed to load|extension.*error/i);
+    if (conflict) assert.equal((stderr.match(/Context junkie: subagent discovery unavailable: .*occupied/g) ?? []).length, 1, stderr);
   }
   if (mode === "abort") await assert.rejects(run(["--session", session]), { code: 1, stderr: "This operation was aborted\n" });
   else await run(["--session", session]);
@@ -110,7 +125,7 @@ for (const mode of cases) test(`standalone model requests: ${mode}`, async t => 
     assert.equal(requests.length, 2, "enabling adds no model turn");
     assert.match(toolResults.join(""), code ? /73[\s\S]*42/ : /number.*42/);
   }
-  const accepted = mode === "direct" || mode === "codemode" || enabledMidTurn;
+  const accepted = mode === "direct" || mode === "codemode" || enabledMidTurn || conflict;
   const section = `<project_instructions path="${cwd}/section/AGENTS.md">\n${sectionBody}\n</project_instructions>`;
   const other = `<project_instructions path="${cwd}/other/AGENTS.md">\nOTHER_RULE\n</project_instructions>`;
   if (accepted) {
@@ -318,7 +333,7 @@ test("Codex continues with held instructions across off, compaction and re-enabl
 
   await session.prompt("/context-junkie off");
   assert.equal(requests.length, 7, "off is a command, not a model turn");
-  const oldProvider = host.current(); assert.ok(oldProvider);
+  const oldProvider = host.current(); assert.ok(oldProvider?.plan);
   writeFileSync(join(agentDir, "context-junkie.json"), JSON.stringify({ version: 1, enabled: true, global: "unused while off" }));
   await session.reload();
   assert.notEqual(host.current(), oldProvider);

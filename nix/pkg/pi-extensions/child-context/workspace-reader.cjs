@@ -1,17 +1,18 @@
 const fs = require('node:fs');
 const p = require('node:path');
-const { workdir: allocatedCwd, corridor, ancestorNames, relativeFiles, knownPaths, limit } = JSON.parse(fs.readFileSync(0, 'utf8'));
+const { workdir: allocatedCwd, corridor, groups, limit } = JSON.parse(fs.readFileSync(0, 'utf8'));
 const MAX_PATHS = 128;
 const MAX_BYTES = 128 * 1024;
 const pathString = path => typeof path === 'string' && path.length > 0 && !path.includes('\0');
 if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_BYTES ||
-    !Array.isArray(ancestorNames) || ancestorNames.length > MAX_PATHS || !ancestorNames.every(name => pathString(name) && p.basename(name) === name && name !== '.' && name !== '..') ||
-    !Array.isArray(relativeFiles) || relativeFiles.length > MAX_PATHS || !relativeFiles.every(name => pathString(name) && !name.split(p.sep).includes('..') && !['.', '..', ''].includes(p.basename(name))) ||
-    !Array.isArray(knownPaths) || !knownPaths.every(pathString)) throw Error('Invalid workspace read');
+    !Array.isArray(groups) || groups.length > 2 * MAX_PATHS + 1 || !groups.every(g => g && pathString(g.directory) && typeof g.required === 'boolean' &&
+      Array.isArray(g.names) && g.names.length > 0 && g.names.length <= MAX_PATHS && g.names.every(name => pathString(name) &&
+        !name.split(p.sep).includes('..') && !['.', '..', ''].includes(p.basename(name)))) ||
+    groups.reduce((n, g) => n + g.names.length, 0) > MAX_PATHS * (MAX_PATHS + 2)) throw Error('Invalid workspace read');
 const workdir = process.cwd();
 if (!p.isAbsolute(allocatedCwd) || fs.realpathSync.native(allocatedCwd) !== workdir) throw Error('Effective workspace resource directory changed: ' + allocatedCwd);
 const files = [];
-const seen = new Set(knownPaths);
+const seen = new Set();
 let bytes = 0;
 function inside(path, dir) {
   const rel = p.relative(dir, path);
@@ -29,48 +30,32 @@ function enter(dir) {
     if (st.ino !== here.ino || st.dev !== here.dev) throw Error('Workspace resource directory changed: ' + dir);
   }
 }
-function take(dir, name, required, scope) {
-  const path = p.join(dir, name);
-  if (!required && seen.has(path)) return true;
+function take(dir, name, scope) {
+  const path = p.resolve(dir, name);
+  if (path === dir || !inside(path, dir)) throw Error('Workspace resource path outside requested directory');
   let fd;
   try {
     const target = fs.realpathSync(path);
-    if (!inside(target, scope)) {
-      if (!required) return false;
-      throw Error('Workspace resource link leaves the child working directory: ' + path);
-    }
+    if (!inside(target, scope)) return false;
     if (seen.has(path)) return true;
     enter(p.dirname(target));
     fd = fs.openSync(p.basename(target), fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | fs.constants.O_NOFOLLOW);
   } catch (e) {
-    if (!required && ['ENOENT', 'ELOOP', 'EACCES', 'ENOTDIR'].includes(e.code)) return false;
+    if (['ENOENT', 'ELOOP', 'EACCES', 'ENOTDIR'].includes(e.code)) return false;
     throw e;
   }
   try {
     const st = fs.fstatSync(fd);
-    if (!st.isFile() && !required) return false;
-    if (!st.isFile() || bytes + st.size > limit || files.length >= MAX_PATHS) throw Error('Workspace resource files exceed limit or are not regular files: ' + path);
+    if (!st.isFile()) return false;
+    if (bytes + st.size > limit || files.length >= MAX_PATHS) throw Error('Workspace resource files exceed limit: ' + path);
     const buf = Buffer.alloc(st.size + 1);
     const n = fs.readSync(fd, buf, 0, buf.length, 0);
     if (n !== st.size) throw Error('Workspace resource file changed: ' + path);
     bytes += n;
-    files.push({ path, content: buf.toString('utf8', 0, n).replace(/^\uFEFF/, '') });
+    files.push({ path, content: buf.toString('utf8', 0, n) });
     seen.add(path);
     return true;
   } finally { fs.closeSync(fd); }
-}
-function directory(spellings) {
-  for (const name of ancestorNames) {
-    if (spellings.some(({ dir, scope }) => take(dir, name, false, scope))) return;
-  }
-}
-function chain(first, last, includeFirst) {
-  if (!inside(last, first)) throw Error('Workspace resource path outside project');
-  const pieces = p.relative(first, last).split(p.sep).filter(Boolean);
-  if (pieces.length > MAX_PATHS) throw Error('Workspace resource path too deep');
-  let dir = first;
-  if (includeFirst) directory([{ dir, scope: first }]);
-  for (const part of pieces) { dir = p.join(dir, part); directory([{ dir, scope: first }]); }
 }
 function verifiedDirectory(path, expected) {
   try {
@@ -79,32 +64,44 @@ function verifiedDirectory(path, expected) {
     return st.isDirectory() && String(st.dev) === expected.dev && String(st.ino) === expected.ino && String(st.birthtimeNs) === expected.birth ? real : null;
   } catch { return null; }
 }
-if (corridor.kind === 'checkout') {
-  const { root, ancestors } = corridor;
-  if (!pathString(root) || !p.isAbsolute(root)) throw Error('Invalid checkout root');
-  if (ancestors !== undefined) {
-    if (!Array.isArray(ancestors) || ancestors.length > MAX_PATHS) throw Error('Invalid checkout ancestry');
-    for (const { identity, paths } of ancestors) {
-      const spellings = paths.flatMap(({ path, scope }) => {
-        const dir = verifiedDirectory(path, identity);
-        if (dir === null) return [];
-        const realScope = fs.realpathSync.native(scope);
-        return inside(dir, realScope) ? [{ dir, scope: realScope }] : [];
-      });
-      directory(spellings);
-    }
-  } else chain(fs.realpathSync.native(root), workdir, true);
-} else if (corridor.kind === 'access' && relativeFiles.length === 0) {
+function readGroups(locations) {
+  for (const { directory, names, required } of groups) {
+    const places = directory === '.' ? [{ dir: workdir, scope: workdir }] : locations(directory);
+    if (!names.some(name => places.some(({ dir, scope }) => take(dir, name, scope))) && required) throw Error('Required workspace resource unavailable');
+  }
+}
+function corridorLocation(directory, first, last) {
+  if (!p.isAbsolute(directory) || p.resolve(directory) !== directory || !inside(directory, first) || !inside(last, directory)) throw Error('Ineligible workspace directory');
+  return [{ dir: directory, scope: first }];
+}
+if (corridor.kind === 'checkout' && corridor.ancestors) {
+  const ancestors = new Map(corridor.ancestors.map(a => [a.identity.path, a]));
+  const checks = new Map();
+  readGroups(directory => {
+    const ancestor = ancestors.get(directory);
+    if (!ancestor) throw Error('Ineligible checkout directory');
+    return ancestor.paths.flatMap(({ path, scope }) => {
+      const dir = verifiedDirectory(path, ancestor.identity);
+      if (dir === null) return [];
+      const realScope = fs.realpathSync.native(scope);
+      if (!inside(dir, realScope)) return [];
+      checks.set(path, { dir, identity: ancestor.identity });
+      return [{ dir, scope: realScope }];
+    });
+  });
+  for (const [path, { dir, identity }] of checks) if (verifiedDirectory(path, identity) !== dir) throw Error('Workspace resource directory changed');
+} else if (corridor.kind === 'checkout') {
+  const top = fs.realpathSync.native(corridor.root);
+  if (!inside(workdir, top)) throw Error('Workspace resource path outside project');
+  readGroups(directory => corridorLocation(directory, top, workdir));
+} else if (corridor.kind === 'access') {
   const access = corridor.directory;
-  const dir = verifiedDirectory(access.path, access);
-  if (dir === access.path && inside(dir, workdir) && dir !== workdir) {
-    chain(workdir, dir, false);
-    if (verifiedDirectory(access.path, access) !== dir) files.length = 0;
+  const verified = () => corridor.cwd === workdir && inside(access.path, workdir) && verifiedDirectory(access.path, access) === access.path;
+  const valid = verified();
+  if (valid) readGroups(directory => corridorLocation(directory, workdir, access.path));
+  if (!valid || !verified()) {
+    if (groups.some(g => g.required)) throw Error('Required workspace directory unavailable');
+    files.length = 0;
   }
 } else throw Error('Invalid workspace read corridor');
-for (const name of relativeFiles) {
-  const path = p.resolve(workdir, name);
-  if (!inside(path, workdir) || path === workdir) throw Error('Invalid child-local file: ' + name);
-  take(p.dirname(path), p.basename(path), true, workdir);
-}
 process.stdout.write(JSON.stringify(files));

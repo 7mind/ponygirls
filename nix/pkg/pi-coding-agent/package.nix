@@ -117,6 +117,7 @@ buildNpmPackage (finalAttrs: {
     #   ponygirls-compaction extension no longer needs them or upstream offers
     #   the same.
     ./patches/compaction-summary-bounds.patch
+    ./patches/compaction-tool-sources.patch
     # What Pi itself costs per turn boundary and per projection on a long
     # session: work that grows with the branch and was repeated at every
     # boundary handler and every projection. Two independent patches with their
@@ -310,6 +311,7 @@ buildNpmPackage (finalAttrs: {
     test "$reported_version" = "${finalAttrs.version}"
     PI_OFFLINE=1 node ${./tests/project-trust-runtime.mjs} "$out/lib/node_modules/pi-monorepo"
     PI_OFFLINE=1 node ${./tests/compaction-transport-runtime.mjs} "$out/lib/node_modules/pi-monorepo"
+    PI_OFFLINE=1 node ${./tests/compaction-tool-sources.mjs} "$out/lib/node_modules/pi-monorepo"
     runHook postInstallCheck
   '';
 

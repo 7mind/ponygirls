@@ -16,7 +16,7 @@ Pi and Context junkie use the full path of the selected instruction file. For ex
 
 ## Subagent discovery
 
-With [Subagents](../ponygirls-subagents/README.md#skills-and-context-files) installed, the following switches apply to new ordinary children. Without it, the master and main discovery switches still work; the four subagent controls are unavailable.
+With a compatible live [Subagents](../ponygirls-subagents/README.md#skills-and-context-files) supervisor, the following switches apply to new ordinary children. Without one, the four subagent controls are unavailable. If another contributor already owns the slot, Context junkie reports the refusal. Main discovery still works in either case.
 
 | Setting | What the child receives |
 | --- | --- |

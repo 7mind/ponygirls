@@ -6,7 +6,14 @@ export class ChildContextError extends Error {
 
 export interface ChildContextScope { rootSessionId: string; cwd: string }
 export interface ContextFile { path: string; content: string }
-export interface ChildContextFragment { key: string; text: string; file?: ContextFile }
+export interface ReplaySection { readonly section: string; readonly separator: string }
+export interface ChildContextFragment {
+  readonly key: string;
+  readonly text: string;
+  readonly offset: number;
+  readonly replay: "tool-result-only" | ReplaySection;
+  readonly file?: ContextFile;
+}
 export type FileSelection = "all" | string[] | null;
 
 export interface ChildContextSpawn {
@@ -17,11 +24,9 @@ export interface ChildContextSpawn {
   availableFiles: ContextFile[] | null;
   selection: FileSelection;
 }
-export interface WorkspaceRead {
-  ancestorNames: readonly string[];
-  relativeFiles: readonly string[];
-  knownPaths: readonly string[];
-}
+export interface AccessDirectory { path: string; dev: string; ino: string; birth: string }
+export interface WorkspaceFileGroup { directory: string; names: readonly string[]; required: boolean }
+export type WorkspaceRead = (directories: readonly string[]) => readonly WorkspaceFileGroup[];
 export type WorkspaceReadResult = { files: ContextFile[] } | { error: unknown };
 export interface ChildContextPlan {
   availableFiles: ContextFile[] | null;
@@ -33,28 +38,29 @@ export interface ChildContextPlan {
 export interface ChildContextAccess {
   tool: string;
   workdir: string;
-  data: string;
+  data: string | null;
   files: readonly ContextFile[];
   accepted: readonly ChildContextFragment[];
   pending: readonly ChildContextFragment[];
 }
 export interface ChildAccessPlan {
-  ancestorNames: readonly string[];
-  knownPaths: readonly string[];
+  workspace: WorkspaceRead | null;
   finish(files: ContextFile[], latest: ChildContextAccess): { prefix: string; fragments: ChildContextFragment[] } | undefined;
-  failure(): string;
+  failure?(): string;
 }
 export interface ChildContextContributor {
   id: string;
-  plan(spawn: ChildContextSpawn): ChildContextPlan | undefined;
+  plan?(spawn: ChildContextSpawn): ChildContextPlan | undefined;
   observes?(access: ChildContextAccess): boolean;
-  onAccess?(access: ChildContextAccess, directory: string): ChildAccessPlan | undefined;
+  onAccess?(access: ChildContextAccess, directory: Readonly<AccessDirectory>): ChildAccessPlan | undefined;
 }
 export interface ChildContextEvidence {
   agentId: string;
   parentId: string | null;
-  label: string;
-  state: string;
+  path: string;
+  kind: "ordinary" | "reviewer";
+  desiredLifecycle: "open" | "closed";
+  observed: "queued" | "starting" | "running" | "awaiting_parent" | "settled" | "lost";
   startupPaths: string[];
   expectedHash: string;
   installedHashes: (string | null)[];
@@ -71,28 +77,26 @@ export interface ChildContextBus {
 const REGISTER = "ponygirls:child-context:register:v1";
 const ATTACHED = "ponygirls:child-context:attached:v1";
 const INSPECT = "ponygirls:child-context:inspect:v1";
-interface Registration extends ChildContextScope { contributor: ChildContextContributor; reply(revoke: (() => void) | null): void }
+interface Registration extends ChildContextScope { contributor: ChildContextContributor; signal: AbortSignal; refuse(reason: string): void }
 interface Inspection extends ChildContextScope { contributorId: string; reply(rows: ChildContextEvidence[]): void }
 function matches(scope: ChildContextScope | null, other: ChildContextScope | undefined): boolean {
   return scope !== null && other !== undefined && other !== null && scope.rootSessionId === other.rootSessionId && scope.cwd === other.cwd;
 }
 
-export function registerChildContext(bus: ChildContextBus, scope: ChildContextScope, contributor: ChildContextContributor): () => void {
-  if (!contributor.id || typeof contributor.plan !== "function") throw new Error("Invalid child context contributor");
-  const revocations = new Set<() => void>();
-  let conflict = false;
-  const request: Registration = { ...scope, contributor, reply(revoke) { if (revoke === null) conflict = true; else revocations.add(revoke); } };
-  const register = () => {
-    bus.emit(REGISTER, request);
-    if (conflict) throw new Error("Child context contributor slot is occupied");
-  };
-  const stopOwner = bus.on(REGISTER, value => {
-    const other = value as Registration;
-    if (other !== request && matches(scope, other) && typeof other.reply === "function") other.reply(null);
-  });
-  const stop = bus.on(ATTACHED, value => { if (matches(scope, value as ChildContextScope)) register(); });
-  const revoke = () => { stop(); stopOwner(); for (const detach of revocations) detach(); revocations.clear(); };
-  try { register(); } catch (error) { revoke(); throw error; }
+function validContributor(value: ChildContextContributor | undefined): value is ChildContextContributor {
+  return typeof value?.id === "string" && value.id.length > 0 && (typeof value.plan === "function" || typeof value.onAccess === "function") &&
+    (value.plan === undefined || typeof value.plan === "function") && (value.observes === undefined || typeof value.observes === "function") &&
+    (value.onAccess === undefined || typeof value.onAccess === "function");
+}
+
+export function registerChildContext(bus: ChildContextBus, scope: ChildContextScope, contributor: ChildContextContributor, onRefused: (reason: string) => void): () => void {
+  if (!validContributor(contributor)) throw new Error("Invalid child context contributor");
+  const lifetime = new AbortController();
+  const request: Registration = { ...scope, contributor, signal: lifetime.signal, refuse(reason) { revoke(); onRefused(reason); } };
+  const offer = () => bus.emit(REGISTER, request);
+  const stop = bus.on(ATTACHED, value => { if (matches(scope, value as ChildContextScope)) offer(); });
+  const revoke = () => { stop(); lifetime.abort(); };
+  offer();
   return revoke;
 }
 
@@ -104,16 +108,19 @@ export function requestChildContextEvidence(bus: ChildContextBus, scope: ChildCo
 
 export function hostChildContext(bus: ChildContextBus, evidence: (contributorId: string) => ChildContextEvidence[] | undefined) {
   let scope: ChildContextScope | null = null;
-  let active: { request: Registration; lease: ChildContextContributor; revoke(): void } | undefined;
+  let active: { request: Registration; lease: ChildContextContributor } | undefined;
+  const clear = () => { active?.request.signal.removeEventListener("abort", clear); active = undefined; };
   const stopRegister = bus.on(REGISTER, value => {
     const request = value as Registration;
-    if (!matches(scope, request) || typeof request.reply !== "function" || !request.contributor?.id || typeof request.contributor.plan !== "function") return;
-    if (active) { request.reply(active.request === request ? active.revoke : null); return; }
+    if (!matches(scope, request) || !(request.signal instanceof AbortSignal) || request.signal.aborted || typeof request.refuse !== "function" || !validContributor(request.contributor)) return;
+    if (active) {
+      if (active.request !== request) request.refuse(`Child context contributor slot is occupied by ${active.lease.id}`);
+      return;
+    }
     const source = request.contributor;
-    const lease: ChildContextContributor = { id: source.id, plan: input => source.plan(input), observes: input => source.observes?.(input) === true, onAccess: (input, directory) => source.onAccess?.(input, directory) };
-    const revoke = () => { if (active?.lease === lease) active = undefined; };
-    active = { request, lease, revoke };
-    request.reply(revoke);
+    active = { request, lease: { id: source.id, ...(source.plan && { plan: source.plan.bind(source) }),
+      ...(source.observes && { observes: source.observes.bind(source) }), ...(source.onAccess && { onAccess: source.onAccess.bind(source) }) } };
+    request.signal.addEventListener("abort", clear, { once: true });
   });
   const stopInspect = bus.on(INSPECT, value => {
     const request = value as Inspection;
@@ -124,11 +131,11 @@ export function hostChildContext(bus: ChildContextBus, evidence: (contributorId:
   return {
     attach(next: ChildContextScope) {
       if (matches(scope, next)) return;
-      active = undefined;
+      clear();
       scope = { ...next };
       bus.emit(ATTACHED, scope);
     },
     current: () => active?.lease,
-    close() { active = undefined; scope = null; stopRegister(); stopInspect(); },
+    close() { clear(); scope = null; stopRegister(); stopInspect(); },
   };
 }

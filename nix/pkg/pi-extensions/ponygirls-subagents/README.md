@@ -151,23 +151,51 @@ An optional extension in the governing session can contribute context to
 ordinary children. It can ask Subagents to read bounded files in the child's
 actual filesystem view or attach text after a successful native tool call.
 The contributor runs in the governing session, not in the worker.
-Previously delivered context survives a follow-up,
-reload or compaction without the contributing extension. Review bundles keep
+Accepted fragments follow the contributor's replay choice on follow-up,
+reload and compaction, even without that extension. Review bundles keep
 their separate, explicit context. For an example and its settings, see
 [Context junkie](../ponygirls-context-junkie/README.md#subagent-discovery).
 
 The shared [child-context contract](../child-context/contract.ts) ships with
 both extensions even when only one is installed. Register a contributor with
-`registerChildContext(pi.events, { rootSessionId, cwd }, contributor)` in the
-governing session; call its returned function when leaving that scope. Either
-extension can load first. There is one contributor slot per bound host; a
-second owner is refused. `plan` can request a workspace read, `prepare` picks
-the startup files, and `validate` rechecks permission before publication.
-`observes` and `onAccess` can offer rendered text after native tool access.
-`requestChildContextEvidence` returns scoped evidence, not a confirmed file
-inventory: `startupPaths` describe the intended snapshot; matching worker
-installation hashes confirm it. Acknowledged fragment keys record later
-delivery. A pending offer is not an acknowledgment.
+`registerChildContext(pi.events, { rootSessionId, cwd }, contributor, onRefused)`
+in the governing session; call its returned function when leaving that scope.
+Offers can wait for a host in either load order. Each host accepts one contributor.
+If its slot is occupied, `onRefused(reason)` runs and that offer is withdrawn;
+releasing the slot does not retry it.
+
+Returning no plan from `plan` declines that spawn. An admitted plan's `prepare`
+selects startup files and `validate` rechecks permission before publication.
+A contributor with only `onAccess` needs no startup data, file reads or
+installation receipt. It applies to new children, not existing ones. Optional
+`observes` filters native accesses.
+
+A workspace read receives ordered directory paths: checkout root through cwd
+at startup, or cwd through the verified accessed directory after a native
+call. Return groups `{ directory, names, required }` in any order. Within a
+group the first readable regular file wins; use separate groups for separate
+files. `directory` must be an offered path or `.` for files confined to the
+child's cwd. An unsatisfied required group fails the batch. Reads preserve
+UTF-8 text including its BOM. Set `workspace: null` to request no lookup.
+`onAccess` receives the observed directory identity. Its plan can prefix the
+native output, optionally supplying `failure()` text if decoration fails.
+A contributor fault is reported to the governor; it does not change a native
+tool's outcome. Journal failures are not contributor faults.
+
+`requestChildContextEvidence` reports each ordinary child and managed reviewer
+in the governing session by canonical task path, with separate desired lifecycle
+and observed execution state. Seeing a reviewer does not apply hooks to it.
+`startupPaths` describe the intended snapshot; matching worker installation
+hashes confirm it. Fragment receipts and pending counts are scoped to the
+requested contributor. Acknowledged keys record delivery; pending offers do not.
+
+A fragment's `offset` is its zero-based UTF-16 position in the tool reply prefix.
+`replay: "tool-result-only"` leaves that text in its original tool result. With
+`replay: { section, separator }`, only fragments missing from their recorded
+positions in the accepted tool results appear in the system prompt. Section
+names use a `subagent` prefix and never replace existing prompt sections. Each
+fragment after the first missing one in its section supplies its own separator.
+The optional `file` snapshot is separate from replay.
 
 Before asynchronous workspace preparation, Subagents journals the temporary
 directory and, for a writer checkout it created, the Git and directory
@@ -508,10 +536,10 @@ and models are never silently substituted. An unattached reload handoff expires
 after 30 seconds, and a changed/invalid policy intentionally replaces the live
 supervisor so new authority and limits take effect. Session switching, quit, and
 process exit remain terminal for live workers (durable recovery still applies).
-After a reload, a new spawn that needs a context contributor cannot use an
-older runtime without that interface. If the retained runtime holds children
-or unsettled work, restart Pi to make such a spawn; ordinary operations
-remain available.
+A retained supervisor that predates child context does not advertise the hook
+or call contributors. Ordinary listing, spawning and history keep using that
+supervisor, even when it has no children. Start a fresh session or restart Pi
+to use child context.
 Generation-scoped governing external tools reject calls made during the detach
 gap; native child tools and provider requests continue independently.
 

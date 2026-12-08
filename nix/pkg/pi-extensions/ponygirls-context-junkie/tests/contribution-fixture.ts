@@ -10,7 +10,7 @@ export function rootSelection(ownerCwd: string): ChildContextSpawn {
 
 export function readContribution(contributor: ChildContextContributor | undefined, cwd: string): Admission | undefined {
   if (!contributor) return;
-  const plan = contributor.plan(rootSelection(cwd));
+  const plan = contributor.plan?.(rootSelection(cwd));
   if (!plan) return { grants: DISCOVERY_OFF, mainFiles: [] };
   const mainFiles = plan.availableFiles ?? [];
   const { data } = plan.prepare(mainFiles, { files: [] });

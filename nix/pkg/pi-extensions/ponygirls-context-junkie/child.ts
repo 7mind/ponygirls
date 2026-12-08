@@ -4,7 +4,7 @@ import {
   ChildContextError, type ChildAccessPlan, type ChildContextAccess, type ChildContextContributor,
   type ChildContextEvidence, type ChildContextPlan, type ChildContextSpawn, type ContextFile,
 } from "../child-context/contract.ts";
-import { DISCOVERY_KEYS, DISCOVERY_OFF, discoveryGrants, isPathTool, ownerSource, renderProjectContextFile, trustedInstruction, type Discovery, type InstructionSource } from "./rules.ts";
+import { DISCOVERY_KEYS, DISCOVERY_OFF, decodeInstruction, discoveryGrants, isPathTool, nestedInstructionGroups, ownerSource, renderProjectContextFile, trustedInstruction, type Discovery, type InstructionSource } from "./rules.ts";
 import type { InventoryRow } from "./view-contract.ts";
 
 export const INSTRUCTION_CONTRIBUTOR_ID = "context-junkie";
@@ -55,7 +55,10 @@ function startup(spawn: ChildContextSpawn, admission: () => Admission | undefine
   const usedMain = grants.parent || requested === "all" ? mainFiles : mainFiles.filter(f => requested?.includes(f.path));
   return {
     availableFiles, selection: localNames.length && !ownerNames?.length ? null : ownerNames,
-    workspace: grants.worktree ? { ancestorNames: PROJECT_CONTEXT_FILE_NAMES, relativeFiles: localNames, knownPaths: [] } : null,
+    workspace: grants.worktree ? directories => [
+      ...directories.map(directory => ({ directory, names: PROJECT_CONTEXT_FILE_NAMES, required: false })),
+      ...localNames.map(name => ({ directory: ".", names: [name], required: true })),
+    ] : null,
     prepare(selected, read) {
       if ("error" in read) throw new ChildContextError("INVALID", LOOKUP_FAILED);
       if (!active) return { files: selected, data: null, verifyInstallation: false };
@@ -71,7 +74,7 @@ function startup(spawn: ChildContextSpawn, admission: () => Admission | undefine
       for (const f of global.filter(automatic)) add(f, "global");
       for (const f of project.filter(automatic)) add(f, "project");
       for (const f of selected) add(f, classify(f));
-      for (const f of read.files) add(f, "project");
+      for (const f of read.files) add(decodeInstruction(f), "project");
       return { files, data: JSON.stringify({ grants, sources: Object.fromEntries(sources) } satisfies Admitted), verifyInstallation: true };
     },
     validate() {
@@ -90,14 +93,20 @@ function knownPaths(access: ChildContextAccess): Set<string> {
 
 function onAccess(access: ChildContextAccess): ChildAccessPlan {
   return {
-    ancestorNames: PROJECT_CONTEXT_FILE_NAMES, knownPaths: [...knownPaths(access)],
-    finish(found, latest) {
+    workspace: directories => nestedInstructionGroups(directories, knownPaths(access)),
+    finish(raw, latest) {
+      const found = raw.map(decodeInstruction);
       const seen = knownPaths(latest);
-      const fragments = found.filter(f => !seen.has(f.path) && seen.add(f.path)).map(file => ({ key: file.path, text: renderProjectContextFile(file), file }));
+      const replay = { section: "RetainedContext", separator: "\n\n" };
+      let prefix = "";
+      const fragments = found.filter(f => !seen.has(f.path) && seen.add(f.path)).map(file => {
+        const offset = prefix.length, text = renderProjectContextFile(file);
+        prefix += text + replay.separator;
+        return { key: file.path, text, offset, replay, file };
+      });
       if (!fragments.length) return;
-      const text = fragments.map(f => f.text).join("\n\n");
-      if (text.length > MAX_NESTED_TEXT) throw new ChildContextError("PAYLOAD_TOO_LARGE", "Nested instruction text exceeds the tool response limit");
-      return { prefix: `${text}\n\n`, fragments };
+      if (prefix.length - replay.separator.length > MAX_NESTED_TEXT) throw new ChildContextError("PAYLOAD_TOO_LARGE", "Nested instruction text exceeds the tool response limit");
+      return { prefix, fragments };
     },
     failure: () => `[Instruction discovery failed after ${access.tool} succeeded]\n`,
   };
@@ -107,15 +116,16 @@ export function createInstructionContributor(admission: () => Admission | undefi
   return {
     id: INSTRUCTION_CONTRIBUTOR_ID,
     plan: spawn => startup(spawn, admission, agentDir),
-    observes: access => isPathTool(access.tool) && decode(access.data).grants.nested && admission()?.grants.nested === true,
+    observes: access => isPathTool(access.tool) && access.data !== null && decode(access.data).grants.nested && admission()?.grants.nested === true,
     onAccess,
   };
 }
 
 export function instructionInventory(evidence: readonly ChildContextEvidence[]): InventoryRow[] {
-  return evidence.map(({ agentId, parentId, label, state, expectedHash, installedHashes, startupPaths, acceptedKeys, pendingOffers, storageFailed }) => {
+  return evidence.filter(row => row.kind === "ordinary").map(({ agentId, parentId, path, desiredLifecycle, observed, expectedHash, installedHashes, startupPaths, acceptedKeys, pendingOffers, storageFailed }) => {
     const confirmed = installedHashes.filter(hash => hash === expectedHash).length;
-    return { agentId, parentId, label, state, paths: [...new Set([...(confirmed ? startupPaths : []), ...acceptedKeys])],
+    return { agentId, parentId, label: basename(path), state: desiredLifecycle === "closed" ? "closed" : observed,
+      paths: [...new Set([...(confirmed ? startupPaths : []), ...acceptedKeys])],
       complete: confirmed > 0 && confirmed === installedHashes.length && pendingOffers === 0 && !storageFailed };
   });
 }

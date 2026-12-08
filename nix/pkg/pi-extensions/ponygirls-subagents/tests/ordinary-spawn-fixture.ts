@@ -38,12 +38,11 @@ export interface SpawnLayout { subagents: string; cwd: string; agentDir: string 
 interface SpawnOptions {
   policyRoot?: PolicyRoot;
   install?(layout: SpawnLayout): string[];
-  inspect: string;
   namedPath?: string;
   command?: string;
 }
 
-export async function runSpawn(t: TestContext, selection: Selection, options: SpawnOptions) {
+async function spawn(t: TestContext, selection: Selection, options: SpawnOptions, inspect: string | null) {
   const { policyRoot } = options;
   const sdk = process.env["PI_SUBAGENTS_SDK_ROOT"];
   assert.ok(sdk, "the pinned worker SDK is required");
@@ -56,16 +55,11 @@ export async function runSpawn(t: TestContext, selection: Selection, options: Sp
     : policyRoot === "relative" ? "../home/.pi/agent" : policyRoot === "unset" ? undefined : agentDir;
   const sessions = join(dir, "sessions");
   const localRule = join(cwd, "AGENTS.md");
-  const eventsFile = join(dir, "admission-events");
-  const inventoryFile = join(dir, "inventory.json");
-  const observer = fileURLToPath(new URL("./fixtures/spawn-observer.ts", import.meta.url));
-  const historyEvidence = join(dir, "history-evidence");
   const put = (path: string, text: string) => {
     mkdirSync(dirname(path), { recursive: true });
     writeFileSync(path, text);
   };
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  put(eventsFile, "");
   put(localRule, "STOCK_RULE_PROJECT");
   put(join(agentDir, "AGENTS.md"), "STOCK_RULE_GLOBAL");
   put(join(cwd, "nested", "AGENTS.md"), "NESTED_RULE_MUST_NOT_BE_ADMITTED");
@@ -146,12 +140,17 @@ export async function runSpawn(t: TestContext, selection: Selection, options: Sp
     models: [{ id: "scripted", contextWindow: 128_000, maxTokens: 128 }],
   } } }));
   const subagents = fileURLToPath(new URL("../index.ts", import.meta.url));
-  const extensions = [observer, ...(options.install ? options.install({ cwd, agentDir, subagents }) : [subagents])];
+  const extensions: string[] = [];
+  if (inspect !== null) {
+    put(join(dir, "admission-events"), "");
+    extensions.push(fileURLToPath(new URL("./fixtures/spawn-observer.ts", import.meta.url)));
+  }
+  extensions.push(...(options.install ? options.install({ cwd, agentDir, subagents }) : [subagents]));
   const invoke = async (prompt: string, extra: string[] = []) => {
     const cli = promisify(execFile)(process.execPath, [join(sdk, "dist/cli.js"), "--offline", "--no-extensions",
       ...extensions.flatMap(path => ["-e", path]), "--model", "fixture/scripted", "--session-dir", sessions, ...extra, "-p", ...(options.command ? [options.command] : []), prompt], {
       cwd, timeout: 45_000, env: { PATH: process.env["PATH"], HOME: home, PI_CODING_AGENT_DIR: agentDirEnv,
-        PI_SUBAGENTS_SDK_ROOT: sdk, PI_OFFLINE: "1", PI_TELEMETRY: "0", SPAWN_TRACE_DIR: dir, SPAWN_EVIDENCE_FOR: options.inspect },
+        PI_SUBAGENTS_SDK_ROOT: sdk, PI_OFFLINE: "1", PI_TELEMETRY: "0", ...(inspect !== null ? { SPAWN_TRACE_DIR: dir, SPAWN_EVIDENCE_FOR: inspect } : {}) },
     });
     cli.child.stdin?.end();
     return cli;
@@ -183,14 +182,23 @@ export async function runSpawn(t: TestContext, selection: Selection, options: Sp
   const runs = join(policyDir, "subagents");
   const roots = readdirSync(runs);
   assert.equal(roots.length, 1);
-  const journal = readFileSync(join(runs, roots[0]!, "journal.log"), "utf8").trim().split("\n")
-    .map(line => JSON.parse(line.slice(line.indexOf("{"))) as { kind: string; body: Record<string, unknown> });
-  return { root, child, localRule, journal, registrations: readFileSync(eventsFile, "utf8").trim().split("\n").filter(Boolean),
-    history: JSON.parse(readFileSync(historyEvidence, "utf8")) as Record<string, unknown>[],
-    evidence: JSON.parse(readFileSync(inventoryFile, "utf8")) as ChildContextEvidence[] };
+  return { root, child, localRule, dir, journalPath: join(runs, roots[0]!, "journal.log") };
 }
 
-export async function verifyExplicitSpawn(t: TestContext, selection: Selection, result: Awaited<ReturnType<typeof runSpawn>>) {
+export function runSpawn(t: TestContext, selection: Selection, options: SpawnOptions) {
+  return spawn(t, selection, options, null);
+}
+
+export async function runObservedSpawn(t: TestContext, selection: Selection, options: SpawnOptions & { inspect: string }) {
+  const { dir, journalPath, ...result } = await spawn(t, selection, options, options.inspect);
+  const journal = readFileSync(journalPath, "utf8").trim().split("\n")
+    .map(line => JSON.parse(line.slice(line.indexOf("{"))) as { kind: string; body: Record<string, unknown> });
+  return { ...result, journal, registrations: readFileSync(join(dir, "admission-events"), "utf8").trim().split("\n").filter(Boolean),
+    history: JSON.parse(readFileSync(join(dir, "history-evidence"), "utf8")) as Record<string, unknown>[],
+    evidence: JSON.parse(readFileSync(join(dir, "inventory.json"), "utf8")) as ChildContextEvidence[] };
+}
+
+export async function verifyExplicitSpawn(t: TestContext, selection: Selection, result: Awaited<ReturnType<typeof runObservedSpawn>>) {
   const { root, child, registrations, journal, evidence } = result;
   await t.test("keeps stock spawn descriptions and resource schemas on both provider requests", () => {
     for (const [requests, description] of [[root, ROOT_SPAWN], [child, CHILD_SPAWN]] as const) {

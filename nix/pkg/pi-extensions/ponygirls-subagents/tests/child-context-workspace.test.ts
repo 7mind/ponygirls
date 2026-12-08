@@ -27,6 +27,34 @@ class DelayedLookup extends HostToolExecutor {
   }
   override async cancel(id: string): Promise<void> { this.cancelled.push(id); this.release.resolve(); await super.cancel(id); }
 }
+test("a matching request during workspace preparation replays the committed child even if initialization fails", async t => {
+  const root = mkdtempSync(join(tmpdir(), "reserved-replay-")), host = new DelayedLookup();
+  let workers = 0;
+  class FailingWorker extends CtlWorker {
+    override async request(op: string, payload: unknown) {
+      if (op === "initialize") throw new Error("controlled initialization failure");
+      return super.request(op, payload);
+    }
+  }
+  const sup = new Supervisor({ rootId: "reserved", rootDir: join(root, "state"), policy: defaultSupervisorPolicy(), governor: () => ({ ...testGovernor(), cwd: root }),
+    childContext: buildLabel(true, false), executors: { host, sandbox: host }, workerFactory: o => { workers++; return new FailingWorker(o.agentId); } });
+  t.after(async () => { host.release.resolve(); await sup.shutdown(); rmSync(root, { recursive: true, force: true }); });
+  const params = { profile: "reader", isolation: "none", taskName: "child", message: "Read." } as const;
+  const spawn = () => sup.spawn("governor", params, "request");
+  const original = assert.rejects(spawn(), /controlled initialization failure/);
+  await host.entered.promise;
+  const duplicate = spawn();
+  await assert.rejects(sup.spawn("governor", { ...params, message: "Other." }, "request"), { code: "DUPLICATE_REQUEST" });
+  assert.deepEqual(sup.list("governor"), []);
+  assert.equal(sup.capacity().reserved, 1);
+  host.release.resolve(); await original;
+  const replay = await duplicate;
+  assert.equal(replay.status, "settled");
+  assert.deepEqual(replay, await spawn());
+  assert.equal(workers, 1);
+  assert.equal(sup.runStore.readSince(0, Infinity).records.filter(r => r.kind === "workspace.staged").length, 1);
+});
+
 for (const phase of ["startup", "on-access"]) test(`contributor ${phase} lookup is owned: cancellation reaps it and stops publication`, async t => {
   const root = mkdtempSync(join(tmpdir(), "rules-lifetime-")), repo = join(root, "repo");
   mkdirSync(join(repo, "nested"), { recursive: true }); writeFileSync(join(repo, "nested/data"), "data");

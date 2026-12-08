@@ -27,7 +27,7 @@ import { parentAgentDir, readParentCompaction } from "./src/parent-compaction.ts
 import { snapshotGoverningHandles, type PinnedGoverningHandle } from "./src/governing-runtime.ts";
 import { prepareThroughEventBus } from "./src/delegated-call.ts";
 import { DELEGATION_GUIDELINES, gateParameters, readParameters, reviewParameters, spawnParameters, waitParameters } from "./src/tools.ts";
-import type { InstructionSet, Isolation, ResolvedModel, ResourceSelection } from "./src/types.ts";
+import type { InstructionSet, Isolation, ResolvedModel } from "./src/types.ts";
 import { AgentsScreen, BADGE_GLYPH, agentPaneRows, agentsBadge, agentsOverview, fileSessionReader, renderHeadless, sanitizeDisplay, widgetLine, type InspectorAction } from "./src/ui.ts";
 import { themeStyle } from "./src/display.ts";
 import { randomUUID } from "node:crypto";
@@ -203,13 +203,7 @@ export default function (pi: ExtensionAPI): void {
   const bindings = new Map<string, SessionBinding>();
   const durableBindings = processRuntime().bindings;
   let currentBinding: SessionBinding | null = null;
-  let closed = false;
-  const contextHost = hostChildContext(pi.events, id => {
-    const binding = currentBinding;
-    if (!binding?.governingActive || binding.currentCtx?.sessionManager.getSessionId() !== binding.sessionId || binding.currentCtx.cwd !== binding.cwd ||
-        typeof binding.supervisor.childContextEvidence !== "function") return undefined;
-    return binding.supervisor.childContextEvidence(id);
-  });
+  let contextHost: ReturnType<typeof hostChildContext> | undefined;
   pi.events.on(HISTORY_CHANNEL, (value) => {
     const request = value as Partial<HistoryRequest> | null;
     const binding = currentBinding;
@@ -241,7 +235,6 @@ export default function (pi: ExtensionAPI): void {
   }
 
   function attach(binding: SessionBinding, ctx: ExtensionContext): SessionBinding {
-    if (closed) throw new Error("STALE_GENERATION: subagent extension runtime has closed");
     if (!(binding.historyAbort instanceof AbortController) || typeof binding.supervisor.historyFeed !== "function") {
       throw new Error("UPGRADE_RESTART_REQUIRED: retained subagent runtime predates the history bridge; restart Pi before using the upgraded extension");
     }
@@ -264,8 +257,11 @@ export default function (pi: ExtensionAPI): void {
     binding.governingActive = true;
     binding.providerActive = true;
     const scope = { rootSessionId: binding.sessionId, cwd: ctx.cwd };
-    binding.childContext = () => binding === currentBinding && binding.governingActive && binding.currentCtx?.sessionManager.getSessionId() === scope.rootSessionId && binding.currentCtx.cwd === scope.cwd ? contextHost.current() : undefined;
-    contextHost.attach(scope);
+    const active = () => binding === currentBinding && binding.governingActive && binding.currentCtx?.sessionManager.getSessionId() === scope.rootSessionId && binding.currentCtx.cwd === scope.cwd;
+    contextHost?.close();
+    contextHost = typeof binding.supervisor.childContextEvidence === "function" ? hostChildContext(pi.events, id => active() ? binding.supervisor.childContextEvidence(id) : undefined) : undefined;
+    binding.childContext = () => active() ? contextHost?.current() : undefined;
+    contextHost?.attach(scope);
     binding.prepareDelegatedCall = (call) => prepareThroughEventBus(pi.events, call);
     finishHandoff?.();
     binding.onSupervisorChange = () => {
@@ -289,8 +285,8 @@ export default function (pi: ExtensionAPI): void {
     finish?.();
   }
 
-  function retireDetachedBinding(binding: SessionBinding): Promise<void> {
-    if (binding.retiring) return binding.retiring;
+  function retireDetachedBinding(binding: SessionBinding): void {
+    if (binding.retiring) return;
     binding.historyAbort.abort();
     binding.providerActive = false;
     binding.prepareDelegatedCall = async () => { throw new Error("STALE_GENERATION: extension runtime did not reattach"); };
@@ -304,19 +300,17 @@ export default function (pi: ExtensionAPI): void {
     }, (error) => {
       console.error(`subagents: failed to retire detached root ${binding.sessionId}:`, error);
     });
-    return retirement;
   }
 
   function beginReloadHandoff(binding: SessionBinding): void {
     const ready = new Promise<void>((resolve) => { binding.finishHandoff = resolve; });
-    binding.childContext = () => undefined;
     binding.prepareDelegatedCall = (call) => ready.then(async () => {
       const prepared = binding.prepareDelegatedCall(call);
       return prepared === null ? call.args : await prepared;
     });
     binding.handoffTimer = setTimeout(() => {
       if (binding.governingActive) return;
-      void retireDetachedBinding(binding);
+      retireDetachedBinding(binding);
     }, RELOAD_HANDOFF_TIMEOUT_MS);
     binding.handoffTimer.unref?.();
   }
@@ -444,29 +438,6 @@ export default function (pi: ExtensionAPI): void {
     return binding;
   }
 
-  function needsContextUpgrade(binding: SessionBinding, selection: ResourceSelection | null): boolean {
-    if (typeof binding.supervisor.childContextEvidence === "function") return false;
-    const contributor = binding.childContext();
-    return contributor?.plan({ ownerId: null, ownerCwd: binding.cwd, ownerData: null, ownerFragments: [], availableFiles: structuredClone(binding.instructions?.contextFiles ?? null), selection }) !== undefined;
-  }
-
-  async function upgradeForContext(binding: SessionBinding, ctx: ExtensionContext, signal: AbortSignal | undefined): Promise<SessionBinding> {
-    const { created, reserved, resident, runnable, queued } = binding.supervisor.capacity();
-    if (created !== 0 || reserved !== 0 || resident !== 0 || runnable !== 0 || queued !== 0 || binding.supervisor.needsRecovery) {
-      throw new Error("UPGRADE_RESTART_REQUIRED: the retained subagent runtime has no child context hook; restart Pi to use it for new children");
-    }
-    signal?.throwIfAborted();
-    const contributor = binding.childContext();
-    const instructions = binding.instructions;
-    detach(binding);
-    await retireDetachedBinding(binding);
-    signal?.throwIfAborted();
-    if (closed || contributor !== contextHost.current() || binding.sessionId !== ctx.sessionManager.getSessionId() || binding.cwd !== ctx.cwd) throw new Error("STALE_GENERATION: subagent extension runtime changed during upgrade");
-    const replacement = governing(ctx);
-    replacement.instructions = instructions;
-    return replacement;
-  }
-
   const caller: CallerId = "governor";
 
   /**
@@ -505,11 +476,7 @@ export default function (pi: ExtensionAPI): void {
       async execute(toolCallId, params, _signal, _onUpdate, ctx) {
         try {
           const p = params as { task_name: string; message: string; profile: "reader" | "writer"; isolation?: Isolation; repo_id?: string; repo_path?: string; base_commit?: string; workspace_path?: string; result_limit?: number; model?: { provider: string; id: string; thinkingLevel?: string }; gate?: GateSpecInput; review?: ReviewSpecInput };
-          const binding = governing(ctx);
-          const skills = parseSelection(params as Record<string, unknown>, "skills");
-          const contextFiles = parseSelection(params as Record<string, unknown>, "context_files");
-          const target = needsContextUpgrade(binding, contextFiles) ? await upgradeForContext(binding, ctx, _signal) : binding;
-          const spawned = await target.supervisor.spawn(caller, {
+          const spawned = await governing(ctx).supervisor.spawn(caller, {
             taskName: p.task_name,
             message: p.message,
             profile: p.profile,
@@ -519,8 +486,8 @@ export default function (pi: ExtensionAPI): void {
             baseCommit: p.base_commit ?? null,
             workspacePath: p.workspace_path ?? null,
             resultLimit: p.result_limit ?? null,
-            skills,
-            contextFiles,
+            skills: parseSelection(params as Record<string, unknown>, "skills"),
+            contextFiles: parseSelection(params as Record<string, unknown>, "context_files"),
             model: p.model ?? null,
             gate: p.gate ?? null,
             review: p.review ?? null,
@@ -912,9 +879,15 @@ export default function (pi: ExtensionAPI): void {
     if (binding) binding.requestStartedAt = event.message.timestamp;
   });
 
-  function detach(binding: SessionBinding): void {
+  pi.on("session_shutdown", async (event, ctx) => {
+    contextHost?.close();
+    contextHost = undefined;
+    stopBackendHost();
+    const sessionId = ctx.sessionManager.getSessionId();
+    const binding = bindings.get(sessionId);
+    if (!binding) return;
     binding.pane.dispose();
-    bindings.delete(binding.sessionId);
+    bindings.delete(sessionId);
     binding.historyAbort.abort();
     if (currentBinding === binding) currentBinding = null;
     binding.governingActive = false;
@@ -927,16 +900,6 @@ export default function (pi: ExtensionAPI): void {
     binding.statusTimer = null;
     publishBadge(binding.ui, null, () => {});
     binding.ui = null;
-  }
-
-  pi.on("session_shutdown", async (event, ctx) => {
-    closed = true;
-    contextHost.close();
-    stopBackendHost();
-    const sessionId = ctx.sessionManager.getSessionId();
-    const binding = bindings.get(sessionId);
-    if (!binding) return;
-    detach(binding);
     let preserve = event.reason === "reload";
     if (preserve) {
       try {

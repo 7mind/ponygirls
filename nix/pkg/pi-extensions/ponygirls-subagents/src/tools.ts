@@ -430,10 +430,10 @@ export function bashTimeoutMs(args: Record<string, unknown>): number {
  * as JSON on stdin, never spliced into source.
  */
 const PRELUDE = `const fs=require('fs'),path=require('path');const a=JSON.parse(fs.readFileSync(0,'utf8'));
-const track=process.argv[1]==='track-access';
+const track=process.argv[1]==='track-access',cwd=track?process.cwd():null;
 const observe=(p,st)=>{try{const real=fs.realpathSync.native(p),dir=st.isDirectory()?real:path.dirname(real);
 const parent=fs.statSync(dir,{bigint:true}),current=fs.statSync(real,{bigint:true});
-if(current.ino===st.ino&&current.dev===st.dev&&current.birthtimeNs===st.birthtimeNs)return {real,receipt:JSON.stringify({path:dir,dev:String(parent.dev),ino:String(parent.ino),birth:String(parent.birthtimeNs)})}}catch{}};
+if(current.ino===st.ino&&current.dev===st.dev&&current.birthtimeNs===st.birthtimeNs)return {real,receipt:JSON.stringify({cwd,path:dir,dev:String(parent.dev),ino:String(parent.ino),birth:String(parent.birthtimeNs)})}}catch{}};
 const report=(initial,p,st)=>{if(!initial)return;const final=observe(p,st);if(final&&initial.real===final.real&&initial.receipt===final.receipt)try{fs.writeSync(3,initial.receipt)}catch{}};
 const useFile=(p,flag,fn)=>{if(!track)return fn(p);const fd=fs.openSync(p,flag);try{const st=fs.fstatSync(fd,{bigint:true}),initial=observe(p,st),value=fn(fd);
 if(process.platform==='linux')report(initial,'/proc/self/fd/'+fd,st);else if(st.nlink===1n&&fs.fstatSync(fd,{bigint:true}).nlink===1n)report(initial,p,st);return value}finally{fs.closeSync(fd)}};

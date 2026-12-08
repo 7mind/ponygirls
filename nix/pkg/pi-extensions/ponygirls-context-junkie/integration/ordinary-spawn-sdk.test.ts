@@ -3,7 +3,7 @@ import { writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { runSpawn, toolResult, verifyExplicitSpawn, type SpawnLayout } from "../../ponygirls-subagents/tests/ordinary-spawn-fixture.ts";
+import { runObservedSpawn, toolResult, verifyExplicitSpawn, type SpawnLayout } from "../../ponygirls-subagents/tests/ordinary-spawn-fixture.ts";
 import { INSTRUCTION_CONTRIBUTOR_ID, instructionInventory } from "../child.ts";
 
 function install(enabled: boolean, first: boolean) {
@@ -16,14 +16,14 @@ function install(enabled: boolean, first: boolean) {
 }
 
 for (const selection of ["omit", "named", "all"] as const) test(`ordinary spawn with Context junkie off and ${selection} resources`, async t => {
-  const result = await runSpawn(t, selection, { inspect: INSTRUCTION_CONTRIBUTOR_ID, install: install(false, false) });
+  const result = await runObservedSpawn(t, selection, { inspect: INSTRUCTION_CONTRIBUTOR_ID, install: install(false, false) });
   await verifyExplicitSpawn(t, selection, result);
   assert.deepEqual(result.registrations, []);
   assert.deepEqual(instructionInventory(result.evidence).map(row => [row.paths, row.complete]), [[[], false]]);
 });
 
 for (const first of [true, false]) test(`Context junkie loaded ${first ? "before" : "after"} Subagents contributes child rules`, async t => {
-  const { child, registrations, evidence, history, journal, localRule } = await runSpawn(t, "named", { inspect: INSTRUCTION_CONTRIBUTOR_ID, install: install(true, first), namedPath: "CLAUDE.md" });
+  const { child, registrations, evidence, history, journal, localRule } = await runObservedSpawn(t, "named", { inspect: INSTRUCTION_CONTRIBUTOR_ID, install: install(true, first), namedPath: "CLAUDE.md" });
   assert.ok(registrations.includes("registered"));
   assert.match(JSON.stringify(child[0].messages), /STOCK_RULE_PROJECT/);
   assert.match(JSON.stringify(child[0].messages), /PROVIDED_NON_DEFAULT_LOCAL_RULE/);
@@ -37,7 +37,7 @@ for (const first of [true, false]) test(`Context junkie loaded ${first ? "before
 });
 
 test("revoking child discovery leaves ordinary selected instructions usable", async t => {
-  const result = await runSpawn(t, "named", { inspect: INSTRUCTION_CONTRIBUTOR_ID, install: install(true, true), command: "/context-junkie off" });
+  const result = await runObservedSpawn(t, "named", { inspect: INSTRUCTION_CONTRIBUTOR_ID, install: install(true, true), command: "/context-junkie off" });
   assert.ok(result.registrations.includes("registered"));
   await verifyExplicitSpawn(t, "named", result);
   assert.doesNotMatch(JSON.stringify(result.child[0].messages), /PROVIDED_NON_DEFAULT_LOCAL_RULE/);

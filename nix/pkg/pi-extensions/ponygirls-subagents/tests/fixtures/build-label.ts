@@ -1,14 +1,15 @@
+import { join } from "node:path";
 import { type ChildContextContributor } from "../../../child-context/contract.ts";
 
 export function buildLabel(startup: boolean, access: boolean) {
-  const ancestorNames = ["BUILD_LABEL"];
+  const name = "BUILD_LABEL";
   const contributor: ChildContextContributor = {
     id: "build-label",
     plan(spawn) {
       if (!startup && !access) return undefined;
       return {
         availableFiles: spawn.availableFiles, selection: spawn.selection,
-        workspace: startup ? { ancestorNames, relativeFiles: [], knownPaths: [] } : null,
+        workspace: startup ? directories => directories.map(directory => ({ directory, names: [name], required: false })) : null,
         prepare(selected, result) {
           if ("error" in result) throw result.error;
           return { files: [...selected, ...result.files], data: "label", verifyInstallation: true };
@@ -17,14 +18,20 @@ export function buildLabel(startup: boolean, access: boolean) {
       };
     },
     observes: input => access && input.tool === "read",
-    onAccess(input) {
-      if (!access || input.tool !== "read") return undefined;
+    onAccess(input, directory) {
+      const label = join(directory.path, name);
+      if (!access || input.tool !== "read" || input.files.some(f => f.path === label) || input.accepted.some(f => f.key === label)) return undefined;
       return {
-        ancestorNames, knownPaths: [...input.files.map(file => file.path), ...input.accepted.map(fragment => fragment.key)],
+        workspace: () => [{ directory: directory.path, names: [name], required: false }],
         finish(files) {
           if (!files.length) return undefined;
-          const fragments = files.map(file => ({ key: file.path, text: `Build: ${file.content}` }));
-          return { fragments, prefix: fragments.map(fragment => fragment.text + "\n").join("") };
+          let prefix = "";
+          const fragments = files.map(file => {
+            const offset = prefix.length, text = `Build: ${file.content}`;
+            prefix += text + "\n";
+            return { key: file.path, text, offset, replay: "tool-result-only" as const };
+          });
+          return { fragments, prefix };
         },
         failure: () => "Build label unavailable\n",
       };

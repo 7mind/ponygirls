@@ -15,7 +15,7 @@ import {
   type AgentSession, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import subagents from "../index.ts";
-import { requestChildContextEvidence } from "../../child-context/contract.ts";
+import { registerChildContext, requestChildContextEvidence } from "../../child-context/contract.ts";
 import type { Supervisor } from "../src/supervisor.ts";
 
 const CHILD_PROVIDER = "reload-child";
@@ -194,19 +194,21 @@ test("a subagent session survives reload and continues with a rotated provider a
   assert.deepEqual(errors, []);
 });
 
-test("ordinary listing and history survive reload from a retained runtime without child context evidence", async (t) => {
+test("a retained supervisor without child context keeps listing, history and ordinary spawn without planning", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "sa-legacy-capability-"));
   const existing = process.env["PI_CODING_AGENT_DIR"];
   process.env["PI_CODING_AGENT_DIR"] = dir;
   const runtimeKey = Symbol.for("ponygirls.subagents.process-runtime.v1");
-  type Retained = { supervisor: Pick<Supervisor, "refreshBackendAuthority" | "storageFailure" | "list" | "listWithCapacity" | "historyFeed" | "shutdown" | "noticesSince" | "cancelCallerWaits">; handoffTimer: ReturnType<typeof setTimeout> | null };
+  type Retained = { supervisor: Pick<Supervisor, "refreshBackendAuthority" | "storageFailure" | "list" | "listWithCapacity" | "historyFeed" | "shutdown" | "noticesSince" | "cancelCallerWaits" | "gateController" | "spawn">; handoffTimer: ReturnType<typeof setTimeout> | null };
   const retained = () => (globalThis as Record<symbol, { bindings: Map<string, Retained> } | undefined>)[runtimeKey]?.bindings;
   let session: AgentSession | undefined;
   let legacyBinding: Retained | undefined;
   let root: string | undefined;
   const reports: Array<{ content: string; error: boolean }> = [];
   const errors: unknown[] = [];
-  const inspected: unknown[] = [];
+  const inspected: unknown[] = [], refusals: string[] = [];
+  let plans = 0;
+  const server = createServer((_req, res) => sse(res, false));
   t.after(async () => {
     try {
       if (session) {
@@ -219,29 +221,38 @@ test("ordinary listing and history survive reload from a retained runtime withou
         retained()?.delete(root);
       }
     } finally {
+      server.closeAllConnections(); server.close();
       if (existing === undefined) delete process.env["PI_CODING_AGENT_DIR"];
       else process.env["PI_CODING_AGENT_DIR"] = existing;
       rmSync(dir, { recursive: true, force: true });
     }
   });
   initTheme("dark", false);
-  writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ maxOpenAgents: 1, maxResidentWorkers: 1, maxRunnable: 1 }));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const address = server.address(); assert.ok(address && typeof address !== "string");
+  writeFileSync(join(dir, "subagents-policy.json"), JSON.stringify({ maxOpenAgents: 1, maxResidentWorkers: 1, maxRunnable: 1, allowedModels: [{ provider: CHILD_PROVIDER, id: CHILD_MODEL }] }));
   const settingsManager = SettingsManager.inMemory({ compaction: { enabled: false }, retry: { enabled: false } });
   const modelRuntime = await ModelRuntime.create({ authPath: join(dir, "auth.json"), modelsPath: null, refreshOnCreate: false });
+  const models = [{ id: CHILD_MODEL, name: "Fixture", reasoning: false, input: ["text" as const], contextWindow: 100_000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }];
+  modelRuntime.registerProvider(CHILD_PROVIDER, { api: "openai-completions", baseUrl: `http://127.0.0.1:${address.port}/v1`, apiKey: "fixture", models });
   let request = 0;
   modelRuntime.registerProvider("legacy-governor", {
     api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1", apiKey: "fixture",
-    models: [{ id: "scripted", name: "Governor", reasoning: false, input: ["text"], contextWindow: 100_000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+    models,
     streamSimple(model, ctx) {
-      if (++request % 2 === 1) return assistant(model, [{ type: "toolCall", id: `list-${request}`, name: "list_agents", arguments: {} }], "toolUse");
+      request++;
+      if (request === 1 || request === 3) return assistant(model, [{ type: "toolCall", id: `list-${request}`, name: "list_agents", arguments: {} }], "toolUse");
+      if (request === 5) return assistant(model, [{ type: "toolCall", id: "fresh-spawn", name: "spawn_agent", arguments: { task_name: "child", profile: "reader", isolation: "none", message: "Read.", model: { provider: CHILD_PROVIDER, id: CHILD_MODEL } } }], "toolUse");
       const result = ctx.messages.at(-1);
-      assert.ok(result?.role === "toolResult" && result.content[0]?.type === "text");
-      reports.push({ content: result.content[0].text, error: result.isError });
+      if (result?.role === "toolResult" && result.content[0]?.type === "text") reports.push({ content: result.content[0].text, error: result.isError });
       return assistant(model, [{ type: "text", text: "listed" }], "stop");
     },
   });
   const legacyCapability = (pi: ExtensionAPI) => {
+    const stops: Array<() => void> = [];
     pi.on("session_shutdown", (event, ctx) => {
+      for (const stop of stops) stop();
       if (event.reason !== "reload") return;
       root = join(dir, "subagents", ctx.sessionManager.getSessionId());
       legacyBinding = retained()?.get(root);
@@ -249,6 +260,7 @@ test("ordinary listing and history survive reload from a retained runtime withou
       const sup = legacyBinding.supervisor;
       legacyBinding.supervisor = {
         refreshBackendAuthority: () => sup.refreshBackendAuthority(),
+        gateController: sup.gateController, spawn: (...args) => sup.spawn(...args),
         get storageFailure() { return sup.storageFailure; },
         list: caller => sup.list(caller), listWithCapacity: caller => sup.listWithCapacity(caller),
         historyFeed: (caller, signal) => sup.historyFeed(caller, signal), shutdown: () => sup.shutdown(),
@@ -258,7 +270,9 @@ test("ordinary listing and history survive reload from a retained runtime withou
     pi.on("session_start", (event, ctx) => {
       if (event.reason !== "reload") return;
       const rootSessionId = ctx.sessionManager.getSessionId();
-      inspected.push(requestChildContextEvidence(pi.events, { rootSessionId, cwd: ctx.cwd }, "build-label"));
+      const scope = { rootSessionId, cwd: ctx.cwd };
+      for (const id of ["build-label", "other-label"]) stops.push(registerChildContext(pi.events, scope, { id, plan() { plans++; throw new Error("unsupported supervisor called plan"); } }, reason => refusals.push(reason)));
+      inspected.push(requestChildContextEvidence(pi.events, scope, "build-label"));
       pi.events.emit("ponygirls-subagents:history-v1", { rootSessionId, respond: (feed: ReturnType<Supervisor["historyFeed"]>) => inspected.push(feed.sources()) });
     });
   };
@@ -270,7 +284,7 @@ test("ordinary listing and history survive reload from a retained runtime withou
   const model = modelRuntime.getModel("legacy-governor", "scripted");
   assert.ok(model);
   ({ session } = await createAgentSession({ cwd: dir, agentDir: dir, modelRuntime, model, settingsManager, resourceLoader,
-    thinkingLevel: "off", tools: ["list_agents"], sessionManager: SessionManager.create(dir, join(dir, "sessions")) }));
+    thinkingLevel: "off", tools: ["list_agents", "spawn_agent"], sessionManager: SessionManager.create(dir, join(dir, "sessions")) }));
   await session.bindExtensions({ mode: "rpc", onError: error => errors.push(error) });
   await session.prompt("list before reload");
   await session.reload();
@@ -279,6 +293,11 @@ test("ordinary listing and history survive reload from a retained runtime withou
   assert.equal(reports[1]!.error, false, reports[1]!.content);
   assert.deepEqual(reports[1], reports[0]);
   assert.deepEqual(JSON.parse(reports[1]!.content).capacity.limits, { maxRunnable: 1, maxResidentWorkers: 1, maxOpenAgents: 1 });
+  await session.prompt("spawn an ordinary child");
+  assert.equal(plans, 0);
+  assert.deepEqual(refusals, []);
+  assert.equal(reports[2]!.error, false, reports[2]!.content);
+  assert.equal(JSON.parse(reports[2]!.content).path, "/root/child");
   assert.deepEqual(inspected, [undefined, []]);
   assert.deepEqual(errors, []);
 });

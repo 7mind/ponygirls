@@ -1,0 +1,229 @@
+diff --git a/packages/coding-agent/src/core/compaction/utils.ts b/packages/coding-agent/src/core/compaction/utils.ts
+--- a/packages/coding-agent/src/core/compaction/utils.ts
++++ b/packages/coding-agent/src/core/compaction/utils.ts
+@@ -3,7 +3,7 @@
+  */
+ 
+ import type { AgentMessage } from "@earendil-works/pi-agent-core";
+-import { contentText, type Message } from "@earendil-works/pi-ai";
++import { contentText, type Message, normalizeContext, type ToolResultMessage, type TranscriptContext } from "@earendil-works/pi-ai";
+ import { sliceHead } from "../tools/truncate.ts";
+ 
+ // ============================================================================
+@@ -94,14 +94,30 @@
+ /** Maximum characters for a tool result in serialized summaries. */
+ const TOOL_RESULT_MAX_CHARS = 2000;
+ 
+-/**
+- * Truncate text to a maximum character length for summarization.
+- * Keeps the beginning and appends a truncation marker.
+- */
+-function truncateForSummary(text: string, maxChars: number): string {
+-	if (text.length <= maxChars) return text;
+-	const truncatedChars = text.length - maxChars;
+-	return `${sliceHead(text, maxChars)}\n\n[... ${truncatedChars} more characters truncated]`;
++export interface SummaryToolSource {
++	readonly message: ToolResultMessage;
++	readonly visibleChars: number;
++}
++
++const summaryToolSources = Symbol("summaryToolSources");
++
++export function getSummaryToolSources(context: TranscriptContext): readonly SummaryToolSource[] | undefined {
++	return (context as TranscriptContext & { [summaryToolSources]?: readonly SummaryToolSource[] })[summaryToolSources];
++}
++
++export function prepareSummaryConversation(messages: Message[]) {
++	const sources: SummaryToolSource[] = [];
++	return {
++		text: renderConversation(messages, sources),
++		context(promptText: string): TranscriptContext {
++			const context = normalizeContext({
++				systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
++				messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
++			});
++			if (sources.length) Object.defineProperty(context, summaryToolSources, { value: sources });
++			return context;
++		},
++	};
+ }
+ 
+ /**
+@@ -119,6 +135,10 @@
+  * tool calls, and tool results record what happened.
+  */
+ export function serializeConversation(messages: Message[]): string {
++	return renderConversation(messages, undefined);
++}
++
++function renderConversation(messages: Message[], sources: SummaryToolSource[] | undefined): string {
+ 	const parts: string[] = [];
+ 
+ 	for (const msg of messages) {
+@@ -147,7 +167,11 @@
+ 		} else if (msg.role === "toolResult") {
+ 			const content = contentText(msg.content, "");
+ 			if (content) {
+-				parts.push(`[Tool result]: ${truncateForSummary(content, TOOL_RESULT_MAX_CHARS)}`);
++				const cut = content.length > TOOL_RESULT_MAX_CHARS;
++				const visible = cut ? sliceHead(content, TOOL_RESULT_MAX_CHARS) : content;
++				sources?.push({ message: msg, visibleChars: visible.length });
++				const suffix = cut ? `\n\n[... ${content.length - TOOL_RESULT_MAX_CHARS} more characters truncated]` : "";
++				parts.push(`[Tool result]: ${visible}${suffix}`);
+ 			}
+ 		}
+ 	}
+diff --git a/packages/coding-agent/src/core/compaction/compaction.ts b/packages/coding-agent/src/core/compaction/compaction.ts
+--- a/packages/coding-agent/src/core/compaction/compaction.ts
++++ b/packages/coding-agent/src/core/compaction/compaction.ts
+@@ -9,7 +9,6 @@
+ import {
+ 	contentText,
+ 	getCurrentSystemMessage,
+-	normalizeContext,
+ 	type RetryCallbacks,
+ 	type RetryPolicy,
+ 	retryAssistantCall,
+@@ -40,8 +39,7 @@
+ 	extractFileOpsFromMessage,
+ 	type FileOperations,
+ 	formatFileOperations,
+-	SUMMARIZATION_SYSTEM_PROMPT,
+-	serializeConversation,
++	prepareSummaryConversation,
+ } from "./utils.ts";
+ 
+ // ============================================================================
+@@ -812,6 +810,7 @@
+ async function retryCutOffSummary(
+ 	response: AssistantMessage,
+ 	promptText: string,
++	buildSummarizationContext: (prompt: string) => TranscriptContext,
+ 	model: Model<any>,
+ 	options: SimpleStreamOptions,
+ 	summaryTokens: number | undefined,
+@@ -890,20 +889,6 @@
+ 	).text;
+ }
+ 
+-/** Build the provider context for a standalone summary request. */
+-function buildSummarizationContext(promptText: string): TranscriptContext {
+-	return normalizeContext({
+-		systemPrompt: SUMMARIZATION_SYSTEM_PROMPT,
+-		messages: [
+-			{
+-				role: "user",
+-				content: [{ type: "text", text: promptText }],
+-				timestamp: Date.now(),
+-			},
+-		],
+-	});
+-}
+-
+ /** Generate or update a conversation summary and return its provider usage. */
+ export async function generateSummaryWithUsage(
+ 	currentMessages: AgentMessage[],
+@@ -939,7 +924,7 @@
+ 	// Serialize conversation to text so model doesn't try to continue it
+ 	// Convert to LLM messages first (handles custom types like bashExecution, custom, etc.)
+ 	const llmMessages = convertToLlm(currentMessages);
+-	const conversationText = serializeConversation(llmMessages);
++	const { text: conversationText, context: buildSummarizationContext } = prepareSummaryConversation(llmMessages);
+ 
+ 	// Build the prompt with conversation wrapped in tags
+ 	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
+@@ -961,6 +946,7 @@
+ 	const { response, usage, lengthRetries } = await retryCutOffSummary(
+ 		firstResponse,
+ 		promptText,
++		buildSummarizationContext,
+ 		model,
+ 		completionOptions,
+ 		summaryTokens,
+@@ -1333,7 +1319,7 @@
+ 	summaryTokens?: number,
+ ): Promise<{ text: string; usage: Usage; lengthRetries: number }> {
+ 	const llmMessages = convertToLlm(messages);
+-	const conversationText = serializeConversation(llmMessages);
++	const { text: conversationText, context: buildSummarizationContext } = prepareSummaryConversation(llmMessages);
+ 	let promptText = `# Conversation\n${conversationText}\n\n# Instructions\n${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+ 	if (customInstructions) {
+ 		promptText = `${promptText}\n\nAdditional focus: ${customInstructions}`;
+@@ -1352,6 +1338,7 @@
+ 	const { response, usage, lengthRetries } = await retryCutOffSummary(
+ 		firstResponse,
+ 		promptText,
++		buildSummarizationContext,
+ 		model,
+ 		completionOptions,
+ 		summaryTokens,
+diff --git a/packages/coding-agent/src/core/compaction/branch-summarization.ts b/packages/coding-agent/src/core/compaction/branch-summarization.ts
+--- a/packages/coding-agent/src/core/compaction/branch-summarization.ts
++++ b/packages/coding-agent/src/core/compaction/branch-summarization.ts
+@@ -7,7 +7,7 @@
+ 
+ import type { AgentMessage, StreamFn, ThinkingLevel } from "@earendil-works/pi-agent-core";
+ import type { RetryCallbacks, RetryPolicy } from "@earendil-works/pi-ai";
+-import { contentText, normalizeContext } from "@earendil-works/pi-ai";
++import { contentText } from "@earendil-works/pi-ai";
+ import type { Model, SimpleStreamOptions, Usage } from "@earendil-works/pi-ai/compat";
+ import {
+ 	convertToLlm,
+@@ -28,8 +28,7 @@
+ 	extractFileOpsFromMessage,
+ 	type FileOperations,
+ 	formatFileOperations,
+-	SUMMARIZATION_SYSTEM_PROMPT,
+-	serializeConversation,
++	prepareSummaryConversation,
+ } from "./utils.ts";
+ 
+ // ============================================================================
+@@ -337,7 +336,7 @@
+ 	// Transform to LLM-compatible messages, then serialize to text
+ 	// Serialization prevents the model from treating it as a conversation to continue
+ 	const llmMessages = convertToLlm(messages);
+-	const conversationText = serializeConversation(llmMessages);
++	const conversation = prepareSummaryConversation(llmMessages);
+ 
+ 	// Build prompt
+ 	let instructions: string;
+@@ -348,21 +347,13 @@
+ 	} else {
+ 		instructions = BRANCH_SUMMARY_PROMPT;
+ 	}
+-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${instructions}`;
+-
+-	const summarizationMessages = [
+-		{
+-			role: "user" as const,
+-			content: [{ type: "text" as const, text: promptText }],
+-			timestamp: Date.now(),
+-		},
+-	];
++	const promptText = `<conversation>\n${conversation.text}\n</conversation>\n\n${instructions}`;
+ 
+ 	// Call LLM for summarization. Prefer the session stream function so SDK
+ 	// request behavior (timeouts, retries, attribution headers) stays consistent
+ 	// without running through agent state/events. Retried via completeSummarization
+ 	// so transient stream drops reuse the configured retry policy.
+-	const context = normalizeContext({ systemPrompt: SUMMARIZATION_SYSTEM_PROMPT, messages: summarizationMessages });
++	const context = conversation.context(promptText);
+ 	const requestOptions: SimpleStreamOptions = { apiKey, headers, env, signal };
+ 	if (model.reasoning && thinkingLevel && thinkingLevel !== "off") {
+ 		requestOptions.reasoning = thinkingLevel;
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -46,9 +46,11 @@
+ 	generateSummary,
+ 	generateSummaryWithUsage,
+ 	getLastAssistantUsage,
++	getSummaryToolSources,
+ 	prepareBranchEntries,
+ 	serializeConversation,
+ 	shouldCompact,
++	type SummaryToolSource,
+ 	SummarizationError,
+ } from "./core/compaction/index.ts";
+ export { createEventBus, type EventBus, type EventBusController } from "./core/event-bus.ts";

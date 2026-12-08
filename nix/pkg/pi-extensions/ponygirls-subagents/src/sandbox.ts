@@ -21,7 +21,7 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { err } from "./errors.ts";
-import type { AccessDirectory } from "../../child-context/filesystem.ts";
+import type { AccessDirectory } from "../../child-context/contract.ts";
 
 /** The restricted filesystem view of one sandboxed tool job. */
 export interface SandboxView {
@@ -78,16 +78,16 @@ export interface ToolJobSpec {
   view: SandboxView | null;
 }
 
-function decodeAccessDirectory(bytes: Buffer): AccessDirectory | undefined {
+function decodeAccessDirectory(bytes: Buffer): ToolJobResult["accessDirectory"] {
   try {
     const target = JSON.parse(bytes.toString("utf8"));
-    if (typeof target?.path === "string" && isAbsolute(target.path) && [target.dev, target.ino, target.birth].every(v => typeof v === "string" && /^\d+$/.test(v))) return target;
+    if (typeof target?.path === "string" && isAbsolute(target.path) && typeof target.cwd === "string" && isAbsolute(target.cwd) && [target.dev, target.ino, target.birth].every(v => typeof v === "string" && /^\d+$/.test(v))) return target;
   } catch { return undefined; }
   return undefined;
 }
 
 export interface ToolJobResult {
-  accessDirectory?: AccessDirectory;
+  accessDirectory?: AccessDirectory & { cwd: string };
   operationId: string;
   exitCode: number | null;
   signal: string | null;

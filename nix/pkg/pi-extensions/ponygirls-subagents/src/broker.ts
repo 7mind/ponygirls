@@ -13,8 +13,8 @@
  */
 
 import { readFileSync, realpathSync } from "node:fs";
-import { dirname, join, relative } from "node:path";
-import type { WorkspaceRead } from "../../child-context/contract.ts";
+import { join, relative } from "node:path";
+import type { WorkspaceFileGroup } from "../../child-context/contract.ts";
 import { MAX_INSTRUCTION_BYTES, parseInstructionSet } from "./instructions.ts";
 import type { ContextFile } from "./types.ts";
 import { randomUUID } from "node:crypto";
@@ -22,7 +22,7 @@ import { err } from "./errors.ts";
 import { resolveExe } from "./sandbox.ts";
 import { authorizeTool, pathWithin } from "./policy.ts";
 import { TOOL_SCRIPTS, bashTimeoutMs, validateToolArgs } from "./tools.ts";
-import { directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
+import { checkoutDirectories, directoryIdentity, type WorkspaceAncestor, type WorkspaceCorridor, type WorkspaceReaderInput } from "../../child-context/filesystem.ts";
 import type { SandboxView, ToolExecutor, ToolJobResult, ToolJobSpec } from "./sandbox.ts";
 import type { RunStore } from "./store.ts";
 import type { AgentId, GrantSet, OperationId } from "./types.ts";
@@ -415,31 +415,31 @@ export class ToolBroker {
     }
   }
 
-  async readWorkspace(caller: Pick<BrokerCaller, "agentId" | "sandbox" | "writableRoot" | "workdir">, corridor: WorkspaceCorridor, request: WorkspaceRead, signal?: AbortSignal): Promise<ContextFile[]> {
+  async readWorkspace(caller: Pick<BrokerCaller, "agentId" | "sandbox" | "writableRoot" | "workdir">, corridor: WorkspaceCorridor, groups: readonly WorkspaceFileGroup[], signal?: AbortSignal): Promise<ContextFile[]> {
     signal?.throwIfAborted();
     if (this.disposed) throw err("NOT_RUNNING", "Workspace resource lookup cannot start after shutdown");
-    const script = readFileSync(new URL("../../child-context/workspace-reader.cjs", import.meta.url), "utf8");
+    if (!Array.isArray(groups)) throw err("INVALID", "Invalid workspace read groups");
+    if (!groups.length) return [];
     if (corridor.kind === "checkout" && caller.sandbox) {
-      const ancestors: WorkspaceAncestor[] = [];
-      const top = realpathSync.native(corridor.root), cwd = realpathSync.native(caller.workdir);
-      if (!pathWithin(cwd, top)) throw err("WORKSPACE_UNAVAILABLE", "Workspace resource checkout does not contain the allocated cwd");
+      const dirs = checkoutDirectories(corridor.root, caller.workdir);
+      const ancestors: WorkspaceAncestor[] = [], top = dirs[0]!;
+      const requested = new Set(groups.map(g => g.directory));
       const roots = [...caller.sandbox.readRoots, ...(caller.sandbox.readOnlyRoots ?? []), caller.sandbox.tmpDir];
       if (caller.writableRoot) roots.push(caller.writableRoot);
       const mounts = [...new Set(roots)].flatMap(view => {
         try { return [{ view, source: realpathSync.native(view) }]; } catch { return []; }
       });
-      for (let dir = cwd; ; dir = dirname(dir)) {
+      for (const dir of dirs.filter(d => requested.has(d))) {
         const paths = mounts.filter(m => pathWithin(dir, m.source)).map(m => ({
           path: join(m.view, relative(m.source, dir)),
           scope: pathWithin(top, m.source) ? join(m.view, relative(m.source, top)) : m.view,
         }));
-        ancestors.unshift({ identity: directoryIdentity(dir), paths });
-        if (dir === top) break;
-        if (ancestors.length > 128) throw err("INVALID", "Workspace resource path too deep");
+        ancestors.push({ identity: directoryIdentity(dir), paths });
       }
       corridor = { ...corridor, ancestors };
     }
-    const stdin = JSON.stringify({ ...request, workdir: caller.workdir, corridor, limit: MAX_INSTRUCTION_BYTES } satisfies WorkspaceReaderInput);
+    const script = readFileSync(new URL("../../child-context/workspace-reader.cjs", import.meta.url), "utf8");
+    const stdin = JSON.stringify({ groups, workdir: caller.workdir, corridor, limit: MAX_INSTRUCTION_BYTES } satisfies WorkspaceReaderInput);
     if (Buffer.byteLength(stdin) > TOOL_MAX_OUTPUT) throw err("PAYLOAD_TOO_LARGE", "Workspace read request exceeds limit");
     const spec = this.jobSpec(caller.sandbox, caller.writableRoot, randomUUID(), [process.execPath, "--input-type=commonjs", "-e", script], caller.workdir, stdin, TOOL_TIMEOUT_MS);
     const executor = this.executorFor(spec);

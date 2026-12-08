@@ -90,8 +90,13 @@ export default function contextJunkie(pi: ExtensionAPI): void {
       return { grants, mainFiles: presented };
     }, agentDir);
     contributor = source;
-    try { unregister = registerChildContext(pi.events, { rootSessionId: id, cwd: ctx.cwd }, source); }
-    catch (error) { revokeContributor(); throw error; }
+    try {
+      unregister = registerChildContext(pi.events, { rootSessionId: id, cwd: ctx.cwd }, source, reason => {
+        const detail = `Context junkie: subagent discovery unavailable: ${reason}`;
+        if (ctx.mode === "tui" || ctx.mode === "rpc") ctx.ui.notify(detail, "warning");
+        else console.warn(detail);
+      });
+    } catch (error) { revokeContributor(); throw error; }
   }
 
   function refresh(ctx: ExtensionContext, entries?: readonly SessionEntry[]) {

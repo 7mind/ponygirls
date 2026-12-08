@@ -85,36 +85,42 @@ for (const loaded of [false, true]) {
     assert.equal(git("worktree", "list", "--porcelain"), allocations);
   });
 
-  test(`${mode}: a committed spawn is replayable even before its failing initialization settles`, async t => {
+  for (const fail of [false, true]) test(`${mode}: duplicate spawns wait for ${fail ? "failed" : "successful"} initialization`, async t => {
     const { repo, open } = fixture(t, loaded);
     const entered = Promise.withResolvers<void>(), finish = Promise.withResolvers<void>();
-    class RejectingWorker extends CtlWorker {
+    let workers = 0;
+    class InitializingWorker extends CtlWorker {
       override async request(op: string, payload: unknown) {
-        if (op !== "initialize") return super.request(op, payload);
-        entered.resolve();
-        await finish.promise;
-        throw new Error("controlled initialization failure");
+        if (op === "initialize") {
+          entered.resolve();
+          await finish.promise;
+          if (fail) throw new Error("controlled initialization failure");
+        }
+        return super.request(op, payload);
       }
     }
-    const sup = open(repo, { workerFactory: o => new RejectingWorker(o.agentId) });
-    const params = { taskName: "reader", message: "Read.", profile: "reader" } as const;
-    const first = assert.rejects(sup.spawn("governor", params, "id"), /controlled initialization failure/);
+    const sup = open(repo, { workerFactory: o => { workers++; return new InitializingWorker(o.agentId); } });
+    const params = { taskName: "child", message: "Read.", profile: "reader", isolation: "none" } as const;
+    const spawn = () => sup.spawn("governor", params, "request");
+    const first = spawn(), initiating = fail ? assert.rejects(first, /controlled initialization failure/) : first;
+    const queued = spawn();
     await entered.promise;
     const [accepted] = sup.list("governor");
-    const concurrent = sup.spawn("governor", params, "id").then(result => ({ result }), error => ({ error }));
-    try {
-      await assert.rejects(sup.spawn("governor", { ...params, message: "Changed." }, "id"), { code: "DUPLICATE_REQUEST" });
-    } finally {
-      finish.resolve();
-      await first;
-    }
-    const replay = await concurrent;
-    assert.ok("result" in replay, "concurrent replay must not inherit the initialization error");
-    assert.equal(replay.result.agentId, accepted.id);
-    assert.equal(replay.result.taskRunId, accepted.currentTaskRunId);
-    const later = await sup.spawn("governor", params, "id");
-    assert.equal(later.agentId, replay.result.agentId);
-    assert.equal(later.taskRunId, replay.result.taskRunId);
+    const replies: string[] = [];
+    const duplicates = Promise.allSettled([queued, spawn().finally(() => replies.push("replay"))]);
+    const conflict = assert.rejects(sup.spawn("governor", { ...params, message: "Changed." }, "request"), { code: "DUPLICATE_REQUEST" }).then(() => replies.push("conflict"));
+    await new Promise(resolve => setImmediate(resolve));
+    const early = replies.slice();
+    finish.resolve();
+    await initiating;
+    await conflict;
+    assert.deepEqual(early, [], "neither replay nor conflict may pass an initializing worker");
+    const later = await spawn();
+    assert.equal(later.status, fail ? "settled" : "running");
+    assert.equal(later.agentId, accepted.id);
+    assert.equal(later.taskRunId, accepted.currentTaskRunId);
+    assert.deepEqual(await duplicates, [later, later].map(value => ({ status: "fulfilled", value })));
+    assert.equal(workers, 1);
     assert.equal(sup.list("governor").length, 1);
   });
 }

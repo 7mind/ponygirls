@@ -4,12 +4,12 @@ import { dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import {
-  PROJECT_CONTEXT_FILE_NAMES, resolveReadPath, resolveToCwd,
+  resolveReadPath, resolveToCwd,
   type ContextWithSystemEvent, type ExtensionAPI, type ExtensionContext, type SessionEntry, type ToolExecutionEndEvent, type ToolExecutionStartEvent, type ToolResultEvent,
 } from "@earendil-works/pi-coding-agent";
-import type { ContextFile } from "../child-context/contract.ts";
-import { directoryIdentity, type AccessDirectory, type WorkspaceReaderInput } from "../child-context/filesystem.ts";
-import { MAX_INSTRUCTION_BYTES, renderProjectContextFile } from "./rules.ts";
+import type { AccessDirectory, ContextFile } from "../child-context/contract.ts";
+import { directoryChain, directoryIdentity, type WorkspaceReaderInput } from "../child-context/filesystem.ts";
+import { MAX_INSTRUCTION_BYTES, decodeInstruction, nestedInstructionGroups, renderProjectContextFile } from "./rules.ts";
 
 export const SNAPSHOTS = "context-junkie.nested";
 const READER = fileURLToPath(new URL("../child-context/workspace-reader.cjs", import.meta.url));
@@ -96,12 +96,14 @@ export function projectNested(ctx: ExtensionContext, base: readonly ContextFile[
 function readNested(cwd: string, access: AccessDirectory, known: Set<string>, signal: AbortSignal): Promise<ContextFile[]> {
   return new Promise((accept, reject) => {
     const workdir = realpathSync.native(cwd);
+    const groups = nestedInstructionGroups(directoryChain(workdir, access.path), known);
+    if (!groups.length) { accept([]); return; }
     const child = execFile(process.execPath, [READER], { cwd: workdir, env: {}, timeout: 5000, signal, maxBuffer: 8 * MAX_INSTRUCTION_BYTES }, (error, stdout) => {
       if (error) { reject(error); return; }
-      try { accept(JSON.parse(stdout)); } catch (cause) { reject(cause); }
+      try { accept((JSON.parse(stdout) as ContextFile[]).map(decodeInstruction)); } catch (cause) { reject(cause); }
     });
     child.stdin!.on("error", reject);
-    child.stdin!.end(JSON.stringify({ workdir, corridor: { kind: "access", directory: access }, ancestorNames: PROJECT_CONTEXT_FILE_NAMES, relativeFiles: [], knownPaths: [...known], limit: MAX_INSTRUCTION_BYTES } satisfies WorkspaceReaderInput));
+    child.stdin!.end(JSON.stringify({ workdir, corridor: { kind: "access", directory: access, cwd: workdir }, groups, limit: MAX_INSTRUCTION_BYTES } satisfies WorkspaceReaderInput));
   });
 }
 

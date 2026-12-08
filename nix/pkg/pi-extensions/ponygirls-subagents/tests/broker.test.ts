@@ -78,7 +78,7 @@ test("sandboxed callers run in a view on the sandbox executor; host callers run 
   }]);
 });
 
-test("[bwrap] brokered file tools follow pi's argument shapes inside the sandbox", async (t) => {
+for (const track of [false, true]) test(`[bwrap] brokered file tools follow pi's argument shapes inside the sandbox (${track ? "tracked" : "default"})`, async (t) => {
   const { BwrapToolExecutor } = await import("../src/sandbox.ts");
   const { mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
@@ -100,10 +100,14 @@ test("[bwrap] brokered file tools follow pi's argument shapes inside the sandbox
   const broker = new ToolBroker({ sandbox: exec, host: new DummyToolExecutor() }, new InMemoryRunStore("r"), [], { PATH: wt }, { PATH: wt });
   const writer = caller({ workdir: wt, writableRoot: wt, sandbox: { readRoots: [wt], tmpDir: join(dir, "tmp"), hidePaths: [] } });
   const run = async (tool: string, args: Record<string, unknown>) => {
-    const result = await broker.execute(writer, { tool, args }, true);
+    const request = { tool, args };
+    const result = track ? await broker.execute(writer, request, true) : await broker.execute(writer, request);
+    if (!track) assert.equal(result.accessDirectory, undefined);
     if (result.exitCode === 0) {
-      const target = join(wt, typeof args.path === "string" ? args.path : ".");
-      assert.equal(result.accessDirectory?.path, statSync(target).isDirectory() ? target : dirname(target));
+      if (track) {
+        const target = join(wt, typeof args.path === "string" ? args.path : ".");
+        assert.equal(result.accessDirectory?.path, statSync(target).isDirectory() ? target : dirname(target));
+      }
       assert.equal(result.stderr, "");
     }
     return result;
@@ -163,7 +167,7 @@ test("moving an opened file during read cannot report its destination as the acc
   const host = new HostToolExecutor(), broker = mkBroker(host);
   const read = (tracked: boolean) => broker.execute(caller({ workdir: dir }), { tool: "read", args: { path } }, tracked);
   const source = directoryIdentity(from), stable = await read(true);
-  assert.deepEqual(stable.accessDirectory, source);
+  assert.deepEqual(stable.accessDirectory, { ...source, cwd: dir });
   assert.equal(stable.stdout, "original bytes");
   const exec = host.exec.bind(host);
   t.mock.method(host, "exec", (spec: Parameters<typeof exec>[0]) => exec({ ...spec, argv: [spec.argv[0], "--require", hook, ...spec.argv.slice(1)] }));

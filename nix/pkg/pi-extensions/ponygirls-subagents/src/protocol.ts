@@ -15,6 +15,7 @@ import { parseBackendWorker, type BackendWorkerDescriptor } from "./backend-cont
 import { err, type ErrorCode } from "./errors.ts";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { parseParentModel, type ProviderRequestAuth } from "./parent-models.ts";
+import type { ReplaySection } from "../../child-context/contract.ts";
 import { parseInstructionSet } from "./instructions.ts";
 import { RESULT_TEXT_HARD_MAX, RESULT_TEXT_MAX } from "./tools.ts";
 import { ISOLATION_LEVELS, PROTOCOL_VERSION, type InstructionSet, type Isolation } from "./types.ts";
@@ -234,7 +235,7 @@ export interface ProviderAdmissionPayload {
 export interface ProviderAdmissionResponse {
   ok: boolean;
   auth?: ProviderRequestAuth;
-  retainedFragments?: string[];
+  retainedFragments?: RetainedFragment[];
   /** Visible denial code on ok:false (hold/fence errors). */
   code?: string;
   /** Visible denial message on ok:false. */
@@ -291,10 +292,27 @@ export function parseProjectTrusted(raw: unknown): boolean {
   return raw;
 }
 
-export function parseRetainedFragments(value: unknown): string[] {
-  if (!Array.isArray(value) || !value.every(text => typeof text === "string" && text.length > 0) ||
-      utf8Length({ ok: true, retainedFragments: value }) > MAX_PAYLOAD_BYTES) throw err("INVALID", "Invalid retained context fragments");
-  return value;
+export interface RetainedFragment extends ReplaySection {
+  readonly revision: number;
+  readonly toolCallId: string;
+  readonly offset: number;
+  readonly text: string;
+}
+
+export function parseReplaySection(raw: unknown): ReplaySection {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw err("INVALID", "Invalid child context replay section");
+  const { section, separator } = raw as Partial<ReplaySection>;
+  if (typeof section !== "string" || !/^[A-Za-z][A-Za-z0-9._-]{0,63}$/.test(section) || typeof separator !== "string") throw err("INVALID", "Invalid child context replay section");
+  return { section, separator };
+}
+
+export function parseRetainedFragments(value: unknown): RetainedFragment[] {
+  if (!Array.isArray(value) || utf8Length({ ok: true, retainedFragments: value }) > MAX_PAYLOAD_BYTES) throw err("INVALID", "Invalid retained context fragments");
+  return value.map((f: Partial<RetainedFragment> | null) => {
+    if (!f || !isNonEmptyString(f.text) || !isNonEmptyString(f.toolCallId) || typeof f.revision !== "number" || !Number.isSafeInteger(f.revision) || f.revision < 1 ||
+        typeof f.offset !== "number" || !Number.isSafeInteger(f.offset) || f.offset < 0) throw err("INVALID", "Invalid retained context origin");
+    return { text: f.text, offset: f.offset, toolCallId: f.toolCallId, revision: f.revision, ...parseReplaySection(f) };
+  });
 }
 
 /** Initialize payload (supervisor -> worker). */
