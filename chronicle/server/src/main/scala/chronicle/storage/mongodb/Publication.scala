@@ -251,7 +251,13 @@ private[mongodb] object Publication {
     * statement of a completed switch: where it finds the lease ended it writes nothing, and the unit is given up
     * with everything it wrote ([[Lapsed]]). A supersession is its unit's one write, and writes nothing then. Either
     * way the publication answers false, and the job, its staged generation and the source are as before the unit:
-    * the job's next claim, of the same run, switches to that generation. */
+    * the job's next claim, of the same run, switches to that generation.
+    *
+    * After that statement the unit only changes the store's head and commits. A lease that ends between the
+    * statement and the commit changes nothing: on this store no unit of another claim can commit in between, since
+    * it would change the head and write the job's document, which this unit has written, and of two such units one
+    * is refused `conflict-with-writer` with nothing of it left. So the judgement at the last statement holds in the
+    * store's order of units, as PostgreSQL's holds from its statement to its commit under the job's row lock. */
   def switch(unit: WriteUnit, standing: Standing, staged: Option[StoredStaging], call: StoredStaging, parent: Option[PublicationParent], limits: PublicationLimits, bounds: UnitBounds,
     superseded: StoredJob => Unit): Boolean = {
     val claim = standing.claim
