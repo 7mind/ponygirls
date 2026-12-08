@@ -422,6 +422,29 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     }
   }}
 
+  test("a read of a view with a generation bounds the read of the generation as its other statements: every statement of an admitted read of a session, and of Find and of the context of a message whatever their budget, travels with the admitted bound when the view is indexed") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val id = storage.ingest("a", request(List("first source text", "second source text", "third source text"))).sessionId
+    val claimed = storage.claim(Set(config.profile), ClaimScope.AllOwners, 300).getOrElse(fail("no job to claim"))
+    assert(storage.publish(claimed, Fragments.split(claimed.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId = claimed.sessionId), List(1.0, 0.0, 0.0)))))
+    val indexed = storage.session("a", id).view
+    assert(indexed.generationId.nonEmpty, indexed.toString)
+    def admitted: ReadBudget = limited(1L << 30)
+    def bounded(what: String)(read: => Any): Unit = {
+      val statements = sent(fixture) { read; () }.filterNot(_.named.endsWith("getmore"))
+      assert(statements.exists(_.named == "ch_generations query"), s"$what: $statements")
+      assertEquals(statements.filter(_.bound != Some(5000L)).map(statement => statement.named -> statement.bound), Vector.empty, what)
+    }
+    bounded("readSession, the default view")(storage.readSession("a", id, None, admitted))
+    bounded("readSession, the indexed view")(storage.readSession("a", id, Some(indexed), admitted))
+    bounded("messages")(storage.messages("a", id, 0, 100, Some(indexed), admitted))
+    bounded("pageChunks")(storage.pageChunks("a", id, 0, 100, Some(indexed), admitted))
+    List[(String, () => ReadBudget)]("without a budget" -> (() => ReadBudget.unrestricted), "admitted" -> (() => admitted)).foreach { (budgeted, budget) =>
+      bounded(s"Find, $budgeted")(storage.searchSessionMessages("a", id, indexed, "source", None, 100, budget()))
+      bounded(s"the context of a message, $budgeted")(storage.readMessageContext("a", id, indexed, Span("m1", 0, 6), 4, 4, budget()))
+    }
+  }}
+
   test("every statement of a read under an admitted budget travels with the limits' bound of an admitted statement, 5 seconds in production, the reads of the reader's user and of the indexing epoch among them, and one that the server ends there fails the read as DeadlineExceeded; the statements of a read without a budget have the store's bound") { MongoFixture { fixture =>
     val storage = started(fixture)
     // A page of sixty messages of 512 KiB each: the statement that fetches their pieces answers 31 MiB.
