@@ -215,6 +215,24 @@ class MongoStoreSuite extends ServerSuite {
     intercept[IllegalArgumentException](store.write(_.in(MongoStore.StoreCollection)))
   }
 
+  database.test("a vector is stored as single-precision numbers, read back as written, and compared by the server's cosine") { db =>
+    val store = db.store()
+    val random = new scala.util.Random(7)
+    def made(): Array[Float] = Array.fill(1024)(random.nextGaussian().toFloat)
+    val stored = Vector.fill(3)(made()); val asked = made()
+    store.write(_.in("t").insertAll(stored.zipWithIndex.map { case (values, n) => Doc("_id" -> Doc.text(n.toString), "v" -> Doc.vector(values)) }))
+    assertEquals(store.read(_.in("t").all(Query.all)).map(found => Stored("t", found).vector("v").toVector), stored.map(_.toVector))
+    // A document whose field is plain bytes is no vector of this store.
+    store.write(_.in("u").insert(Doc("_id" -> Doc.text("b"), "v" -> Doc.bytes(new Array[Byte](8)))))
+    assertEquals(kind(Stored("u", store.read(_.in("u").get("b")).get).vector("v")), Some(MongoFailure.Kind.StoredRow))
+    def cosine(a: Array[Float], b: Array[Float]): Double = {
+      def dot(x: Array[Float], y: Array[Float]) = x.indices.foldLeft(0.0)((sum, i) => sum + x(i).toDouble * y(i).toDouble)
+      dot(a, b) / math.sqrt(dot(a, a)) / math.sqrt(dot(b, b))
+    }
+    val scored = store.read(_.in("t").aggregate(List(Doc("$project" -> Doc("s" -> Doc("$similarityCosine" -> Doc.array(List(Doc.text("$v"), Doc.vector(asked)))))), Doc("$sort" -> Doc("_id" -> Doc.int(1)))), None))
+    scored.map(Stored("t", _).double("s")).zip(stored).foreach { case (server, values) => assertEqualsDouble(server, cosine(values, asked), 1e-9) }
+  }
+
   database.test("a database that no start laid out: a writing unit and a reading of the head fail store-layout") { db =>
     val store = db.store(ServerSuite.Limits)
     assertEquals(store.direct.prepared, false)

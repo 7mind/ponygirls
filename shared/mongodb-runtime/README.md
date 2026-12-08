@@ -27,7 +27,8 @@ was measured.
   the store had committed in the unit's state; `wrote` (of a `WriteUnit`) says whether the unit has sent a write. A
   unit that only reads cannot write: its view has no call that does.
 - `Doc` and `Stored`: the values of a stored document with explicit BSON types, and their reads, which fail
-  `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds.
+  `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds. A vector of
+  single-precision numbers is BSON's binary vector (`Doc.vector`), which the server's `$similarityCosine` reads.
 
 ## How writing units are serial
 
@@ -85,9 +86,10 @@ So the bound is not one of bytes alone: a transaction fails from about 200 000 r
 and the failure is not one answer. The server tells code 388 (`unit-too-large` here) only for a transaction that
 holds most of what its cache has to free; otherwise it rolls the transaction back with the code of a writer's
 conflict and its label "transient" (`conflict-with-writer` here, which a caller answers by making the unit again: it
-fails again at the same place), or one of its statements stalls until the server ends the transaction, which it did
-30 to 50 s after its bound of 60 s (`unit-too-long` here; the runtime's own bound of a statement does not end such
-a statement sooner than the server notices an interruption).
+fails again at the same place), or one of its statements stalls until the server ends it: the transaction 30 to
+50 s after the server's bound of 60 s, or the statement 14 s after a bound of 5 s of its own (experiment 11). Here
+that is `unit-too-long` where the server's answer arrives within the client's wait for an answer (a statement's
+bound and 5 s), and `store-unavailable` where it does not.
 
 A store on this runtime therefore bounds its units by what it puts into them, and refuses beyond its bound itself:
 **at most 25 000 documents and 100 000 index entries a unit (`_id` and every element of an indexed array count), and
@@ -97,7 +99,7 @@ some tens of MiB**; what is larger is several units.
 
 MongoDB Community 8.3.17 (`mongodb-ce` of the flake's nixpkgs), one member, on the development host
 (`docs/drafts/20261208-0130-chronicle-mongodb-design/` has the scripts and their output; the table above is its
-experiments 05 and 07 to 10):
+experiments 05 and 07 to 11):
 
 - a transaction is ended by the server once it is older than `transactionLifetimeLimitSeconds` (60 by default): a
   unit's bound must stay below it. A statement that is running then is interrupted (code 290, `unit-too-long` here);

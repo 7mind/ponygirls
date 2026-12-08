@@ -1,7 +1,7 @@
 package ponygirls.mongodb
 
 import java.time.Instant
-import org.bson.{BsonArray, BsonBinary, BsonBoolean, BsonDocument, BsonDouble, BsonInt32, BsonInt64, BsonNull, BsonString, BsonValue}
+import org.bson.{BinaryVector, BsonArray, BsonBinary, BsonBinarySubType, BsonBoolean, BsonDocument, BsonDouble, BsonInt32, BsonInt64, BsonNull, BsonString, BsonValue}
 import scala.jdk.CollectionConverters.*
 
 /** The values of a stored document as an adapter writes them: explicit BSON types, no conversion that guesses one.
@@ -19,6 +19,9 @@ object Doc {
   def double(value: Double): BsonValue = new BsonDouble(value)
   def flag(value: Boolean): BsonValue = BsonBoolean.valueOf(value)
   def bytes(value: Array[Byte]): BsonValue = new BsonBinary(value)
+  /** A vector of single-precision numbers as the server's vector expressions read it (`$similarityCosine` and its
+    * kin): BSON's binary vector, four bytes a number. [[bytes]] is no vector to them. */
+  def vector(values: Array[Float]): BsonValue = new BsonBinary(BinaryVector.floatVector(values))
   def instant(value: Instant): BsonValue = new BsonInt64(micros(value))
   def array(values: Iterable[BsonValue]): BsonValue = new BsonArray(values.toList.asJava)
   def texts(values: Iterable[String]): BsonValue = array(values.map(text))
@@ -45,7 +48,8 @@ final case class Stored(collection: String, document: BsonDocument) {
   def long(name: String): Long = field(name) { case value: BsonInt64 => value.getValue }
   def double(name: String): Double = field(name) { case value: BsonDouble => value.getValue }
   def flag(name: String): Boolean = field(name) { case value: BsonBoolean => value.getValue }
-  def bytes(name: String): Array[Byte] = field(name) { case value: BsonBinary => value.getData }
+  def bytes(name: String): Array[Byte] = field(name) { case value: BsonBinary if value.getType == BsonBinarySubType.BINARY.getValue => value.getData }
+  def vector(name: String): Array[Float] = field(name) { case value: BsonBinary if value.getType == BsonBinarySubType.VECTOR.getValue && value.asVector().getDataType == BinaryVector.DataType.FLOAT32 => value.asVector().asFloat32Vector().getData }
   def instant(name: String): Instant = Doc.ofMicros(long(name))
   def array(name: String): Vector[BsonValue] = field(name) { case value: BsonArray => value.getValues.asScala.toVector }
   def texts(name: String): Vector[String] = array(name).map { case value: BsonString => value.getValue; case _ => throw MongoFailure.stored(collection, name) }
