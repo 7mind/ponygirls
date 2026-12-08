@@ -86,9 +86,9 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
       s"lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT m.* FROM matched m WHERE (SELECT own FROM worded) ORDER BY ts_rank_cd(m.words,$asked) DESC,${SearchPolicy.tieBreakSql("m.")} LIMIT $window) best$bestJoin)",
       List[Sql.Param](SearchPolicy.minimumListWorkMemory,space,space,ranking.hybridPieces+1,ranking.hybridPieces))
   }
-  /** "WITH admitted[, asked], ann[, form, reached, matched, worded, lexical], candidates, ranked, ranked2, scored,
-    * sessions": the relations of a search, without a final select. ann = true. In way `Scope` `admitted` stands
-    * in the statement only where a word leg reads it. */
+  /** "WITH admitted[, asked][, excluded], ann[, form, reached, matched, worded, lexical], candidates, ranked,
+    * ranked2, scored, sessions": the relations of a search, without a final select. ann = true. In way `Scope`
+    * `admitted` stands in the statement only where a word leg reads it. */
   def candidates(admission: Admission,text: PieceText,stored: StoredVector,way: VectorWay): SearchStatement = {
     val mode=text.mode match {
       case SearchMode.Semantic => RetrievalMode.Semantic
@@ -96,9 +96,8 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
       case SearchMode.Lexical => throw DomainError("internal","the retrieval of pieces has no lexical mode")
     }
     if(text.mode==SearchMode.Semantic && text.words.isDefined) throw DomainError("internal","a word query in semantic mode")
-    if(text.excluded.nonEmpty) ???
     val queryVector=PostgresSearch.queryVector(stored,text.vector,config)
-    val lists=text.mode==SearchMode.Hybrid
+    val lists=text.mode==SearchMode.Hybrid || text.excluded.nonEmpty
     val (nearer,nearerArgs)=nearest(admission,stored,way,lists,queryVector)
     val relations=List.newBuilder[String]; val args=List.newBuilder[Sql.Param]
     def relation(sql: String,of: List[Sql.Param]): Unit = { relations+=sql; args++=of }
@@ -106,11 +105,13 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     text.words.foreach { words =>
       relation(s"asked AS MATERIALIZED(SELECT t.query,t.together,t.query::text=t.together::text AS plain,numnode(t.query)>0 AS worded FROM (SELECT w.query,CASE WHEN ${PostgresSearch.phrased("w.query")} AND querytree(w.query)<>'${PostgresSearch.unindexable}' THEN ${PostgresSearch.together("querytree(w.query)")} ELSE w.query END AS together FROM (SELECT ${words.sql} AS query) w) t)",words.args)
     }
+    if(text.excluded.nonEmpty) relation(s"excluded AS MATERIALIZED(SELECT x.query FROM (VALUES ${text.excluded.map(query => s"(${query.sql})").mkString(",")}) x(query) WHERE numnode(x.query)>0)",text.excluded.flatMap(_.args))
     relation(if(lists) s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearer) near JOIN ch_search_words list ON list.id=near.id)" else s"ann AS MATERIALIZED($nearer)",nearerArgs)
     text.words.foreach { _ => val (leg,legArgs)=wordLeg(stored); relation(leg,legArgs) }
     val query=if(text.words.isDefined) "(SELECT a.query FROM asked a)" else "NULL::tsquery"
     val legs=if(text.words.isDefined) "SELECT * FROM ann UNION SELECT * FROM lexical" else "SELECT * FROM ann"
-    relation(s"candidates AS(SELECT u.*,$query AS query FROM ($legs) u)",Nil)
+    val kept=if(text.excluded.nonEmpty) " WHERE NOT EXISTS(SELECT 1 FROM excluded x WHERE u.document @@ x.query)" else ""
+    relation(s"candidates AS(SELECT u.*,$query AS query FROM ($legs) u$kept)",Nil)
     relation(CandidateSql.rerankCtes(mode,"session_id",PostgresSearch.vectorType(stored),SearchPolicy.tieBreak,lexical=Some("query")),List(queryVector))
     SearchStatement("WITH "+relations.result().mkString(","),args.result(),ann=true)
   }
