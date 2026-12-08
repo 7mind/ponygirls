@@ -187,7 +187,8 @@ object MongoStore {
     * element of an indexed array count). The server gives no such bound and no one answer beyond it: at a cache of
     * 1 GiB a transaction failed from about 200 000 records and index entries together, as too large, as a writer's
     * conflict at every try, or by a statement that stalled (the README, "What a unit can hold"). These are half of
-    * that and less; a store counts what its units write and refuses `unit-too-large` beyond them itself. */
+    * that and less; a store counts what its units write and declares it to the unit ([[WriteUnit.admit]]), which
+    * refuses `unit-too-large` beyond them. */
   val UnitDocuments: Int = 25000
   val UnitIndexEntries: Int = 100000
   private val CommitPause = 100.millis

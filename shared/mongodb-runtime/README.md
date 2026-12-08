@@ -93,7 +93,10 @@ bound and 5 s), and `store-unavailable` where it does not.
 
 A store on this runtime therefore bounds its units by what it puts into them, and refuses beyond its bound itself:
 **at most 25 000 documents and 100 000 index entries a unit (`_id` and every element of an indexed array count:
-`MongoStore.UnitDocuments`, `UnitIndexEntries`), and some tens of MiB**; what is larger is several units.
+`MongoStore.UnitDocuments`, `UnitIndexEntries`), and some tens of MiB**; what is larger is several units. A store
+declares what it is about to write to the unit (`WriteUnit.admit(documents, indexEntries)`); the unit adds up what
+its stores declare and fails `unit-too-large` beyond the bound of the store's limits, before the write is sent. The
+runtime counts nothing by itself.
 
 ## What was measured
 
