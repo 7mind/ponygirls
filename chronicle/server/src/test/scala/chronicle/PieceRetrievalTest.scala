@@ -1037,7 +1037,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
 class PieceRetrievalTest extends PieceRetrievalCases(SpaceForm.Text)
 class PieceRetrievalPieceTest extends PieceRetrievalCases(SpaceForm.Piece)
 
-/** The digests of what [[PieceRetrieval]] built at commit 329dabf23, before the reach of its word leg had a name
+/** The digests of what [[PieceRetrieval]] built at the commit unit W started from (fb48d05ba; its id was 329dabf23
+  * before the repository's history was rewritten on 2026-12-08), before the reach of its word leg had a name
   * (unit W, W-4 (8)), by the stored form of the configured space: for each ranking or budget and each admission,
   * one digest of the count and of the statements of every text of the case in every way, texts and arguments. */
 private[chronicle] object PieceRetrievalPins {
