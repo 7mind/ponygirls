@@ -44,12 +44,12 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def bounded(pieces: Int): LexicalRanking = LexicalRanking.production.copy(hybridPieces=pieces)
   private def literal(ids: Iterable[UUID]): String = ids.map(_.toString).toList.sorted.mkString("{",",","}")
   private def admission(s: PostgresStore,reader: String,filter: SearchFilter=none,scope: Option[Iterable[UUID]]=None): Admission = s.search.admitted(reader,filter,scope.map(literal))
-  private val semantic=PieceText(SearchMode.Semantic,east,None,Nil)
+  private val semantic=PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,Nil)
   /** A text in hybrid mode without a word. */
-  private val wordless=PieceText(SearchMode.Hybrid,east,None,Nil)
+  private val wordless=PieceText(SearchMode.Hybrid,east,None,WordReach.Embedded,Nil)
   /** The agents' word query of a typed text. */
   private def words(text: String): WordQuery = WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(text)))
-  private def hybrid(text: String): PieceText = PieceText(SearchMode.Hybrid,east,Some(words(text)),Nil)
+  private def hybrid(text: String): PieceText = PieceText(SearchMode.Hybrid,east,Some(words(text)),WordReach.Embedded,Nil)
   /** The rows of `select`, read after the relations of `statement`, in a transaction of a read with the scan's
     * settings and `memory` of `work_mem`. */
   private def read[A](s: PostgresStore,statement: SearchStatement,select: String,memory: String=roomy)(row: ResultSet => A): List[A] = IndexedRead.transaction(s.db) { c =>
@@ -301,8 +301,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val admissions=List("no filter" -> admission(s,"a"),"a project" -> admission(s,"a",project("rare")),"a tag" -> admission(s,"c",none.copy(tags=List("wordtag"))),
         "a project and a branch" -> admission(s,"b",none.copy(project=Some("main"),gitBranch=Some("no such branch"))),"a scope" -> admission(s,"a",none,scope),"a scope and a filter" -> admission(s,"a",project("main"),scope))
       val texts=List("semantic" -> semantic,"hybrid, no word" -> wordless,"hybrid, a word" -> hybrid("half"),"hybrid, a negated word beside one" -> hybrid("needle -half"),"hybrid, a phrase" -> hybrid("\"amber lantern\""),
-        "hybrid, no indexable part" -> hybrid("-needle"),"hybrid, two exclusions" -> PieceText(SearchMode.Hybrid,east,Some(words("half")),List(words("tenth"),words("the"))),
-        "semantic, an exclusion" -> PieceText(SearchMode.Semantic,east,None,List(words("tenth"))))
+        "hybrid, no indexable part" -> hybrid("-needle"),"hybrid, two exclusions" -> PieceText(SearchMode.Hybrid,east,Some(words("half")),WordReach.Embedded,List(words("tenth"),words("the"))),
+        "semantic, an exclusion" -> PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,List(words("tenth"))))
       val modules=List("the product's" -> retrieval(s),"the bound 3" -> retrieval(s,bounded(3)),"the largest bound" -> retrieval(s,bounded(Int.MaxValue)),"an exact bound of 5000" -> retrieval(s,budget=SemanticLegBudget.production.copy(exactScanChunks=5000)))
       val built=for((ranking,module) <- modules; (admitted,built) <- admissions) yield {
         val ways=VectorWay.values.toList.filter(way => way!=VectorWay.Scope || built.scope.isDefined)
@@ -629,16 +629,16 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val module=retrieval(s)
       val plain=rows(module.candidates(built,hybrid("half"),form,VectorWay.Sessions))
       assert(plain.map(_.id).toSet.intersect(tenth).nonEmpty)
-      val excluding=module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),List(words("tenth"),words("the"))),form,VectorWay.Sessions)
+      val excluding=module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),WordReach.Embedded,List(words("tenth"),words("the"))),form,VectorWay.Sessions)
       val kept=rows(excluding)
       assertEquals(kept.map(_.id).toSet,plain.map(_.id).toSet--tenth,"hybrid")
       numbered(kept,"hybrid")
       assertEquals(read(s,excluding,"SELECT count(*) FROM excluded")(_.getLong(1)),List(1L),"a query of stop words alone is no row of excluded")
-      assertEquals(rows(module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),List(words("the"))),form,VectorWay.Sessions)),plain,"stop words alone exclude nothing")
+      assertEquals(rows(module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),WordReach.Embedded,List(words("the"))),form,VectorWay.Sessions)),plain,"stop words alone exclude nothing")
       // In semantic mode: the vector leg's rows less those; no further candidate in the place of a dropped one.
       for(way <- List(VectorWay.Index,VectorWay.Sessions)) {
         val bare=module.candidates(built,semantic,form,way)
-        val dropping=module.candidates(built,PieceText(SearchMode.Semantic,east,None,List(words("tenth"))),form,way)
+        val dropping=module.candidates(built,PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,List(words("tenth"))),form,way)
         assertEquals((bare.sql.contains("ch_search_words"),dropping.sql.contains("ch_search_words")),(false,true),way.toString)
         val (whole,left)=(rows(bare),rows(dropping))
         assertEquals(left.map(_.id).toSet,whole.map(_.id).toSet--tenth,way.toString)
@@ -740,10 +740,10 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // A scope's ranking; the count and the admitted sessions' pieces; the walk.
         val reads=List("a scope" -> admission(s,"a",project("rare"),Some(f.rare++f.hidden)),"a filter" -> admission(s,"a",project("rare")),"neither" -> admission(s,"a"))
         for((label,built) <- reads) {
-          val texts=sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth trio")),List(words("quad"))))
+          val texts=sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth trio")),WordReach.Embedded,List(words("quad"))))
           assert(texts.exists(_.contains("asked AS MATERIALIZED(")) && texts.exists(_.contains("excluded AS MATERIALIZED(")),s"$label: the read's statement was recorded")
           for(text <- texts; token <- tokens) assert(!text.toLowerCase.contains(token),s"$label: the typed token $token stands in a statement's text:\n$text")
-          sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth o'trio")),List(words("it's quad"))))
+          sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth o'trio")),WordReach.Embedded,List(words("it's quad"))))
         }
       } finally db.close()
     },

@@ -14,8 +14,13 @@ private[chronicle] final case class ScopedSessions(ids: String,visible: SearchSt
 /** What a door renders: `relation` is `admitted AS MATERIALIZED(…)`, one row a session that is admitted, with the
   * columns id, published, lineage, lineage_version. `filtered`: the door's filter leaves sessions out. */
 private[chronicle] final case class Admission(relation: SearchStatement,filtered: Boolean,scope: Option[ScopedSessions])
-/** One text. `mode`: Semantic or Hybrid. `words`: none in Semantic mode and for a text without a word. */
-private[chronicle] final case class PieceText(mode: SearchMode,vector: List[Double],words: Option[WordQuery],excluded: List[WordQuery])
+/** Which pieces the word leg of a text takes (unit W of the campaign of 2026-12-08; the owner's answer Q142).
+  * `Embedded`: the admitted pieces of a profile of the deployed embedding space. `Every`: every admitted piece of a
+  * published generation, whatever its profile. A door names one for every text it builds; there is no default. */
+private[chronicle] enum WordReach { case Embedded, Every }
+/** One text. `mode`: Semantic or Hybrid. `words`: none in Semantic mode and for a text without a word. `reach`: the
+  * pieces that the word leg of `words` takes. */
+private[chronicle] final case class PieceText(mode: SearchMode,vector: List[Double],words: Option[WordQuery],reach: WordReach,excluded: List[WordQuery])
 /** How the vector leg reaches its pieces: through the stored form's vector index with the admission inside the
   * walk; exactly, through the admitted sessions; exactly, over a scope's sessions. */
 private[chronicle] enum VectorWay { case Index, Sessions, Scope }

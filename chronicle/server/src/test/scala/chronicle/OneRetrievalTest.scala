@@ -171,7 +171,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   /** The typed text of `q` as the door is to give it to the retrieval: in hybrid mode a text that is not empty has
     * its word query, the agents' own; no exclusion. */
   private def typed(q: SearchQuery): PieceText =
-    PieceText(q.mode,east,Option.when(q.mode==SearchMode.Hybrid && q.query.nonEmpty)(WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(q.query)))),Nil)
+    PieceText(q.mode,east,Option.when(q.mode==SearchMode.Hybrid && q.query.nonEmpty)(WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(q.query)))),WordReach.Embedded,Nil)
   /** The statements of the sequence of a search by meaning among `sent`, each by its name: the lock statement, the
     * count of the admitted pieces, and the page statement of each way, known by their whole texts as the retrieval
     * builds them for this search. A statement that reads the search rows, the lists or a space's vectors and is

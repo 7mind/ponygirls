@@ -904,7 +904,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   private def pieceText(q: SearchQuery,vector: Option[List[Double]]): PieceText = {
     val asked=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
     val words=Option.when(q.mode==SearchMode.Hybrid && q.query.nonEmpty)(WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(q.query))))
-    PieceText(q.mode,asked,words,Nil)
+    PieceText(q.mode,asked,words,WordReach.Embedded,Nil)
   }
   private def referenceBytes(total: Int,reference: Option[Reference]): Long = JsonUtf8Size(io.circe.Json.obj(
     "total"->io.circe.Json.fromInt(total),"id"->reference.map(r => io.circe.Json.fromString(r.id.toString)).getOrElse(io.circe.Json.Null),

@@ -1,5 +1,10 @@
 package ponygirls.retrieval
 
+/** Whether every candidate of a fusion has a stored vector. `Required`: each has one, as every caller's candidates
+  * had before the value. `Optional`: a candidate may have none (`embedding` is NULL): it has no distance, takes no
+  * place among the vector ranks of the others, and its hybrid score is its lexical part alone. */
+enum CandidateVectors { case Required, Optional }
+
 /** Shared executable PostgreSQL ranking policy. Authorization remains inside each
   * caller's SQL relation BEFORE the returned ANN order/limit; never post-filter IDs.
   * Column arguments are identifiers, not SQL predicates or user fragments.
@@ -29,7 +34,7 @@ object CandidateSql {
     * is between a candidate's stored vector and the query's vector, the statement's parameter cast to `stored`.
     * `lexical`: a column of the candidates of the type `tsquery` that holds the word query; none: the typed text,
     * bound twice before the query's vector. */
-  def rerankCtes(mode: RetrievalMode,entityColumn: String,stored: String,tieBreak: List[String]=List("id"),lexical: Option[String]=None): String = {
+  def rerankCtes(mode: RetrievalMode,entityColumn: String,stored: String,tieBreak: List[String]=List("id"),lexical: Option[String]=None,vectors: CandidateVectors=CandidateVectors.Required): String = {
     val entity=column(entityColumn)
     RetrievalChecks(tieBreak.nonEmpty,"config","invalid ranking tie-break")
     val ties=tieBreak.map(column).mkString(",")
