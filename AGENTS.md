@@ -65,3 +65,9 @@ configuration and declared metrics. Distinguish indexing coverage, retrieval
 ranking, tool use and answer synthesis failures. Scripted providers establish
 workflow behavior, not real semantic relevance. Do not tune solely to the cases
 used to develop the correction; retain held-out cases and report regressions.
+
+## Drafts
+
+`docs/drafts/` is local working space: Git ignores it, and nothing under it is committed, not with `git add -f`
+either. The directory was removed from this repository's history on 8 December 2026. A branch or a commit from
+before that rewrite must not be merged or pushed.

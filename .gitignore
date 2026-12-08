@@ -2,6 +2,8 @@ result
 result-*
 .codegraph/
 debug/
+# Local working space of the agents; removed from the history on 2026-12-08.
+/docs/drafts/
 __pycache__/
 *.egg-info/
 # local credentials (xAI keys, OAuth tokens) — never commit
