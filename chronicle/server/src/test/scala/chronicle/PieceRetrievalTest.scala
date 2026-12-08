@@ -311,7 +311,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     * 3 the published generation of a source that is a tombstone. */
   private val extraKinds=4
   /** The places of the archive that one transaction of the planting writes. */
-  private val plantedAtOnce=3000L
+  private val plantedAtOnce=1000L
   private val extraRows=5
   /** `extra`: the session without a published generation and the tombstone; `withExtra`: the two sessions of
     * `main` that have a staged and a retired generation's rows beside their published pieces. */
@@ -353,11 +353,16 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     })
     // The pieces, `plantedAtOnce` places a transaction, so that no statement of the planting comes near the fixtures'
     // statement timeout of 30 s: one statement over all the pieces took 12 s and more of it under a load of 30.
+    // A search row of the form text is written without a vector, as that form holds it (PostgresAdapter.settled
+    // takes a piece's vector from its chunk): written with one, each row passed through the index over the search
+    // rows' vectors that an earlier suite of the form piece leaves in the database, 13 to 19 s of a planting and
+    // 80 s of one, with 24 s for one statement over 3,000 rows.
+    val served=form match { case SpaceForm.Text => "NULL::vector"; case SpaceForm.Piece => "ch.embedding" }
     try (-extraKinds*extraRows.toLong to total.toLong by plantedAtOnce).foreach { from =>
       s.db.transaction { c =>
         timed("the chunks")(Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
           SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text',words),''::tsvector,ARRAY[cos(theta),sin(theta)*cos(turn),sin(theta)*sin(turn)]::vector,o FROM piece_plan WHERE place>=? AND place<? ORDER BY place""",chunk,from,from+plantedAtOnce))
-        timed("the search rows and their lists")(Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM piece_plan f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation WHERE f.place>=? AND f.place<? ORDER BY f.place",from,from+plantedAtOnce))
+        timed("the search rows and their lists")(Sql.exec(c,s"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,$served,ch.ordinal FROM piece_plan f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation WHERE f.place>=? AND f.place<? ORDER BY f.place",from,from+plantedAtOnce))
         timed("the form's vectors (4 statements)")(PostgresAdapter.settled(c,s.config))
       }
     } finally s.db.transaction { c => Sql.exec(c,"DROP TABLE IF EXISTS piece_plan"); () }
