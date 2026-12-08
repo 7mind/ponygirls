@@ -252,6 +252,108 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     (count(s,s"SELECT count(*) FROM ch_search_chunks sc WHERE sc.session_id=ANY(?::uuid[]) AND (${PostgresAdapter.vectorText(stored(s),"sc")})::vector <=> '[1,0,0]'::vector < $distance",literal(sessions)),
       count(s,"SELECT count(*) FROM ch_search_words w WHERE w.session_id=ANY(?::uuid[]) AND w.words @@ websearch_to_tsquery('english','needle')",literal(sessions)))
 
+  // ---- The archive ----
+
+  /** A group of sessions of the archive: `sessions` sessions of `owner` in `project`, `pieces` pieces each. */
+  private final case class Group(owner: String,project: String,sessions: Int,pieces: Int)
+  /** The archive's groups, in the order of their distance from the query (the first nearest). Reader `a` is admitted
+    * to `main`, `narrow` and `rare`, and to `twin` of owner `b`, who shares a group with `a`: 96 of the archive's
+    * 106 published sessions, 28,800 of its 31,800 pieces. Why these sizes:
+    *
+    *  - `hidden`, owner `c`, 3,000 pieces: three batches of the vector scan (`CandidatePolicy.efSearch`) of rows of
+    *    sessions that are not admitted stand nearest the query, so that a walk of the vector index rejects before
+    *    it keeps, and every one of them holds every word a case asks for.
+    *  - `narrow`, 900 pieces in 3 sessions: fewer than a window, and one thirty-second of the reader's rows, so that
+    *    "the admitted sessions' rows alone" and "every row of the reader" are far apart ([NF] 4.1 asks for a tenth).
+    *  - `rare`, 9,000 pieces in 30 sessions: more than a window, at most the exact bound of the product's budget,
+    *    and fewer than half of the published sessions, so that a filter by it takes the read through both indexes;
+    *    without a filter 96 of 106 are admitted, and the word index form reads.
+    *  - `twin` has the texts of `narrow`, piece by piece, under another owner and at other vectors.
+    *  - 31,800 list rows in all: about the 28,896 of SearchManyMatchesTest's archive (`crowd`), on which that suite
+    *    holds the intersection of the word index with the index of a list's place.
+    *
+    * The table's statistics are taken after the rows are written, and the word index has no pending entry. */
+  private val groups=List(Group("c","hidden",10,300),Group("a","main",60,300),Group("b","twin",3,300),Group("a","narrow",3,300),Group("a","rare",30,300))
+  private val (hiddenGroup,twinGroup,narrowGroup,rareGroup)=(0,2,3,4)
+  private val admittedSessions=96
+  private val publishedSessions=106
+  private val lastRare=29
+  /** The words of a piece, in SQL over its group `g`, its session `n` and its place `o`. Every piece holds `needle`
+    * but two of the last session of `rare` and the first of each session of `hidden`; every second `half`, every
+    * tenth `tenth`. In the last session of `rare`, which lies outside every window: three hold `trio`, four `quad`,
+    * two the phrase `amber lantern` and one more its two words apart. Every piece of `hidden` holds them all. */
+  private val wordsOf="""CASE WHEN g=4 AND n=29 AND o IN (298,299) OR g=0 AND o=0 THEN 'bare' ELSE 'needle' END
+    ||CASE WHEN o%2=0 THEN ' half' ELSE '' END||CASE WHEN o%10=3 THEN ' tenth' ELSE '' END
+    ||CASE WHEN g=0 OR g=4 AND n=29 AND o IN (200,201,202) THEN ' trio' ELSE '' END
+    ||CASE WHEN g=0 OR g=4 AND n=29 AND o IN (210,211,212,213) THEN ' quad' ELSE '' END
+    ||CASE WHEN g=0 OR g=4 AND n=29 AND o IN (220,221) THEN ' amber lantern' WHEN g=4 AND n=29 AND o=222 THEN ' lantern filler amber' ELSE '' END
+    ||' u'||CASE WHEN g IN (2,3) THEN 'twin'||n||'x'||o ELSE place::text END"""
+  /** The rows of the archive that no reader is admitted to although their session is reader `a`'s, five of each
+    * kind, each nearer the query than every piece and holding every word: 0 a staged generation of an admitted
+    * session, 1 a retired generation of an admitted session, 2 a generation of a session without a published one,
+    * 3 the published generation of a source that is a tombstone. */
+  private val extraKinds=4
+  private val extraRows=5
+  /** `extra`: the session without a published generation and the tombstone; `withExtra`: the two sessions of
+    * `main` that have a staged and a retired generation's rows beside their published pieces. */
+  private final case class Archive(hidden: List[UUID],main: List[UUID],twin: List[UUID],narrow: List[UUID],rare: List[UUID],extra: List[UUID],withExtra: List[UUID]) {
+    val admitted: Set[UUID] = (main++twin++narrow++rare).toSet
+  }
+  private def plant(s: PostgresStore): Archive = {
+    s.share("b","a")
+    s.db.transaction { c =>
+      val base=Fixtures.snapshot()
+      val metadata=Wire.encode(Metadata.codecJson,base.metadata.copy(tags=Nil)).noSpaces
+      val source=Wire.encode(SourceIdentity.codecJson,base.source).noSpaces
+      val chunk=Wire.encode(Chunk.codecJson,Chunk(new UUID(0,0),new UUID(0,0),"","",Nil,Nil,0.0)).noSpaces
+      val listed=groups.zipWithIndex.map((group,index) => s"($index,'${group.owner}','${group.project}',${group.sessions},${group.pieces})").mkString(",")
+      val total=groups.map(group => group.sessions*group.pieces).sum
+      // The pieces lie on a spiral around the query's vector, evenly over a cap of 1.3 rad, in the order of their
+      // groups, sessions and places (SemanticLegCorpusTest.plant); the extra rows inside 0.0002 rad.
+      Sql.exec(c,s"""CREATE TEMP TABLE piece_plan ON COMMIT DROP AS SELECT g,n,o,place,owner,project,md5('piece-plan-source-'||g||'-'||n)::uuid AS sid,md5('piece-plan-generation-'||g||'-'||n)::uuid AS gid,
+          md5('piece-plan-chunk-'||place)::uuid AS cid,${1.3/math.sqrt(total.toDouble)}*sqrt(place) AS theta,false AS extra,$wordsOf AS words
+        FROM (SELECT g,n,o,owner,project,row_number() OVER(ORDER BY g,n,o) AS place FROM (VALUES $listed) grp(g,owner,project,sessions,pieces) CROSS JOIN LATERAL generate_series(0,sessions-1) n CROSS JOIN LATERAL generate_series(0,pieces-1) o) placed""")
+      Sql.exec(c,s"""INSERT INTO piece_plan SELECT -1-k,k,o,-1-k*$extraRows-o,'a','main',CASE k WHEN 0 THEN md5('piece-plan-source-1-0')::uuid WHEN 1 THEN md5('piece-plan-source-1-1')::uuid ELSE md5('piece-plan-source-extra-'||k)::uuid END,
+          md5('piece-plan-generation-extra-'||k)::uuid,md5('piece-plan-chunk-extra-'||k||'-'||o)::uuid,0.00001*(k*$extraRows+o+1),true,'needle half tenth trio quad amber lantern bare extra'||k||'x'||o
+        FROM generate_series(0,${extraKinds-1}) k CROSS JOIN generate_series(0,${extraRows-1}) o""")
+      Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT DISTINCT sid,owner,'piece-plan-'||g||'-'||n,1,CASE WHEN g=-3 THEN NULL ELSE gid END,g=-4 FROM piece_plan WHERE NOT extra OR g IN (-3,-4)")
+      Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT DISTINCT sid,1,'{}'::jsonb FROM piece_plan WHERE NOT extra OR g IN (-3,-4)")
+      Sql.exec(c,"""INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,message_count)
+        SELECT DISTINCT sid,1,jsonb_set(jsonb_set(?::jsonb,'{title}',to_jsonb('plan '||g||' '||n)),'{project}',to_jsonb(project)),?::jsonb,'Quiescent',false,1 FROM piece_plan WHERE NOT extra OR g IN (-3,-4)""",metadata,source)
+      Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,retired) SELECT DISTINCT gid,sid,1,?,'ContextAwareProblems',g=-2 FROM piece_plan",s.config.profile)
+      Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+        SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text',words),''::tsvector,ARRAY[cos(theta),sin(theta)*cos(place*2.399),sin(theta)*sin(place*2.399)]::vector,o FROM piece_plan ORDER BY place""",chunk)
+      Sql.exec(c,"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,ch.embedding,ch.ordinal FROM piece_plan f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation ORDER BY f.place")
+      PostgresAdapter.settled(c,s.config)
+    }
+    // As ArchiveOneTermTest's fixture ends since unit U11F: no entry of the word index stays pending, and the
+    // planner's estimates are of these rows.
+    s.db.transaction { c =>
+      Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1))
+      assertEquals(Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)),Some(0L),"the word index's pending list was flushed and is not empty")
+    }
+    s.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    def sessions(group: Int): List[UUID] = s.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_sources WHERE source_key LIKE ? ORDER BY id",s"piece-plan-$group-%")(uuid(_,1)))
+    val made=Archive(sessions(hiddenGroup),sessions(1),sessions(twinGroup),sessions(narrowGroup),sessions(rareGroup),sessions(-3)++sessions(-4),
+      s.db.transaction(c => Sql.rows(c,"SELECT md5('piece-plan-source-1-'||n)::uuid FROM generate_series(0,1) n")(uuid(_,1))))
+    assertEquals((made.hidden.size,made.admitted.size,made.extra.size,count(s,"SELECT count(*) FROM ch_search_chunks"),count(s,"SELECT count(*) FROM ch_search_words"),count(s,"SELECT count(*) FROM ch_sources WHERE published IS NOT NULL")),
+      (10,admittedSessions,2,31800+extraKinds*extraRows,31800+extraKinds*extraRows,publishedSessions+1))
+    made
+  }
+  private def vectorAccess(s: PostgresStore): (String,String) = stored(s) match {
+    case StoredVector.Piece => ("ch_search_chunks",StoredVector.Piece.index(SearchPolicy.dimensions(s.config)))
+    case text: StoredVector.Text => (text.vectors,text.index)
+  }
+  /** The nodes from `from` down to `to`, both included; none where `to` is not below `from`. */
+  private def path(from: Json,to: Json): List[Json] = if(from==to) List(from) else inputs(from).map(path(_,to)).find(_.nonEmpty).fold(List.empty[Json])(from :: _)
+  /** The one scan of the search rows in a plan of the count or of way Sessions, with how it reaches them: the kind
+    * of the scan, its index and the index's condition. */
+  private def sessionScan(executed: String,label: String): (Json,String,String,String) = RankedSearches.nodes(executed).filter(node => str(node,"Relation Name")=="ch_search_chunks") match {
+    case List(scan) if str(scan,"Node Type")=="Bitmap Heap Scan" => val index=inputs(scan).head; (scan,"Bitmap Heap Scan",str(index,"Index Name"),str(index,"Index Cond"))
+    case List(scan) => (scan,str(scan,"Node Type"),str(scan,"Index Name"),str(scan,"Index Cond"))
+    case other => fail(s"$label: ${other.size} scans of the search rows\n$executed")
+  }
+
 
   cases("the states",states)(
     "specified: OR.R2: a session is a row of admitted, once, exactly when the reader may read it, its owner's indexing is on, it has a published generation, it passes the filter and it is in the scope; without a filter the relation joins no revision's row and holds the sessions of today's corpus, with a filter it is the corpus's text less the metadata" -> { (s,f) =>
@@ -282,6 +384,136 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       s.disable("a")
       try assertEquals((sessions("a"),sessions("b")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
       assertEquals(sessions("a"),f.admitted)
+    },
+    "specified: OR.R6, OR.R7 (authorization): in each way, in each mode and under each filter and scope the vector leg and the count have the reader's admitted pieces and no other, each at its distance, where rows of a session the reader may not read, of a tombstone, of a session without a published generation, of a replaced generation and superseded rows hold the word and the first two lie nearer the query than every admitted piece" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val nearest=oracle(s,"a").head.distance
+      assert(nearest>1e-6,s"the nearest admitted piece is at $nearest")
+      assertEquals((hidden(s,List(f.unread,f.gone),nearest),hidden(s,List(f.unpublished),2.0)._2,searchRows(s,f.replaced),searchRows(s,f.origin)),((50,50),500,10,130))
+      def compared(label: String,reader: String,filter: SearchFilter,scope: Option[Iterable[UUID]],expected: Set[UUID]): Unit = {
+        val built=admission(s,reader,filter,scope)
+        val truth=oracle(s,reader,filter).filter(piece => scope.forall(_.toSet(piece.session)))
+        assertEquals(truth.map(_.session).toSet,expected,label)
+        assert(truth.size<window,s"$label: ${truth.size} pieces")
+        val ways=if(scope.isDefined) List(VectorWay.Scope,VectorWay.Sessions,VectorWay.Index) else List(VectorWay.Sessions,VectorWay.Index)
+        for(way <- ways; text <- List(semantic,PieceText(SearchMode.Hybrid,east,None,Nil)))
+          assertEquals(scored(s,module.candidates(built,text,form,way)),truth,s"$label, $way, ${text.mode}")
+        assertEquals(counted(s,module.count(built,form)),truth.size.toLong,label)
+      }
+      val everything=List(f.plain,f.rare,f.again,f.grown,f.rewritten,f.shared,f.sharedRare,f.unpublished,f.unread,f.head,f.gone)
+      compared("a","a",none,None,f.admitted)
+      compared("b","b",none,None,f.admitted)
+      compared("c","c",none,None,Set(f.unread))
+      compared("a, project main","a",project("main"),None,Set(f.plain,f.again,f.shared))
+      compared("a, project rare","a",project("rare"),None,Set(f.rare,f.sharedRare))
+      compared("a, a generated tag","a",none.copy(tags=List("wordtag")),None,Set(f.grown,f.rewritten))
+      compared("a, a filter that admits nothing","a",project("no such project"),None,Set.empty)
+      compared("a, a scope of every session","a",none,Some(everything),f.admitted)
+      compared("a, a scope and a filter","a",project("main"),Some(List(f.plain,f.rare,f.unread,f.gone,f.unpublished)),Set(f.plain))
+      compared("c, a scope of every session","c",none,Some(everything),Set(f.unread))
+      s.chooseIndexing("b",false)
+      try { compared("a, b's indexing off","a",none,None,f.own); compared("a, b's indexing off, a scope","a",none,Some(everything),f.own) } finally s.chooseIndexing("b",true)
+    }
+  )
+
+  cases("the archive",plant)(
+    "specified: OR.R3, OR.R6: in way Index the vector index is the ordered access path under the limit, the admission is one hashed sub-plan read once from admitted and no join, and nothing of the reader is read outside admitted; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s); val (relation,index)=vectorAccess(s)
+      for(filter <- List(none,project("rare")); text <- List(semantic,hybrid("needle")); (generic,memory) <- kinds) {
+        val executed=plan(s,module.candidates(admission(s,"a",filter),text,form,VectorWay.Index),everything,generic,memory)
+        val label=s"$filter, ${text.mode}, generic $generic, $memory"
+        def described: String = s"$label\n$executed"
+        decidedOnce(executed,ofReader,label)
+        val leg=of(RankedSearches.placed(executed),"ann")
+        val root=leg.find(node => str(node,"Subplan Name")=="CTE ann").getOrElse(fail(described))
+        val scan=leg.filter(node => str(node,"Relation Name")==relation) match { case List(one) => one; case _ => fail(described) }
+        assertEquals((str(scan,"Node Type"),str(scan,"Index Name"),str(scan,"Order By").contains("<=>")),("Index Scan",index,true),described)
+        val down=path(root,scan)
+        val limit=down.lastIndexWhere(node => str(node,"Node Type")=="Limit")
+        assert(limit>=0 && !down.drop(limit).exists(node => str(node,"Node Type").contains("Sort")),s"the index scan under the limit, no sort between\n$described")
+        assertEquals(num(down(limit),"Actual Rows"),window.toLong,described)
+        assertEquals(leg.filter(node => str(node,"CTE Name")=="admitted").map(node => (str(node,"Parent Relationship"),loops(node))),List(("SubPlan",1L)),s"the membership: one sub-plan over admitted, read once\n$described")
+        assert(leg.exists(node => str(node,"Filter").contains("hashed SubPlan")),s"the membership is hashed\n$described")
+      }
+    },
+    "specified: OR.R7 ([NF] c3, c5, c6): the count and the leg of way Sessions name the search rows once, in a lateral that asks for a session's rows by its id through the sessions' index, once an admitted session, and read those rows alone; nothing of a session is read outside admitted; the count ends at its cap; in the form text a passing row's reference and vector are read by their keys and the count reads neither; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      for((filter,sessions,rows) <- List((project("narrow"),3L,900L),(project("rare"),30L,9000L)); (generic,memory) <- kinds) {
+        val built=admission(s,"a",filter)
+        val plans=List("the count" -> plan(s,module.count(built,form),"",generic,memory),"the leg" -> plan(s,module.candidates(built,semantic,form,VectorWay.Sessions),everything,generic,memory))
+        for((name,executed) <- plans) {
+          val label=s"$name, $filter, generic $generic, $memory"
+          def described: String = s"$label\n$executed"
+          decidedOnce(executed,ofSession,label)
+          val (scan,kind,index,condition)=sessionScan(executed,label)
+          assert(Set("Index Scan","Bitmap Heap Scan")(kind) && index=="ch_search_session" && condition.contains("session_id = c.id"),s"$kind, $index, $condition\n$described")
+          assertEquals((loops(scan),examined(scan)),(sessions,rows),described)
+          form match {
+            case text: StoredVector.Text =>
+              val nodes=RankedSearches.nodes(executed)
+              val (references,vectors)=(nodes.filter(node => str(node,"Relation Name")==text.pieces),nodes.filter(node => str(node,"Relation Name")==text.vectors))
+              if(name=="the count") assertEquals((references,vectors),(Nil,Nil),described) else {
+                assert(references.size==1 && references.forall(node => str(node,"Index Name")==s"${text.pieces}_pkey" && str(node,"Index Cond").contains("chunk = ch.id") && loops(node)<=rows),s"a reference by its key\n$described")
+                assert(vectors.size==1 && vectors.forall(node => str(node,"Index Name")==s"${text.vectors}_pkey" && str(node,"Index Cond").contains("text_key = ") && loops(node)<=rows),s"a vector by its key\n$described")
+              }
+            case StoredVector.Piece => ()
+          }
+        }
+      }
+      // The cap: 1,001 of rare's 9,000 pieces, reached before the last admitted session in any order of visit.
+      val capped=retrieval(s,budget=SemanticLegBudget.production.copy(exactScanChunks=window)).count(admission(s,"a",project("rare")),form)
+      assertEquals(counted(s,capped),window+1L)
+      val (scan,_,_,_)=sessionScan(plan(s,capped,"",false,roomy),"the capped count")
+      assert(loops(scan)<30 && examined(scan)<=window+1+300,s"${loops(scan)} sessions, ${examined(scan)} rows")
+    },
+    "specified: OR.R7 ([NF] c1, c9, c10), authorization: on the archive the count and each way's leg have the reader's admitted pieces alone, where 3,000 pieces of sessions the reader may not read and rows of a staged and of a retired generation, of a session without a published generation and of a tombstone lie nearer than every one of them; the exact ways give the nearest 1,000 in the order of distance, session, place and id, as today's exact statement does; a text of two owners is ranked once an owner at that owner's vector; a row of no profile of the space, and in the form piece a row of other dimensions, is in no count and no leg" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val truth=oracle(s,"a")
+      assertEquals((truth.size,truth.map(_.session).toSet),(28800,f.admitted))
+      assertEquals(count(s,s"SELECT count(*) FROM ch_search_chunks sc WHERE (${PostgresAdapter.vectorText(form,"sc")})::vector <=> '[1,0,0]'::vector < ${truth.head.distance}"),3000+extraKinds*extraRows,"the rows nearer than the nearest admitted piece")
+      val cap=SemanticLeg.visibleCap(SemanticLegBudget.production).toLong
+      def compared(label: String,filter: SearchFilter,scope: Option[Iterable[UUID]],expected: List[Near]): Unit = {
+        val built=admission(s,"a",filter,scope)
+        val exact=if(scope.isDefined) List(VectorWay.Scope,VectorWay.Sessions) else List(VectorWay.Sessions)
+        exact.foreach(way => assertEquals(scored(s,module.candidates(built,semantic,form,way)),expected.take(window),s"$label, $way"))
+        val walked=scored(s,module.candidates(built,semantic,form,VectorWay.Index))
+        assertEquals((walked.size,walked.toSet.subsetOf(expected.toSet)),(math.min(window,expected.size),true),s"$label, the index")
+        assertEquals(counted(s,module.count(built,form)),math.min(cap,expected.size.toLong),label)
+        // Today's exact statement, beside it.
+        if(scope.isEmpty) assertEquals(scored(s,s.search.statement("a",SearchQuery("",SearchMode.Semantic,filter,10,0),Some(east),Some(form),LegPass.Exact,None)),expected.take(window),s"$label, today's exact pass")
+      }
+      compared("no filter",none,None,truth)
+      val rare=oracle(s,"a",project("rare"))
+      compared("rare",project("rare"),None,rare)
+      compared("narrow",project("narrow"),None,oracle(s,"a",project("narrow")))
+      compared("a scope of rare and of every hidden session",none,Some(f.rare++f.hidden++f.extra++f.withExtra),truth.filter(piece => (f.rare++f.withExtra).contains(piece.session)))
+      assertEquals(scored(s,module.candidates(admission(s,"c"),semantic,form,VectorWay.Sessions)),oracle(s,"c").take(window),"the other owner reads its own")
+      // One text of two owners: the pieces of twin and of narrow, place by place.
+      val (twin,narrow)=(scored(s,module.candidates(admission(s,"a",project("twin")),semantic,form,VectorWay.Sessions)),scored(s,module.candidates(admission(s,"a",project("narrow")),semantic,form,VectorWay.Sessions)))
+      assertEquals((twin,narrow.size,twin.map(_.id).distinct.size),(oracle(s,"a",project("twin")),900,900))
+      // The two groups lie 0.02 apart on the spiral; the stored forms round a distance by less than 0.001.
+      assert(twin.map(_.distance).sum/900+0.01<narrow.map(_.distance).sum/900,"each owner's pieces at that owner's vectors")
+      // A row of no profile of the space; in the form piece a row of other dimensions.
+      val victims=oracle(s,"a",project("narrow")).take(2).map(_.id)
+      val profile=s.config.profile
+      s.db.transaction { c =>
+        Sql.exec(c,"UPDATE ch_search_chunks SET profile='piece-plan-other-space' WHERE id=?",victims.head)
+        Sql.exec(c,"UPDATE ch_search_words SET profile='piece-plan-other-space' WHERE id=?",victims.head)
+        if(form==StoredVector.Piece) Sql.exec(c,"UPDATE ch_search_chunks SET embedding='[1,0,0,0]' WHERE id=?",victims(1))
+      }
+      try {
+        val gone=if(form==StoredVector.Piece) victims.toSet else Set(victims.head)
+        val built=admission(s,"a",project("narrow"))
+        assertEquals(counted(s,module.count(built,form)),900L-gone.size)
+        for(way <- List(VectorWay.Sessions,VectorWay.Index); text <- List(semantic,hybrid("needle"))) {
+          val found=ids(s,module.candidates(built,text,form,way),"scored").toSet
+          assertEquals((found.size,found.intersect(gone)),(900-gone.size,Set.empty[UUID]),s"$way, ${text.mode}")
+        }
+      } finally s.db.transaction { c =>
+        Sql.exec(c,"UPDATE ch_search_chunks SET profile=? WHERE id=?",profile,victims.head)
+        Sql.exec(c,"UPDATE ch_search_words SET profile=? WHERE id=?",profile,victims.head)
+        if(form==StoredVector.Piece) Sql.exec(c,"UPDATE ch_search_chunks SET embedding=(SELECT ch.embedding FROM ch_chunks ch WHERE ch.id=ch_search_chunks.id) WHERE id=?",victims(1))
+      }
     }
   )
 }
