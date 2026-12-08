@@ -3593,6 +3593,11 @@ run" or "a run" without one of the two names is of an earlier run.
     to 20.0 s and of 9.6 to 10.4 s. No search was refused and no statement was cancelled: the longest statement, an
     exact pass of the `text` space, took 25.9 s, where the role's statement timeout was 30 s. A search under a scope
     that named the same sessions took 0.06 to 0.15 s at the median: one statement, an exact ranking, and no count.
+    This is the release before the one retrieval of pieces, and its figures are that release's. `search_sessions`
+    under a filter without a scope now counts the pieces of the sessions that pass the filter first, to 20,001, and
+    where they are at most 20,000 it sends no pass through the index and ranks them exactly, reading the search rows
+    of those sessions alone; where they are more, it goes through the index (the specification of the one retrieval,
+    section 4.8, "The sequence, and what completes a leg"). An operand of the archive search is as described here.
   - *Where that time goes.* In the timed rehearsal it was the count's and the exact pass's, in both forms: each of the
     two statements read all 1,858,117 search rows of the sessions that the reader could see, of which 4,375 or 2,232
     passed the filter (seen in the rehearsal's log, for a `project` filter). The statements' text has the reason: each
@@ -3602,7 +3607,11 @@ run" or "a run" without one of the two names is of an earlier run.
     again and no exact pass. So under a filter that fewer pieces pass than the count's cap, what the two statements
     read follows what the reader may see and not what the filter leaves; the sample is a third of the team's archive,
     and what the statements take on the whole of it, and whether each stays under the statement timeout there, was not
-    measured. The exact pass of the `text` space also joined every reference by a hash that outgrew the role's 64 MB
+    measured. That is the release before the one retrieval of pieces: `search_sessions` now tests the filter once a
+    session, in the relation of the sessions it admits, and its count and its exact pass read the search rows of
+    those sessions alone, each session's by its id (the specification of the one retrieval, section 4.2, "The admitted
+    relation", and section 4.3, "The vector leg, in three ways").
+    The exact pass of the `text` space also joined every reference by a hash that outgrew the role's 64 MB
     and wrote 393 MiB of temporary files a statement, the only statement of the rehearsal that did. The release before
     this one builds the count and the exact pass of a `piece` space over the same join (read in its code; it answered
     no search in the rehearsal). The hybrid mode has the same count and exact pass (read in the code; not asked). The
@@ -3658,7 +3667,10 @@ run" or "a run" without one of the two names is of an earlier run.
     rehearsal has that leg's first pass at 1.87 and 1.71 times the `piece` space's. In the timed rehearsal, under a
     filter that left a set within 20,000 pieces which the first pass did not fill, a search of either form waited for
     a count and an exact pass that each read every search row of the sessions that the reader could see ("What the
-    timed rehearsal measured" above). No remedy for either is built.
+    timed rehearsal measured" above). No remedy for either is built. Since the one retrieval of pieces the second, the
+    cost of the count and of the exact pass, is remedied for `search_sessions` and not for an operand of the archive
+    search: they read the search rows of the sessions that pass the filter alone; and the walk through the index
+    before the count is gone where the filter leaves at most 20,000 pieces.
   - *Reclaiming a left space's tables.* They stay ("A left space's tables stay").
   - *Leg H of the upload harness at its own size* (`chronicle/scripts/upload-bounds.py`). The leg is built for both
     forms: it runs in the one that `UPLOAD_BOUNDS_FORM` names, `piece` or `text`, with no default, its assertions
