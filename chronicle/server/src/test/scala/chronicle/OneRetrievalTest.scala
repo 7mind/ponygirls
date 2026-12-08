@@ -659,10 +659,12 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     }
   )
 
-  private final case class Paged(pairs: List[(UUID,UUID)],level: List[UUID],rest: List[UUID],nearby: UUID,dotted: UUID) {
+  private final case class Paged(pairs: List[(UUID,UUID)],level: List[UUID],rest: List[UUID],nearby: UUID,dotted: UUID,crowd: List[UUID]) {
     val ofC: List[UUID] = pairs.flatMap((nearer,worded) => List(nearer,worded))++level++rest
-    val ofA: List[UUID] = List(nearby,dotted)
+    val ofA: List[UUID] = List(nearby,dotted)++crowd
   }
+  private val crowdSessions=12
+  private val crowdPieces=100
   private val pagePairs=6
   private val pageLevel=6
   /** The pages: 22 sessions of owner `c`, one piece each, so that a page of fewer sessions is full and its edge
@@ -675,8 +677,11 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     *  - `rest`: four more, farther still.
     *
     * And of owner `a`, whom `c` shares no group with: `nearby`, more pieces than a window, nearest the query, so
-    * that a word leg reads; and `dotted`, outside the window, whose one piece holds `gateway_deploy.py`, a term that
-    * the lists hold cut into three words. */
+    * that a word leg reads; `dotted`, outside the window, whose one piece holds `gateway_deploy.py`, a term that
+    * the lists hold cut into three words; and `crowd`, outside the window too: twelve sessions of a hundred pieces
+    * that each hold `rankword`, once, but the last piece of each session, which holds it five times. So of the
+    * 1,200 pieces that hold the word the twelve best by rank are the last of their sessions, and the first thousand
+    * in the order of session, place and id are the whole of ten sessions and no piece of the other two. */
   private def paged(s: PostgresStore): Paged = {
     def words(count: Int): String = List.fill(count)("pageword").mkString(" ")
     val pairs=List.tabulate(pagePairs) { pair =>
@@ -688,8 +693,12 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     val rest=List.tabulate(4)(n => publish(s,"c",s"rest $n","main",List(s"plain rest $n"),0.7+0.05*n,0.0)._1)
     val (nearby,_)=publish(s,"a","nearby","wide",List.tabulate(window+100)(index => s"plain nearby $index"),0.05,0.0005)
     val (dotted,_)=publish(s,"a","dotted","main",List("the script gateway_deploy.py is kept here"),1.3,0.0)
+    val crowd=List.tabulate(crowdSessions) { n =>
+      val texts=List.tabulate(crowdPieces)(index => if(index==crowdPieces-1) s"rankword rankword rankword rankword rankword crowd $n last" else s"rankword crowd $n $index")
+      publish(s,"a",s"crowd $n","main",texts,1.0+0.01*n,0.0001)._1
+    }
     s.db.transaction { c => Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE") }
-    Paged(pairs,level,rest,nearby,dotted)
+    Paged(pairs,level,rest,nearby,dotted,crowd)
   }
 
   cases("the pages",paged)(
@@ -729,10 +738,32 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(d.product.search("a",asked(text,SearchMode.Semantic),Some(east)).hits.map(_.session.id),List(f.nearby),"by meaning the session of the term is no hit")
       val q=asked(text,SearchMode.Hybrid)
       val result=d.product.search("a",q,Some(east))
-      assertEquals((result.total,result.hits.map(_.session.id).toSet,result.hits.find(_.session.id==f.dotted).map(_.chunks.head.id)),(2,f.ofA.toSet,Some(holding.head.id)))
+      assertEquals((result.total,result.hits.map(_.session.id).toSet,result.hits.find(_.session.id==f.dotted).map(_.chunks.head.id)),(2,Set(f.nearby,f.dotted),Some(holding.head.id)))
       assertEquals(shown(result),before(s,"a",q))
       assertPage(shown(d.product.search("a",q,SessionScope(f.ofA++f.ofC,Nil),Some(east),ReadBudget.unrestricted)),model(admitted,q,SearchPolicy.hybridPieces),"a scope of every session")
       assertNothingHidden(result,f.ofC.toSet,Set.empty,"the term")
+    }},
+    "specified: ruling 6, 2b: the candidates of the word leg are the best by their rank, where the rank and the order of session, place and id disagree: of 1,200 pieces that hold `rankword`, more than a window and at most the bound, all outside the vector window, the twelve that hold it most often are the last of their sessions; each of the twelve sessions is a hit and is represented by that piece; the page is the page of the statement of before, and under a scope the model's" -> { (s,f) => door(s) { d =>
+      val q=asked("rankword",SearchMode.Hybrid)
+      val admitted=pieces(s,"a",none,q.query)
+      val holding=admitted.filter(_.holds)
+      val ranked=holding.sorted(using ordered(-_.lex))
+      val (best,once)=ranked.splitAt(crowdSessions)
+      assertEquals((holding.size,holding.map(_.session).toSet,best.map(_.session).toSet,best.map(_.ordinal).distinct),(crowdSessions*crowdPieces,f.crowd.toSet,f.crowd.toSet,List(crowdPieces-1)))
+      assert(holding.size>window && holding.size<=SearchPolicy.hybridPieces && best.map(_.lex).min>once.map(_.lex).max,"the fixture: more matching pieces than a window, at most the bound, and twelve of a higher rank")
+      assertEquals(admitted.sorted(using ordered(_.distance)).take(window).count(_.holds),0,"the fixture: no piece of the vector window holds the word")
+      // The first thousand in the order of session, place and id: ten sessions whole, and no piece of two.
+      val placed=holding.sorted(using ties).take(window)
+      assertEquals((placed.map(_.session).toSet.size,ranked.take(window).map(_.session).toSet.size),(window/crowdPieces,crowdSessions))
+      val result=d.product.search("a",q,Some(east))
+      assertEquals((result.total,result.hits.map(_.session.id).toSet),(1+crowdSessions,f.crowd.toSet+f.nearby))
+      assertEquals(result.hits.filter(hit => f.crowd.contains(hit.session.id)).map(_.chunks.head.id).toSet,best.map(_.id).toSet,"each session of the word is represented by its piece of the highest rank")
+      assertEquals(shown(result),before(s,"a",q))
+      assertNothingHidden(result,f.ofC.toSet,Set.empty,"no scope")
+      val everything=f.ofA++f.ofC
+      val within=shown(d.product.search("a",q,SessionScope(everything,Nil),Some(east),ReadBudget.unrestricted))
+      assertPage(within,model(admitted,q,SearchPolicy.hybridPieces),"a scope of every session")
+      assertEquals(within,before(s,"a",q,LegPass.Exact,Some(literal(everything))),"a scope of every session: the statement of before")
     }}
   )
 
