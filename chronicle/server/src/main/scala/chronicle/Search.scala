@@ -551,6 +551,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     val (fs,p)=filter(f,Some("g")); val (in,ids)=within("s.id",scope)
     SearchStatement(s"corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$fs$in)",List(reader,reader,reader)++p++ids)
   }
+  /** The admission of the agents' door for the retrieval of pieces ([[PieceRetrieval]]). */
+  private[chronicle] def admitted(reader: String,f: SearchFilter,scope: Option[String]): Admission =
+    Admission(SearchStatement("admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE false)",Nil),false,None)
   private def facetCorpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
     val relation=corpus(reader,f,scope)
     SearchStatement("WITH "+relation.sql,relation.args)
