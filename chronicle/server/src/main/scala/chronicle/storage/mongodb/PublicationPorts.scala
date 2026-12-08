@@ -162,7 +162,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
       def members(from: Long, until: Long): Vector[ProblemRows.Piece] = reads(claim, start.generation)((unit, published) => Generations.members(unit, held(unit, published), from, until))
     }
     def record(batch: Vector[(Int, ProblemRows.Piece)], step: Int): Unit = {
-      Check(batch.forall(_._2.vector.size == dimensions), "invalid", "publication embedding")
+      Check(batch.forall(_._2.vector.exists(_.size == dimensions)), "invalid", "publication embedding")
       // A unit writes as many of the part's pieces as its bounds admit, and the next goes on above them.
       var recorded = false
       while (!recorded) {

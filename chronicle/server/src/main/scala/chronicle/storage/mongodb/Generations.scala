@@ -75,12 +75,14 @@ private[mongodb] object PieceDocs {
   val pieceFields: Bson = ContentRows.only(PublicationRows.Value, "passage", "position")
   def cost(stored: Stored): Long = stored.long(Cost)
   def chunk(stored: Stored): Chunk = PublicationRows.value(collection, Chunk.codecJson, stored.text(PublicationRows.Value))
-  /** The piece of a document that holds [[pieceFields]], without its vector: its chunk, its passage's ordinal and
-    * where its source lies. */
-  def piece(stored: Stored, ordinal: Int): ProblemRows.Piece = {
+  /** The piece of a document that holds [[pieceFields]] as a version writes it again from its parent: its chunk, its
+    * passage's ordinal, where its source lies, and `vector`, the stored vector of that chunk. This store keeps a
+    * vector for each piece (the form `piece` of a space's vectors), so a piece written again carries its parent's
+    * (`ProblemRows.Embedded.Rewritten` with the vector). */
+  def piece(stored: Stored, ordinal: Int, vector: Seq[Double]): ProblemRows.Piece = {
     val value = chunk(stored)
     val span = value.spans match { case List(one) => one; case _ => throw DomainError("internal", "a stored piece without its one source span") }
-    ProblemRows.Piece(stored.int("passage"), ordinal, value, Vector.empty, ProblemPassages.SourceSpan(span.messageId, stored.int("position"), span.start, span.end))
+    ProblemRows.Piece(stored.int("passage"), ordinal, value, ProblemRows.Embedded.Rewritten(value.id, Some(vector)), ProblemPassages.SourceSpan(span.messageId, stored.int("position"), span.start, span.end))
   }
 }
 
@@ -202,7 +204,7 @@ private[mongodb] object Generations {
   def members(unit: ReadUnit, parent: StoredGeneration, from: Long, until: Long): Vector[ProblemRows.Piece] = {
     val parts = Runs.ordinals(parent.holds.piece, from, math.min(until, parent.pieces.toLong))
     val vectors = ordinals(unit, SearchDocs.vectors, PieceDocs.key, parts, SearchDocs.vectorFields, None).map((ordinal, stored) => ordinal -> SearchDocs.vector(stored)).toMap
-    ordinals(unit, PieceDocs.collection, PieceDocs.key, parts, PieceDocs.pieceFields, None).map((ordinal, stored) => PieceDocs.piece(stored, ordinal).copy(vector = vectors.getOrElse(ordinal, missing)))
+    ordinals(unit, PieceDocs.collection, PieceDocs.key, parts, PieceDocs.pieceFields, None).map((ordinal, stored) => PieceDocs.piece(stored, ordinal, vectors.getOrElse(ordinal, missing)))
   }
   /** The tags of the pieces at `ordinals` of what `parent` holds, each that it holds: what the pieces that a version
     * puts in their place take from its lineage's counts. By the keys of those pieces and of no other, wherever the

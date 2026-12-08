@@ -15,7 +15,7 @@ import ponygirls.mongodb.WriteUnit
 object MongoSearchCorpus {
   /** The piece at `ordinal` of `generation` with what makes it searchable, as the unit of a part writes them. */
   def piece(owner: String, source: UUID, generation: UUID, ordinal: Int, indexed: IndexedChunk): PieceWrite =
-    PieceWrite.of(owner, source, generation, ProblemRows.Piece(0, ordinal, indexed.chunk, indexed.vector, ProblemPassages.SourceSpan("planted", 0, 0, 0)))
+    PieceWrite.of(owner, source, generation, ProblemRows.Piece(0, ordinal, indexed.chunk, ProblemRows.Embedded.Accepted(indexed.vector), ProblemPassages.SourceSpan("planted", 0, 0, 0)))
   /** Writes the pieces of `generation` at the ordinals from `from` on, in the unit. */
   def pieces(unit: WriteUnit, owner: String, source: UUID, generation: UUID, from: Int, written: Seq[IndexedChunk]): Unit =
     PieceWrite.insert(unit, written.zipWithIndex.map((indexed, index) => piece(owner, source, generation, from + index, indexed)))

@@ -37,7 +37,7 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
   private val session = UUID.randomUUID()
   private def chunk(text: String, tags: List[String]): Chunk = Chunk(UUID.randomUUID(), session, text, s"summary of $text", tags, List(Span("m1", 4, 4 + text.getBytes(UTF_8).length)), 0.0)
   private def piece(ordinal: Int, text: String, tags: List[String] = Nil, passage: Int = 0): ProblemRows.Piece =
-    ProblemRows.Piece(passage, ordinal, chunk(text, tags), List(1.0, 0.5 + ordinal, 0.1), ProblemPassages.SourceSpan("m1", 9, 4, 4 + text.getBytes(UTF_8).length))
+    ProblemRows.Piece(passage, ordinal, chunk(text, tags), ProblemRows.Embedded.Accepted(List(1.0, 0.5 + ordinal, 0.1)), ProblemPassages.SourceSpan("m1", 9, 4, 4 + text.getBytes(UTF_8).length))
   private def passage(ordinal: Int, id: UUID, spans: Long): ProblemPassages.Passage = ProblemPassages.Passage(id, ordinal, "initial", s"passage $ordinal", List("p", s"t$ordinal"),
     ProblemPassages.SourcePoint("m1", 0, 0), ProblemPassages.SourcePoint("m2", 1, 7), 70L, spans, 3L)
   private def staging(job: UUID, run: UUID): StoredStaging = StoredStaging(job, run, UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID(), None, Int.MaxValue, StagedPhase.Passages, 0, None,
@@ -223,7 +223,7 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     assertEquals(rows(fixture, SpanDocs.collection), Vector(Doc("_id" -> text(s"$generation/0000000002/0000000000000000012"),
       "value" -> text(Wire.encode(PassageSourceSpan.codecJson, PassageSourceSpan("m7", 5, 100, 164)).noSpaces))))
     val stored = rows(fixture, PieceDocs.collection).map(Stored(PieceDocs.collection.name, _)).head
-    assertEquals((PieceDocs.chunk(stored), PieceDocs.cost(stored), PieceDocs.piece(stored, 3)), (first.chunk, ReadBudget.bytes(Json.obj("value" -> encoded)), first.copy(vector = Vector.empty)))
+    assertEquals((PieceDocs.chunk(stored), PieceDocs.cost(stored), PieceDocs.piece(stored, 3, List(0.25, 0.5))), (first.chunk, ReadBudget.bytes(Json.obj("value" -> encoded)), first.copy(embedded = ProblemRows.Embedded.Rewritten(first.chunk.id, Some(List(0.25, 0.5))))))
     assertEquals((PassageDocs.info(rows(fixture, PassageDocs.collection).head), PassageDocs.named(rows(fixture, PassageDocs.collection).head)), (info, (generation, 2)))
     assertEquals((SpanDocs.span(rows(fixture, SpanDocs.collection).head), SpanDocs.ordinal(rows(fixture, SpanDocs.collection).head)), (PassageSourceSpan("m7", 5, 100, 164), 12L))
     storedRow(PieceDocs.chunk(Stored(PieceDocs.collection.name, Doc("_id" -> text("k"), "value" -> text("""{"id":"no chunk"}""")))))
@@ -350,7 +350,9 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     val second = published(storage, next, 1, Runs.next(first.holds, List(GenerationRows.Kind.Piece -> List(((0, 4L), Points.Open)), GenerationRows.Kind.Passage -> List(((0, 1L), Points.Open)),
       GenerationRows.Kind.Span -> List(((1, 0L), Points.Open))), next.id))
     val whole = old.take(4) ++ fresh
-    def single(piece: ProblemRows.Piece): ProblemRows.Piece = piece.copy(vector = piece.vector.map(_.toFloat.toDouble))
+    // What a version reads of its parent to write again: the piece with its parent's chunk and that chunk's stored
+    // vector, in single precision.
+    def single(piece: ProblemRows.Piece): ProblemRows.Piece = piece.copy(embedded = ProblemRows.Embedded.Rewritten(piece.chunk.id, piece.vector.map(_.map(_.toFloat.toDouble))))
     assertEquals(storage.reading(Generations.members(_, second, 2L, 6L)), whole.slice(2, 6).map(single).toVector)
     assertEquals(storage.reading(Generations.members(_, second, 6L, 100L)), whole.slice(6, 8).map(single).toVector, "no further than the parent's pieces")
     assertEquals(storage.reading(Generations.members(_, first, 4L, 6L)), old.slice(4, 6).map(single).toVector)

@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Claim, ProblemRows, SearchPolicy, TextFold, TextOrder, Wire}
+import chronicle.{Claim, DomainError, ProblemRows, SearchPolicy, TextFold, TextOrder, Wire}
 import com.mongodb.client.model.Filters
 import java.util.UUID
 import org.bson.BsonDocument
@@ -57,7 +57,9 @@ private[mongodb] object PieceWrite {
   def of(owner: String, source: UUID, generation: UUID, piece: ProblemRows.Piece): PieceWrite = {
     val entry = SearchEntry.of(piece.chunk)
     PieceWrite(piece.ordinal, piece.chunk.tags, PieceDocs.document(generation, piece), SearchDocs.word(owner, source, generation, piece.ordinal, entry),
-      SearchDocs.vector(owner, source, generation, piece.ordinal, piece.vector), PieceDocs.collection.entries + entry.entries + SearchDocs.vectors.entries)
+      // This store keeps a vector for each piece: a piece comes with one, accepted or its parent's.
+      SearchDocs.vector(owner, source, generation, piece.ordinal, piece.vector.getOrElse(throw DomainError("internal", "a piece without its vector"))),
+      PieceDocs.collection.entries + entry.entries + SearchDocs.vectors.entries)
   }
   /** The documents of `pieces`, inserted: one statement a collection. The unit has read that none of them is there:
     * a piece is written above the last point that a recorded part of its generation added. */

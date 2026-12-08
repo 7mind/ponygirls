@@ -34,7 +34,7 @@ trait MongoPublicationHooks {
     storage.reading(judged)
     val generation = UUID.randomUUID()
     val bounds = storage.limits.unit
-    val pieces = chunks.zipWithIndex.map((indexed, ordinal) => PieceWrite.of(claim.owner, claim.sessionId, generation, ProblemRows.Piece(0, ordinal, indexed.chunk, indexed.vector, ProblemPassages.SourceSpan("", 0, 0, 0))))
+    val pieces = chunks.zipWithIndex.map((indexed, ordinal) => PieceWrite.of(claim.owner, claim.sessionId, generation, ProblemRows.Piece(0, ordinal, indexed.chunk, ProblemRows.Embedded.Accepted(indexed.vector), ProblemPassages.SourceSpan("", 0, 0, 0))))
     var rest = pieces
     while (rest.nonEmpty) {
       val sizes = rest.scanLeft((0L, 0L)) { case ((documents, entries), piece) => (documents + PieceWrite.Documents, entries + piece.indexEntries) }.tail

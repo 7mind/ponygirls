@@ -390,7 +390,7 @@ final class MongoSearchTest extends munit.FunSuite {
       val first = PublicationFixtures.request(PublicationFixtures.dense(3))
       val made = ingested("a", first)
       val root = Outline.root(made.ours, pieces = 23, perPassage = 10, perWindow = 5, "root")
-      def vector(of: Outline)(ordinal: Int): Seq[Double] = of.piece(nowhere, ordinal, dimensions).vector
+      def vector(of: Outline)(ordinal: Int): Seq[Double] = of.piece(nowhere, ordinal, dimensions).vector.get
       val wanted = List(east, vector(root)(15).toList)
       val rooted = claimed("a")
       published(rooted, () => new OutlinedRows(root, rooted.runId, dimensions, horizon, None, None)) {

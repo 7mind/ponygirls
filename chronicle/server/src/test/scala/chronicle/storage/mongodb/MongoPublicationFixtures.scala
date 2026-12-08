@@ -46,7 +46,7 @@ private[mongodb] final case class Outline(session: UUID, pieces: Int, perPassage
     val passage = ordinal / perPassage
     val length = text(ordinal).getBytes(UTF_8).length
     ProblemRows.Piece(passage, ordinal, Chunk(ProblemPassages.pieceId(run, ordinal.toLong), session, text(ordinal), summary(passage), pieceTags(ordinal), List(Span(s"m$ordinal", 0, length)), 0.0),
-      (0 until dimensions).map(component => if (component == 0) 1.0 else (ordinal + component) / 1024.0).toList, ProblemPassages.SourceSpan(s"m$ordinal", ordinal, 0, length))
+      ProblemRows.Embedded.Accepted((0 until dimensions).map(component => if (component == 0) 1.0 else (ordinal + component) / 1024.0).toList), ProblemPassages.SourceSpan(s"m$ordinal", ordinal, 0, length))
   }
   /** The first piece of the last window, and the passage that is open before that window. */
   val tail: Int = math.min(pieces, (windows - 1) * perWindow)

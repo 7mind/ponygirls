@@ -4,8 +4,8 @@ import chronicle.*
 import java.util.UUID
 
 /** The members of `ContractStore` that only cases of the parts this storage does not have call: the account plane
-  * and the owner's mutations, uploads, the raw files' port, the archive index, a second registered embedding space
-  * and the widths of a session's vectors ([[UnbuiltPorts]]). Each raises [[NotBuilt]] and names no unit; a member
+  * and the owner's mutations, uploads, the raw files' port, the archive index, a second registered embedding space,
+  * the widths of a session's vectors and the stored form of a space's vectors ([[UnbuiltPorts]]). Each raises [[NotBuilt]] and names no unit; a member
   * that is a port is the storage's own answer. */
 trait MongoUnbuiltHooks {
   protected def storage: MongoStorage
@@ -45,4 +45,9 @@ trait MongoUnbuiltHooks {
   def spaceChanges: List[EmbeddingSpaceChange.Record] = unbuilt("the record of a retargeting")
   def references(job: UUID, run: UUID): Map[(IndexingStage, Int, Int), (UUID, Int, Int)] = unbuilt("the runs that a run continues")
   def vectorWidths(session: UUID): Set[Int] = unbuilt("the widths of a session's vectors")
+  // The stored form of a space's vectors (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the
+  // storage on ClickHouse does, and the specification of the forms builds nothing here
+  // (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24).
+  def form: SpaceForm = unbuilt("the stored form of a space's vectors")
+  def textVectors: Set[(String, String)] = unbuilt("the stored form of a space's vectors")
 }
