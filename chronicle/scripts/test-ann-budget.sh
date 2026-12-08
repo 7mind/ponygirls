@@ -13,7 +13,7 @@
 # ends the walk of the vector index before hnsw.max_scan_tuples (200,000) can; under 64MB it is 256 MB, and the
 # 200,000 entries end it. The invisible entries planted here are more than that bound. Before 2026-12-07 the check ran
 # under 4MB alone, in both forms. A run sets the memory for the role, reads it back from a new session of the role
-# before its first phase and in the session of its own statement of the first pass, and ends where it is another.
+# before its first phase, and ends where it is another.
 # The forms:
 #   piece  a vector in each chunk and in each search row, the HNSW index over the search rows. The space's row is
 #          written before the server's first start as the release before the forms registered one: the form of every
@@ -28,10 +28,18 @@
 #   uncommitted  N search rows nearer the query than every visible row, inserted by open transactions (a publication in
 #                flight), and
 #   dead         the same rows rolled back (dead until VACUUM, as retired rows),
-# and in each state semantic, hybrid and project-filtered searches through MCP and Archive search through the browser
-# protocol must answer the complete window (compared with the exact nearest visible chunks) or fail `unavailable`,
-# never a short one; the leg's first pass alone (production budget, by SQL, as the service's role) shows the shortfall
-# it repairs. The budget and the assertions are the same in the four runs. Every assertion prints
+# and in each state semantic, hybrid and project-filtered searches through MCP, and Archive search and the Archive's
+# list through the browser protocol, must answer the complete window (compared with the exact nearest visible chunks)
+# or fail `unavailable`, never a short one. Archive search (the web's Search) is answered by clauses through the
+# retrieval of pieces, as the searches through MCP are; the list is the request that reaches the Archive's own operand
+# statements. The script sends no statement of a vector leg: that the planted entries crowd the product's leg it reads
+# from the server log of its cluster, which has every statement of the service's role. For each request the
+# statements of a vector leg that the service sent must be what SemanticLeg gives: before the entries each leg once
+# through the index, no count, no second execution; with them the leg through the index, the count of its visible
+# set and the leg again under the second pass's budget, whether the request is then answered or fails `unavailable`;
+# under the project filter, in every state, the count and then the leg exactly, with no pass through the index. A
+# statement of a leg that the script cannot name fails the run, as a missing one does, so a fixture that does not
+# crowd the leg fails it. The budget and the assertions are the same in the four runs. Every assertion prints
 # `ok - <form>, work_mem <memory>, …`; each run ends with a line of JSON, its summary; the script fails if a run fails,
 # and a run that fails does not keep the others from running. The four runs with the native server on 2026-12-07
 # (N = 220,000; beside other work on the host): under 64MB 448 s and 13.6 GB for the form piece, 481 s and 8.4 GB for
