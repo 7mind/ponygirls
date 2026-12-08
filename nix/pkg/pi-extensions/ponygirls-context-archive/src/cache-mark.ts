@@ -71,6 +71,12 @@ export interface Pass extends Due {
   since: string | null;
   /** Whether a batch was applied under the mark: the requests from then on are those after a batch. */
   applied: boolean;
+  /**
+   * Whether the mark stands at the message that begins the turn of the batch's first block, instead of at the last
+   * user message before that block. The first request that carries the mark decides it (`turnAtStake`), and the
+   * requests after it keep the place; null until then.
+   */
+  opening: boolean | null;
 }
 
 type Block = Record<string, unknown>;
@@ -126,7 +132,7 @@ export function decidePass(pass: Pass | null, due: Due | null, answer: string | 
   if (pass !== null && pass.since === answer) return { pass, apply: false };
   if (due === null) return { pass: null, apply: false };
   if (pass !== null && pass.index <= due.index) return { pass: { ...pass, since: answer, applied: true }, apply: true };
-  return markable ? { pass: { ...due, since: answer, applied: false }, apply: false } : { pass: null, apply: true };
+  return markable ? { pass: { ...due, since: answer, applied: false, opening: null }, apply: false } : { pass: null, apply: true };
 }
 
 /**
@@ -146,22 +152,60 @@ export function markRoom(payload: unknown): { cacheControl: Record<string, unkno
   return { cacheControl: marked[marked.length - 1]!["cache_control"] as Record<string, unknown> };
 }
 
+/** The index of the message that holds the block of `key`; -1 when no message of the request does. */
+function holderOf(messages: unknown[], key: MarkKey): number {
+  const idField = key.kind === "tool_result" ? "tool_use_id" : "id";
+  return messages.findIndex((message) => isRecord(message) && Array.isArray(message["content"])
+    && message["content"].some((candidate) => isRecord(candidate) && candidate["type"] === key.kind && candidate[idField] === key.id));
+}
+/** Whether the message begins a turn: a user message that holds something other than tool results. */
+function beginsTurn(message: unknown): boolean {
+  if (!isRecord(message) || message["role"] !== "user") return false;
+  const content: unknown = message["content"];
+  return typeof content === "string" || (Array.isArray(content) && content.some((block) => !(isRecord(block) && block["type"] === "tool_result")));
+}
+/** The types of the blocks that the API may drop when the conversation before them has changed. */
+const THINKING_BLOCKS: ReadonlySet<unknown> = new Set(["thinking", "redacted_thinking"]);
+
+/**
+ * Whether a batch that begins at the block of `key` changes what is sent of a finished turn's thinking blocks:
+ * the turn that holds the block has ended (a message that begins a turn follows it), and an answer of the turn
+ * after the block's message carries a thinking block.
+ *
+ * Such a block is stale once the batch is applied: the request after the batch leaves it out, or the API drops
+ * it. What the provider caches of a finished turn then changes from near the turn's beginning on, and an entry
+ * inside the turn is not found again (three of three such batches on 8 December 2026, with the mark at the last
+ * user message before the block; one of them read on to an older entry 30 messages back, before the turn). An
+ * entry at the message that begins the turn holds nothing of the turn's answers and is found (one of one).
+ * A turn in progress is not at stake: there a dropped block makes no difference (three of three).
+ */
+export function turnAtStake(payload: Record<string, unknown>, key: MarkKey): boolean {
+  const messages = payload["messages"] as unknown[];
+  const holder = holderOf(messages, key);
+  if (holder < 0) return false;
+  const end = messages.findIndex((message, index) => index > holder && beginsTurn(message));
+  if (end < 0) return false;
+  return messages.slice(holder + 1, end).some((message) => isRecord(message) && message["role"] === "assistant"
+    && blocksOf(message["content"]).some((block) => THINKING_BLOCKS.has(block["type"])));
+}
+
 /**
  * Where the mark for the block of `key` stands: the last block of the last user message before the message that
- * holds the block, when that block is a text or a tool result.
+ * holds the block, when that block is a text or a tool result. With `opening`, user messages that do not begin a
+ * turn are passed over first: the mark then stands at the message that begins the turn of the block, or before.
  *
  * Not nearer: the API takes a run of consecutive tool results as one cache position, so a mark on a result
  * beside the keyed one is lost with it (reproduced on 8 December 2026 with the requests of a session: the mark
  * on the first of two results, the second changed, and the request read only up to an older mark). The end of a
  * user message is where Pi's own breakpoint stood when that message ended a request.
  */
-export function markPlace(payload: Record<string, unknown>, key: MarkKey): MarkPlace | MarkMiss {
+export function markPlace(payload: Record<string, unknown>, key: MarkKey, opening: boolean): MarkPlace | MarkMiss {
   const messages = payload["messages"] as unknown[];
-  const idField = key.kind === "tool_result" ? "tool_use_id" : "id";
-  const holder = messages.findIndex((message) => isRecord(message) && Array.isArray(message["content"])
-    && message["content"].some((candidate) => isRecord(candidate) && candidate["type"] === key.kind && candidate[idField] === key.id));
+  const holder = holderOf(messages, key);
   if (holder < 0) return "block absent";
-  for (let m = holder - 1; m >= 0; m--) {
+  let from = holder - 1;
+  if (opening) while (from >= 0 && !beginsTurn(messages[from])) from--;
+  for (let m = from; m >= 0; m--) {
     const message = messages[m];
     if (!isRecord(message) || message["role"] !== "user") continue;
     const content: unknown = message["content"];

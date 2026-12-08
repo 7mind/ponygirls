@@ -125,12 +125,14 @@ function editedBefore(found: Walk, before: number, after: number): boolean {
  * Every stale answer of a finished turn is stripped, in the first request that sends the turn as a finished one and
  * in the request after an edit alike. What the provider caches of a finished turn differs, from near the turn's
  * beginning on, between a request that sends a thinking block of the turn which the API drops and one that sends
- * none such, be it with blocks the API accepts or with no block at all; of the turn in progress a dropped block
- * makes no difference. Seen in sessions of 8 December 2026 with a cache breakpoint inside a finished turn, before
- * the blocks concerned: where the request after an edit of the turn sent one of its blocks for the API to drop, the
- * breakpoint was not found again (two of two, while a rule of that day kept one stale block for such a turn); where
- * it sent none, it was found (three of three). A stale block that stays in a finished turn therefore costs the cache
- * of the turn twice: when it is first dropped, and when it is left out.
+ * none such; of the turn in progress a dropped block makes no difference. Seen in sessions of 8 December 2026 with
+ * a cache breakpoint inside a finished turn, before the blocks concerned: where the request after an edit of the
+ * turn sent one of its blocks for the API to drop (a rule of that day kept one stale block for such a turn), the
+ * breakpoint was not found again, three of three; in replayed requests an entry written with dropped blocks was
+ * found with any one of them and not without. A stale block that stays in a finished turn therefore costs the cache
+ * of the turn twice: when it is first dropped, and when it is left out. Whether the turn is cached the same without
+ * its blocks as with blocks the API accepted is not settled (one batch says so); the archive's cache mark does not
+ * rely on it (`turnAtStake` in cache-mark.ts).
  *
  * A compaction after an answer takes its blocks like an edit: the conversation before the answer is another.
  *

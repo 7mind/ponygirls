@@ -14,7 +14,7 @@ import { ArchiveSearch, SEARCH_DIRECTORY_SUFFIX, SYSTEM_SEARCH_PORTS, type Searc
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
 import { ArchiveSettings, createArchiveSettingsController, createArchiveSettingsControllerWith, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
 import { stripStaleThinking } from "./src/stale-thinking.ts";
-import { MARK_TYPE, UNMARKED_BATCH, decidePass, firstChanged, latestAnswer, markAt, markPlace, markRecord, markRoom, type Pass } from "./src/cache-mark.ts";
+import { MARK_TYPE, UNMARKED_BATCH, decidePass, firstChanged, latestAnswer, markAt, markPlace, markRecord, markRoom, turnAtStake, type Pass } from "./src/cache-mark.ts";
 
 export const PREFERENCE_FILENAME = "context-archive.json";
 export const BADGE_KEY = "context-archive";
@@ -513,7 +513,10 @@ export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: P
     markable = room !== null;
     if (pass === null) return;
     const payload = event.payload as Record<string, unknown>;
-    const place = room === null ? "no room" : markPlace(payload, pass.key);
+    // The first request that can carry the mark says where it stands; the requests after it keep that place, also
+    // when the batch has taken the thinking blocks that decided it, or a message has ended the turn since.
+    if (room !== null && pass.opening === null) pass = { ...pass, opening: turnAtStake(payload, pass.key) };
+    const place = room === null ? "no room" : markPlace(payload, pass.key, pass.opening === true);
     // Why a request after a batch read little cannot be told from its usage: each request that was to carry the mark says what it sent.
     pi.appendEntry(MARK_TYPE, markRecord(payload, place, pass.applied));
     if (room === null || typeof place === "string") return;
