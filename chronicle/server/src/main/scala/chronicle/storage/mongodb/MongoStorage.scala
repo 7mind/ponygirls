@@ -20,9 +20,12 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * file of its own, mixed in here: the start and the epochs ([[LifecyclePorts]]), content ([[ContentPorts]]), Find and
   * the context of a message ([[FindPorts]]), jobs ([[JobPorts]]), publications ([[PublicationPorts]]), the search
   * index and the expression hints ([[SearchPorts]]), Activity and the collectors ([[ActivityPorts]]), and what this
-  * storage does not have ([[UnbuiltPorts]]). Built so far: [[chronicle.AccessEpochs]] and the first phase of
-  * [[chronicle.ArchiveLifecycle.start]]; every other member raises [[NotBuilt]] with the unit that builds it. No
-  * configuration selects this storage.
+  * storage does not have ([[UnbuiltPorts]]). Built: [[chronicle.AccessEpochs]] and the first phase of
+  * [[chronicle.ArchiveLifecycle.start]]; the six parts of the archive that the storage on ClickHouse has, which are
+  * content, the context of a message, Find, jobs, publications and search; Activity, the collectors and the hints of
+  * an expression. What answers [[NotBuilt]] is what this storage is not to have: the members of [[UnbuiltPorts]]
+  * (`UnbuiltPorts.scala`), and `IndexCheckpoints.windowDecision` where a second embedding space of the claim's
+  * annotation identity is registered ([[CheckpointPorts]]). No configuration selects this storage.
   *
   * '''One state.''' Every operation of a port is made of units of `store`. A unit that only reads reads one state,
   * whatever commits meanwhile, and waits for no unit that writes, of this process or another. A unit that may write

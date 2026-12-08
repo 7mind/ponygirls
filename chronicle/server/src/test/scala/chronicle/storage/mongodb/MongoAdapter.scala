@@ -108,10 +108,10 @@ final class StoreFaults extends UnitSeam {
   * otherwise. */
 object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSeed {
   /** Beside the start, the users and the epochs, which every store has: what the concerns state, each in the file of
-    * its hooks, and none yet. The storage is to have Content, Find and Context ([[MongoContentHooks]]), Jobs
-    * ([[MongoJobHooks]]), Publications ([[MongoPublicationHooks]]) and Search ([[MongoSearchHooks]]), as the storage
-    * on ClickHouse has them; Activity, the hints and the collectors are no part. The other parts are not built on
-    * MongoDB ([[UnbuiltPorts]]). */
+    * its hooks, all six of them stated: Content, Find and Context ([[MongoContentHooks]]), Jobs ([[MongoJobHooks]]),
+    * Publications ([[MongoPublicationHooks]]) and Search ([[MongoSearchHooks]]), as the storage on ClickHouse has
+    * them; Activity, the hints and the collectors are no part. The other parts are not built on MongoDB
+    * ([[UnbuiltPorts]]). */
   override val parts: Set[StorePart] = MongoContentHooks.parts ++ MongoJobHooks.parts ++ MongoPublicationHooks.parts ++ MongoSearchHooks.parts
   /** A piece is to be found by a search when a published generation holds it, as on ClickHouse: a publication has no
     * last phase here, and the cases of that phase are no cases of this leg. */

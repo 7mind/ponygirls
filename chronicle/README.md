@@ -1366,7 +1366,9 @@ start's first phase and the epochs, content, Find, the context of a message, job
 Activity, the expression hints, the collectors and the upkeep of what publications leave. Not built on MongoDB, and
 no unit is to build them: the account plane and the owner's mutations, uploads, the raw files' port, the archive
 index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the embedding
-parts of ended runs, and the models' readings. **No configuration selects it and `Main` does not name it**:
+parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
+(`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
+**No configuration selects it and `Main` does not name it**:
 PostgreSQL is the only store a deployment can run on. Its code names no PostgreSQL class, `java.sql` type or SQL.
 
 ```scala
@@ -2028,8 +2030,9 @@ spans of a publication, which no member of a port reads.
   page's 1.8 s (2.7 s in another run); the 50 s of `claimOrderSummary` are the claim-order view's own work after
   the unit, which grows faster than the rows.
 - Tests. The legs `ActivityMongoTest` (the contract's 20 cases, which name no part: an index over a seed that
-  `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (18 cases: 1 names no part, 13 name Content and
-  Jobs and are cases of this leg once `MongoAdapter.parts` holds both, 4 name Accounts as well), declared in
+  `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (14 cases: 1 names no part and 13 name Content and
+  Jobs, which `MongoAdapter.parts` holds; the contract's other 4 registrations name Accounts as well and are no
+  cases of this leg), declared in
   `MongoActivityLegs.scala`. `MongoPlanting` (`MongoActivityHooks.scala`) plants a revision, a source, a job and a
   report, each through the writer of the concern that keeps it. `MongoActivityTest`, over planted sources,
   revisions and jobs and over the real claims and failure records of those jobs: a read of more revisions than one
@@ -2225,8 +2228,9 @@ are those that the concerns state, each in the file of its hooks: Content, Find 
 (`MongoSearchHooks.parts`), which are the six parts of the storage on ClickHouse. So the contracts that have a leg
 there have one here, which runs their cases of those parts with the assertions of the other legs. A registration that
 waits names a part that is not built on MongoDB: the account plane (`StorePart.Accounts`), uploads, the archive
-index, the removal of the embedding parts of ended runs (`PartRetirement`) or a second registered embedding space
-(`SecondSpace`); and a case of a publication's last phase is no case of this store, which has none
+index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
+(`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
+last phase is no case of this store, which has none
 (`MongoAdapter.lastPhase`), as on ClickHouse. No leg states a bound, a lease or a wait of its own.
 
 A leg is declared once it defines a case, because the lane's gate fails a run that holds a suite without one, and in
@@ -2272,11 +2276,11 @@ is several cases.
 | `ProviderCoolDownContract` | 9 | 9 | none |
 | `ProviderHoldContract` | 46 | 46 | 5: Accounts 5 |
 | `PublicationContract` | 5 | 5 | 5: Accounts 5 |
-| `SearchIndexContract` | 26 | 26 | 12: Accounts 12, Archive 1 |
+| `SearchIndexContract` | 26 | 26 | 16: Accounts 13, Archive 1, StoredForm 4 |
 | `SessionMessageSearchContract` | 12 | 12 | 3: Accounts 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | none |
 | `SessionReadsContract` | 22 | 22 | 11: Accounts 11 |
-| `StorageMaintenanceContract` | 3 | 3 | 11: Accounts 5, PartRetirement 2, Uploads 4 |
+| `StorageMaintenanceContract` | 3 | 3 | 15: Accounts 8, Archive 1, PartRetirement 2, StoredForm 4, Uploads 4 |
 | `StoreFailureContract` | 21 | 21 | 11: Accounts 5, PartRetirement 6 |
 | `TransientRecordContract` | 24 | 24 | 1: Accounts 1 |
 | `WindowReuseContract` | 2 | 2 | 3: Accounts 3 |
@@ -2295,7 +2299,7 @@ is several cases.
 | `MongoJobCostsTest` | 4 |
 | `MongoJobDocsTest` | 12 |
 | `MongoJobsTest` | 24 |
-| `MongoKeysTest` | 4 |
+| `MongoKeysTest` | 5 |
 | `MongoLedgerTest` | 14 |
 | `MongoPublicationCostsTest` | 4 |
 | `MongoPublicationDocsTest` | 14 |
@@ -2305,13 +2309,13 @@ is several cases.
 | `MongoSearchCostsTest` | 3 |
 | `MongoSearchTest` | 14 |
 | `MongoSessionReadsTest` | 14 |
-| `MongoStartTest` | 18 |
+| `MongoStartTest` | 20 |
 | `MongoValuesTest` | 6 |
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane: 60 suites, 605 cases: 34 legs of 32 contracts with 350 cases, and 26 suites of the storage alone with 255.
-The MongoDB storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 102, Archive 1, PartRetirement 8, SecondSpace 2, Uploads 4.
+The MongoDB lane: 60 suites, 608 cases: 34 legs of 32 contracts with 350 cases, and 26 suites of the storage alone with 258.
+The MongoDB storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
 
 Contract suites without a leg on MongoDB: the seventeen that have none on ClickHouse (the list under its tables). The
 numbers of the two tables and of the lines under them were counted from the JUnit XML of this lane
@@ -2321,14 +2325,16 @@ part to this store counts them again from a run of the lane.
 
 What only this store has is said with each concern above, suite by suite. The skeleton's two suites:
 `MongoStartTest`, the layout written and refused; that a start whose declaration the store holds writes nothing, and
-a refused start nothing either; what a reading answers on a database that no start laid out; two stores on one
-database, as two processes, on an empty database and on one that is laid out; the users' reconciliation, with a login
-that passes from one user to another, and the security epoch's advances, which no reader finds without the change
-they count; who may read a source; a start at and beyond the bounds of a unit, with production's two numbers; how
-each failure of the store reaches a caller; a case's place around a named unit; the three answers of a try with a
-deadline; and that what this storage does not have says so and names no unit. `MongoKeysTest`: that a key of several
-components has one reading, that the keys under some components are exactly theirs as the server compares them, and
-that the server orders text by its code points, the order the ports state.
+a refused start nothing either; a start on a database in which a collection exists with a collation of its own; what
+a reading answers on a database that no start laid out; two stores on one database, as two processes, on an empty
+database and on one that is laid out; the users' reconciliation, with a login that passes from one user to another,
+and the security epoch's advances, which no reader finds without the change they count; who may read a source; a
+start at and beyond the bounds of a unit, with production's two numbers, and a storage whose bounds are beyond its
+store's, refused where it is made; how each failure of the store reaches a caller; a case's place around a named
+unit; the three answers of a try with a deadline; and that what this storage does not have says so and names no
+unit. `MongoKeysTest`: that a key of several components has one reading, that a number of a key is its ASCII digits
+under a locale of other digits, that the keys under some components are exactly theirs as the server compares them,
+and that the server orders text by its code points, the order the ports state.
 
 **Limits of this store**, each with its number and where it was measured. No configuration selects the store, so no
 deployment meets one; the parts of the concerns above say more of theirs.
