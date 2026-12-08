@@ -27,7 +27,8 @@ was measured.
   the store had committed in the unit's state; `wrote` (of a `WriteUnit`) says whether the unit has sent a write. A
   unit that only reads cannot write: its view has no call that does.
 - `Doc` and `Stored`: the values of a stored document with explicit BSON types, and their reads, which fail
-  `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds.
+  `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds. A vector of
+  single-precision numbers is BSON's binary vector (`Doc.vector`), which the server's `$similarityCosine` reads.
 
 ## How writing units are serial
 
@@ -66,18 +67,48 @@ did not tell within `MongoLimits.commit` is `outcome-unknown`; a deployment that
 (`MongoFailure`); a database that no `prepare` laid out is `store-layout`; the queue's refusals are the runtime's
 (`admission-full`, `admission-timeout`, `runtime-closed`).
 
+## What a unit can hold
+
+A unit is one transaction, and the server keeps everything a transaction wrote in its cache until the commit. What
+that allows was measured with a cache of 1 GiB (the owned test server's; a deployment's default is half of the
+machine's memory less 1 GiB, and the bounds grow with it):
+
+| A transaction of | commits | fails |
+|---|---|---|
+| documents of 1 MiB | 128 MiB | 256 MiB (code 388) |
+| documents of 1 KiB, no index beside `_id` | | from 70 000 documents, 70 MiB (code 388) |
+| documents of 200 bytes, no index beside `_id` | 55 000 documents in 0.5 s | from 170 000 documents, 33 MiB (code 388) |
+| documents of 200 bytes, three more indexes of keys in no order | 25 000 documents in 0.4 s | at 45 000 documents a statement stalls until the server ends the transaction (code 290), 90 to 110 s after the unit began: in each of four runs |
+| small documents with one more index, into a collection of a million | 100 000 documents in 1.1 s | at 150 000 documents, each of three tries (code 112, "Transaction has the oldest pinned transaction ID", labelled transient) |
+| documents with an indexed array of 200 or 400 words | 500 documents, 200 000 index entries, in 1.1 s | at 210 000 index entries (code 112, the same) |
+
+So the bound is not one of bytes alone: a transaction fails from about 200 000 records and index entries together,
+and the failure is not one answer. The server tells code 388 (`unit-too-large` here) only for a transaction that
+holds most of what its cache has to free; otherwise it rolls the transaction back with the code of a writer's
+conflict and its label "transient" (`conflict-with-writer` here, which a caller answers by making the unit again: it
+fails again at the same place), or one of its statements stalls until the server ends it: the transaction 30 to
+50 s after the server's bound of 60 s, or the statement 14 s after a bound of 5 s of its own (experiment 11). Here
+that is `unit-too-long` where the server's answer arrives within the client's wait for an answer (a statement's
+bound and 5 s), and `store-unavailable` where it does not.
+
+A store on this runtime therefore bounds its units by what it puts into them, and refuses beyond its bound itself:
+**at most 25 000 documents and 100 000 index entries a unit (`_id` and every element of an indexed array count), and
+some tens of MiB**; what is larger is several units.
+
 ## What was measured
 
 MongoDB Community 8.3.17 (`mongodb-ce` of the flake's nixpkgs), one member, on the development host
-(`docs/drafts/20261208-0130-chronicle-mongodb-design/` has the scripts and their output):
+(`docs/drafts/20261208-0130-chronicle-mongodb-design/` has the scripts and their output; the table above is its
+experiments 05 and 07 to 11):
 
 - a transaction is ended by the server once it is older than `transactionLifetimeLimitSeconds` (60 by default): a
-  unit's bound must stay below it;
+  unit's bound must stay below it. A statement that is running then is interrupted (code 290, `unit-too-long` here);
 - any failed statement ends its transaction, a time bound's among them: a unit does not go on after a failure;
-- with a cache of 1 GiB a transaction of 128 MiB commits and one of 256 MiB is refused (code 388): bulk beyond some
-  tens of MiB belongs in several units, or in documents written before the unit that names them;
+- a document of exactly 16 MiB is stored and one byte more is refused (`MongoStore.DocumentBytes`);
 - a writing unit (the head, a read, an insert, the commit from the journal) took 1.4 and 2.3 ms at the median in two
-  runs (host load 34 and 39), a reading unit of two reads 1.1 and 1.9 ms, through the Python driver.
+  runs (host load 34 and 39), a reading unit of two reads 1.1 and 1.9 ms, through the Python driver;
+- the plain server does not start in the Nix build sandbox, which has no `/sys`: its allocator aborts
+  (`nix/tests/sandboxed-mongod.nix` gives it the one file it reads).
 
 ## Tests
 

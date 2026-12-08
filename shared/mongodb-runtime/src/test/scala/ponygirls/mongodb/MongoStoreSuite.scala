@@ -159,11 +159,28 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(store.read(_.in("t").aggregate(slow, None)).size, 1)
   }
 
-  database.test("a document beyond the server's bound fails the unit unit-too-large; nothing of the unit exists") { db =>
+  database.test("a statement that the server interrupts because its transaction outlived the server's bound fails the unit unit-too-long") { db =>
     val store = db.store()
-    val large = Doc("_id" -> Doc.text("large"), "b" -> Doc.bytes(new Array[Byte](17 * 1024 * 1024)))
-    assertEquals(failureClass(store.write { unit => unit.in("t").insert(row("a", 1)); unit.in("t").insert(large) }), Some(StorageFailureClass.UnitTooLarge))
-    assertEquals(db.rows("t"), Vector.empty)
+    store.write(_.in("t").insert(row("a", 1)))
+    val was = db.parameter("transactionLifetimeLimitSeconds", 1)
+    try assertEquals(failureClass(store.write { unit => unit.in("t").put(row("a", 2)); unit.in("t").all(Query(Filters.where("sleep(5000); return true;"))) }), Some(StorageFailureClass.UnitTooLong))
+    finally { db.parameter("transactionLifetimeLimitSeconds", was); () }
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1))
+  }
+
+  database.test("a document of DocumentBytes is stored by a unit; one byte more fails the unit unit-too-large, and nothing of the unit exists") { db =>
+    val store = db.store()
+    def sized(id: String, bytes: Int): org.bson.BsonDocument = {
+      def document(payload: Int) = Doc("_id" -> Doc.text(id), "b" -> Doc.bytes(new Array[Byte](payload)))
+      def size(document: org.bson.BsonDocument) = new org.bson.RawBsonDocument(document, new org.bson.codecs.BsonDocumentCodec()).getByteBuffer.remaining()
+      val made = document(bytes - size(document(0)))
+      assertEquals(size(made), bytes)
+      made
+    }
+    store.write(_.in("t").insert(sized("whole", MongoStore.DocumentBytes)))
+    assertEquals(db.rows("t").map(Stored("t", _).id), Vector("whole"))
+    assertEquals(failureClass(store.write { unit => unit.in("t").insert(row("a", 1)); unit.in("t").insert(sized("large", MongoStore.DocumentBytes + 1)) }), Some(StorageFailureClass.UnitTooLarge))
+    assertEquals(db.rows("t").map(Stored("t", _).id), Vector("whole"))
   }
 
   database.test("a unique key that a write would duplicate fails the unit, and nothing of it exists") { db =>
@@ -196,6 +213,24 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(ns(db.rows("t")), Vector("a" -> 110, "b" -> 107, "d" -> 104))
     intercept[IllegalArgumentException](store.write(_.in("t").insert(Doc("n" -> Doc.int(1)))))
     intercept[IllegalArgumentException](store.write(_.in(MongoStore.StoreCollection)))
+  }
+
+  database.test("a vector is stored as single-precision numbers, read back as written, and compared by the server's cosine") { db =>
+    val store = db.store()
+    val random = new scala.util.Random(7)
+    def made(): Array[Float] = Array.fill(1024)(random.nextGaussian().toFloat)
+    val stored = Vector.fill(3)(made()); val asked = made()
+    store.write(_.in("t").insertAll(stored.zipWithIndex.map { case (values, n) => Doc("_id" -> Doc.text(n.toString), "v" -> Doc.vector(values)) }))
+    assertEquals(store.read(_.in("t").all(Query.all)).map(found => Stored("t", found).vector("v").toVector), stored.map(_.toVector))
+    // A document whose field is plain bytes is no vector of this store.
+    store.write(_.in("u").insert(Doc("_id" -> Doc.text("b"), "v" -> Doc.bytes(new Array[Byte](8)))))
+    assertEquals(kind(Stored("u", store.read(_.in("u").get("b")).get).vector("v")), Some(MongoFailure.Kind.StoredRow))
+    def cosine(a: Array[Float], b: Array[Float]): Double = {
+      def dot(x: Array[Float], y: Array[Float]) = x.indices.foldLeft(0.0)((sum, i) => sum + x(i).toDouble * y(i).toDouble)
+      dot(a, b) / math.sqrt(dot(a, a)) / math.sqrt(dot(b, b))
+    }
+    val scored = store.read(_.in("t").aggregate(List(Doc("$project" -> Doc("s" -> Doc("$similarityCosine" -> Doc.array(List(Doc.text("$v"), Doc.vector(asked)))))), Doc("$sort" -> Doc("_id" -> Doc.int(1)))), None))
+    scored.map(Stored("t", _).double("s")).zip(stored).foreach { case (server, values) => assertEqualsDouble(server, cosine(values, asked), 1e-9) }
   }
 
   database.test("a database that no start laid out: a writing unit and a reading of the head fail store-layout") { db =>

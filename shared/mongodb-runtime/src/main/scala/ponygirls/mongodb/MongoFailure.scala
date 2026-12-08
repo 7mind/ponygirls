@@ -49,6 +49,8 @@ object MongoFailure {
   private val TransactionTooLarge = 388
   private val DocumentTooLarge = Set(10334, 17419, 17420)
   private val TimeLimit = 50
+  /** The server interrupted a statement because its transaction outlived the server's bound of a transaction. */
+  private val TransactionLifetime = 290
   /** The server's codes for a member that is no primary now, is shutting down or cannot be reached. */
   private val Away = Set(6, 7, 89, 91, 189, 262, 9001, 10107, 11600, 11602, 13435, 13436)
 
@@ -67,14 +69,19 @@ object MongoFailure {
     * |---|---|
     * | no failure of the driver (what the unit's `work` threw) | itself |
     * | a document beyond the server's 16 MiB, or a transaction beyond what the server's cache takes (code 388) | `unit-too-large` |
-    * | a statement that the server ended at its time bound (code 50) | `unit-too-long` |
+    * | a statement that the server ended at its time bound (code 50), or interrupted because its transaction outlived the server's bound of a transaction (code 290) | `unit-too-long` |
     * | at the commit, a failure after which the server may have committed (the driver's label `UnknownTransactionCommitResult`) | `outcome-unknown` |
     * | a connection that failed or timed out, no primary within the selection bound, a member that is shutting down or stepping down | `store-unavailable` |
-    * | the server ended the transaction (the driver's label `TransientTransactionError`: another writer changed a document this unit writes, or holds it; the transaction outlived the server's bound) | `unit-too-long` for a unit older than its bound, else `conflict-with-writer` |
+    * | the server ended the transaction and asks for it again (the driver's label `TransientTransactionError`: another writer changed a document this unit writes, or holds it; the transaction outlived the server's bound; the server rolled the transaction back to free its cache, code 112 as a writer's conflict) | `unit-too-long` for a unit older than its bound, else `conflict-with-writer` |
     * | anything else | `store-fault` |
     *
     * At the commit a failure of the first, second and last row leaves the outcome unknown as well (the commit was
-    * sent): `outcome-unknown`. */
+    * sent): `outcome-unknown`.
+    *
+    * A unit that writes more than the server's cache lets one transaction hold is not always told `unit-too-large`:
+    * the server answers code 388 only for a transaction that holds most of what its cache has to free, and otherwise
+    * rolls it back with a writer's conflict's code, each time it is made again, or stalls it up to its bound of a
+    * transaction. A store keeps its units below that by what it puts into them (the README, "What a unit can hold"). */
   private[mongodb] def classify(error: Throwable, phase: Phase, aged: Boolean): Throwable = {
     val codes = serverCodes(error)
     def common(failureClass: StorageFailureClass): StorageFailure = StorageFailure(failureClass, Some(error))
@@ -85,7 +92,7 @@ object MongoFailure {
       case mongo: MongoException =>
         if (labelled(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) common(StorageFailureClass.OutcomeUnknown)
         else if (codes.exists(code => code == TransactionTooLarge || DocumentTooLarge(code))) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLarge) }
-        else if (mongo.isInstanceOf[MongoExecutionTimeoutException] || codes.contains(TimeLimit)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLong) }
+        else if (mongo.isInstanceOf[MongoExecutionTimeoutException] || codes.contains(TimeLimit) || codes.contains(TransactionLifetime)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLong) }
         else if (away(mongo, codes)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else MongoFailure(Kind.Unavailable, codes.headOption.filter(_ > 0), Some(error)) }
         else if (labelled(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) common(if (aged) StorageFailureClass.UnitTooLong else StorageFailureClass.ConflictWithWriter)
         else if (phase == Phase.Commit) common(StorageFailureClass.OutcomeUnknown)

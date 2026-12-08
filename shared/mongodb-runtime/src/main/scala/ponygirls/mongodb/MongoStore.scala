@@ -180,6 +180,9 @@ object MongoStore {
   private[mongodb] val StoreCollection = "ponygirls_store"
   private[mongodb] val HeadId = "head"
   private[mongodb] val Layout = 1
+  /** What one document may hold, in bytes of its BSON form: the server's `maxBsonObjectSize`, which no configuration
+    * of a deployment changes. A unit that writes a larger one fails `unit-too-large`. */
+  val DocumentBytes: Int = 16 * 1024 * 1024
   private val CommitPause = 100.millis
   /** Acknowledged by a majority of the replica set, from the journal. */
   private[mongodb] val Durable: WriteConcern = WriteConcern.MAJORITY.withJournal(true)
