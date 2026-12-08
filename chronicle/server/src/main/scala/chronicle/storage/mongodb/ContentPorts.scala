@@ -1,9 +1,9 @@
 package chronicle.storage.mongodb
 
-import chronicle.{ReadBudget, SessionArchive, SessionReads}
-import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, StatusResult}
+import chronicle.{DomainError, ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, Wire}
+import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import java.util.UUID
-import ponygirls.mongodb.MongoStore
+import ponygirls.mongodb.{MongoStore, ReadUnit}
 import scala.concurrent.duration.*
 
 /** Content: sources and their revisions (`StorePart.Content`). Of [[SessionArchive]] the ingest and the description
@@ -20,7 +20,33 @@ import scala.concurrent.duration.*
   * [[ContentPorts.collections]] and [[ContentLimits]]. */
 private[mongodb] trait ContentPorts extends SessionArchive with SessionReads with StorageUnits {
   private def later(what: String): Nothing = throw new NotBuilt(what, Some("C1"))
-  def ingest(owner: String, request: IngestRequest): IngestReceipt = later("SessionArchive.ingest")
+  def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
+  /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
+    * but for a case's ingest of a start that only an earlier release admitted (`ContractStore.ingestLegacy`). A unit
+    * that only reads decides the request against the head that is there and reads what the request may extend; the
+    * content is cut in the process, outside any unit; then the units that may write ([[Ingest]], [[IngestAttempt]]).
+    * A request that is refused or repeated in the first unit cuts nothing and enters no writers' queue. */
+  private[mongodb] def ingest(owner: String, request: IngestRequest, judged: IngestRequest): IngestReceipt = {
+    SnapshotValidation.validate(judged, deployment)
+    val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
+    val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
+    def decide(unit: ReadUnit): Ingested = Ingest.decide(unit, executable, ownersIndexing, owner, key, request, digest)
+    val admitted = reading { unit =>
+      decide(unit) match {
+        case Ingested.Replayed(receipt) => Left(receipt)
+        // The id of a source that does not exist yet is the one that its unnamed content is kept under, where it has any.
+        case Ingested.Admitted(_, None) => Right(Ingests.get(unit, owner, key).fold(UUID.randomUUID())(_.source) -> None)
+        case Ingested.Admitted(_, Some(source)) =>
+          Right(source.id -> Some(Content.layout(unit, source.id, source.head).getOrElse(throw DomainError("internal", "head revision of a live source is missing"))))
+      }
+    }
+    admitted match {
+      case Left(receipt) => receipt
+      case Right((source, head)) =>
+        val cut = Cut.revision(source, request.expectedRevision + 1, head, SnapshotProjection(request), limits.content)
+        new IngestAttempt(this, decide, owner, key, request, digest, head, cut).run()
+    }
+  }
   def session(reader: String, id: UUID): SessionInfo = later("SessionReads.session")
   def readSession(reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): SessionResult = later("SessionReads.readSession")
   def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): MessagesResult = later("SessionReads.messages")

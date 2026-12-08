@@ -64,17 +64,20 @@ object MongoEndpoint {
   *   wait in arrival order, and one that waited `queueTimeout` fails `admission-timeout`
   * @param readers how many reading units and direct calls run at once, and how many wait */
 final case class MongoLimits(connect: FiniteDuration, selection: FiniteDuration, statement: FiniteDuration, answerMargin: FiniteDuration, unit: FiniteDuration,
-  commit: FiniteDuration, writers: AdmissionConfig, readers: AdmissionConfig) {
+  commit: FiniteDuration, writers: AdmissionConfig, readers: AdmissionConfig, unitDocuments: Int, unitIndexEntries: Int) {
   def validate(): Unit = {
     writers.validate()
     readers.validate()
     require(writers.maxActive == 1, "writing units run one at a time")
+    require(unitDocuments >= 1 && unitIndexEntries >= 1, "a unit may write at least one document and one index entry")
     require(List(connect, selection, statement, answerMargin, unit, commit).forall(bound => bound >= 1.milli && bound <= 1.hour && bound.toMicros % 1000 == 0), "a bound of a store is whole milliseconds, 1 ms to 1 h")
   }
 }
 object MongoLimits {
   /** The production bounds: 5 s to connect and to find the primary, 20 s a statement on the server and 25 s on the
     * client, 45 s a unit (under the server's 60 s for a transaction), 10 s a commit, 64 waiting writers, 8 readers at
-    * once. */
-  val production: MongoLimits = MongoLimits(5.seconds, 5.seconds, 20.seconds, 5.seconds, 45.seconds, 10.seconds, AdmissionConfig(1, 64, 30.seconds), AdmissionConfig(8, 64, 30.seconds))
+    * once, and what the stores of a unit may declare to write in it ([[WriteUnit.admit]]): [[MongoStore.UnitDocuments]]
+    * documents and [[MongoStore.UnitIndexEntries]] index entries. */
+  val production: MongoLimits = MongoLimits(5.seconds, 5.seconds, 20.seconds, 5.seconds, 45.seconds, 10.seconds, AdmissionConfig(1, 64, 30.seconds), AdmissionConfig(8, 64, 30.seconds),
+    MongoStore.UnitDocuments, MongoStore.UnitIndexEntries)
 }
