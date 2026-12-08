@@ -66,23 +66,51 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
         (s"SELECT ${fields("ch.embedding")} FROM ${text.exact(s"$listed,v.embedding",s"${visibleChunks(scoped.visible.sql,text.referred("ch.id"))}$within",ties,window)}",List[Sql.Param](queryVector)++scoped.visible.args++List[Sql.Param](space,scoped.ids))
     }
   }
-  /** "WITH admitted, ann, candidates, ranked, ranked2, scored, sessions": the relations of a search, without a
-    * final select. ann = true. In way `Scope` the statement has no `admitted`. */
+  /** The word leg of `words`, after `ann`: the relations `form`, `reached`, `matched`, `worded` and `lexical`, and
+    * their arguments. `matched` is at most `ranking.hybridPieces+1` admitted pieces of a compatible profile whose
+    * list satisfies the query, read in one of two forms that `form` chooses and nothing else depends on; `lexical`
+    * is the best of them where they are at most `ranking.hybridPieces`, and empty where they are more. */
+  private def wordLeg(stored: StoredVector): (String,List[Sql.Param]) = {
+    val asked="(SELECT a.query FROM asked a)"
+    val gate=s"(SELECT a.worded FROM asked a) AND (SELECT count(*) FROM ann)>=$window"
+    val byWords="(SELECT g.by_words FROM form g)"
+    val (bestVector,bestJoin)=stored match {
+      case StoredVector.Piece => ("vectors.embedding",s" JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=${SearchPolicy.dimensions(config)}")
+      case text: StoredVector.Text => ("v.embedding",text.referred("best.id"))
+    }
+    (s"form AS MATERIALIZED(SELECT 2*(SELECT count(*) FROM admitted)>=(SELECT count(*) FROM ch_sources p WHERE p.published IS NOT NULL) OR querytree($asked)='${PostgresSearch.unindexable}' OR pg_size_bytes(current_setting('work_mem'))<pg_size_bytes(?) AS by_words),"+
+      PostgresSearch.reached("reached","admitted","",PostgresSearch.compatibleProfiles,"admitted")+","+
+      s"matched AS MATERIALIZED(SELECT m.* FROM (SELECT w.id,w.generation,w.session_id,w.revision,w.ordinal,w.words FROM ch_search_words w WHERE $gate AND $byWords AND ${profile("w")} AND w.words @@ $asked AND ${admittedPiece("w")} "+
+      s"UNION ALL SELECT r.id,r.generation,r.session_id,r.revision,r.ordinal,list.words FROM reached r JOIN ch_search_words list ON list.id=r.id WHERE $gate AND NOT $byWords AND (r.own OR ${GenerationRows.piece("NULL::uuid","r.lineage","r.lineage_version","r")})) m LIMIT ?),"+
+      "worded AS MATERIALIZED(SELECT count(*)<=? AS own FROM matched),"+
+      s"lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT m.* FROM matched m WHERE (SELECT own FROM worded) ORDER BY ts_rank_cd(m.words,$asked) DESC,${SearchPolicy.tieBreakSql("m.")} LIMIT $window) best$bestJoin)",
+      List[Sql.Param](SearchPolicy.minimumListWorkMemory,space,space,ranking.hybridPieces+1,ranking.hybridPieces))
+  }
+  /** "WITH admitted[, asked], ann[, form, reached, matched, worded, lexical], candidates, ranked, ranked2, scored,
+    * sessions": the relations of a search, without a final select. ann = true. In way `Scope` `admitted` stands
+    * in the statement only where a word leg reads it. */
   def candidates(admission: Admission,text: PieceText,stored: StoredVector,way: VectorWay): SearchStatement = {
     val mode=text.mode match {
       case SearchMode.Semantic => RetrievalMode.Semantic
       case SearchMode.Hybrid => RetrievalMode.Hybrid
       case SearchMode.Lexical => throw DomainError("internal","the retrieval of pieces has no lexical mode")
     }
-    if(text.words.isDefined || text.excluded.nonEmpty) ???
+    if(text.mode==SearchMode.Semantic && text.words.isDefined) throw DomainError("internal","a word query in semantic mode")
+    if(text.excluded.nonEmpty) ???
     val queryVector=PostgresSearch.queryVector(stored,text.vector,config)
-    val lists=text.mode==SearchMode.Hybrid || text.excluded.nonEmpty
+    val lists=text.mode==SearchMode.Hybrid
     val (nearer,nearerArgs)=nearest(admission,stored,way,lists,queryVector)
     val relations=List.newBuilder[String]; val args=List.newBuilder[Sql.Param]
     def relation(sql: String,of: List[Sql.Param]): Unit = { relations+=sql; args++=of }
-    if(way!=VectorWay.Scope) relation(admission.relation.sql,admission.relation.args)
+    if(way!=VectorWay.Scope || text.words.isDefined) relation(admission.relation.sql,admission.relation.args)
+    text.words.foreach { words =>
+      relation(s"asked AS MATERIALIZED(SELECT t.query,t.together,t.query::text=t.together::text AS plain,numnode(t.query)>0 AS worded FROM (SELECT w.query,CASE WHEN ${PostgresSearch.phrased("w.query")} AND querytree(w.query)<>'${PostgresSearch.unindexable}' THEN ${PostgresSearch.together("querytree(w.query)")} ELSE w.query END AS together FROM (SELECT ${words.sql} AS query) w) t)",words.args)
+    }
     relation(if(lists) s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearer) near JOIN ch_search_words list ON list.id=near.id)" else s"ann AS MATERIALIZED($nearer)",nearerArgs)
-    relation("candidates AS(SELECT u.*,NULL::tsquery AS query FROM (SELECT * FROM ann) u)",Nil)
+    text.words.foreach { _ => val (leg,legArgs)=wordLeg(stored); relation(leg,legArgs) }
+    val query=if(text.words.isDefined) "(SELECT a.query FROM asked a)" else "NULL::tsquery"
+    val legs=if(text.words.isDefined) "SELECT * FROM ann UNION SELECT * FROM lexical" else "SELECT * FROM ann"
+    relation(s"candidates AS(SELECT u.*,$query AS query FROM ($legs) u)",Nil)
     relation(CandidateSql.rerankCtes(mode,"session_id",PostgresSearch.vectorType(stored),SearchPolicy.tieBreak,lexical=Some("query")),List(queryVector))
     SearchStatement("WITH "+relations.result().mkString(","),args.result(),ann=true)
   }
