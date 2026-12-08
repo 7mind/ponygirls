@@ -13,7 +13,7 @@ import scala.concurrent.duration.FiniteDuration
   * `received`, when it was received, in microseconds. The report holds the collector's id, and the key the owner's:
   * the documents of an owner are the keys under the owner's id ([[Keys.under]]), read and counted by the collection's
   * own index, so the collection has no other. Only a newer report's unit writes a document
-  * ([[MongoCollectorProgress]]); a read of Activity reads an owner's in its own unit.
+  * ([[MongoCollectorProgress]]); a read of Activity reads an owner's in its own unit ([[MongoActivity]]).
   *
   * A document holds what the port was given: the route bounds a report at `CollectorProgress.maxBodyBytes`, and one
   * that the port is given beyond what a document holds (`MongoStore.DocumentBytes`) fails its unit `unit-too-large`.
