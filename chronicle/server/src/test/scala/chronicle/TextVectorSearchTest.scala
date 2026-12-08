@@ -134,8 +134,8 @@ final class TextVectorSearchTest extends munit.FunSuite {
       val archive=new PostgresArchive(db,store.config)
       val budget=SemanticLegBudget(1,50,10000,64,5000)
       val search=new PostgresSearch(db,archive,store.config,budget,LexicalRanking.production)
-      // This ranking sends every text to the statement for many matches that reads every matching row, the pinned one,
-      // whatever the session's working memory: the forms through the index of a list's place are withheld.
+      // This ranking sent a hybrid search the statement for many matches that reads every matching row. No ranking
+      // chooses a statement of a hybrid search any more: its search sends the hybrid statements pinned for `search`.
       val many=new PostgresSearch(db,archive,store.config,budget,LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,-1,SearchPolicy.rankedWindow,place=PlaceForms.Withheld))
       val filtered=SearchFilter(Some("main"),None,Some("2000-01-01T00:00:00Z"),None,List("t"))
       def asked(text: String,mode: SearchMode,filter: SearchFilter): SearchQuery = SearchQuery(text,mode,filter,20,0)
