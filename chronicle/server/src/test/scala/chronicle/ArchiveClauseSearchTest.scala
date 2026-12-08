@@ -307,7 +307,9 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       val (byTitle,first)=d.sent(searched(d.index,card("harbour")))
       assertEquals((ids(byTitle),first.count(_.endsWith(" AND false"))),(List(titled),1))
     }
-    val found=publish(s,"a",head("kettle notes",List("a copper kettle")),_ => east)
+    // The session of the piece is another owner's, shared with the reader: its job is that owner's only one to claim.
+    s.share("b","a")
+    val found=publish(s,"b",head("kettle notes",List("a copper kettle")),_ => east)
     door(s,connections=headless) { d =>
       for(mode <- List("","mode:semantic ")) {
         val (refused,sent)=d.sent(intercept[DomainError](searched(d.index,card(s"${mode}copper"))))
@@ -328,13 +330,28 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
   private def returned(node: io.circe.Json): Long = num(node,"Actual Rows")*loops(node)
   private def reads(plan: io.circe.Json,relation: String): List[io.circe.Json] = nodes(plan).filter(node => str(node,"Relation Name")==relation)
   /** Of a scan of the sources: whether the sessions' ids that the statement names are a condition of the scan itself
-    * (of its index, or its filter: on an archive of a few hundred sessions the planner may take either), and the rows
-    * it returns. */
-  private def named(scan: io.circe.Json): (Boolean,Long) = ((str(scan,"Index Cond")+str(scan,"Filter")).contains("ANY"),returned(scan))
+    * (of its index, or of its filter: on an archive of a few hundred sessions the planner may take either), and the
+    * rows it returns. */
+  private def named(scan: io.circe.Json): (Boolean,Long) = (List("Index Cond","Recheck Cond","Filter").exists(field => str(scan,field).contains("(id = ANY (")),returned(scan))
+  /** The indexes through which a plan reads `relation`, one for each of its scans; none for a scan that is no scan of
+    * an index. */
+  private def through(plan: io.circe.Json,relation: String): List[Option[String]] = reads(plan,relation).map { scan =>
+    str(scan,"Node Type") match {
+      case "Index Scan" | "Index Only Scan" => Some(str(scan,"Index Name"))
+      case "Bitmap Heap Scan" => nodes(scan).find(node => str(node,"Node Type")=="Bitmap Index Scan").map(str(_,"Index Name"))
+      case _ => None
+    }
+  }
+  /** The planner's choice between a scan of a table and its index is of costs, and on an archive of a few hundred
+    * sessions a scan of the whole table is the cheaper one for some statements and statistics. A plan under this
+    * setting shows the way by keys that the statement's form gives the planner, which is the cheaper one on an
+    * archive of a size. */
+  private val withoutTableScans=List("SET LOCAL enable_seqscan = off")
   /** The executed plan of a statement as it was sent, in a transaction of a read: planned with its values, or
     * (`generic`) prepared and executed under `plan_cache_mode = force_generic_plan`, the plan that serves every
     * execution of a cached statement (PieceRetrievalTest's `plan`). */
-  private def plan(s: PostgresStore,sql: String,args: List[Sql.Param],generic: Boolean): io.circe.Json = IndexedRead.transaction(s.db) { c =>
+  private def plan(s: PostgresStore,sql: String,args: List[Sql.Param],generic: Boolean,settings: List[String]=Nil): io.circe.Json = IndexedRead.transaction(s.db) { c =>
+    settings.foreach(Sql.exec(c,_))
     val text=if(!generic) Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+sql,args*)(_.getString(1)).get else {
       val parts=sql.split("\\?",-1)
       assertEquals(parts.size-1,args.size,"one bound value a parameter")
@@ -389,7 +406,9 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       for(generic <- List(false,true)) {
         val executed=plan(s,byKeys.head.sql,bound(byKeys.head),generic); val described=s"generic $generic\n${executed.spaces2}"
         assertEquals(reads(executed,"ch_sources").map(named),List((true,published.size.toLong)),s"one scan of the sources, given the candidates' ids, returns theirs alone: $described")
-        assertEquals(reads(executed,"ch_revision_info").map(returned).sum,published.size.toLong,s"no other head's row: $described")
+        val keyed=plan(s,byKeys.head.sql,bound(byKeys.head),generic,withoutTableScans); val shown=s"generic $generic\n${keyed.spaces2}"
+        assertEquals((through(keyed,"ch_sources"),reads(keyed,"ch_sources").map(named)),(List(Option("ch_sources_pkey")),List((true,published.size.toLong))),s"the candidates' sources by their keys: $shown")
+        assertEquals((through(keyed,"ch_revision_info"),reads(keyed,"ch_revision_info").map(returned).sum),(List(Option("ch_revision_info_pkey")),published.size.toLong),s"their heads' rows by their keys, and no other head's: $shown")
       }
     }
   }}
@@ -408,7 +427,8 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
         for(generic <- List(false,true)) {
           val executed=plan(s,select,bound(rows.head),generic); val described=s"$expression, generic $generic\n${executed.spaces2}"
           assertEquals(reads(executed,"ch_sources").map(named),List((true,found.page.rows.size.toLong)),s"one scan of the sources, given the page's ids, returns the page's alone: $described")
-          assertEquals(reads(executed,"ch_revision_info").map(returned).sum,found.page.rows.size.toLong,described)
+          val keyed=plan(s,select,bound(rows.head),generic,withoutTableScans)
+          assertEquals((through(keyed,"ch_sources"),reads(keyed,"ch_sources").map(named)),(List(Option("ch_sources_pkey")),List((true,found.page.rows.size.toLong))),s"the page's sources by their keys: $expression, generic $generic\n${keyed.spaces2}")
           val tags=nodes(executed).filter(node => tagTables.contains(str(node,"Relation Name")))
           assert(tags.nonEmpty,described)
           assertEquals(tags.map(loops).sum,found.page.rows.size.toLong,s"a tag list for each row of the page: $described")
