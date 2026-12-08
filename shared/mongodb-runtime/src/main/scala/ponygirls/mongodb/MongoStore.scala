@@ -1,0 +1,221 @@
+package ponygirls.mongodb
+
+import cats.effect.{IO, Resource}
+import com.mongodb.{ClientSessionOptions, ConnectionString, MongoClientSettings, MongoCommandException, MongoCredential, MongoException, ReadConcern, ReadPreference, TransactionOptions, WriteConcern}
+import com.mongodb.client.{ClientSession, MongoClient, MongoClients, MongoCollection, MongoDatabase}
+import com.mongodb.client.model.{Filters, IndexModel, UpdateOptions}
+import java.util.concurrent.{Semaphore, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
+import org.bson.{BsonDocument, BsonInt32, BsonInt64, BsonTimestamp}
+import org.bson.conversions.Bson
+import ponygirls.runtime.{AdmissionConfig, RuntimeFailure}
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
+
+/** Finite admission of blocking callers: `maxActive` run at once, `maxQueued` wait in arrival order, a waiter gives up
+  * after `queueTimeout` (`admission-timeout`), a caller beyond both is refused (`admission-full`), and a closed gate
+  * refuses every caller (`runtime-closed`). */
+private[mongodb] final class Gate(config: AdmissionConfig) {
+  private val permits = new Semaphore(config.maxActive, true)
+  private val admitted = new AtomicInteger(0)
+  private val closed = new AtomicBoolean(false)
+  def run[A](work: => A): A = {
+    if (closed.get) throw RuntimeFailure("runtime-closed")
+    if (admitted.incrementAndGet() > config.maxActive + config.maxQueued) { admitted.decrementAndGet(); throw RuntimeFailure("admission-full") }
+    try {
+      if (!permits.tryAcquire(config.queueTimeout.toNanos, TimeUnit.NANOSECONDS)) throw RuntimeFailure("admission-timeout")
+      try { if (closed.get) throw RuntimeFailure("runtime-closed"); work } finally permits.release()
+    } finally { admitted.decrementAndGet(); () }
+  }
+  /** New callers are refused; returns when the admitted ones have ended, or after `patience`. */
+  def close(patience: FiniteDuration): Unit = {
+    closed.set(true)
+    if (permits.tryAcquire(config.maxActive, patience.toNanos, TimeUnit.NANOSECONDS)) permits.release(config.maxActive)
+  }
+}
+
+/** One database of a MongoDB replica set as a store of units of work. One store for a process and a database.
+  *
+  * What it guarantees:
+  *  - '''Atomic.''' A writing unit is one transaction of the server: every reader sees all of its writes or none, and
+  *    a crash of the server or of this process leaves all or none.
+  *  - '''Isolated.''' Every unit reads one state ([[ReadUnit]]). A writing unit's first write moves the store's head
+  *    on by one, in the unit's transaction; the server lets no second transaction change a document that another
+  *    changed since the second one's state, so of two units that read the same head at most one commits, whatever
+  *    the two write: writing units are serial, in this process and across processes, and a unit decides on nothing
+  *    that another has changed since.
+  *  - '''Ordered.''' In this process, units that may write run one at a time, in the order they arrive. Units that only
+  *    read do not wait for them. A unit that starts after a writing unit of this process has returned reads that
+  *    unit's writes.
+  *  - '''Durable''' when [[write]] returns: the commit is acknowledged by a majority of the replica set from its
+  *    journal (one member: that member's journal).
+  *
+  * What it does not: between processes nothing waits. A writing unit that meets another process's unit, one that
+  * committed since this one's state or one that is still open, fails `conflict-with-writer` and nothing of it exists;
+  * made again, it reads the new state (the callers of the storage ports make such a unit again, a bounded number of
+  * times). A unit that wrote nothing changes no head and cannot fail so. A unit can fail although its `work`
+  * succeeded ([[MongoFailure.classify]]); after `outcome-unknown` the caller does not learn the outcome from this call.
+  *
+  * The units are synchronous: [[read]] and [[write]] block the calling thread, which is a blocking thread of its
+  * caller, and `work` runs on it. `work` uses nothing but its unit and must end; a unit inside a unit of the same
+  * thread is refused (`IllegalStateException`). */
+final class MongoStore private (client: MongoClient, database: MongoDatabase, val limits: MongoLimits) extends AutoCloseable {
+  private val writers = new Gate(limits.writers)
+  private val readers = new Gate(limits.readers)
+  private val inside = new ThreadLocal[java.lang.Boolean]
+  /** The latest operation time of a commit of this process: every later session reads no earlier state. */
+  private val committed = new AtomicReference[Option[(BsonTimestamp, BsonDocument)]](None)
+  private val options = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(MongoStore.Durable).readPreference(ReadPreference.primary())
+    .maxCommitTime(limits.commit.toMillis, TimeUnit.MILLISECONDS).build()
+
+  /** A unit of work that only reads. Succeeds with the result of `work`; fails with what `work` threw, with a failure
+    * of the store ([[MongoFailure]]) or with the readers' `RuntimeFailure` (the unit did not start). */
+  def read[A](work: ReadUnit => A): A = alone(readers.run(unit(writing = false)(work)))
+
+  /** A unit of work that may write. `work` runs once, after every writing unit of this process that arrived before
+    * it has ended. Succeeds with the result of `work` once the unit's writes are committed and durable, or at once
+    * when `work` wrote nothing. Fails with what `work` threw (nothing is committed), with a failure of the store, or
+    * with the writers' `RuntimeFailure` (the unit did not start). */
+  def write[A](work: WriteUnit => A): A = alone(writers.run(unit(writing = true)(work)))
+
+  /** Calls outside any unit ([[Direct]]). */
+  val direct: Direct = new Direct(this, database)
+
+  /** A call outside any unit, admitted as a reading unit is. */
+  private[mongodb] def outside[A](work: => A): A =
+    alone(readers.run(try work catch { case NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.Work, aged = false) }))
+
+  private def alone[A](work: => A): A = {
+    if (inside.get != null) throw new IllegalStateException("a unit of work inside a unit of work of the same thread")
+    inside.set(java.lang.Boolean.TRUE)
+    try work finally inside.remove()
+  }
+
+  private def unit[A](writing: Boolean)(work: OpenUnit => A): A = {
+    val session = try client.startSession(ClientSessionOptions.builder().causallyConsistent(true).build())
+      catch { case NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.Work, aged = false) }
+    try {
+      committed.get.foreach { case (operation, cluster) => session.advanceOperationTime(operation); session.advanceClusterTime(cluster) }
+      val open = new OpenUnit(session, database, limits, writing)
+      val answer = try {
+        session.startTransaction(options)
+        val answer = work(open)
+        if (open.wrote) open.expire()
+        answer
+      } catch { case NonFatal(error) =>
+        abort(session)
+        throw MongoFailure.classify(error, MongoFailure.Phase.Work, open.aged)
+      }
+      // A unit that wrote nothing has nothing to commit: its transaction is ended, and no head moves.
+      if (open.wrote) commit(session, open) else abort(session)
+      answer
+    } finally session.close()
+  }
+
+  private def abort(session: ClientSession): Unit = try if (session.hasActiveTransaction) session.abortTransaction() catch { case NonFatal(_) => () }
+
+  /** The commit. The driver asks once more by itself after a failure that leaves the outcome open; the store goes on
+    * asking, the same commit and never a new one, until the server says what became of it or [[MongoLimits.commit]]
+    * has passed: then the unit's outcome is unknown. */
+  private def commit(session: ClientSession, open: OpenUnit): Unit = {
+    val deadline = System.nanoTime() + limits.commit.toNanos
+    def asked(): Unit = try session.commitTransaction() catch {
+      case error: MongoException if error.hasErrorLabel(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL) && System.nanoTime() < deadline =>
+        Thread.sleep(MongoStore.CommitPause.toMillis)
+        asked()
+      case NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.Commit, open.aged)
+    }
+    asked()
+    (Option(session.getOperationTime), Option(session.getClusterTime)) match {
+      case (Some(operation), Some(cluster)) => committed.updateAndGet(latest => if (latest.exists(_._1.compareTo(operation) >= 0)) latest else Some((operation, cluster))); ()
+      case _ => ()
+    }
+  }
+
+  /** Refuses new units and calls, waits for the running ones (at most the bound of a unit and its commit), and closes
+    * the connections. */
+  def close(): Unit = {
+    val patience = limits.unit + limits.commit
+    writers.close(patience)
+    readers.close(patience)
+    client.close()
+  }
+}
+
+object MongoStore {
+  /** The store's own collection, and the id of the document that holds its head: `n`, the count of committed writing
+    * units, and `layout`, the number of this layout. */
+  private[mongodb] val StoreCollection = "ponygirls_store"
+  private[mongodb] val HeadId = "head"
+  private[mongodb] val Layout = 1
+  private val CommitPause = 100.millis
+  /** Acknowledged by a majority of the replica set, from the journal. */
+  private[mongodb] val Durable: WriteConcern = WriteConcern.MAJORITY.withJournal(true)
+
+  /** A store on the database of `endpoint`, with connections of its own, named `application` in the server's log.
+    * Opening connects to nothing: the first unit does, and fails `store-unavailable` where the deployment is away.
+    * `IllegalArgumentException` for an endpoint or limits that no store can have, `credential-file` for a password
+    * file that cannot be read. */
+  def open(endpoint: MongoEndpoint, limits: MongoLimits, application: String): MongoStore = {
+    endpoint.validate()
+    limits.validate()
+    val settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(endpoint.uri)).applicationName(application)
+      .applyToSocketSettings { socket => socket.connectTimeout(limits.connect.toMillis, TimeUnit.MILLISECONDS).readTimeout((limits.statement + limits.answerMargin).toMillis, TimeUnit.MILLISECONDS); () }
+      .applyToClusterSettings { cluster => cluster.serverSelectionTimeout(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
+      // A connection for the writer, each reader and each direct call, and none that waits for one beyond the selection bound.
+      .applyToConnectionPoolSettings { pool => pool.maxSize(limits.readers.maxActive + 2).maxWaitTime(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
+      .readPreference(ReadPreference.primary()).readConcern(ReadConcern.MAJORITY).writeConcern(Durable).retryWrites(true).retryReads(true)
+    endpoint.login.foreach { who =>
+      val password = endpoint.password(who)
+      try settings.credential(MongoCredential.createScramSha256Credential(who.user, who.source, password)) finally java.util.Arrays.fill(password, '\u0000')
+    }
+    val client = MongoClients.create(settings.build())
+    new MongoStore(client, client.getDatabase(endpoint.database), limits)
+  }
+  def resource(endpoint: MongoEndpoint, limits: MongoLimits, application: String): Resource[IO, MongoStore] =
+    Resource.make(IO.blocking(open(endpoint, limits, application)))(store => IO.blocking(store.close()))
+}
+
+/** An index of a collection as a start declares it: its key document, whether its keys are unique, and its name. */
+final case class Index(name: String, keys: Bson, unique: Boolean)
+
+/** Calls on the store's database outside any unit: what a start lays out, and writes of documents that no unit's
+  * state holds. They are not atomic with anything and move no head, so they are for two things only: collections
+  * and indexes, by statements that leave what exists as it is; and documents that nothing reads until a unit names
+  * them, or that no unit names any more. A direct write of a document that a unit reads would be a change no unit's
+  * order knows. Each call is acknowledged as a unit's commit is (a majority, from the journal) and can be made again
+  * as it is. */
+final class Direct private[mongodb] (store: MongoStore, database: MongoDatabase) {
+  private def call[A](work: => A): A = store.outside(work)
+  private def collection(name: String): MongoCollection[BsonDocument] = database.getCollection(name, classOf[BsonDocument]).withWriteConcern(MongoStore.Durable)
+
+  /** Lays the database out as a store: its head, at 0, where it has none. A database that is a store is left as it
+    * is; one whose layout is another release's is refused, `store-layout`. Units need it: a writing unit on a
+    * database without the head fails `store-layout`. */
+  def prepare(): Unit = call {
+    val head = collection(MongoStore.StoreCollection)
+    head.updateOne(Filters.eq("_id", MongoStore.HeadId), new BsonDocument("$setOnInsert", new BsonDocument("n", new BsonInt64(0L)).append("layout", new BsonInt32(MongoStore.Layout))), new UpdateOptions().upsert(true))
+    val stored = Option(head.find(Filters.eq("_id", MongoStore.HeadId)).first()).getOrElse(throw MongoFailure(MongoFailure.Kind.Layout))
+    if (Stored(MongoStore.StoreCollection, stored).int("layout") != MongoStore.Layout) throw MongoFailure(MongoFailure.Kind.Layout)
+  }
+  /** Whether [[prepare]] has laid the database out. */
+  def prepared: Boolean = call(collection(MongoStore.StoreCollection).find(Filters.eq("_id", MongoStore.HeadId)).first() != null)
+  /** The collection `name` with `indexes`, made where they are missing. An index of one of the names that exists
+    * with other keys or another uniqueness is refused by the server (`store-fault`), never replaced. */
+  def ensure(name: String, indexes: Seq[Index]): Unit = call {
+    try database.createCollection(name) catch { case exists: MongoCommandException if exists.getErrorCode == Direct.NamespaceExists => () }
+    if (indexes.nonEmpty) collection(name).createIndexes(indexes.map(index => new IndexModel(index.keys, new com.mongodb.client.model.IndexOptions().name(index.name).unique(index.unique))).asJava)
+    ()
+  }
+  /** Inserts documents that no unit's state holds yet. */
+  def insert(name: String, documents: Seq[BsonDocument]): Unit = if (documents.nonEmpty) call { collection(name).insertMany(documents.asJava); () }
+  /** Deletes the documents `filter` selects, which no unit's state holds any more; how many there were. */
+  def delete(name: String, filter: Bson): Long = call(collection(name).deleteMany(filter).getDeletedCount)
+  /** How many documents `filter` selects now: no state of a unit. */
+  def count(name: String, filter: Bson): Long = call(database.getCollection(name, classOf[BsonDocument]).countDocuments(filter))
+}
+object Direct {
+  private val NamespaceExists = 48
+}

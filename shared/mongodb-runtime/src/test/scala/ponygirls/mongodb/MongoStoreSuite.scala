@@ -1,0 +1,250 @@
+package ponygirls.mongodb
+
+import com.mongodb.client.model.{Filters, Indexes, Updates}
+import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
+import org.bson.BsonDocument
+import ponygirls.runtime.{AdmissionConfig, RuntimeFailure}
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.concurrent.duration.*
+
+/** What a [[MongoStore]] guarantees of its units, each sentence of its Scaladoc as a case on the owned server. */
+class MongoStoreSuite extends ServerSuite {
+  private def row(id: String, n: Int): BsonDocument = Doc("_id" -> Doc.text(id), "n" -> Doc.int(n))
+  private def ns(rows: Vector[BsonDocument]): Vector[(String, Int)] = rows.map(found => Stored("t", found).id -> Stored("t", found).int("n"))
+  private def failureClass(work: => Any): Option[StorageFailureClass] = try { work; None } catch { case failure: StorageFailure => Some(failure.failureClass) }
+  private def kind(work: => Any): Option[MongoFailure.Kind] = try { work; None } catch { case failure: MongoFailure => Some(failure.kind) }
+  private def background[A](work: => A): java.util.concurrent.Future[A] = {
+    val executor = Executors.newSingleThreadExecutor()
+    try executor.submit(() => work) finally executor.shutdown()
+  }
+
+  database.test("a writing unit's writes take effect together, and a unit whose work throws leaves nothing") { db =>
+    val store = db.store()
+    store.write { unit => unit.in("t").insert(row("a", 1)); unit.in("u").insert(row("b", 2)) }
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1))
+    assertEquals(ns(db.rows("u")), Vector("b" -> 2))
+    val thrown = intercept[IllegalArgumentException](store.write { unit => unit.in("t").insert(row("c", 3)); unit.in("t").put(row("a", 9)); throw new IllegalArgumentException("the work's own") })
+    assertEquals(thrown.getMessage, "the work's own")
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1))
+  }
+
+  database.test("a unit reads one state, its own writes among it, whatever commits meanwhile") { db =>
+    val store = db.store()
+    store.write(_.in("t").insertAll(List(row("a", 1), row("b", 1))))
+    val reading = new CountDownLatch(1); val written = new CountDownLatch(1)
+    val read = background(store.read { unit =>
+      val first = ns(unit.in("t").all(Query.all))
+      reading.countDown()
+      assert(written.await(30, TimeUnit.SECONDS))
+      (first, ns(unit.in("t").all(Query.all.sorted(Indexes.ascending("_id")))), unit.in("t").count(Filters.empty(), None))
+    })
+    assert(reading.await(30, TimeUnit.SECONDS))
+    // The reading unit is open and holds its state: the writing unit does not wait for it.
+    store.write { unit => unit.in("t").put(row("a", 2)); unit.in("t").insert(row("c", 2)); assertEquals(ns(unit.in("t").all(Query.all.sorted(Indexes.ascending("_id")))), Vector("a" -> 2, "b" -> 1, "c" -> 2)) }
+    written.countDown()
+    val (first, again, count) = read.get(30, TimeUnit.SECONDS)
+    assertEquals(first.sorted, Vector("a" -> 1, "b" -> 1))
+    assertEquals(again, Vector("a" -> 1, "b" -> 1))
+    assertEquals(count, 2L)
+    // A unit that starts after the writing unit returned reads its writes.
+    assertEquals(store.read(unit => ns(unit.in("t").all(Query.all.sorted(Indexes.ascending("_id"))))), Vector("a" -> 2, "b" -> 1, "c" -> 2))
+  }
+
+  database.test("every unit that starts after a writing unit returned reads its writes, through this store and another") { db =>
+    val one = db.store(); val other = db.store()
+    one.write(_.in("t").insert(row("a", 0)))
+    (1 to 200).foreach { n =>
+      one.write(_.in("t").put(row("a", n)))
+      assertEquals(one.read(unit => Stored("t", unit.in("t").get("a").get).int("n")), n)
+      assertEquals(other.read(unit => Stored("t", unit.in("t").get("a").get).int("n")), n)
+    }
+  }
+
+  database.test("the head counts the writing units that committed; a unit that wrote nothing moves none") { db =>
+    val store = db.store()
+    assertEquals(store.read(_.head), 0L)
+    store.write(_.in("t").insert(row("a", 1)))
+    store.write(unit => unit.in("t").get("a"))
+    assertEquals(store.read(_.head), 1L)
+    assertEquals(store.write { unit => val before = unit.head; unit.in("t").put(row("a", 2)); (before, unit.head) }, (1L, 2L))
+    intercept[IllegalStateException](store.write { unit => unit.in("t").put(row("a", 3)); throw new IllegalStateException("no commit") })
+    assertEquals(store.read(_.head), 2L)
+  }
+
+  database.test("writing units of one store run one at a time, in the order they arrive") { db =>
+    val store = db.store()
+    store.write(_.in("t").insert(row("counter", 0)))
+    val threads = 8; val each = 25
+    val pool = Executors.newFixedThreadPool(threads)
+    try {
+      val tasks = (1 to threads).map(_ => pool.submit[Unit](() => (1 to each).foreach(_ => store.write { unit =>
+        // Read, then write what was read plus one: lost updates would show as a smaller sum.
+        val n = Stored("t", unit.in("t").get("counter").get).int("n")
+        unit.in("t").put(row("counter", n + 1))
+      })))
+      tasks.foreach(_.get(120, TimeUnit.SECONDS))
+    } finally pool.shutdown()
+    assertEquals(ns(db.rows("t")), Vector("counter" -> threads * each))
+    assertEquals(store.read(_.head), 1L + threads * each)
+  }
+
+  database.test("of two processes' units that read the same head one commits; the other is refused whatever it writes, and nothing of it exists") { db =>
+    val one = db.store(); val other = db.store()
+    one.write(_.in("t").insertAll(List(row("a", 0), row("b", 0))))
+    val opened = new CountDownLatch(1); val overtaken = new CountDownLatch(1)
+    // The first process's unit reads `a` and writes `b`; the second's reads `b` and writes `a`: no document in common.
+    val slow = background(failureClass(one.write { unit =>
+      val a = Stored("t", unit.in("t").get("a").get).int("n")
+      opened.countDown()
+      assert(overtaken.await(30, TimeUnit.SECONDS))
+      unit.in("t").put(row("b", a + 1))
+    }))
+    assert(opened.await(30, TimeUnit.SECONDS))
+    other.write { unit => val b = Stored("t", unit.in("t").get("b").get).int("n"); unit.in("t").put(row("a", b + 1)) }
+    overtaken.countDown()
+    assertEquals(slow.get(30, TimeUnit.SECONDS), Some(StorageFailureClass.ConflictWithWriter))
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1, "b" -> 0))
+    // Made again, the refused unit reads the new state and commits.
+    one.write { unit => val a = Stored("t", unit.in("t").get("a").get).int("n"); unit.in("t").put(row("b", a + 1)) }
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1, "b" -> 2))
+  }
+
+  database.test("a unit that meets another process's open unit is refused at its first write") { db =>
+    val one = db.store(); val other = db.store()
+    val holding = new CountDownLatch(1); val release = new CountDownLatch(1)
+    val held = background(one.write { unit => unit.in("t").insert(row("a", 1)); holding.countDown(); assert(release.await(30, TimeUnit.SECONDS)) })
+    assert(holding.await(30, TimeUnit.SECONDS))
+    assertEquals(failureClass(other.write(_.in("t").insert(row("b", 1)))), Some(StorageFailureClass.ConflictWithWriter))
+    // A unit that only reads, and one that may write and writes nothing, wait for nobody and are refused by nobody.
+    assertEquals(other.read(_.in("t").count(Filters.empty(), None)), 0L)
+    assertEquals(other.write(_.in("t").count(Filters.empty(), None)), 0L)
+    release.countDown()
+    held.get(30, TimeUnit.SECONDS)
+    other.write(_.in("t").insert(row("b", 1)))
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1, "b" -> 1))
+  }
+
+  database.test("the store's clock is the server's, the same for every reading of a unit") { db =>
+    val store = db.store()
+    val before = java.time.Instant.now()
+    val (first, again) = store.read { unit => val first = unit.now; Thread.sleep(50); (first, unit.now) }
+    assertEquals(first, again)
+    // The owned server runs on this host: its clock is this host's.
+    assert(java.time.Duration.between(before, first).abs.toSeconds < 5, s"$before against $first")
+    assert(!store.read(_.now).isBefore(first))
+  }
+
+  database.test("a unit older than the store's bound sends nothing more and fails unit-too-long; nothing of it exists") { db =>
+    val store = db.store(ServerSuite.Limits.copy(unit = 300.millis)); store.direct.prepare()
+    assertEquals(failureClass(store.write { unit => unit.in("t").insert(row("a", 1)); Thread.sleep(400); unit.in("t").insert(row("b", 1)) }), Some(StorageFailureClass.UnitTooLong))
+    assertEquals(failureClass(store.write { unit => unit.in("t").insert(row("a", 1)); Thread.sleep(400) }), Some(StorageFailureClass.UnitTooLong))
+    assertEquals(failureClass(store.read { unit => Thread.sleep(400); unit.in("t").get("a") }), Some(StorageFailureClass.UnitTooLong))
+    assertEquals(db.rows("t"), Vector.empty)
+  }
+
+  database.test("a read that the server ends at its time bound fails the unit unit-too-long") { db =>
+    val store = db.store()
+    store.write(_.in("t").insertAll((1 to 20000).map(n => Doc("_id" -> Doc.text(n.toString), "v" -> Doc.array((1 to 64).map(i => Doc.double(i.toDouble)))))))
+    val slow = List[org.bson.conversions.Bson](Doc("$project" -> Doc("s" -> Doc("$similarityCosine" -> Doc.array(List(Doc.text("$v"), Doc.text("$v")))))), Doc("$sort" -> Doc("s" -> Doc.int(1))), Doc("$limit" -> Doc.int(1)))
+    assertEquals(failureClass(store.read(_.in("t").aggregate(slow, Some(1.milli)))), Some(StorageFailureClass.UnitTooLong))
+    assertEquals(store.read(_.in("t").aggregate(slow, None)).size, 1)
+  }
+
+  database.test("a document beyond the server's bound fails the unit unit-too-large; nothing of the unit exists") { db =>
+    val store = db.store()
+    val large = Doc("_id" -> Doc.text("large"), "b" -> Doc.bytes(new Array[Byte](17 * 1024 * 1024)))
+    assertEquals(failureClass(store.write { unit => unit.in("t").insert(row("a", 1)); unit.in("t").insert(large) }), Some(StorageFailureClass.UnitTooLarge))
+    assertEquals(db.rows("t"), Vector.empty)
+  }
+
+  database.test("a unique key that a write would duplicate fails the unit, and nothing of it exists") { db =>
+    val store = db.store()
+    store.direct.ensure("t", List(Index("t_n", Indexes.ascending("n"), unique = true)))
+    store.direct.ensure("t", List(Index("t_n", Indexes.ascending("n"), unique = true)))
+    store.write(_.in("t").insert(row("a", 1)))
+    assertEquals(kind(store.write { unit => unit.in("t").insert(row("b", 2)); unit.in("t").insert(row("c", 1)) }), Some(MongoFailure.Kind.Fault))
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1))
+    assertEquals(kind(store.direct.ensure("t", List(Index("t_n", Indexes.ascending("n"), unique = false)))), Some(MongoFailure.Kind.Fault))
+  }
+
+  database.test("the writes of a unit: put, update, upsert, the updated document, delete") { db =>
+    val store = db.store()
+    store.write { unit =>
+      val t = unit.in("t")
+      t.insertAll(List(row("a", 1), row("b", 2), row("c", 3)))
+      t.put(row("a", 10)); t.put(row("d", 4))
+      assertEquals(t.update(Filters.eq("_id", "b"), Updates.inc("n", 5)), true)
+      assertEquals(t.update(Filters.eq("_id", "none"), Updates.inc("n", 5)), false)
+      assertEquals(t.updateAll(Filters.gte("n", 4), Updates.inc("n", 100)), 3L)
+      t.upsert(Filters.eq("_id", "e"), Updates.set("n", 5))
+      assertEquals(t.updated(Filters.eq("_id", "c"), Updates.set("n", 30)).map(Stored("t", _).int("n")), Some(30))
+      assertEquals(t.updated(Filters.eq("_id", "none"), Updates.set("n", 30)), None)
+      assertEquals(t.delete("e"), true); assertEquals(t.delete("e"), false)
+      assertEquals(t.deleteAll(Filters.eq("n", 30)), 1L)
+      assertEquals(t.first(Query(Filters.gt("n", 0)).sorted(Indexes.descending("n")).projected(Doc("n" -> Doc.int(1)))).map(Stored("t", _).int("n")), Some(110))
+      assertEquals(ns(t.all(Query.all.sorted(Indexes.ascending("_id")).skipping(1).limited(1))), Vector("b" -> 107))
+    }
+    assertEquals(ns(db.rows("t")), Vector("a" -> 110, "b" -> 107, "d" -> 104))
+    intercept[IllegalArgumentException](store.write(_.in("t").insert(Doc("n" -> Doc.int(1)))))
+    intercept[IllegalArgumentException](store.write(_.in(MongoStore.StoreCollection)))
+  }
+
+  database.test("a database that no start laid out: a writing unit and a reading of the head fail store-layout") { db =>
+    val store = db.store(ServerSuite.Limits)
+    assertEquals(store.direct.prepared, false)
+    assertEquals(kind(store.write(_.in("t").insert(row("a", 1)))), Some(MongoFailure.Kind.Layout))
+    assertEquals(kind(store.read(_.head)), Some(MongoFailure.Kind.Layout))
+    assertEquals(store.read(_.in("t").get("a")), None)
+    store.direct.prepare(); store.direct.prepare()
+    assertEquals(store.direct.prepared, true)
+    store.write(_.in("t").insert(row("a", 1)))
+    assertEquals(store.read(_.head), 1L)
+  }
+
+  database.test("direct calls insert and delete documents outside any unit and move no head") { db =>
+    val store = db.store()
+    store.direct.insert("staged", List(row("a", 1), row("b", 2)))
+    assertEquals(store.direct.count("staged", Filters.empty()), 2L)
+    assertEquals(store.direct.delete("staged", Filters.eq("n", 1)), 1L)
+    assertEquals(ns(db.rows("staged")), Vector("b" -> 2))
+    assertEquals(store.read(_.head), 0L)
+  }
+
+  database.test("a unit inside a unit of the same thread is refused") { db =>
+    val store = db.store()
+    intercept[IllegalStateException](store.write(_ => store.read(_.head)))
+    intercept[IllegalStateException](store.read(_ => store.write(_.in("t").insert(row("a", 1)))))
+    intercept[IllegalStateException](store.read(_ => store.direct.prepare()))
+    assertEquals(db.rows("t"), Vector.empty)
+  }
+
+  database.test("the writers' queue: a unit beyond it is refused admission-full, one that waited its time admission-timeout; a closed store runtime-closed") { db =>
+    val store = db.store(ServerSuite.Limits.copy(writers = AdmissionConfig(1, 1, 300.millis))); store.direct.prepare()
+    val holding = new CountDownLatch(1); val release = new CountDownLatch(1)
+    val held = background(store.write { unit => unit.in("t").insert(row("a", 1)); holding.countDown(); assert(release.await(30, TimeUnit.SECONDS)) })
+    assert(holding.await(30, TimeUnit.SECONDS))
+    def code(work: => Any): Option[String] = try { work; None } catch { case failure: RuntimeFailure => Some(failure.code) }
+    val waiting = background(code(store.write(_.in("t").insert(row("b", 1)))))
+    Thread.sleep(100)
+    assertEquals(code(store.write(_.in("t").insert(row("c", 1)))), Some("admission-full"))
+    assertEquals(waiting.get(30, TimeUnit.SECONDS), Some("admission-timeout"))
+    release.countDown(); held.get(30, TimeUnit.SECONDS)
+    store.close()
+    assertEquals(code(store.write(_.in("t").insert(row("d", 1)))), Some("runtime-closed"))
+    assertEquals(code(store.read(_.head)), Some("runtime-closed"))
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1))
+  }
+
+  test("a deployment that is away: a unit fails store-unavailable within the selection bound") {
+    val socket = new java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress)
+    val port = socket.getLocalPort
+    socket.close()
+    val store = MongoStore.open(MongoEndpoint(s"mongodb://127.0.0.1:$port/?replicaSet=absent", "ponygirls_test_absent", None), ServerSuite.Limits.copy(selection = 500.millis), "ponygirls-test")
+    try {
+      val started = System.nanoTime()
+      assertEquals(try { store.read(_.in("t").get("a")); None } catch { case failure: MongoFailure => Some(failure.kind) }, Some(MongoFailure.Kind.Unavailable))
+      assertEquals(try { store.write(_.in("t").insert(Doc("_id" -> Doc.text("a")))); None } catch { case failure: MongoFailure => Some(failure.kind) }, Some(MongoFailure.Kind.Unavailable))
+      assert((System.nanoTime() - started).nanos < 10.seconds)
+    } finally store.close()
+  }
+}

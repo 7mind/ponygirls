@@ -23,7 +23,7 @@ let
   shared = [ "shared/lossless-json/src/main" "shared/baboon-runtime/src/main"
     "shared/service-runtime/src/main" "shared/service-auth/src/main" "shared/model-http/src/main"
     "shared/retrieval-core/src/main" "shared/retrieval-postgres/src/main" "shared/clickhouse-runtime/src/main"
-    "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" ];
+    "shared/service-auth-clickhouse/src/main" "shared/retrieval-clickhouse/src/main" "shared/mongodb-runtime/src/main" ];
   manure = [ "manure/server/src" "manure/server/native-image" ];
   manureScripts = [ "scripts/manure-native-image.sh" "scripts/manure-probe-classpath.sh" ];
   # What Manure's suites take of the account module's test sources (sbt test->test dependency): the test-only password
@@ -75,8 +75,10 @@ let
   serviceAuthClickhouseTests = [ "shared/service-auth-clickhouse/src/test" ];
   # The retrieval index on ClickHouse: its suites run in a check of their own, on an owned ClickHouse server.
   retrievalClickhouseTests = [ "shared/retrieval-clickhouse/src/test" ];
+  # The MongoDB runtime's suites need a MongoDB server: they run in a check of their own, not in shared-jvm.
+  mongodbRuntimeTests = [ "shared/mongodb-runtime/src/test" ];
   sharedTests = [ "shared/baboon-runtime/src/test" ] ++ sharedModuleTests ++ clickhouseRuntimeTests ++ serviceAuthClickhouseTests
-    ++ retrievalClickhouseTests;
+    ++ retrievalClickhouseTests ++ mongodbRuntimeTests;
   ontologyRuntime = [ "ontology/generated/scala" "ontology/generated/wire"
     "ontology/server/src/main" "ontology/migrations" ];
   ontologyTests = [ "ontology/server/src/test" "ontology/models" "ontology/scripts"
@@ -154,13 +156,17 @@ in {
     "manure/generated/scala" "manure/backend/src" "manure/server/src"
     "manure/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   manureTests = backendSource "manure-native-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ manureSharedTestFixtures ++ [ "manure/generated/scala" "manure/backend/src" "manure/migrations" "manure/server/src" "manure/server/native-image" "manure/tests" ]);
-  # The server's test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures
-  # (sbt test->test): they compile here and run in chronicle-clickhouse-jvm.
-  backendTests = backendSource "chronicle-backend-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests);
+  # The server's test sources hold the ClickHouse and the MongoDB legs of its suites too, which name the owned-server
+  # fixtures of the engine and of the MongoDB runtime (sbt test->test): they compile here and run in
+  # chronicle-clickhouse-jvm and chronicle-mongodb-jvm.
+  backendTests = backendSource "chronicle-backend-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests ++ mongodbRuntimeTests);
   # The suites of Chronicle's ClickHouse storage: the same test sources, their runner and the fixture it starts.
-  chronicleClickhouseJvmTests = backendSource "chronicle-clickhouse-jvm-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests ++ [
+  chronicleClickhouseJvmTests = backendSource "chronicle-clickhouse-jvm-tests-source" (runtime ++ tests ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ [
     "chronicle/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
   sharedJvmTests = backendSource "shared-jvm-tests-source" (common ++ shared ++ sharedModuleTests ++ [ "scripts/junit-gate.py" ]);
+  # The runner and the fixture it starts: a MongoDB server the run owns.
+  mongodbRuntimeJvmTests = backendSource "mongodb-runtime-jvm-tests-source" (common ++ shared ++ mongodbRuntimeTests ++ [
+    "shared/mongodb-runtime/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
   # The runner and the fixture it starts: a ClickHouse server the run owns.
   clickhouseRuntimeJvmTests = backendSource "clickhouse-runtime-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ [
     "shared/clickhouse-runtime/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "nix/tests/with-owned-clickhouse-test.py"

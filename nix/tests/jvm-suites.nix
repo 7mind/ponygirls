@@ -132,6 +132,15 @@ in {
     reports = map (module: "shared/${module}/target/test-reports")
       [ "lossless-json" "service-runtime" "service-auth" "model-http" "retrieval-core" "retrieval-postgres" ];
   };
+  # The MongoDB runtime's suites against a MongoDB server the runner owns: a process of nixpkgs' `mongodb-ce` on a
+  # loopback port, one member of a replica set of its own, data in a private temporary directory.
+  mongodb-runtime-jvm = suite {
+    name = "mongodb-runtime-jvm";
+    source = sources.mongodbRuntimeJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${pkgs.mongodb-ce}/bin/mongod bash shared/mongodb-runtime/scripts/test-mongodb.sh";
+    reports = [ "shared/mongodb-runtime/target/test-reports" ];
+  };
   # The storage engine's suites against a ClickHouse server the runner owns: a process of nixpkgs' build on loopback
   # ports, data in a private temporary directory, killed with SIGKILL and started again by the fault cases.
   clickhouse-runtime-jvm = suite {
