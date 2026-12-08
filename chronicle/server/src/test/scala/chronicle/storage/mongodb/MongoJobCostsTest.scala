@@ -150,4 +150,30 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       run("120, 30 and 60 jobs")
     } finally log.close()
   }}
+
+  test("the other reads of jobs go by their indexes too: an owner's jobs by the index of owners in the order of their ids, a page examining the keys it skips and answers whatever the owner holds behind, also where it reads what the jobs cost a status page; the count of an owner's jobs; every unfinished job; a source's unfinished jobs by the key of its revisions") { MongoFixture { fixture =>
+    val storage = started(fixture); val log = new StatementLog(fixture)
+    try {
+      val ofA = (0 until 40).map(_ => ingested(storage, "a")).toList
+      (0 until 10).foreach(_ => ingested(storage, "b"))
+      val ended = ofA.take(5).map(queued => jobOf(storage, queued.job))
+      storage.writing(JobDocs.superseded(_, ended))
+      def one(what: String)(work: => Any): Statement = log.during { work; () } match {
+        case Vector(statement) => println(s"chronicle-mongodb cost: $what: $statement"); statement
+        case other => fail(s"$what: one statement, not $other")
+      }
+      val byOwner = Some("IXSCAN { owner: 1, _id: 1 }")
+      val page = JobDocs.owned(List("a")).skipping(10).limited(5)
+      val read = one("a page of an owner's jobs")(storage.reading(JobDocs.read(_, page)))
+      assertEquals((read.named, read.plan, read.answered, read.keys, read.documents), ("ch_jobs query", byOwner, 5L, 15L, 5L))
+      val costs = one("what a page of an owner's jobs costs")(storage.reading(JobDocs.costs(_, page, storage.ownersIndexing)))
+      assertEquals((costs.named, costs.plan, costs.answered, costs.keys, costs.documents), ("ch_jobs query", byOwner, 5L, 15L, 5L))
+      val count = one("the count of an owner's jobs")(assertEquals(storage.reading(JobDocs.count(_, JobDocs.owned(List("a")))), 40L))
+      assertEquals((count.named, count.scanned, count.documents), ("ch_jobs aggregate", false, 0L), "counted from the index's keys")
+      val unfinished = one("every unfinished job")(assertEquals(storage.reading(JobDocs.read(_, JobDocs.Unfinished)).size, 45))
+      assertEquals((unfinished.plan, unfinished.answered, unfinished.documents), (Some("IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"), 45L, 45L))
+      val ofSource = one("a source's unfinished jobs")(assertEquals(storage.reading(JobDocs.unfinished(_, ofA.last.source)).map(_.id), Vector(ofA.last.job)))
+      assertEquals((ofSource.plan, ofSource.answered, ofSource.keys), (Some("IXSCAN { source: 1, revision: 1, profile: 1 }"), 1L, 1L))
+    } finally log.close()
+  }}
 }
