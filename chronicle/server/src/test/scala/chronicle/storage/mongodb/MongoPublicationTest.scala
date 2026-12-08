@@ -398,6 +398,30 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     assertEquals((code(publications(storage).storePublication(first, chunks)), searchable, head(storage)), ("test", before._1, before._2))
   }}
 
+  test("a stored cut that this storage does not write is the store's stored-row to the publication that asks for its parent, whether it is no JSON, JSON of another shape or a cut that the rule of a cut refuses, and it is never a parent") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage)
+    val first = claimed(storage)
+    val root = Outline.root(made.session, pieces = 12, perPassage = 4, perWindow = 6, "root")
+    assert(storage.publishProblems(first, rootRows(first, root)))
+    val generation = viewOf(storage, made.session).generationId.get
+    appended(storage, made, 5)
+    val next = claimed(storage)
+    val kept = storage.reading(GenerationDocs.cut(_, generation)).getOrElse(fail("the root has a cut"))
+    def stored(cut: String): Unit = storage.writing { unit => GenerationDocs.collection.in(unit).update(com.mongodb.client.model.Filters.eq("_id", generation.toString), ponygirls.mongodb.Doc("$set" -> ponygirls.mongodb.Doc("cut" -> ponygirls.mongodb.Doc.text(cut)))); () }
+    def asked(): String = try { storage.publicationParent(next).fold("no parent")(parent => s"the parent ${parent.generation}") } catch {
+      case refused: DomainError => s"refused ${refused.code}"
+      case error: Throwable if StorageFailure.classOf(error).nonEmpty => s"${StorageFailure.classOf(error).get} ${StorageFailure.state(error).getOrElse("")}"
+    }
+    assertEquals(asked(), s"the parent $generation")
+    List("no json", """{"window":"first"}""", """{"window":1,"horizon":1,"state":{},"context":0,"validation":{},"firstPieces":[0]}""", kept.replace("\"firstPieces\":[", "\"firstPieces\":[7,")).foreach { cut =>
+      stored(cut)
+      assertEquals(asked(), "Fault stored-row", cut)
+    }
+    stored(kept)
+    assertEquals(asked(), s"the parent $generation")
+  }}
+
   test("two processes publish one job: the process whose switch had taken its state when the other published is refused for the other writer, and nothing of its switch exists; made again it finds the job published and publishes nothing; the job is published once, whole") { MongoFixture { fixture =>
     val (storage, gate) = gated(fixture)
     val other = beside(fixture)

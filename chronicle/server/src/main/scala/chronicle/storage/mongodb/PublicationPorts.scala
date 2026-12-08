@@ -201,7 +201,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
       claimed <- extents.get(claim.revision)
       if claimed.continues(of)
       cut <- GenerationDocs.cut(unit, generation.id)
-      restored = ProblemRows.Cut.decode(io.circe.parser.parse(cut).getOrElse(PublicationRows.broken(GenerationDocs.collection, "cut")), claim.sessionId, claim.runId)
+      restored = GenerationDocs.restored(cut, claim.sessionId, claim.runId)
       if restored.horizon == deployment.indexing.metadataHorizonWindows
     } yield PublicationParent(generation.id, generation.lineage, version, restored)
   }

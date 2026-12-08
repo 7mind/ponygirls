@@ -230,6 +230,12 @@ private[mongodb] object GenerationDocs {
   /** The cut of the generation `id`, by a statement that answers nothing else of it; None for a generation that the
     * store does not have and for one that recorded none. */
   def cut(unit: ReadUnit, id: UUID): Option[String] = collection.in(unit).first(Query.id(id.toString).projected(ContentRows.only(Cut))).flatMap(document => Stored(collection.name, document).textOption(Cut))
+  /** The cut that `text` holds, the cut of a generation's document, as the run `run` of the session `session`
+    * continues it. A text that is no JSON, JSON of another shape, or a cut that the rule of a cut refuses
+    * (`ProblemRows.Cut`) is none that this storage wrote: `stored-row`, as every stored value that cannot be read. */
+  def restored(text: String, session: UUID, run: UUID): ProblemRows.Cut =
+    try ProblemRows.Cut.decode(io.circe.parser.parse(text).getOrElse(PublicationRows.broken(collection, Cut)), session, run)
+    catch { case refused: DomainError if refused.code == "internal" => PublicationRows.broken(collection, Cut) }
   private def version(document: BsonDocument): StoredVersion = {
     val stored = Stored(collection.name, document)
     StoredVersion(PublicationRows.id(collection, stored, LineageOf), stored.int(Version), ContentRows.uuid(collection, "_id", stored.id), PublicationRows.id(collection, stored, "run"),
