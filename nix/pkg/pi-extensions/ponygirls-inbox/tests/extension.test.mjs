@@ -177,6 +177,155 @@ test("null notification/index metadata fails closed instead of throwing and forw
   assert.ok(projected.some(m => m.content.includes("verification is unavailable")));
 });
 
+// Specified by the user (inbox Q534 of project ponygirls): a notice is checked by the first request of the session that
+// carries it; every later request sends what that one sent, whatever the item has become.
+const projecting = (f) => (messages) => f.handlers.get("context_with_system")({ messages }, f.ctx).messages;
+const outcomesOf = (f) => f.entries.filter((e) => e.type === "custom" && e.customType === "inbox-notice-outcome")
+  .map((e) => [e.data.recipientSessionId, e.data.id, e.data.revision, e.data.kind, e.data.content === undefined ? "its own text" : "a text"]);
+const noticeAt = (f, index) => ({ role: "custom", ...f.messages[index].message });
+
+test("a notice that was current at its first request stands unchanged when a later notice of the item arrives", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  const first = noticeAt(f, 0);
+  assert.equal(project([first])[0], first, "the message itself: nothing of it is replaced");
+  await f.command("answer Q1 SECOND");
+  const second = noticeAt(f, 1);
+  const later = project([first, second]);
+  assert.deepEqual(later.map((m) => m.content), [first.content, second.content]);
+  assert.equal(later[0], first, "the earlier notice still says FIRST, as its first request sent it");
+  assert.equal(later[1], second);
+  assert.deepEqual(outcomesOf(f), [["origin", "Q1", 2, "current", "its own text"], ["origin", "Q1", 3, "current", "its own text"]]);
+});
+
+test("a superseded notice keeps the text of its first request when the item changes again", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  await f.command("answer Q1 SECOND");
+  const first = noticeAt(f, 0);
+  const once = project([first]);
+  assert.equal(once[0].content, "Decision Q1: historical revision 2 is superseded. Current status: answered (revision 3). Do not act on the historical answer. Use inbox get for current details.");
+  await f.command("answer Q1 THIRD");
+  assert.deepEqual(project([first]), once, "the text names revision 3, the item's state when the notice was checked");
+  assert.deepEqual(outcomesOf(f), [["origin", "Q1", 2, "superseded", "a text"]]);
+});
+
+test("a notice that could not be verified at its first request keeps the warning when storage returns", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  const first = noticeAt(f, 0);
+  f.setUnavailable(true);
+  const once = project([first]);
+  assert.match(once[0].content, /^Inbox verification is unavailable\./);
+  f.setUnavailable(false);
+  assert.deepEqual(project([first]), once);
+  assert.deepEqual(outcomesOf(f), [["origin", "Q1", 2, "unverified", "a text"]]);
+});
+
+test("a notice left out because a tool result showed the item in full stays out", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  const first = noticeAt(f, 0);
+  await f.call({ action: "get", id: "Q1" }, "get");
+  const read = f.entries.at(-1).message;
+  assert.deepEqual(project([read, first]), [read]);
+  assert.deepEqual(project([first]), [], "also in a request that no longer carries the tool result");
+  assert.deepEqual(outcomesOf(f), [["origin", "Q1", 2, "read", "its own text"]]);
+});
+
+test("of two notices of one item that a request carries for the first time, the earlier stays out", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 OLD");
+  await f.command("answer Q1 NEW");
+  const [old, current] = [noticeAt(f, 0), noticeAt(f, 1)];
+  assert.deepEqual(project([old, current]), [current]);
+  assert.deepEqual(project([old]), []);
+  assert.deepEqual(outcomesOf(f), [["origin", "Q1", 2, "earlier", "its own text"], ["origin", "Q1", 3, "current", "its own text"]]);
+});
+
+test("of several notices of one item version the first counts, whenever the others arrive", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  const first = noticeAt(f, 0);
+  const again = { ...first, timestamp: 2 };
+  // Both in the first request that carries them: the answer is sent once, by the first.
+  assert.deepEqual(project([first, again]), [first]);
+  // And a repetition that arrives later changes nothing that was sent.
+  assert.deepEqual(project([first, again, { ...first, timestamp: 3 }]), [first]);
+  await f.command("answer Q1 SECOND");
+  const second = noticeAt(f, 1);
+  assert.deepEqual(project([first, again, second]).map((m) => m.content), [first.content, second.content]);
+  assert.deepEqual(outcomesOf(f), [["origin", "Q1", 2, "current", "its own text"], ["origin", "Q1", 3, "current", "its own text"]]);
+});
+
+test("a fork decides the notices it inherits itself, and they stay as it decided", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  const first = noticeAt(f, 0);
+  assert.equal(project([first])[0], first);
+  f.ctx.sessionManager.getSessionId = () => "fork"; f.start();
+  const inherited = project([first]);
+  assert.match(inherited[0].content, /Origin: other session/);
+  assert.match(inherited[0].content, /FIRST/);
+  assert.match(first.content, /Origin: current session/, "the journaled notice is not written to");
+  await f.command("answer Q1 SECOND");
+  assert.deepEqual(project([first]), inherited, "the fork's own decision stands, not the origin's and not a new one");
+  assert.deepEqual(outcomesOf(f), [["origin", "Q1", 2, "current", "its own text"], ["fork", "Q1", 2, "current", "a text"]]);
+});
+
+test("the outcomes are read from the journal after a restart of the extension", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  const first = noticeAt(f, 0);
+  f.setUnavailable(true);
+  const once = project([first]);
+  f.setUnavailable(false);
+  f.start();
+  assert.deepEqual(project([first]), once, "a new binding of the same session reads what the earlier one recorded");
+  assert.equal(outcomesOf(f).length, 1, "and records nothing again");
+});
+
+test("an outcome that cannot be recorded holds while the session runs, and the user is told once", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  const first = noticeAt(f, 0);
+  f.pi.appendEntry = () => { throw new Error("append denied"); };
+  f.setUnavailable(true);
+  const once = project([first]);
+  assert.match(once[0].content, /^Inbox verification is unavailable\./);
+  f.setUnavailable(false);
+  await f.command("answer Q1 SECOND");
+  const second = noticeAt(f, 1);
+  assert.deepEqual(project([first, second]).map((m) => m.content), [once[0].content, second.content]);
+  const told = f.notifications.filter((n) => /could not be recorded/.test(n.message));
+  assert.deepEqual(told.map((n) => [n.level, /append denied/.test(n.message)]), [["warning", true]]);
+  assert.deepEqual(outcomesOf(f), []);
+});
+
+test("with a journal whose outcome records cannot be read, no notice is verified and nothing is decided", async (t) => {
+  const f = fixture(t); f.start(); const project = projecting(f);
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.command("answer Q1 FIRST");
+  const first = noticeAt(f, 0);
+  f.entries.push({ type: "custom", customType: "inbox-notice-outcome", data: { version: 1, project: "project-a", recipientSessionId: "origin", id: "Q9", revision: 2, kind: "withdrawn" } });
+  const shown = project([first]);
+  assert.match(shown[0].content, /^Inbox verification is unavailable\./);
+  assert.doesNotMatch(shown[0].content, /FIRST/);
+  assert.deepEqual(outcomesOf(f).map((row) => row[1]), ["Q9"], "nothing is recorded beside the record that cannot be read");
+  f.tick();
+  assert.match(f.notifications.at(-1).message, /Invalid inbox notice outcome/);
+  assert.equal(f.notifications.at(-1).level, "error");
+});
+
 test("automatic index projection is scoped to the project and recipient session", async (t) => {
   const f = fixture(t); f.start();
   await f.call({ action: "ask", question: "Current" }, "ask");

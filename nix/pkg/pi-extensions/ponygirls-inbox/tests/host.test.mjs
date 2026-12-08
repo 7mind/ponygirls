@@ -301,6 +301,32 @@ test("real Pi: queued answer is revalidated when another session withdraws it be
   assert.deepEqual(f.errors, []);
 });
 
+// Specified by the user (inbox Q534 of project ponygirls): a notice is checked by the first request that carries it,
+// and what that request sent stays for the rest of the session.
+test("real Pi: a later request begins with what the request before it sent, also after a reload and a changed answer", { timeout: 20000 }, async (t) => {
+  const f = await fixture(t, [[ask], "Continuing independent work", "Answer received", "Changed answer received"]);
+  await f.session.prompt("Ask which storage, then continue independent work");
+  await f.session.prompt("/inbox answer Q1 FIRST ANSWER");
+  await eventually(() => f.calls() === 3, "the answer must wake the idle origin");
+  await f.session.waitForIdle();
+  const first = JSON.parse(f.contexts[2]).messages;
+  assert.match(f.contexts[2], /FIRST ANSWER/);
+  await f.session.reload();
+  await new Promise((r) => setTimeout(r, 1200));
+  await f.session.waitForIdle();
+  assert.equal(f.calls(), 3);
+  answerExternally(f.dir, "SECOND ANSWER");
+  await eventually(() => f.calls() === 4, "the changed answer must wake the origin");
+  await f.session.waitForIdle();
+  const second = JSON.parse(f.contexts[3]).messages;
+  assert.deepEqual(second.slice(0, first.length), first, "the provider's prompt cache holds up to here: nothing that was sent has changed");
+  assert.doesNotMatch(JSON.stringify(first), /SECOND ANSWER/);
+  assert.match(JSON.stringify(second.slice(first.length)), /SECOND ANSWER/);
+  const outcomes = f.manager.getEntries().filter((e) => e.type === "custom" && e.customType === "inbox-notice-outcome").map((e) => [e.data.id, e.data.revision, e.data.kind]);
+  assert.deepEqual(outcomes, [["Q1", 2, "current"], ["Q1", 3, "current"]]);
+  assert.deepEqual(f.errors, []);
+});
+
 test("real Pi: a pre-admitted notice does not repeat a later full get in provider context", { timeout: 15000 }, async (t) => {
   const get = { type: "toolCall", id: "get-current", name: "inbox", arguments: { action: "get", id: "Q1" } };
   const f = await fixture(t, [[ask], "Independent work", { waitForRelease: true, content: [hold, get] }, "Read the current answer once"]);

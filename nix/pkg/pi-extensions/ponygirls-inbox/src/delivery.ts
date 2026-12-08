@@ -18,6 +18,9 @@ export const LEGACY_NOTICE_TYPE = "decisions-answer";
 export const INDEX_TYPE = "inbox-index";
 export const LEGACY_INDEX_TYPE = "decisions-context";
 
+/** The session entry that records what the first request to carry a notice sent in its place. */
+export const OUTCOME_TYPE = "inbox-notice-outcome";
+
 export const isNoticeType = (customType: unknown): boolean => customType === NOTICE_TYPE || customType === LEGACY_NOTICE_TYPE;
 export const isIndexType = (customType: unknown): boolean => customType === INDEX_TYPE || customType === LEGACY_INDEX_TYPE;
 
@@ -37,10 +40,34 @@ export interface DeliveryReceipt {
   records: ItemVersion[];
 }
 
+/**
+ * What a session sends in a notice's place, decided by the first request that carried the notice and the same in
+ * every later one. `current`: the update was the item's state then. `superseded`, `unverified`: a short text
+ * stands in its place. `read`, `earlier`: the notice is left out, because a tool result had shown the item's
+ * current version in full, or a later notice of the item stood in the same request.
+ */
+export interface NoticeOutcome {
+  kind: "current" | "superseded" | "unverified" | "read" | "earlier";
+  /** The text sent in the notice's place. Absent where the notice's own text is sent (`current`) or nothing is. */
+  content?: string;
+}
+
+/** A notice's outcome as the session's journal holds it. */
+export interface OutcomeRecord extends NoticeOutcome {
+  version: 1;
+  project: string;
+  recipientSessionId: string;
+  id: string;
+  revision: number;
+  hasActivity?: true;
+}
+
 export interface JournalEntry {
   type: string;
   customType?: string;
   details?: unknown;
+  /** Of a custom entry. */
+  data?: unknown;
   content?: unknown;
   message?: { role: string; toolName?: string; isError?: boolean; details?: unknown; content?: unknown };
 }
@@ -49,6 +76,8 @@ export interface DeliveryHistory {
   initialized: boolean;
   versions: Map<string, ItemVersion>;
   full: Set<string>;
+  /** The outcomes recorded for this session's notices, by the key of the notice's item version. */
+  outcomes: Map<string, NoticeOutcome>;
 }
 
 export interface IndexMessage {
@@ -88,6 +117,33 @@ export function receipt(project: string, sessionId: string, kind: DeliveryReceip
   return { version: 1, project, recipientSessionId: sessionId, kind, records: records.map(({ id, revision, status, hasActivity }) => ({ id, revision, status, ...activityFlag(hasActivity === true) })) };
 }
 
+/** The item version a notice is about, as its details name it; null when they name none. */
+export function noticeVersion(details: unknown): Pick<ItemVersion, "id" | "revision" | "hasActivity"> | null {
+  const row = object(details);
+  if (row === null || typeof row.id !== "string" || !/^(Q|OA)[1-9]\d*$/.test(row.id) || typeof row.revision !== "number" ||
+      !Number.isSafeInteger(row.revision) || row.revision < 1 || (row.hasActivity !== undefined && row.hasActivity !== true)) return null;
+  return { id: row.id, revision: row.revision, ...activityFlag(row.hasActivity === true) };
+}
+
+const OUTCOME_KINDS: readonly unknown[] = ["current", "superseded", "unverified", "read", "earlier"];
+
+/** The record of an outcome, for the session's journal. */
+export function outcomeRecord(project: string, sessionId: string, version: Pick<ItemVersion, "id" | "revision" | "hasActivity">, outcome: NoticeOutcome): OutcomeRecord {
+  return { version: 1, project, recipientSessionId: sessionId, id: version.id, revision: version.revision, ...activityFlag(version.hasActivity === true),
+    kind: outcome.kind, ...(outcome.content === undefined ? {} : { content: outcome.content }) };
+}
+
+/** A journaled outcome with the key of its notice; null when the data is no outcome this version wrote. */
+function recordedOutcome(row: Record<string, unknown>): { key: string; outcome: NoticeOutcome } | null {
+  const version = noticeVersion(row);
+  if (row.version !== 1 || version === null || !OUTCOME_KINDS.includes(row.kind)) return null;
+  const kind = row.kind as NoticeOutcome["kind"];
+  const sendsText = kind === "superseded" || kind === "unverified", sendsNothing = kind === "read" || kind === "earlier";
+  if (row.content !== undefined && typeof row.content !== "string") return null;
+  if ((sendsText && row.content === undefined) || (sendsNothing && row.content !== undefined)) return null;
+  return { key: versionKey(version), outcome: { kind, ...(row.content === undefined ? {} : { content: row.content }) } };
+}
+
 /** The item version a tool result showed the model in full: the complete JSON of a question or an operator action. */
 export function fullToolVersion(message: NonNullable<JournalEntry["message"]>, project: string): ItemVersion | null {
   if (message.role !== "toolResult" || (message.toolName !== TOOL_NAME && message.toolName !== LEGACY_TOOL_NAME) || message.isError === true || !Array.isArray(message.content)) return null;
@@ -108,7 +164,7 @@ export function fullToolVersion(message: NonNullable<JournalEntry["message"]>, p
 }
 
 export function deliveryHistory(entries: readonly JournalEntry[], project: string, sessionId: string): DeliveryHistory {
-  const history: DeliveryHistory = { initialized: false, versions: new Map(), full: new Set() };
+  const history: DeliveryHistory = { initialized: false, versions: new Map(), full: new Set(), outcomes: new Map() };
   fold(history, entries, project, sessionId);
   return history;
 }
@@ -121,7 +177,7 @@ export class DeliveryLedger {
   private readonly tail = new JournalTail();
   private readonly project: string;
   private readonly sessionId: string;
-  private history: DeliveryHistory = { initialized: false, versions: new Map(), full: new Set() };
+  private history: DeliveryHistory = { initialized: false, versions: new Map(), full: new Set(), outcomes: new Map() };
   private failure: { readonly error: unknown } | null = null;
 
   constructor(project: string, sessionId: string) {
@@ -132,7 +188,7 @@ export class DeliveryLedger {
   read(journal: JournalSource): DeliveryHistory {
     const { restarted, entries } = this.tail.advance(journal);
     if (restarted) {
-      this.history = { initialized: false, versions: new Map(), full: new Set() };
+      this.history = { initialized: false, versions: new Map(), full: new Set(), outcomes: new Map() };
       this.failure = null;
     }
     if (this.failure === null && entries.length > 0) {
@@ -152,6 +208,16 @@ function fold(history: DeliveryHistory, entries: readonly JournalEntry[], projec
     if (full) history.full.add(versionKey(record));
   };
   for (const entry of entries) {
+    if (entry.type === "custom" && entry.customType === OUTCOME_TYPE) {
+      const data = object(entry.data);
+      // A fork decides its inherited notices itself, as it counts no receipt of the session it came from.
+      if (data === null || data.project !== project || data.recipientSessionId !== sessionId) continue;
+      const recorded = recordedOutcome(data);
+      if (recorded === null) throw new Error("Invalid inbox notice outcome");
+      // Decided once: a second record of one notice changes nothing.
+      if (!history.outcomes.has(recorded.key)) history.outcomes.set(recorded.key, recorded.outcome);
+      continue;
+    }
     if (entry.type === "custom_message" && (isIndexType(entry.customType) || isNoticeType(entry.customType))) {
       const data = object(entry.details);
       if (data === null || data.project !== project) continue;

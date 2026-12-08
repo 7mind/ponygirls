@@ -11,7 +11,7 @@ import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
 import { contextLine, summarizeContext } from "./src/context.ts";
 import { completeInboxArguments } from "./src/complete.ts";
 import { currentSessionFirst } from "./src/order.ts";
-import { DeliveryLedger, fullToolVersion, indexMessage, INDEX_TYPE, isIndexType, isNoticeType, itemVersion, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, NOTICE_LIMIT, NOTICE_TYPE, receipt, TOOL_NAME, versionKey, versionOf } from "./src/delivery.ts";
+import { DeliveryLedger, fullToolVersion, indexMessage, INDEX_TYPE, isIndexType, isNoticeType, itemVersion, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, NOTICE_LIMIT, NOTICE_TYPE, noticeVersion, OUTCOME_TYPE, outcomeRecord, receipt, TOOL_NAME, versionKey, versionOf, type NoticeOutcome } from "./src/delivery.ts";
 import { ACTIVITY_PAGE_SIZE, created, notice, summary, superseded, title, UNVERIFIED } from "./src/texts.ts";
 
 const POLL_MS = 1000;
@@ -121,6 +121,10 @@ interface Binding {
   ledger: DeliveryLedger;
   /** Revisions whose notice this binding enqueued; the journal shows them only once pi has delivered them. */
   admitted: Set<string>;
+  /** What this binding decided to send in a notice's place, by the notice's version: the journal holds the same unless a record could not be appended. */
+  decided: Map<string, NoticeOutcome>;
+  /** Whether the user was told that such a record could not be appended. */
+  outcomeFault: boolean;
   stop: () => void;
   /** The open pane's poll, or null while no pane is open. */
   tick: (() => void) | null;
@@ -444,7 +448,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       const ledger = new DeliveryLedger(project, sessionId);
       // An invalid receipt in the journal fails the start, before anything is published.
       ledger.read(journalOf(ctx.sessionManager));
-      const b: Binding = { ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(),
+      const b: Binding = { ctx, project, sessionId, store: null, snapshot: null, ledger, admitted: new Set(), decided: new Map(), outcomeFault: false,
         stop: () => {}, tick: null, pane: new CustomViewToggle(), retainedDrafts: new Map(), badge: null, failure: null };
       binding = b;
       refresh(b);
@@ -483,16 +487,44 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       message.role !== "custom" || (!isNoticeType(message.customType) && !isIndexType(message.customType)));
     const lastNotice = new Map<string, number>();
     const readVersions = new Set<string>();
+    // Of several notices of one item version only the first counts: it is the one an earlier request may have
+    // carried. The others are left out of every request, so they change nothing that was sent.
+    const firstOfVersion = new Set<string>();
+    const repeated = new Set<number>();
     for (const [index, message] of messages.entries()) {
       if (message.role === "custom" && isNoticeType(message.customType)) {
         const data = messageMetadata(message.details);
-        if (b !== null && data !== null && data.project === b.project && typeof data.id === "string") lastNotice.set(data.id, index);
+        const version = noticeVersion(message.details);
+        if (b !== null && data !== null && data.project === b.project && version !== null) {
+          const key = versionKey(version);
+          if (firstOfVersion.has(key)) repeated.add(index);
+          else { firstOfVersion.add(key); lastNotice.set(version.id, index); }
+        }
       }
       if (b !== null && message.role === "toolResult") {
         const read = fullToolVersion(message, b.project);
         if (read !== null) readVersions.add(versionKey(read));
       }
     }
+    // A notice is checked once, by the first request of the session that carries it: what that request sent in its
+    // place every later request sends too, whatever the item has become. A change of an earlier message costs the
+    // provider's prompt cache from that message on; what changes later reaches the model as a new message. A journal
+    // that cannot be read verifies nothing.
+    let recorded: ReadonlyMap<string, NoticeOutcome> | null = null;
+    if (b !== null) {
+      try { recorded = b.ledger.read(journalOf(ctx.sessionManager)).outcomes; } catch { recorded = null; }
+    }
+    const decide = (bound: Binding, message: { content: unknown }, noticed: NonNullable<ReturnType<typeof noticeVersion>>, index: number): NoticeOutcome => {
+      if (lastNotice.get(noticed.id) !== index) return { kind: "earlier" };
+      let item: InboxItem;
+      try { item = storeFor(bound).get(bound.project, noticed.id); } catch { return { kind: "unverified", content: UNVERIFIED }; }
+      const version = versionOf(item);
+      if (readVersions.has(versionKey(version))) return { kind: "read" };
+      if (noticed.revision !== version.revision || noticed.hasActivity !== version.hasActivity) return { kind: "superseded", content: superseded(item, noticed.revision) };
+      // The update as this session reads it: in a fork the origin differs from what the notice was written with.
+      const text = notice(item, bound.sessionId);
+      return text === message.content ? { kind: "current" } : { kind: "current", content: text };
+    };
     return { messages: messages.flatMap((message, index) => {
       if (message.role === "custom" && isIndexType(message.customType)) {
         const data = messageMetadata(message.details);
@@ -501,17 +533,25 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       }
       if (message.role !== "custom" || !isNoticeType(message.customType)) return [message];
       const data = messageMetadata(message.details);
-      try {
-        if (b === null || data === null || data.project !== b.project || typeof data.id !== "string") throw new Error("Unbound inbox notification");
-        if (lastNotice.get(data.id) !== index) return [];
-        const item = storeFor(b).get(b.project, data.id);
-        const version = versionOf(item);
-        if (readVersions.has(versionKey(version))) return [];
-        const isCurrent = data.revision === version.revision && data.hasActivity === version.hasActivity;
-        return [{ ...message, content: isCurrent ? notice(item, b.sessionId) : superseded(item, data.revision) }];
-      } catch {
-        return [{ ...message, content: UNVERIFIED }];
+      const version = noticeVersion(message.details);
+      // Nothing is decided for a notice that cannot be verified at all: it is the same warning in every request.
+      if (b === null || recorded === null || data === null || data.project !== b.project || version === null) return [{ ...message, content: UNVERIFIED }];
+      if (repeated.has(index)) return [];
+      const key = versionKey(version);
+      let outcome = recorded.get(key) ?? b.decided.get(key);
+      if (outcome === undefined) {
+        outcome = decide(b, message, version, index);
+        b.decided.set(key, outcome);
+        try {
+          pi.appendEntry(OUTCOME_TYPE, outcomeRecord(b.project, b.sessionId, version, outcome));
+        } catch (error) {
+          // The outcome holds while this binding lives; a reload checks the notice again.
+          if (!b.outcomeFault) ctx.ui.notify(`Inbox: what a notice said to the model could not be recorded (${plain(error instanceof Error ? error.message : String(error))}); it is checked again after a reload.`, "warning");
+          b.outcomeFault = true;
+        }
       }
+      if (outcome.kind === "read" || outcome.kind === "earlier") return [];
+      return [outcome.content === undefined ? message : { ...message, content: outcome.content }];
     }) };
   });
 

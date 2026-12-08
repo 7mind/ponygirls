@@ -397,13 +397,40 @@ An index receipt is not a receipt of the full item; use `get` for current scoped
 Only indices matching the active project and recipient session reach the provider;
 inherited indices remain in raw history without mislabelling their origin.
 
-Notification snapshots are checked against storage on every model request.
-Only one historical notice per item is projected; stale notices become an
-explicit superseded/withdrawn warning, not another copy of the latest response.
-A full current tool result suppresses redundant notification bodies. Legacy
-title-summary messages are omitted from future provider requests, without
-rewriting the transcript. If verification fails, including failed session
-binding, the request sees an unavailable warning rather than historical approval.
+A notification is checked against storage **once**: by the first request of
+the session that carries it. What that request sent in its place, every later
+request of the session sends too:
+
+- the update itself, when it was the item's state then;
+- an explicit superseded/withdrawn warning, when the item had moved on (the
+  warning names the status and revision of that moment);
+- an unavailable warning rather than historical approval, when verification
+  failed;
+- nothing, when a tool result of the same request showed the item's current
+  version in full, or the request carried a later notice of the same item.
+
+Of several notices of one item version only the first counts; the others are
+left out of every request.
+
+The outcome is recorded in the session (a `custom` entry
+`inbox-notice-outcome`), so a reload keeps it; a fork decides the notices it
+inherits itself, with their origin named as another session. What changes
+after the check reaches the model as new messages, in order: a new notice for
+an item of this session, the index line of the next prompt, the session's own
+tool results. An earlier notice is not written again when its item changes:
+a change of a message that was sent already makes the provider write its
+prompt cache again from that message on. In the main sessions of 6 to 8
+December 2026, 14 requests that followed an `inbox` call and 4 that followed
+an arriving notice wrote their whole prompt again; checking every notice on
+every request, the rule until then, is the probable cause (a journal does not
+show what a request sent). The owner chose the single check on 8 December 2026
+(inbox Q534 of project ponygirls).
+
+Fail-closed cases are not decided and not recorded, and read the same in every
+request: a notice in a session without a binding (failed start), of another
+project, without a version, or in a session whose journal holds an outcome
+record that cannot be read gets the unavailable warning. Legacy title-summary
+messages are omitted from provider requests, without rewriting the transcript.
 These edits of a request are made in Pi's `context_with_system` hook, whose
 result Pi sends as it is: a `context` handler that returns another message
 object makes Pi rebuild the prompt and every tool declaration at the front of

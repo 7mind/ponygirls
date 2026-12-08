@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { JournalSource } from "@ponygirls/pi-settings";
-import { DeliveryLedger, deliveryHistory, fullToolVersion, indexMessage, itemVersion, receipt, versionKey, INDEX_TYPE, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, LEGACY_TOOL_NAME, NOTICE_TYPE, TOOL_NAME, type DeliveryHistory, type IndexMessage, type JournalEntry } from "../src/delivery.ts";
+import { DeliveryLedger, deliveryHistory, fullToolVersion, indexMessage, itemVersion, noticeVersion, outcomeRecord, receipt, versionKey, INDEX_TYPE, OUTCOME_TYPE, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, LEGACY_TOOL_NAME, NOTICE_TYPE, TOOL_NAME, type DeliveryHistory, type IndexMessage, type JournalEntry } from "../src/delivery.ts";
 import type { InboxItem, OperatorAction, Question } from "../src/store.ts";
 
 function decision(number: number, patch: Partial<Question>): Question {
@@ -156,7 +156,7 @@ test("the ledger reads the journal once, then only what was appended, and agrees
   const journal = { getSessionId: () => "s", getHeader: () => header, getEntryCount: () => entries.length,
     getEntries: () => { copies++; return entries; } } as unknown as JournalSource;
   const ledger = new DeliveryLedger("p", "s");
-  const plain = (history: DeliveryHistory) => ({ initialized: history.initialized, versions: [...history.versions], full: [...history.full].sort() });
+  const plain = (history: DeliveryHistory) => ({ initialized: history.initialized, versions: [...history.versions], full: [...history.full].sort(), outcomes: [...history.outcomes] });
   const outcome = (read: () => DeliveryHistory) => { try { return plain(read()); } catch (error) { return String(error); } };
   const agree = (step: string) => assert.deepEqual(outcome(() => ledger.read(journal)), outcome(() => deliveryHistory(entries, "p", "s")), step);
   agree("empty journal");
@@ -267,4 +267,67 @@ test("receipts written under the earlier names keep counting", () => {
   const unversioned: JournalEntry = { type: "custom_message", customType: LEGACY_NOTICE_TYPE, details: { project: "p", id: "Q7", revision: 4 } };
   assert.ok(deliveryHistory([unversioned], "p", "s").full.has("Q7:4"), "notices from before receipts carried a version");
   assert.equal(deliveryHistory([{ ...notice, customType: "another-extension" }], "p", "s").full.size, 0);
+});
+
+// Specified by the user (inbox Q534 of project ponygirls): what the first request sent in a notice's place stays for the session.
+const outcomeEntry = (data: unknown): JournalEntry => ({ type: "custom", customType: OUTCOME_TYPE, data });
+
+test("the outcomes of a session's notices are read from its journal, and those of other sessions and projects are not", () => {
+  const entries = [
+    outcomeEntry(outcomeRecord("p", "s", { id: "Q1", revision: 2 }, { kind: "current" })),
+    outcomeEntry(outcomeRecord("p", "s", { id: "Q1", revision: 3, hasActivity: true }, { kind: "superseded", content: "superseded text" })),
+    outcomeEntry(outcomeRecord("p", "s", { id: "OA4", revision: 2 }, { kind: "read" })),
+    outcomeEntry(outcomeRecord("p", "parent", { id: "Q7", revision: 2 }, { kind: "current" })),
+    outcomeEntry(outcomeRecord("other-project", "s", { id: "Q8", revision: 2 }, { kind: "current" })),
+    { type: "custom", customType: "another-extension", data: { kind: "current" } },
+  ];
+  assert.deepEqual([...deliveryHistory(entries, "p", "s").outcomes], [
+    ["Q1:2", { kind: "current" }],
+    ["Q1:3:activity", { kind: "superseded", content: "superseded text" }],
+    ["OA4:2", { kind: "read" }],
+  ]);
+  assert.deepEqual([...deliveryHistory(entries, "p", "parent").outcomes.keys()], ["Q7:2"]);
+  // An outcome is no receipt: it says nothing about what was delivered.
+  assert.equal(deliveryHistory(entries, "p", "s").full.size, 0);
+  // The ledger agrees with the scan, also for what is appended after its first reading.
+  const journaled: JournalEntry[] = entries.slice(0, 2);
+  const header = {};
+  const journal = { getSessionId: () => "s", getHeader: () => header, getEntryCount: () => journaled.length, getEntries: () => journaled } as unknown as JournalSource;
+  const ledger = new DeliveryLedger("p", "s");
+  assert.deepEqual([...ledger.read(journal).outcomes.keys()], ["Q1:2", "Q1:3:activity"]);
+  journaled.push(...entries.slice(2));
+  assert.deepEqual(ledger.read(journal), deliveryHistory(entries, "p", "s"));
+});
+
+test("a notice is decided once: a second record of it changes nothing", () => {
+  const entries = [
+    outcomeEntry(outcomeRecord("p", "s", { id: "Q1", revision: 2 }, { kind: "unverified", content: "first" })),
+    outcomeEntry(outcomeRecord("p", "s", { id: "Q1", revision: 2 }, { kind: "current" })),
+  ];
+  assert.deepEqual([...deliveryHistory(entries, "p", "s").outcomes], [["Q1:2", { kind: "unverified", content: "first" }]]);
+});
+
+test("an outcome record of this session that this version did not write is a fault, like an invalid receipt", () => {
+  const good = outcomeRecord("p", "s", { id: "Q1", revision: 2 }, { kind: "superseded", content: "text" });
+  for (const [what, data] of [
+    ["an unknown kind", { ...good, kind: "withdrawn" }],
+    ["a text that is none", { ...good, content: 7 }],
+    ["a replaced notice without its text", { ...good, content: undefined }],
+    ["a notice left out, with a text", { ...good, kind: "read" }],
+    ["a revision that is none", { ...good, revision: 0 }],
+    ["an id of no item", { ...good, id: "X1" }],
+    ["another version of the record", { ...good, version: 2 }],
+  ] as const) {
+    assert.throws(() => deliveryHistory([outcomeEntry(data)], "p", "s"), /Invalid inbox notice outcome/, what);
+    assert.equal(deliveryHistory([outcomeEntry(data)], "p", "another").outcomes.size, 0, `${what}: not this session's`);
+  }
+});
+
+test("the version a notice is about is read from its details, or it has none", () => {
+  assert.deepEqual(noticeVersion({ id: "Q3", revision: 2, status: "answered", project: "p" }), { id: "Q3", revision: 2 });
+  assert.deepEqual(noticeVersion({ id: "OA12", revision: 5, hasActivity: true }), { id: "OA12", revision: 5, hasActivity: true });
+  for (const details of [null, undefined, "Q3", [], {}, { id: "Q3" }, { id: 3, revision: 2 }, { id: "Q3", revision: "2" }, { id: "Q3", revision: 1.5 },
+    { id: "Q3", revision: 0 }, { id: "q3", revision: 2 }, { id: "Q03", revision: 2 }, { id: "Q3", revision: 2, hasActivity: false }]) {
+    assert.equal(noticeVersion(details), null, JSON.stringify(details));
+  }
 });
