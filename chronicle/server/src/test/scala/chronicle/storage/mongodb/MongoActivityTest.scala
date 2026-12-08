@@ -1,0 +1,280 @@
+package chronicle.storage.mongodb
+
+import chronicle.*
+import chronicle.api.*
+import java.time.{Clock, Instant, ZoneOffset}
+import java.time.temporal.ChronoUnit
+import java.util.UUID
+import ponygirls.mongodb.{ServerSuite, WriteUnit}
+import scala.concurrent.duration.*
+
+/** Sources with their revisions and jobs as an ingest and the units of a job leave them, planted through the writers
+  * of the concerns that keep them: what the cases of MongoActivityTest arrange, and what MongoActivityMeasurement
+  * measures over. */
+private[mongodb] object ActivityPlanting {
+  /** A job of `owner`'s `source` for `revision` under `profile`, queued as fresh work that waits since `since`: as
+    * the head switch of an ingest queues one. */
+  def queued(id: UUID, source: UUID, owner: String, revision: Int, profile: String, since: Instant): StoredJob =
+    StoredJob(id, source, owner, revision, profile, JobState.Queued, 1L, UUID.randomUUID(), 0, None, None, None, 0, None, 0L, 0L, Some(since), Some(false), 0, 0L)
+  /** A source of `owner` with `revisions` revisions, titled by `number`, under the collector of `namespace`, and a job
+    * of `profile` for every revision: the head's queued since `since`, the older ones' ended superseded. Returns the
+    * source and its jobs' ids, the head's last. */
+  def source(unit: WriteUnit, owner: String, number: Int, namespace: String, revisions: Int, profile: String, since: Instant): (UUID, Vector[UUID]) = {
+    val source = UUID.randomUUID()
+    val base = Fixtures.snapshot()
+    def described(revision: Int): IngestRequest = base.copy(source = SourceIdentity(namespace, "native", SourceFormat.Pi, source.toString, None),
+      metadata = base.metadata.copy(title = f"session $number%06d revision $revision"))
+    val jobs = (1 to revisions).toVector.map { revision =>
+      MongoPlanting.revision(unit, source, revision, described(revision), None)
+      val job = queued(UUID.randomUUID(), source, owner, revision, profile, since)
+      JobDocs.put(unit, if (revision == revisions) job else job.superseded.copy(waitingSince = None, bulk = None))
+      job.id
+    }
+    MongoPlanting.source(unit, source, owner, revisions, described(revisions), tombstone = false, None)
+    (source, jobs)
+  }
+  /** `sources` sources of `owner`, each with `revisions` revisions and a job for every one ([[source]]), under seven
+    * collectors, in units of `sourcesAUnit` sources. Returns the jobs' ids. */
+  def plant(storage: MongoStorage, owner: String, profile: String, sources: Int, revisions: Int, sourcesAUnit: Int, since: Instant): Vector[UUID] =
+    (0 until sources).grouped(sourcesAUnit).toVector.flatMap(group => storage.writing(unit =>
+      group.toVector.flatMap(number => source(unit, owner, number, s"collector-${number % 7}/host", revisions, profile, since)._2)))
+}
+
+/** The Activity index on the MongoDB storage ([[MongoActivity]]): what the contracts cannot arrange on this store, over
+  * documents that the suite plants through the writers of the concerns that keep them. A read of more revisions than
+  * one statement names; what the reads cost and that each goes by an index; the bound of time that the statements of
+  * a hint's read travel with; what Activity shows of a job's document and of a source's published revision, and what
+  * it leaves out; a registered profile that this deployment does not execute; the ranks of the claim-order reads in
+  * the store's own order of owners. What every store has of Activity is ActivityContract's and
+  * ActivityClaimOrderContract's, whose MongoDB legs run the cases this storage has the parts for. */
+final class MongoActivityTest extends munit.FunSuite {
+  private val config = Fixtures.config()
+  private val user = UserInfo("a", "a", List(Scope.Read))
+  private val at = Instant.now().truncatedTo(ChronoUnit.SECONDS)
+  private def started(fixture: MongoFixture, of: Config): MongoStorage = {
+    val storage = fixture.storage(of)
+    storage.start(ArchiveDeclaration.of(of, IndexProfileCatalog.current(of)), _ => ())
+    storage
+  }
+  private def started(fixture: MongoFixture): MongoStorage = started(fixture, config)
+  private def activity(storage: MongoStorage): MongoActivity = storage.activity(ActivityClaimOrderView.of(config), Clock.fixed(at, ZoneOffset.UTC))
+  private def jobs(limit: Int, cursor: Option[String]): ActivityJobsQuery = ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, cursor, limit)
+  private def claimed(limit: Int): ActivityClaimOrderJobsQuery = ActivityClaimOrderJobsQuery(jobs(limit, None), None)
+  private val collectors = ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 100)
+  private def code(body: => Any): String = intercept[DomainError](body).code
+  private def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+  private def report(collector: String): CollectorProgressUpdate =
+    CollectorProgressUpdate(collector, 1, UUID.randomUUID(), CollectorPhase.Uploading, at.toString, CollectorCounters(1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 7L), 100L, 90L, Some(10L), None)
+  /** The statements of Activity's reads, as the server names them ([[Statement.named]]): the reads of the viewer's
+    * user, of its target and of its target's profile, each by its id; of the owner's collectors, sources and jobs; of
+    * the revisions' descriptions; and of the queue, which are every target, every user, every unfinished job and the
+    * sources of the other owners' unfinished jobs. */
+  private val Viewer = List("ch_users query", "ch_targets query", "ch_profiles query")
+  private val Owned = List("ch_collectors query", "ch_sources query", "ch_jobs query")
+  private val Described = "ch_revisions query"
+  private val Queue = List("ch_targets query", "ch_users query", "ch_jobs query", "ch_sources query")
+
+  test("a read names at most a thousand revisions a statement and reads the others by further statements of its unit: an owner of 1,100 jobs of 110 sources, a job a revision, is read by one statement of its sources, one of its jobs and two of its revisions, each by an index, and the list with its total holds every job") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val planted = ActivityPlanting.plant(storage, "a", config.profile, 110, 10, 20, at.minusSeconds(60))
+    assert(planted.size > MongoActivity.IdsAStatement && planted.size <= 2 * MongoActivity.IdsAStatement)
+    val index = activity(storage)
+    val log = new StatementLog(fixture)
+    try {
+      var first = Option.empty[ActivityJobsResult]
+      val statements = log.during { first = Some(index.jobs("a", jobs(100, None))) }
+      assertEquals(statements.filterNot(_.further).map(_.named).toList, Viewer ++ Owned ++ List(Described, Described))
+      assert(!statements.exists(_.scanned), statements.toString)
+      def answered(collection: String): Long = statements.filter(_.collection == collection).map(_.answered).sum
+      assertEquals((answered("ch_sources"), answered("ch_jobs"), answered("ch_revisions")), (110L, 1100L, 1100L))
+      assertEquals(first.map(_.total), Some(1100L))
+    } finally log.close()
+    def all(cursor: Option[String], found: List[UUID]): List[UUID] = {
+      val page = index.jobs("a", jobs(100, cursor))
+      val so = found ++ page.jobs.map(_.job.id)
+      if (page.nextCursor.isEmpty) so else all(page.nextCursor, so)
+    }
+    assertEquals(all(None, Nil), planted.map(_.toString).sorted.map(UUID.fromString).toList)
+    val summary = index.summary(user, collectors)
+    assertEquals((summary.archiveHeads, summary.current.total, summary.historical.total, summary.totalCollectors), (110L, 110L, 990L, 7L))
+  }}
+
+  test("what Activity's reads cost: the viewer's user, its target and the target's profile, each by its id, the owner's collectors, its sources and its jobs, and the revisions' descriptions by their keys; a claim-order read adds every target and every user, every unfinished job and the sources of the other owners' such jobs; every statement but the two that read the targets and the users whole goes by an index. The statements of a hint's read travel with the bound of time that the hint gives, the two reads of the viewer by its id with the store's") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    ActivityPlanting.plant(storage, "a", config.profile, 5, 1, 5, at.minusSeconds(60))
+    ActivityPlanting.plant(storage, "b", config.profile, 3, 1, 3, at.minusSeconds(60))
+    assertEquals(storage.collectors.update("a", report("collector-0"), at), CollectorProgressAck(1, true))
+    val index = activity(storage)
+    val log = new StatementLog(fixture)
+    val whole = List("ch_targets query", "ch_users query")
+    try {
+      def cost(what: String, expected: List[String], scans: List[String])(read: => Any): Unit = {
+        val statements = log.during { read; () }
+        val runs = 21
+        val took = (1 to runs).map { _ => val began = System.nanoTime(); read; (System.nanoTime() - began) / 1e6 }.sorted
+        println(f"chronicle-mongodb cost: $what: ${statements.size}: ${statements.mkString("; ")}; median of $runs ${took(runs / 2)}%.1f ms (load $load)")
+        assertEquals(statements.map(_.named).toList, expected, what)
+        assertEquals(statements.filter(_.scanned).map(_.named).toList, scans, what)
+      }
+      val ordinary = Viewer ++ Owned ++ List(Described)
+      cost("ActivityIndex.jobs, a page of an owner's 5 jobs", ordinary, Nil)(assertEquals(index.jobs("a", jobs(50, None)).total, 5L))
+      cost("ActivityIndex.summary, an owner's collectors", ordinary, Nil)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
+      cost("ActivityIndex.claimOrderSummary", ordinary ++ Queue, whole)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
+      cost("ActivityIndex.claimOrderJobs", ordinary ++ Queue, whole)(assertEquals(index.claimOrderJobs("a", claimed(50)).jobs.size, 5))
+      // What the hints of an expression read: no profile is asked, and the read's own statements travel under its bound.
+      val hinted = log.during(assertEquals(index.read("a", at, 5.seconds).jobs.size, 5))
+      assertEquals(hinted.map(_.named).toList, Viewer.take(2) ++ Owned ++ List(Described))
+      val store = ServerSuite.Limits.statement.toMillis
+      assertEquals(hinted.map(_.bound).toList, List(Some(store), Some(store)) ++ List.fill(4)(Some(5000L)))
+      assertEquals(log.during { index.jobs("a", jobs(50, None)); () }.map(_.bound).toList, List.fill(7)(Some(store)), "Activity's own reads have the store's bound of a statement")
+    } finally log.close()
+  }}
+
+  test("what Activity shows of a job is the job's document as the unit that changed the job left it: a queued one; one that runs under its lease; a Running attempt of another indexing epoch than its owner's, listed parked without its lease; a failure's code and stage. The latest time of a job's revision is its messages' where they have one, before its description's end and start. A source's published revision is shown while the owners' indexing is on. A job whose revision the store does not hold and a head without its revision are left out") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val (source, timed, bare) = (UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID())
+    val base = Fixtures.snapshot()
+    val described = base.copy(metadata = base.metadata.copy(title = "shown", startedAt = Some("2026-01-01T00:00:00Z"), endedAt = Some("2026-01-02T00:00:00Z")))
+    val job = ActivityPlanting.queued(UUID.randomUUID(), source, "a", 2, config.profile, at.minusSeconds(60))
+    storage.writing { unit =>
+      MongoPlanting.revision(unit, source, 1, described, None)
+      MongoPlanting.revision(unit, source, 2, described, Some(Instant.parse("2026-01-02T03:04:05.123456789Z")))
+      MongoPlanting.source(unit, source, "a", 2, described, tombstone = false, Some(1))
+      JobDocs.put(unit, job)
+      // A source whose head revision the store does not hold, with a job; and a job of a revision that it does not hold.
+      MongoPlanting.source(unit, bare, "a", 1, described, tombstone = false, None)
+      JobDocs.put(unit, ActivityPlanting.queued(UUID.randomUUID(), bare, "a", 1, config.profile, at))
+      JobDocs.put(unit, ActivityPlanting.queued(UUID.randomUUID(), source, "a", 3, config.profile, at))
+      // A second source, whose revision has no time of a message.
+      MongoPlanting.revision(unit, timed, 1, described, None)
+      MongoPlanting.source(unit, timed, "a", 1, described, tombstone = false, None)
+      JobDocs.put(unit, ActivityPlanting.queued(UUID.randomUUID(), timed, "a", 1, config.profile, at))
+    }
+    val index = activity(storage)
+    def listed: List[ActivityJob] = index.jobs("a", jobs(10, None)).jobs
+    def shown: (JobState, Int, Option[String], Boolean, Option[String], Option[IndexingFailureStage], Int, Option[Int]) = {
+      val row = listed.find(_.job.id == job.id).get
+      assertEquals((row.lastTimestamp, row.session.metadata.title, row.session.revision, row.session.indexedRevision, row.session.view.revision), (Some("2026-01-02T03:04:05.123456789Z"), "shown", 2, Some(1), 2))
+      (row.job.state, row.job.attempts, row.leaseExpiresAt, row.leaseActive, row.job.error, row.job.failureStage, row.job.completedWindows, row.job.totalWindows)
+    }
+    assertEquals(listed.map(_.job.sessionId).toSet, Set(source, timed), "the jobs of the revisions that the store holds, under the heads that it holds")
+    assertEquals(listed.find(_.job.sessionId == timed).map(_.lastTimestamp), Some(Some("2026-01-02T00:00:00Z")), "the end of the description where no message has a time")
+    assertEquals(index.summary(user, collectors).archiveHeads, 2L)
+    val queued = (JobState.Queued, 0, Option.empty[String], false, Option.empty[String], Option.empty[IndexingFailureStage], 0, Option.empty[Int])
+    assertEquals(shown, queued)
+    val lease = at.plusSeconds(300)
+    val running = job.copy(state = JobState.Running, fence = 2L, attempts = 1, until = Some(lease), completed = 2, total = Some(4))
+    storage.writing(JobDocs.put(_, running))
+    assertEquals(shown, (JobState.Running, 1, Option(lease.toString), true, Option.empty[String], Option.empty[IndexingFailureStage], 2, Option(4)))
+    // A Running attempt of another indexing epoch than its owner's is listed parked, as a status page shows it.
+    storage.writing(JobDocs.put(_, running.copy(indexingEpoch = 1L)))
+    assertEquals(shown, queued)
+    storage.writing(JobDocs.put(_, running.copy(state = JobState.Queued, until = None, error = Some("model-timeout"), failureStage = Some(IndexingStage.Embedding), consecutive = 1)))
+    assertEquals(shown, (JobState.Queued, 1, None, false, Option("model-timeout"), Option(IndexingFailureStage.Embedding), 2, Option(4)))
+    // A deployment whose owners' indexing is off shows no published revision, and a Running attempt parked.
+    assert(config.indexingPolicy.defaultEnabled)
+    val off = config.copy(indexingPolicy = config.indexingPolicy.copy(defaultEnabled = false))
+    val closed = fixture.storage(off).activity(ActivityClaimOrderView.of(off), Clock.fixed(at, ZoneOffset.UTC))
+    storage.writing(JobDocs.put(_, running))
+    val row = closed.jobs("a", jobs(10, None)).jobs.find(_.job.id == job.id).get
+    assertEquals((row.session.indexedRevision, row.job.state, row.job.attempts, row.leaseExpiresAt, row.leaseActive), (None, JobState.Queued, 0, None, false))
+  }}
+
+  test("the claim-order reads answer for an owner whose target is a profile that the store has registered and this deployment does not execute: over a storage of a rotated configuration on the same database, which no start of its own prepared, the owner's jobs read ProfileNotRun without a rank and the queue counts them, and the job list and the summary are refused `unavailable`; a target whose profile no start registered is `unavailable` to every read") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val planted = ActivityPlanting.plant(storage, "a", config.profile, 2, 1, 2, at.minusSeconds(60)).toSet
+    val rotated = config.copy(annotation = config.annotation.copy(revision = "synthetic-rotation"))
+    val executed = IndexProfileCatalog.current(rotated)
+    assert(!executed.knownProfiles(config.profile))
+    // Another deployment on the same store: it executes the rotated catalog's profile, not the owners' target.
+    val index = fixture.storage(rotated).activity(ActivityClaimOrderView.of(rotated), Clock.fixed(at, ZoneOffset.UTC))
+    val listed = index.claimOrderJobs("a", claimed(50))
+    assertEquals(listed.page.jobs.map(_.job.id).toSet, planted)
+    assertEquals(listed.jobs.map(job => (job.waiting, job.ahead)), List.fill(2)((Option[ActivityJobWaiting](ActivityJobWaiting.ProfileNotRun()), Option.empty[Long])))
+    val queue = index.claimOrderSummary(user).queue
+    assertEquals((queue.fresh.queued, queue.fresh.claimable, queue.awaitingLarge), (2L, 0L, 0L))
+    assertEquals(code(index.jobs("a", jobs(50, None))), "unavailable", "the job list of a deployment that does not execute the owner's target")
+    assertEquals(code(index.summary(user, collectors)), "unavailable")
+    assertEquals(index.read("a", at, 5.seconds).jobs.map(_.job.id).toSet, planted, "what the hints read asks no profile")
+    // The deployment whose start registered the profile reads all four.
+    val own = activity(storage)
+    assertEquals((own.jobs("a", jobs(50, None)).total, own.summary(user, collectors).current.total, own.claimOrderSummary(user).queue.fresh.claimable), (2L, 2L, 2L))
+    // A target whose profile no start registered: unavailable to every read, of either deployment.
+    storage.writing(Targets.put(_, "b", OwnerTarget("a-profile-no-start-registered", 1L)))
+    val other = UserInfo("b", "b", List(Scope.Read))
+    List(own, index).foreach { of =>
+      List[() => Any](() => of.claimOrderSummary(other), () => of.claimOrderJobs("b", claimed(50)), () => of.jobs("b", jobs(50, None)), () => of.summary(other, collectors))
+        .foreach(read => assertEquals(code(read()), "unavailable"))
+    }
+    // An owner that is disabled, and one that the store does not know, is unauthorized to every read.
+    storage.writing(Users.enable(_, "c", false))
+    List("c", "nobody").foreach { owner =>
+      val unknown = UserInfo(owner, owner, List(Scope.Read))
+      List[() => Any](() => own.claimOrderSummary(unknown), () => own.claimOrderJobs(owner, claimed(50)), () => own.jobs(owner, jobs(50, None)), () => own.summary(unknown, collectors),
+        () => own.read(owner, at, 5.seconds)).foreach(read => assertEquals(code(read()), "unauthorized", owner))
+    }
+  }}
+
+  test("the ranks of the claim-order reads are counted in the store's own order of owners, the bytes of their ids, in which its claim asks them: of two owners whose ids order one way by UTF-16 code units and the other way by UTF-8 bytes, under today's order with one lane, the candidates of all owners rank owner by owner in the order of the bytes and within an owner by their sources' ids; an owner's `largeAhead` is the rank of its sized job; the job of a removed source is no candidate and takes no rank") { MongoFixture { fixture =>
+    // U+1F600 is two UTF-16 units of which the first is D83D, below U+FF21's one unit; its UTF-8 bytes begin F0, above U+FF21's EF.
+    val (astral, wide) = ("\uD83D\uDE00 owner", "\uFF21 owner")
+    assert(astral < wide && JobDocs.textOrder.lt(wide, astral), "the two ids order differently by UTF-16 code units and by UTF-8 bytes")
+    val declaring = config.copy(users = config.users ++ List(astral -> "astral", wide -> "wide").map((id, login) => config.users.head.copy(id = id, login = login)))
+    val storage = started(fixture, declaring)
+    val since = at.minusSeconds(60)
+    val planted = List("b" -> 1, astral -> 3, wide -> 3).flatMap((owner, count) => storage.writing(unit =>
+      (0 until count).toList.map(number => owner -> ActivityPlanting.source(unit, owner, number, "collector/host", 1, config.profile, since))))
+    // One job of each of the two owners is sized: it awaits the large-job permit, which every claim of a single lane has.
+    val sized = List(astral, wide).map(owner => owner -> planted.filter(_._1 == owner).last._2._2.last).toMap
+    storage.writing(unit => sized.values.foreach(job => JobDocs.put(unit, JobDocs.get(unit, job).get.copy(total = Some(150)))))
+    // A removed source of the first owner in the order, with a queued job: no candidate.
+    storage.writing { unit =>
+      val removed = UUID.randomUUID()
+      val described = Fixtures.snapshot()
+      MongoPlanting.revision(unit, removed, 1, described, None)
+      MongoPlanting.source(unit, removed, "b", 1, described, tombstone = true, None)
+      JobDocs.put(unit, ActivityPlanting.queued(UUID.randomUUID(), removed, "b", 1, config.profile, since))
+    }
+    val index = storage.activity(ActivityClaimOrderView(ClaimOrderMode.SourceId, 1), Clock.fixed(at, ZoneOffset.UTC))
+    val advertised = List("b", astral, wide).flatMap(owner => index.claimOrderJobs(owner, claimed(50)).jobs.flatMap(job => job.ahead.map(job.jobId -> _))).sortBy(_._2)
+    assertEquals(advertised.map(_._2), (0L until 7L).toList, "every candidate has a rank, 0 to 6 without gaps across the owners")
+    val heads = planted.map((owner, source) => source._2.last -> (owner, source._1)).toMap
+    assertEquals(advertised.map(rank => heads(rank._1)._1), List("b") ++ List.fill(3)(wide) ++ List.fill(3)(astral), "the owners in the order of the bytes of their ids")
+    List(astral, wide).foreach { owner =>
+      val sources = advertised.map(rank => heads(rank._1)).filter(_._1 == owner).map(_._2)
+      assertEquals(sources, sources.sorted(using ClaimRule.sourceOrder), s"the sources of $owner in the order of their ids")
+    }
+    val large = sized.map((owner, _) => owner -> index.claimOrderSummary(UserInfo(owner, owner, List(Scope.Read))).queue.largeAhead)
+    assertEquals(large, sized.map((owner, job) => owner -> advertised.find(_._1 == job).map(_._2)), "an owner's largeAhead is the rank of its sized job")
+  }}
+}
+
+/** An Activity page over an owner of many jobs, measured: run by hand on a server of its own,
+  * `chronicleServer/Test/runMain chronicle.storage.mongodb.MongoActivityMeasurement 1000 10000 100000` under
+  * `nix/tests/with-owned-mongodb.py`. For each number of jobs (ten revisions a source, a job a revision): a database
+  * of its own, the documents planted ([[ActivityPlanting]]), then each read once, with its statements, the documents
+  * the server answered, the time and the host's load. No case of a lane: it holds nothing and takes minutes. */
+object MongoActivityMeasurement {
+  def main(arguments: Array[String]): Unit = arguments.toList.map(_.toInt).foreach(size => MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val storage = fixture.storage(config)
+    storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
+    val planting = System.nanoTime()
+    ActivityPlanting.plant(storage, "a", config.profile, size / 10, 10, 100, Instant.now().minusSeconds(60))
+    println(s"chronicle-mongodb activity: $size jobs of ${size / 10} sources planted in ${(System.nanoTime() - planting) / 1000000} ms; load $load")
+    val index = storage.activity(ActivityClaimOrderView.of(config), Clock.systemUTC())
+    val user = UserInfo("a", "a", List(Scope.Read))
+    val log = new StatementLog(fixture)
+    try {
+      def measured(what: String)(read: => Any): Unit = {
+        val statements = log.during { read; () }
+        val started = System.nanoTime(); read; val millis = (System.nanoTime() - started) / 1000000
+        println(s"chronicle-mongodb activity: $size jobs: $what: ${statements.count(!_.further)} statements, ${statements.map(_.answered).sum} documents answered, $millis ms; load $load")
+      }
+      measured("a page of the job list")(index.jobs("a", ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 50)))
+      measured("the summary")(index.summary(user, ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 100)))
+      measured("claimOrderSummary")(index.claimOrderSummary(user))
+    } finally log.close()
+  })
+}

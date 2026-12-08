@@ -1463,6 +1463,77 @@ new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
   document holds. `StatementLog` (`MongoStatements.scala`) reads the statements of a unit, each with its plan, from
   the profiler of the case's database.
 
+**Activity** (unit C7 of the build; `MongoActivity.scala`). `ActivityIndex` is built (`MongoActivity`, which
+`MongoStorage.activity(order, clock)` gives), as far as the storage on ClickHouse has it.
+
+- Activity keeps no document of its own. A read is one unit that only reads, of one state, over documents that the
+  units of what it shows write already: an owner's collectors (`ch_collectors`), its sources that were not removed
+  (`ch_sources`, by the index of an owner's source keys), every job of those sources (`ch_jobs`, by the index of an
+  owner's jobs) and the description of every revision that such a job or a head is of (`ch_revisions`, by their
+  keys, a thousand a statement, each answering its envelope and its latest time and nothing else of the revision).
+  The claim-order reads also read, in the same unit, every target and every user, every job that is Queued or
+  Running (by the index that a claim reads) and the sources of the other owners' such jobs, by their ids. So
+  Activity adds nothing to an ingest's or a claim's unit.
+- **Evaluated in the process**, as on ClickHouse: the expression's predicates, the sorts with their keyset cursors,
+  the collectors' union and counts and the claim-order view's reasons and ranks are `ActivityEvaluation`'s and
+  `MemoryActivityQueue`'s, over all of an owner's documents, which are read for every page.
+- The viewer is an enabled user with a target whose profile the store has registered (`ch_profiles`, read in the
+  read's unit). Whether this deployment executes that profile is asked of its catalog by the job list and the
+  summary, which are `unavailable` otherwise, and not by the claim-order reads, which show such an owner's jobs as
+  `ProfileNotRun` without a rank, as the other stores do. A read is judged at the instant of the clock it is given
+  and never asks the store's clock. The ranks of today's order are counted owner by owner in the store's own order
+  of owners' ids, the bytes of their ids (`JobDocs.textOrder`). A source that was removed is not shown, nor are its
+  jobs; a job or a head whose revision the store does not hold is left out, as on the other stores.
+- What the hints of an expression read of the job list and of the collectors is `MongoActivity.read(owner, now,
+  within)`: of an enabled owner whatever its target, each of the read's own statements under `within`; the two
+  reads of the viewer by its id have the store's bound of a statement.
+- Other than on ClickHouse: a job row shows the revision that its source has published
+  (`SessionInfo.indexedRevision`) while the owners' indexing is on, from the source's document and at no statement,
+  as PostgreSQL shows it (the storage on ClickHouse leaves it out); an owner's rows are found by indexes of the
+  jobs' and the sources' collections, where that storage keeps rows of their own for it; a statement's answer has
+  no bound of bytes here, so nothing is paged by key.
+- **What does not hold, as on ClickHouse.** Every read reads all of its owner's documents and keeps them until it
+  answers: what a read holds has no bound. What it evaluates after its unit has no bound of time: the claim-order
+  view looks through the whole queue for each of the viewer's jobs. A hint of a field of the job list or of the
+  collectors reads the same documents at every keystroke. A read's unit lasts at most the store's bound of a unit
+  (45 s in production), beyond which the read fails `DeadlineExceeded`. Statements that filter, sort and page on
+  the server, with a bound of what one read may hold, are not built, and would have to be before a configuration
+  could select this store.
+- What it costs (`MongoActivityTest`, by the server's profiler; medians of 21 on the suites' owned server, one run,
+  load 32): a page of the job list and the summary of an owner of 5 jobs, 7 statements (the viewer's user, its
+  target and the target's profile, each by its id; the owner's collectors, its sources and its jobs; the revisions'
+  descriptions), 5.2 and 4.7 ms; `claimOrderSummary` and `claimOrderJobs`, 11 statements (those, and every target,
+  every user, every unfinished job and the other owners' sources), 5.6 and 7.0 ms. Every statement goes by an index
+  but the two that read the targets and the users whole. By the jobs of the owner (`MongoActivityMeasurement`, run
+  by hand on an owned server: an owner whose sources have ten revisions each and a job for every one; one run each,
+  with the host's 1-minute load; the page's and the claim-order read's times of the storage on ClickHouse beside
+  them):
+
+  | Jobs of the owner | Statements | Documents answered | A page of the job list | The summary | `claimOrderSummary` | Load | On ClickHouse |
+  |---|---|---|---|---|---|---|---|
+  | 1,000 | 7 | 2,103 | 54 ms | 43 ms | 62 ms | 42 | 0.35 s, 0.40 s |
+  | 10,000 | 16 | 21,003 | 0.18 s | 0.18 s | 0.43 s | 41 | 2.4 s, 2.8 s |
+  | 100,000 | 106 | 210,003 | 1.8 s | 3.3 s | 50 s | 32 to 41 | 38 s, 97 s |
+
+  At 100,000 jobs the read's unit, which is its statements and the decoding of their documents, is within the
+  page's 1.8 s (2.7 s in another run); the 50 s of `claimOrderSummary` are the claim-order view's own work after
+  the unit, which grows faster than the rows.
+- Tests. The legs `ActivityMongoTest` (the contract's 20 cases, which name no part: an index over a seed that
+  `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (18 cases: 1 names no part, 13 name Content and
+  Jobs and are cases of this leg once `MongoAdapter.parts` holds both, 4 name Accounts as well), declared in
+  `MongoActivityLegs.scala`. `MongoPlanting` (`MongoActivityHooks.scala`) plants a revision, a source, a job and a
+  report, each through the writer of the concern that keeps it. `MongoActivityTest`, over planted documents: a
+  read of more revisions than one statement names; what the reads cost, that each statement goes by an index, and
+  the bound of time that the statements of a hint's read travel with; what Activity shows of a job's document (a
+  queued job, one under its lease, a Running attempt of another indexing epoch listed parked, a failure's code and
+  stage), the latest time of a revision, a source's published revision and that it is not shown where the owners'
+  indexing is off, and what is left out; a registered profile that this deployment does not execute, an
+  unregistered one, a disabled and an unknown owner; the ranks of the claim-order reads in the store's own order of
+  owners, for two owners whose ids order one way by UTF-16 units and the other way by UTF-8 bytes. Not held by a
+  case of this store: a read's one state while a write lands between its statements (the runtime has no seam
+  between the statements of a unit; the sentence is the runtime's, which `MongoStoreSuite` holds), and the ranks
+  against successive real claims, which `ActivityClaimOrderContract` holds once the adapter has Content and Jobs.
+
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-mongodb.sh` (the part `mongodb` of
 `scripts/test.sh`; the check `chronicle-mongodb-jvm`, a member of `verify-chronicle`) runs the suites whose names hold
 `Mongo` (sbt configuration `MongoSuites`) against MongoDB servers it owns (`nix/tests/with-owned-mongodb.py`: one
