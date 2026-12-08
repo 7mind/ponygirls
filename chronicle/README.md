@@ -1830,8 +1830,10 @@ spans of a publication, which no member of a port reads.
 - Tests: `MongoRunsTest` (5 cases, no server: a version's runs over generated lineages against a model that keeps
   every version's rows whole, the superseded ranges, a page cut into runs), `MongoPublicationDocsTest` (14: the
   documents and their types, the reads of a generation across runs, `projection` for a page that is not whole,
-  `stored-row`), `MongoPublicationCostsTest` (3: above) and `MongoPublicationTest` (25): a root in parts, read
-  whole; a part that the store refuses, in each phase, and the repeat; a part cut by small bounds of a unit, a
+  `stored-row`), `MongoPublicationCostsTest` (4: above, and that a unit of a version's pieces reads of its parent
+  the pieces at the ordinals it writes and no other, however far apart they lie) and `MongoPublicationTest` (26):
+  a stored cut that cannot be read, which is `stored-row` to the publication that asks for its parent; a root in
+  parts, read whole; a part that the store refuses, in each phase, and the repeat; a part cut by small bounds, a
   repeat after one of its units, and a piece that no unit admits; the worker's publications of a session that
   grows, under the default horizon and under one of two windows, each read as a root of the same revision; a
   version over a version; a root that replaces a lineage, its retirement ended between two units and completed by

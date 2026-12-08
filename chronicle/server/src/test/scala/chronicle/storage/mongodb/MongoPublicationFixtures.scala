@@ -12,9 +12,10 @@ import scala.collection.mutable
   * [[Outline.Spans]] spans: all but the last are final when it opens, the last when it closes, which is in the
   * window of the next passage's first piece or at the finishing step. A piece carries its passage's final summary
   * and tags (the default metadata horizon) and, with `own`, that many tags of its own beside them, which name its
-  * passage's label. Everything that a reader is shown of the generation follows from these, up to the ids of the
-  * pieces, which name the runs that wrote them. */
-private[mongodb] final case class Outline(session: UUID, pieces: Int, perPassage: Int, perWindow: Int, labels: Vector[String], windows: Int, own: Int = 0) {
+  * passage's label; a piece at an ordinal of `marked` carries one tag more, as a piece does whose metadata another
+  * window reaches than its neighbours'. Everything that a reader is shown of the generation follows from these, up
+  * to the ids of the pieces, which name the runs that wrote them. */
+private[mongodb] final case class Outline(session: UUID, pieces: Int, perPassage: Int, perWindow: Int, labels: Vector[String], windows: Int, own: Int = 0, marked: Set[Int] = Set.empty) {
   val passages: Int = Outline.count(pieces, perPassage)
   require(labels.size == passages, s"$passages passages have ${labels.size} labels")
   require(windows >= math.max(1, Outline.count(pieces, perWindow)), "a revision has a window for its pieces, and at least one")
@@ -28,7 +29,7 @@ private[mongodb] final case class Outline(session: UUID, pieces: Int, perPassage
   def tags(passage: Int): List[String] = List(labels(passage), s"p$passage", "every")
   def finalOf(passage: Int): ProblemRows.Final = ProblemRows.Final(summary(passage), tags(passage))
   /** The tags that the piece at `ordinal` carries: its passage's and its own. */
-  def pieceTags(ordinal: Int): List[String] = tags(ordinal / perPassage) ++ (0 until own).map(index => s"${labels(ordinal / perPassage)}-$ordinal-$index")
+  def pieceTags(ordinal: Int): List[String] = tags(ordinal / perPassage) ++ (0 until own).map(index => s"${labels(ordinal / perPassage)}-$ordinal-$index") ++ Option.when(marked(ordinal))("marked")
   /** The summary and the tags that the piece at `ordinal` carries. */
   def carriedBy(ordinal: Int): ProblemRows.Final = ProblemRows.Final(summary(ordinal / perPassage), pieceTags(ordinal))
   /** The passage as it stands once it holds `held` pieces. */

@@ -339,7 +339,7 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     assertEquals(storage.reading(unit => (Generations.finals(unit, next.id, 0, 500), Generations.finals(unit, next.id, 4, 500))), (Vector.empty, Vector.empty))
   }}
 
-  test("a publication reads of its parent, through the parent's runs, the chunks of pieces at given ordinals, the pieces of a range with their passages, their sources and their vectors, and the tags of the pieces of a range; a vector is read back as it was written, in single precision") { MongoFixture { fixture =>
+  test("a publication reads of its parent, through the parent's runs, the chunks of pieces at given ordinals, the pieces of a range with their passages, their sources and their vectors, and the tags of the pieces of a range and of the pieces at given ordinals; a vector is read back as it was written, in single precision") { MongoFixture { fixture =>
     val storage = started(fixture)
     val source = UUID.randomUUID()
     val root = generation(source).copy(pieces = 6)
@@ -359,6 +359,9 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     assertEquals(storage.reading(Generations.carried(_, second, Vector.empty)), Map.empty)
     assertEquals(storage.reading(Generations.tags(_, second, 3L, 6L)), Map(3L -> List("r", "r3"), 4L -> List("n"), 5L -> List("n")))
     assertEquals(storage.reading(Generations.tags(_, first, 4L, 100L)), Map(4L -> List("r", "r4"), 5L -> List("r", "r5")))
+    assertEquals(storage.reading(Generations.tagsAt(_, second, Vector(5L, 0L, 3L, 5L, 11L))), Map(5L -> List("n"), 0L -> List("r", "r0"), 3L -> List("r", "r3")))
+    assertEquals(storage.reading(Generations.tagsAt(_, first, Vector(4L, 6L, 100L))), Map(4L -> List("r", "r4")), "no further than the parent's pieces")
+    assertEquals(storage.reading(Generations.tagsAt(_, second, Vector.empty)), Map.empty)
     // A piece of the parent that has lost its vector cannot be read as a member.
     storage.writing(_.in(SearchDocs.vectors.name).delete(PieceDocs.key(next.id, 5)))
     assertEquals(refused(storage.reading(Generations.members(_, second, 4L, 6L))), ("projection", "publication projection missing"))

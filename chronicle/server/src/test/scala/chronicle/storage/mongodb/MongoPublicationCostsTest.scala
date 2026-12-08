@@ -140,6 +140,36 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
     } finally log.close()
   }}
 
+  test("a unit of a version's pieces reads of its parent the pieces at the ordinals that it writes and no other, however far apart they lie: a version of a parent of 201 pieces in one open passage, a piece a step, that writes the parent's first piece again and two pieces from its parent's cut on, reads in the unit that records the three the two pieces of its parent that they take the place of") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val log = new StatementLog(fixture)
+    try {
+      val made = source(storage)
+      val first = claimed(storage)
+      val root = Outline.root(made.session, pieces = 201, perPassage = 1000, perWindow = 1, "root")
+      assert(storage.publishProblems(first, rootRows(first, root)))
+      val lineage = viewOf(storage, made.session).generationId.get
+      appended(storage, made, 5)
+      val next = claimed(storage)
+      // The version's first piece carries a tag more than the parent's, as a piece does whose metadata horizon
+      // reaches the redone step; the pieces between it and the cut carry what they carried.
+      val grown = root.continued(pieces = 202, label = "root", relabel = false).copy(marked = Set(0))
+      val written = versionRows(storage, next, grown, root)
+      val sent = log.during(assert(storage.publishProblems(next, written)))
+      assertEquals((written.carried.size, written.rewritten.toList), (200, List((0L, 1L))), "one window before the cut is written again")
+      // The unit of the part: the last read of pieces before its insert is the read of the parent's, with the
+      // further batches of its answer, if it has any. It examines the two documents that it answers; a scan of the
+      // keys' index for two keys that are apart examines the key after the first once more.
+      val inserts = sent.indexWhere(_.named == insert(pieces))
+      val parent = sent.take(inserts).drop(sent.take(inserts).lastIndexWhere(_.named == read(pieces))).filter(_.collection == pieces)
+      println(s"chronicle-mongodb cost: a unit of pieces 0, 200 and 201 of a version, its read of the parent's pieces: ${parent.mkString("; ")}")
+      assertEquals((sent.count(_.named == insert(pieces)), parent.map(_.named).toList, parent.map(_.documents).sum, parent.map(_.answered).sum), (1, List(read(pieces)), 2L, 2L),
+        s"the pieces of the parent at the ordinals 0 and 200: ${parent.mkString("; ")}")
+      assert(parent.map(_.keys).sum <= 3L && !parent.exists(_.scanned), parent.mkString("; "))
+      assertEquals((read(storage, made.session, viewOf(storage, made.session)), tagCounts(storage, lineage)), (grown.content, grown.tagCounts))
+    } finally log.close()
+  }}
+
   test("the switch's unit at the bound of the tags that one switch changes, measured: a root whose pieces carry 12 000 tags inserts their counts and removes its 12 000 staged changes, 24 005 documents with its own five; a version that takes 6 000 tags from its lineage's counts and adds 6 000 removes and inserts as many counts and removes its 12 000 staged changes, 24 006 documents with what it leaves; each is one unit under the bounds of every unit, 25 000 documents; a root of one tag more is refused before its switch writes, as often as it is made") { MongoFixture { fixture =>
     val seam = new CaseSeam
     val storage = started(fixture, seam = seam)

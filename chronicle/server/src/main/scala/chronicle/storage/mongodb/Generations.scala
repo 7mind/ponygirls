@@ -204,8 +204,13 @@ private[mongodb] object Generations {
     val vectors = ordinals(unit, SearchDocs.vectors, PieceDocs.key, parts, SearchDocs.vectorFields, None).map((ordinal, stored) => ordinal -> SearchDocs.vector(stored)).toMap
     ordinals(unit, PieceDocs.collection, PieceDocs.key, parts, PieceDocs.pieceFields, None).map((ordinal, stored) => PieceDocs.piece(stored, ordinal).copy(vector = vectors.getOrElse(ordinal, missing)))
   }
-  /** The tags of the pieces at the ordinals from `from` to below `until` of what `parent` holds, each that it holds:
-    * what the pieces that a version puts in their place take from its lineage's counts. */
+  /** The tags of the pieces at `ordinals` of what `parent` holds, each that it holds: what the pieces that a version
+    * puts in their place take from its lineage's counts. By the keys of those pieces and of no other, wherever the
+    * ordinals lie, [[IdsAsked]] keys a statement: the read is as large as what it is asked for. */
+  def tagsAt(unit: ReadUnit, parent: StoredGeneration, ordinals: Vector[Long]): Map[Long, List[String]] =
+    carried(unit, parent, ordinals.filter(ordinal => ordinal >= 0L && ordinal < parent.pieces.toLong)).view.mapValues(_.tags).toMap
+  /** The tags of the pieces at every ordinal from `from` to below `until` of what `parent` holds, each that it
+    * holds: of a range that is wanted whole, one statement by the ranges of keys of its runs. */
   def tags(unit: ReadUnit, parent: StoredGeneration, from: Long, until: Long): Map[Long, List[String]] =
     ordinals(unit, PieceDocs.collection, PieceDocs.key, Runs.ordinals(parent.holds.piece, from, math.min(until, parent.pieces.toLong)), PieceDocs.chunkFields, None)
       .map((ordinal, stored) => ordinal.toLong -> PieceDocs.chunk(stored).tags).toMap
