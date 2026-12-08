@@ -341,7 +341,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       // admitted relation.
       for(filter <- List(none,none.copy(project=Some("main"),tags=List("wordtag"))); (text,mode) <- List(semantic -> SearchMode.Semantic,wordless -> SearchMode.Hybrid)) {
         def leg(statement: SearchStatement,after: Int): (String,List[Sql.Param]) = { val end=statement.sql.indexOf(",candidates AS("); assert(end>0,statement.sql); (statement.sql.substring(0,end),statement.args.dropRight(after)) }
-        val today=s.search.statement("a",SearchQuery("",mode,filter,10,0),Some(east),Some(form),LegPass.Exact,Some(literal(everything)))
+        val today=SearchBefore.statement(s.postgres,s.config,"a",SearchQuery("",mode,filter,10,0),east,form,LegPass.Exact,Some(literal(everything)))
         val built=module.candidates(admission(s,"a",filter,Some(everything)),text,form,VectorWay.Scope)
         assertEquals(leg(built,1),leg(today,3),s"$filter, $mode")
         assert(leg(built,1)._1.startsWith("WITH ann AS MATERIALIZED(SELECT "),built.sql)
@@ -447,7 +447,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals((walked.size,walked.toSet.subsetOf(expected.toSet)),(math.min(window,expected.size),true),s"$label, the index")
         assertEquals(counted(s,module.count(built,form)),math.min(cap,expected.size.toLong),label)
         // Today's exact statement, beside it.
-        if(scope.isEmpty) assertEquals(scored(s,s.search.statement("a",SearchQuery("",SearchMode.Semantic,filter,10,0),Some(east),Some(form),LegPass.Exact,None)),expected.take(window),s"$label, today's exact pass")
+        if(scope.isEmpty) assertEquals(scored(s,SearchBefore.statement(s.postgres,s.config,"a",SearchQuery("",SearchMode.Semantic,filter,10,0),east,form,LegPass.Exact,None)),expected.take(window),s"$label, today's exact pass")
       }
       compared("no filter",none,None,truth)
       val rare=oracle(s,"a",project("rare"))
