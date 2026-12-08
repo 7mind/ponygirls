@@ -17,9 +17,10 @@ import scala.concurrent.duration.Deadline
   *
   * The concern is built in two parts, each in files of its own: the queue, its claims, the operations of a claimed
   * job and the records of a failure here (unit C3a), and the annotation ledger with the accepted work in
-  * [[CheckpointPorts]] (unit C3b). The rest of the storage names four things of the concern: this trait,
-  * [[startJobs]] with [[JobStart]], [[JobPorts.collections]] and [[JobLimits]]. */
-private[mongodb] trait JobPorts extends JobClaims with SessionArchive with ArchiveLifecycle with StorageUnits with CheckpointPorts {
+  * [[CheckpointPorts]] (unit C3b). Both judge a claim by its authority ([[Authority]], [[ClaimUnits]]). The rest of
+  * the storage names four things of the concern: this trait, [[startJobs]] with [[JobStart]],
+  * [[JobPorts.collections]] and [[JobLimits]]. */
+private[mongodb] trait JobPorts extends JobClaims with SessionArchive with ArchiveLifecycle with StorageUnits with ClaimUnits with CheckpointPorts {
   private def later(what: String): Nothing = throw new NotBuilt(what, Some("C3a"))
 
   /** The jobs' step of a start's first phase, inside the phase's unit (`ArchiveLifecycle`, ''The first phase''): the
