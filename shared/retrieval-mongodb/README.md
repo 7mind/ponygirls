@@ -205,16 +205,19 @@ is the contract, the equal of the ClickHouse index's `PreferenceRows`.
   null, which is before the account's own; `epoch`, a 64-bit integer, 0 or more, that grows at each change of what
   the account effectively allows and never falls. That is the account library's
   `IndexingPreference(choice, overrideChoice, epoch)`, field for field. A missing document, and one whose `choice`
-  and `override` are both null, leaves the choice to the service's default; a missing document's epoch is 0. A
-  document of another shape fails the call that reads it `stored-row`.
+  and `override` are both null, leaves the choice to the service's default; a missing document's epoch is 0.
+- **A document that is not as stated** (a choice or an override that is neither a boolean nor null, an epoch that is
+  no 64-bit integer or is below 0, a field that is missing) fails the call that reads it `stored-row`: a call about
+  one source where the document is an owner's, a statement over many sources whoever's it is. It is never read as a
+  default, and it neither hides a source nor shows one.
 - The fence of a claim is the sum of its source's owners' epochs: a change of a preference, even back, ends the
   claims taken before it.
 - The preferences are read in the unit that asks, at each call, and nothing of them is kept: one committed before the
   unit's state decides, one committed later does not, and what the unit itself wrote before the call is read with it.
   A call about one source reads its owners' documents by their `_id`s. A statement over many sources (a query, the
-  state of the index, a claim) is preceded by one read of the accounts whose documents decide against the default,
-  by the range of `_id`s that begin with `prefix`, which it then carries as a list: its cost grows with the accounts
-  that chose against the default (not measured with many).
+  state of the index, a claim) is preceded by one read of every preference document, by the range of `_id`s that
+  begin with `prefix`; it then carries the accounts that decide against the default as a list. Its cost grows with
+  the accounts that have a document (not measured with many).
 
 A preference changes nothing that is stored. A head projected while an owner refuses is parked: its chunks are
 written as any head's, `indexed` stays the head before it, and once every owner allows it is found by its words as it

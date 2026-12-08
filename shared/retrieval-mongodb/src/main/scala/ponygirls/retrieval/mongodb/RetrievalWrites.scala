@@ -136,23 +136,33 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
       make(asked.map(change(_, allows)))
     }
 
+  /** The publication without owners is read, then the caller is asked for the owners of its version, then the
+    * source is read again and the write is made from that: the callback may use this view, or the unit, and what it
+    * left is what is written over. A source that the callback purged stays purged and a head that it projected stays
+    * the head; where the publication it was asked about is no longer the source's, or has owners now, nothing is
+    * written. */
   def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = if (controls) {
     sourceId(id)
     val key = keyOf(id)
     for {
-      held <- source(key)
-      published <- held.pub if published.owners.isEmpty
+      found <- source(key)
+      asked <- found.pub if asked.owners.isEmpty
     } {
-      val owners = ownersForVersion(published.version)
+      val owners = ownersForVersion(asked.version)
       owners.foreach(encodable)
       val keys = ownerKeys(owners)
-      if (keys.nonEmpty) make(Vector(left(key, held, held.copy(pub = Some(published.copy(owners = keys))))))
-      else index.profile.foreach { configured =>
-        // No replacement is outstanding when the job of the head is complete: the head is what was published. The
-        // replaced job's vectors stay while the publication names them.
-        if (held.target == configured.id && held.owners.nonEmpty && held.job.exists(done => done.epoch == held.epoch && done.state == JobState.Complete)) {
-          val epoch = held.epoch + 1
-          make(Vector(left(key, held, held.copy(epoch = epoch, job = Some(JobDoc.queued(newId(), newId(), epoch, configured.id, held.head.fold(0)(_.count)))))))
+      for {
+        held <- source(key)
+        published <- held.pub if published.id == asked.id && published.owners.isEmpty
+      } {
+        if (keys.nonEmpty) make(Vector(left(key, held, held.copy(pub = Some(published.copy(owners = keys))))))
+        else index.profile.foreach { configured =>
+          // No replacement is outstanding when the job of the head is complete: the head is what was published. The
+          // replaced job's vectors stay while the publication names them.
+          if (held.target == configured.id && held.owners.nonEmpty && held.job.exists(done => done.epoch == held.epoch && done.state == JobState.Complete)) {
+            val epoch = held.epoch + 1
+            make(Vector(left(key, held, held.copy(epoch = epoch, job = Some(JobDoc.queued(newId(), newId(), epoch, configured.id, held.head.fold(0)(_.count)))))))
+          }
         }
       }
     }

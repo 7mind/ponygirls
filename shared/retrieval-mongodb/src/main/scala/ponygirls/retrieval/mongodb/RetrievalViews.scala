@@ -15,7 +15,14 @@ private[mongodb] final case class Preference(choice: Option[Boolean], overrule: 
 private[mongodb] object Preference {
   /** An account without a document. */
   val inherited: Preference = Preference(None, None, 0L)
-  def of(stored: Stored): Preference = Preference(Fields.flag(stored, "choice"), Fields.flag(stored, "override"), stored.long("epoch"))
+  /** The preference a document holds, `stored-row` for a document that is not what [[PreferenceDocuments]] states: a
+    * choice or an override that is neither a boolean nor null, an epoch that is no 64-bit integer or is below 0, a
+    * field that is missing. Every read of a preference document is this one. */
+  def of(stored: Stored): Preference = {
+    val epoch = stored.long("epoch")
+    if (epoch < 0) throw MongoFailure.stored(stored.collection, "epoch")
+    Preference(Fields.flag(stored, "choice"), Fields.flag(stored, "override"), epoch)
+  }
 }
 
 /** A projection as `put` finds it once it passed `put`'s checks and before anything is written: the key of the
@@ -91,16 +98,16 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
       val found = preferences(documents, sets.iterator.flatten.toVector)
       set => set.nonEmpty && set.forall(owner => found.getOrElse(owner, Preference.inherited).allows(documents.defaultEnabled))
   }
-  /** Which accounts decide against the service's default, for a statement over many sources: one read of the
-    * preference documents that do, by the range of their keys. */
+  /** Which accounts decide against the service's default, for a statement over many sources: one read of every
+    * preference document, by the range of their keys, each read as a call about one source reads it
+    * ([[Preference.of]]). So a document that is not what [[PreferenceDocuments]] states fails the statement
+    * `stored-row`, whoever's it is: none is passed over, and none decides by a value it does not hold. */
   protected def allowance(): Allowance = index.preferences match {
     case None => Allowance.Everyone
     case Some(documents) =>
-      def decided(setting: Boolean): BsonDocument = Doc("$or" -> Doc.array(List(Doc("override" -> Doc.flag(setting)),
-        queries.all(List(Doc("override" -> org.bson.BsonNull.VALUE), Doc("choice" -> Doc.flag(setting)))))))
       val range = Doc("_id" -> Doc("$gte" -> Doc.text(documents.prefix), "$lt" -> Doc.text(documents.prefix + RetrievalViews.AfterKeys)))
-      val marked = unit.in(documents.collection).all(Query(queries.all(List(range, decided(!documents.defaultEnabled)))).projected(Doc("_id" -> Doc.int(1))))
-        .map(Stored(documents.collection, _).id)
+      val marked = unit.in(documents.collection).all(Query(range).projected(RetrievalViews.PreferenceFields)).map(Stored(documents.collection, _))
+        .collect { case found if Preference.of(found).allows(documents.defaultEnabled) != documents.defaultEnabled => found.id }
       if (documents.defaultEnabled) Allowance.Unless(marked) else Allowance.Only(marked)
   }
   /** The keys of the owners' preference documents, as a source's document keeps them: sorted, each once. */
@@ -416,6 +423,8 @@ private[mongodb] object RetrievalViews {
   val CandidatesPerRead = 16
   /** The character after every character of an account's key in the preference documents (`z` is the greatest). */
   val AfterKeys = "{"
+  /** What a preference document is read for. */
+  val PreferenceFields: BsonDocument = Doc("choice" -> Doc.int(1), "override" -> Doc.int(1), "epoch" -> Doc.int(1))
   /** The digits of the greatest ordinal of a chunk: a source has at most `RetrievalUnit.MaxSourceChunks`. */
   val OrdinalDigits: Int = (RetrievalUnit.MaxSourceChunks - 1).toString.length
   val NanosPerMicro = 1000

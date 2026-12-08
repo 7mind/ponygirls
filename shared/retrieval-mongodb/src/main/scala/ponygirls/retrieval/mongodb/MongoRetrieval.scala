@@ -24,9 +24,13 @@ import scala.concurrent.duration.*
   * '''How they are read.''' In the unit of work that asks, never outside one, and at each call: a preference
   * committed before the unit's state decides, one committed later does not, and what the unit itself wrote before
   * the call is read with it. A call about one source reads its owners' documents by their `_id`s. A call about many
-  * sources (a query, the state of the index, a claim) reads once which accounts decide against the default, by the
-  * range of `_id`s that begin with `prefix`, and puts them into its statement: its cost grows with the accounts that
-  * made a choice against the default. Nothing of a preference is kept between calls.
+  * sources (a query, the state of the index, a claim) reads every document once, by the range of `_id`s that begin
+  * with `prefix`, and puts the accounts that decide against the default into its statement: its cost grows with the
+  * accounts that have a document. Nothing of a preference is kept between calls. '''A document that is not as
+  * stated here''' (a choice or an override that is neither a boolean nor null, an epoch that is no 64-bit integer or
+  * is below 0, a field that is missing) fails the call that reads it `stored-row`: a call about one source where
+  * the document is an owner's, a call about many sources whoever's it is. It is never read as a default, and it
+  * neither hides a source nor shows one.
   *
   * @param collection the collection of the preference documents
   * @param prefix the beginning of their `_id`s; no other document of the collection begins so

@@ -1,5 +1,6 @@
 package ponygirls.retrieval.mongodb
 
+import cats.effect.unsafe.implicits.global
 import java.time.Instant
 import ponygirls.auth.{IndexingChoice, IndexingPolicy}
 import ponygirls.mongodb.{Doc, MongoFailure, ServerSuite, Stored}
@@ -118,7 +119,8 @@ final class MongoAccountSuite extends ServerSuite {
     def written(fields: (String, org.bson.BsonValue)*): Unit = backend.store.write(_.in(TestPreferences.Collection).put(Doc((("_id" -> Doc.text(id)) +: fields)*)))
     def kind(work: => Any): Option[MongoFailure.Kind] = try { work; None } catch { case failure: MongoFailure => Some(failure.kind) }
     List(Seq("choice" -> Doc.text("no"), "override" -> org.bson.BsonNull.VALUE, "epoch" -> Doc.long(1L)), Seq("choice" -> Doc.flag(false), "epoch" -> Doc.long(1L)),
-      Seq("choice" -> Doc.flag(false), "override" -> org.bson.BsonNull.VALUE, "epoch" -> Doc.int(1)), Seq("choice" -> Doc.flag(false), "override" -> org.bson.BsonNull.VALUE)).foreach { fields =>
+      Seq("choice" -> Doc.flag(false), "override" -> org.bson.BsonNull.VALUE, "epoch" -> Doc.int(1)), Seq("choice" -> Doc.flag(false), "override" -> org.bson.BsonNull.VALUE),
+      Seq("choice" -> Doc.flag(false), "override" -> org.bson.BsonNull.VALUE, "epoch" -> Doc.long(-1L))).foreach { fields =>
       written(fields*)
       assertEquals(kind(index.read(_.visible(query(RetrievalMode.Lexical), "item"))), Some(MongoFailure.Kind.StoredRow), fields.map(_._1).toString)
     }
@@ -128,5 +130,64 @@ final class MongoAccountSuite extends ServerSuite {
       RetrievalLimits.production).units(backend.store))
     intercept[IllegalArgumentException](unkeyed.put(projected("other", "version-1", "alpha", Set("an owner / with other characters"))))
     assertEquals(backend.sources("documents").map(_._1), Vector("item"))
+  }
+
+  database.test("a statement over many sources reads the accounts' preferences as a call about one source does: a document that is not what PreferenceDocuments states fails a query in every mode, the state of the index, a claim and the look of the store's own claim stored-row, whether its account owns a source or none; it opens and hides nothing") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val adapter = backend.adapter("scanned", Some(profile), Window, Some(allowing))
+    val index = new IndexUnderTest(adapter.units(backend.store))
+    index.put(projected("item", "version-1", "alpha", Set(author)))
+    index.publishAll()
+    index.put(projected("waiting", "version-1", "alpha", Set(editor)))
+    val Null = org.bson.BsonNull.VALUE
+    def written(owner: String, fields: (String, org.bson.BsonValue)*): Unit =
+      backend.store.write(_.in(TestPreferences.Collection).put(Doc((("_id" -> Doc.text(TestPreferences.Prefix + TestPreferences.key(owner))) +: fields)*)))
+    def kind(work: => Any): Option[MongoFailure.Kind] = try { work; None } catch { case failure: MongoFailure => Some(failure.kind) }
+    def asked(): List[(String, Option[MongoFailure.Kind])] = modes.map(mode => mode.toString -> kind(index.search(query(mode)))) ++ List(
+      "state" -> kind(backend.store.read(adapter.indexState(_, Instant.now()))), "claim" -> kind(index.unit(_.claim(30, Instant.now()))),
+      "look" -> kind(index.store.claim(30, Instant.now()).unsafeRunSync()))
+    val every = (modes.map(_.toString) ++ List("state", "claim", "look")).map(_ -> Some(MongoFailure.Kind.StoredRow))
+    val shapes = List(
+      Seq("choice" -> Doc.text("no"), "override" -> Null, "epoch" -> Doc.long(1L)), Seq("choice" -> Doc.flag(false), "epoch" -> Doc.long(1L)),
+      Seq("choice" -> Doc.flag(false), "override" -> Null, "epoch" -> Doc.int(1)), Seq("choice" -> Doc.flag(false), "override" -> Null),
+      Seq("choice" -> Null, "override" -> Doc.text("yes"), "epoch" -> Doc.long(1L)), Seq("choice" -> Doc.flag(false), "override" -> Null, "epoch" -> Doc.long(-1L)))
+    // The document of an owner of a source, and of an account that owns nothing: the statement reads both.
+    List(author, "account/stranger").foreach { owner =>
+      shapes.foreach { fields =>
+        written(owner, fields*)
+        assertEquals(asked(), every, s"$owner ${fields.map((name, value) => s"$name: $value")}")
+      }
+      written(owner, "choice" -> Null, "override" -> Null, "epoch" -> Doc.long(0L))
+    }
+    // Documents as they are stated decide: the owner's refusal hides its source in every mode and the other source's job is claimed.
+    written(author, "choice" -> Doc.flag(false), "override" -> Null, "epoch" -> Doc.long(1L))
+    assertEquals(modes.map(mode => found(index, mode)), List((List("waiting" -> "version-1"), 0L), (Nil, 1L), (Nil, 1L)))
+    assertEquals(index.unit(_.claim(30, Instant.now())).map(_.sourceId), Some("waiting"))
+  }
+
+  database.test("an attribution is written from what its source is after the callback: a callback that purges the source through the view it is asked by leaves it purged, one that removes it leaves it removed, and one that projects a new version leaves the new head beside the publication it attributes; no page is left that no document names, and none is named that does not exist") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val plain = new IndexUnderTest(backend.index("callback", Some(profile), Window, None))
+    val controlled = backend.adapter("callback", Some(profile), Window, Some(allowing))
+    val owner = Vector(TestPreferences.Prefix + TestPreferences.key(author))
+    def held(id: String): Option[SourceDoc] = backend.sources("callback").collectFirst { case (`id`, source) => source }
+    /** Whether every page is named and every named page of chunks exists ([[MongoBackend.consistent]]). */
+    def whole(): Boolean = try { backend.consistent(); true } catch { case _: AssertionError => false }
+    List("purged", "removed", "renewed", "plain").foreach(id => plain.put(projected(id, "version-1", "alpha first", Set.empty)))
+    plain.publishAll()
+    backend.store.write { unit => val view = controlled.on(unit); view.backfillPublishedOwners("purged") { _ => view.purge("purged"); Set(author) } }
+    val purged = (held("purged").map(_.version), whole())
+    backend.store.write { unit => val view = controlled.on(unit); view.backfillPublishedOwners("removed") { _ => view.remove("removed"); Set(author) } }
+    val removed = (held("removed").map(source => (source.eligible, source.head, source.pub)), whole())
+    backend.store.write { unit =>
+      val view = controlled.on(unit)
+      view.backfillPublishedOwners("renewed") { version => view.put(projected("renewed", s"after-$version", "alpha second", Set(author))); Set(author) }
+    }
+    val renewed = (held("renewed").map(source => (source.version, source.pub.map(published => (published.version, published.owners)))), whole())
+    assertEquals((purged, removed, renewed), ((None, true), (Some((false, None, None)), true), (Some(("after-version-1", Some(("version-1", owner)))), true)))
+    // A callback that leaves its view alone attributes as before, by one write of the source's document.
+    backend.store.write(controlled.on(_).backfillPublishedOwners("plain")(_ => Set(author)))
+    assertEquals(held("plain").flatMap(_.pub).map(_.owners), Some(owner))
+    backend.consistent()
   }
 }
