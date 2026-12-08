@@ -17,9 +17,8 @@ trait MongoSearchHooks {
   def searchRows: SearchRows = storage.reading(unit => SearchRows(Math.toIntExact(SearchDocs.words.in(unit).count(Doc(), None)), Math.toIntExact(TagCounts.counts.collection.in(unit).count(Doc(), None))))
 }
 object MongoSearchHooks {
-  /** The parts of the archive that this concern has built (`MongoAdapter.parts`): none yet. Unit C5 states here
-    * `StorePart.Search`. */
-  val parts: Set[StorePart] = Set.empty
+  /** The parts of the archive that this concern has built (`MongoAdapter.parts`): the search index. */
+  val parts: Set[StorePart] = Set(StorePart.Search)
 }
 
 /** The adapter's entry of the expression hints (`StoreAdapter.hints`): an index of hints over a store that holds what

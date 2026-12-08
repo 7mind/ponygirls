@@ -1893,12 +1893,13 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
 - **Refusals, charges and bounds** are the port's, in its order: the query's bounds; for a semantic leg the reader,
   its target and the profiles of the corpus; a malformed scope or filter; the scope's bound; the vector. Then the
   page's references, each hit's view (charged, then refused as a read of the session refuses it), and the hits' rows
-  from stored costs, before a revision or a chunk is fetched. Each statement of this concern's own in a read under
-  an admitted budget, and each of a hint's own, is ended by the server at the bound of a statement of every such
-  read (`ContentLimits.admittedStatement`, 5 seconds in production), any other at the store's bound of a statement
-  (20 seconds): the read fails `DeadlineExceeded` and returns nothing. A document of these collections that this
-  store's units do not write (folds that are not as many as the tags, a label that is no flag, a word without its
-  count) fails the read that reads it, `Fault` with the state `stored-row`.
+  from stored costs, before a revision or a chunk is fetched. Every statement of a read under an admitted budget,
+  the reads by a key among them, and every statement of a hint is ended by the server at the bound of a statement
+  of an admitted read (`ContentLimits.admittedStatement`, 5 seconds in production), a statement of a read without
+  a budget at the store's bound of a statement (20 seconds): the read fails `DeadlineExceeded` and returns nothing.
+  A document of these collections that this store's units do not write (folds that are not as many as the tags, a
+  label that is no flag, a word without its count) fails the read that reads it, `Fault` with the state
+  `stored-row`.
 - **Limits of this store** (accepted for now and reported to the owner; the figures are of the table below, at a
   load of 31 to 51):
   - *The semantic leg is linear in the vectors it compares, on one thread*: 40 to 46 µs a vector of 1 024
@@ -1965,20 +1966,26 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   the user and its target; the corpus as a whole; the window, whose answer comes in two parts; the chunks' ids and
   the scope documents of the page's sessions by their keys; then the six that end a lexical search. A scope adds
   one statement or two.
-- Tests. `MongoSearchTest` (13 cases), over documents that it plants through the writers of the publications
-  (`MongoSearchCorpus`: `PieceWrite`, a generation's document with the runs of a root or of a version,
-  `Published.of` and `put`) and against the in-memory index under one configuration, with the charges of both: the
-  largest piece's entry and the server's count of its keys; the lexical rule over generated texts; semantic, hybrid
-  and lexical searches, facets and tags over a corpus of more pieces than a leg's bound, under filters and scopes;
-  that the entries of a staged generation, of a replaced lineage and of pieces that a version wrote again
-  contribute no hit, score, place in a window, count or tag, before and after the switches; the tag catalog's pages
-  under a bound of the start; a scope at 1,000 and at 1,001 sessions, also for a reader whose indexing is off; the
-  hints' published tags, and `unavailable` while a publication is stale; `stored-row`; and the bound of an admitted
-  read's statement, which a suite makes one millisecond. `MongoSearchCostsTest` (2 cases): above. The leg
-  `ExpressionHintsMongoTest`, declared in `MongoSearchLegs.scala`: the contract's 7 cases that name no part, over
-  the seed that `MongoHintSeed` plants; its case of the published tags names Publications and Search, and 3 name
-  Accounts. `SearchIndexContract` has no leg yet: its cases name Content, Jobs, Publications and Search, and
-  `MongoSearchHooks.parts` states Search once the publications' units are there to run them.
+- Tests. The part Search is stated (`MongoSearchHooks.parts`). The legs, declared in `MongoSearchLegs.scala`:
+  `SearchIndexMongoTest`, the contract's 26 cases that name Content, Jobs, Publications and Search (the others name
+  Accounts as well), and `ExpressionHintsMongoTest`, 8 cases: the 7 that name no part, over the seed that
+  `MongoHintSeed` plants, and the case of the published tags, which names Publications and Search (3 more name
+  Accounts). `MongoSearchTest` (14 cases), against the in-memory index under one configuration, with the charges of
+  both. Over documents that it plants through the writers of the publications (`MongoSearchCorpus`: `PieceWrite`, a
+  generation's document with the runs of a root or of a version, `Published.of` and `put`): the largest piece's
+  entry and the server's count of its keys; the lexical rule over generated texts; semantic, hybrid and lexical
+  searches, facets and tags over a corpus of more pieces than a leg's bound, under filters and scopes; that the
+  entries of a staged generation, of a replaced lineage and of pieces that a version wrote again contribute no hit,
+  score, place in a window, count or tag, before and after the switches; the tag catalog's pages under a bound of
+  the start; a scope at 1,000 and at 1,001 sessions, also for a reader whose indexing is off; the hints' published
+  tags, and `unavailable` while a publication is stale; `stored-row`; and the bound of an admitted read's
+  statement, which a suite makes one millisecond. Over real ingests, claims and publications: a root, the next
+  version of its lineage, which writes pieces of its parent again, and a root that replaces the lineage, each
+  stopped before its switch and then switched, and a retirement; at every point each read answers what the
+  in-memory index answers of the pieces that a read of the published view shows. Taking the test of the runs out
+  of the lexical statement fails both of those cases. `MongoSearchCostsTest` (3 cases): the statements and the two
+  sizes above, and that every statement of an admitted read and of a hint travels under the admitted read's bound,
+  by the bound that the server's profiler kept of each.
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-mongodb.sh` (the part `mongodb` of
 `scripts/test.sh`; the check `chronicle-mongodb-jvm`, a member of `verify-chronicle`) runs the suites whose names hold
