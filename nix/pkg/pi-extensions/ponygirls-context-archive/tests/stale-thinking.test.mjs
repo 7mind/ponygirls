@@ -127,17 +127,17 @@ function threeThoughts() {
   return { ...s, earlier, inside, a, afterA, afterB, third: () => { s.user("third"); s.answer(text("last")); } };
 }
 
-test("a finished turn that was sent with a thinking block keeps one when edits of its own entries make all its answers stale", () => {
+test("a finished turn whose answers an edit of its own entry makes all stale is sent without a thinking block: none stays for the API to drop", () => {
   const s = threeThoughts();
   s.third();
   assert.deepEqual(strippedIn(s.manager), { thoughts: ["a", "b", "c"], copies: [] }, "the control: nothing is stale");
   s.edit(s.inside);
-  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [8, 10] }, "the first stale answer keeps its blocks, the others lose theirs");
+  assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [6, 8, 10] }, "every stale answer loses its blocks, the first too");
   s.user("fourth"); s.answer(text("later"));
-  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [8, 10] }, "and so in every later request");
+  assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [6, 8, 10] }, "and so in every later request");
 });
 
-test("no answer is kept for the turn while another answer of it has a thinking block", () => {
+test("beside the stale answers of a turn, an answer that is not stale, cannot be stripped or has no entry of its own keeps its blocks", () => {
   // An answer that is not stale: it stands before the edited entry.
   const before = threeThoughts();
   before.third(); before.edit(before.afterA);
@@ -155,7 +155,7 @@ test("no answer is kept for the turn while another answer of it has a thinking b
   assert.deepEqual(strippedIn(twin.manager), { thoughts: ["a"], copies: [8, 10] });
 });
 
-test("an edit of an entry before the turn takes every stale block of the turn: what stands before the turn has changed", () => {
+test("an edit of an entry before the turn takes every block of the turn, beside an edit of the turn's own entry or alone", () => {
   const s = threeThoughts();
   s.third(); s.edit(s.earlier);
   assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [6, 8, 10] });
@@ -175,7 +175,7 @@ test("an edit that an answer of the same turn follows takes the blocks it made s
   s.answer(thinking("after the edit"), text("done"));
   s.user("second"); s.answer(text("last"));
   assert.deepEqual(strippedIn(s.manager), { thoughts: ["after the edit"], copies: [3] });
-  // Without an answer that still has a block: the turn is sent without one, as the API cached it while in progress.
+  // Without an answer that still has a block: the turn is sent without one.
   const none = session();
   none.user("first"); none.answer(call("one")); const target = none.result("one");
   none.answer(thinking("before the edit"), call("two")); none.result("two");
@@ -185,7 +185,7 @@ test("an edit that an answer of the same turn follows takes the blocks it made s
   assert.deepEqual(strippedIn(none.manager), { thoughts: [], copies: [3] });
 });
 
-test("a turn that an edit of its own entry finds finished, or leaves without a further answer, keeps a block from its first request as a finished turn", () => {
+test("a turn that an edit of its own entry leaves without a further answer loses its stale blocks in its first request as a finished turn", () => {
   // The edit comes after the turn's last answer and before the message that ends the turn.
   const s = session();
   s.user("first"); s.answer(call("one")); const inside = s.result("one");
@@ -193,23 +193,41 @@ test("a turn that an edit of its own entry finds finished, or leaves without a f
   s.edit(inside);
   assert.deepEqual(strippedIn(s.manager).thoughts, ["a", "the last answer"], "the turn in progress");
   s.user("second");
-  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [5] }, "the first request that sends it finished");
+  assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [3, 5] }, "the first request that sends it finished");
   s.answer(text("last"));
-  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [5] }, "and the next");
+  assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [3, 5] }, "and the next");
 });
 
-test("the block kept for a turn is that of its first stale answer, whichever edits came; a compaction takes it", () => {
+test("each edit of a finished turn's entry takes the blocks of the answers after that entry, whichever edits came; a compaction takes the rest", () => {
   const s = threeThoughts();
   s.third(); s.edit(s.afterB);
   assert.deepEqual(strippedIn(s.manager), { thoughts: ["a", "b"], copies: [10] }, "two answers stand before the edited entry");
   s.edit(s.afterA);
   assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [8, 10] });
   s.edit(s.inside);
-  assert.deepEqual(strippedIn(s.manager), { thoughts: ["a"], copies: [8, 10] }, "all three are stale: the first is kept");
-  const kept = s.user("fourth"); s.answer(text("later"));
-  s.manager.appendCompaction("a summary", s.manager.getBranch()[0].id, 1000);
-  s.user("fifth"); s.answer(text("last"));
-  assert.deepEqual(strippedIn(s.manager).thoughts, [], `a compaction after the answers, whatever it keeps (${kept})`);
+  assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [6, 8, 10] }, "all three are stale");
+  const again = threeThoughts();
+  again.third(); again.edit(again.afterA);
+  const kept = again.user("fourth"); again.answer(text("later"));
+  again.manager.appendCompaction("a summary", again.manager.getBranch()[0].id, 1000);
+  again.user("fifth"); again.answer(text("last"));
+  assert.deepEqual(strippedIn(again.manager).thoughts, [], `a compaction after the answers, whatever it keeps (${kept})`);
+});
+
+test("a turn that an edit found in progress and that went on loses the rest of its blocks to a later edit of its own entry", () => {
+  // The shape of two cache marks lost on 8 December 2026: a batch came while the turn was in progress, the turn went
+  // on and ended, and the next batch began at an entry of the turn before the answers written since. The request
+  // before that batch sent the turn with the blocks the API still accepted, and the request after it must send none
+  // for the API to drop.
+  const s = session();
+  s.user("first"); s.answer(call("zero")); const earlier = s.result("zero");
+  s.user("second"); s.answer(thinking("before the first edit"), call("one")); const inside = s.result("one");
+  s.edit(earlier);
+  s.answer(thinking("after the first edit"), call("two")); s.result("two"); s.answer(thinking("its sequel"), text("done"));
+  s.user("third"); s.answer(text("later"));
+  assert.deepEqual(strippedIn(s.manager), { thoughts: ["after the first edit", "its sequel"], copies: [4] }, "what the request before the second edit sends");
+  s.edit(inside);
+  assert.deepEqual(strippedIn(s.manager), { thoughts: [], copies: [4, 6, 8] }, "the request after it");
 });
 
 test("an edit counts only when its target is a message entry of the walked part that stands before the answer", () => {
@@ -258,14 +276,14 @@ test("an answer of another api is never touched", () => {
   s.edit(target);
   assert.deepEqual(strippedIn(s.manager).thoughts, ["before the target", "of another api"]);
 
-  // An answer of another api is none that pi sends with a thinking block: it keeps no block for its turn's sake.
+  // Also when every answer of its turn that the rule concerns is stale.
   const other = session();
   other.user("first"); other.answer(call("one")); const edited = other.result("one");
   other.answer(thinking("stale"), call("two")); other.result("two"); other.answer(thinking("stale too"), text("done"));
   other.answerWith({ api: OTHER_API }, thinking("of another api"), text("last"));
   other.user("second"); other.answer(text("last"));
   other.edit(edited);
-  assert.deepEqual(strippedIn(other.manager).thoughts, ["stale", "of another api"], "the first stale answer is kept for the turn");
+  assert.deepEqual(strippedIn(other.manager).thoughts, ["of another api"]);
 });
 
 test("an answer whose timestamp two entries have, or no entry has, is not touched", () => {
@@ -513,37 +531,24 @@ function expectedOf(branch, messages, decided) {
     }
   }
   for (const answers of turns) {
-    if (answers.length === 0) continue;
-    const begins = placeOf(messages[answers[0]]);
-    const ends = placeOf(messages[answers.at(-1)]);
-    /** The answers pi sends with a thinking block, and with something else that makes it send them at all. */
+    /** The answers pi sends with a thinking block. */
     const thinkers = answers.filter((index) => messages[index].api === ANTHROPIC && messages[index].content.some(sentThinking));
-    const held = [];
-    let keeps = false;
     for (const index of thinkers) {
       const message = messages[index];
       const at = placeOf(message);
       const after = at === null ? [] : part.slice(at + 1);
-      const edits = after.flatMap((entry, offset) => entry.type === "context_edit" && messageAt.has(entry.targetId) && messageAt.get(entry.targetId) < at ? [{ at: at + 1 + offset, target: messageAt.get(entry.targetId) }] : []);
+      const edited = after.some((entry) => entry.type === "context_edit" && messageAt.has(entry.targetId) && messageAt.get(entry.targetId) < at);
       const compacted = after.some((entry) => entry.type === "compaction");
       if (!message.content.some(sentBesides)) {
-        // Pi sends nothing of such an answer: it is none the turn is sent with a thinking block for.
-        if (at !== null && (compacted || edits.length > 0)) decided("neither a tool call nor text would be left");
+        // Pi sends nothing of such an answer.
+        if (at !== null && (compacted || edited)) decided("neither a tool call nor text would be left");
         continue;
       }
-      if (at === null) { decided(part.some((entry) => isAnswer(entry) && entry.message.timestamp === message.timestamp) ? "a shared timestamp" : "no entry"); keeps = true; continue; }
-      if (!compacted && edits.length === 0) { decided(after.some((entry) => entry.type === "context_edit") ? "edits that count for nothing" : "nothing after it"); keeps = true; continue; }
+      if (at === null) { decided(part.some((entry) => isAnswer(entry) && entry.message.timestamp === message.timestamp) ? "a shared timestamp" : "no entry"); continue; }
+      if (!compacted && !edited) { decided(after.some((entry) => entry.type === "context_edit") ? "edits that count for nothing" : "nothing after it"); continue; }
       if (message.content.some((item) => item.type === "thinking" && !sentThinking(item))) decided("an unsigned item stays");
-      if (compacted) { decided(edits.length > 0 ? "an edit and a compaction" : "a compaction alone"); strip(index); continue; }
-      if (begins === null || ends === null) { decided("a turn whose first or last answer has no entry of its own"); strip(index); continue; }
-      if (edits.some((edit) => edit.target < begins)) { decided("an edit of an entry before the turn"); strip(index); continue; }
-      if (edits.some((edit) => edit.at < ends)) { decided("an edit that an answer of the turn follows"); strip(index); continue; }
-      held.push(index);
-    }
-    for (const [order, index] of held.entries()) {
-      if (keeps) { decided("an edit of the turn's own entries, beside an answer that keeps a block"); strip(index); }
-      else if (order > 0) { decided("an edit of the turn's own entries, after the answer kept for the turn"); strip(index); }
-      else decided("kept for the turn");
+      decided(compacted ? (edited ? "an edit and a compaction" : "a compaction alone") : "an edit alone");
+      strip(index);
     }
   }
   return expected;
@@ -616,7 +621,6 @@ for (const seed of [1, 2, 3, 4, 5, 6]) test(`a generated session (seed ${seed}) 
 
 test("the generated sessions reached, between them, every decision of the rule", () => {
   const expectedDecisions = ["a shared timestamp", "nothing after it", "edits that count for nothing", "the turn in progress", "neither a tool call nor text would be left", "a compaction alone", "an edit and a compaction", "an unsigned item stays",
-    "a turn whose first or last answer has no entry of its own", "an edit of an entry before the turn", "an edit that an answer of the turn follows", "an edit of the turn's own entries, beside an answer that keeps a block",
-    "an edit of the turn's own entries, after the answer kept for the turn", "kept for the turn"];
+    "an edit alone"];
   assert.deepEqual(expectedDecisions.filter((what) => !decisions.has(what)), [], JSON.stringify([...decisions]));
 });

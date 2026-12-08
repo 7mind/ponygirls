@@ -356,57 +356,55 @@ earlier message) is therefore left in the request, and the API goes on
 dropping and reporting it until an archive pass changes a message before it
 or a compaction comes after it.
 
-### One block stays with a turn
+### No stale block stays in a finished turn
 
-Leaving out a block that the API drops is not always free. What the provider
-caches of a **finished turn** depends on whether the turn is sent with a
-thinking block at all, and differs from the turn's beginning on: 2 tokens, at
-a place before the turn's first thinking block. Which blocks the turn is sent
-with, and how many, does not matter, nor that the API drops them. Of the turn
-in progress the API leaves a dropped block out of what it caches. (Requests of
-one session replayed on 8 December 2026, each seen once or twice on one model
-and route: a breakpoint inside a finished turn, before its first thinking
-block, was written by a request that sent four dropped blocks of the turn;
-the same request without them did not find it and wrote 92,511 tokens again;
-with any one of the blocks it read all 394,953.)
+Sending a block that the API drops is not free either. What the provider
+caches of a **finished turn** differs, from near the turn's beginning on,
+between a request that sends a thinking block of the turn which the API drops
+and one that sends none such; with only blocks the API accepts, or with no
+block at all, it caches the same. A cache entry inside a finished turn, also
+one before the turn's first thinking block, is therefore not found again once
+a block of the turn is sent to be dropped, and not again once that block is
+left out. Of the turn in progress a dropped block makes no difference.
 
-Two losses followed from it until 8 December 2026:
+Every stale answer of a finished turn therefore loses its blocks at once: in
+the first request that sends the turn as a finished one, and in the request
+after an edit. No block is kept for a turn's sake.
 
-- the request after an archive batch left out every block of an earlier turn
-  that holds the batch's first changed entry, and so did not find the
-  [cache mark](#a-cache-mark-before-a-batch) inside that turn: it wrote the
-  whole conversation again (two of the 20 batches of that day, up to 16:32
-  UTC, that began deep enough to gain from the mark; both are reproduced in
-  copies of their sessions);
-- the last answer kept its blocks one request longer than the other answers
-  of its turn. When a message ended the turn right after a batch, the first
-  request sent the turn with that one block and the next without any, and
-  wrote everything again: 30 of the 50 batches in the journals of 6 to 8
-  December that a message followed and whose last answer before them had a
-  thinking block, 16 million tokens.
+What this rests on, all of 8 December 2026, on one model and one route:
 
-A finished turn that has been sent with a thinking block therefore keeps
-one. Of a finished turn whose stale answers would all lose their blocks, the
-**first stale answer keeps its blocks**, when every edit that makes the
-turn's answers stale
+- Requests of one session replayed, each seen once or twice: a breakpoint
+  inside a finished turn, before its first thinking block, was written by a
+  request that sent four dropped blocks of the turn; the same request without
+  them did not find it and wrote 92,511 tokens again; with any one of the
+  blocks it read all 394,953.
+- Until that day the last answer kept its blocks one request longer than the
+  other answers of its turn. When a message ended the turn right after a
+  batch, the first request sent the turn with that one block and the next
+  without any, and wrote everything again: 30 of the 50 batches in the
+  journals of 6 to 8 December that a message followed and whose last answer
+  before them had a thinking block, 16 million tokens.
+- From 17:50 UTC that day a rule kept one stale block for a finished turn
+  whose own entry an edit had changed, on the reading that a turn once sent
+  with a thinking block must go on being sent with one. Where the turn had
+  been sent with blocks the API still accepted, that kept block was the first
+  the API dropped of the turn: the request after the batch did not find the
+  [cache mark](#a-cache-mark-before-a-batch) inside the turn and wrote the
+  whole conversation again (two of two such batches, 435,293 and 622,748
+  tokens; the session's record of the mark shows both requests the same up to
+  the mark, and the API's report lists the kept block as dropped). A third
+  such batch kept its cache: its mark stood at the message that begins the
+  turn.
+- Under the code before, three batches of the same kind whose request sent
+  no block of the turn afterwards found the mark inside the turn.
+- A turn in progress that holds a batch's first changed entry, with thinking
+  blocks only after it: the API drops those blocks, and the mark inside the
+  turn was found (four of four batches).
 
-- changed only entries of the turn itself (an edit of an earlier entry changes
-  what stands before the turn: the provider reads none of the turn again,
-  whatever is sent of it), and
-- came after the turn's last answer (an edit that an answer of the same turn
-  follows was taken into what the API cached of the turn while it was in
-  progress: without the block).
-
-While another answer of the turn has a block (one that is not stale, or one
-that cannot be stripped), no stale answer keeps its own. A compaction after an
-answer always takes its blocks. The API goes on dropping and reporting a kept
-block: one report per request for each turn that keeps one.
-
-Not covered: a turn in progress that holds a batch's first changed entry and
-has no thinking block before it. The API then drops every block of the turn,
-what it caches of the turn changes from the turn's beginning, and the cache
-mark inside the turn is lost; no request can prevent that by what it sends.
-None of the three marks lost among those 20 batches was lost this way.
+Not examined again: two marks lost on that day at 14:22 and 15:02 UTC, under
+the code before. A session that ran the rule of 17:50 UTC holds turns with a
+kept block; the first request that leaves it out writes the conversation
+again from that turn on, once.
 
 No message of the request or of the session is changed: the request gets
 copies of the stripped answers, with their text and tool calls as they are.
@@ -495,9 +493,9 @@ minutes earlier at the median of those 696 batches.
   message before, 397,200.
 - What the mark is for is lost when the next request comes after the entries
   have expired: it then writes everything, as any request does.
-- It is lost as well when what the request sends of a finished turn that
-  begins before the mark changes between the two requests: see
-  [One block stays with a turn](#one-block-stays-with-a-turn).
+- It is lost as well when the request after the batch sends, of a finished
+  turn that begins before the mark, a thinking block for the API to drop: see
+  [No stale block stays in a finished turn](#no-stale-block-stays-in-a-finished-turn).
 
 ### What the session keeps of it
 
