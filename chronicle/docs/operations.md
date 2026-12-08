@@ -1194,18 +1194,18 @@ specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R80 
 
 **Which release this section speaks of, and what has happened since it was written** (a paragraph of the unit of
 "Vectors of a `text` space (migration 044)", added on 2026-12-07). In this section "this release" is the release that
-brought migration 043, and "the release before" is the release without that migration, as the section's second
-paragraph says. It is not the release of "Vectors of a `text` space (migration 044)", whose start runs the file of
-migration 043 and then the file of migration 044. The release that brought migration 043 runs on the team's deployment
-since 2026-12-07 (the deployment's Helm revision 76; the service's pod started at 19:15:38 UTC). Read there at
-19:46:49 UTC of that day: the ledger had row 43, no relation was named `ch_search_fts`, and the database was
-482,292,586,175 bytes; at 19:04:45 UTC, before that start, it had been 485,816,571,583 bytes. Both are read-only
-readings of the embedding-models campaign, its readings 66 and 67, one statement each: the earlier one read the
-database's size and the sessions of the service's role, the later one the size, the ledger's rows from 40 on, the
-relations of that name and the registry of embedding spaces. How long that start took was not read, and no way back
-was tried there. The times of whole starts in this section (319 ms, 476 ms and 490 ms of this release, 418 ms and 394
-ms of the release before, and the starts that failed) are the reviewer's and are of starts without migration 044. A
-start of the release that has both migrations also runs the file of migration 044, which on a database that has not
+brought migration 043, and "the release before" is the release without that migration, as the paragraph below that
+begins "When this section was written" says. It is not the release of "Vectors of a `text` space (migration 044)",
+whose start runs the file of migration 043 and then the file of migration 044. The release that brought migration 043
+runs on the team's deployment since 2026-12-07 (the deployment's Helm revision 76; the service's pod started at
+19:15:38 UTC). Read there at 19:46:49 UTC of that day: the ledger had row 43, no relation was named `ch_search_fts`,
+and the database was 482,292,586,175 bytes; at 19:04:45 UTC, before that start, it had been 485,816,571,583 bytes.
+Both are read-only readings of the embedding-models campaign, its readings 66 and 67, one statement each: the earlier
+one read the database's size and the sessions of the service's role, the later one the size, the ledger's rows from 40
+on, the relations of that name and the registry of embedding spaces. How long that start took was not read, and no way
+back was tried there. The times of whole starts in this section (319 ms, 476 ms and 490 ms of this release, 418 ms and
+394 ms of the release before, and the starts that failed) are the reviewer's and are of starts without migration 044.
+A start of the release that has both migrations also runs the file of migration 044, which on a database that has not
 had it takes the registry's `ACCESS EXCLUSIVE` lock ("The first start of this release" under "Vectors of a `text`
 space (migration 044)"): no such start was timed by that review, and no record of the release with migration 044 times
 one.
@@ -1217,8 +1217,8 @@ lists ([Word lists](#word-lists-migration-036)). No answer of a search, a public
 specification is `docs/drafts/20261204-2000-chronicle-word-search-spec.md`, R24 and O6.
 
 **When this section was written this release had not run on production, and nothing of this section had been tried
-there** (the paragraph above has what has happened since): no start, no drop, no build and no way back. What is
-called measured below was measured by the unit's reviewer on 2026-12-07, with the code of this
+there** (the paragraph under the section's heading has what has happened since): no start, no drop, no build and no
+way back. What is called measured below was measured by the unit's reviewer on 2026-12-07, with the code of this
 release and of the release before it, on one test cluster of his own: a local disk, `fsync` off, 128 MB of shared
 buffers, small or synthetic data, a host loaded by other work. Its times are that cluster's and say nothing of
 production's. Sizes in MB are as PostgreSQL prints them. "The release before" is the release without migration 043; what
