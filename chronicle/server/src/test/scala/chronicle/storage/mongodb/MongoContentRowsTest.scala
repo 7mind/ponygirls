@@ -198,6 +198,10 @@ final class MongoContentRowsTest extends munit.FunSuite {
     assertEquals(storage.reading(unit => (Sources.keyed(unit, "a", mine.key), Sources.keyed(unit, "b", mine.key), Sources.keyed(unit, "a", other.key))), (Some(mine), None, None))
     assertEquals(storage.reading(Sources.all(_, List(mine.id, removed.id, UUID.randomUUID(), mine.id))), Map(mine.id -> mine, removed.id -> removed))
     assertEquals(storage.reading(Sources.all(_, Nil)), Map.empty[UUID, StoredSource])
+    // An owner's sources that were not removed, by the owner's keys of the index.
+    val second = source("a", 3)
+    storage.writing(Sources.insert(_, second))
+    assertEquals(storage.reading(unit => List("a", "b", "c", "").map(Sources.owned(unit, _, None).toSet)), List(Set(mine, second), Set(other), Set.empty, Set.empty))
   }}
 
   test("a revision is read by its source and its number: its extent without its envelope, several extents, its whole document, several whole, and the descriptions, each of the revisions the store has; a revision continues another by appends alone when both are of one epoch and it holds at least the other's messages") { MongoFixture { fixture =>
