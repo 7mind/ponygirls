@@ -1588,8 +1588,8 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   of owners' ids, the bytes of their ids (`JobDocs.textOrder`). A source that was removed is not shown, nor are its
   jobs; a job or a head whose revision the store does not hold is left out, as on the other stores.
 - What the hints of an expression read of the job list and of the collectors is `MongoActivity.read(owner, now,
-  within)`: of an enabled owner whatever its target, each of the read's own statements under `within`; the two
-  reads of the viewer by its id have the store's bound of a statement.
+  within)`: of an enabled owner whatever its target, every statement of the read under `within`, the reads of the
+  viewer by its id among them.
 - Other than on ClickHouse: a job row shows the revision that its source has published
   (`SessionInfo.indexedRevision`) while the owners' indexing is on, from the source's document and at no statement,
   as PostgreSQL shows it (the storage on ClickHouse leaves it out); an owner's rows are found by indexes of the

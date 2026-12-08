@@ -123,11 +123,12 @@ final class MongoActivityTest extends munit.FunSuite {
       cost("ActivityIndex.summary, an owner's collectors", ordinary, Nil)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
       cost("ActivityIndex.claimOrderSummary", ordinary ++ Queue, whole)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
       cost("ActivityIndex.claimOrderJobs", ordinary ++ Queue, whole)(assertEquals(index.claimOrderJobs("a", claimed(50)).jobs.size, 5))
-      // What the hints of an expression read: no profile is asked, and the read's own statements travel under its bound.
+      // What the hints of an expression read: no profile is asked, and every statement of the read travels under its
+      // bound, the reads of the viewer by its id among them.
       val hinted = log.during(assertEquals(index.read("a", at, 5.seconds).jobs.size, 5))
       assertEquals(hinted.map(_.named).toList, Viewer.take(2) ++ Owned ++ List(Described))
       val store = ServerSuite.Limits.statement.toMillis
-      assertEquals(hinted.map(_.bound).toList, List(Some(store), Some(store)) ++ List.fill(4)(Some(5000L)))
+      assertEquals(hinted.map(_.bound).toList, List.fill(6)(Some(5000L)))
       assertEquals(log.during { index.jobs("a", jobs(50, None)); () }.map(_.bound).toList, List.fill(7)(Some(store)), "Activity's own reads have the store's bound of a statement")
     } finally log.close()
   }}

@@ -246,6 +246,9 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     SearchResult(hits, page.total, if (leg) SearchCountScope.CandidateWindow else SearchCountScope.ExactMatches, Option.when(leg)(SearchPolicy.rankingLimit(mode)))
   }
 
+  /** The answer is a value that the read derives and that the port bounds, of each of the three fields the
+    * `SearchPolicy.facetValuesPerField` values of the highest counts: one statement answers it with what the read
+    * asks of the corpus as a whole, and it is charged, measured in the process, before it leaves the storage. */
   def facets(reader: String, f: SearchFilter, scope: SessionScope, readBudget: ReadBudget): FacetsResult = {
     val within = bound(readBudget)
     indexed { unit =>
@@ -267,6 +270,9 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     }
   }
 
+  /** The answer is a value that the read derives and that the port bounds, a page of at most
+    * `TagSearchPolicy.maximumValues` tags with their counts: one statement answers it with what the read asks of the
+    * corpus as a whole, and it is charged, measured in the process, before it leaves the storage. */
   def tags(reader: String, q: TagSearchQuery, readBudget: ReadBudget): List[Facet] = {
     TagSearchPolicy.validate(q); SearchPolicy.validate(q.filter); SessionScopePolicy.validate(q.scope)
     val within = bound(readBudget)
