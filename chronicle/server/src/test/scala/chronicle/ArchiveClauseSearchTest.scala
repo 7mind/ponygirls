@@ -17,18 +17,22 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
   private def search(s: PostgresStore,q: ArchiveQuery,reader: String="a",vectors: Map[String,List[Double]]=Map.empty): ArchiveSearchResult = searched(s.archiveIndex,q,reader,vectors)
   private def published(s: PostgresStore,session: UUID): ContentView = s.postgres.session("a",session).view
 
-  /** The web's door on a pool of the store's database that keeps the text of every statement prepared on it, with
-    * the numbers of the lexical candidates and the budget of a semantic leg that a case gives. */
-  private final class Door(s: PostgresStore,lexical: LexicalRanking,budget: SemanticLegBudget) extends AutoCloseable {
-    private val recorded=new RecordedStatements()
-    private val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),recorded)
-    val index=new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config,budget,lexical)
-    /** `read`'s answer and every statement it sent, in order. */
-    def sent[A](read: => A): (A,List[String]) = { recorded.taken(); val result=read; (result,recorded.taken()) }
+  /** The web's door on a pool of the store's database that keeps every statement the pool sends, with its bound
+    * values, with the numbers of the lexical candidates and the budget of a semantic leg that a case gives, under
+    * the configuration `config` (the store's, or the store's with a case's statement timeout). */
+  private final class Door(s: PostgresStore,lexical: LexicalRanking,budget: SemanticLegBudget,config: Config,connections: ponygirls.runtime.JdbcConnectionFactory => ponygirls.runtime.JdbcConnectionFactory) extends AutoCloseable {
+    private val recorded=new SentStatements
+    private val db=Database.withFactory(config,IndexProfileCatalog.current(config),connections(recorded))
+    val index=new PostgresArchiveIndex(db,new PostgresArchive(db,config),config,budget,lexical)
+    /** `read`'s answer and every statement it sent, in order, each with its bound values. */
+    def executed[A](read: => A): (A,List[SentStatements.Sent]) = { recorded.taken(); val result=read; (result,recorded.taken()) }
+    /** `read`'s answer and the text of every statement it sent, in order. */
+    def sent[A](read: => A): (A,List[String]) = { val (result,statements)=executed(read); (result,statements.map(_.sql)) }
     def close(): Unit = db.close()
   }
-  private def door[A](s: PostgresStore,lexical: LexicalRanking=LexicalRanking.production,budget: SemanticLegBudget=SemanticLegBudget.production)(run: Door => A): A = {
-    val opened=new Door(s,lexical,budget); try run(opened) finally opened.close()
+  private def door[A](s: PostgresStore,lexical: LexicalRanking=LexicalRanking.production,budget: SemanticLegBudget=SemanticLegBudget.production,config: PostgresStore => Config=_.config,
+    connections: ponygirls.runtime.JdbcConnectionFactory => ponygirls.runtime.JdbcConnectionFactory=identity)(run: Door => A): A = {
+    val opened=new Door(s,lexical,budget,config(s),connections); try run(opened) finally opened.close()
   }
   private def bounded(pieces: Int): LexicalRanking = LexicalRanking.production.copy(hybridPieces=pieces)
 
@@ -91,7 +95,7 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       }
       // Without the field the same text walks the vector index: the control of what the case tells a walk by.
       val (_,walked)=d.sent(searched(d.index,card("needle")))
-      assertEquals(clauseStatements(walked),List("index"))
+      assertEquals(clauseStatements(walked).head,"index")
     }
   }}
 
@@ -116,8 +120,14 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     door(s) { d =>
       val (found,sent)=d.sent(searched(d.index,card("harbour OR granite OR (project:x AND slate)")))
       assert(ids(found).contains(titled))
-      // A clause a retrieval: the first two walk the index, the third, with its field, counts and ranks exactly.
-      assertEquals(clauseStatements(sent),List("index","index","count","sessions"))
+      // A clause a retrieval, in the clauses' order. The first two, without a field, walk the index, and each sends
+      // a count and a second pass only where its walk came back short (SemanticLeg.complete); the third, with its
+      // field, counts first and ranks exactly.
+      val (fielded,plain)=sent.filter(_.contains(admitted)).partition(_.contains("c.metadata->>'project'"))
+      assertEquals(clauseStatements(fielded),List("count","sessions"))
+      val walk="index( count (sessions|index))?"
+      assert(clauseStatements(plain).mkString(" ").matches(s"$walk $walk"),clauseStatements(plain).toString)
+      assertEquals(sent.filter(_.contains(admitted)),plain++fielded,"the clauses' statements in the clauses' order")
       val lists=sent.zipWithIndex.collect { case (sql,at) if sql.contains(metadataLists) => at }
       assertEquals(lists.size,1,sent.filter(_.contains(metadataLists)).mkString("\n"))
       assert(lists.head>sent.lastIndexWhere(_.contains(admitted)),"the statement of the heads follows the last clause's statements")
@@ -162,6 +172,249 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     assertEquals(places(found,w.embedded),List(word(published(s,w.embedded),"m0",0,6,"copper")))
     val within=door(s,bounded(4))(d => searched(d.index,card("copper")))
     assertEquals((ids(within).toSet,within.page.total),(Set(w.embedded,w.both,w.waiting,w.last),4L),"at the bound every one is found")
+  }}
+
+  // ---- What a request sends beside its clauses' statements ----
+
+  /** The statement that sets the floor of the lists' working memory (ArchiveSearchPolicy.configureLexical). */
+  private val memoryFloor="set_config('work_mem'"
+  /** A statement that reads a word list. */
+  private val lists="ch_search_words"
+  private val locks="LOCK TABLE "
+  /** The lock statement of each mode: the three tables in the order in which a source search of that mode named
+    * them in the release before the stored forms (StartLockOrderTest pins the orders). */
+  private val hybridLocks="LOCK TABLE ch_revision_info,ch_lineage_segments,ch_search_chunks IN ACCESS SHARE MODE"
+  private val semanticLocks="LOCK TABLE ch_revision_info,ch_search_chunks,ch_lineage_segments IN ACCESS SHARE MODE"
+  /** The statement of a page's rows: the one statement of a request that sends the list's relation of rows. */
+  private val corpus="corpus AS MATERIALIZED("
+  private val rowsOfNamed=" AND s.id=ANY(?::uuid[]))"
+  private def bound(statement: SentStatements.Sent): List[Sql.Param] = statement.bound.map { value =>
+    value.kind match {
+      case "text" => value.value
+      case "int" => value.value.toInt
+      case "long" => value.value.toLong
+      case "boolean" => value.value.toBoolean
+      case "uuid" => UUID.fromString(value.value)
+      case other => fail(s"a bound value of a kind that Sql.bind does not send: $other")
+    }
+  }
+
+  test("OR.R40: a request whose every clause is dropped sends no statement of a leg: no lock statement, no clause's statement, no statement of the heads and none of rows") { database { s =>
+    publish(s,"a",head("copper notes",List("a copper kettle")),_ => east)
+    door(s) { d =>
+      val q=card("copper AND NOT copper"); val parsed=ArchiveExpression.parse(q.expression)
+      assertEquals(ArchiveClauses.route(q,parsed),ClauseRoute.Clauses(Nil))
+      val (found,sent)=d.sent(d.index.sourceSearch("a",q,parsed,Nil,ReadBudget.unrestricted))
+      assertEquals(found,ArchiveSearchResult(ArchiveResult(Nil,0L,None,ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg),true),Nil))
+      assertEquals(sent.filter(sql => sql.startsWith(locks) || sql.contains(admitted) || sql.contains(leg) || sql.contains(metadataLists) || sql.contains(corpus) || sql.contains(lists) || sql.contains("ch_search_chunks")),Nil)
+      // The control: the same door sends them for a request with a clause.
+      val (_,asked)=d.sent(searched(d.index,card("copper")))
+      assert(asked.exists(_.startsWith(locks)) && asked.exists(_.contains(leg)) && asked.exists(_.contains(metadataLists)) && asked.exists(_.contains(corpus)),asked.mkString("\n"))
+    }
+  }}
+
+  test("OR.R42, OR.R16: in the default mode a request gives its transaction the floor of 16 MB of working memory before its first statement that reads a list, and by meaning it sets none; each sends one lock statement, its mode's, before its first clause's statement") { database { s =>
+    publish(s,"a",head("kettle notes",List("a copper kettle")),_ => east)
+    door(s) { d =>
+      val (_,hybrid)=d.executed(searched(d.index,card("copper NOT iron")))
+      val floors=hybrid.zipWithIndex.collect { case (statement,at) if statement.sql.contains(memoryFloor) => at -> bound(statement) }
+      assertEquals(floors.map(_._2),List(List[Sql.Param](ArchiveSearchPolicy.minimumLexicalWorkMemory)))
+      assert(floors.head._1<hybrid.indexWhere(_.sql.contains(lists)),"the floor is set before the first statement that reads a list")
+      assertEquals(hybrid.map(_.sql).filter(_.startsWith(locks)),List(hybridLocks))
+      assert(hybrid.indexWhere(_.sql.startsWith(locks))<hybrid.indexWhere(_.sql.contains(admitted)),"the lock statement precedes the first clause's statement")
+      // By meaning an excluded word still reads the candidates' lists, and the request sets no working memory.
+      val (_,semantic)=d.executed(searched(d.index,card("mode:semantic copper NOT iron")))
+      assert(semantic.exists(_.sql.contains(lists)),"an exclusion reads the candidates' lists")
+      assertEquals(semantic.map(_.sql).filter(_.contains("work_mem")),Nil)
+      assertEquals(semantic.map(_.sql).filter(_.startsWith(locks)),List(semanticLocks))
+      assert(semantic.indexWhere(_.sql.startsWith(locks))<semantic.indexWhere(_.sql.contains(admitted)))
+    }
+  }}
+
+  // ---- The deadline (OR.R33): a table lock and the statement timeout, as ArchiveSearchTest has them for mode:lexical ----
+
+  /** A request that waits for `table`, which another transaction holds, fails `deadline` when the pool's statement
+    * timeout ends the statement that waits, and not before; nothing of a page is answered. `waited`: what the
+    * statement that waited is, the last that the request sent. */
+  private def deadline(s: PostgresStore,table: String,expression: String,waited: String => Boolean): Unit = {
+    val budget=1.second; val slack=5.seconds
+    door(s,config=store => store.config.copy(databaseLimits=store.config.databaseLimits.copy(statementTimeout=budget))) { bounded =>
+      assertEquals(ids(searched(bounded.index,card(expression))).size,1,"the request is answered while nothing is held")
+      s.db.transaction { c =>
+        Sql.exec(c,s"LOCK TABLE $table IN ACCESS EXCLUSIVE MODE")
+        val start=System.nanoTime()
+        val waiting=java.util.concurrent.CompletableFuture.supplyAsync[(Either[String,ArchiveSearchResult],List[String])](() => bounded.sent(try Right(searched(bounded.index,card(expression))) catch { case error: DomainError => Left(error.code) }))
+        val (outcome,sent)=waiting.get((budget+slack).toSeconds,java.util.concurrent.TimeUnit.SECONDS)
+        val elapsed=(System.nanoTime()-start)/1000000
+        assertEquals(outcome,Left("deadline"))
+        assert(elapsed>=budget.toMillis && elapsed<(budget+slack).toMillis,s"unexpected statement deadline: $elapsed ms")
+        assert(waited(sent.last),s"the statement that waited: ${sent.last}")
+      }
+    }
+  }
+  test("OR.R33: a clause's statement that the statement timeout ends while it waits for the word lists fails the request `deadline`, at the configured time and with no page") { database { s =>
+    publish(s,"a",head("kettle notes",List("a copper kettle")),_ => east)
+    deadline(s,"ch_search_words","copper",sql => sql.contains(admitted) && sql.contains(leg) && sql.contains(lists))
+  }}
+  test("OR.R33, OR.R16: the request's lock statement that the statement timeout ends while it waits fails the request `deadline`, at the configured time and with no page") { database { s =>
+    publish(s,"a",head("kettle notes",List("a copper kettle")),_ => east)
+    deadline(s,"ch_lineage_segments","mode:semantic copper",_==semanticLocks)
+  }}
+
+  // ---- A score that is no number (OR.R44) ----
+
+  if(form==SpaceForm.Piece)
+  test("OR.R44: a candidate whose stored vector has the length zero has a score that is no finite number: the request fails `projection`, and the refusal names the session and the chunk, with and without a field; before the vector was made so the request was answered") { database { s =>
+    val sound=publish(s,"a",head("kettle notes",List("a copper kettle")),_ => east)
+    val broken=publish(s,"a",head("gate notes",List("an iron gate")),_ => at(0.2))
+    assertEquals(ids(search(s,card("mode:semantic copper"))),List(sound,broken))
+    val chunk=s.db.transaction { c =>
+      val id=Sql.one(c,"SELECT id FROM ch_search_chunks WHERE session_id=?",broken)(_.getObject(1,classOf[UUID])).get
+      assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET embedding='[0,0,0]' WHERE id=?",id),1)
+      id
+    }
+    for(expression <- List("mode:semantic copper","mode:semantic project:project copper")) {
+      val refused=intercept[DomainError](search(s,card(expression)))
+      assertEquals(refused.code,"projection",expression)
+      assert(refused.detail.contains(broken.toString) && refused.detail.contains(chunk.toString),refused.detail)
+    }
+  }}
+
+  // ---- A candidate without a head (OR.R49) ----
+
+  /** Connections on which the statement of the heads returns no row for a candidate: its last condition, the
+    * candidates' ids, never holds. The rows of a metadata match stay. */
+  private def headless(inner: ponygirls.runtime.JdbcConnectionFactory): ponygirls.runtime.JdbcConnectionFactory = new ponygirls.runtime.JdbcConnectionFactory {
+    def open(url: String,properties: java.util.Properties): java.sql.Connection = {
+      val connection=inner.open(url,properties)
+      java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[java.sql.Connection]),(_,method,raw) => {
+        val args=Option(raw).getOrElse(Array.empty[AnyRef])
+        val sent=(method.getName,args.toList) match {
+          case ("prepareStatement",(sql: String)::Nil) if sql.contains(headsOfCandidates) || sql.contains(headsByKeys) => Array[AnyRef](sql+" AND false")
+          case _ => args
+        }
+        try method.invoke(connection,sent*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+      }).asInstanceOf[java.sql.Connection]
+    }
+  }
+  /** The last condition of the statement of the heads in its two forms: the candidates' ids. */
+  private val headsOfCandidates=" OR r.id IN (SELECT x.id FROM unnest(?::uuid[]) x(id))"
+  private val headsByKeys="WHERE s.id=ANY(?::uuid[]) AND EXISTS(SELECT 1 FROM ch_users ou"
+  test("OR.R49: a candidate session for which the statement of the heads gives no row fails the request `projection`, naming the session, in the default mode and by meaning; a session that only its title selected, which is no candidate, is still answered") { database { s =>
+    val titled=s.postgres.ingest("a",head("harbour log",List("never indexed"))).sessionId
+    door(s,connections=headless) { d =>
+      // No session has a piece yet: the request has no candidate, and the changed statement still gives the title's row.
+      val (byTitle,first)=d.sent(searched(d.index,card("harbour")))
+      assertEquals((ids(byTitle),first.count(_.endsWith(" AND false"))),(List(titled),1))
+    }
+    val found=publish(s,"a",head("kettle notes",List("a copper kettle")),_ => east)
+    door(s,connections=headless) { d =>
+      for(mode <- List("","mode:semantic ")) {
+        val (refused,sent)=d.sent(intercept[DomainError](searched(d.index,card(s"${mode}copper"))))
+        assertEquals(refused.code,"projection",mode)
+        assert(refused.detail.contains(found.toString),refused.detail)
+        assertEquals(sent.count(_.endsWith(" AND false")),1,s"${mode}: the statement of the heads was the one changed")
+      }
+    }
+    assertEquals(ids(search(s,card("copper"))),List(found),"the same request on the store's own connections")
+  }}
+
+  // ---- The plans of the statement of the heads and of the statement of rows (OR.R30, OR.R47) ----
+
+  private def str(node: io.circe.Json,field: String): String = node.hcursor.get[String](field).getOrElse("")
+  private def num(node: io.circe.Json,field: String): Long = node.hcursor.get[Double](field).toOption.fold(0L)(value => math.round(value))
+  private def nodes(json: io.circe.Json): List[io.circe.Json] = json.asArray.map(_.toList.flatMap(nodes)).getOrElse(json.asObject.fold(Nil)(node => json::node.values.toList.flatMap(nodes)))
+  private def loops(node: io.circe.Json): Long = num(node,"Actual Loops")
+  private def returned(node: io.circe.Json): Long = num(node,"Actual Rows")*loops(node)
+  private def reads(plan: io.circe.Json,relation: String): List[io.circe.Json] = nodes(plan).filter(node => str(node,"Relation Name")==relation)
+  /** Of a scan of the sources: whether the sessions' ids that the statement names are a condition of the scan itself
+    * (of its index, or its filter: on an archive of a few hundred sessions the planner may take either), and the rows
+    * it returns. */
+  private def named(scan: io.circe.Json): (Boolean,Long) = ((str(scan,"Index Cond")+str(scan,"Filter")).contains("ANY"),returned(scan))
+  /** The executed plan of a statement as it was sent, in a transaction of a read: planned with its values, or
+    * (`generic`) prepared and executed under `plan_cache_mode = force_generic_plan`, the plan that serves every
+    * execution of a cached statement (PieceRetrievalTest's `plan`). */
+  private def plan(s: PostgresStore,sql: String,args: List[Sql.Param],generic: Boolean): io.circe.Json = IndexedRead.transaction(s.db) { c =>
+    val text=if(!generic) Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+sql,args*)(_.getString(1)).get else {
+      val parts=sql.split("\\?",-1)
+      assertEquals(parts.size-1,args.size,"one bound value a parameter")
+      def constant(value: Sql.Param): String = value match { case text: String => "'"+text.replace("'","''")+"'"; case id: UUID => s"'$id'"; case other => other.toString }
+      Sql.exec(c,"PREPARE archive_clause_case AS "+parts.head+parts.tail.zipWithIndex.map((part,index) => s"$$${index+1}$part").mkString)
+      try {
+        Sql.exec(c,"SET LOCAL plan_cache_mode = force_generic_plan")
+        Sql.one(c,s"EXPLAIN (ANALYZE,FORMAT JSON) EXECUTE archive_clause_case(${args.map(constant).mkString(",")})")(_.getString(1)).get
+      } finally Sql.exec(c,"DEALLOCATE archive_clause_case")
+    }
+    Wire.parse(text)
+  }
+  /** An archive of a size for the plans: of reader a 12 published sessions of one piece with the word `copper`, each
+    * with two generated tags, and 300 heads that are not published, 30 of them with `harbour` in their titles; 20
+    * heads of an owner that reader a may not read, with `harbour` in their titles too. The word index's pending
+    * list is merged and the tables are analysed. Returns the published sessions. */
+  private def sized(s: PostgresStore): List[UUID] = {
+    val published=List.tabulate(12)(n => publish(s,"a",head(f"metal notes $n%02d",List(s"copper number $n"),time=Some(f"2026-02-${n+1}%02dT00:00:00Z")),_ => at(0.05*(n+1)),_ => List(s"topic-$n","metal")))
+    List.tabulate(300)(n => s.postgres.ingest("a",head(if(n%10==0) s"harbour log $n" else s"plain log $n",List(s"never indexed $n"),time=Some(f"2026-01-${n%28+1}%02dT00:${n%60}%02d:00Z"))))
+    List.tabulate(20)(n => s.postgres.ingest("c",head(s"harbour hidden $n",List(s"never indexed $n"))))
+    s.db.transaction { c =>
+      Sql.exec(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)
+      List("ch_sources","ch_revision_info","ch_generations","ch_lineage_tags","ch_generation_tags","ch_search_chunks","ch_search_words").foreach(table => Sql.exec(c,s"ANALYZE $table"))
+    }
+    published
+  }
+  private val visibleHeads=312L
+  private val tagTables=List("ch_lineage_tags","ch_generation_tags")
+
+  test("OR.R47, the plan of the statement of the heads: one pass a request, which reads the reader's sources once and each head's row of the revisions once, by its key, and tests the candidates' ids by one hashed set; by meaning the statement names the candidates' ids alone and reads no other head's row") { database { s =>
+    val published=sized(s)
+    door(s) { d =>
+      val (found,sent)=d.executed(searched(d.index,card("harbour OR copper")))
+      assertEquals(found.page.total,42L,"30 heads by their titles and 12 sessions by their pieces")
+      val heads=sent.filter(_.sql.contains(metadataLists))
+      assertEquals(heads.size,1)
+      assert(sent.indexOf(heads.head)>sent.lastIndexWhere(_.sql.contains(admitted)))
+      for(generic <- List(false,true)) {
+        val executed=plan(s,heads.head.sql,bound(heads.head),generic); val described=s"generic $generic\n${executed.spaces2}"
+        assertEquals(reads(executed,"ch_sources").map(loops),List(1L),s"the sources are read once: $described")
+        val rows=reads(executed,"ch_revision_info")
+        assertEquals(rows.map(node => (str(node,"Node Type"),str(node,"Index Name"),loops(node),returned(node))),List(("Index Scan","ch_revision_info_pkey",visibleHeads,visibleHeads)),s"each head's row once, by its key: $described")
+        assert(nodes(executed).exists(node => str(node,"Filter").contains("hashed SubPlan") && loops(node)>0),s"the candidates' ids are one hashed set: $described")
+      }
+      // By meaning: the candidates' heads by their keys.
+      val (meant,asked)=d.executed(searched(d.index,card("mode:semantic copper")))
+      assertEquals(meant.page.total,12L)
+      assertEquals(asked.count(_.sql.contains(metadataLists)),0)
+      val byKeys=asked.filter(_.sql.contains(headsByKeys))
+      assertEquals(byKeys.size,1)
+      assert(asked.indexOf(byKeys.head)>asked.lastIndexWhere(_.sql.contains(admitted)))
+      for(generic <- List(false,true)) {
+        val executed=plan(s,byKeys.head.sql,bound(byKeys.head),generic); val described=s"generic $generic\n${executed.spaces2}"
+        assertEquals(reads(executed,"ch_sources").map(named),List((true,published.size.toLong)),s"one scan of the sources, given the candidates' ids, returns theirs alone: $described")
+        assertEquals(reads(executed,"ch_revision_info").map(returned).sum,published.size.toLong,s"no other head's row: $described")
+      }
+    }
+  }}
+
+  test("OR.R30, the plan of the statement of a page's rows: one statement a request sends the relation of the list's rows, it names the page's ids, reads as many sources as the page has rows, by their keys, and builds a tag list for each of them and for no other session; on 312 visible sessions") { database { s =>
+    sized(s)
+    door(s) { d =>
+      for(expression <- List("harbour OR copper","mode:semantic copper")) {
+        val (found,sent)=d.executed(searched(d.index,card(expression)))
+        assertEquals(found.page.rows.size,ArchiveSearchPolicy.maximumPageSize,expression)
+        val rows=sent.filter(_.sql.contains(corpus))
+        assertEquals(rows.size,1,s"$expression: one statement sends the relation of rows")
+        assert(rows.head.sql.contains(rowsOfNamed),rows.head.sql)
+        assertEquals(bound(rows.head).last,found.page.rows.map(_.head.id.toString).mkString("{",",","}"),s"$expression: the page's ids")
+        val select=rows.head.sql.substring(rows.head.sql.indexOf("WITH "+corpus))
+        for(generic <- List(false,true)) {
+          val executed=plan(s,select,bound(rows.head),generic); val described=s"$expression, generic $generic\n${executed.spaces2}"
+          assertEquals(reads(executed,"ch_sources").map(named),List((true,found.page.rows.size.toLong)),s"one scan of the sources, given the page's ids, returns the page's alone: $described")
+          assertEquals(reads(executed,"ch_revision_info").map(returned).sum,found.page.rows.size.toLong,described)
+          val tags=nodes(executed).filter(node => tagTables.contains(str(node,"Relation Name")))
+          assert(tags.nonEmpty,described)
+          assertEquals(tags.map(loops).sum,found.page.rows.size.toLong,s"a tag list for each row of the page: $described")
+        }
+      }
+    }
   }}
 }
 class ArchiveClauseSearchTest extends ArchiveClauseSearchCases(SpaceForm.Text)
