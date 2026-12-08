@@ -2,11 +2,10 @@ package chronicle.storage.mongodb
 
 import chronicle.{ArchiveProjection, Check, DomainError, ExpressionHintBounds, ExpressionHintStore, HintField, HintValues, RecordedYoloProfile, TextFold, TextOrder}
 import chronicle.api.*
-import com.mongodb.client.model.Filters
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.{Clock, ZoneOffset}
 import java.time.format.DateTimeFormatter
-import ponygirls.mongodb.{Doc, Query, ReadUnit}
+import ponygirls.mongodb.ReadUnit
 import scala.concurrent.duration.FiniteDuration
 
 /** `ExpressionHintStore` on the MongoDB storage: the values of a field that a reader may be offered. The store keeps
@@ -62,11 +61,9 @@ final class MongoExpressionHints private[mongodb] (storage: StorageUnits, activi
     * description with its latest time, which is its messages' where they have one, before the end and the start of
     * its description. */
   private def heads(unit: ReadUnit, owners: Vector[String], field: HintField): List[String] = {
-    val sources = Sources.collection.in(unit).all(Query(Filters.and(Filters.in("owner", owners*), Filters.eq("tombstone", Doc.flag(false)))).within(statement)).map(Sources.source)
+    val sources = owners.flatMap(Sources.owned(unit, _, Some(statement)))
     val owner = sources.map(source => source.id -> source.owner).toMap
-    sources.map(source => source.id -> source.head).grouped(MongoActivity.IdsAStatement).toList.flatMap { keys =>
-      Revisions.collection.in(unit).all(Query(Filters.in("_id", keys.map(Revisions.key(_, _))*)).projected(Revisions.describedFields).within(statement)).map(Revisions.described)
-    }.flatMap { revision =>
+    sources.map(source => source.id -> source.head).grouped(MongoActivity.IdsAStatement).toList.flatMap(Content.descriptions(unit, _, Some(statement)).values).flatMap { revision =>
       val request = revision.request
       val last = revision.last.orElse(ArchiveProjection.parsedTime(request.metadata.endedAt).map(_.toString)).orElse(ArchiveProjection.parsedTime(request.metadata.startedAt).map(_.toString))
       described(owner(revision.source), request.metadata, request.source, last, field)
@@ -96,7 +93,7 @@ final class MongoExpressionHints private[mongodb] (storage: StorageUnits, activi
       case None => storage.reading(readable(_, reader)); Nil
       case Some(selected) => target match {
         case _: ExpressionHintTarget.Archive if generatedTagFields(selected) =>
-          val (own, offered) = SearchPorts.indexed(storage) { unit =>
+          val (own, offered) = Reads.answered(storage, indexed = true) { unit =>
             val owners = readable(unit, reader)
             (heads(unit, owners, selected), published(unit, owners, folded, limit))
           }

@@ -1,8 +1,8 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccessEpochs, ActivityClaimOrderView, Check, CorpusExpressionHintIndex, DomainError, EmbeddingSpaceDescriptor, ExpressionHintIndex, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords,
+import chronicle.{ActivityClaimOrderView, Check, CorpusExpressionHintIndex, DomainError, EmbeddingSpaceDescriptor, ExpressionHintIndex, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords,
   SessionScope, SessionScopePolicy, TagSearchPolicy, TagSearchQuery, TextFold}
-import chronicle.api.{Facet, FacetsResult, SearchCountScope, SearchFilter, SearchHit, SearchMode, SearchQuery, SearchResult, SessionInfo}
+import chronicle.api.{Facet, FacetsResult, SearchCountScope, SearchFilter, SearchHit, SearchMode, SearchQuery, SearchResult}
 import io.circe.Json
 import java.time.Clock
 import java.util.UUID
@@ -125,18 +125,20 @@ private[mongodb] object SearchPages {
   * exact, a comparison of every vector of the corpus's runs, under a scope too, so that no read is refused for a leg
   * that came short.
   *
-  * '''Bounds.''' Each statement of this concern's own in an admitted read is ended by the server after
-  * [[SearchLimits.admittedStatement]], and in any read at the store's bound of a statement: the read then fails
-  * `DeadlineExceeded` and returns nothing. The reads through content's readers, of the page's sources and of their
-  * revisions by their keys, run under the store's bound. A lexical read costs the entries that hold its rarest word,
-  * and the semantic leg every vector of the filtered corpus, on one thread: beyond some hundred thousand of either a
-  * read ends at its bound (the README has the measured costs). What reaches the process is a page: at most 100 hits,
-  * 300 facet values or 100 tags, the pieces of two legs, 1 000 each, and the ids of a scope's sessions. */
+  * '''Bounds.''' Each statement of this concern's own in an admitted read, and the read of the hits' descriptions,
+  * is ended by the server after [[SearchLimits.admittedStatement]], and in any read at the store's bound of a
+  * statement: the read then fails `DeadlineExceeded` and returns nothing. The reads of the reader's user and target,
+  * of the indexing epoch and of sources by their ids (a scope's and a page's) run under the store's bound. A lexical
+  * read costs the entries that hold its rarest word, and the semantic leg every vector of the filtered corpus, on one
+  * thread: beyond some hundred thousand of either a read ends at its bound (the README has the measured costs). What
+  * reaches the process is a page: at most 100 hits, 300 facet values or 100 tags, the pieces of two legs, 1 000 each,
+  * and the ids of a scope's sessions. */
 private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
   import SearchStatements.{Corpus, Facts, Found, Page}
 
   private def bound(budget: ReadBudget): Option[FiniteDuration] = budget match { case ReadBudget.Unrestricted => None; case _ => Some(limits.search.admittedStatement) }
-  private def indexed[A](work: ReadUnit => A): A = SearchPorts.indexed(this)(work)
+  /** A read's unit, with the port's last step of a read that can return indexed content ([[Reads.answered]]). */
+  private def indexed[A](work: ReadUnit => A): A = Reads.answered(this, indexed = true)(work)
   private def space: String = EmbeddingSpaceDescriptor.from(deployment.embedding).id
   private def compatible(profile: String): Boolean = executable.profiles.exists(known => known.profile == profile && known.embedding.id == space)
 
@@ -201,12 +203,9 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
       answer(unit, of, found, q.mode, readBudget, within)
     }
   }
-  /** What a read of a session charges first, the session's view: the head revision, and the published generation
-    * with its revision. */
-  private def viewCharge(source: StoredSource, published: PublishedGeneration): Long = JsonUtf8Size(Json.obj("revision" -> Json.fromInt(source.head),
-    "published" -> Json.fromString(published.generation.toString), "indexed" -> Json.fromInt(published.revision)))
-  /** The port's charges in their order, and the hits: the references; each hit's view, charged and then refused as a
-    * read of the session refuses a view it is given; the hits' rows, from the stored costs; then the rows. */
+  /** The port's charges in their order, and the hits: the references; each hit's view, charged as a read of the
+    * session charges it ([[Reads.viewCharge]]) and then refused as that read refuses a view it is given; the hits'
+    * rows, from the stored costs; then the rows, each session as a read of it shows it ([[Reads.info]]). */
   private def answer(unit: ReadUnit, of: Reader, page: Page, mode: SearchMode, budget: ReadBudget, within: Option[FiniteDuration]): SearchResult = {
     def reference(hit: Option[Found]): Long = JsonUtf8Size(Json.obj("total" -> Json.fromInt(page.total), "id" -> hit.fold(Json.Null)(found => Json.fromString(found.piece.toString)),
       "generation" -> hit.fold(Json.Null)(found => Json.fromString(found.publication.generation.toString)), "session_id" -> hit.fold(Json.Null)(found => Json.fromString(found.publication.source.toString)),
@@ -215,12 +214,10 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     val sources = Sources.all(unit, page.hits.map(_.publication.source))
     val viewed = page.hits.map { hit =>
       val publication = hit.publication
-      val shown = for {
-        source <- sources.get(publication.source) if !source.tombstone && of.owners.contains(source.owner)
-        published <- source.published if published.generation == publication.generation && published.revision == publication.revision
-      } yield source -> published
-      val (source, published) = shown.getOrElse(throw DomainError("projection", "search session projection missing"))
-      budget.admit(viewCharge(source, published))
+      val source = sources.get(publication.source).filter(source => !source.tombstone && of.owners.contains(source.owner) &&
+        Reads.published(source, ownersIndexing).exists(published => published.generation == publication.generation && published.revision == publication.revision))
+        .getOrElse(throw DomainError("projection", "search session projection missing"))
+      budget.admit(Reads.viewCharge(source, ownersIndexing))
       Check(!publication.retired, "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
       Check(publication.current, "unavailable", "indexed content view is not in the current passage format")
       hit -> source
@@ -236,14 +233,13 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
       }.foldLeft(0L)(Math.addExact)
     }
     val hits = if (viewed.isEmpty) Nil else {
-      val revisions = Content.descriptions(unit, viewed.map((hit, _) => hit.publication.source -> hit.publication.revision))
+      val revisions = Content.descriptions(unit, viewed.map((hit, _) => hit.publication.source -> hit.publication.revision), within)
       val chunks = SearchStatements.chunks(unit, keys, within)
       viewed.toList.map { (hit, source) =>
         val publication = hit.publication
         val stored = revisions.getOrElse(publication.source -> publication.revision, throw DomainError("projection", "search session projection missing")).request
         val chunk = chunks.getOrElse(hit.key, throw DomainError("projection", "search chunk projection missing"))
-        SearchHit(SessionInfo(publication.view, source.id, source.owner, source.head, Some(publication.revision), stored.metadata, stored.source, stored.completion, stored.redacted),
-          List(chunk.copy(score = hit.score)), hit.score)
+        SearchHit(Reads.info(source, publication.view, stored, ownersIndexing), List(chunk.copy(score = hit.score)), hit.score)
       }
     }
     val leg = mode != SearchMode.Lexical
@@ -297,13 +293,6 @@ private[mongodb] object SearchPorts {
   /** The collections of the concern, which a start makes with their indexes ([[Catalogue]]): none. The search index
     * writes nothing and reads the collections of the publications and of content. */
   val collections: Vector[Collection] = Vector.empty
-  /** A read of indexed content: `work` in one unit, and then the port's last step, the indexing epoch of that unit's
-    * state read again by a second one, `unavailable` where it is another. */
-  def indexed[A](storage: StorageUnits)(work: ReadUnit => A): A = {
-    val (answer, epoch) = storage.reading { unit => val observed = Epochs.indexing(unit); (work(unit), observed) }
-    Check(storage.reading(Epochs.indexing) == epoch, "unavailable", AccessEpochs.indexingChanged)
-    answer
-  }
 }
 
 /** The bounds that the reads of the search index and of the expression hints keep ([[Limits.search]]), given to the
@@ -314,7 +303,9 @@ private[mongodb] object SearchPorts {
   *                          admitted budget, and every statement of a hint's read, whatever else bounds the read: the
   *                          read then fails `DeadlineExceeded`. An unrestricted read's statements run under the
   *                          store's bound of a statement */
-final case class SearchLimits(admittedStatement: FiniteDuration)
+final case class SearchLimits(admittedStatement: FiniteDuration) {
+  require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of a statement is whole milliseconds")
+}
 object SearchLimits {
   /** 5 s: the bound that `chronicle.ReadBudget` states for a statement of an admitted read on every backend, and that
     * PostgreSQL's hint store gives each of its statements. */
