@@ -679,10 +679,11 @@ trait SessionArchive extends IndexCheckpoints with JobClaims {
     * connection behind no publication's statements, failure records or other units), and a renewal waits there only
     * for a unit that holds a row its claim is checked against; with a pool of one connection it has one admission for
     * everything, and a statement that lasts long, a publication's among them, delays renewals too. A store that
-    * orders its units of work lets a renewal wait for the units in front of it, each short (what lasts long, a
-    * publication's parts and a revision's content, is written outside units), and may refuse it for another process's
-    * commit ([[StorageFailureClass.ConflictWithWriter]]), after which the lease is as it was and the caller renews
-    * again. A worker renews long before the lease's end (Worker.Leases) for all of these. */
+    * orders its units of work lets a renewal wait for the units in front of it, each short (on ClickHouse what lasts
+    * long, a publication's parts and a revision's content, is written outside units; on MongoDB it is written in
+    * units of its own, each within the bounds of what one unit of that store holds), and may refuse it for another
+    * process's commit ([[StorageFailureClass.ConflictWithWriter]]), after which the lease is as it was and the caller
+    * renews again. A worker renews long before the lease's end (Worker.Leases) for all of these. */
   def renew(claim: Claim, leaseSeconds: Int): Boolean
   /** Final authorization after model request admission. This transaction ends before dispatch. */
   def authorizeModelDispatch(claim: Claim): Unit

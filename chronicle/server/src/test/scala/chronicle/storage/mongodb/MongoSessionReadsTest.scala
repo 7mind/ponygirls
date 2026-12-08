@@ -212,6 +212,36 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     }
   }}
 
+  test("every statement of the reads goes by an index and examines the keys of what it answers: a page of a hundred messages a hundred keys of the heads, whatever its position; a message's id one key of the index of the ids; a status page the keys of the reader's jobs; Find the keys of the pieces past its cursor; the context of a message the keys of the pieces that it asks about") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val all = (0 until 300).map(index => s"m$index" -> (s"message $index " + (if (index % 100 == 7) "needle" else "plain"))).toList
+    val id = storage.ingest("a", revision(identity(), 0, all)).sessionId
+    (0 until 5).foreach(_ => storage.ingest("b", Fixtures.snapshot()))
+    val log = new StatementLog(fixture)
+    def plans(read: => Any): Vector[Statement] = { val statements = log.during { read; () }; assert(statements.nonEmpty && !statements.exists(_.scanned), statements.mkString("; ")); statements }
+    def on(statements: Vector[Statement], collection: String): Vector[(Option[String], Long, Long, Long)] = statements.filter(_.collection == collection).map(statement => (statement.plan, statement.keys, statement.documents, statement.answered))
+    try {
+      val byKey = Some("IXSCAN { _id: 1 }")
+      val page = plans(storage.messages("a", id, 200, 100, None, limited(1L << 30)))
+      assertEquals(on(page, "ch_messages"), Vector((byKey, 100L, 100L, 100L), (byKey, 100L, 100L, 100L)), "the numbers of a page, and its heads")
+      assertEquals(on(page, "ch_message_pieces"), Vector((byKey, 100L, 100L, 100L)))
+      assertEquals(on(plans(storage.messages("a", id, 0, 100, None)), "ch_messages").map(_._2), Vector(100L, 100L), "a page at the first position examines as many keys")
+      assertEquals(on(plans(storage.locateMessage("a", id, ContentView(1, None), "m299")), "ch_messages"), Vector((Some("IXSCAN { epoch: 1, id: 1 }"), 1L, 1L, 1L)))
+      assertEquals(on(plans(refused(storage.locateMessage("a", id, ContentView(1, None), "absent"))), "ch_messages"), Vector((Some("IXSCAN { epoch: 1, id: 1 }"), 0L, 0L, 0L)))
+      val status = plans(storage.statuses("a", 0, 100, limited(1L << 30)))
+      assertEquals(on(status, "ch_jobs").map(found => (found._1.map(_.takeWhile(_ != '}')), found._2)), Vector((Some("COUNT_SCAN { owner: 1, _id: 1 "), 1L), (Some("IXSCAN { owner: 1, _id: 1 "), 1L), (Some("IXSCAN { owner: 1, _id: 1 "), 1L)),
+        "the count, a scan of the keys alone, the costs and the page read the reader's one job and none of another owner's five")
+      val found = plans(assertEquals(storage.searchSessionMessages("a", id, ContentView(1, None), "NEEDLE", None, 2).hits.map(_.position), List(7, 107)))
+      assertEquals(on(found, "ch_message_pieces"), Vector((byKey, 208L, 208L, 3L)), "the pieces to the third message that holds the literal, the page's lookahead")
+      val next = storage.searchSessionMessages("a", id, ContentView(1, None), "NEEDLE", None, 2).nextCursor
+      assertEquals(on(plans(storage.searchSessionMessages("a", id, ContentView(1, None), "NEEDLE", next, 2)), "ch_message_pieces"), Vector((byKey, 192L, 192L, 1L)), "from the position after the cursor's to the revision's last")
+      val around = plans(storage.readMessageContext("a", id, ContentView(1, None), Span("m150", 2, 5), 0, 2048))
+      assertEquals(on(around, "ch_message_pieces").map(_._4), Vector(1L, 5L, 5L), "the anchor's piece for its flags; the pieces of the five messages read, for their measures and for their parts")
+      assertEquals(on(around, "ch_messages").map(found => (found._1, found._4)), Vector((Some("IXSCAN { epoch: 1, id: 1 }"), 1L), (byKey, 4L), (byKey, 5L)), "the anchor by its id; the four heads after it; the heads of the excerpts")
+      assert((on(around, "ch_message_pieces") ++ on(around, "ch_messages")).forall((_, keys, documents, answered) => documents == answered && keys <= answered + 1), around.mkString("; "))
+    } finally log.close()
+  }}
+
   test("a message page is its positions in order across the appends of its epoch, as many as asked for and no further than the revision, and holds the longest run whose rows fit the page's bound, at least one; a text of several pieces and an empty one are read as they were sent") { MongoFixture { fixture =>
     val storage = started(fixture, small)
     val of = identity()
@@ -402,6 +432,20 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
       "statuses" -> (() => storage.statuses("a", 0, 100)), "locateMessage" -> (() => storage.locateMessage("a", id, view(1), "m1")), "session" -> (() => storage.session("a", id))).foreach { (name, read) =>
       assertEquals(bounds(read()).map(_._2).distinct, Vector(stores), name)
     }
+    // The reads of sources, of revisions and of messages that another concern's read under a budget calls travel with
+    // the bound that it gives them, each of their statements.
+    val within = Some(1234.millis)
+    val extent = revisionOf(storage, id, 1).extent
+    val called = sent(fixture) {
+      storage.reading { unit =>
+        Sources.get(unit, id, within); Sources.all(unit, List(id), within); Sources.owned(unit, "a", within); Sources.readable(unit, "a", id, within)
+        Content.extent(unit, id, 1, within); Content.extents(unit, id, List(1), within); Content.revision(unit, id, 1, within); Content.revisions(unit, List(id -> 1), within)
+        Content.descriptions(unit, List(id -> 1), within); Content.description(unit, id, 1, within); Content.described(unit, id, 1, within)
+        Content.values(unit, extent, Content.sizes(unit, extent, 0, 1, within), within); Content.locate(unit, extent, "m0", within)
+      }
+      ()
+    }.filterNot(statement => statement.named.endsWith("getmore") || statement.named == "ch_users query")
+    assertEquals((called.size, called.map(_.bound).distinct), (15, Vector(Some(1234L))), called.mkString("; "))
     // Real time, of the server: a storage whose admitted statements are ended after a millisecond does not fetch 31 MiB.
     val quick = beside(fixture, Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 1.milli)))
     val page = storage.messages("a", id, 0, 100, Some(view(1)))

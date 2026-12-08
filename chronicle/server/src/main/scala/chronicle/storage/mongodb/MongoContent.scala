@@ -181,8 +181,10 @@ private[mongodb] object Content {
     Revisions.collection.in(unit).first(ContentRows.bounded(Query.id(Revisions.key(source, revision)).projected(Revisions.extentFields), within)).map(Revisions.extent)
   def extent(unit: ReadUnit, source: UUID, revision: Int): Option[RevisionExtent] = extent(unit, source, revision, None)
   /** The extents of the revisions `revisions` of `source`, each that the source has: one statement, by their keys. */
-  def extents(unit: ReadUnit, source: UUID, revisions: Iterable[Int]): Map[Int, RevisionExtent] = if (revisions.isEmpty) Map.empty else
-    Revisions.collection.in(unit).all(Query(Filters.in("_id", keys(revisions.map(source -> _)))).projected(Revisions.extentFields)).map(Revisions.extent).map(found => found.revision -> found).toMap
+  def extents(unit: ReadUnit, source: UUID, revisions: Iterable[Int], within: Option[FiniteDuration]): Map[Int, RevisionExtent] = if (revisions.isEmpty) Map.empty else
+    Revisions.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", keys(revisions.map(source -> _)))).projected(Revisions.extentFields), within)).map(Revisions.extent)
+      .map(found => found.revision -> found).toMap
+  def extents(unit: ReadUnit, source: UUID, revisions: Iterable[Int]): Map[Int, RevisionExtent] = extents(unit, source, revisions, None)
   /** The revision `revision` of `source`, its whole document, which holds the envelope; None for a revision the
     * source does not have. */
   def revision(unit: ReadUnit, source: UUID, revision: Int, within: Option[FiniteDuration]): Option[StoredRevision] =
@@ -190,8 +192,9 @@ private[mongodb] object Content {
   def revision(unit: ReadUnit, source: UUID, revision: Int): Option[StoredRevision] = this.revision(unit, source, revision, None)
   /** The revisions `keys`, each a source and a revision of it, whole: each that the store has. One statement, by
     * their keys; a caller bounds how many it names, since each answers its envelope. */
-  def revisions(unit: ReadUnit, keys: Iterable[(UUID, Int)]): Map[(UUID, Int), StoredRevision] = if (keys.isEmpty) Map.empty else
-    Revisions.collection.in(unit).all(Query(Filters.in("_id", this.keys(keys)))).map(Revisions.revision).map(found => (found.source, found.revision) -> found).toMap
+  def revisions(unit: ReadUnit, keys: Iterable[(UUID, Int)], within: Option[FiniteDuration]): Map[(UUID, Int), StoredRevision] = if (keys.isEmpty) Map.empty else
+    Revisions.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", this.keys(keys))), within)).map(Revisions.revision).map(found => (found.source, found.revision) -> found).toMap
+  def revisions(unit: ReadUnit, keys: Iterable[(UUID, Int)]): Map[(UUID, Int), StoredRevision] = revisions(unit, keys, None)
   /** The descriptions of the revisions `keys`, each that the store has: their envelopes and latest times and nothing
     * else of their documents. One statement, by their keys. */
   def descriptions(unit: ReadUnit, keys: Iterable[(UUID, Int)], within: Option[FiniteDuration]): Map[(UUID, Int), DescribedRevision] = if (keys.isEmpty) Map.empty else

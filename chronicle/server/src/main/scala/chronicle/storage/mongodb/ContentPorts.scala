@@ -16,8 +16,9 @@ import scala.concurrent.duration.*
   * The page of a view's chunks is this concern's read over two functions of the publications: the generation that a
   * view names ([[PublicationPorts.forView]]) and the page of a generation's chunks ([[PublicationPorts.chunkPage]]).
   *
-  * Unit C1 builds the concern in this file. The rest of the storage names three things of it: this trait,
-  * [[ContentPorts.collections]] and [[ContentLimits]]. */
+  * The documents of the concern and their reads are [[Sources]], [[Revisions]] and [[Content]]; how a revision is
+  * cut, [[Cut]]; the units of an ingest, [[Ingest]]; what the reads of a session are made of, [[Reads]]. The rest of
+  * the storage names three things of the concern: this trait, [[ContentPorts.collections]] and [[ContentLimits]]. */
 private[mongodb] trait ContentPorts extends SessionArchive with SessionReads with StorageUnits {
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
   /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
@@ -152,9 +153,9 @@ private[mongodb] object ContentPorts {
   * @param unitBytes the bytes of documents that one unit of an ingest writes at the most, beside the bounds of every
   *                  unit ([[UnitBounds]]); a larger document is written alone. Production: 32 MiB. With a cache of
   *                  1 GiB, units of 33, 65 and 131 MiB of content committed in 0.25 to 0.8 s and one of 196 MiB was
-  *                  refused by the server; the largest request of the example configuration (8 MiB of body) writes
-  *                  about 30 MiB at the most: its text twice as octets, once and a half as its fold and a tenth of
-  *                  that again
+  *                  refused by the server. The largest request of the example configuration (8 MiB of body) is
+  *                  within it: it writes 30 MiB at the most, its text twice as octets and its fold, which has at
+  *                  most one and a half bytes for a byte of the text, with a tenth more for what follows each slice
   * @param admittedStatement after how long a statement of a read under an admitted budget is ended, and every
   *                          statement of Find and of the context of a message whatever their budget. Production:
   *                          5 seconds, the deadline class of `ReadBudget` and the two reads' own deadline

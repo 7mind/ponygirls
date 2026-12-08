@@ -154,6 +154,20 @@ final class MongoContentRowsTest extends munit.FunSuite {
     }
     storedRow(storage.reading(Content.extent(_, id, 7)))
     storedRow(storage.reading(Content.extents(_, id, List(1, 7))))
+    // The latest time of a revision's messages is the text of an instant as this storage writes it, kept with every
+    // digit: a text that is no instant, and an instant written another way, are no documents of this storage.
+    List("yesterday", "2026-01-01", "2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00+00:00", "").zipWithIndex.foreach { (text, index) =>
+      revised(10 + index)(_.put("last", Doc.text(text)))
+      storedRow(storage.reading(Content.revision(_, id, 10 + index)))
+      storedRow(storage.reading(Content.descriptions(_, List(id -> (10 + index)), None)))
+      storedRow(storage.reading(Content.layout(_, id, 10 + index)))
+      assertEquals(storage.reading(Content.extent(_, id, 10 + index)), Some(RevisionExtent(id, 10 + index, 1, 1)), "an extent reads no time")
+    }
+    List("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.500Z", "2026-01-01T00:00:00.123456789Z", "+12026-01-01T00:00:00Z", "-0001-12-31T23:59:59.000001Z").zipWithIndex.foreach { (text, index) =>
+      revised(20 + index)(_.put("last", Doc.text(text)))
+      assertEquals(storage.reading(unit => (Content.revision(unit, id, 20 + index).flatMap(_.last), Content.descriptions(unit, List(id -> (20 + index)), None).values.flatMap(_.last).toList,
+        Content.layout(unit, id, 20 + index).flatMap(_.last))), (Some(text), List(text), Some(text)))
+    }
     // Keys that this storage does not write.
     List(s"$id/1", s"$id/000000000a", s"$id/0000000001/0", s"${id.toString.toUpperCase}/0000000001", s"$id/9999999999").foreach { key =>
       val document = Revisions.document(stored); document.put("_id", Doc.text(key))
@@ -198,6 +212,7 @@ final class MongoContentRowsTest extends munit.FunSuite {
     assertEquals(storage.reading(unit => (Sources.keyed(unit, "a", mine.key), Sources.keyed(unit, "b", mine.key), Sources.keyed(unit, "a", other.key))), (Some(mine), None, None))
     assertEquals(storage.reading(Sources.all(_, List(mine.id, removed.id, UUID.randomUUID(), mine.id))), Map(mine.id -> mine, removed.id -> removed))
     assertEquals(storage.reading(Sources.all(_, Nil)), Map.empty[UUID, StoredSource])
+    assertEquals(storage.reading(Sources.all(_, List(mine.id, other.id, UUID.randomUUID()), Some(scala.concurrent.duration.Duration(5, "s")))), Map(mine.id -> mine, other.id -> other))
     // An owner's sources that were not removed, by the owner's keys of the index.
     val second = source("a", 3)
     storage.writing(Sources.insert(_, second))

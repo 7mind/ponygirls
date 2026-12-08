@@ -1425,6 +1425,101 @@ new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
   sessions while it is an enabled user), and every owner's indexing is one value (`StorageUnits.ownersIndexing`, an
   `Indexing`: the configuration's default, in epoch 0).
 
+**Content, Find and the context of a message** (unit C1 of the build; `MongoContentRows.scala`, `MongoContent.scala`,
+`MongoIngest.scala`, `MongoReads.scala`, `MongoFind.scala`). Built: `SessionArchive.ingest`; of `SessionReads`
+`session`, `readSession`, `messages`, `pageChunks` (its frame: the page of a generation's chunks is the
+publications'), `locateMessage` and `statuses`; `MessageSearchReader` and `ContextReader`; and what a claim reads of
+its revision (`Content.claimed`).
+
+- **Seven collections.** `ch_sources` (`<source>`: owner, source key, head, `tombstone`, the producer's session id,
+  and the published generation that a publication's switch sets; the indexes `keyed` on owner and source key,
+  unique, and `produced` on owner and producer), `ch_revisions` (`<source>/<revision>`: binding, the revision that
+  began its epoch, the count of messages, the files, the message chain, the latest time of its messages, what its
+  description costs a read, and the request without messages and files as its JSON text; written once),
+  `ch_receipts` (`<source>/<request id>`), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
+  with what a read charges and cuts by; the index `named` on epoch and message id), `ch_message_pieces`
+  (`<source>/<base>/<position>/<n>`: the text), `ch_raw` (`<source>/<base>/<file>/<byte>`: strides of 1 MiB) and
+  `ch_ingests` (`<owner>/<source key>`: who owns the content that no revision holds). An epoch is the content of
+  revisions that each extend the one before; it is named by its source and the revision that began it. A revision
+  holds the messages below its count and the bytes of each raw file below that file's size, and **every read reads
+  a revision below its counts**.
+- **A text is pieces**: the bytes of its UTF-8 form in steps of 64 KiB, each byte stored as the code point of its
+  number, so that the server cuts and measures a text by bytes (it cuts a string only between characters, and has
+  no operator on binary); and beside each step a slice of the text's fold (at most 128 KiB) followed by the next
+  12 288 bytes of the fold, the longest fold of a literal that Find takes, so that an occurrence lies whole in the
+  piece where it begins. A byte above 0x7F takes two bytes in the store.
+- **`ingest`.** A unit that only reads decides (the port's refusals in PostgreSQL's order, or the receipt of a
+  repeat) and reads what the request may extend; the content is cut in the process; then the units that may write,
+  each of which decides again at its own state before its first write. An ingest that fits one unit (25 000
+  documents, 100 000 index entries, 32 MiB of content) is one unit of inserts: content, revision, source, the jobs'
+  head switch and the receipt together. **A larger one writes its content in units of its own, each within those
+  bounds, and names it in a last one**, so an ingest is bounded by the configuration alone. Meanwhile the document
+  of `ch_ingests` says that the source holds content that no revision holds, and no reader finds any of it. An
+  ingest that meets that document, of an attempt in flight or of an abandoned one, takes the ownership over in its
+  first unit, deletes in bounded units what no revision holds, writes its own content and names it; the attempt it
+  took over fails at its next unit, `ConflictWithWriter` (state `ingest-owner`), and is made again by its caller.
+- **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
+  content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
+  of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
+  A page of messages reads the numbers of its positions, is cut and charged by them, and then reads the heads and
+  the pieces by two ranges of keys. A status page counts and pages by the jobs' index of their owners. Find is
+  statements over the pieces' folds that the server matches by bytes, in the order of the keys. The context of a
+  message is computed in the process from numbers: whether a byte continues a scalar, and what a part of a text
+  measures. Each statement of content in a read under an admitted budget, and in Find and the context whatever
+  their budget, is ended after 5 seconds (`DeadlineExceeded`; `deadline` from the two); the two reads of a user and
+  of the indexing epoch by their ids have the store's bound.
+- **Other than on ClickHouse.**
+  - Nothing is staged: a revision's content is written inside units. So a unit of an ingest lasts as long as its
+    content takes to write, the process's other writing units wait behind it (a renewal of a lease among them),
+    and of two processes' open units the one that ends later is refused and its ingest made again by the caller
+    (`StoreUnits`: 20 times): a large ingest beside a second process that commits often can use its repeats up and
+    is then answered as an unavailable store. Two ingests of one source that are both larger than a unit take the
+    ownership from each other until one of them names its revision or one caller's repeats are used up.
+  - What an abandoned attempt of a large ingest wrote (a process that ended between two of its units) stays, read
+    by nobody, until the next ingest of that source deletes it. Nothing sweeps it.
+  - One document holds 16 MiB (`MongoStore.DocumentBytes`). A text and a raw file are cut and have no bound of
+    their own; a request whose revision's document (the request without messages and files) or one of whose
+    messages without its text would measure more is refused whole, `UnitTooLarge` (states `revision-row`,
+    `message-row`), before anything is written. On ClickHouse a revision's row holds 11 MiB; PostgreSQL has no
+    such bound.
+  - Not stored, because no member that is built here reads them: the fragments of the lexical projection
+    (`ArchiveProjection.fragments`, which `ingest`'s port states and the archive index reads) and the keys of raw
+    records (which uploads read). The first would be a collection keyed as the pieces are, the second one keyed
+    `<source>/<base>/<record>`. Nor the archive projection of a head and the digest state of a raw file.
+  - Nothing removes a source or sets `tombstone`; a source is read by its owner alone. The raw files' port is not
+    built: `Content.raw` reads a file whole, for the suites.
+  - The rows that a context read charges between its view and its excerpts are those of the storage on
+    ClickHouse, not PostgreSQL's (the port leaves them to the backend).
+- **What does not hold, as on ClickHouse.** Find has no index: it reads every fold of the revision past its cursor
+  until its page is full, half a GiB of folds a second in the run below, and answers `deadline` for a revision
+  whose folds take longer than 5 seconds. A status page's count reads every key of the reader's jobs in their
+  index, and a page at an offset skips the keys before it.
+- **What it costs** (`MongoContentMeasurement`, run by hand on an owned server under production's limits; one run,
+  load 90 to 106; medians of 51 ingests and of 21 reads). An ingest of 20 messages of 300 bytes: a first revision
+  16 statements, in a unit that reads and one that writes, 28 ms; an append of two messages 20 statements, 21 ms.
+  10 000 such messages: one unit of 20 004 documents, 1.0 s. 100 101 messages without a text: 6 units, 2.2 s. 50 000 messages of 1 KiB (121 MiB of texts and raw): 9
+  units, 7.7 s. One message of 20 MiB of two-byte letters with as much raw: 4 units, 1.2 s. `session` 3.9 ms; a
+  page of 100 messages 7 to 9 ms, at any position; `locateMessage` 2.3 ms; a status page 4.4 ms; the message of 20
+  MiB read back in 166 ms. Find over 50 000 messages (59 MiB of folds): 126 ms where no message matches, 105 ms
+  for a page of every 500th, 5.8 ms where every message matches. The context of a message, 2 048 bytes a side
+  across four messages or 64 bytes a side inside the message of 20 MiB: 10 ms.
+- Tests: the legs `ArchiveMongoTest` (5 cases), `SessionReadsMongoTest` (4), `SessionReadsBoundaryMongoTest` (2,
+  one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (9) and `MessageContextMongoTest`
+  (12), declared in `MongoContentLegs.scala`: the contracts' cases that name Content, Find and Context and no other
+  part. `MongoContentRowsTest`: each document field by field, a document that is not this store's (`stored-row`),
+  who may read a source, the ranges of keys, what a document measures, and a revision cut and read back.
+  `MongoIngestTest`: what a first revision, an append, an equal and a replacing revision write; the refusals and
+  the replay; the jobs of a head switch; the decision of the unit that writes; two stores; the bound of a document
+  at its last byte; a message of 20 MiB; and an ingest larger than a unit under small bounds: its units, an
+  attempt abandoned for a source that exists and for one that does not, a take-over between two units in one
+  process and with two stores, and that every unit decides again. `MongoSessionReadsTest`: who reads, the views,
+  the charges and that the statements before a charge answer numbers, pages across the appends of an epoch, the
+  status page, the last step, a read beside a writer and beside an ingest in flight, a claim's reads, the bound
+  of an admitted statement. `MongoFindTest`: Find over generated texts and literals against the port's rule and
+  the context over generated anchors and budgets against the in-memory reader, in texts of many pieces; a
+  message of megabytes; one state while a revision lands; the costs, the bounds and `deadline`. `CaseSeam`
+  (`MongoIngestTest.scala`) is a case's place before a named unit or inside it before its commit.
+
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
 
