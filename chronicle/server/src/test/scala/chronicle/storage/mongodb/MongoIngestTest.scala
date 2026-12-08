@@ -14,7 +14,7 @@ import scala.concurrent.duration.*
   * one, once its work has run and before it commits. What the case does there makes units of its own, which are
   * neither counted nor stood around. A unit is named by its name and by how many of that name the storage made
   * before it since the last [[reset]]. */
-private[mongodb] final class Standing extends UnitSeam {
+private[mongodb] final class CaseSeam extends UnitSeam {
   private var asked = Vector.empty[String]
   private var busy = false
   private var before: PartialFunction[(String, Int), Unit] = PartialFunction.empty
@@ -327,7 +327,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("the unit that may write decides again at its own state, in one process: a request that another ingest stored meanwhile answers that ingest's receipt, and the revision is there once; a source that another request advanced is a conflict that names the new head; a source's first revision by two requests is one source, the other's; an owner disabled meanwhile is unauthorized, and nothing is written") { MongoFixture { fixture =>
-    val seam = new Standing
+    val seam = new CaseSeam
     val storage = started(fixture, seam = seam)
     // The same request, stored between the unit that reads and the unit that may write.
     val request = revision(identity(), 0, List("u1" -> "first question"))
@@ -365,7 +365,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("two stores on one database: an ingest whose unit was open while another store's unit committed fails with the store's conflict-with-writer and leaves nothing, no source, no revision, no content, no job; made again, as a route makes a refused unit again, it is the source's first revision") { MongoFixture { fixture =>
-    val seam = new Standing
+    val seam = new CaseSeam
     val storage = started(fixture, seam = seam)
     val other = beside(fixture)
     val request = revision(identity(), 0, List("u1" -> "first question"))
@@ -439,7 +439,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
 
   test("a text is cut into pieces and a raw file into strides, so neither meets the bound of a document: a message of 20 MiB of two-byte letters with as much raw is stored under production's bounds, in several units, each within the bound of a unit's bytes, and is read back as it was sent, by the head's read and by a claim's") { MongoFixture { fixture =>
     val large = config.copy(maxFileBytes = 256L * 1024 * 1024)
-    val seam = new Standing
+    val seam = new CaseSeam
     val storage = started(fixture, seam = seam, of = large)
     val text = "яблоко " * (20 * 1024 * 1024 / 13)
     assert(text.getBytes(UTF_8).length > 20 * 1000 * 1000)
@@ -465,7 +465,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("an ingest larger than a unit writes its content in units of its own, each within the bounds of a unit, and then names it in one unit; meanwhile the source's ownership document says that content of it is unnamed, a reader of the head and of a pinned revision finds none of it, and afterwards nothing is unnamed") { MongoFixture { fixture =>
-    val seam = new Standing
+    val seam = new CaseSeam
     val storage = started(fixture, small, seam)
     val of = identity()
     val first = revision(of, 0, numbered(1))
@@ -512,7 +512,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("a unit of content is bounded by its bytes as well as by its documents: under a small bound of bytes each unit of an ingest holds as many documents as fit it, and one that does not fit it alone") { MongoFixture { fixture =>
-    val seam = new Standing
+    val seam = new CaseSeam
     val bytes = 600L
     val storage = started(fixture, Limits.production.copy(content = small.content.copy(unitBytes = bytes)), seam)
     val request = revision(identity(), 0, numbered(12) :+ ("long" -> ("y" * 700)))
@@ -538,7 +538,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("an attempt that ended between two of its units leaves its content with the ownership document, read by nobody; the next ingest of the source, also one that fits a unit, takes the ownership over in its first unit, deletes what no revision holds in units of deletes alone, each within the bounds of a unit, writes its own content and names it") { MongoFixture { fixture =>
-    val seam = new Standing
+    val seam = new CaseSeam
     val storage = started(fixture, small, seam)
     val of = identity()
     val first = revision(of, 0, numbered(1))
@@ -594,7 +594,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("an abandoned attempt of a source that does not exist yet leaves its content under the id that the ownership document stores; no reader finds a source; the next ingest of that source key takes that id for the source, deletes what was left and stores its own revision; a request that was cut under another id is refused for the other writer and made again under that id") { MongoFixture { fixture =>
-    val seam = new Standing
+    val seam = new CaseSeam
     val storage = started(fixture, small, seam)
     val lost = revision(identity(), 0, numbered(30))
     seam.outside { case (Ingest.ContentUnit, 2) => throw new Abandoned }
@@ -615,7 +615,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     val (early, other) = (revision(identity(), 0, numbered(2)), revision(identity(), 0, numbered(30)))
     val racing = other.copy(source = early.source)
     seam.outside { case (Ingest.FirstUnit, 0) =>
-      val inner = new Standing
+      val inner = new CaseSeam
       val second = beside(fixture, small, inner)
       inner.outside { case (Ingest.ContentUnit, 1) => throw new Abandoned }
       intercept[Abandoned](second.ingest("a", racing))
@@ -631,7 +631,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("an ingest takes the ownership over while the earlier owner is between two of its units, in one process: the earlier attempt fails at its next unit, refused for the other writer, and writes no more; whichever of the two is made again and names its revision first is the head, whole, and the other ends as the port says of that head") { MongoFixture { fixture =>
-    val seam = new Standing
+    val seam = new CaseSeam
     val storage = started(fixture, small, seam)
     val of = identity()
     val first = revision(of, 0, numbered(1))
@@ -640,7 +640,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     // The other attempt takes the ownership over and ends there, before it deleted anything.
     var between = Set.empty[(String, String)]
     seam.outside { case (Ingest.ContentUnit, 3) =>
-      val inner = new Standing
+      val inner = new CaseSeam
       val second = beside(fixture, small, inner)
       between = content(fixture).keySet
       inner.outside { case (Ingest.ClearingUnit, 0) => throw new Abandoned }
@@ -671,7 +671,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("two stores on one database, and an ingest larger than a unit: another store's ingest that takes the ownership over while a unit of content is open refuses that unit, of which nothing exists; one that named its revision between two units ends the attempt as a conflict; in both the head is one request's revision, whole, and nothing is unnamed") { MongoFixture { fixture =>
-    val seam = new Standing
+    val seam = new CaseSeam
     val storage = started(fixture, small, seam)
     val other = beside(fixture, small)
     val of = identity()
@@ -695,7 +695,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
   }}
 
   test("every unit of an attempt decides again before it writes: an owner disabled between two units of content ends the ingest unauthorized, and what it wrote stays unnamed under its ownership until the next ingest of the source, which deletes it") { MongoFixture { fixture =>
-    val seam = new Standing
+    val seam = new CaseSeam
     val storage = started(fixture, small, seam)
     val of = identity()
     val first = revision(of, 0, numbered(1))
