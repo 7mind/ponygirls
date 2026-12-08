@@ -85,6 +85,18 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   private def relations(sql: ArchiveSql): Map[Char,Int] =
     "[, ]([qwvarlge])[0-9]+ AS MATERIALIZED\\(".r.findAllMatchIn(sql.text).map(_.group(1).head).toList.groupMapReduce(identity)(_ => 1)(_+_)
   private def count(s: PostgresStore,sql: String,args: Sql.Param*): Int = s.db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)
+  /** Leaves no entry of the word index pending, as a vacuumed index has none. A fixture whose case reads which
+    * relation the planner chose for the word lists ends with this. The index takes new entries into a pending list
+    * first (`fastupdate`). An insert that grows the list past `gin_pending_list_limit` merges it into the index, and
+    * so does an autovacuum worker when it visits the table; a manual `ANALYZE` does not. The planner charges a scan
+    * of the index for every page of the list, so what a fixture's last merge left decides between the index and a
+    * sequential scan of the lists, and an autovacuum pass while the fixture is written moves that merge. Measured on
+    * 2026-12-08 (PostgreSQL 18.7) with the 5,000 passages of the case of the sentence: written undisturbed they
+    * leave 222 pages pending and the index costs 1,050 against the sequential scan's 1,298; one merge more, after
+    * the 8th to 14th or the 24th to 31st of the 40 publications, leaves 282 to 500 pages, and the planner takes the
+    * sequential scan (index 1,301 to 2,228); with a pass every three seconds 8 of 14 runs of the case failed so.
+    * With the list empty the index costs 103 to 107, whenever a merge or a vacuum came before. */
+  private def settled(s: PostgresStore): Unit = s.db.transaction { c => Sql.exec(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex); () }
   private def text(s: PostgresStore,sql: String,args: Sql.Param*): String = s.db.transaction(c => Sql.one(c,sql,args*)(_.getString(1)).get)
   private def cursorJson(value: String): Json = Wire.parse(new String(Base64.getUrlDecoder.decode(value),UTF_8))
   private def changeCursor(value: String)(change: Json => Json): String = Base64.getUrlEncoder.withoutPadding.encodeToString(change(cursorJson(value)).noSpaces.getBytes(UTF_8))
@@ -453,6 +465,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     }.toList
     val holding=all.map(n => ids(n/passagesEach)).toSet
     assertEquals(holding.size,13)
+    settled(s)
     // The fixture as the store reads it: each frequent word in nearly every passage, all items together in thirteen.
     def lists(word: String): Int = count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ phraseto_tsquery('english',?)",word)
     assertEquals(count(s,"SELECT count(*) FROM ch_search_words"),sessions*passagesEach)
