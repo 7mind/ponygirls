@@ -1,0 +1,693 @@
+package chronicle
+
+import cats.effect.unsafe.implicits.global
+import chronicle.api.*
+import io.circe.Json
+import java.sql.ResultSet
+import java.util.UUID
+import ponygirls.retrieval.{CandidateSql,RetrievalMode}
+import scala.concurrent.duration.*
+import scala.util.Try
+
+/** The statement of a search by meaning as [[PostgresSearch]] built it before the agents' door was put on the
+  * retrieval of pieces (commit 5db9111d3: the branch of the semantic modes of `statement`, for a text whose words
+  * stand together in at most `manyAbove` lists, with `filter` and `visibleChunks` as they stood beside it), kept
+  * here as RankedSearches.manyBefore keeps the statement for many matches of before its two steps. The authorization
+  * and the filter are a sub-select for each row a leg reads; a text's lexical leg takes the best of every matching
+  * piece. OneRetrievalTest holds the door's answers to it where the specification says they are today's
+  * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, OR.R19), and pins its texts by their digests. */
+private[chronicle] object SearchBefore {
+  private def filter(f: SearchFilter): (String,List[Sql.Param]) = {
+    SearchPolicy.validate(f)
+    val b = List.newBuilder[String]; val p = List.newBuilder[Sql.Param]
+    List(("project",f.project),("gitBranch",f.gitBranch)).foreach { case (key,v) => v.foreach { s => b += s"r.metadata->>'$key'=?"; p += s } }
+    val started=PostgresSearch.start("r.metadata->>'startedAt'")
+    f.after.foreach { s => b += s"$started>=?::timestamptz"; p += s }
+    f.before.foreach { s => b += s"$started<=?::timestamptz"; p += s }
+    val generated=s"ch_generations tagged_g CROSS JOIN LATERAL ${GenerationRows.tags("tagged_g.id","tagged_g.lineage","tagged_g.lineage_version")} tagged WHERE tagged_g.id=s.published AND"
+    f.tags.foreach { s => b += s"((r.metadata->'tags') @> ?::jsonb OR EXISTS(SELECT 1 FROM $generated tagged.tag=?))"; val tag=io.circe.Json.arr(io.circe.Json.fromString(s)).noSpaces; p += tag; p += s }
+    (b.result().map(" AND "+_).mkString,p.result())
+  }
+  def statement(archive: PostgresArchive,config: Config,reader: String,q: SearchQuery,asked: List[Double],form: StoredVector,pass: LegPass,scope: Option[String]): SearchStatement = {
+    Check(q.mode!=SearchMode.Lexical,"test","the statement kept here is of a mode that ranks by meaning")
+    val (fs,fp)=filter(q.filter)
+    val (in,ids)=scope.fold(("",List.empty[Sql.Param]))(named => (" AND ch.session_id=ANY(?::uuid[])",List(named)))
+    val (listedIn,listedIds)=scope.fold(("",List.empty[Sql.Param]))(named => (" AND CASE WHEN ch.session_id IN (SELECT named.id FROM unnest(?::uuid[]) named(id)) THEN true END",List(named)))
+    val authorized=s"(SELECT true FROM ch_sources s CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r WHERE s.id=ch.session_id AND ${archive.indexVisible}$fs OFFSET 0)"
+    val acl: List[Sql.Param]=List(reader,reader,reader)++fp
+    val text=WordRule.websearch(q.query)
+    val listed="ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal"
+    def visibleChunks(vectors: String): String =
+      s"ch_sources s JOIN ch_search_chunks ch ON ch.session_id=s.id CROSS JOIN LATERAL(${GenerationRows.publishedInfo("s.id","s.published","ch")}) r$vectors WHERE ${archive.indexVisible}$fs AND ${IndexProfiles.compatibleSql("ch.profile")}"
+    val dimensions=SearchPolicy.dimensions(config)
+    val queryVector=PostgresSearch.queryVector(form,asked,config)
+    val space: Sql.Param=EmbeddingSpaceDescriptor.from(config.embedding).id
+    val hybrid=q.mode==SearchMode.Hybrid
+    def fields(embedding: String): String = if(hybrid) s"ch.id,ch.generation,ch.session_id,ch.revision,$embedding" else s"$listed,NULL::tsvector AS document,$embedding"
+    val (nearest,annArgs)=(form,pass) match {
+      case (StoredVector.Piece,LegPass.Index) =>
+        (s"SELECT ${fields("ch.embedding")} FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg}",
+          List[Sql.Param](space)++acl++ids++List(queryVector))
+      case (StoredVector.Piece,LegPass.Exact) =>
+        (s"SELECT ${fields("ch.embedding")} FROM ${visibleChunks("")} AND vector_dims(ch.embedding)=$dimensions$in ORDER BY ch.embedding <=> ?::vector,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}",
+          acl++List[Sql.Param](space)++ids++List(queryVector))
+      case (kept: StoredVector.Text,LegPass.Index) =>
+        (s"SELECT ${fields("v.embedding")} FROM ${kept.nearest(s"${IndexProfiles.compatibleSql("ch.profile")} AND $authorized$in",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)}",
+          List[Sql.Param](space)++acl++ids++List(queryVector))
+      case (kept: StoredVector.Text,LegPass.Exact) =>
+        (s"SELECT ${fields("ch.embedding")} FROM ${kept.exact(s"$listed,v.embedding",s"${visibleChunks(kept.referred("ch.id"))}$in",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)}",
+          List[Sql.Param](queryVector)++acl++List[Sql.Param](space)++ids)
+    }
+    val (bestVector,bestJoin)=form match {
+      case StoredVector.Piece => ("vectors.embedding",s" JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=$dimensions")
+      case kept: StoredVector.Text => ("v.embedding",kept.referred("best.id"))
+    }
+    val ann=if(hybrid) s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearest) near JOIN ch_search_words list ON list.id=near.id)" else s"ann AS MATERIALIZED($nearest)"
+    val (legs,legArgs)=if(hybrid && q.query.nonEmpty)
+      (s",lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT $listed,ch.words FROM ch_search_words ch WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND ch.words @@ websearch_to_tsquery('english',?) AND $authorized$listedIn ORDER BY ts_rank_cd(ch.words,websearch_to_tsquery('english',?)) DESC,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg}) best$bestJoin),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",List[Sql.Param](space,text)++acl++listedIds++List(text))
+      else (",candidates AS(SELECT * FROM ann)",Nil)
+    val mode=if(q.mode==SearchMode.Semantic) RetrievalMode.Semantic else RetrievalMode.Hybrid
+    SearchStatement(s"WITH $ann$legs,"+CandidateSql.rerankCtes(mode,"session_id",PostgresSearch.vectorType(form),SearchPolicy.tieBreak),annArgs++legArgs++List(text,text,queryVector),ann=true)
+  }
+}
+
+/** Connections on which a case acts once: after the first execution of a statement that `tells`, on whichever
+  * connection it is sent. IndexedSearchSnapshotTest's device, with a recognition and a moment of its own. */
+private[chronicle] final class ActingOnce(tells: String => Boolean,act: () => Unit) extends ponygirls.runtime.JdbcConnectionFactory {
+  val acted=new java.util.concurrent.atomic.AtomicInteger()
+  private def proxied[A](of: Class[A],target: AnyRef)(after: (java.lang.reflect.Method,Array[AnyRef],AnyRef) => AnyRef): A =
+    java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](of),new java.lang.reflect.InvocationHandler {
+      def invoke(self: AnyRef,method: java.lang.reflect.Method,raw: Array[AnyRef]): AnyRef = {
+        val args=Option(raw).getOrElse(Array.empty[AnyRef])
+        val result=try method.invoke(target,args*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+        after(method,args,result)
+      }
+    }).asInstanceOf[A]
+  def open(url: String,properties: java.util.Properties): java.sql.Connection =
+    proxied(classOf[java.sql.Connection],java.sql.DriverManager.getConnection(url,properties)) { (method,args,result) =>
+      val told=method.getName=="prepareStatement" && args.headOption.exists { case sql: String => tells(sql); case _ => false }
+      if(!told) result else proxied(classOf[java.sql.PreparedStatement],result) { (inner,_,answer) =>
+        if(inner.getName=="executeQuery" && acted.incrementAndGet()==1) act()
+        answer
+      }
+    }
+}
+
+/** The agents' search ([[PostgresSearch]], `search_sessions`) on the one retrieval of the pieces of a text
+  * ([[PieceRetrieval]]; docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, section 5, OR.R16 to OR.R23 and
+  * OR.R51), through the port, on a store of each stored form.
+  *
+  * Two fixtures, each made once a suite. ''The states'' ([[states]]), through the archive's ports and apart from
+  * PieceRetrievalTest's: a session for each way a piece is hidden from a reader, the hidden pieces nearer the query
+  * than every piece the reader is admitted to and holding the words the cases ask for, and more admitted pieces
+  * than a window holds. ''The archive'' ([[PieceArchive]]), PieceRetrievalTest's, by SQL: 31,800 pieces.
+  *
+  * What a page is compared with. Where the vector leg is exact (under a filter that leaves at most the exact
+  * bound, under a scope, and wherever the reader has fewer pieces than a window): a model of the rule, computed here
+  * from the rows of the adapter's exact search (`legacyStatement`, which reaches a reader's pieces from the sessions
+  * through the published generations' members and `ch_chunks` and reads no search row, no list and no index), with
+  * the window, the bound of the word leg, the two ranks, the fused score and each session's best piece computed in
+  * this suite ([[model]]). Where the leg walks the vector index over more pieces than a window (no filter, no
+  * scope): the page of the statement of before ([[SearchBefore]]) on the same state, which walks the same index.
+  * And in every case the fixture's own list of the sessions and pieces no reader of the case may see.
+  *
+  * PostgreSQL only: the statements and the bound of the word leg are this store's. */
+abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
+  override val munitTimeout=20.minutes
+  private val east=List(1.0,0.0,0.0)
+  private def at(theta: Double,turn: Double): List[Double] = List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
+  private val none=SearchFilter(None,None,None,None,Nil)
+  private def project(name: String): SearchFilter = none.copy(project=Some(name))
+  private val window=SearchPolicy.candidatesPerLeg
+  private val pageSize=100
+  private val modes=List(SearchMode.Semantic,SearchMode.Hybrid)
+  /** The lock statement of a search by meaning (the specification's 4.9), as the door is to send it. */
+  private val lock="LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_segments IN ACCESS SHARE MODE"
+  private def asked(text: String,mode: SearchMode,filter: SearchFilter=none): SearchQuery = SearchQuery(text,mode,filter,pageSize,0)
+  private def stored(s: PostgresStore): StoredVector = PostgresAdapter.stored(s.db,s.config)
+  private def literal(ids: Iterable[UUID]): String = ids.map(_.toString).toList.distinct.sorted.mkString("{",",","}")
+  private def scoped(ids: Option[Iterable[UUID]]): SessionScope = ids.fold(SessionScope.none)(named => SessionScope(named.toList,Nil))
+  private def uuid(r: ResultSet,column: Int): UUID = r.getObject(column,classOf[UUID])
+  private def sha256(text: String): String = java.security.MessageDigest.getInstance("SHA-256").digest(text.getBytes(java.nio.charset.StandardCharsets.UTF_8)).map(byte => f"${byte&0xff}%02x").mkString
+  private def read[A](s: PostgresStore,statement: SearchStatement,select: String)(row: ResultSet => A): List[A] = IndexedRead.transaction(s.db) { c =>
+    SemanticLeg.configure(c,SemanticLegBudget.production)
+    Sql.rows(c,statement.sql+" "+select,statement.args*)(row)
+  }
+  private def count(s: PostgresStore,sql: String,args: Sql.Param*): Int = s.db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)
+
+  // ---- The door ----
+
+  /** A pool of the store's database whose sessions have `memory` of `work_mem` and that keeps the text of every
+    * statement sent on it, and searches on it. */
+  private final class Door(s: PostgresStore,memory: String) extends AutoCloseable {
+    private val recorded=new RecordedStatements(Some(s"-c work_mem=$memory"))
+    private val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),recorded)
+    private val archive=new PostgresArchive(db,s.config)
+    def search(ranking: LexicalRanking,budget: SemanticLegBudget): PostgresSearch = new PostgresSearch(db,archive,s.config,budget,ranking)
+    val product: PostgresSearch = search(LexicalRanking.production,SemanticLegBudget.production)
+    /** `read`'s answer and every statement it sent, in order. */
+    def sent[A](read: => A): (A,List[String]) = { recorded.taken(); val result=read; (result,recorded.taken()) }
+    def close(): Unit = db.close()
+  }
+  private val roomy="64MB"
+  private val tight="4MB"
+  private def door[A](s: PostgresStore,memory: String=roomy)(run: Door => A): A = { val opened=new Door(s,memory); try run(opened) finally opened.close() }
+  /** A page as (total, the hits as session, piece and score). */
+  private type Page=(Int,List[(UUID,UUID,Double)])
+  private def shown(result: SearchResult): Page = (result.total,result.hits.map(hit => (hit.session.id,hit.chunks.head.id,hit.score)))
+  /** What a page statement answers, run as a search runs it. */
+  private def answered(s: PostgresStore,statement: SearchStatement): Page = IndexedRead.transaction(s.db) { c =>
+    SemanticLeg.configure(c,SemanticLegBudget.production)
+    val rows=Sql.rows(c,statement.sql,statement.args*)(r => (r.getInt("total"),Option(r.getObject("session_id",classOf[UUID])).map(session => (session,r.getObject("id",classOf[UUID]),r.getDouble("score")))))
+    (rows.head._1,rows.flatMap(_._2))
+  }
+  /** The page of the statement of before, through the vector index, for `q` on this state. */
+  private def before(s: PostgresStore,reader: String,q: SearchQuery,pass: LegPass=LegPass.Index,scope: Option[String]=None): Page =
+    answered(s,s.search.pageStatement(SearchBefore.statement(s.postgres,s.config,reader,q,east,stored(s),pass,scope),q))
+  /** A search's answer or its refusal. */
+  private def outcome(search: => SearchResult): Either[(String,String),SearchResult] = Try(search).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other }
+
+  /** The statements of the sequence of a search by meaning among `sent`, each by its name: the lock statement, the
+    * count of the admitted pieces, and the page statement of each way, known by their whole texts as the retrieval
+    * builds them for this search. A statement that reads the search rows, the lists or a space's vectors and is
+    * none of those is named by its text, so that no comparison passes over it. */
+  private def sequence(s: PostgresStore,index: PostgresSearch,ranking: LexicalRanking,budget: SemanticLegBudget,reader: String,q: SearchQuery,scope: Option[Iterable[UUID]],sent: List[String]): List[String] = {
+    val module=new PieceRetrieval(s.config,budget,ranking)
+    val admission=index.admitted(reader,q.filter,scope.map(literal))
+    val words=Option.when(q.mode==SearchMode.Hybrid && q.query.nonEmpty)(WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(q.query))))
+    val text=PieceText(q.mode,east,words,Nil)
+    val ways=VectorWay.values.toList.filter(way => way!=VectorWay.Scope || scope.isDefined)
+    val known=Map(lock -> "lock",module.count(admission,stored(s)).sql -> "count")++ways.map(way => index.pageStatement(module.candidates(admission,text,stored(s),way),q).sql -> way.toString)
+    sent.flatMap(statement => known.get(statement).orElse(Option.when(List("ch_search_chunks","ch_search_words","ch_text_").exists(statement.contains))(s"another statement: $statement")))
+  }
+
+  // ---- The model ----
+
+  /** A piece the reader is admitted to, as the exact search reads it: its place, its distance from the query's
+    * vector, the cover density of the typed text in its words, and whether its words satisfy the text. */
+  private final case class Piece(id: UUID,session: UUID,ordinal: Int,distance: Double,lex: Double,holds: Boolean)
+  private def pieces(s: PostgresStore,reader: String,filter: SearchFilter,text: String): List[Piece] = {
+    val legacy=s.search.legacyStatement(reader,SearchQuery(text,SearchMode.Semantic,filter,1,0),Some(east),Some(stored(s)))
+    read(s,legacy.copy(args=legacy.args:+WordRule.websearch(text)),"SELECT id,session_id,ordinal,distance,lex,document @@ websearch_to_tsquery('english',?) FROM ranked")(r =>
+      Piece(uuid(r,1),uuid(r,2),r.getInt(3),r.getDouble(4),r.getDouble(5),r.getBoolean(6)))
+  }
+  private val ties: Ordering[Piece] = Ordering.by((piece: Piece) => (piece.session.toString,piece.ordinal,piece.id.toString))
+  private def ordered(by: Piece => Double): Ordering[Piece] = Ordering.by(by).orElse(ties)
+  /** The page the rule gives over `admitted`, the pieces of the reader's filtered and scoped corpus: the window is
+    * the `window` pieces nearest the vector; in hybrid mode a text adds its `window` best matching pieces while at
+    * most `bound` pieces match, and none above that; a candidate has a lexical credit where its words satisfy the
+    * text; hybrid fuses the two ranks, semantic mode scores by the distance; a session is its best piece. */
+  private def model(admitted: List[Piece],q: SearchQuery,bound: Int): Page = {
+    val worded=q.mode==SearchMode.Hybrid && q.query.nonEmpty
+    val nearest=admitted.sorted(using ordered(_.distance)).take(window)
+    val matching=admitted.filter(_.holds)
+    val added=if(worded && matching.size<=bound) matching.sorted(using ordered(-_.lex)).take(window) else Nil
+    val candidates=(nearest++added).distinctBy(_.id)
+    def credit(piece: Piece): Double = if(worded && piece.holds) piece.lex else 0.0
+    def ranks(order: Ordering[Piece]): Map[UUID,Int] = candidates.sorted(using order).zipWithIndex.map((piece,place) => piece.id -> (place+1)).toMap
+    val (lr,vr)=(ranks(ordered(piece => -credit(piece))),ranks(ordered(_.distance)))
+    val k=SearchPolicy.reciprocalRankConstant
+    def score(piece: Piece): Double = if(q.mode==SearchMode.Semantic) 1.0-piece.distance else (if(credit(piece)>0) 1.0/(k+lr(piece.id)) else 0.0)+1.0/(k+vr(piece.id))
+    val best=candidates.groupBy(_.session).values.toList.map(_.sorted(using ordered(piece => -score(piece))).head)
+    val hits=best.map(piece => (piece.session,piece.id,score(piece))).sortBy((session,_,score) => (-score,session.toString))
+    (hits.size,hits.slice(q.offset,q.offset+q.limit))
+  }
+  /** The page is the model's: total, sessions, pieces and order, and each score to the twelfth decimal (the store
+    * divides decimal numbers, the model binary ones). */
+  private def assertPage(obtained: Page,expected: Page,clue: String): Unit = {
+    assertEquals((obtained._1,obtained._2.map((session,piece,_) => (session,piece))),(expected._1,expected._2.map((session,piece,_) => (session,piece))),clue)
+    obtained._2.zip(expected._2).foreach { case ((_,piece,score),(_,_,modelled)) => assert(math.abs(score-modelled)<1e-12,s"$clue: the score $score of $piece, modelled $modelled") }
+  }
+  /** Nothing of `result` is of a session or a piece that the fixture lists as hidden from the reader: no hit, no
+    * piece that represents one, and no session beyond the hits in the count. */
+  private def assertNothingHidden(result: SearchResult,sessions: Set[UUID],hiddenPieces: Set[UUID],clue: String): Unit = {
+    assertEquals(result.hits.map(_.session.id).filter(sessions),Nil,s"$clue: a hidden session is a hit")
+    assertEquals(result.hits.flatMap(_.chunks).filter(chunk => hiddenPieces(chunk.id) || sessions(chunk.sessionId)).map(_.id),Nil,s"$clue: a hidden piece represents a hit")
+    assertEquals(result.total,result.hits.size,s"$clue: the count has a session that the page of $pageSize does not show")
+  }
+
+  // ---- A fixture a suite, a case a check ----
+
+  private def stated[A](what: String)(work: => A): A = try work catch {
+    case refused: StorageFailure => throw new AssertionError(s"$what: the store failed, ${refused.failureClass}, SQLSTATE ${refused.state.getOrElse("none")}",refused)
+  }
+  /** The cases of one fixture: each runs on the fixture's store when the first of them is run, in the order given,
+    * and is reported under its own name. */
+  private def cases[F](fixture: String,made: PostgresStore => F)(checks: (String,(PostgresStore,F) => Unit)*): Unit = {
+    lazy val outcomes: Try[Map[String,Try[Unit]]] = Try {
+      var results=Map.empty[String,Try[Unit]]
+      PostgresAdapter.database(Fixtures.config(),form) { s =>
+        val state=stated(s"the fixture $fixture")(made(s))
+        checks.foreach((name,check) => results+=name -> Try(stated("the case")(check(s,state))))
+      }
+      results
+    }
+    checks.foreach((name,_) => test(name) { outcomes.get.getOrElse(name,fail(s"the fixture $fixture did not reach this case")).get })
+  }
+
+  // ---- The states ----
+
+  private def snapshot(title: String,project: String,texts: List[String]): IngestRequest = {
+    val base=Fixtures.snapshot()
+    val messages=texts.zipWithIndex.map((text,index) => Message(s"m$index",None,"user",text,None,index))
+    val raw=messages.map(message => Json.obj("id"->Json.fromString(message.id),"text"->Json.fromString(message.text)).noSpaces+"\n").mkString
+    base.copy(metadata=base.metadata.copy(title=title,project=Some(project),tags=Nil),messages=messages,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
+  }
+  /** The claim of the job of `session`, among its owner's waiting jobs. */
+  private def claim(s: PostgresStore,owner: String,session: UUID): Claim =
+    Iterator.continually(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner(owner),300)).take(4).takeWhile(_.isDefined).flatten.find(_.sessionId==session).getOrElse(fail(s"no job of $session to claim"))
+  /** One piece a message, the piece of message `i` at `theta+step*i` from the query's vector. */
+  private def placed(session: UUID,request: IngestRequest,theta: Double,step: Double): List[IndexedChunk] =
+    Fragments.split(request.messages).zipWithIndex.map((chunk,index) => IndexedChunk(chunk.copy(sessionId=session),at(theta+step*index,index*2.399)))
+  /** A session of one piece a text, published as a root. */
+  private def publish(s: PostgresStore,owner: String,title: String,project: String,texts: List[String],theta: Double,step: Double): (UUID,IngestRequest) = {
+    val request=snapshot(title,project,texts)
+    val session=s.postgres.ingest(owner,request).sessionId
+    assert(s.postgres.publish(claim(s,owner,session),placed(session,request,theta,step)))
+    (session,request)
+  }
+  private def published(s: PostgresStore,session: UUID): UUID = s.db.transaction(c => Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",session)(uuid(_,1)).get)
+  private def searchRows(s: PostgresStore,condition: String,args: Sql.Param*): Set[UUID] = s.db.transaction(c => Sql.rows(c,s"SELECT id FROM ch_search_chunks WHERE $condition",args*)(uuid(_,1))).toSet
+  /** The sessions of the states. Reader `a`; owner `b` shares a group with `a`; owner `c` shares none. `hidden`
+    * and `hiddenPieces`: the sessions that reader `a` is admitted to none of, and every search row that is no piece
+    * of a published generation of a session that `a` or `b` may read. */
+  private final case class States(plain: UUID,rare: UUID,again: UUID,grown: UUID,rewritten: UUID,filler: UUID,near: UUID,far: List[UUID],titled: UUID,shared: UUID,sharedRare: UUID,
+    unpublished: UUID,unread: UUID,crowd: UUID,head: UUID,gone: UUID,hiddenPieces: Set[UUID]) {
+    val own: Set[UUID] = Set(plain,rare,again,grown,rewritten,filler,near,titled)++far
+    val admitted: Set[UUID] = own++Set(shared,sharedRare)
+    val ofC: Set[UUID] = Set(unread,crowd)
+    val hidden: Set[UUID] = Set(unpublished,unread,crowd,head,gone)
+    val everything: List[UUID] = (admitted++hidden).toList
+  }
+  /** The pieces a reader of the states may be shown: of reader `a` and of `b` every piece that is not hidden. */
+  private val fillerPieces=1200
+  /** The states: for reader `a`, 1,676 admitted pieces in 14 sessions, so that a window leaves pieces out, and
+    * beside them the rows of each kind that no search of `a` may return, all holding the fixture's word `needle`:
+    *
+    *  - nearest the query of all, within 0.001 rad, and holding `copper` too: the 40 pieces of a session of an
+    *    owner `a` may not read (`unread`), the 5 of another (`crowd`), and the 10 of a source that is a tombstone;
+    *  - the 10 rows of a replaced generation that waits for its retirement (`again`, nearer than its published
+    *    pieces), the 130 superseded rows of a session whose append rewrote every piece (`rewritten`), and the 500
+    *    rows of a first publication that stopped among them (`unpublished`: no published generation);
+    *  - a head without a publication, and a head newer than its publication under another project (`plain`).
+    *
+    * Held pieces (the root's rows of `grown`, inside a segment of its lineage) are pieces of `a`. `near` holds
+    * `copper` in the reader's nearest piece, `far` in four pieces outside every window; `titled` holds `harbour`
+    * in its title and in no piece. */
+  private def states(s: PostgresStore): States = {
+    import SearchWordsFixtures.{drain,messages,request,worker}
+    s.share("b","a")
+    val steady=worker(s.postgres,s.config,false)
+    val grown=s.postgres.ingest("a",request(messages(130,"needle thread grown"),None,0)).sessionId
+    drain(steady)
+    val root=published(s,grown)
+    s.postgres.ingest("a",request(messages(200,"needle thread grown"),Some(s.postgres.headSnapshot("a",grown).source),1))
+    drain(steady)
+    assertNotEquals(published(s,grown),root)
+    val changing=worker(s.postgres,s.config,true)
+    val rewritten=s.postgres.ingest("a",request(messages(130,"needle thread rewritten"),None,0)).sessionId
+    drain(changing)
+    val origin=published(s,rewritten)
+    s.postgres.ingest("a",request(messages(200,"needle thread rewritten"),Some(s.postgres.headSnapshot("a",rewritten).source),1))
+    s.db.transaction { c =>
+      Sql.exec(c,"CREATE FUNCTION ch_test_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'kept'; END $$")
+      Sql.exec(c,s"CREATE TRIGGER ch_test_keep BEFORE DELETE ON ch_search_chunks FOR EACH ROW WHEN (OLD.generation='$origin'::uuid) EXECUTE FUNCTION ch_test_keep()")
+    }
+    try assert(changing.once.unsafeRunSync()) finally s.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_keep() CASCADE"))
+    assertNotEquals(published(s,rewritten),origin)
+    def texts(title: String,count: Int): List[String] = List.tabulate(count)(index => s"needle thread $title $index"+(if(index%2==0) " half" else ""))
+    val (plain,plainRequest)=publish(s,"a","plain","main",texts("plain",20),0.3,0.001)
+    val (rare,_)=publish(s,"a","rare","rare",texts("rare",10),1.0,0.001)
+    val (again,againRequest)=publish(s,"a","again","main",texts("again",10),0.05,0.001)
+    val replaced=published(s,again)
+    val later=snapshot("again","main",texts("again later",10)).copy(source=againRequest.source,expectedRevision=1)
+    s.postgres.ingest("a",later)
+    val taken=claim(s,"a",again)
+    assert(s.postgres.publishProblems(taken,ProblemsPublication.rows(TestPublications.from(taken,placed(again,later,0.5,0.001)))))
+    assertNotEquals(published(s,again),replaced)
+    val (filler,_)=publish(s,"a","filler","wide",texts("filler",fillerPieces),0.4,0.0005)
+    val (near,_)=publish(s,"a","near","main",List("copper needle near"),0.01,0.0)
+    val far=List.tabulate(4)(n => publish(s,"a",s"far $n","main",List(s"copper needle far $n"),1.25+0.01*n,0.0)._1)
+    val (titled,_)=publish(s,"a","harbour notes","main",List("needle thread quiet"),1.3,0.0)
+    val (shared,_)=publish(s,"b","shared","main",texts("shared",20),0.25,0.001)
+    val (sharedRare,_)=publish(s,"b","shared rare","rare",texts("shared rare",10),0.9,0.001)
+    val unpublished=s.postgres.ingest("b",request(messages(600,"needle thread unpublished"),None,0)).sessionId
+    s.db.transaction { c =>
+      Sql.exec(c,"CREATE FUNCTION ch_test_stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF (SELECT ordinal FROM ch_chunks ch WHERE ch.id=NEW.id)>=500 THEN RAISE EXCEPTION 'stopped'; END IF; RETURN NEW; END $$")
+      Sql.exec(c,"CREATE TRIGGER ch_test_stop BEFORE INSERT ON ch_search_chunks FOR EACH ROW EXECUTE FUNCTION ch_test_stop()")
+    }
+    try assert(steady.once.unsafeRunSync()) finally s.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_stop() CASCADE"))
+    val (unread,_)=publish(s,"c","unread","main",List.tabulate(40)(index => s"copper needle thread unread $index half"),0.0002,0.00001)
+    val (crowd,_)=publish(s,"c","crowd","main",List.tabulate(5)(index => s"copper needle crowd $index"),0.0007,0.00001)
+    val (gone,_)=publish(s,"a","gone","main",List.tabulate(10)(index => s"copper needle thread gone $index half"),0.00005,0.00001)
+    s.db.transaction(c => Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",gone))
+    s.postgres.ingest("a",snapshot("plain later","rare",List("needle thread later")).copy(source=plainRequest.source,expectedRevision=1))
+    val head=s.postgres.ingest("a",snapshot("head","main",List("needle thread head"))).sessionId
+    s.db.transaction { c => Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE") }
+    val hiddenPieces=searchRows(s,"session_id=ANY(?::uuid[]) OR generation=ANY(?::uuid[])",literal(List(unpublished,unread,crowd,head,gone)),literal(List(replaced,origin)))
+    val made=States(plain,rare,again,grown,rewritten,filler,near,far,titled,shared,sharedRare,unpublished,unread,crowd,head,gone,hiddenPieces)
+    // What the cases rest on: the numbers of the hidden rows, that each kind holds the word, and that those of the
+    // unread owner and of the tombstone lie nearer the query than every piece reader `a` is admitted to.
+    def rows(condition: String,args: Sql.Param*): Int = count(s,s"SELECT count(*) FROM ch_search_chunks sc WHERE $condition",args*)
+    def holding(word: String,condition: String,args: Sql.Param*): Int = count(s,s"SELECT count(*) FROM ch_search_words sc WHERE sc.words @@ websearch_to_tsquery('english','$word') AND $condition",args*)
+    assertEquals((rows("sc.generation=?",replaced),rows("sc.generation=?",origin),rows("sc.session_id=?",unpublished),rows("sc.session_id=ANY(?::uuid[])",literal(List(unread,crowd,gone))),hiddenPieces.size),(10,130,500,55,695))
+    assertEquals((holding("needle","sc.generation=?",replaced),holding("needle","sc.generation=?",origin),holding("needle","sc.session_id=?",unpublished),holding("copper","sc.session_id=ANY(?::uuid[])",literal(List(unread,crowd,gone)))),(10,1,1,55))
+    val admitted=pieces(s,"a",none,"needle")
+    assertEquals((admitted.size,admitted.map(_.session).toSet,admitted.map(_.id).toSet.intersect(hiddenPieces)),(476+fillerPieces,made.admitted,Set.empty[UUID]))
+    val nearest=admitted.map(_.distance).min
+    assertEquals(rows(s"sc.session_id=ANY(?::uuid[]) AND (${PostgresAdapter.vectorText(stored(s),"sc")})::vector <=> '[1,0,0]'::vector < $nearest",literal(List(unread,crowd,gone))),55,"the hidden rows nearer than the nearest admitted piece")
+    made
+  }
+  /** The sessions and pieces that no page of `reader` may show, by the fixture's list. */
+  private def hiddenFrom(f: States,reader: String): Set[UUID] = if(reader=="c") f.admitted++Set(f.unpublished,f.head,f.gone) else f.hidden
+
+  test("specified: OR.R19: the statement of before that this suite keeps is the one pinned by its digests, for each mode, pass, filter and scope") {
+    PostgresAdapter.database(Fixtures.config(),form) { s =>
+      val filtered=none.copy(project=Some("alpha"),tags=List("gen-tag"),after=Some("2026-01-01T00:00:00Z"))
+      val scope=Some("{00000000-0000-0000-0000-000000000001}")
+      val built=for((name,q) <- List("semantic" -> asked("",SearchMode.Semantic),"semantic, a filter" -> asked("",SearchMode.Semantic,filtered),"hybrid" -> asked("copper",SearchMode.Hybrid),
+          "hybrid, a filter" -> asked("copper",SearchMode.Hybrid,filtered),"hybrid, no text" -> asked("",SearchMode.Hybrid));
+          (way,pass,within) <- List(("the index",LegPass.Index,None),("exactly",LegPass.Exact,None),("the index, a scope",LegPass.Index,scope),("exactly, a scope",LegPass.Exact,scope))) yield {
+        val kept=SearchBefore.statement(s.postgres,s.config,"a",q,east,stored(s),pass,within)
+        // The builder of the base: this line stands while the product still builds that statement.
+        assertEquals(kept,s.search.statement("a",q,Some(east),Some(stored(s)),pass,within),s"$name, $way")
+        s"$name, $way" -> sha256(kept.sql)
+      }
+      assertEquals(built,OneRetrievalPins.before(form))
+    }
+  }
+
+  cases("the states",states)(
+    "specified: authorization through the door, where the vector leg is exact (the reader has fewer pieces than a window, a filter, a scope): each page is the model's over the pieces the exact search admits, in semantic and in hybrid mode, for a word, a phrase, negated terms and negated terms alone, under the product's bound of the word leg and under a bound of 3, with 64 MB and with 4 MB of working memory; and no page, count or representing piece is of a session or a row that the fixture lists as hidden, where the hidden rows lie nearest the query and hold the words" -> { (s,f) =>
+      val texts=List("needle","copper","half","finding7","needle -later","\"needle thread\"","-later","-needle -copper","harbour")
+      def compared(d: Door,label: String,reader: String,filter: SearchFilter,scope: Option[List[UUID]],bounds: List[Int]): Unit =
+        for(q <- asked("",SearchMode.Semantic,filter) :: texts.map(asked(_,SearchMode.Hybrid,filter)); bound <- (if(q.mode==SearchMode.Hybrid) bounds else bounds.take(1))) {
+          val clue=s"$label, ${q.mode} `${q.query}`, a bound of $bound"
+          val admitted=pieces(s,reader,filter,q.query).filter(piece => scope.forall(_.contains(piece.session)))
+          val result=d.search(LexicalRanking.production.copy(hybridPieces=bound),SemanticLegBudget.production).search(reader,q,scoped(scope),Some(east),ReadBudget.unrestricted)
+          assertPage(shown(result),model(admitted,q,bound),clue)
+          assertNothingHidden(result,hiddenFrom(f,reader),if(reader=="c") Set.empty else f.hiddenPieces,clue)
+        }
+      val product=List(SearchPolicy.hybridPieces)
+      for(memory <- List(roomy,tight)) door(s,memory) { d =>
+        compared(d,s"$memory: c","c",none,None,product)
+        compared(d,s"$memory: a, project main","a",project("main"),None,product)
+        compared(d,s"$memory: a, project rare","a",project("rare"),None,product)
+        compared(d,s"$memory: b, project rare","b",project("rare"),None,product)
+        compared(d,s"$memory: a, a generated tag","a",none.copy(tags=List("wordtag")),None,product)
+        compared(d,s"$memory: a, a filter that admits nothing","a",project("no such project"),None,product)
+        // More pieces than a window, ranked exactly: the word leg reads, and its bound decides.
+        compared(d,s"$memory: a, project wide","a",project("wide"),None,List(SearchPolicy.hybridPieces,3))
+        compared(d,s"$memory: a, a scope of every session","a",none,Some(f.everything),List(SearchPolicy.hybridPieces,3,5))
+        compared(d,s"$memory: a, a scope and a filter","a",project("main"),Some(List(f.plain,f.rare,f.near,f.far.head,f.unread,f.gone,f.unpublished)),product)
+        compared(d,s"$memory: c, a scope of every session","c",none,Some(f.everything),product)
+      }
+      // The model's page above the bound is another one than under it: the four sessions that hold the word outside
+      // the window are hits under a bound of 5 and none under a bound of 3.
+      val every=pieces(s,"a",none,"copper")
+      def sessions(bound: Int): Set[UUID] = model(every,asked("copper",SearchMode.Hybrid),bound)._2.map(_._1).toSet
+      assertEquals((every.count(_.holds),f.far.toSet.subsetOf(sessions(5)),f.far.toSet.intersect(sessions(3)),sessions(3)(f.near)),(5,true,Set.empty[UUID],true))
+      s.chooseIndexing("b",false)
+      try door(s) { d =>
+        compared(d,"b's indexing off: a, project rare","a",project("rare"),None,product)
+        compared(d,"b's indexing off: a, a scope of every session","a",none,Some(f.everything),product)
+        assertEquals(pieces(s,"a",none,"needle").map(_.session).toSet,f.own)
+      } finally s.chooseIndexing("b",true)
+    },
+    "specified: OR.R19, OR.R23: without a filter and without a scope, where the leg walks the vector index over more pieces than a window, the page of a text that at most the bound's pieces match is the page of the statement of before on the same state: hits, pieces, scores, order and total, in semantic and in hybrid mode, for one word, three words, a phrase, a stemmed word, a negated term and negated terms alone, for each reader; nothing of it is hidden; and a negated term removes no session that the vector leg found" -> { (s,f) => door(s) { d =>
+      val texts=List("needle","copper","needle thread grown","\"needle thread\"","threads","half","finding7","needle -later","-later","-needle -copper","harbour")
+      for(reader <- List("a","b","c"); q <- asked("",SearchMode.Semantic) :: texts.map(asked(_,SearchMode.Hybrid))) {
+        val clue=s"$reader, ${q.mode} `${q.query}`"
+        val result=d.product.search(reader,q,Some(east))
+        assertEquals(shown(result),before(s,reader,q),clue)
+        assert(result.hits.nonEmpty,clue)
+        assertNothingHidden(result,hiddenFrom(f,reader),if(reader=="c") Set.empty else f.hiddenPieces,clue)
+      }
+      // Under a scope the statement of before ranks the scope's pieces exactly, and so does the door.
+      for(q <- asked("",SearchMode.Semantic) :: texts.map(asked(_,SearchMode.Hybrid)))
+        assertEquals(shown(d.product.search("a",q,SessionScope(f.everything,Nil),Some(east),ReadBudget.unrestricted)),before(s,"a",q,LegPass.Exact,Some(literal(f.everything))),s"a scope, ${q.mode} `${q.query}`")
+      // OR.R23. Every published piece of `again` holds the negated word, and the session is found by its vectors.
+      val meant=d.product.search("a",asked("",SearchMode.Semantic),Some(east)).hits.map(_.session.id).toSet
+      assert(meant(f.again) && pieces(s,"a",none,"later").filter(_.session==f.again).forall(_.holds),"the session of the negated word is in the window")
+      for(text <- List("-later","needle -later","-needle -copper"))
+        assert(meant.subsetOf(d.product.search("a",asked(text,SearchMode.Hybrid),Some(east)).hits.map(_.session.id).toSet),s"`$text` removed a session of the vector leg")
+    }},
+    "specified: 5.1, OR.R8, OR.R12, OR.R20: above the bound of the word leg, where the leg walks the vector index: a text that more of the reader's admitted pieces match than the bound adds no piece by its words, the page is the vector leg's sessions and a piece of the window that holds the word has its credit; at the bound the text's pieces are added, as before; the pieces of sessions the reader may not read count for nothing; the count's scope, the ranking limit and the offset's bound are today's" -> { (s,f) => door(s) { d =>
+      def bounded(pieces: Int): PostgresSearch = d.search(LexicalRanking.production.copy(hybridPieces=pieces),SemanticLegBudget.production)
+      val copper=asked("copper",SearchMode.Hybrid)
+      // Five of the reader's pieces hold the word, one of them in the window; 55 hidden rows hold it too.
+      assertEquals(pieces(s,"a",none,"copper").filter(_.holds).map(_.session).toSet,f.far.toSet+f.near)
+      val meant=d.product.search("a",asked("",SearchMode.Semantic),Some(east))
+      val window=meant.hits.map(_.session.id).toSet
+      assert(window(f.near) && f.far.forall(!window(_)),"the fixture: one session of the word in the window, four outside")
+      for(bound <- List(3,4)) {
+        val above=bounded(bound).search("a",copper,Some(east))
+        assertEquals((above.total,above.hits.map(_.session.id).toSet,above.countScope,above.rankingLimit),(meant.total,window,SearchCountScope.CandidateWindow,Some(2*SearchPolicy.candidatesPerLeg)),s"a bound of $bound")
+        // The one piece of the window that holds the word is first in both ranks; no other hit has a lexical credit.
+        val k=SearchPolicy.reciprocalRankConstant
+        assertEquals(above.hits.filter(_.score>1.0/(k+1)+1e-12).map(_.session.id),List(f.near),s"a bound of $bound")
+        assert(math.abs(above.hits.head.score-2.0/(k+1))<1e-12,s"a bound of $bound: ${above.hits.head.score}")
+        assertNothingHidden(above,f.hidden,f.hiddenPieces,s"a bound of $bound")
+      }
+      for(bound <- List(5,SearchPolicy.hybridPieces)) {
+        val within=bounded(bound).search("a",copper,Some(east))
+        assertEquals(shown(within),before(s,"a",copper),s"a bound of $bound")
+        assertEquals((within.total,within.hits.map(_.session.id).toSet),(meant.total+f.far.size,window++f.far),s"a bound of $bound")
+        assertNothingHidden(within,f.hidden,f.hiddenPieces,s"a bound of $bound")
+      }
+      assert(meant.total<=SearchPolicy.candidatesPerLeg)
+      for((mode,limit) <- List(SearchMode.Semantic -> SearchPolicy.candidatesPerLeg,SearchMode.Hybrid -> 2*SearchPolicy.candidatesPerLeg)) {
+        assertEquals(outcome(d.product.search("a",asked("copper",mode).copy(offset=limit),Some(east))).left.map(_._1),Left("invalid"),mode.toString)
+        assertEquals(d.product.search("a",asked("copper",mode).copy(offset=limit-1),Some(east)).hits,Nil,mode.toString)
+      }
+    }},
+    "specified: 4.8, 4.9, 5.1, OR.R16, OR.R22, OR.R51: what a search by meaning sends: the lock statement after the reads before a leg and before every statement that reads a piece; without a filter and a scope the walk, and the count after it where it gave fewer rows than a window; under a filter the count first, then the admitted sessions' pieces exactly where they are at most the exact bound, else the walk; under a scope the scope's ranking alone, whose leg is the leg of before to the character; no count of the lists that hold the words, no relation picked, no question of the session's working memory by a statement of its own, and no statement that reads the words of a revision's metadata" -> { (s,f) => door(s) { d =>
+      def sends(label: String,ranking: LexicalRanking,budget: SemanticLegBudget,reader: String,q: SearchQuery,scope: Option[List[UUID]],expected: List[String]): List[String] = {
+        val index=d.search(ranking,budget)
+        val (result,sent)=d.sent(outcome(index.search(reader,q,scoped(scope),Some(east),ReadBudget.unrestricted)))
+        assert(result.isRight,s"$label: $result")
+        assertEquals(sequence(s,index,ranking,budget,reader,q,scope,sent),expected,label)
+        assert(sent.lastIndexWhere(_.startsWith("SET LOCAL hnsw."))<sent.indexOf(lock),s"$label: the lock statement follows the scan's settings\n${sent.mkString("\n")}")
+        assert(!sent.contains(index.bound(q).sql) && !sent.exists(_.contains("picked AS")),s"$label: a count of the lists, or the relation picked\n${sent.mkString("\n")}")
+        assert(!sent.exists(_.startsWith("SELECT pg_size_bytes(current_setting('work_mem'))")),s"$label: the session's working memory asked by a statement of its own")
+        for(statement <- sent; alias <- "ch_revision_info ([a-z_]+)".r.findAllMatchIn(statement).map(_.group(1)).toList.distinct)
+          assert(s"\\b$alias\\.words\\b".r.findFirstIn(statement).isEmpty,s"$label: the words of a revision's metadata are read\n$statement")
+        sent
+      }
+      val (product,budget)=(LexicalRanking.production,SemanticLegBudget.production)
+      // Every text is sent to the statement for many matches by this ranking, where a ranking still chooses one.
+      val pushed=LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,-1,SearchPolicy.rankedWindow)
+      for(q <- List(asked("",SearchMode.Semantic),asked("needle",SearchMode.Hybrid),asked("\"needle thread\" -later",SearchMode.Hybrid),asked("",SearchMode.Hybrid)); ranking <- List(product,pushed)) {
+        val said=s"${q.mode} `${q.query}`, many above ${ranking.manyAbove}"
+        sends(s"$said: a",ranking,budget,"a",q,None,List("lock","Index"))
+        sends(s"$said: c, fewer pieces than a window",ranking,budget,"c",q,None,List("lock","Index","count"))
+        sends(s"$said: a, project rare",ranking,budget,"a",q.copy(filter=project("rare")),None,List("lock","count","Sessions"))
+        sends(s"$said: a, project wide",ranking,budget,"a",q.copy(filter=project("wide")),None,List("lock","count","Sessions"))
+        sends(s"$said: a, project wide, an exact bound of 500 pieces",ranking,budget.copy(exactScanChunks=500),"a",q.copy(filter=project("wide")),None,List("lock","count","Index"))
+        for((filter,name) <- List(none -> "a scope",project("main") -> "a scope and a filter")) {
+          val scoped=q.copy(filter=filter)
+          val sent=sends(s"$said: a, $name",ranking,budget,"a",scoped,Some(f.everything),List("lock","Scope"))
+          val kept=SearchBefore.statement(s.postgres,s.config,"a",scoped,east,stored(s),LegPass.Exact,Some(literal(f.everything))).sql
+          val leg=kept.substring(kept.indexOf("ann AS MATERIALIZED("),List(",lexical AS MATERIALIZED(",",candidates AS(").map(kept.indexOf).filter(_>0).min)
+          assert(leg.endsWith(")") && sent.count(_.contains(leg))==1,s"$said: a, $name: the leg of before, to the character\n$leg\n${sent.mkString("\n")}")
+        }
+      }
+    }},
+    "specified: 5.1: a search by meaning that is refused for its vector or its filter sends no lock statement and no statement that reads a piece: a missing vector, a vector of another dimension, a vector of zeros, a malformed filter; without a filter, under a filter and under a scope" -> { (s,f) => door(s) { d =>
+      for(mode <- modes; (filter,scope,name) <- List((none,None,"neither"),(project("rare"),None,"a filter"),(none,Some(f.everything),"a scope"),(project("main"),Some(f.everything),"a scope and a filter"))) {
+        val q=asked("needle",mode,filter)
+        def refused(label: String,expected: (String,Option[String]))(search: => SearchResult): Unit = {
+          val (result,sent)=d.sent(outcome(search))
+          assertEquals(result.left.map((code,detail) => (code,expected._2.map(_ => detail))),Left((expected._1,expected._2)),s"$mode, $name, $label")
+          assertEquals(sent.filter(statement => statement.startsWith("LOCK") || List("ch_search_chunks","ch_search_words","ch_text_").exists(statement.contains)),Nil,s"$mode, $name, $label")
+        }
+        refused("no vector",("unavailable",Some("query embedding unavailable")))(d.product.search("a",q,scoped(scope),None,ReadBudget.unrestricted))
+        refused("two dimensions",("invalid",None))(d.product.search("a",q,scoped(scope),Some(List(1.0,0.0)),ReadBudget.unrestricted))
+        refused("zeros",("invalid",None))(d.product.search("a",q,scoped(scope),Some(List(0.0,0.0,0.0)),ReadBudget.unrestricted))
+        refused("an empty project",("invalid",None))(d.product.search("a",q.copy(filter=filter.copy(project=Some(""))),scoped(scope),Some(east),ReadBudget.unrestricted))
+      }
+    }},
+    "specified: OR.R51: a session whose only match is a metadata value of its head is no hit of a hybrid search, as before: the word of its title, which no piece holds, finds the vector leg's sessions alone and gives none a credit" -> { (s,f) => door(s) { d =>
+      assertEquals((count(s,"SELECT count(*) FROM ch_revision_info WHERE session_id=? AND metadata->>'title'='harbour notes'",f.titled),pieces(s,"a",none,"harbour").count(_.holds)),(1,0))
+      val meant=d.product.search("a",asked("",SearchMode.Semantic),Some(east))
+      val found=d.product.search("a",asked("harbour",SearchMode.Hybrid),Some(east))
+      assert(!meant.hits.exists(_.session.id==f.titled),"the fixture: the session of the title is outside the window")
+      assertEquals((found.total,found.hits.map(_.session.id).toSet,found.hits.count(_.score>1.0/(SearchPolicy.reciprocalRankConstant+1)+1e-12)),(meant.total,meant.hits.map(_.session.id).toSet,0))
+      assertEquals(d.product.search("a",asked("harbour",SearchMode.Lexical),None).total,0)
+    }},
+    "specified: ruling 3: every typed value of a search is a bound parameter: no token of the query's text, of the filter's project, branch and tags, of the scope's ids or of the reader stands in the text of any statement that the search sends, in semantic and in hybrid mode, without a filter, under a filter and under a scope; and each search answers" -> { (s,f) =>
+      // The times of a filter are instants and the query's vector is numbers: neither can carry a token; the
+      // recording keeps texts, and a bound value is no part of one.
+      val reader="readerq7z9k"
+      val (owned,branch,tags,producer)=("projectw3x8m","branchk2v5t",List("tagj6n4c","tagh9d1r"),"producerz8p3f")
+      s.db.transaction { c =>
+        Sql.exec(c,"INSERT INTO ch_users VALUES(?,?,true,'synthetic')",reader,reader)
+        Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) VALUES(?,?)",reader,s.config.profile)
+      }
+      s.share("a",reader)
+      val request={ val base=snapshot("tokens",owned,List("needle thread o'token5y2b here")); base.copy(metadata=base.metadata.copy(gitBranch=Some(branch),tags=tags),source=base.source.copy(collectorNamespace="tokens")) }
+      val session=s.postgres.ingest("a",request).sessionId
+      assert(s.postgres.publish(claim(s,"a",session),placed(session,request,0.02,0.0)))
+      val filter=none.copy(project=Some(owned),gitBranch=Some(branch),tags=tags)
+      val scope=SessionScope(List(session,f.plain,f.unread),List(producer))
+      val tokens=List("token5y2b",reader,owned,branch,producer,session.toString,f.plain.toString,f.unread.toString)++tags
+      door(s) { d =>
+        for(mode <- modes; (within,sought,name) <- List((SessionScope.none,none,"neither"),(SessionScope.none,filter,"a filter"),(scope,none,"a scope"),(scope,filter,"a scope and a filter"))) {
+          val (result,sent)=d.sent(d.product.search(reader,asked("needle o'token5y2b",mode,sought),within,Some(east),ReadBudget.unrestricted))
+          assert(result.hits.exists(_.session.id==session),s"$mode, $name: the search answers with the session of the tokens")
+          assert(sent.exists(_.contains("ann AS MATERIALIZED(")),s"$mode, $name: the search's statements were recorded")
+          for(statement <- sent; token <- tokens) assert(!statement.toLowerCase.contains(token),s"$mode, $name: the typed token $token stands in a statement's text:\n$statement")
+        }
+      }
+    },
+    "specified: OR.R17: every statement of a search runs in one snapshot: a publication that is committed after the count of a filtered search and before its leg, of a piece nearer the query than every other and holding the word, changes nothing of the answer; the next search has it" -> { (s,f) =>
+      for(mode <- modes) {
+        val q=asked("needle",mode,project("rare"))
+        val steady=shown(s.search.search("a",q,Some(east)))
+        assert(Set(f.rare,f.sharedRare).subsetOf(steady._2.map(_._1).toSet),s"$mode: the sessions of the project")
+        var late=Option.empty[UUID]
+        val acting=new ActingOnce(_.endsWith("LIMIT ?) visible"),() => late=Some(publish(s,"a",s"late $mode","rare",List(s"needle thread late $mode"),if(mode==SearchMode.Semantic) 0.000001 else 0.000002,0.0)._1))
+        val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),acting)
+        try {
+          val result=new PostgresSearch(db,new PostgresArchive(db,s.config),s.config).search("a",q,Some(east))
+          assertEquals((acting.acted.get()>=1,late.isDefined),(true,true),s"$mode: the count was sent, and the publication made after it")
+          assertEquals(shown(result),steady,s"$mode: the answer of the snapshot")
+        } finally db.close()
+        assertEquals(s.search.search("a",q,Some(east)).hits.headOption.map(_.session.id),late,s"$mode: the next search")
+      }
+    }
+  )
+
+  private val archive=new PieceArchive(form)
+  /** The rows of the archive that no reader is admitted to: the pieces of the owner the reader may not read, and
+    * the rows of a staged and of a retired generation, of a session without a published one and of a tombstone. */
+  private def archiveHidden(s: PostgresStore,f: archive.Archive): (Set[UUID],Set[UUID]) = {
+    val sessions=(f.hidden++f.extra).toSet
+    val rows=searchRows(s,"session_id=ANY(?::uuid[]) OR generation=ANY(ARRAY(SELECT md5('piece-plan-generation-extra-'||k)::uuid FROM generate_series(0,?) k))",literal(sessions),archive.extraKinds-1)
+    assertEquals(rows.size,3000+archive.extraKinds*archive.extraRows)
+    (sessions,rows)
+  }
+
+  cases("the archive",archive.plant)(
+    "specified: 4.8, K3: under a filter, on an archive of 31,800 pieces: the count is sent first; a filter that leaves fewer pieces than a window, or more and at most the exact bound, is answered by the admitted sessions' pieces ranked exactly, with no statement that walks a vector index, and the page is the model's, under the product's bound of the word leg and under a bound of 3; a filter that leaves more than the exact bound walks the index, and its page is the page of the statement of before; nothing of a page is hidden, where 3,020 hidden rows lie nearest the query and hold every word" -> { (s,f) => door(s) { d =>
+      val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
+      val budget=SemanticLegBudget.production
+      val texts=List("needle","tenth","trio","quad","\"amber lantern\"","needle -half","-needle","-trio -quad")
+      for((name,expected,bounds) <- List(("narrow",f.narrow,List(SearchPolicy.hybridPieces)),("rare",f.rare,List(SearchPolicy.hybridPieces,3)));
+          q <- asked("",SearchMode.Semantic,project(name)) :: texts.map(asked(_,SearchMode.Hybrid,project(name))); bound <- (if(q.mode==SearchMode.Hybrid) bounds else bounds.take(1))) {
+        val clue=s"project $name, ${q.mode} `${q.query}`, a bound of $bound"
+        val ranking=LexicalRanking.production.copy(hybridPieces=bound)
+        val index=d.search(ranking,budget)
+        val (result,sent)=d.sent(index.search("a",q,Some(east)))
+        assertEquals(sequence(s,index,ranking,budget,"a",q,None,sent),List("lock","count","Sessions"),clue)
+        val admitted=pieces(s,"a",q.filter,q.query)
+        assertEquals(admitted.map(_.session).toSet,expected.toSet,clue)
+        assertPage(shown(result),model(admitted,q,bound),clue)
+        assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
+      }
+      // The bound decides on this fixture: four pieces of the last session of `rare`, outside the window, hold `quad`.
+      val quad=pieces(s,"a",project("rare"),"quad")
+      def last(bound: Int): Boolean = model(quad,asked("quad",SearchMode.Hybrid),bound)._2.map(_._1).contains(f.rare.last)
+      assertEquals((quad.count(_.holds),last(SearchPolicy.hybridPieces),last(3)),(4,true,false))
+      // More than the exact bound: the walk, which the statement of before makes too.
+      val smaller=budget.copy(exactScanChunks=5000)
+      for(q <- List(asked("",SearchMode.Semantic,project("rare")),asked("trio",SearchMode.Hybrid,project("rare")),asked("needle -half",SearchMode.Hybrid,project("rare")))) {
+        val clue=s"an exact bound of 5,000, ${q.mode} `${q.query}`"
+        val index=d.search(LexicalRanking.production,smaller)
+        val (result,sent)=d.sent(index.search("a",q,Some(east)))
+        assertEquals(sequence(s,index,LexicalRanking.production,smaller,"a",q,None,sent),List("lock","count","Index"),clue)
+        assertEquals(shown(result),before(s,"a",q),clue)
+        assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
+      }
+    }},
+    "specified: OR.R19, 5.1: without a filter, on an archive of 31,800 pieces of which the 3,020 nearest the query are hidden: a text that at most 10,000 of the reader's pieces match has the page of the statement of before, also negated terms alone; a text that more match has the vector leg's sessions alone, where the statement of before added sessions by the words; under a scope the page is the model's and that of the statement of before" -> { (s,f) => door(s) { d =>
+      val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
+      val (ranking,budget)=(LexicalRanking.production,SemanticLegBudget.production)
+      val meant=d.product.search("a",asked("",SearchMode.Semantic),Some(east))
+      val window=meant.hits.map(_.session.id).toSet
+      assertEquals(shown(meant),before(s,"a",asked("",SearchMode.Semantic)))
+      assert(!window(f.rare.last),"the fixture: the last session of rare is outside the window")
+      // Under the bound: 2,880, 3, 4, 2 and 2 of the reader's 28,800 pieces match.
+      for(text <- List("tenth","trio","quad","\"amber lantern\"","-needle")) {
+        val q=asked(text,SearchMode.Hybrid)
+        val (result,sent)=d.sent(d.product.search("a",q,Some(east)))
+        assertEquals(sequence(s,d.product,ranking,budget,"a",q,None,sent),List("lock","Index"),text)
+        assertEquals(shown(result),before(s,"a",q),text)
+        assertNothingHidden(result,hiddenSessions,hiddenRows,text)
+        if(text!="tenth") assert(result.hits.exists(_.session.id==f.rare.last),s"`$text`: the session that only the words find")
+      }
+      // Above it: 28,798, 14,400 and 28,797 match.
+      for(text <- List("needle","half","-trio")) {
+        val q=asked(text,SearchMode.Hybrid)
+        val result=d.product.search("a",q,Some(east))
+        assertEquals((result.total,result.hits.map(_.session.id).toSet,result.countScope,result.rankingLimit),(meant.total,window,SearchCountScope.CandidateWindow,Some(2*SearchPolicy.candidatesPerLeg)),text)
+        assertNothingHidden(result,hiddenSessions,hiddenRows,text)
+        val earlier=before(s,"a",q)
+        assert(earlier._2.map(_._1).toSet!=window,s"`$text`: the statement of before found the same sessions: the case would not tell the bound")
+      }
+      // A scope of a project's sessions and of every hidden one: ranked exactly, as before.
+      val named=f.rare++f.hidden++f.extra
+      for(q <- asked("",SearchMode.Semantic) :: List("trio","needle -half","-needle").map(asked(_,SearchMode.Hybrid))) {
+        val clue=s"a scope, ${q.mode} `${q.query}`"
+        val (result,sent)=d.sent(d.product.search("a",q,SessionScope(named,Nil),Some(east),ReadBudget.unrestricted))
+        assertEquals(sequence(s,d.product,ranking,budget,"a",q,Some(named),sent),List("lock","Scope"),clue)
+        assertPage(shown(result),model(pieces(s,"a",none,q.query).filter(piece => f.rare.contains(piece.session)),q,SearchPolicy.hybridPieces),clue)
+        assertEquals(shown(result),before(s,"a",q,LegPass.Exact,Some(literal(named))),clue)
+        assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
+      }
+    }}
+  )
+}
+class OneRetrievalTest extends OneRetrievalCases(SpaceForm.Text)
+class OneRetrievalPieceTest extends OneRetrievalCases(SpaceForm.Piece)
+
+/** The digests of the texts of [[SearchBefore.statement]], taken where the product's builder still built them
+  * (commit 5db9111d3, where OneRetrievalTest held the two equal), by the stored form of the configured space. Of
+  * the form `piece`, "hybrid, a filter, the index" is the digest that SearchManyMatchesTest pinned at that commit
+  * for the product's statement of the same arguments ("few, hybrid"). */
+private[chronicle] object OneRetrievalPins {
+  def before(form: SpaceForm): List[(String,String)] = form match {
+    case SpaceForm.Piece => List(
+      "semantic, the index" -> "18568630ac3b6d1505fe526a34671b27da23d8ed36e715ba3df50e1be928d172",
+      "semantic, exactly" -> "06a6715d73cd0938eb8e6e8432aad01534070e9557f0e766e5f715c4d5be7c25",
+      "semantic, the index, a scope" -> "2c2c0d072d03e33610bef3d979f79a5ac78e0b6381feae4cc96a4b7f943a6303",
+      "semantic, exactly, a scope" -> "9e08e7918536ee81cd9627757583406be7a80991775d5f5d7d8d81899f48167a",
+      "semantic, a filter, the index" -> "eb9a806e6eb0ebbdee86a156323f427acbfd436b8f92c58a66ae1417c99b5cd0",
+      "semantic, a filter, exactly" -> "cacfa0e404f9daa353ea768877895140d786c9fc0fc00619f36d5248bca2723d",
+      "semantic, a filter, the index, a scope" -> "1502ad1aa5843bd7e19c8eba333ca9e9b978211f2fe3a516f7f188133625d00b",
+      "semantic, a filter, exactly, a scope" -> "77189f702743eebf629e827d58bafeb4c7e17afc42218ccc26ba54d039ec0dd0",
+      "hybrid, the index" -> "71f9a6497fd070e641161e5f1955345bfde9c7fbd1edddd6aa1fe31a0ce51d63",
+      "hybrid, exactly" -> "713fc5175dfc89df2fadbbee427a36dfb7fa614e085e376eeabe26c3b9699069",
+      "hybrid, the index, a scope" -> "95703f549dbf97bf8e699e131786fabf7eb7e49d29d63a947d8aa25282530fb7",
+      "hybrid, exactly, a scope" -> "c59baf3ab6a05f18fe88cc780a169bbd737a672d8628798f30ba66563a1372be",
+      "hybrid, a filter, the index" -> "dfcf5ae5af7af49bf8dad9bdad3805e05a22d81723bb626f7f2f70d5580effae",
+      "hybrid, a filter, exactly" -> "ed2c3f8fa8e97a011d504446a33dcb33f1e6236b4eeeeb19119e7666d137fbb1",
+      "hybrid, a filter, the index, a scope" -> "c25cd37ef13c879c82097dc5f1b8a7d644768d264e8dc9393bf2d89793d735d2",
+      "hybrid, a filter, exactly, a scope" -> "8432730a144d422df6a10886cc619a002e75fc1681979917ef5970dffd5a614e",
+      "hybrid, no text, the index" -> "88268c3d4c374403fdda4e75ac5e81abbc725115ab970aa4fc81ead7db99da22",
+      "hybrid, no text, exactly" -> "7da961d52ff81111967f8d28f5fbad37b49602847684f5e2d1a71a1b38dc2bdf",
+      "hybrid, no text, the index, a scope" -> "547065c49facafce38c5e5a6531f578c92386088ae45fc3ccafc56a97e70ba7f",
+      "hybrid, no text, exactly, a scope" -> "9ecdc2fc2bd8c9e4fe911e8cec7e487ed6feea58b9d8d6a9f599f2c23d6e8027")
+    case SpaceForm.Text => List(
+      "semantic, the index" -> "c0ec955583e3576d40263fd145a144418aea72d61c13429b7f22fb8865757c7f",
+      "semantic, exactly" -> "2a4a135366074d34288b99e5a9455c3fc015f4acf079c7a361f98e057bfa70dc",
+      "semantic, the index, a scope" -> "e027b0131d3d4bd547500ea1eb0ce09cc5ffedbd02692c441698712f6ffc1566",
+      "semantic, exactly, a scope" -> "c5cc5abd3515ba5698b58e753978be159af932a5505906ac4e2a91a4d8a3e719",
+      "semantic, a filter, the index" -> "fb24dc10793d12b5a80fec071d2bdf736f63fb762a09cdc5bedb942805ead39d",
+      "semantic, a filter, exactly" -> "47ab5333cb9b434ba1aa42f14efa4499c17698cbdb853152a0c7f99dd254be4b",
+      "semantic, a filter, the index, a scope" -> "75161e10828844aa656659c482a8e228a5dfc317132b195ef56e6f272a2580cf",
+      "semantic, a filter, exactly, a scope" -> "995eff47c6877c9cecfc134351a6b8e10c6c5cdce9161ec3ea849216650262f2",
+      "hybrid, the index" -> "0423693977c98b27e4acf118cc34483de30655bfa3907c2c3ed4321e49640c38",
+      "hybrid, exactly" -> "121d3d760517e7a2bb45fddce7d87f78e08b09187b3376a2d2e4bc49567558dd",
+      "hybrid, the index, a scope" -> "0f5d53335ce2f29c226a71219f6ea05111fb6aa5ebff17210e285443066c51d3",
+      "hybrid, exactly, a scope" -> "d2a20ef1e3a34228b19aadd9677fa6fc68e001c2864a8554e236ff81ca583742",
+      "hybrid, a filter, the index" -> "92d1437a549eb25bdd27f2aa81d8fa11b2bf1f2f78f431f61f783964554235ac",
+      "hybrid, a filter, exactly" -> "6dee34e7fb8d2cea219058c8b921d4e57c08cb2d7e0822e9fd6d89fcc11f4663",
+      "hybrid, a filter, the index, a scope" -> "30b5de57647c7f9dabbad010c7d79229c139b75fb9fc5b5d6299bcfb24a476a0",
+      "hybrid, a filter, exactly, a scope" -> "1c553a3f5776e51e11509930bfea3a170be9c6bd1418445e92859da358a248d8",
+      "hybrid, no text, the index" -> "d4118919faea4735678f51f68dd5f60c7dbc8e13e47e6b9a947a28a8f2297003",
+      "hybrid, no text, exactly" -> "728b747a542891efbf935ab37b0299ce5d59c66337eacbc9c2f2f3c88c9413d1",
+      "hybrid, no text, the index, a scope" -> "a42588b1fc978fa72bc9e5acc7e212194af0b49c0758646b58c932c3b0ad8ce9",
+      "hybrid, no text, exactly, a scope" -> "15a90d2b9a831a3747932d7f3d50a154b92ca16377f9428002d960b0d1be5bb3")
+  }
+}
