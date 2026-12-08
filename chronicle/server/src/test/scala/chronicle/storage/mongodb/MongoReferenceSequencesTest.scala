@@ -11,7 +11,9 @@ import scala.concurrent.duration.*
   * says of the answer is stated of both. They are sequences that a worker does not make (an answer recorded after
   * its window was asked whole again, an older revision's run that accepts beside a publication, a run with hundreds
   * of decisions of one content), so no contract case reaches them; the job of an older revision that a sequence
-  * needs at work again is planted so (`ContractStore.plant`), under the fence of the claim that held it. */
+  * needs at work again is planted so (`ContractStore.plant`), under the fence of the claim that held it. No sequence
+  * depends on the ids that the stores draw: where the order of two jobs' ids matters, the jobs take their parts by
+  * it. */
 final class MongoReferenceSequencesTest extends munit.FunSuite {
   override val munitTimeout: Duration = 5.minutes
   private val lease = 300
@@ -71,13 +73,15 @@ final class MongoReferenceSequencesTest extends munit.FunSuite {
     assertEquals(reference, (reused("B"), window1, reused("B"), window1))
   }
 
-  test("a run takes another run's decision for a content of which it holds hundreds of decisions itself: its own are no candidates and take no place among them, whatever the order of the jobs' ids (windowWork: the output another run of the claim's source and profile accepted for the key's content hash)") {
+  test("a run whose job's id is before its donor's in the order of the keys takes the donor's decision for a content of which it holds hundreds of decisions itself: its own are no candidates and take no place among them (windowWork: the output another run of the claim's source and profile accepted for the key's content hash)") {
     val (reference, here) = onBoth { store =>
-      val (first, donor) = begun(store)
+      // Two runs of the session at work at once: the second revision's, and the first revision's again under its
+      // claim. Of the two, the one whose job's id is the later in the order of the keys is the donor.
+      val (first, older) = begun(store)
+      val newer = next(store, first.sessionId, 1)
+      revived(store, older)
+      val (taking, donor) = if (older.jobId.toString < newer.jobId.toString) (older, newer) else (newer, older)
       store.archive.checkpoint(donor, shared(donor, 0), value("the donor's"))
-      // The runs of the next revisions, until one whose job's id is before the donor's in the order of the keys.
-      val taking = Iterator.iterate((next(store, first.sessionId, 1), 1))((_, revision) => (next(store, first.sessionId, revision + 1), revision + 1)).map(_._1)
-        .take(40).find(_.jobId.toString < donor.jobId.toString).getOrElse(fail("no job's id sorted before the donor's in forty revisions"))
       (1 to 256).foreach(window => store.archive.checkpoint(taking, shared(taking, window), value(s"own $window")))
       (label(store.archive.windowWork(taking, shared(taking, 300))), taken(store, taking.jobId, donor))
     }

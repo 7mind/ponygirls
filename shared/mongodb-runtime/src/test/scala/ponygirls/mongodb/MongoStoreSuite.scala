@@ -175,7 +175,15 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(failureClass(store.write { unit => unit.admit(1, 4); unit.in("t").insert(row("d", 1)); unit.admit(1, 7) }), Some(StorageFailureClass.UnitTooLarge))
     // Every unit counts from nothing.
     store.write { unit => unit.admit(3, 10); unit.in("t").insert(row("e", 1)) }
-    assertEquals(ns(db.rows("t")), Vector("a" -> 1, "b" -> 1, "e" -> 1))
+    // A declaration that is refused counts nothing: the unit that goes on has what it had declared before.
+    store.write { unit =>
+      unit.admit(2, 4)
+      assertEquals(failureClass(unit.admit(2, 1)), Some(StorageFailureClass.UnitTooLarge))
+      assertEquals(failureClass(unit.admit(0, 7)), Some(StorageFailureClass.UnitTooLarge))
+      unit.admit(1, 6)
+      unit.in("t").insert(row("f", 1))
+    }
+    assertEquals(ns(db.rows("t")), Vector("a" -> 1, "b" -> 1, "e" -> 1, "f" -> 1))
     assertEquals((MongoLimits.production.unitDocuments, MongoLimits.production.unitIndexEntries), (25000, 100000))
   }
 
