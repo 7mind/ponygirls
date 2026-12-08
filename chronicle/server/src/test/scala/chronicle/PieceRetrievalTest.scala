@@ -777,6 +777,7 @@ private[chronicle] object PieceRetrievalPins {
       "the product's, a scope" -> "1e6a5a5aaeaeb21909c33abb0c49d73eae5445f8bc1f2883f605ca791f0c076e",
       "the product's, a scope and a filter" -> "000d86191c04b0ff362c0c8f98e52e40c50426c952a70f208da2bcc313346a9b",
       "the bound 3, no filter" -> "9dcc4dfadea315f679c0285eb9ec620a4aaec938d12d5b8d1024c1416921bcb4",
+      "the bound 3, a project" -> "13a4a0a1c9c69b0426b6917b267207bfb47405621910f5876cb99688e3aa68b0",
       "the bound 3, a tag" -> "aecfa272d3a9d5958d0dcdab9499ed53d05cf17531de164693dd52e08b94ebee",
       "the bound 3, a project and a branch" -> "81b6dd68882cfac81411ef36fcf8e4a0b2d3d9d7531a399ac5875aeb1ced3a62",
       "the bound 3, a scope" -> "10ce446abc830a1b39f1a0ba9b510aec8744fe5d19605b4057d01dbe4510ce05",
