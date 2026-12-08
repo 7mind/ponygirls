@@ -1335,95 +1335,128 @@ generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseA
 
 ## Storage on MongoDB
 
-`chronicle.storage.mongodb` (main sources of the server) is the beginning of Chronicle's storage in one database of a
-MongoDB replica set, on the shared store of units of work (`shared/mongodb-runtime`; owner decision Q519). Its design
-is `docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It is to have what the storage on ClickHouse has and no
-more: the start's first phase and the epochs, content, Find, the context of a message, jobs, publications, the search
-index, Activity, the expression hints, the collectors and the upkeep of what publications leave. Not built on
-MongoDB, and no unit is to build them: the account plane and the owner's mutations, uploads, the raw files' port, the
-archive index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the
-embedding parts of ended runs, and the models' readings. **No configuration selects it and `Main` does not name it**:
+`chronicle.storage.mongodb` (main sources of the server) is Chronicle's storage in one database of a MongoDB replica
+set, on the shared store of units of work (`shared/mongodb-runtime`; owner decision Q519). Its design is
+`docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It has what the storage on ClickHouse has and no more: the
+start's first phase and the epochs, content, Find, the context of a message, jobs, publications, the search index,
+Activity, the expression hints, the collectors and the upkeep of what publications leave. Not built on MongoDB, and
+no unit is to build them: the account plane and the owner's mutations, uploads, the raw files' port, the archive
+index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the embedding
+parts of ended runs, and the models' readings. **No configuration selects it and `Main` does not name it**:
 PostgreSQL is the only store a deployment can run on. Its code names no PostgreSQL class, `java.sql` type or SQL.
 
 ```scala
 // One store for a process and a database.
 val store = MongoStore.open(MongoEndpoint(uri, database, login), MongoLimits.production, "chronicle")
-// ArchiveLifecycle & AccessEpochs & SessionArchive & SessionReads & SearchIndex, as far as built.
-new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
+// ArchiveLifecycle & AccessEpochs & SessionArchive & SessionReads & JobClaims & IndexCheckpoints & SearchIndex,
+// as far as built.
+val storage = new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
+// The ports that are objects of their own.
+storage.maintenance; storage.collectors; storage.activity(order, clock); storage.hints(order, clock)
 ```
 
-**What exists** is the skeleton (unit S0 of the storage's build; the units after it build one concern each):
+**What every concern stands on** (unit S0 of the storage's build; the units after it built one concern each, and each
+has a part of its own below):
 
 - `MongoStorage`, the one object over one store that implements the storage ports. Each concern is a trait in a file
-  of its own, mixed into it: `LifecyclePorts` (the start and the epochs, which are built), `ContentPorts`, `FindPorts`,
-  `JobPorts`, `PublicationPorts`, `SearchPorts` and `ActivityPorts` (every member raises `NotBuilt` and names the unit
-  that builds it: C1 content with Find and the context, C3 jobs, C4 publications, C5 the search index and the hints,
-  C7 Activity and the collectors), and `UnbuiltPorts` (what this storage is not to have: `NotBuilt` without a unit).
-  The rest of the storage names little of a concern's file: its trait, the collections that the trait's companion
-  declares, the concern's limits, and of the jobs their step of a start (`JobPorts.startJobs`). So a unit builds its
-  concern in its own files.
+  of its own, mixed into it: `LifecyclePorts` (the start and the epochs), `ContentPorts` and `FindPorts` (unit C1:
+  content, Find and the context of a message), `JobPorts` with `CheckpointPorts` (C3: the queue, its claims, the
+  operations and the records of a claimed job, the annotation ledger and the accepted work), `PublicationPorts` (C4:
+  publications, the reads of a generation, the retirement and the upkeep), `SearchPorts` (C5: the search index and
+  the hints of an expression), `ActivityPorts` (C7: Activity and the collectors) and `UnbuiltPorts` (what this
+  storage is not to have). The rest of the storage names little of a concern's file: its trait, the collections that
+  the trait's companion declares, the concern's limits, and of the jobs their step of a start (`JobPorts.startJobs`).
+  A concern's building blocks are in further files of its own, and another concern reads and writes its documents
+  through them (a job through `JobDocs`, a source through `Sources`, the generation of a view through
+  `PublicationPorts.forView`).
+- **What answers `NotBuilt`** (an `UnsupportedOperationException` that says what is not built on MongoDB). No member
+  of a concern's trait does any more. The nine members of `UnbuiltPorts` do, and name no unit that would build them,
+  because they are outside what the storage on ClickHouse has: of the account plane and the owner's mutations
+  `ArchiveLifecycle.activeImperativeAccounts` and `imperativeAccountsSealedByAnotherKey` and the objects `accounts`,
+  `mutations` and `reindex`; of part uploads and the raw files' port `uploads` and `raws`; `archiveIndex`; and
+  `SearchIndex.embeddingProgress`. And `IndexCheckpoints.windowDecision` does where a second embedding space of the
+  claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
+  rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
+  a port is theirs alone: the removal of the embedding parts of ended runs, by `retire` and by the maintenance, and
+  the retirement of a source's earlier generations that an explicit rebuild's publication asks (the publications'
+  part below).
 - The units (`StorageUnits`): `reading`, `writing`, `unit(name)`, `within(deadline, name)`, and `direct`, the calls
-  outside any unit, which are for the layout alone: nothing of the archive is written outside a unit. A unit that
-  only reads reads one state and waits for nobody; a unit that may write takes effect whole or not at all; in a
-  process such units run one at a time, and between processes the one of two open units that ends first commits
-  while the other fails `conflict-with-writer` and is made again by its caller (`StoreUnits`); a unit that wrote
-  nothing cannot fail so. Each classifies the store's failures where it ends (`Failures`): `store-unavailable` and
-  the admission's refusals are `Unavailable`, `runtime-closed` is `Closed`, `outcome-unknown` is `OutcomeUnknown`,
-  `unit-too-long` is `DeadlineExceeded`, `conflict-with-writer` and `unit-too-large` pass as the stores' common type,
-  and `store-fault`, `store-layout` and `stored-row` are `Fault`, with the store's code as the failure's state.
+  outside any unit, which are for the layout alone: nothing of the archive is written outside a unit, and the
+  runtime's `Direct` has no call that writes a document beside the store's own head. A unit that only reads reads one
+  state and waits for nobody; a unit that may write takes effect whole or not at all; in a process such units run one
+  at a time, and between processes the one of two open units that ends first commits while the other fails
+  `conflict-with-writer` and is made again by its caller (`StoreUnits`); a unit that wrote nothing cannot fail so.
+  Each classifies the store's failures where it ends (`Failures`): `store-unavailable` and the admission's refusals
+  are `Unavailable`, `runtime-closed` is `Closed`, `outcome-unknown` is `OutcomeUnknown`, `unit-too-long` is
+  `DeadlineExceeded`, `conflict-with-writer` and `unit-too-large` pass as the stores' common type, and `store-fault`,
+  `store-layout` and `stored-row` are `Fault`, with the store's code as the failure's state.
 - The named units and their seam. A named unit is one a case can stand around (`UnitSeam`; the names are `Units`,
-  those of the storage on ClickHouse): the suites' double of a failing store fails the unit of an operation inside
-  it, after its work and before its commit, or once it has committed (whether a unit wrote is the unit's own word,
-  `WriteUnit.wrote`); the unit that records a part of a publication tells the seam the part (`StagedPart`) before it
-  writes. `within(deadline, name)` is a named unit for a try that a deadline bounds, its wait for its turn
-  included: a try that is overdue before it begins is refused `Unavailable` (state `deadline`) and nothing of it
-  exists; otherwise the unit runs on a thread of its own, and a caller whose deadline passes is told
-  `OutcomeUnknown` while the unit goes on to its end, also where it still waits for its turn (ClickHouse's engine
-  withdraws such a unit). The same call made again runs after it.
+  those of the storage on ClickHouse, and a concern's own where `Units` has none: the four units of an ingest,
+  `Ingest.FirstUnit`, `ClearingUnit`, `ContentUnit` and `NamingUnit`, and `CheckpointPorts.ClearEnded`): the suites'
+  double of a failing store fails the unit of an operation inside it, after its work and before its commit, or once
+  it has committed (whether a unit wrote is the unit's own word, `WriteUnit.wrote`); the unit that records a part of
+  a publication tells the seam the part (`StagedPart`) before it writes. `within(deadline, name)` is a named unit for
+  a try that a deadline bounds, its wait for its turn included: a try that is overdue before it begins is refused
+  `Unavailable` (state `deadline`) and nothing of it exists; otherwise the unit runs on a thread of its own, and a
+  caller whose deadline passes is told `OutcomeUnknown` while the unit goes on to its end, also where it still waits
+  for its turn (ClickHouse's engine withdraws such a unit). The same call made again runs after it.
 - The limits (`Limits`, a value of the storage's constructor, so that a suite makes them small): what any unit may
   write (`UnitBounds`: in production 25 000 documents and 100 000 index entries, the bounds that
   `shared/mongodb-runtime/README.md` states under "What a unit can hold"), and a type for each concern, declared in
-  the concern's file and empty so far (`ContentLimits`, `JobLimits`, `PublicationLimits`, `SearchLimits`). A unit
-  beyond a bound is refused by the storage itself, `UnitTooLarge` (state `unit-bounds`), before its first write
-  (`UnitBounds.admit`). One document holds at most `MongoStore.DocumentBytes`.
-- The catalogue (`Catalogue`): every collection with its indexes, declared by its concern and made by a start. Every
-  collection begins with `ch_`. The `_id` of a document is its key as text: a key of one component as it is, a key
-  of several as `Keys` writes it (the components joined by `/`, a text with `%` as `%25` and `/` as `%2F`, a number
-  zero-padded so that keys order as the numbers do). The start's own collections: `ch_layout` (one document,
-  `chronicle`: the layout's number, `Layout.Number`, 1), `ch_epochs` (`security` and `indexing`: `value`), `ch_users`
-  (under the user's id: login, enabled, admin, credential hash; a unique index on the login), `ch_targets` (under the
-  owner's id: profile, epoch), `ch_profiles` (under the profile's name: space, policy, descriptor) and `ch_spaces`
-  (under the space's id: descriptor). A descriptor is kept as its JSON text and compared as a JSON value. A stored
-  document that cannot be read is a `StorageFailure` of the class `Fault` (state `stored-row`), never a default.
+  the concern's file with production's values and the reason for each. `ContentLimits`: the bytes of a text that one
+  piece holds (64 KiB) and of its fold's slice (128 KiB), a stride of a raw file (1 MiB), a statement of inserts
+  (8 MiB and 10 000 documents), the bytes of content that one unit of an ingest writes (32 MiB), and the bound of a
+  statement of an admitted read, of Find and of the context (5 seconds). `JobLimits`: the Running jobs that one claim
+  judges (4 096) and the owners that one of its statements names (1 000), and `CheckpointLimits`: a chunk of a value
+  (2^20 UTF-16 units) and the chunks of one value (16), the parts of a window that one unit discards (10 000), the
+  candidates of a reuse (256), and the documents that one unit removes of what ended jobs kept (4 096).
+  `PublicationLimits`: the keys that one unit of a removal takes (500), the runs of a generation (16 384), the tags
+  whose counts one switch changes (12 000), the tag arrays of a scope document (8 MiB) and a generation's cut
+  (4 MiB). `SearchLimits` has no bound of its own: no unit of the search index writes. A unit that would write more
+  than `UnitBounds` admits is refused by the storage itself, `UnitTooLarge` (state `unit-bounds`), before its first
+  write (`UnitBounds.admit`); what is beyond a concern's own bound is refused as the concern's part says. One
+  document holds at most `MongoStore.DocumentBytes`.
+- The catalogue (`Catalogue`): every collection with its indexes, declared by its concern and made by a start: 31
+  collections, 9 of them with indexes beside the one of `_id`, 13 in all. Every collection begins with `ch_`. The
+  `_id` of a document is its key as text: a key of one component as it is, a key of several as `Keys` writes it (the
+  components joined by `/`, a text with `%` as `%25` and `/` as `%2F`, a number zero-padded so that keys order as the
+  numbers do). The start's own collections: `ch_layout` (one document, `chronicle`: the layout's number,
+  `Layout.Number`, 1), `ch_epochs` (`security` and `indexing`: `value`), `ch_users` (under the user's id: login,
+  enabled, admin, credential hash; a unique index on the login), `ch_targets` (under the owner's id: profile, epoch),
+  `ch_profiles` (under the profile's name: space, policy, descriptor) and `ch_spaces` (under the space's id:
+  descriptor). A descriptor is kept as its JSON text and compared as a JSON value. A stored document that cannot be
+  read is a `StorageFailure` of the class `Fault` (state `stored-row`), never a default.
 - **`AccessEpochs`.** `security()` and `indexing()` are each a unit that only reads; it waits for no unit that
   writes, of this process or another. The security counter advances in the unit of the change it counts
-  (`Epochs.secure`): there is no trigger. Nothing advances the indexing epoch on this store: it counts the switches
-  of an owner's indexing, which is the account plane's. On a database that no start laid out a reading is a
-  `StorageFailure` of the class `Fault` (state `store-layout`), and `security-state` on a laid-out store without the
-  counter.
+  (`Epochs.secure`): there is no trigger. A start advances it for each user that changed, and a publication's start
+  and the sweep of the staged generations for each staged generation that they delete. Nothing advances the indexing
+  epoch on this store: it counts the switches of an owner's indexing, which is the account plane's. On a database
+  that no start laid out a reading is a `StorageFailure` of the class `Fault` (state `store-layout`), and
+  `security-state` on a laid-out store without the counter.
 - **`ArchiveLifecycle.start`, its first phase.** The database is laid out as a store of units; a store of another
   layout number is refused, `migration-required`, before anything of it is made; the catalogue's collections and
   indexes are made where they are missing; then one unit. Everything that can refuse the unit is read and decided
   before its first write. A store without the layout's document is laid out (the document, both counters at 0); the
-  declaration's profiles and spaces are registered or compared (`config` when one is described otherwise); every
-  user the store knows is disabled and each declared user written, in the declaration's order (a login another user
-  holds at that point is the store's own refusal, a `StorageFailure` of the class `Fault`, state `login-held`); the
-  switch of the imperative accounts and the configured tokens are read, so that a declaration that cannot give them
-  refuses the start; every user without a target gets the preferred profile at epoch 0. What a start does with jobs
-  is a step of the same unit that unit C3 fills (`JobPorts.startJobs`). The unit writes only the documents that
-  differ from what it read, and the security epoch advances by one for each user whose login, credential or
-  `enabled` differs in the end; a new user advances nothing. A start whose declaration the store already holds
-  writes nothing and moves no head; a refused start writes nothing. There is no later phase: no earlier release
-  wrote this store. A start keeps no token, deletes no session, enables no imperative account and retargets no
-  owner: those are the account plane's and the rule of a second embedding space. **What the phase's unit admits**
-  (the port leaves it to the backend to state): it writes two documents and three index entries for a user the
-  store did not know, one document and two entries for a user that differs, the counter where a user changed, a
-  document for each profile and space it registers, three where it lays the store out, and what the jobs' step
-  writes; beyond the unit's bounds it is refused `UnitTooLarge` before it writes, and the start fails so until its
-  unit fits. Production's bounds admit a first start of some 12 000 declared users.
+  declaration's profiles and spaces are registered or compared (`config` when one is described otherwise); every user
+  the store knows is disabled and each declared user written, in the declaration's order (a login another user holds
+  at that point is the store's own refusal, a `StorageFailure` of the class `Fault`, state `login-held`); the switch
+  of the imperative accounts and the configured tokens are read, so that a declaration that cannot give them refuses
+  the start; every user without a target gets the preferred profile at epoch 0. What a start does with jobs is a step
+  of the same unit (`JobPorts.startJobs`: the jobs' part below). The unit writes only the documents that differ from
+  what it read, and the security epoch advances by one for each user whose login, credential or `enabled` differs in
+  the end; a new user advances nothing. A start whose declaration the store already holds writes nothing and moves no
+  head; a refused start writes nothing. There is no later phase: no earlier release wrote this store. A start keeps
+  no token, deletes no session, enables no imperative account and retargets no owner: those are the account plane's
+  and the rule of a second embedding space. **What the phase's unit admits** (the port leaves it to the backend to
+  state): it writes two documents and three index entries for a user the store did not know, one document and two
+  entries for a user that differs, the counter where a user changed, a document for each profile and space it
+  registers, three where it lays the store out, and what the jobs' step writes; beyond the unit's bounds it is
+  refused `UnitTooLarge` before it writes, and the start fails so until its unit fits. Production's bounds admit a
+  first start of some 12 000 declared users.
 - Where the account plane would attach: who may read a source is one function (`Users.readable`: a reader its own
-  sessions while it is an enabled user), and every owner's indexing is one value (`StorageUnits.ownersIndexing`, an
-  `Indexing`: the configuration's default, in epoch 0).
+  sessions while it is an enabled user), every owner's indexing is one value (`StorageUnits.ownersIndexing`, an
+  `Indexing`: the configuration's default, in epoch 0), and a source's removal is one flag of its document
+  (`tombstone`, which the reads, the ingest, the claims, the publications and the searches ask and nothing sets).
 
 **Content, Find and the context of a message** (unit C1 of the build; `MongoContentRows.scala`, `MongoContent.scala`,
 `MongoIngest.scala`, `MongoReads.scala`, `MongoFind.scala`). Built: `SessionArchive.ingest`; of `SessionReads`
@@ -2134,16 +2167,16 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   `MongoSearchMeasurement` asks the same reads at the table's two sizes, is run by hand and is in no lane.
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-mongodb.sh` (the part `mongodb` of
-`scripts/test.sh`; the check `chronicle-mongodb-jvm`, a member of `verify-chronicle`) runs the suites whose names hold
-`Mongo` (sbt configuration `MongoSuites`) against MongoDB servers it owns (`nix/tests/with-owned-mongodb.py`: one
-member of a replica set of its own on a loopback port, its data in a private temporary directory); they are in no
+`scripts/test.sh`; the check `chronicle-mongodb-jvm`, a member of `verify-chronicle`) runs the suites whose names
+hold `Mongo` (sbt configuration `MongoSuites`) against MongoDB servers it owns (`nix/tests/with-owned-mongodb.py`:
+one member of a replica set of its own on a loopback port, its data in a private temporary directory); they are in no
 other lane, and a case fails without the runner's server. The lane runs in groups, as the ClickHouse lane does: one
 run of the fixture, so one server, and one forked test JVM a group, the suites of a group one after the other on its
-server, the groups side by side (`CHRONICLE_MONGODB_TEST_GROUPS`: by default as many groups as processors and at
-most 6; `1` is the serial lane). Every server is removed when the lane ends, whatever ends it: the suites, a server
-or sbt that does not start, a signal to the script, the fixture's bound of an hour on a command. A second run of
-the lane in the same worktree is refused while an earlier one can still write the reports (the script's head says
-how, and what it cannot guarantee). One suite on a server of its own, from the repository root:
+server, the groups side by side (`CHRONICLE_MONGODB_TEST_GROUPS`: by default as many groups as processors and at most
+6; `1` is the serial lane). Every server is removed when the lane ends, whatever ends it: the suites, a server or sbt
+that does not start, a signal to the script, the fixture's bound of an hour on a command. A second run of the lane in
+the same worktree is refused while an earlier one can still write the reports (the script's head says how, and what
+it cannot guarantee). One suite on a server of its own, from the repository root:
 
 ```bash
 nix develop .#chronicle --command python3 nix/tests/with-owned-mongodb.py \
@@ -2154,20 +2187,162 @@ The contract suites take `MongoAdapter` as a backend, beside `MemoryAdapter`, `P
 `ClickHouseAdapter`: an empty store for each case, in a database of its own on the group's server, with the hooks of
 each concern in a file of its own (`MongoContentHooks`, `MongoJobHooks`, `MongoPublicationHooks`, `MongoSearchHooks`,
 `MongoActivityHooks`; `MongoUnbuiltHooks` for the parts this storage is not to have). A contract case names the parts
-of the archive it needs (`StorePart`) and is a case of this backend once `MongoAdapter.parts` holds them: the parts
-that the concerns state, each in the file of its hooks, and none so far. So three legs run: `AccessEpochsContract`
-and `ArchiveLifecycleContract`, each with its case that needs no part, and `StoreFailureContract` with its three. A
-leg is declared once it defines a case, because the lane's gate fails a run that holds a suite without one: the legs
-of the skeleton in `MongoLegs.scala`, whose head lists the legs that wait, each with the parts or the unit it waits
-for; a concern's legs in a file of its own beside its hooks. Two suites hold what only this store has.
-`MongoStartTest`: the layout written and refused; that a start whose declaration the store holds writes nothing, and
+of the archive it needs (`StorePart`) and is a case of this backend when `MongoAdapter.parts` holds them. The parts
+are those that the concerns state, each in the file of its hooks: Content, Find and Context
+(`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
+(`MongoSearchHooks.parts`), which are the six parts of the storage on ClickHouse. So the contracts that have a leg
+there have one here, which runs their cases of those parts with the assertions of the other legs. A registration that
+waits names a part that is not built on MongoDB: the account plane (`StorePart.Accounts`), uploads, the archive
+index, the removal of the embedding parts of ended runs (`PartRetirement`) or a second registered embedding space
+(`SecondSpace`); and a case of a publication's last phase is no case of this store, which has none
+(`MongoAdapter.lastPhase`), as on ClickHouse. No leg states a bound, a lease or a wait of its own.
+
+A leg is declared once it defines a case, because the lane's gate fails a run that holds a suite without one, and in
+the file of the concern whose part completed it: `MongoLegs.scala` (the three of the skeleton, whose first cases need
+no part: `AccessEpochsContract`, `ArchiveLifecycleContract`, `StoreFailureContract`), `MongoContentLegs.scala` (five:
+the archive's ingest, the reads of a session and their boundary, Find, the context of a message),
+`MongoJoinedLegs.scala` (eleven, of content and jobs together: the annotation attempts, the claim order's columns
+under both orders, its lane, its large jobs, its queue and its rerun, the claim rule, the checkpoints, the holds and
+the windows' reuse), `MongoPublicationLegs.scala` (ten: the publication, the storage's maintenance, the transient and
+the provider's records with the back-off and the cool-down, the replay of the claim order, the annotation
+continuations under both claim orders and at the large size), `MongoSearchLegs.scala` (two: the search index and the
+expression hints) and `MongoActivityLegs.scala` (three: the collectors, Activity and its claim-order reads).
+
+The legs by contract, beside those on ClickHouse (the column ClickHouse of the first table under "Storage on
+ClickHouse", whose columns In memory and PostgreSQL are of the same contract suites). A number written as a sum is of
+a contract that has two legs. A registration that waits is counted from the contract's source as it is there: an
+`on(parts)(name)` with a part that `MongoAdapter.parts` does not hold, where one that is written over several values
+is several cases.
+
+| Contract | ClickHouse | MongoDB | Registrations that wait on MongoDB, by the part they wait for |
+|---|---|---|---|
+| `AccessEpochsContract` | 3 | 3 | 10: Accounts 10 |
+| `ActivityClaimOrderContract` | 14 | 14 | 4: Accounts 4 |
+| `ActivityContract` | 20 | 20 | none |
+| `AnnotationAttemptsContract` | 5 | 5 | 1: Accounts 1 |
+| `AnnotationContinuationContract` | 12+12 | 12+12 | 2: Accounts 2 |
+| `ArchiveContract` | 10 | 10 | none |
+| `ArchiveLifecycleContract` | 7 | 7 | 10: Accounts 10 |
+| `ClaimOrderColumnsContract` | 2+2 | 2+2 | 6: Accounts 6 |
+| `ClaimOrderLaneContract` | 3 | 3 | 1: Accounts 1 |
+| `ClaimOrderLargeContinuationContract` | 1 | 1 | none |
+| `ClaimOrderLargeContract` | 5 | 5 | none |
+| `ClaimOrderQueueContract` | 5 | 5 | 2: Accounts 2 |
+| `ClaimOrderReplayContract` | 1 | 1 | 3: Accounts 3 |
+| `ClaimOrderRerunContract` | 3 | 3 | 2: Accounts 2 |
+| `ClaimRuleContract` | 4 | 4 | 2: Accounts 2 |
+| `CollectorProgressContract` | 2 | 2 | none |
+| `ExpressionHintsContract` | 8 | 8 | 3: Accounts 3 |
+| `IndexCheckpointsContract` | 7 | 7 | 3: Accounts 1, SecondSpace 2 |
+| `JobHoldsContract` | 31 | 31 | 3: Accounts 3 |
+| `MessageContextContract` | 13 | 13 | 2: Accounts 2 |
+| `ProviderBackoffContract` | 8 | 8 | none |
+| `ProviderCoolDownContract` | 9 | 9 | none |
+| `ProviderHoldContract` | 46 | 46 | 5: Accounts 5 |
+| `PublicationContract` | 5 | 5 | 5: Accounts 5 |
+| `SearchIndexContract` | 26 | 26 | 12: Accounts 12, Archive 1 |
+| `SessionMessageSearchContract` | 12 | 12 | 3: Accounts 3 |
+| `SessionReadsBoundaryContract` | 2 | 2 | none |
+| `SessionReadsContract` | 22 | 22 | 11: Accounts 11 |
+| `StorageMaintenanceContract` | 3 | 3 | 11: Accounts 5, PartRetirement 2, Uploads 4 |
+| `StoreFailureContract` | 21 | 21 | 11: Accounts 5, PartRetirement 6 |
+| `TransientRecordContract` | 24 | 24 | 1: Accounts 1 |
+| `WindowReuseContract` | 2 | 2 | 3: Accounts 3 |
+
+| Suite of the MongoDB storage alone | Cases |
+|---|---|
+| `MongoActivityTest` | 5 |
+| `MongoAuthorityTest` | 6 |
+| `MongoCheckpointCostsTest` | 2 |
+| `MongoClaimRuleTest` | 2 |
+| `MongoCollectorsTest` | 5 |
+| `MongoContentRowsTest` | 10 |
+| `MongoDecisionsTest` | 8 |
+| `MongoFindTest` | 9 |
+| `MongoIngestTest` | 19 |
+| `MongoJobCostsTest` | 4 |
+| `MongoJobDocsTest` | 12 |
+| `MongoJobsTest` | 24 |
+| `MongoKeysTest` | 4 |
+| `MongoLedgerTest` | 14 |
+| `MongoPublicationCostsTest` | 4 |
+| `MongoPublicationDocsTest` | 14 |
+| `MongoPublicationTest` | 26 |
+| `MongoReferenceSequencesTest` | 3 |
+| `MongoRunsTest` | 5 |
+| `MongoSearchCostsTest` | 3 |
+| `MongoSearchTest` | 14 |
+| `MongoSessionReadsTest` | 14 |
+| `MongoStartTest` | 18 |
+| `MongoValuesTest` | 6 |
+| `MongoWindowLeftoversTest` | 11 |
+| `MongoWorkTest` | 13 |
+
+The MongoDB lane: 60 suites, 605 cases: 34 legs of 32 contracts with 350 cases, and 26 suites of the storage alone with 255.
+The MongoDB storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 102, Archive 1, PartRetirement 8, SecondSpace 2, Uploads 4.
+
+Contract suites without a leg on MongoDB: the seventeen that have none on ClickHouse (the list under its tables). The
+numbers of the two tables and of the lines under them were counted from the JUnit XML of this lane
+(`chronicle/target/test-reports`, the `tests` of each suite's report) in a run of 2026-12-08 that the gate passed;
+`chronicle/scripts/clickhouse-legs.py` counts the ClickHouse legs alone, so a change that adds a leg, a case or a
+part to this store counts them again from a run of the lane.
+
+What only this store has is said with each concern above, suite by suite. The skeleton's two suites:
+`MongoStartTest`, the layout written and refused; that a start whose declaration the store holds writes nothing, and
 a refused start nothing either; what a reading answers on a database that no start laid out; two stores on one
 database, as two processes, on an empty database and on one that is laid out; the users' reconciliation, with a login
 that passes from one user to another, and the security epoch's advances, which no reader finds without the change
-they count; a start at and beyond the bounds of a unit, with production's two numbers; how each failure of the store
-reaches a caller; a case's place around a named unit; the three answers of a try with a deadline.
-`MongoKeysTest`: that a key of several components has one reading, that the keys under some components are exactly
-theirs as the server compares them, and that the server orders text by its code points, the order the ports state.
+they count; who may read a source; a start at and beyond the bounds of a unit, with production's two numbers; how
+each failure of the store reaches a caller; a case's place around a named unit; the three answers of a try with a
+deadline; and that what this storage does not have says so and names no unit. `MongoKeysTest`: that a key of several
+components has one reading, that the keys under some components are exactly theirs as the server compares them, and
+that the server orders text by its code points, the order the ports state.
+
+**Limits of this store**, each with its number and where it was measured. No configuration selects the store, so no
+deployment meets one; the parts of the concerns above say more of theirs.
+
+- *The semantic leg of a search is an exact scan on one thread*: 40 to 46 µs a vector of 1 024 dimensions, so 0.34 s
+  for an owner of 8 000 pieces and 1.8 s for one of 40 000, and a read that fails `DeadlineExceeded` with no partial
+  answer from some 110 000 vectors under an admitted budget (5 s a statement) and from some 450 000 without one
+  (20 s) (`MongoSearchMeasurement`, the table of the search index above; the storage on ClickHouse compares 8 000 on
+  several threads in 144 ms).
+- *A lexical read costs the entries that hold its rarest word*: 28 to 33 µs an entry that holds every word of the
+  text, so a word in nearly every piece takes 0.23 s at 8 000 pieces and 1.1 s at 40 000, and one owner's most
+  frequent word passes the 5 s of an admitted read from some 150 000 entries on (the same table; the text index of
+  the storage on ClickHouse does not grow so).
+- *A unit writes at most 25 000 documents and 100 000 index entries* (`UnitBounds.production`; with a cache of 1 GiB
+  a transaction failed from about 200 000 of the two together, and not with one answer:
+  `shared/mongodb-runtime/README.md`, "What a unit can hold") and is refused `UnitTooLarge` beyond either before its
+  first write. What follows from it:
+  - an ingest that does not fit one unit (those bounds and 32 MiB of content) is several units under an ownership
+    document (`ch_ingests`): 6 units and 2.2 s for 100 101 messages without a text, 9 units and 7.7 s for 50 000
+    messages of 1 KiB (`MongoContentMeasurement`); what an attempt that was abandoned between two of its units wrote
+    stays, read by nobody, until the next ingest of its source;
+  - a part of a publication's pieces is cut into units by its index entries: 500 pieces of ordinary size a unit, 58
+    of the largest that the profile admits, each of which is 1 708 entries (`SearchEntry.entries`, held to the
+    server's own count of the keys by `MongoSearchTest`);
+  - one switch changes the counts of at most 12 000 tags (`PublicationLimits.tags`: two documents a changed tag,
+    24 000 of a unit's 25 000; at the bound a root's switch took 0.41 s and a version's 0.49 s,
+    `MongoPublicationCostsTest`), and a publication beyond that is refused each time it is made and never published,
+    where PostgreSQL and ClickHouse bound no switch by its tags;
+  - what a superseded job kept for its windows is removed by the unit that ends the job within 4 096 documents
+    (`CheckpointLimits.superseded`; a job that a worker drove keeps 17 at the most), and the rest by
+    `CheckpointPorts.clearEnded()`, a bounded unit a call, which the maintenance calls until nothing is left
+    (`MongoWindowLeftoversTest`).
+- *A process that dies between a unit's last write and its commit holds every writer for up to 60 s*: every writing
+  unit of every process fails `conflict-with-writer` until the server ends that transaction at its
+  `transactionLifetimeLimitSeconds`, 60 by default (experiment 04 of the design document saw the server end a
+  transaction at that limit, set to 3 s there; a process that lives ends the session of such a unit itself,
+  `MongoCommitSuite`).
+- *Nothing waits between processes*: of two processes' open units the one that ends later is refused
+  `conflict-with-writer`, nothing of it exists, and its caller makes it again after 50 ms, 20 times at the most
+  (`StoreUnits.Repeats.production`); a long unit beside a process that commits often, a large ingest's (1.0 s for
+  10 000 messages, `MongoContentMeasurement`), can use its repeats up and is then answered as an unavailable store.
+- *A document holds 16 MiB* (`MongoStore.DocumentBytes`; a unit stores a document of exactly that size and fails
+  `unit-too-large` at one byte more, `MongoStoreSuite`): a text, a raw file and a value of a job are cut into
+  documents (pieces of 64 KiB, strides of 1 MiB, at most 16 chunks of 2^20 UTF-16 units, which is 16 MiB of ASCII),
+  and a request whose revision's document or one of whose messages beside its text would measure more is refused
+  whole, `UnitTooLarge`, before anything of it is written.
 
 ## Durability and authorization
 
