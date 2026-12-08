@@ -73,11 +73,11 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       val superseding = log.during { claim = owned(storage).get }.filter(statement => queue(statement.collection))
       println(s"chronicle-mongodb cost: claim, an older revision's job ended superseded and the head's job taken: ${superseding.size}: ${superseding.mkString("; ")}")
       // The read finds the older job Running with its lease ended and reads its source, by which the rule ends it;
-      // so its source's head job is offered, whose source is known, and its revision is read. The unit that ends
-      // the older job reads the same but the revision; the take's unit then finds no job Running and takes the
-      // head's job.
+      // so its source's head job is offered, whose source is known. The unit that ends the older job reads the
+      // same. Then the revision of the head's job is read, in a unit of its own that only reads: a claim that
+      // fails there has ended the older job. The take's unit finds no job Running and takes the head's job.
       val judging = oneOwner ++ List(jobs, sources, jobs)
-      assertEquals(superseding.map(_.named).toList, judging ++ List(revisions) ++ judging ++ written ++ oneOwner ++ poll ++ List(sources) ++ written)
+      assertEquals(superseding.map(_.named).toList, judging ++ judging ++ written ++ List(revisions) ++ oneOwner ++ poll ++ List(sources) ++ written)
       assertEquals((claim.jobId, jobOf(storage, queued.job).error), (next.job, Some(Jobs.supersededRevision)))
       // The layout, the count that is admitted, the jobs read whole, the two updates.
       cost("reseedClaimOrder", List("ch_layout query", "ch_jobs aggregate", jobs, "ch_jobs update", "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))

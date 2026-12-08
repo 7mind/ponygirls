@@ -29,9 +29,9 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   * '''A claim is a read and then units.''' The read ([[read]] in a unit that only reads) finds what the rule would
   * do; where that is nothing, the claim ends there and has written nothing: an idle lane's poll is a unit that only
   * reads. Otherwise a unit of its own ends superseded what the rule ends before it selects ([[supersede]]), where
-  * the read found any; and one unit ([[take]]) ends the lease-exhausted jobs of the owners it asked and takes the
-  * job. Each unit reads the queue again and decides in its own state: what the read found decides only whether a
-  * unit is made. So of two claims that read one state, in one process or in two, at most one takes a job: in a
+  * the read found any, and those jobs stay ended whatever becomes of the rest of the claim; and one unit ([[take]])
+  * ends the lease-exhausted jobs of the owners it asked and takes the job. Each unit reads the queue again and
+  * decides in its own state: what the read found decides only whether a unit is made. So of two claims that read one state, in one process or in two, at most one takes a job: in a
   * process the second unit runs after the first and finds the job Running under the first's fence; between
   * processes the one that ends later is refused `conflict-with-writer`, has taken and ended nothing, and its caller
   * makes the claim again. No candidate is ever held by another unit, so none is passed and no claim ends
@@ -160,20 +160,30 @@ private[mongodb] trait ClaimPorts extends JobClaims with StorageUnits {
   /** No claim of this storage ends `Contended`: no unit holds a job against another, so no candidate is passed. */
   def claimInLane(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, lane: ClaimLane): ClaimOutcome =
     claimed(profiles, scope, leaseSeconds, Claims.Order.Waiting(lane)).fold(ClaimOutcome.Idle)(ClaimOutcome.Claimed(_))
-  /** A claim: a unit that only reads, and units that write only where that read found work ([[Claims]]). The read
-    * also fetches the document of the revision it would claim, outside the order of the units that write: a
+  /** A claim: a unit that only reads, and units that write only where that read found work ([[Claims]]). A claim
+    * that finds nothing to end and nothing to take has written nothing.
+    *
+    * The document of the revision that the claim would take is read outside the order of the units that write: a
     * revision's document never changes, and the unit that takes the job has judged in its own state that the
-    * revision's source lives. A claim that finds nothing to end and nothing to take has written nothing. */
+    * revision's source lives. Where the claim ends no job before it selects, the opening read fetches it. Where it
+    * does, a unit of its own that only reads fetches it once those jobs are ended: a job that is endable when the
+    * claim begins is ended whatever becomes of the rest of the claim (`JobClaims`, ''What it ends on its way''),
+    * also where that read fails. */
   private def claimed(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, order: Claims.Order): Option[Claim] = {
     Check(profiles.nonEmpty && leaseSeconds >= 0, "invalid", "invalid claim profiles or lease")
     Check(profiles.subsetOf(executable.knownProfiles), "unavailable", "index policy is not executable; explicit rebuild required")
     def found(unit: ReadUnit): Claims.Reading = Claims.read(unit, profiles, scope, order, ownersIndexing, limits.jobs)
-    val (idle, superseding, read) = reading { unit =>
+    val (idle, superseding, taking, opened) = reading { unit =>
       val first = found(unit)
-      (first.idle, first.plan.superseded.nonEmpty, first.plan.taken.map(taken => Claims.revision(unit, taken.job.source, taken.job.revision)))
+      val taking = first.plan.taken.map(taken => taken.job.source -> taken.job.revision)
+      val superseding = first.plan.superseded.nonEmpty
+      (first.idle, superseding, taking, if (superseding) None else taking.map((source, revision) => Claims.revision(unit, source, revision)))
     }
     if (idle) None else {
-      if (superseding) unit(Units.Supersede)(unit => Claims.supersede(unit, found(unit), limits))
+      val read = if (!superseding) opened else {
+        unit(Units.Supersede)(unit => Claims.supersede(unit, found(unit), limits))
+        taking.map((source, revision) => reading(Claims.revision(_, source, revision)))
+      }
       unit(Units.Claim) { unit =>
         Claims.take(unit, found(unit), leaseSeconds, (source, revision) => read.filter(stored => stored.source == source && stored.revision == revision).getOrElse(Claims.revision(unit, source, revision)),
           stored => Content.claimed(this, stored.extent), limits)

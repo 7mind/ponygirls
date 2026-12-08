@@ -1568,7 +1568,10 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   superseded in the same state, so a unit that ends a job takes the job that waited for it when that is the rule's
   first. `ClaimRule` is asked over exactly these jobs. A poll that finds nothing writes nothing. Otherwise one unit
   ends superseded what the rule ends before it selects, where the read found any, and one unit ends the
-  lease-exhausted jobs and takes the job; each reads the queue again and decides in its own state. In a process the
+  lease-exhausted jobs and takes the job; each reads the queue again and decides in its own state. The document of
+  the revision to take is read outside the units that write: by the opening read, or, where the claim first ends
+  jobs, by a unit of its own after they are ended, so that they stay ended whatever becomes of that read and of the
+  take. In a process the
   units that write run one after another; between processes the one that ends later is refused
   `conflict-with-writer`, has taken and ended nothing, and its caller makes the claim again. Nothing is ever held,
   so no candidate is passed and no claim ends `Contended`.
