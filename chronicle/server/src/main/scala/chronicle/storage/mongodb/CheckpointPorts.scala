@@ -301,8 +301,6 @@ private[mongodb] object CheckpointPorts {
     * `bounds.superseded` + 1 documents and as many index entries, however many jobs it ends and whatever they kept:
     * 4097 of each in production. Every unit that ends a job superseded asks here, through [[JobDocs.superseding]]. */
   def superseding(unit: ReadUnit, jobs: Seq[UUID], bounds: CheckpointLimits): JobWrites = Windows.superseding(unit, jobs, bounds.superseded)
-  /** [[superseding]] under production's bounds, for the callers that do not yet pass their storage's. */
-  def superseding(unit: ReadUnit, jobs: Seq[UUID]): JobWrites = superseding(unit, jobs, CheckpointLimits.production)
   /** Whether two registered profiles are of one annotation identity: of one policy and one descriptor, the
     * descriptors compared as JSON values, as a registration compares them. */
   def identifies(one: StoredProfile, other: StoredProfile): Boolean = one.policy == other.policy && one.descriptor == other.descriptor
