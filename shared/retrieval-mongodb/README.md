@@ -114,9 +114,10 @@ what it is about to write (`WriteUnit.admit`), and a projection the room its sou
 room of one source", below). The unit adds up what is declared in it: by every view of every index (`index.on(unit)`
 any number of times, two indexes, the ledger's adoptions) and by the caller. A declaration that takes the unit
 beyond the store's bound fails `unit-too-large` (`ponygirls.storage.StorageFailureClass`) **before the write**; the
-unit is to be abandoned, as after any failed call. **A caller's own writes in the same unit count if the caller
-declares them** (`unit.admit(documents, indexEntries)` before it writes them); a write that nobody declares is
-counted by nobody.
+unit is to be abandoned, as after any failed call. **Nothing of a call that is refused is counted**, neither its
+documents and index entries nor its bytes: a caller that catches the refusal and goes on with the unit has what the
+unit had counted before. **A caller's own writes in the same unit count if the caller declares them**
+(`unit.admit(documents, indexEntries)` before it writes them); a write that nobody declares is counted by nobody.
 
 What a call counts of its writes:
 
@@ -437,7 +438,7 @@ own.
     names a larger earlier job; and, without a server, that the room is closed, on what the calls leave of a
     document and on what they count, over 20 000 histories taken by chance); the entries that a call deletes; one
     count for the views, the indexes, the ledger and the caller's own writes of a unit; the library's bytes of a
-    unit.
+    unit; a call that is refused, of which nothing is counted.
   - `MongoPollSuite`: a poll beside a held unit that writes, a job taken between the look and the unit, two stores
     that poll one index, the look against the claim, a lease at its own instant, instants that microseconds do not
     hold.

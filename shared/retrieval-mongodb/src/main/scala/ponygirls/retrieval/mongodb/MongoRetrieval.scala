@@ -120,8 +120,9 @@ object RetrievalLimits {
   * those that the one it leaves has not. The unit adds up what is declared in it, by every view of every index and
   * by the caller for its own writes, and fails `unit-too-large` (`ponygirls.storage.StorageFailureClass`) beyond the
   * store's bound of a unit (`MongoLimits.unitDocuments`, `unitIndexEntries`; production's are 25 000 and 100 000);
-  * the unit is to be abandoned, as after any failed call. A write of the caller that the caller does not declare is
-  * counted by nobody. Beside it the library bounds the bytes of what its own calls write in a unit
+  * the unit is to be abandoned, as after any failed call; nothing of a call that is refused is counted, so a caller
+  * that goes on with the unit has what the unit had counted before. A write of the caller that the caller does not
+  * declare is counted by nobody. Beside it the library bounds the bytes of what its own calls write in a unit
   * (`limits.unitBytes`), counted for the unit over all its views and indexes, with the same failure.
   *
   * '''The room of one source.''' A source that is projected can always be removed, purged, and replaced by a

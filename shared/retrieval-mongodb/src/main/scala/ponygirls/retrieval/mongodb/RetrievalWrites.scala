@@ -51,22 +51,21 @@ private[mongodb] object UnitCounts {
   private final class Counted { var bytes = 0L; var documents = 0L; var entries = 0L; var needDocuments = 0L; var needEntries = 0L }
   private val units = new java.util.WeakHashMap[WriteUnit, Counted]
   private def of(unit: WriteUnit): Counted = Option(units.get(unit)).getOrElse { val held = new Counted; units.put(unit, held); held }
-  /** Adds `documents` and `entries` to what the library writes in `unit` and holds the unit to have the room `need`
-    * (documents, index entries; zeros for a call that projects no source): the unit is told what the greater of the
-    * two has grown by, and fails `unit-too-large` beyond the store's bound of a unit. */
-  def declare(unit: WriteUnit, documents: Long, entries: Long, need: (Long, Long)): Unit = synchronized {
+  /** Counts a call before its first write. `bytes` are added to the bytes counted in `unit` and held against `bound`
+    * (none, and no bound, for a call whose bytes are not counted); `documents` and `entries` are added to what the
+    * library writes in `unit`, and the unit is held to have the room `need` (documents, index entries; zeros for a
+    * call that projects no source): the unit is told what the greater of the two has grown by. The call fails
+    * `unit-too-large` beyond the bound of bytes or beyond the store's bound of a unit, and then nothing of it is
+    * counted, its bytes no more than its documents and index entries: a unit that goes on after the refusal has what
+    * it had counted before. */
+  def declare(unit: WriteUnit, documents: Long, entries: Long, need: (Long, Long), bytes: Long = 0L, bound: Long = Long.MaxValue): Unit = synchronized {
     val held = of(unit)
+    val weighed = Math.addExact(held.bytes, bytes)
+    if (weighed > bound) throw StorageFailure(StorageFailureClass.UnitTooLarge, None)
     val (written, writtenEntries) = (Math.addExact(held.documents, documents), Math.addExact(held.entries, entries))
     val (needed, neededEntries) = (math.max(held.needDocuments, need._1), math.max(held.needEntries, need._2))
     unit.admit(math.max(written, needed) - math.max(held.documents, held.needDocuments), math.max(writtenEntries, neededEntries) - math.max(held.entries, held.needEntries))
-    held.documents = written; held.entries = writtenEntries; held.needDocuments = needed; held.needEntries = neededEntries
-  }
-  /** Adds `bytes` to the count of `unit`, or fails `unit-too-large` where the count would pass `bound`. */
-  def weigh(unit: WriteUnit, bytes: Long, bound: Long): Unit = synchronized {
-    val held = of(unit)
-    val next = Math.addExact(held.bytes, bytes)
-    if (next > bound) throw StorageFailure(StorageFailureClass.UnitTooLarge, None)
-    held.bytes = next
+    held.bytes = weighed; held.documents = written; held.entries = writtenEntries; held.needDocuments = needed; held.needEntries = neededEntries
   }
   /** The bytes counted in `unit` so far. */
   def bytes(unit: WriteUnit): Long = synchronized(Option(units.get(unit)).fold(0L)(_.bytes))
@@ -91,16 +90,14 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   private val limits = index.limits
   private def newId(): String = UUID.randomUUID().toString
 
-  /** Declares what a call is about to write, before its first write, so that a refused call has written nothing.
-    * The bytes are added to the library's count of the unit, which fails `unit-too-large` beyond `limits.unitBytes`.
-    * Documents (written, changed and deleted) and their index entries are declared to the unit with the room `need`
-    * that the sources projected by the call need ([[UnitCounts]]): the unit adds them to what every view of every
-    * index, and the caller for its own writes, declared in it before, and fails `unit-too-large` beyond the store's
-    * bound of a unit. */
-  private def admit(documents: Long, entries: Long, bytes: Long, need: (Long, Long)): Unit = {
-    UnitCounts.weigh(unit, bytes, limits.unitBytes)
-    UnitCounts.declare(unit, documents, entries, need)
-  }
+  /** Declares what a call is about to write, before its first write, so that a refused call has written nothing
+    * and has counted nothing ([[UnitCounts.declare]]). The bytes are added to the count of the unit, which fails
+    * `unit-too-large` beyond `limits.unitBytes`. Documents (written, changed and deleted) and their index entries
+    * are declared to the unit with the room `need` that the sources projected by the call need: the unit adds them
+    * to what every view of every index, and the caller for its own writes, declared in it before, and fails
+    * `unit-too-large` beyond the store's bound of a unit. */
+  private def admit(documents: Long, entries: Long, bytes: Long, need: (Long, Long)): Unit =
+    UnitCounts.declare(unit, documents, entries, need, bytes, limits.unitBytes)
   /** Documents in runs that one insert carries: at most [[RetrievalWrites.BytesPerInsert]] by `bytes`, a document
     * larger than that alone. */
   private def inserted(collection: String, documents: Vector[(BsonDocument, Long)]): Unit = {

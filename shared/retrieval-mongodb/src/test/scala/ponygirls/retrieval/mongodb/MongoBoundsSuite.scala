@@ -436,6 +436,42 @@ final class MongoBoundsSuite extends ServerSuite {
     few.backend.consistent()
   }
 
+  database.test("nothing of a call that is refused is counted, its documents, its index entries or its bytes: in a store whose unit is six documents, a unit in which its caller has declared and written four documents is refused the publication of a second version, which is three documents; the caller that catches the refusal declares and writes one document more, and a call of the library that is every byte of its index's bound of a unit is admitted beside; the unit is kept with what it wrote, and the first version is still served") { db =>
+    val backend = new MongoBackend(db, bounded(db, 6, 100000))
+    val index = backend.adapter("refused", Some(profile), Window, None, production)
+    def unit[A](through: MongoRetrieval)(work: RetrievalUnit => A): A = backend.store.write(opened => work(through.on(opened)))
+    def version(n: Int): SourceProjection = small("one").copy(version = s"version-$n")
+    def claimed(): WorkClaim = {
+      val claim = unit(index)(_.claim(600, Instant.now())).getOrElse(fail("no job is due"))
+      unit(index)(_.accept(claim, 0, List(vector)))
+      claim
+    }
+    // The first version published; the second projected, claimed and given its vector, each in a unit of its own.
+    unit(index)(_.put(version(1)))
+    val first = claimed()
+    unit(index)(_.publish(first))
+    unit(index)(_.put(version(2)))
+    val second = claimed()
+    // What a renewal of the claim writes, the source's document, and an index whose bound of a unit's bytes is exactly that.
+    val renewal = backend.store.write { opened => index.on(opened).renew(second, 600); UnitCounts.bytes(opened) }
+    val exact = backend.adapter("refused", Some(profile), Window, None, production.copy(unitBytes = renewal.toInt))
+    backend.store.direct.ensure("callers", Nil)
+    def own(opened: WriteUnit, ids: String*): Unit = { opened.admit(ids.size.toLong, ids.size.toLong); ids.foreach(id => opened.in("callers").insert(Doc("_id" -> Doc.text(id)))) }
+    val (counted, written) = backend.store.write { opened =>
+      own(opened, "a", "b", "c", "d")
+      // The publication would write the source's document and delete the page of the first version's chunk and the page of its vector.
+      assertEquals(intercept[StorageFailure](index.on(opened).publish(second)).failureClass, StorageFailureClass.UnitTooLarge)
+      own(opened, "e")
+      exact.on(opened).renew(second, 600)
+      (UnitCounts.bytes(opened), UnitCounts.written(opened))
+    }
+    assertEquals((counted, written), (renewal, (1L, 3L)))
+    assertEquals(db.rows("callers").size, 5)
+    val served = backend.store.read(opened => index.reads(opened).search(ControlledFixtures.query(RetrievalMode.Semantic), Some(vector)).hits.map(_.version))
+    assertEquals((served, backend.sources("refused").map(_._2.version)), (List("version-1"), Vector("version-2")))
+    backend.consistent()
+  }
+
   database.test("with a small bound of index entries, and small bounds of the library's bytes: a source's labels, a head's pages, a head's text and the vectors of an acceptance are refused beyond them and written within them; the bytes of a unit are counted over its views, and another unit begins at nothing") { db =>
     val backend = new MongoBackend(db, bounded(db, 25000, 40))
     def under(limits: RetrievalLimits): Opened = new Opened(backend, limits, None)
