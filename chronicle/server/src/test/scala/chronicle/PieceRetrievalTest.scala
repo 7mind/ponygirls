@@ -132,14 +132,19 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
 
   // ---- A fixture a suite, a case a check ----
 
+  /** `work`, with a failure of the store told by its class and its SQLSTATE: the store's failure names neither in
+    * its message, and a log is to say what PostgreSQL refused or ended. */
+  private def stated[A](what: String)(work: => A): A = try work catch {
+    case refused: StorageFailure => throw new AssertionError(s"$what: the store failed, ${refused.failureClass}, SQLSTATE ${refused.state.getOrElse("none")}",refused)
+  }
   /** The cases of one fixture: each runs on the fixture's store when the first of them is run, in the order given,
     * and is reported under its own name. */
   private def cases[F](fixture: String,made: PostgresStore => F)(checks: (String,(PostgresStore,F) => Unit)*): Unit = {
     lazy val outcomes: Try[Map[String,Try[Unit]]] = Try {
       var results=Map.empty[String,Try[Unit]]
       PostgresAdapter.database(Fixtures.config(),form) { s =>
-        val state=made(s)
-        checks.foreach((name,check) => results+=name -> Try(check(s,state)))
+        val state=stated(s"the fixture $fixture")(made(s))
+        checks.foreach((name,check) => results+=name -> Try(stated("the case")(check(s,state))))
       }
       results
     }
