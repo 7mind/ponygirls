@@ -25,8 +25,11 @@ import scala.concurrent.duration.FiniteDuration
 private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads with StorageUnits with ClaimUnits {
   /** What the units of the upkeep and of a retirement do ([[Retiring]]). */
   private[mongodb] lazy val retiring: Retiring = new Retiring(this)
+  /** One bounded step of the removal of what ended jobs kept for their windows, and whether anything is left after
+    * it: the jobs' concern (`CheckpointPorts.clearEnded`), which the upkeep calls. */
+  private[mongodb] def clearEnded(): Boolean
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring)
+  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, () => clearEnded())
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the
@@ -51,10 +54,11 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
         // which a completed switch refuses before it writes.
         val whole = if (valid.step < counts.steps) writePieces(claim, attempt, valid, counts, rows) else valid
         unit(Units.PublishSwitch) { unit =>
-          Publication.switch(unit, standing(unit, claim), StagedDocs.get(unit, claim.jobId, claim.runId), whole, rows.parent, limits.publications, limits.unit, job => supersede(unit, Seq(job)))
+          Publication.switch(unit, standing(unit, claim), StagedDocs.get(unit, claim.jobId, claim.runId), whole, rows.parent, limits.publications, limits.unit,
+            job => { supersedeLeased(unit, job, job); () })
         }
     }
-  } catch { case _: Publication.Stale => false }
+  } catch { case _: Publication.Stale | _: Publication.Lapsed => false }
 
   private def start(claim: Claim, parent: Option[PublicationParent]): Option[(StoredStaging, Int)] = unit(Units.PublishStart) { unit =>
     val found = standing(unit, claim)

@@ -105,6 +105,8 @@ private[mongodb] final class OutlinedRows(outline: Outline, run: UUID, dimension
   val rewritten = mutable.ListBuffer.empty[(Long, Long)]
   /** Runs before each step's pieces are handed over: a case's place between two parts. */
   @volatile var beforePieces: Int => Unit = _ => ()
+  /** Runs before each read of the pieces of the parent that the rows write again, outside any unit. */
+  @volatile var beforeMembers: () => Unit = () => ()
   private val first = parent.fold(0)(_.cut.window)
   private val tail = parent.fold(0)(of => Math.toIntExact(of.cut.state.nextPieceOrdinal))
   private val continued = parent.flatMap(_.cut.state.open.map(_.passage.ordinal))
@@ -136,6 +138,7 @@ private[mongodb] final class OutlinedRows(outline: Outline, run: UUID, dimension
       windows.zip(found).foreach { case ((window, lo, hi), held) =>
         if (held != old.finalOf(passage)) throw new AssertionError(s"the parent's piece $lo carries $held, not ${old.finalOf(passage)}")
         if (held != outline.finalOf(passage)) {
+          beforeMembers()
           val members = stored.members(lo, hi)
           if (members.map(_.ordinal.toLong) != (lo until hi).toVector || members.exists(_.passageOrdinal != passage)) throw new AssertionError(s"the parent's pieces $lo to $hi are not its members: ${members.map(_.ordinal)}")
           rewritten += ((lo, hi))

@@ -193,15 +193,20 @@ private[mongodb] object Retiring {
   def staged(entry: Leftover): Boolean = !switched(entry)
 }
 
-/** [[StorageMaintenance]] on this store. `sweepStaged` and `retire` are [[Retiring]]'s. The other steps have no work
-  * on this store as it is built: there is no candidate mask to prune (Find reads the folds that the pieces of the
-  * messages hold); no source can be purged and no upload can be opened, so neither has left anything; and nothing
-  * of this store is tuned by a step. A step without work succeeds and changes nothing. */
-private[mongodb] final class MongoMaintenance(retiring: Retiring) extends StorageMaintenance {
+/** [[StorageMaintenance]] on this store. `sweepStaged` is [[Retiring]]'s. `retire` completes what the switches of
+  * every source left ([[Retiring]]) and then removes what ended jobs kept for their windows and the units that ended
+  * them left to remove (`ended`: one bounded step of it, which answers whether anything is left;
+  * `CheckpointPorts.clearEnded`), step by step until nothing is left: every step is a unit of its own under the
+  * bounds of a unit, a pass has no other bound, and a pass that fails between two steps has done the steps before.
+  * The embedding parts of ended runs are not removed on this store. The other steps have no work on this store as it
+  * is built: there is no candidate mask to prune (Find reads the folds that the pieces of the messages hold); no
+  * source can be purged and no upload can be opened, so neither has left anything; and nothing of this store is
+  * tuned by a step. A step without work succeeds and changes nothing. */
+private[mongodb] final class MongoMaintenance(retiring: Retiring, ended: () => Boolean) extends StorageMaintenance {
   def pruneCandidates: IO[Unit] = IO.unit
   def deletePurged: IO[Unit] = IO.unit
   def sweepUploads: IO[Unit] = IO.unit
   def tune: IO[Unit] = IO.unit
   def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())
-  def retire: IO[Unit] = IO.blocking(retiring.all(Retiring.switched))
+  def retire: IO[Unit] = IO.blocking { retiring.all(Retiring.switched); while (ended()) {} }
 }

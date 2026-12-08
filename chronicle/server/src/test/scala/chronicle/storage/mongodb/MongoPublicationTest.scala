@@ -3,7 +3,9 @@ package chronicle.storage.mongodb
 import cats.effect.unsafe.implicits.global
 import chronicle.*
 import chronicle.api.{ContentView, JobState}
+import java.time.Instant
 import java.util.UUID
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicReference}
 import org.bson.BsonDocument
 import scala.collection.mutable
 import scala.concurrent.duration.*
@@ -323,6 +325,387 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     assertEquals(storage.publicationParent(claimed(storage)), None)
     assertEquals(read(storage, made.session, rootView), root.content)
     assertEquals(code(publications(storage).storePublication(first, chunks)), "test")
+  }}
+
+  test("two processes publish one job: the process whose switch had taken its state when the other published is refused for the other writer, and nothing of its switch exists; made again it finds the job published and publishes nothing; the job is published once, whole") { MongoFixture { fixture =>
+    val (storage, gate) = gated(fixture)
+    val other = beside(fixture)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val outline = Outline.root(made.session, pieces = 40, perPassage = 8, perWindow = 10, "root")
+    val once = new AtomicBoolean(true)
+    var meanwhile = Option.empty[Boolean]
+    gate.inside = name => if (name == Units.PublishSwitch && once.getAndSet(false)) meanwhile = Some(other.publishProblems(claim, rootRows(claim, outline)))
+    assertEquals(tried(storage.publishProblems(claim, rootRows(claim, outline))), Left(StorageFailureClass.ConflictWithWriter))
+    assertEquals(meanwhile, Some(true), "the other process continued the staged generation and switched to it")
+    val view = viewOf(storage, made.session)
+    assertEquals((rows(fixture, GenerationDocs.collection).size, jobOf(storage, claim.jobId).state, stagedOf(storage, claim), read(storage, made.session, view)), (1, JobState.Complete, None, outline.content))
+    assertEquals((keys(fixture, SearchDocs.words).sorted, keys(fixture, PieceDocs.collection).sorted), (held(storage, made.session).sorted, held(storage, made.session).sorted))
+    val before = head(storage)
+    assertEquals((tried(storage.publishProblems(claim, rootRows(claim, outline))), tried(other.publishProblems(claim, rootRows(claim, outline))), head(storage), viewOf(storage, made.session)), (Right(false), Right(false), before, view))
+  }}
+
+  test("a claim whose lease ends between two units of a part records nothing further and publishes nothing: it answers false, what it recorded stays staged for its run and is no view; the job's next claim, of the same run, continues from the step that the store kept and publishes that generation; the first claim made again publishes nothing and writes nothing") { MongoFixture { fixture =>
+    val seam = new CaseSeam
+    val storage = started(fixture, limits = Limits.production.copy(unit = UnitBounds(documents = 40, indexEntries = 400)), seam = seam)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val outline = Outline.root(made.session, pieces = 90, perPassage = 45, perWindow = 30, "root")
+    // The lease ends before the third unit of the pieces.
+    seam.outside { case (Units.PublishPieces, 2) => lapse(storage, claim.jobId) }
+    val first = rootRows(claim, outline)
+    assertEquals(tried(storage.publishProblems(claim, first)), Right(false))
+    seam.reset()
+    val staged = stagedOf(storage, claim).getOrElse(fail("the parts that were recorded stay staged"))
+    val recorded = keys(fixture, PieceDocs.collection).size
+    assert(recorded > 0 && recorded < 90 && staged.last.piece == recorded - 1L && staged.step == (recorded - 1) / 30, s"$recorded pieces at step ${staged.step}")
+    assertEquals((publishedOf(storage, made.session), jobOf(storage, claim.jobId).state, code(storage.passages("a", made.session, 0, 10, Some(ContentView(1, Some(staged.generation))))), selected(fixture, storage)),
+      (None, JobState.Running, "not-found", Map.empty[UUID, Vector[String]]))
+    val before = head(storage)
+    assertEquals((tried(storage.publishProblems(claim, rootRows(claim, outline))), head(storage)), (Right(false), before), "the first claim, whose lease has ended")
+    val next = claimed(storage)
+    assertEquals((next.jobId, next.runId, next.fence > claim.fence), (claim.jobId, claim.runId, true))
+    val again = rootRows(next, outline)
+    assert(storage.publishProblems(next, again))
+    assertEquals((again.asked.toList, viewOf(storage, made.session), read(storage, made.session, viewOf(storage, made.session))), (List(s"pieces from ${staged.step}"), ContentView(1, Some(staged.generation)), outline.content))
+    assertEquals((keys(fixture, PieceDocs.collection).size, keys(fixture, SearchDocs.words).size), (90, 90))
+    val after = head(storage)
+    assertEquals((tried(storage.publishProblems(claim, rootRows(claim, outline))), tried(storage.publishProblems(next, rootRows(next, outline))), head(storage)), (Right(false), Right(false), after))
+  }}
+
+  test("a lease that ends inside the switch's unit leaves nothing of it: the unit judges the claim current by its reading of the store's clock, its last statement, which completes the job, finds the lease ended by the server's clock and writes nothing, and the unit is given up; the publication answers false, nothing is published, the job is Running as it was and the generation stays staged for its run, whose next claim switches to it and asks for no row") { MongoFixture { fixture =>
+    val (storage, gate) = gated(fixture)
+    val other = beside(fixture)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val outline = Outline.root(made.session, pieces = 40, perPassage = 8, perWindow = 10, "root")
+    val judged = new AtomicReference(Option.empty[Instant])
+    var leased = Option.empty[StoredJob]
+    // The lease is made short once every part is recorded, and the switch's unit, which has read the store's clock,
+    // goes on once that clock, as another process reads it, has passed the lease's end. Nobody writes meanwhile.
+    gate.before = name => if (name == Units.PublishSwitch && leased.isEmpty) {
+      val end = now(storage).plusSeconds(3)
+      planted(storage, claim.jobId)(_.copy(until = Some(end)))
+      leased = Some(jobOf(storage, claim.jobId))
+    }
+    gate.timed = Some((name, read) => if (name == Units.PublishSwitch && judged.compareAndSet(None, Some(read))) while (!now(other).isAfter(leased.get.until.get)) Thread.sleep(50))
+    val before = (security(storage), keys(fixture, GenerationDocs.collection))
+    val answered = try tried(storage.publishProblems(claim, rootRows(claim, outline))) finally { gate.timed = None; gate.before = _ => () }
+    assert(judged.get.exists(_.isBefore(leased.get.until.get)), s"the switch's unit read the store's clock, ${judged.get}, before the lease's end, ${leased.get.until}")
+    assertEquals(answered, Right(false))
+    val staged = stagedOf(storage, claim).getOrElse(fail("the generation stays staged"))
+    assertEquals((jobOf(storage, claim.jobId), publishedOf(storage, made.session), rows(fixture, Published.collection), rows(fixture, TagCounts.counts.collection), security(storage)),
+      (leased.get, None, Vector.empty, Vector.empty, before._1))
+    assertEquals((staged.step, staged.counts.map(_.steps), rows(fixture, TagCounts.deltas.collection).size, storage.reading(Generations.get(_, staged.generation)).map(_.version)), (5, Some(5), outline.tagCounts.size, Some(None)))
+    val next = claimed(storage)
+    val again = rootRows(next, outline)
+    assert(storage.publishProblems(next, again))
+    assertEquals((again.asked.toList, viewOf(storage, made.session), read(storage, made.session, viewOf(storage, made.session)), jobOf(storage, claim.jobId).state),
+      (Nil, ContentView(1, Some(staged.generation)), outline.content, JobState.Complete))
+  }}
+
+  test("a claim whose job ended superseded, and a claim of a run that another run replaced under the same fence, publish nothing: each answers false at its start and at a unit of a part, and writes nothing; the new run's publication deletes what the old run staged, which advances the security epoch by one, removes its recorded parts and publishes a root of its own") { MongoFixture { fixture =>
+    val seam = new CaseSeam
+    val storage = started(fixture, limits = Limits.production.copy(unit = UnitBounds(documents = 40, indexEntries = 400)), seam = seam)
+    val outline = (session: UUID) => Outline.root(session, pieces = 90, perPassage = 45, perWindow = 30, "root")
+    // A job that ends superseded before the third unit of its pieces, as a newer head's claim ends it.
+    val ended = source(storage)
+    val superseded = claimed(storage)
+    seam.outside { case (Units.PublishPieces, 2) => planted(storage, superseded.jobId)(_.superseded) }
+    assertEquals(tried(storage.publishProblems(superseded, rootRows(superseded, outline(ended.session)))), Right(false), "at a unit of a part")
+    seam.reset()
+    val left = (head(storage), keys(fixture, PieceDocs.collection).size)
+    assertEquals((tried(storage.publishProblems(superseded, rootRows(superseded, outline(ended.session)))), head(storage), keys(fixture, PieceDocs.collection).size, publishedOf(storage, ended.session)),
+      (Right(false), left._1, left._2, None), "at its start")
+    assert(left._2 > 0 && left._2 < 90, s"${left._2} pieces")
+
+    // A job whose run is replaced before the third unit of its pieces: Running under the same fence, of another run.
+    val made = source(storage)
+    val claim = claimed(storage)
+    val run = UUID.randomUUID()
+    seam.outside { case (Units.PublishPieces, 2) => planted(storage, claim.jobId)(_.copy(run = run)) }
+    assertEquals(tried(storage.publishProblems(claim, rootRows(claim, outline(made.session)))), Right(false), "at a unit of a part")
+    seam.reset()
+    val old = stagedOf(storage, claim).getOrElse(fail("what the old run staged stays until the new run's start"))
+    val kept = (head(storage), keys(fixture, PieceDocs.collection).count(_.startsWith(old.generation.toString)))
+    assertEquals((tried(storage.publishProblems(claim, rootRows(claim, outline(made.session)))), head(storage)), (Right(false), kept._1), "at its start")
+    assert(kept._2 > 0 && kept._2 < 90, s"${kept._2} pieces")
+    // The new run's claim: the lease is ended, and the job is taken again with the run it has now.
+    lapse(storage, claim.jobId)
+    val next = claimed(storage)
+    assertEquals((next.jobId, next.runId), (claim.jobId, run))
+    val epoch = security(storage)
+    val written = rootRows(next, outline(made.session))
+    assert(storage.publishProblems(next, written))
+    val view = viewOf(storage, made.session)
+    assertEquals((written.asked.toList, security(storage) - epoch, view.generationId.contains(old.generation), read(storage, made.session, view)), (List("passages from 0", "pieces from 0"), 1L, false, outline(made.session).content))
+    assertEquals((storage.reading(Generations.get(_, old.generation)), stagedOf(storage, claim), rows(fixture, Leftovers.collection)), (None, None, Vector.empty))
+    List(PieceDocs.collection, SearchDocs.words, SearchDocs.vectors, PassageDocs.collection, SpanDocs.collection, TagCounts.deltas.collection).foreach(collection =>
+      assertEquals(keys(fixture, collection).count(_.startsWith(old.generation.toString)), 0, s"${collection.name} of the old run's staged generation"))
+    assertEquals(keys(fixture, SearchDocs.words).count(_.startsWith(view.generationId.get.toString)), 90)
+  }}
+
+  test("a publication that meets a published generation of a newer revision at its switch publishes nothing and its job ends superseded: it answers false, the newer generation stays the source's published one, the job is Failed as superseded, and its staged generation, which is no view, is left to the maintenance, whose sweep deletes it with one step of the security epoch and removes its recorded parts; the claim made again answers false and writes nothing") { MongoFixture { fixture =>
+    val seam = new CaseSeam
+    val storage = started(fixture, seam = seam)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val outline = Outline.root(made.session, pieces = 40, perPassage = 8, perWindow = 10, "root")
+    var newer = Option.empty[UUID]
+    // Between the last part and the switch a newer revision is stored and its job publishes: what a job that its
+    // owner retries after a newer revision was published meets (the retry is the account plane's). Here the older
+    // job's document is set aside while the newer job is claimed and published, and put back as it was.
+    seam.outside { case (Units.PublishSwitch, 0) =>
+      val kept = jobOf(storage, claim.jobId)
+      planted(storage, claim.jobId)(_.copy(state = JobState.Complete, until = None))
+      appended(storage, made, 5)
+      val head = claimed(storage)
+      assertEquals(head.revision, 2)
+      publications(storage).storePublication(head, Nil)
+      planted(storage, claim.jobId)(_ => kept)
+      newer = viewOf(storage, made.session).generationId
+      assertEquals((viewOf(storage, made.session).revision, jobOf(storage, claim.jobId).state), (2, JobState.Running))
+    }
+    assertEquals(tried(storage.publishProblems(claim, rootRows(claim, outline))), Right(false))
+    seam.reset()
+    val job = jobOf(storage, claim.jobId)
+    assertEquals((job.state, job.error, job.until, viewOf(storage, made.session), newer.nonEmpty), (JobState.Failed, Some(Jobs.supersededRevision), None, ContentView(2, newer), true))
+    val staged = stagedOf(storage, claim).getOrElse(fail("the staged generation is left to the sweep"))
+    assertEquals((staged.abandoned, code(storage.passages("a", made.session, 0, 10, Some(ContentView(1, Some(staged.generation))))), keys(fixture, PieceDocs.collection).size), (false, "not-found", 40))
+    val before = head(storage)
+    assertEquals((tried(storage.publishProblems(claim, rootRows(claim, outline))), head(storage)), (Right(false), before), "the claim made again")
+    val epoch = security(storage)
+    storage.maintenance.sweepStaged.unsafeRunSync()
+    assertEquals((security(storage) - epoch, stagedOf(storage, claim), storage.reading(Generations.get(_, staged.generation)), rows(fixture, Leftovers.collection), viewOf(storage, made.session)),
+      (1L, None, None, Vector.empty, ContentView(2, newer)))
+    List(PieceDocs.collection, SearchDocs.words, SearchDocs.vectors, PassageDocs.collection, SpanDocs.collection, TagCounts.deltas.collection).foreach(collection => assertEquals(keys(fixture, collection), Vector.empty, collection.name))
+  }}
+
+  test("a version whose parent is no longer the source's published generation at its switch publishes nothing and its staged generation is abandoned: it answers false, the job stays Running under its claim, the generation that took the parent's place stays published, and the abandoned one is no view and no run's to continue; the job's next attempt, which finds no parent, deletes it at its start with one step of the security epoch, removes its recorded parts and publishes a root, whole") { MongoFixture { fixture =>
+    val seam = new CaseSeam
+    val storage = started(fixture, seam = seam)
+    val made = source(storage)
+    val first = claimed(storage)
+    val root = Outline.root(made.session, pieces = 60, perPassage = 20, perWindow = 20, "root")
+    assert(storage.publishProblems(first, rootRows(first, root)))
+    val parent = viewOf(storage, made.session)
+    appended(storage, made, 5)
+    val claim = claimed(storage)
+    val written = versionRows(storage, claim, root.continued(pieces = 100, label = "next", relabel = true), root)
+    assertEquals(written.parent.map(_.generation), parent.generationId)
+    var placed = Option.empty[UUID]
+    // Between the version's last part and its switch another generation takes the parent's place, as a rebuild's
+    // root would: the fixture's stored publication, with the claim's job put back as it was.
+    seam.outside { case (Units.PublishSwitch, 0) =>
+      val kept = jobOf(storage, claim.jobId)
+      publications(storage).storePublication(claim, Nil)
+      planted(storage, claim.jobId)(_ => kept)
+      placed = viewOf(storage, made.session).generationId
+      assertEquals((placed.nonEmpty, placed == parent.generationId), (true, false), "another generation is the source's published one")
+    }
+    assertEquals(tried(storage.publishProblems(claim, written)), Right(false))
+    seam.reset()
+    val abandoned = stagedOf(storage, claim).getOrElse(fail("the abandoned generation stays until the job's next start"))
+    assertEquals((abandoned.abandoned, abandoned.parent, publications(storage).staged(claim.jobId), jobOf(storage, claim.jobId).state, viewOf(storage, made.session)),
+      (true, parent.generationId, None, JobState.Running, ContentView(2, placed)))
+    assertEquals(code(storage.passages("a", made.session, 0, 10, Some(ContentView(2, Some(abandoned.generation))))), "not-found")
+    assert(keys(fixture, PieceDocs.collection).exists(_.startsWith(abandoned.generation.toString)) && storage.reading(Generations.get(_, abandoned.generation)).exists(_.version.isEmpty))
+    // The lease ends and the job is claimed again: the generation in the parent's place has no cut, so it is no parent.
+    lapse(storage, claim.jobId)
+    val next = claimed(storage)
+    assertEquals((next.jobId, next.runId, storage.publicationParent(next)), (claim.jobId, claim.runId, None))
+    val whole = Outline.root(made.session, pieces = 100, perPassage = 20, perWindow = 20, "whole")
+    val epoch = security(storage)
+    val again = rootRows(next, whole)
+    assert(storage.publishProblems(next, again))
+    storage.retire(next)
+    val view = viewOf(storage, made.session)
+    assertEquals((again.asked.toList, security(storage) - epoch, jobOf(storage, next.jobId).state, stagedOf(storage, next), rows(fixture, Leftovers.collection)),
+      (List("passages from 0", "pieces from 0"), 1L, JobState.Complete, None, Vector.empty))
+    assertEquals((storage.reading(Generations.get(_, abandoned.generation)), keys(fixture, PieceDocs.collection).count(_.startsWith(abandoned.generation.toString))), (None, 0))
+    assertEquals((publishedOf(storage, made.session), read(storage, made.session, view), read(storage, made.session, parent)), (Some(PublishedGeneration(view.generationId.get, 2, view.generationId.get, 0)), whole.content, root.content))
+    assertEquals((keys(fixture, SearchDocs.words).sorted, selected(fixture, storage).view.mapValues(_.sorted).toMap), (held(storage, made.session).sorted, Map(made.session -> held(storage, made.session).sorted)))
+  }}
+
+  for ((by, retiring) <- List[(String, (MongoStorage, Claim) => Unit)]("retire of the port" -> ((storage, claim) => storage.retire(claim)), "the maintenance's retire" -> ((storage, _) => storage.maintenance.retire.unsafeRunSync())))
+  test(s"a version whose parent a root replaced while its publication was under way reads nothing of a retired lineage and publishes nothing: before its read of the parent's pieces another job of the source switches to a root and $by removes what made the parent's pieces searchable, their vectors among it; the read, its claim current and its lease intact, finds in its own state that the parent is no longer published and stops the parts; the switch answers false and abandons the staged generation, the job stays Running under its claim, nothing of the version is published or held by a version, and a reader reads the root") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val made = source(storage)
+    // The first job publishes the parent, a root; its claim is kept: it publishes the replacing root below.
+    val first = claimed(storage)
+    val root = Outline.root(made.session, pieces = 60, perPassage = 20, perWindow = 20, "root")
+    assert(storage.publishProblems(first, rootRows(first, root)))
+    val parent = viewOf(storage, made.session)
+    appended(storage, made, 5)
+    val claim = claimed(storage)
+    val written = versionRows(storage, claim, root.continued(pieces = 100, label = "next", relabel = true), root)
+    val other = Outline.root(made.session, pieces = 12, perPassage = 4, perWindow = 6, "other")
+    val once = new AtomicBoolean(true)
+    // Before the version's read of the pieces that it writes again: another job of the source publishes a root, by
+    // the port's own switch, and the retirement of the replaced lineage runs. No operation of a port has a second
+    // job of one source and profile claimed beside a current claim on this store: the first job's document is made
+    // Running again by the case, under the claim it had.
+    written.beforeMembers = () => if (once.getAndSet(false)) {
+      val end = now(storage).plusSeconds(300)
+      planted(storage, first.jobId)(_.copy(state = JobState.Running, until = Some(end)))
+      assertEquals(tried(storage.publishProblems(first, rootRows(first, other))), Right(true), "the other job's root switch")
+      assertEquals((viewOf(storage, made.session).generationId == parent.generationId, publications(storage).retirements), (false, 1))
+      retiring(storage, first)
+      assertEquals((publications(storage).retirements, keys(fixture, SearchDocs.vectors).count(_.startsWith(parent.generationId.get.toString)), tagCounts(storage, parent.generationId.get)), (0, 0, Map.empty[String, Long]),
+        "the vectors of the parent's pieces are gone")
+      val job = jobOf(storage, claim.jobId)
+      assertEquals((job.state, job.until.exists(_.isAfter(now(storage)))), (JobState.Running, true), "the version's claim is current and its lease intact")
+    }
+    assertEquals(tried(storage.publishProblems(claim, written)), Right(false))
+    assertEquals((once.get, written.carried.toList, written.rewritten.toList), (false, List(20L), Nil), "the rows had asked for the parent's pieces, and were given none")
+    val replacing = viewOf(storage, made.session)
+    val staged = stagedOf(storage, claim).getOrElse(fail("the abandoned generation stays until the job's next start"))
+    assertEquals((staged.abandoned, staged.last.piece, jobOf(storage, claim.jobId).state, replacing.revision, read(storage, made.session, replacing)), (true, -1L, JobState.Running, 1, other.content))
+    assertEquals((storage.reading(Generations.versions(_, parent.generationId.get, 10)).map(_.version), keys(fixture, PieceDocs.collection).count(_.startsWith(staged.generation.toString))), (Vector(0), 0))
+    assertEquals((keys(fixture, SearchDocs.words).sorted, read(storage, made.session, parent)), (held(storage, made.session).sorted, root.content))
+  }}
+
+  for ((place, at) <- List("its start" -> (Units.PublishStart, 0), "its part of the passages" -> (Units.PublishPassages, 0), "a unit of its pieces" -> (Units.PublishPieces, 2), "its switch" -> (Units.PublishSwitch, 0)))
+  test(s"a unit of a publication writes only on the staged generation as its call holds it: of two calls of one claim, the one that is held before $place answers false when it is let go; it records nothing more and nothing is published by it, and no row is written twice; the other call publishes, whole") { MongoFixture { fixture =>
+    val seam = new CaseSeam
+    val storage = started(fixture, limits = Limits.production.copy(unit = UnitBounds(documents = 40, indexEntries = 400)), seam = seam)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val outline = Outline.root(made.session, pieces = 90, perPassage = 45, perWindow = 30, "root")
+    var other = Option.empty[Either[StorageFailureClass, Boolean]]
+    seam.outside { case `at` => other = Some(tried(storage.publishProblems(claim, rootRows(claim, outline)))) }
+    assertEquals((tried(storage.publishProblems(claim, rootRows(claim, outline))), other), (Right(false), Some(Right(true))))
+    seam.reset()
+    val view = viewOf(storage, made.session)
+    assertEquals((read(storage, made.session, view), rows(fixture, GenerationDocs.collection).size, jobOf(storage, claim.jobId).state, stagedOf(storage, claim)), (outline.content, 1, JobState.Complete, None))
+    assertEquals((keys(fixture, PieceDocs.collection).sorted, keys(fixture, SearchDocs.words).sorted, keys(fixture, PassageDocs.collection).size, keys(fixture, SpanDocs.collection).size, tagCounts(storage, view.generationId.get)),
+      (held(storage, made.session).sorted, held(storage, made.session).sorted, 2, 6, outline.tagCounts))
+  }}
+
+  test("discarded embedding parts make a publication write its staged pieces again: a call that is between two units of its pieces when the parts are discarded records nothing further and answers false; made again it removes the pieces that were recorded, with what made them searchable and their changes of the tag counts, in bounded units, asks its pieces from the first step and no passage, and records them all; discarded again at a stop at its switch, every part recorded, it does so again and switches to the staged generation, which reads as a whole publication; and a part that an attempt recorded is progress of that attempt alone") { MongoFixture { fixture =>
+    val seam = new CaseSeam
+    val storage = started(fixture, limits = Limits.production.copy(unit = UnitBounds(documents = 40, indexEntries = 400), publications = PublicationLimits.production.copy(maintenanceRows = 25)), seam = seam)
+    val made = source(storage)
+    val claim = claimed(storage)
+    val outline = Outline.root(made.session, pieces = 90, perPassage = 45, perWindow = 30, "root")
+    def discard(): Unit = storage.writing(Publication.invalidate(_, claim.jobId, claim.runId))
+    assert(!MongoAttempt.of(claim).progressed)
+    seam.outside { case (Units.PublishPieces, 2) => discard() }
+    assertEquals(tried(storage.publishProblems(claim, rootRows(claim, outline))), Right(false))
+    val first = stagedOf(storage, claim).getOrElse(fail("the staged generation stays"))
+    val recorded = keys(fixture, PieceDocs.collection).size
+    assert(first.invalid && first.step == 0 && recorded > 0 && recorded < 90 && MongoAttempt.of(claim).progressed, s"$first with $recorded pieces")
+    // Made again, and stopped at its switch as a process ends.
+    seam.outside { case (Units.PublishSwitch, 0) => throw new Abandoned }
+    val again = rootRows(claim, outline)
+    intercept[Abandoned](storage.publishProblems(claim, again))
+    val rewrites = seam.units.count(_ == Units.PublishRewrite)
+    val whole = stagedOf(storage, claim).getOrElse(fail("the staged generation stays"))
+    assertEquals((again.asked.toList, whole.generation, whole.invalid, whole.step, whole.last.piece, keys(fixture, PieceDocs.collection).size, keys(fixture, SearchDocs.words).size, keys(fixture, SearchDocs.vectors).size),
+      (List("pieces from 0"), first.generation, false, 4, 89L, 90, 90, 90))
+    assert(rewrites >= 2 && rewrites <= recorded, s"$rewrites units removed $recorded pieces")
+    assertEquals(storage.reading(TagCounts.deltas.under(_, whole.generation, 100)).toMap, outline.tagCounts)
+    // A later attempt of the run that stops at the switch has recorded nothing: no progress of its own.
+    lapse(storage, claim.jobId)
+    val next = claimed(storage)
+    val third = rootRows(next, outline)
+    seam.outside { case (Units.PublishSwitch, 0) => throw new Abandoned }
+    intercept[Abandoned](storage.publishProblems(next, third))
+    assertEquals((third.asked.toList, MongoAttempt.of(next).progressed, MongoAttempt.of(claim).progressed), (Nil, false, true))
+    // Discarded at the stop at the switch.
+    discard()
+    seam.reset()
+    val last = rootRows(next, outline)
+    assert(storage.publishProblems(next, last))
+    val view = viewOf(storage, made.session)
+    // 13 pieces a unit, three documents each beside the staged generation's own, and the unit that finds no more.
+    assertEquals((last.asked.toList, seam.units.count(_ == Units.PublishRewrite), view, read(storage, made.session, view), MongoAttempt.of(next).progressed),
+      (List("pieces from 0"), 8, ContentView(1, Some(first.generation)), outline.content, true))
+    assertEquals((keys(fixture, SearchDocs.words).sorted, keys(fixture, SearchDocs.vectors).sorted, keys(fixture, PieceDocs.collection).sorted, tagCounts(storage, first.generation), rows(fixture, TagCounts.deltas.collection)),
+      (held(storage, made.session).sorted, held(storage, made.session).sorted, held(storage, made.session).sorted, outline.tagCounts, Vector.empty))
+  }}
+
+  test("the maintenance deletes in bounded units: a staged generation whose job ended, and one that a publication abandoned, are deleted by sweepStaged, each with a step of the security epoch, and their recorded parts are removed in units of at most the bound; a second pass changes nothing; the staged generation of a run that continues, the published generations and every row that a view reads stay") { MongoFixture { fixture =>
+    val seam = new CaseSeam
+    val storage = started(fixture, limits = Limits.production.copy(publications = PublicationLimits.production.copy(maintenanceRows = 40)), seam = seam)
+    def outline(session: UUID): Outline = Outline.root(session, pieces = 90, perPassage = 45, perWindow = 30, "root")
+    /** A source whose publication stops at its switch, every part recorded. */
+    def stopped(): (Ingested, Claim, StoredStaging) = {
+      val made = source(storage)
+      val claim = claimed(storage)
+      seam.outside { case (Units.PublishSwitch, 0) => throw new Abandoned }
+      intercept[Abandoned](storage.publishProblems(claim, rootRows(claim, outline(made.session))))
+      seam.reset()
+      (made, claim, stagedOf(storage, claim).getOrElse(fail("the publication staged its generation")))
+    }
+    val published = source(storage)
+    val done = claimed(storage)
+    assert(storage.publishProblems(done, rootRows(done, outline(published.session))))
+    val view = viewOf(storage, published.session)
+    val (_, continuing, kept) = stopped()
+    val (_, failed, ended) = stopped()
+    val (_, running, abandoned) = stopped()
+    planted(storage, failed.jobId)(_.copy(state = JobState.Failed, until = None, error = Some("model-timeout")))
+    storage.writing(unit => StagedDocs.advance(unit, abandoned.copy(abandoned = true)))
+    def under(collection: Collection, generation: UUID): Int = keys(fixture, collection).count(_.startsWith(generation.toString))
+    val every = List(PieceDocs.collection, SearchDocs.words, SearchDocs.vectors, PassageDocs.collection, SpanDocs.collection, TagCounts.deltas.collection)
+    val epoch = security(storage)
+    seam.reset()
+    storage.maintenance.sweepStaged.unsafeRunSync()
+    // Of each: 90 pieces with their words and vectors in units of 40 keys, and in the third unit the 2 passages, the
+    // 6 spans and the 4 changes of the tag counts too.
+    assertEquals((seam.units.count(_ == Units.SweepStaged), seam.units.count(_ == Units.Retire), security(storage) - epoch), (2, 6, 2L))
+    List(ended, abandoned).foreach(gone => every.foreach(collection => assertEquals(under(collection, gone.generation), 0, s"${collection.name} of a swept generation")))
+    assertEquals((stagedOf(storage, failed), stagedOf(storage, running), stagedOf(storage, continuing), rows(fixture, Leftovers.collection)), (None, None, Some(kept), Vector.empty))
+    assertEquals(every.map(under(_, kept.generation)), List(90, 90, 90, 2, 6, 4), "the staged generation of a run that continues")
+    assertEquals((storage.reading(Generations.get(_, ended.generation)), storage.reading(Generations.get(_, abandoned.generation)), storage.reading(Generations.get(_, kept.generation)).map(_.version)), (None, None, Some(None)))
+    assertEquals((read(storage, published.session, view), keys(fixture, SearchDocs.words).count(_.startsWith(view.generationId.get.toString))), (outline(published.session).content, 90))
+    // A second pass changes nothing; the run that continues switches to what it staged.
+    val before = (head(storage), security(storage))
+    storage.maintenance.sweepStaged.unsafeRunSync(); storage.maintenance.retire.unsafeRunSync()
+    assertEquals((head(storage), security(storage)), before)
+    assert(storage.publishProblems(continuing, rootRows(continuing, outline(kept.source))))
+    assertEquals(read(storage, kept.source, viewOf(storage, kept.source)), outline(kept.source).content)
+  }}
+
+  test("a publication beyond a bound of this store is refused before the unit that would write beyond it, a failure of the store of the class unit-too-large with a state of its own, and as often as it is made; the parts that were recorded stay, nothing is published and the source's view is as before; under the production's bounds the same publication goes on from those parts: a cut beyond what a generation's document holds, more changed tags than a switch changes, tags beyond what a scope document holds, and more runs than a generation holds") { MongoFixture { fixture =>
+    def limited(change: PublicationLimits => PublicationLimits): MongoStorage = beside(fixture, limits = Limits.production.copy(publications = change(PublicationLimits.production)))
+    val storage = started(fixture)
+    def refused(body: => Any): (StorageFailureClass, Option[String]) = { val failure = intercept[StorageFailure](body); (failure.failureClass, failure.state) }
+    /** A root that `narrow` refuses with `state`, every time and without a write, and that the production's bounds publish from the parts that were recorded. */
+    def root(narrow: MongoStorage, state: String, phase: StagedPhase, asked: List[String]): Unit = {
+      val made = source(storage)
+      val claim = claimed(storage)
+      val outline = Outline.root(made.session, pieces = 40, perPassage = 8, perWindow = 10, "root")
+      assertEquals(refused(narrow.publishProblems(claim, rootRows(claim, outline))), (StorageFailureClass.UnitTooLarge, Some(state)))
+      val staged = stagedOf(storage, claim).getOrElse(fail("the parts that were recorded stay staged"))
+      val before = head(storage)
+      assertEquals((refused(narrow.publishProblems(claim, rootRows(claim, outline))), head(storage), staged.phase, publishedOf(storage, made.session), jobOf(storage, claim.jobId).state),
+        ((StorageFailureClass.UnitTooLarge, Some(state)), before, phase, None, JobState.Running))
+      val again = rootRows(claim, outline)
+      assert(storage.publishProblems(claim, again))
+      assertEquals((again.asked.toList, viewOf(storage, made.session), read(storage, made.session, viewOf(storage, made.session))), (asked, ContentView(1, Some(staged.generation)), outline.content))
+    }
+    root(limited(_.copy(cutBytes = 100)), Publication.Beyond.CutBytes, StagedPhase.Passages, List("passages from 0", "pieces from 0"))
+    root(limited(_.copy(tags = 6)), Publication.Beyond.Tags, StagedPhase.Pieces, Nil)
+    root(limited(_.copy(tagBytes = 40)), Publication.Beyond.TagBytes, StagedPhase.Pieces, Nil)
+    // A version holds two runs of each kind: beyond a bound of three, which a root reaches.
+    val narrow = limited(_.copy(runs = 3))
+    val made = source(storage)
+    val first = claimed(storage)
+    val outline = Outline.root(made.session, pieces = 60, perPassage = 20, perWindow = 20, "root")
+    assert(narrow.publishProblems(first, rootRows(first, outline)))
+    val parent = viewOf(storage, made.session)
+    appended(storage, made, 5)
+    val claim = claimed(storage)
+    val grown = outline.continued(pieces = 100, label = "next", relabel = true)
+    assertEquals(refused(narrow.publishProblems(claim, versionRows(narrow, claim, grown, outline))), (StorageFailureClass.UnitTooLarge, Some(Publication.Beyond.Runs)))
+    val before = head(storage)
+    assertEquals((refused(narrow.publishProblems(claim, versionRows(narrow, claim, grown, outline))), head(storage), viewOf(storage, made.session), read(storage, made.session, parent)),
+      ((StorageFailureClass.UnitTooLarge, Some(Publication.Beyond.Runs)), before, parent, outline.content))
+    val again = versionRows(storage, claim, grown, outline)
+    assert(storage.publishProblems(claim, again))
+    assertEquals((again.asked.toList, publishedOf(storage, made.session).map(_.version), read(storage, made.session, viewOf(storage, made.session))), (Nil, Some(1), grown.content))
   }}
 
   test("discarded embedding parts make the staged pieces of their run be written again from the first step: the staged generation of that run, while its pieces are being staged, is marked invalid at step 0 under a new revision, each time; one whose passages are being staged, an abandoned one and another run's are left as they are, and their unit writes nothing") { MongoFixture { fixture =>
