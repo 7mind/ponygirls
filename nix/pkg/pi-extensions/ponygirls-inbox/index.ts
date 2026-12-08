@@ -6,13 +6,13 @@ import { FileTogglePreferenceStore, FileProjectTogglePreferenceStore, SharedScop
 import { Box, Text } from "@earendil-works/pi-tui";
 import { BORDER_ORDER, borderBadge, borderBadgeCompact, completeArgument, CustomViewToggle, cutText, formatCount, PONY_ENTER, PONY_ORDER, providePonyEntry, ScopedSettingsView, type BorderBadge, type Fact, type PonySummary, type UiState } from "@ponygirls/pi-ui";
 import { projectDisplayName, resolveProject } from "./src/project.ts";
-import { INBOX_LIMITS, InboxStoreError, SqliteInboxStore, awaitsMarker, parseItemId, type InboxItem, type InboxStore, type MarkedAction, type Resolution } from "./src/store.ts";
+import { INBOX_LIMITS, InboxStoreError, SqliteInboxStore, awaitsMarker, blockerOf, isOpen, parseItemId, type DiscussionUpdate, type InboxItem, type InboxStore, type MarkedAction, type Resolution } from "./src/store.ts";
 import { InboxPane, type RetainedDrafts } from "./src/pane.ts";
 import { contextLine, summarizeContext } from "./src/context.ts";
 import { completeInboxArguments } from "./src/complete.ts";
 import { currentSessionFirst } from "./src/order.ts";
-import { DeliveryLedger, fullToolVersion, indexMessage, INDEX_TYPE, isIndexType, isNoticeType, itemVersion, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, NOTICE_LIMIT, NOTICE_TYPE, receipt, TOOL_NAME, versionKey } from "./src/delivery.ts";
-import { created, notice, summary, superseded, title, UNVERIFIED } from "./src/texts.ts";
+import { DeliveryLedger, fullToolVersion, indexMessage, INDEX_TYPE, isIndexType, isNoticeType, itemVersion, LEGACY_INDEX_TYPE, LEGACY_NOTICE_TYPE, NOTICE_LIMIT, NOTICE_TYPE, receipt, TOOL_NAME, versionKey, versionOf } from "./src/delivery.ts";
+import { ACTIVITY_PAGE_SIZE, created, notice, summary, superseded, title, UNVERIFIED } from "./src/texts.ts";
 
 const POLL_MS = 1000;
 const STATUS_KEY = "inbox";
@@ -37,6 +37,7 @@ interface MessageMetadata {
   recipientSessionId?: unknown;
   id?: unknown;
   revision?: unknown;
+  hasActivity?: unknown;
   version?: unknown;
   kind?: unknown;
   records?: unknown;
@@ -106,7 +107,7 @@ interface Snapshot {
   here: number;
   other: number;
   /** This session's items that left their first revision: the only ones a notice can be owed for. */
-  resolved: readonly InboxItem[];
+  updated: readonly InboxItem[];
   /** This session's operator actions that wait for their marker. */
   watched: readonly MarkedAction[];
 }
@@ -134,7 +135,9 @@ const TOOL_ARGUMENTS = {
   ask: ["question", "context", "options", "recommended", "recommendation"],
   request: ["request", "instructions", "context", "marker"],
   list: ["status", "offset", "limit"],
-  get: ["id"],
+  get: ["id", "offset"],
+  comment: ["id", "revision", "comment"],
+  block: ["id", "revision", "comment"],
   answer: ["id", "revision", "answer"],
   done: ["id", "revision", "note"],
   dismiss: ["id", "revision", "note"],
@@ -269,13 +272,13 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         if (item.kind === "question") { Object.freeze(item.options); Object.freeze(item.recommended); }
         Object.freeze(item);
       }
-      const pending = items.filter((item) => item.status === "pending");
+      const pending = items.filter((item) => isOpen(item.status));
       const here = pending.filter((item) => item.sessionId === b.sessionId).length;
       b.snapshot = {
         generation, here, other: pending.length - here,
         items: Object.freeze(items),
         ordered: Object.freeze(items.toSorted(currentSessionFirst(b.sessionId))),
-        resolved: Object.freeze(items.filter((item) => item.sessionId === b.sessionId && item.revision !== 1)),
+        updated: Object.freeze(items.filter((item) => item.sessionId === b.sessionId && item.revision !== 1)),
         watched: Object.freeze(items.filter((item): item is MarkedAction => item.sessionId === b.sessionId && awaitsMarker(item))),
       };
     }
@@ -294,7 +297,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     for (const item of snapshot(b).watched) {
       if (!deps.fileExists(item.marker)) continue;
       try { storeFor(b).closeOnMarker(b.project, item.id); } catch (error) {
-        // A conflict: the user resolved it between the list and the write, and their word stands.
+        // A conflict: the user blocked or resolved it between the list and the write, and their word stands.
         if (!(error instanceof InboxStoreError && error.code === "conflict") && fault === null) fault = { error };
       }
     }
@@ -322,14 +325,14 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     b.failure = message;
   };
 
-  const refreshState = (b: Binding, notifyResolutions: boolean): void => {
+  const refreshState = (b: Binding, notifyUpdates: boolean): void => {
     if (binding !== b) return;
     try {
       if (!refreshSettings(b.ctx, false)) { b.tick?.(); return; }
       // A closing that fails must not keep what the store still gives from being shown and delivered.
       const closingFault = closeOnMarkers(b);
       const hasUI = b.ctx.hasUI;
-      const { here, other, resolved } = snapshot(b);
+      const { here, other, updated } = snapshot(b);
       if (hasUI) {
         if (here + other === 0) {
           if (b.badge !== null) {
@@ -374,13 +377,13 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       }
       const delivered = b.ledger.read(journalOf(b.ctx.sessionManager)).full;
       let admitted = 0;
-      for (const item of notifyResolutions ? resolved : []) {
+      for (const item of notifyUpdates ? updated : []) {
         if (admitted >= NOTICE_LIMIT) break;
-        const key = versionKey(item);
+        const version = versionOf(item), key = versionKey(version);
         if (delivered.has(key) || b.admitted.has(key)) continue;
         pi.enqueueMessage({
           customType: NOTICE_TYPE, content: notice(item, b.sessionId), display: true,
-          details: { ...receipt(b.project, b.sessionId, "full", [item]), id: item.id, revision: item.revision, status: item.status },
+          details: { ...receipt(b.project, b.sessionId, "full", [version]), ...version },
         }, { triggerTurn: true, deliverAs: "steer" });
         b.admitted.add(key);
         admitted++;
@@ -407,7 +410,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
 
   const openPane = async (b: Binding, id: string | null, action: "open" | "toggle"): Promise<void> => {
     if (b.pane.isDisposed) return;
-    if (b.ctx.mode !== "tui") throw new Error("The inbox pane requires terminal UI; use /inbox answer Q1 <text>, done OA1, dismiss, or reopen");
+    if (b.ctx.mode !== "tui") throw new Error("The inbox pane requires terminal UI; use /inbox answer, done, dismiss, reopen, comment, block, or unblock");
     await b.pane[action](b.ctx.ui, (tui, theme, _keys, done) => {
       const pane = new InboxPane(theme, {
         tui,
@@ -415,6 +418,10 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         load: () => listForSession(b),
         resolve: (item, resolution) => {
           storeFor(b).resolve(b.project, item.id, item.revision, resolution);
+          refresh(b);
+        },
+        discuss: (item, update) => {
+          storeFor(b).discuss(b.project, item.id, item.revision, update);
           refresh(b);
         },
         close: () => done(),
@@ -494,8 +501,10 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         if (b === null || data === null || data.project !== b.project || typeof data.id !== "string") throw new Error("Unbound inbox notification");
         if (lastNotice.get(data.id) !== index) return [];
         const item = storeFor(b).get(b.project, data.id);
-        if (readVersions.has(versionKey(item))) return [];
-        return [{ ...message, content: data.revision === item.revision ? notice(item, b.sessionId) : superseded(item, data.revision) }];
+        const version = versionOf(item);
+        if (readVersions.has(versionKey(version))) return [];
+        const isCurrent = data.revision === version.revision && data.hasActivity === version.hasActivity;
+        return [{ ...message, content: isCurrent ? notice(item, b.sessionId) : superseded(item, data.revision) }];
       } catch {
         return [{ ...message, content: UNVERIFIED }];
       }
@@ -515,23 +524,27 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     } };
   });
 
-  const full = (b: Binding, item: InboxItem) => {
-    const shown = { ...item, isCurrentSession: item.sessionId === b.sessionId };
-    return { content: [{ type: "text" as const, text: JSON.stringify(shown, null, 2) }], details: { ...shown, delivery: receipt(b.project, b.sessionId, "full", [item]) } };
+  const full = (b: Binding, item: InboxItem, activityOffset: number) => {
+    const end = Math.max(0, item.activity.length - activityOffset);
+    const start = Math.max(0, end - ACTIVITY_PAGE_SIZE);
+    const shown = { ...item, isCurrentSession: item.sessionId === b.sessionId, blocker: blockerOf(item), activity: item.activity.slice(start, end),
+      activityOffset, nextActivityOffset: start === 0 ? null : item.activity.length - start };
+    const delivery = activityOffset === 0 ? receipt(b.project, b.sessionId, "full", [versionOf(item)]) : undefined;
+    return { content: [{ type: "text" as const, text: JSON.stringify(shown, null, 2) }], details: { ...shown, delivery } };
   };
 
   const tool = defineTool({
     name: TOOL_NAME, label: "Inbox",
-    description: "The user's persistent, asynchronous inbox for this project: ask a question the user has to decide (ask), request an action only the user can take (request), read items and their outcomes, or record the user's explicit chat response. The user reads the items in an inbox, apart from this conversation, so write every text in the third person: \"the assistant\" and \"the user\", never I, we or you. ask and request return immediately with the item's id (Q1, Q2, etc. for questions; OA1, OA2, etc. for operator actions); they never wait for user input. list returns summaries; get retrieves the full item with its answer or outcome. answer, done and dismiss take the id and the current revision from list or get: on a conflict reread and reconcile, never blindly retry. Never invent a user response; an unanswered question, a pending operator action and a dismissed item are not approval, and a dismissed operator action was not performed.",
+    description: "The user's persistent, asynchronous inbox for this project: ask a question the user has to decide (ask), request an action only the user can take (request), read items and their outcomes, or record the user's explicit chat response. The user reads the items in an inbox, apart from this conversation, so write every text in the third person: \"the assistant\" and \"the user\", never I, we or you. ask and request return immediately with the item's id (Q1, Q2, etc. for questions; OA1, OA2, etc. for operator actions); they never wait for user input. list returns summaries; get retrieves the item with its answer or outcome, current blocker, and recent activity. Writes to an existing item take its id and current revision: on a conflict reread and reconcile, never blindly retry. Never invent a user response; a pending or blocked item, a comment, and a dismissal are not approval or a report of completion.",
     promptGuidelines: [
       `Prefer ${TOOL_NAME} to a blocking ask-user dialog. When the user has to decide something, ask a focused question with context and options, the most advisable option first, and name the options you recommend. When the user has to do something themselves (a merge, a login, a command outside the assistant's reach, a message to another team), request it as an operator action with exact instructions and what waits on it. Then continue only independent work. Read items with list/get; do not repeatedly poll or assume a response.`,
-      `When the user responds in chat instead of the inbox, record their explicit response yourself: ${TOOL_NAME} answer for a question, done for an operator action they say they performed, dismiss when they explicitly dismiss the item or make it obsolete. Read the full item and current revision with get first; preserve the user's meaning and scope. Clarify ambiguous replies; never supply your own answer or report, infer approval from silence, dismiss an unresolved item for convenience, or overwrite a newer response without reconciling it with the user. Dismissal is not approval.`,
+      `When the user responds in chat instead of the inbox, record their explicit response yourself: ${TOOL_NAME} answer for a question, done for an operator action they say they performed, dismiss when they explicitly dismiss the item or make it obsolete, comment to record a discussion update without resolving the item, and block only when they explicitly mark it blocked and give a reason. Read the item and current revision with get first; preserve the user's meaning and scope. Clarify ambiguous replies; never supply your own answer or report, infer approval from silence, dismiss an unresolved item for convenience, or overwrite a newer response without reconciling it with the user. Dismissal is not approval.`,
     ],
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
     // The store checks lengths, option numbers and the revision's range itself: the declaration keeps the budgets a
     // model composes against and leaves the rest to it.
     parameters: Type.Object({
-      action: Type.String({ enum: ["ask", "request", "list", "get", "answer", "done", "dismiss"] }),
+      action: Type.String({ enum: TOOL_ACTIONS }),
       question: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.question, description: "ask: the question text only, with no question IDs, status, or session-origin labels (the inbox adds them)" })),
       request: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.request, description: "request: what the user is asked to do, in one sentence, with no IDs or status" })),
       instructions: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.instructions, description: "request: exact steps or commands for the user; Markdown" })),
@@ -540,12 +553,13 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       options: Type.Optional(Type.Array(Type.String({ maxLength: INBOX_LIMITS.option }), { maxItems: INBOX_LIMITS.options, description: "ask: possible answers, the most advisable first" })),
       recommended: Type.Optional(Type.Array(Type.Integer(), { description: "ask: numbers of the options you recommend, counted from 1" })),
       recommendation: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.recommendation, description: "ask: why those options, or the answer you recommend when it is not among them" })),
-      id: Type.Optional(Type.String({ description: "get, answer, done, dismiss: the item's id (Q or OA and its number)" })),
-      revision: Type.Optional(Type.Integer({ description: "answer, done, dismiss: the current revision from list or get; a stale one fails" })),
+      id: Type.Optional(Type.String({ description: "the item's id (Q or OA and its number), for get or a write to an existing item" })),
+      revision: Type.Optional(Type.Integer({ description: "write to an existing item: the current revision from list or get; a stale one fails" })),
       answer: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.answer, description: "answer: the user's explicit chat answer, with its meaning and scope preserved" })),
       note: Type.Optional(Type.String({ maxLength: INBOX_LIMITS.note, description: "done, or dismiss of an operator action: what the user said about the outcome beyond done or no" })),
-      status: Type.Optional(Type.String({ enum: ["pending", "answered", "done", "dismissed", "all"], description: "list: which items, by state: pending (the default), answered (questions), done (operator actions), dismissed, or all" })),
-      offset: Type.Optional(Type.Integer({ minimum: 0 })),
+      comment: Type.Optional(Type.String({ minLength: 1, maxLength: INBOX_LIMITS.comment, description: "comment or block: the user's explicit discussion text or reason for blocking an open item; neither resolves it" })),
+      status: Type.Optional(Type.String({ enum: ["pending", "blocked", "answered", "done", "dismissed", "all"], description: "list: pending includes blocked (the default); blocked, answered, done, dismissed, and all are also available" })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, maximum: Number.MAX_SAFE_INTEGER, description: "list: offset in items; get: offset from the latest activity (pass nextActivityOffset to read older activity)" })),
       limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_PAGE_SIZE, description: `list: page size (default ${PAGE_SIZE})` })),
     }),
     async execute(toolCallId, params, signal, _onUpdate, ctx) {
@@ -587,12 +601,18 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
       }
       if (params.action === "get") {
         if (params.id === undefined) throw new Error("id is required for get");
-        return full(b, storeFor(b).get(b.project, itemIdOf(params.id)));
+        return full(b, storeFor(b).get(b.project, itemIdOf(params.id)), params.offset ?? 0);
       }
-      if (params.action === "answer" || params.action === "done" || params.action === "dismiss") {
+      if (params.action === "answer" || params.action === "done" || params.action === "dismiss" || params.action === "comment" || params.action === "block") {
         if (params.id === undefined) throw new Error(`id is required for ${params.action}`);
         if (params.revision === undefined) throw new Error(`revision is required for ${params.action}; read the current item with get first`);
         const id = itemIdOf(params.id);
+        if (params.action === "comment" || params.action === "block") {
+          if (params.comment === undefined) throw new Error(`comment is required for ${params.action}`);
+          const saved = storeFor(b).discuss(b.project, id, params.revision, { kind: params.action, comment: params.comment });
+          refreshState(b, false);
+          return full(b, saved, 0);
+        }
         const { kind } = parseItemId(id);
         let resolution: Resolution;
         if (params.action === "answer") {
@@ -606,12 +626,12 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
         }
         const saved = storeFor(b).resolve(b.project, id, params.revision, resolution);
         refreshState(b, false);
-        return full(b, saved);
+        return full(b, saved, 0);
       }
       const status = params.status ?? "pending";
       const offset = params.offset ?? 0;
       const limit = params.limit ?? PAGE_SIZE;
-      const all = listForSession(b).filter((item) => status === "all" || item.status === status);
+      const all = listForSession(b).filter((item) => status === "all" || (status === "pending" ? isOpen(item.status) : item.status === status));
       const items = all.slice(offset, offset + limit).map((item) => ({
         id: item.id, kind: item.kind, ...(item.kind === "question" ? { question: item.question } : { request: item.request }),
         status: item.status, revision: item.revision, sessionId: item.sessionId, isCurrentSession: item.sessionId === b.sessionId,
@@ -684,11 +704,19 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
           return;
         }
         const b = active(ctx);
-        const mutation = /^(answer|done|dismiss|reopen)\s+((?:q|oa)[1-9]\d*)(?:\s+([\s\S]+))?$/i.exec(text);
+        const mutation = /^(answer|done|dismiss|reopen|comment|block|unblock)\s+((?:q|oa)[1-9]\d*)(?:\s+([\s\S]+))?$/i.exec(text);
         if (mutation) {
           const action = mutation[1]!.toLowerCase();
           const item = storeFor(b).get(b.project, itemIdOf(mutation[2]!));
           const words = mutation[3];
+          if (action === "block" || action === "comment" || action === "unblock") {
+            if (action === "unblock" && words !== undefined) throw new Error("unblock takes only an item ID");
+            const update: DiscussionUpdate = action === "unblock" ? { kind: action } : { kind: action, comment: words ?? "" };
+            const saved = storeFor(b).discuss(b.project, item.id, item.revision, update);
+            ctx.ui.notify(action === "comment" ? `${saved.id} comment saved (${saved.status})` : `${saved.id} ${saved.status}`, "info");
+            refresh(b);
+            return;
+          }
           let resolution: Resolution;
           if (action === "answer") {
             if (item.kind !== "question") throw new Error(`${item.id} is an operator action; use done ${item.id} [note] or dismiss ${item.id} [note]`);
@@ -708,7 +736,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
           refresh(b);
           return;
         }
-        if (text !== "" && !/^(?:q|oa)[1-9]\d*$/i.test(text)) throw new Error("Usage: /inbox [Qn|OAn] | answer Qn <text> | done OAn [note] | dismiss Qn|OAn [note] | reopen Qn|OAn | on|off|inherit|default on|default off|status");
+        if (text !== "" && !/^(?:q|oa)[1-9]\d*$/i.test(text)) throw new Error("Usage: /inbox [Qn|OAn] | answer Qn <text> | done OAn [note] | dismiss Qn|OAn [note] | reopen Qn|OAn | comment Qn|OAn <text> | block Qn|OAn <reason> | unblock Qn|OAn | on|off|inherit|default on|default off|status");
         const id = text === "" ? null : itemIdOf(text);
         if (id !== null) storeFor(b).get(b.project, id);
         if (ctx.mode === "tui") await openPane(b, id, "open");
@@ -731,7 +759,7 @@ export function registerInbox(pi: ExtensionAPI, deps: InboxDependencies): void {
     try {
       const { here, other, ordered } = snapshot(b);
       // This session's items lead the inbox order, oldest first.
-      const first = here === 0 ? undefined : ordered.find((item) => item.status === "pending" && item.sessionId === b.sessionId);
+      const first = here === 0 ? undefined : ordered.find((item) => isOpen(item.status) && item.sessionId === b.sessionId);
       return { kind: "read", here, first: first === undefined ? null : first, other };
     } catch (error) {
       return { kind: "failed", message: error instanceof Error ? error.message : String(error) };

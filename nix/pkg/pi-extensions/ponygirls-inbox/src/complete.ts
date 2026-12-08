@@ -1,17 +1,18 @@
 /** /inbox argument completion: the verbs and the item ids each verb applies to. */
 import { completeArgument, type ArgumentChoice, type CompletionItem } from "@ponygirls/pi-ui";
-import type { InboxItem } from "./store.ts";
+import { isOpen, type InboxItem } from "./store.ts";
 import { title } from "./texts.ts";
 
 const TITLE_LIMIT = 80;
 
-type Verb = "answer" | "done" | "dismiss" | "reopen";
-
-const VERBS: readonly { verb: Verb; label: string; description: string; continues: boolean; applies: (item: InboxItem) => boolean }[] = [
-  { verb: "answer", label: "answer Qn text", description: "save an answer to a question", continues: true, applies: (item) => item.kind === "question" && item.status === "pending" },
-  { verb: "done", label: "done OAn [note]", description: "report an operator action as done", continues: true, applies: (item) => item.kind === "action" && item.status === "pending" },
+const VERBS: readonly { verb: string; label: string; description: string; continues: boolean; applies: (item: InboxItem) => boolean }[] = [
+  { verb: "answer", label: "answer Qn text", description: "save an answer to a question", continues: true, applies: (item) => item.kind === "question" && isOpen(item.status) },
+  { verb: "done", label: "done OAn [note]", description: "report an operator action as done", continues: true, applies: (item) => item.kind === "action" && isOpen(item.status) },
   { verb: "dismiss", label: "dismiss Qn|OAn", description: "close an item without answering or doing it", continues: false, applies: (item) => item.status !== "dismissed" },
-  { verb: "reopen", label: "reopen Qn|OAn", description: "return an item to the inbox", continues: false, applies: (item) => item.status !== "pending" },
+  { verb: "reopen", label: "reopen Qn|OAn", description: "return a resolved item to the inbox", continues: false, applies: (item) => !isOpen(item.status) },
+  { verb: "comment", label: "comment Qn|OAn text", description: "add a comment without resolving the item", continues: true, applies: (item) => isOpen(item.status) },
+  { verb: "block", label: "block Qn|OAn reason", description: "mark an item blocked or update its blocker", continues: true, applies: (item) => isOpen(item.status) },
+  { verb: "unblock", label: "unblock Qn|OAn", description: "clear a blocker and return an item to pending", continues: false, applies: (item) => item.status === "blocked" },
 ];
 
 /** Control characters are stripped by the caller-supplied `plain` before display. */

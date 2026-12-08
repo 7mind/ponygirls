@@ -527,6 +527,27 @@ test("real Pi: an operator action is requested through the declared schema; the 
   assert.deepEqual(f.errors, []);
 });
 
+test("real Pi: blocking and commenting wake the requesting session without resolving its question", { timeout: 15000 }, async (t) => {
+  const ask = { type: "toolCall", id: "ask-1", name: "inbox", arguments: { action: "ask", question: "Which reviewer?" } };
+  const f = await fixture(t, [[ask], "Waiting", "Blocked update received", "Discussion received"]);
+  await f.session.prompt("Ask about the reviewer");
+  assert.equal(f.calls(), 2);
+  await f.session.prompt("/inbox block Q1 No reviewer available");
+  await eventually(() => f.calls() === 3, "the blocker must wake the requesting session");
+  await f.session.waitForIdle();
+  assert.match(f.contexts[2], /Status: blocked/);
+  assert.match(f.contexts[2], /Current blocker:\\nNo reviewer available/);
+  await f.session.prompt("/inbox comment Q1 Would a different team be able to review?");
+  await eventually(() => f.calls() === 4, "the comment must wake the requesting session");
+  await f.session.waitForIdle();
+  assert.match(f.contexts[3], /The user added a comment\. The item is still blocked/);
+  assert.match(f.contexts[3], /Would a different team be able to review\?/);
+  assert.doesNotMatch(f.contexts[3], /User answer|The user reopened/);
+  const receipts = f.manager.getEntries().filter((e) => e.type === "custom_message" && e.customType === "inbox-notice");
+  assert.deepEqual(receipts.map((e) => [e.details.id, e.details.revision, e.details.status]), [["Q1", 2, "blocked"], ["Q1", 3, "blocked"]]);
+  assert.deepEqual(f.errors, []);
+});
+
 test("real Pi: an action requested with a marker is closed when the file appears, and that wakes the idle agent once", { timeout: 15000 }, async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "inbox-host-"));
   const marker = join(dir, "exchange", "job-1.done");
@@ -550,7 +571,7 @@ test("real Pi: an action requested with a marker is closed when the file appears
   await eventually(() => f.calls() === 3, "the marker must wake the idle agent");
   await f.session.waitForIdle();
   assert.match(f.contexts[2], /Operator action update/);
-  assert.ok(f.contexts[2].includes(`The inbox closed this request itself: its completion marker appeared (${marker}). The user reported nothing.`));
+  assert.ok(f.contexts[2].includes(`The inbox closed this request itself: its completion marker appeared (${marker}). The user did not report completion.`));
   assert.match(f.contexts[2], /The marker says that the action ended, not that it succeeded\./);
   const store = new SqliteInboxStore(join(dir, "decisions", "questions.sqlite"));
   try {

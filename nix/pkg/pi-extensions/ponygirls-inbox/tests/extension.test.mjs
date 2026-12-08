@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inboxOverview, registerInbox } from "../index.ts";
 import { SqliteInboxStore } from "../src/store.ts";
+import { SqliteDecisionStore as LegacyStore } from "./fixtures/decisions-store-v1.ts";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { PONY_ENTER, PONY_ORDER, collectPonyEntries } from "@ponygirls/pi-ui";
 
@@ -1088,6 +1089,86 @@ test("another session's report on this session's action is discovered; its own a
   assert.doesNotMatch(index.content, /OA1|Theirs|not for origin/);
 });
 
+test("comments and blockers on either kind are open updates, not resolutions or approvals", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  await f.call({ action: "request", request: "Run the check", marker: "/x/block.done" }, "request");
+  await f.command("comment Q1 Can the reviewer check this?\nThe rollout waits.");
+  assert.match(f.messages[0].message.content, /Status: pending[\s\S]*User comment:\nCan the reviewer check this\?\nThe rollout waits\./);
+  assert.match(f.messages[0].message.content, /not an answer, approval, or a completion report/);
+  const blocked = await f.call({ action: "block", id: "OA1", revision: 1, comment: "Awaiting sign-off" }, "explicit-block");
+  assert.deepEqual([blocked.details.status, blocked.details.note, blocked.details.blocker], ["blocked", null, "Awaiting sign-off"]);
+  f.files.add("/x/block.done"); f.tick();
+  assert.equal(f.messages.length, 1, "a recorded chat update does not wake the same session again");
+  const state = (await f.call({ action: "list" }, "pending")).details;
+  assert.deepEqual(state.items.map(({ id, status }) => [id, status]).sort(), [["OA1", "blocked"], ["Q1", "pending"]]);
+  assert.deepEqual((await f.call({ action: "list", status: "blocked" }, "blocked")).details.items.map(({id}) => id), ["OA1"]);
+  await assert.rejects(f.call({ action: "comment", id: "OA1", revision: 1, comment: "Stale" }, "stale"), /changed \(expected revision 1, current 2\)/);
+  await f.command("comment OA1 Requested sign-off this morning");
+  assert.match(f.messages[1].message.content, /Status: blocked[\s\S]*still blocked[\s\S]*Current blocker:\nAwaiting sign-off[\s\S]*User comment:\nRequested sign-off this morning/);
+  await f.command("unblock OA1");
+  assert.match(f.messages[2].message.content, /Status: pending[\s\S]*The user cleared the blocker/);
+  f.tick();
+  assert.equal(f.messages.length, 3, "a stale marker cannot report completion after unblocking");
+  const read = (await f.call({ action: "get", id: "OA1" }, "read-now")).details;
+  assert.deepEqual([read.status, read.note, read.blocker, read.activity.map((entry) => entry.kind)], ["pending", null, null, ["block", "comment", "unblock"]]);
+});
+
+test("a legacy read at the same numeric revision does not acknowledge the blocker or its removal", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "ask", question: "Proceed?" }, "ask");
+  const external = new SqliteInboxStore(f.path), legacy = new LegacyStore(f.path);
+  t.after(() => { external.close(); legacy.close(); });
+  const writeOldRead = () => {
+    const item = legacy.get("project-a", "Q1");
+    const message = { role: "toolResult", toolName: "inbox", content: [{ type: "text", text: JSON.stringify(item) }] };
+    f.entries.push({ type: "message", message });
+    return message;
+  };
+  const blocked = external.discuss("project-a", "Q1", 1, { kind: "block", comment: "Review outstanding" });
+  const legacyRead = writeOldRead();
+  f.start(); f.tick();
+  assert.equal(f.messages.length, 1, "the old read did not see the blocker");
+  assert.match(f.messages[0].message.content, /Current blocker:\nReview outstanding/);
+  const message = { role: "custom", ...f.messages[0].message };
+  f.entries.push({ type: "custom_message", ...f.messages[0].message });
+  const projection = f.handlers.get("context")({ messages: [legacyRead, message] }, f.ctx).messages;
+  assert.equal(projection.length, 2, "the legacy read does not suppress the new notice in the provider context");
+  external.discuss("project-a", "Q1", blocked.revision, { kind: "unblock" });
+  writeOldRead();
+  f.start(); f.tick();
+  assert.equal(f.messages.length, 2, "even a legacy read with the same pending status did not see the unblock");
+  assert.match(f.messages[1].message.content, /The user cleared the blocker/);
+});
+
+test("older discussion pages do not acknowledge an unread current update, and other sessions get index entries only", async (t) => {
+  const f = fixture(t); f.start();
+  await f.call({ action: "ask", question: "How shall we proceed?" }, "ask");
+  const external = new SqliteInboxStore(f.path);
+  t.after(() => external.close());
+  external.request("project-a", { request: "Other request", instructions: "", context: "", marker: null, sessionId: "elsewhere", toolCallId: "other" });
+  external.discuss("project-a", "OA1", 1, { kind: "block", comment: "OTHER BLOCKER" });
+  let item = external.discuss("project-a", "Q1", 1, { kind: "block", comment: "OWN BLOCKER" });
+  for (let i = 1; i <= 6; i++) item = external.discuss("project-a", "Q1", item.revision, { kind: "comment", comment: `DISCUSSION ${i}` });
+  const older = (await f.call({ action: "get", id: "Q1", offset: 5 }, "older")).details;
+  assert.deepEqual(older.activity.map(({comment}) => comment), ["OWN BLOCKER", "DISCUSSION 1"]);
+  assert.equal(older.nextActivityOffset, null);
+  f.tick();
+  assert.equal(f.messages.length, 1, "an older page did not suppress the current update");
+  const message = f.messages[0].message;
+  assert.match(message.content, /Current blocker:\nOWN BLOCKER[\s\S]*DISCUSSION 6/);
+  assert.doesNotMatch(message.content, /DISCUSSION 1|OTHER BLOCKER/);
+  const index = f.handlers.get("before_agent_start")({}, f.ctx).message;
+  assert.match(index.content, /Blocked in other sessions: OA1/);
+  assert.doesNotMatch(index.content, /OTHER BLOCKER|DISCUSSION/);
+  const latest = (await f.call({ action: "get", id: "Q1" }, "latest")).details;
+  assert.equal(latest.nextActivityOffset, 5);
+  assert.equal(latest.activity.at(-1).comment, "DISCUSSION 6");
+  assert.equal(latest.blocker, "OWN BLOCKER");
+  f.start(); f.tick();
+  assert.equal(f.messages.length, 1, "a current read remains a receipt after reload");
+});
+
 test("an action with a marker is closed when the marker appears, and its session is told once that nobody reported it", async (t) => {
   const f = fixture(t); f.start();
   const marker = "/tmp/exchange/u/job-1.done";
@@ -1110,7 +1191,7 @@ test("an action with a marker is closed when the marker appears, and its session
   const text = f.messages[0].message.content;
   assert.match(text, /^Operator action update\nProject: project-a\nID: OA1\nRevision: 2\nStatus: done\nOrigin: current session\n\nRequested action:\nRun the exchange script job-1\n\n/);
   assert.ok(text.endsWith([
-    "The inbox closed this request itself: its completion marker appeared (/tmp/exchange/u/job-1.done). The user reported nothing.",
+    "The inbox closed this request itself: its completion marker appeared (/tmp/exchange/u/job-1.done). The user did not report completion.",
     "The marker says that the action ended, not that it succeeded. Read its result before relying on it. An attempt that failed or was cancelled is over: another one needs a new request. This gives no broader authorization.",
   ].join("\n\n")), text);
   assert.doesNotMatch(text, /The user reports this action as done/);
@@ -1119,6 +1200,21 @@ test("an action with a marker is closed when the marker appears, and its session
   assert.equal(external.get("project-a", "OA1").revision, 2);
   const read = await f.call({ action: "get", id: "OA1" }, "read");
   assert.deepEqual([JSON.parse(read.content[0].text).closedOnMarker, JSON.parse(read.content[0].text).marker], [true, marker]);
+});
+
+test("a comment remains visible when the marker closes the action before the requesting session polls", async (t) => {
+  const f = fixture(t); f.start();
+  const marker = "/x/collected.done";
+  await f.call({ action: "request", request: "Collect the sample", marker }, "ask");
+  const external = new SqliteInboxStore(f.path);
+  t.after(() => external.close());
+  external.discuss("project-a", "OA1", 1, { kind: "comment", comment: "Could we also review the timing before proceeding?" });
+  f.files.add(marker);
+  f.tick();
+  assert.equal(f.messages.length, 1, "both writes are seen as one current update");
+  assert.match(f.messages[0].message.content, /Recent discussion \(not a resolution\):[\s\S]*Could we also review the timing before proceeding\?/);
+  assert.match(f.messages[0].message.content, /Status: done[\s\S]*The inbox closed this request itself: its completion marker appeared/);
+  assert.equal(external.get("project-a", "OA1").closedOnMarker, true);
 });
 
 test("a marker closes no action of another session, none the user resolved or reopened, and none while automation is off", async (t) => {
@@ -1306,14 +1402,16 @@ test("every argument that an action does not take is refused, and nothing is sto
   await f.call({ action: "request", request: "Pending action" }, "action");
   const own = {
     ask: { question: "Which?" }, request: { request: "Do it" }, list: {}, get: { id: "Q1" },
+    comment: { id: "Q1", revision: 1, comment: "Discuss" }, block: { id: "OA1", revision: 1, comment: "Waiting" },
     answer: { id: "Q1", revision: 1, answer: "Yes" }, done: { id: "OA1", revision: 1 }, dismiss: { id: "OA1", revision: 1 },
   };
   const takes = {
     ask: ["question", "context", "options", "recommended", "recommendation"], request: ["request", "instructions", "context", "marker"],
-    list: ["status", "offset", "limit"], get: ["id"], answer: ["id", "revision", "answer"], done: ["id", "revision", "note"], dismiss: ["id", "revision", "note"],
+    list: ["status", "offset", "limit"], get: ["id", "offset"], comment: ["id", "revision", "comment"], block: ["id", "revision", "comment"],
+    answer: ["id", "revision", "answer"], done: ["id", "revision", "note"], dismiss: ["id", "revision", "note"],
   };
   const sample = { question: "Other?", request: "Other", instructions: "Steps", context: "Why", marker: "/x/other.done", options: ["A"], recommended: [1], recommendation: "A",
-    id: "Q1", revision: 1, answer: "Yes", note: "Said so", status: "all", offset: 0, limit: 5 };
+    id: "Q1", revision: 1, answer: "Yes", note: "Said so", comment: "Discuss", status: "all", offset: 0, limit: 5 };
   const state = async () => JSON.stringify((await f.call({ action: "list", status: "all" }, "state")).details.items);
   const before = await state();
   let refused = 0;
@@ -1325,7 +1423,7 @@ test("every argument that an action does not take is refused, and nothing is sto
       refused++;
     }
   }
-  assert.equal(refused, 7 * 15 - (5 + 4 + 3 + 1 + 3 + 3 + 3));
+  assert.equal(refused, 9 * 16 - (5 + 4 + 3 + 2 + 5 * 3));
   await assert.rejects(f.call({ action: "request", request: "Post the update", answer: "Yes", note: "n" }, "two"), /: answer, note belong to answer, done or dismiss, not to request$/);
   assert.equal(await state(), before, "no refused call stored or changed anything");
   // An argument given as null is one left out, as pi hands it over for an optional parameter.

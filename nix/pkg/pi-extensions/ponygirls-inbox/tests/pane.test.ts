@@ -7,7 +7,7 @@ import test from "node:test";
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { VStack, CURSOR_MARKER, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { InboxPane } from "../src/pane.ts";
-import type { InboxItem, OperatorAction, Question, Resolution } from "../src/store.ts";
+import { MemoryInboxStore, type DiscussionUpdate, type InboxItem, type OperatorAction, type Question, type Resolution } from "../src/store.ts";
 
 const ENTER = "\r", ESC = "\x1b", TAB = "\t", UP = "\x1b[A", DOWN = "\x1b[B";
 const SAVE = "\x13", REBASE = "\x12", PGUP = "\x1b[5~", PGDOWN = "\x1b[6~", END = "\x1b[F", HOME = "\x1b[H";
@@ -28,7 +28,7 @@ function decision(number: number, overrides: Partial<Question> = {}): Question {
   return {
     kind: "question", id: `Q${number}`, number, project: "/projects/pony/.git", question: `Question ${number}?`, context: "**Useful** context.",
     options: ["First option", "Second option"], recommended: [], recommendation: "Prefer the second option.", status: "pending", answer: null,
-    revision: 1, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", sessionId: "session", toolCallId: `call-${number}`,
+    revision: 1, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", sessionId: "session", toolCallId: `call-${number}`, activity: [],
     ...overrides,
   };
 }
@@ -37,7 +37,7 @@ function action(number: number, overrides: Partial<OperatorAction> = {}): Operat
   return {
     kind: "action", id: `OA${number}`, number, project: "/projects/pony/.git", request: `Merge request ${number}`,
     instructions: "1. Open it.\n2. Press **Merge**.", context: "The next part waits on it.", marker: null, status: "pending", note: null, closedOnMarker: false,
-    revision: 1, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", sessionId: "session", toolCallId: `request-${number}`,
+    revision: 1, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z", sessionId: "session", toolCallId: `request-${number}`, activity: [],
     ...overrides,
   };
 }
@@ -53,7 +53,7 @@ function resolved(item: InboxItem, resolution: Resolution): InboxItem {
 
 interface Write { base: InboxItem; resolution: Resolution; status: Resolution["status"]; answer: string | null; note: string | null }
 
-function open(items: InboxItem[] = [decision(1)], initialId: string | null = null, projectName = "pony") {
+function open(items: InboxItem[] = [decision(1)], initialId: string | null = null, projectName = "pony", discuss?: (item: InboxItem, update: DiscussionUpdate) => InboxItem) {
   let records = structuredClone(items), height = 40, closed = false, renders = 0;
   let loadError: Error | null = null, saveError: Error | null = null, reloadError: Error | null = null;
   let loaded: InboxItem[] | null = null;
@@ -73,6 +73,12 @@ function open(items: InboxItem[] = [decision(1)], initialId: string | null = nul
       records[index] = resolved(records[index]!, resolution);
       loaded = null;
       loadError = reloadError;
+    },
+    discuss: (base, update) => {
+      if (discuss === undefined) throw new Error("This case does not save discussion updates");
+      const saved = discuss(base, update);
+      records = records.map((item) => item.id === saved.id ? saved : item);
+      loaded = null;
     },
     requestRender: () => { renders++; }, close: () => { closed = true; },
   }, projectName, initialId, () => height, "current");
@@ -227,10 +233,13 @@ test("shortcut hints and notices use the shared key vocabulary across interactio
   h.press(ESC, "d", SAVE); check(/tab shows history/);
 });
 
-test("narrow inbox retains the full answer/dismiss/reopen keyboard hint", () => {
+test("narrow inbox retains discussion hints for open items and reopen for history", () => {
   const h = open();
   h.resize(14);
-  assert.match(h.screen(48), /u\s+reopen/);
+  assert.match(h.screen(48), /c\s+comment.*b\s+mark blocked/);
+  const history = open([decision(1, { status: "dismissed" })], "Q1");
+  history.resize(14);
+  assert.match(history.screen(48), /u\s+reopen/);
 });
 
 /** The option that carries the selection band, as the plain text of its first line. */
@@ -570,7 +579,7 @@ test("framed inbox: tabs and repository name in the title rule, status glyphs, f
   const rule = lines.findLastIndex((line) => /^─+$/.test(line));
   assert.deepEqual(lines.slice(rule + 1), [
     "↑↓ select  ⏎ detail  tab pending/all  PgUp/PgDn scroll detail  esc close",
-    "1–9 choose an option  a/e write an answer  d dismiss  u reopen",
+    "1–9 choose an option  a/e write an answer  d dismiss  c comment  b mark blocked",
   ]);
   assert.ok(raw[rule + 1]!.includes(fgCode("muted") + "select"), "hint actions are muted");
   h.press(TAB);
@@ -595,12 +604,12 @@ test("operator actions are listed beside questions with their own glyph, section
   let lines = h.pane.render(width).map(plain);
   assert.match(lines[1]!, /^▌ Q1 {4}\? pending\s+Question 1\?/);
   assert.match(lines[2]!, /^ {2}OA1 {3}! pending\s+Merge request 1\s+created .* · modified .*$/);
-  assert.equal(lines.at(-1), "1–9 choose an option  a/e write an answer  d dismiss  u reopen");
+  assert.equal(lines.at(-1), "1–9 choose an option  a/e write an answer  d dismiss  c comment  b mark blocked");
   h.press(DOWN);
   const raw = h.pane.render(width);
   lines = raw.map(plain);
   assert.ok(raw[2]!.includes(fgCode("warning") + "! pending"));
-  assert.equal(lines.at(-1), "x done  d dismiss  u reopen", "the second hint line is the selected item's");
+  assert.equal(lines.at(-1), "x done  d dismiss  c comment  b mark blocked", "the second hint line is the selected item's");
   assert.match(lines.join("\n"), /\nAction\n {2}Merge request 1\s*\nInstructions\n {2}1\. Open it\.\s*\n {2}2\. Press Merge\.\s*\nContext\n {2}The next part waits on it\.\s*\nCreated\n[^\n]*\nModified\n[^\n]*\nOriginating session\n {2}session/);
   assert.doesNotMatch(lines.join("\n"), /Question\n|Options|Recommendation|User's note/);
   h.press(TAB);
@@ -613,6 +622,74 @@ test("operator actions are listed beside questions with their own glyph, section
   assert.match(h.screen(width), /^[^\n]*\nOA2 {3}✓ done\nAction\n {2}Merge request 2/);
   assert.equal(h.pane.render(width).map(plain).at(-1), "x done  d dismiss  u reopen");
   for (const cols of [20, 40, 80]) assert.ok(h.pane.render(cols).every((line) => visibleWidth(line) <= cols));
+});
+
+test("comment, block, and unblock use explicit saves and keep either kind in Pending", () => {
+  const store = new MemoryInboxStore();
+  const q = decision(1), a = action(1);
+  const items = [store.ask(q.project, q), store.request(a.project, a)];
+  for (const item of items) {
+    const h = open([item], item.id, "pony", (base, update) => store.discuss(base.project, base.id, base.revision, update));
+    const current = () => store.get(item.project, item.id);
+    h.press("b", SAVE);
+    assert.match(h.screen(), /A blocker needs a reason/);
+    h.press("Waiting on review", ENTER);
+    assert.equal(current().status, "pending", "Enter only inserts a newline");
+    h.press(SAVE);
+    assert.equal(h.activeTab(), "pending 1");
+    assert.match(h.screen(), /⏸ blocked[\s\S]*\nBlocker\n +Waiting on review[\s\S]*u unblock/);
+    assert.match(h.screen(48), /u unblock/, "the unblock key stays visible at 48 columns");
+    h.press("c", "Asked for an estimate", ESC, ESC);
+    assert.match(h.screen(), /Draft kept\. Press c to resume/);
+    assert.equal(current().revision, 2);
+    h.press("c", SAVE);
+    assert.equal(current().status, "blocked");
+    assert.match(h.screen(), /\nComment\n +Asked for an estimate/);
+    h.press("u", ENTER);
+    assert.match(h.screen(), /Unblock this (question|operator action)\?/);
+    assert.equal(current().status, "blocked");
+    h.press(SAVE);
+    assert.equal(current().status, "pending");
+    assert.doesNotMatch(h.screen(), /\nBlocker\n/);
+    assert.match(h.screen(), /\nMarked blocked\n +Waiting on review[\s\S]*\nComment\n +Asked for an estimate/);
+    assert.equal(h.activeTab(), "pending 1");
+    assert.equal(h.closed(), false);
+  }
+  store.close();
+});
+
+test("a discussion draft retained after an external update keeps its text and original CAS revision", () => {
+  const store = new MemoryInboxStore();
+  const seed = decision(1);
+  const item = store.ask(seed.project, seed);
+  const h = open([item], item.id, "pony", (base, update) => store.discuss(base.project, base.id, base.revision, update));
+  h.press("c", "Can Alice review this?");
+  const external = store.discuss(item.project, item.id, item.revision, { kind: "comment", comment: "Bob is out." });
+  h.setRecords([external]);
+  h.press(ESC, ESC);
+  assert.match(h.screen(), /Draft kept\. Press c to resume/);
+  h.press("c");
+  assert.match(h.screen(), /Can Alice review this\?/);
+  assert.match(h.screen(), /Changed elsewhere/);
+  h.press(SAVE);
+  assert.match(h.screen(), /Save failed; draft retained/);
+  assert.deepEqual(store.get(item.project, item.id), external);
+  h.press(REBASE, SAVE);
+  assert.match(h.screen(), /Comment saved/);
+  assert.deepEqual(store.get(item.project, item.id).activity.map((entry) => entry.kind === "comment" ? entry.comment : entry.kind), ["Bob is out.", "Can Alice review this?"]);
+  store.close();
+});
+
+test("a stale reopen confirmation cannot be rebased to clear a new blocker", () => {
+  const h = open([decision(1, { status: "answered", answer: "Previously approved", revision: 2 })], "Q1");
+  h.press("u");
+  assert.match(h.screen(), /Reopen this question\?/);
+  h.setRecords([decision(1, { status: "blocked", revision: 4, activity: [{ kind: "block", comment: "Awaiting review", revision: 4, at: "2026-01-01T00:00:00Z" }] })]);
+  h.press(REBASE, SAVE);
+  assert.equal(h.writes.length, 0, "the already-staged reopen did not save at the blocked revision");
+  assert.match(h.screen(), /⏸ blocked[\s\S]*confirmation was dropped/);
+  h.press("u");
+  assert.match(h.screen(), /Unblock this question\?/);
 });
 
 test("x marks an action done with an optional note written below the action; nothing is saved before Ctrl+S", () => {
@@ -921,7 +998,7 @@ test("a frame draws at most the rows a list can show, however many questions the
   });
   const pane = new InboxPane(theme, {
     tui: { terminal: { rows: 40 }, requestRender() {} } as unknown as TUI, retainedDrafts: new Map(),
-    load: () => stored, resolve() { assert.fail("read-only"); }, requestRender() {}, close() {},
+    load: () => stored, resolve() { assert.fail("read-only"); }, discuss() { assert.fail("read-only"); }, requestRender() {}, close() {},
   }, "pony", null, () => 36, "current");
   const frame = () => renderLayoutFrame(pane, 120, 40, () => {}).lines.map(plain);
   const listed = (lines: string[]) => lines.filter((line) => /^[▌ ] Q\d+ /.test(line)).map((line) => /Q\d+/.exec(line)![0]);
@@ -940,7 +1017,7 @@ test("a frame draws at most the rows a list can show, however many questions the
   // Where rows wrap, the widest window is drawn before its rows' heights are known: at most eight, of 2,000.
   const short = new InboxPane(theme, {
     tui: { terminal: { rows: 28 }, requestRender() {} } as unknown as TUI, retainedDrafts: new Map(),
-    load: () => stored, resolve() { assert.fail("read-only"); }, requestRender() {}, close() {},
+    load: () => stored, resolve() { assert.fail("read-only"); }, discuss() { assert.fail("read-only"); }, requestRender() {}, close() {},
   }, "pony", null, () => 24, "current");
   short.handleInput(TAB);
   renderLayoutFrame(short, 20, 28, () => {});

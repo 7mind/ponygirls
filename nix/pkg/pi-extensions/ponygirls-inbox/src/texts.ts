@@ -1,6 +1,8 @@
 /** Texts the model reads about an item; the pane has its own. */
 import { TOOL_NAME } from "./delivery.ts";
-import { awaitsMarker, type InboxItem } from "./store.ts";
+import { awaitsMarker, blockerOf, currentActivity, type InboxItem } from "./store.ts";
+
+export const ACTIVITY_PAGE_SIZE = 5;
 
 const origin = (item: InboxItem, sessionId: string): string => (item.sessionId === sessionId ? "current session" : "other session");
 
@@ -13,13 +15,34 @@ export function summary(item: InboxItem, sessionId: string): string {
   return `${item.id} [${item.status}] ${title(item)}\nOrigin: ${origin(item, sessionId)}`;
 }
 
-/** The message the requesting session receives when the user resolved or reopened its item, or its marker closed it. */
+function recentActivity(item: InboxItem): string[] {
+  const present = item.activity.slice(-ACTIVITY_PAGE_SIZE);
+  const latestBlock = present.findLast((entry) => entry.kind === "block");
+  const blocker = blockerOf(item);
+  const lines = present.map((entry) => entry.kind === "unblock" ? "Blocker cleared."
+    : `${entry.kind === "comment" ? "User comment" : entry === latestBlock && blocker !== null ? "Current blocker" : "Earlier blocker"}:\n${entry.comment}`);
+  if (blocker !== null && latestBlock === undefined) lines.unshift(`Current blocker:\n${blocker}`);
+  if (item.activity.length > present.length) lines.push(`Earlier activity is available with ${TOOL_NAME} get.`);
+  return lines;
+}
+
+/** The message the requesting session receives when its item changes. */
 export function notice(item: InboxItem, sessionId: string): string {
   const head = `${item.kind === "question" ? "Decision update" : "Operator action update"}\nProject: ${item.project}\nID: ${item.id}\nRevision: ${item.revision}\nStatus: ${item.status}\nOrigin: ${origin(item, sessionId)}`;
+  const subject = item.kind === "question" ? `Question:\n${item.question}` : `Requested action:\n${item.request}`;
+  const update = currentActivity(item);
+  const activity = recentActivity(item);
+  if (update !== undefined) {
+    const outcome = update.kind === "block" ? "The user marked this item blocked. It remains open."
+      : update.kind === "unblock" ? "The user cleared the blocker. The item is pending."
+      : `The user added a comment. The item is still ${item.status}.`;
+    return [head, subject, outcome, ...activity,
+      "This update is not an answer, approval, or a completion report. Continue only independent work."].join("\n\n");
+  }
+  const discussion = activity.length === 0 ? [] : ["Recent discussion (not a resolution):", ...activity];
   if (item.kind === "question") {
     return [
-      head,
-      `Question:\n${item.question}`,
+      head, subject, ...discussion,
       item.status === "answered" ? `User answer:\n${item.answer}` : item.status === "dismissed"
         ? "This question was dismissed without an answer. This is not approval."
         : "The user reopened this question. Any previous answer has been withdrawn; it is pending again.",
@@ -28,20 +51,23 @@ export function notice(item: InboxItem, sessionId: string): string {
   }
   const note = item.note === null ? [] : [`User's note:\n${item.note}`];
   const outcome = item.closedOnMarker
-    ? [`The inbox closed this request itself: its completion marker appeared (${item.marker}). The user reported nothing.`,
+    ? [`The inbox closed this request itself: its completion marker appeared (${item.marker}). The user did not report completion.`,
       "The marker says that the action ended, not that it succeeded. Read its result before relying on it. An attempt that failed or was cancelled is over: another one needs a new request. This gives no broader authorization."]
     : item.status === "done"
     ? ["The user reports this action as done.", ...note, "Check the result where it can be observed before relying on it. A report on this action gives no broader authorization."]
     : item.status === "dismissed"
       ? ["The user dismissed this request: the action was not performed.", ...note, "This is not approval to perform the action or to reach its effect another way."]
       : ["The user reopened this request. Any previous report has been withdrawn; the action is pending again."];
-  return [head, `Requested action:\n${item.request}`, ...outcome].join("\n\n");
+  return [head, subject, ...discussion, ...outcome].join("\n\n");
 }
 
 /** Replaces a notice whose revision is no longer the item's current one. */
 export function superseded(item: InboxItem, historicalRevision: unknown): string {
   const [name, response] = item.kind === "question" ? ["Decision", "answer"] : ["Operator action", "report"];
-  const consequence = item.status === "pending" ? `Any previous ${response} has been withdrawn; it is pending again.` : `Do not act on the historical ${response}.`;
+  const consequence = item.status === "blocked" ? "This item is open and blocked; the historical update is not approval."
+    : item.status === "pending" ? currentActivity(item) === undefined ? `Any previous ${response} has been withdrawn; it is pending again.`
+      : "This item is still open; the historical update is not approval."
+    : `Do not act on the historical ${response}.`;
   return `${name} ${item.id}: historical revision ${String(historicalRevision)} is superseded. Current status: ${item.status} (revision ${item.revision}). ${consequence} Use ${TOOL_NAME} get for current details.`;
 }
 

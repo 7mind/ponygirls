@@ -7,12 +7,12 @@ import type { InboxItem, OperatorAction, Question } from "../src/store.ts";
 function decision(number: number, patch: Partial<Question>): Question {
   return { kind: "question", project: "p", number, id: `Q${number}`, revision: 1, status: "pending", question: `SECRET TITLE ${number}`,
     context: "scope", answer: null, options: [], recommended: [], recommendation: "", createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
-    sessionId: "other", toolCallId: `call-${number}`, ...patch };
+    sessionId: "other", toolCallId: `call-${number}`, activity: [], ...patch };
 }
 function action(number: number, patch: Partial<OperatorAction>): OperatorAction {
   return { kind: "action", project: "p", number, id: `OA${number}`, revision: 1, status: "pending", request: `SECRET REQUEST ${number}`,
     instructions: "steps", context: "scope", marker: null, note: null, closedOnMarker: false, createdAt: "2026-01-01T00:00:00Z", updatedAt: "2026-01-01T00:00:00Z",
-    sessionId: "other", toolCallId: `request-${number}`, ...patch };
+    sessionId: "other", toolCallId: `request-${number}`, activity: [], ...patch };
 }
 function persisted(update: IndexMessage, customType: string = INDEX_TYPE): JournalEntry {
   return { type: "custom_message", customType, content: update.content, details: receipt("p", "s", update.kind, update.records) };
@@ -34,6 +34,22 @@ test("initial index separates four groups, limits each, and never contains title
   const remaining = indexMessage(rows, "s", history); assert.ok(remaining);
   assert.deepEqual(remaining.records.map(q => q.id), ["Q7", "Q8"]);
   assert.equal(indexMessage(rows, "s", deliveryHistory([persisted(update), persisted(remaining)], "p", "s")), null);
+});
+
+test("blocked items stay in the compact index, and comments are not mistaken for reopenings", () => {
+  const question = decision(1, { status: "blocked", revision: 2, sessionId: "s" });
+  const request = action(1, { status: "blocked", revision: 2 });
+  const index = indexMessage([question, request], "s", empty());
+  assert.ok(index);
+  assert.match(index.content, /Blocked in current session: Q1[\s\S]*Blocked in other sessions: OA1/);
+  const changed = indexMessage([
+    { ...question, revision: 3, activity: [{ kind: "comment", comment: "SECRET COMMENT", revision: 3, at: question.updatedAt }] },
+    { ...request, status: "pending", revision: 3, activity: [{ kind: "unblock", revision: 3, at: request.updatedAt }] },
+  ], "s", deliveryHistory([persisted(index)], "p", "s"));
+  assert.ok(changed);
+  assert.match(changed.content, /Q1: comment added; still blocked/);
+  assert.match(changed.content, /OA1: unblocked; pending/);
+  assert.doesNotMatch(changed.content, /SECRET|reopened|withdrawn/);
 });
 
 test("pending ordering uses creation time and resolutions use latest modification, not highest ID", () => {

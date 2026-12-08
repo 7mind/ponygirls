@@ -12,9 +12,12 @@ of items that an agent posts and the user resolves:
   each with an optional note. An action that leaves a file when it ends can name
   that file as its marker: the inbox then closes the item when the file appears.
 
-Posting records the item and returns immediately; it does **not** open a modal or
-suspend the agent. An unanswered question is not permission to choose an answer,
-and a pending or dismissed operator action is neither performed nor approved. The
+Either kind can be **blocked** with a reason or receive a **comment** without
+being resolved. Blocked items stay in Pending. A comment leaves the item's state
+unchanged, so it can also be added while blocked.
+
+Posting returns immediately; it does **not** suspend the agent. An open (pending
+or blocked) or dismissed item is not approval or a report of completion. The
 agent should continue only independent work and say what waits on the item.
 
 The extension was called `ponygirls-decisions` (tool `decisions`, command
@@ -43,8 +46,8 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
 - The inbox frame shows `pending N` / `all` tabs and the repository name (the
   directory owning the Git common directory, so worktrees show the main repository).
   Both kinds share one list. A row shows the id, the status (`? pending` for a
-  question, `! pending` for an operator action, `✓ answered`, `✓ done`,
-  `– dismissed`) and the question or the requested action.
+  question, `! pending` for an operator action, `⏸ blocked` for either kind,
+  `✓ answered`, `✓ done`, `– dismissed`) and the question or requested action.
   Items originating in the active session carry a `[this session]` marker in
   both tabs and in detail. They appear first in both tabs, in non-TUI summaries,
   and in ID completions, oldest by creation time first. Items of other sessions
@@ -58,8 +61,9 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
   while the inbox is open, when one of the shown ages changes.
 - The preview below the list and the detail view show the item: for a question its
   text, context, options and recommendation; for an operator action its request,
-  instructions and context. Both ages with UTC timestamps at minute precision, the
-  saved answer or the user's note, and the full originating session ID follow.
+  instructions and context. Both show the current blocker, if any, both ages with
+  UTC timestamps at minute precision, the saved answer or note, activity history,
+  and the full originating session ID.
   Recommended options carry a ★ and the accent colour.
 - An option of a question is chosen where it stands, in the list and in the detail
   view: **1–9** chooses that option (**o** the first), **↑/↓** and the digits move
@@ -71,29 +75,33 @@ pi -e ./nix/pkg/pi-extensions/ponygirls-inbox
   away from it, and it then stays where it was scrolled until the choice moves or
   the preview's room changes. **^S** saves the chosen option as the
   answer, **e** edits its text first, **esc** discards the choice. A choice made on
-  a question that is then changed elsewhere (answered, dismissed or reopened by
-  another session) is dropped with a notice; nothing was typed, so nothing is lost.
-- Free text (an answer, or the note of an operator action) is written in a
+  a question that is then changed elsewhere is dropped with a notice; nothing
+  was typed, so nothing is lost. A staged confirmation is likewise dropped when
+  the item changes elsewhere.
+- Free text (an answer, note, comment, or blocker reason) is written in a
   multiline editor below the item it belongs to; **PgUp/PgDn** scroll the item
   while the editor is open. Nothing is saved by moving the selection or by Enter.
   Press Escape twice in a row to leave modified text. Opening the same editor for
-  the same item at the same revision restores the draft, even after closing the
-  inbox. One draft is kept per item and outcome: an answer; for an operator action
-  a note for done and a reason for a dismissal, side by side. **e** on a chosen
+  the same item restores the draft, even after closing the inbox. Answer and note
+  drafts are restored only at the same revision. Comment and blocker drafts are
+  restored even after a change, retaining the original revision until **^R** adopts
+  the latest. Drafts for each editor are separate. **e** on a chosen
   option starts from that option's text, not from a kept draft (**a** resumes the
-  draft). Drafts are kept in memory for the current Pi session only; saving clears
-  the drafts of that item.
-- Saving the final pending item as answered or done automatically closes the pane.
-  Editing history or dismissing an item keeps it open.
+  draft). Drafts are kept in memory for the current Pi session only. Saving a
+  comment or blocker clears only that draft; resolving an item clears its drafts.
+- Saving the final open item as answered or done automatically closes the pane.
+  Comments, blocking, unblocking, editing history, and dismissing keep it open.
 - **↑/↓** selects; **⏎** expands detail; **PgUp/PgDn** scrolls; **tab** toggles
   pending/all. A question: **a/e** writes or edits an answer, **1–9**/**o** choose
   an option, **d** stages dismissal. An operator action: **x** marks it done and
-  **d** dismisses it, each opening the editor for an optional note. **u** stages
-  reopening of either kind. **^S** (Control+S) saves; **esc** goes back, with two
-  presses only for modified text. A stale edit keeps its draft; **^R** explicitly
-  adopts the latest revision.
-- History retains resolved items. Answers and notes can be revised; reopening
-  withdraws the previous answer or note and makes the item pending again.
+  **d** dismisses it, each opening the editor for an optional note. On any open
+  item, **c** adds a comment and **b** marks it blocked with a required reason (or
+  edits the blocker). **u** stages unblocking, or reopening if the item is resolved.
+  **^S** (Control+S) saves; **esc** goes back, with two presses only for modified
+  text. A stale edit keeps its draft; **^R** explicitly adopts the latest revision.
+- You can resolve a blocked item directly or unblock it to return it to pending.
+  History keeps earlier block reasons and comments. Reopening withdraws the
+  previous answer or note; it does not restore an earlier blocker.
 
 Commands also work without custom terminal UI (for example, through RPC):
 
@@ -103,10 +111,14 @@ Commands also work without custom terminal UI (for example, through RPC):
 /inbox done OA3 Merged; the pipeline on trunk is green.
 /inbox dismiss OA4 Not needed: the export goes to the experiments account.
 /inbox reopen Q12
+/inbox block OA3 Waiting for the reviewer to approve the rollout window.
+/inbox comment Q12 Does Thursday overlap with maintenance?
+/inbox unblock OA3
 ```
 
 The note after `done OAn` or `dismiss OAn` is optional. A dismissed question
-records no text.
+records no text. `block` and `comment` require nonblank text (up to 2,000
+characters). `unblock` takes only the ID.
 
 ### Enable or disable automation
 
@@ -146,14 +158,16 @@ no new project indexes or wake-ups are admitted, and automatic inbox
 messages are omitted from future provider requests (the stored transcript is not
 rewritten). Previously admitted wake-ups cannot be cancelled by this extension;
 already-running requests/actions are not revoked. The manual inbox, shortcut and
-answer/done/dismiss/reopen commands remain available; items are never deleted.
+answer/done/dismiss/reopen and block/comment/unblock commands remain available;
+items are never deleted.
 Re-enabling reconciles outstanding responses once, using the existing receipt rules.
 
 Dismissing a question means “no answer”, not approval; dismissing an operator
 action means it was not performed, and gives no leave to reach its effect another
 way. Done is the user's report: the agent checks the result where it can be
-observed. The model tool can record an explicit chat answer, report or dismissal
-on the user's behalf. It cannot reopen, delete, or rewrite an item.
+observed. The model tool can record an explicit chat answer, report, dismissal,
+comment, or blocker on the user's behalf. It cannot unblock, reopen, or delete an
+item.
 
 ## Agent tool
 
@@ -209,14 +223,14 @@ The requesting session looks for the markers of its own pending actions once a
 second. When a marker is there, the inbox closes the item as done, without a note,
 and the session receives the notice as for any resolution; an idle session wakes.
 The notice says that the inbox closed the item on its marker, that the user
-reported nothing, and that the marker means the action ended, not that it
+has not reported completion, and that the marker means the action ended, not that it
 succeeded. So the one call asks the user and arms the resumption of the session:
 no watcher is needed beside it, and neither the user nor the agent closes the item.
 
-- Only the requesting session closes an item on its marker, and only an item that
-  nobody has resolved or reopened. The user's word comes first: an action the user
-  dismissed stays dismissed when its marker appears, and one the user reopened is
-  the user's to close, also while the marker is still there.
+- Only the requesting session closes an item on its marker, and only before the
+  user blocks, resolves, or reopens it. A plain comment leaves marker automation
+  in effect. Once blocked, the action is the user's to close, even after unblocking:
+  the file can show that the script ended but not that the blocker cleared.
 - While automation is off nothing is closed; enabling it again closes what waited.
 - A request whose marker exists already is refused: a marker is a file that the
   action creates. A replayed call still returns the item it made; its receipt
@@ -247,8 +261,9 @@ no watcher is needed beside it, and neither the user nor the agent closes the it
 Every action takes its own arguments only: `ask` the question, context, options,
 recommended and recommendation; `request` the request, instructions, context and
 marker;
-`list` status, offset and limit; `get` the id; `answer` the id, revision and
-answer; `done` and `dismiss` the id, revision and note. A call with any other
+`list` status, offset and limit; `get` the id and optional offset; `answer` the id,
+revision and answer; `done` and `dismiss` the id, revision and note; `comment`
+and `block` the id, revision and comment. A call with any other
 declared argument (`options` on a request, `answer` on a request, `options` on a
 report) is refused with the actions that argument belongs to, and stores nothing:
 no argument is dropped silently. An `ask` without a question and a `request`
@@ -256,10 +271,13 @@ without a request are told that first. An argument given as `null` counts as lef
 out.
 
 Call `inbox` with `action: "list"` to read summaries of both kinds. `status` may be
-`pending`, `answered`, `done`, `dismissed`, or `all`; `offset` and `limit` paginate
-(10 by default, maximum 50) after applying the same current-session-first order as
-the inbox. `action: "get", id: "Q12"` or `id: "OA3"` retrieves the full item with
-its current answer or note.
+`pending` (includes blocked), `blocked`, `answered`, `done`, `dismissed`, or `all`;
+`offset` and `limit` paginate (10 by default, maximum 50) in current-session-first
+order. `action: "get", id: "Q12"` or `id: "OA3"` retrieves the item with its current
+answer or note, the current `blocker`, and up to five recent `activity` entries
+in chronological order. If `nextActivityOffset` is non-null, pass it as `offset`
+to `get` for the preceding page. If the item's revision changes between pages,
+repeat the read from the latest page.
 
 If the user responds in chat, the agent should read the full item with `get`, then
 record the user's explicit response itself:
@@ -275,6 +293,17 @@ record the user's explicit response itself:
 ```json
 { "action": "dismiss", "id": "Q13", "revision": 1 }
 ```
+
+```json
+{ "action": "block", "id": "Q12", "revision": 1, "comment": "Awaiting an estimate from the storage team." }
+```
+
+```json
+{ "action": "comment", "id": "OA3", "revision": 1, "comment": "Could the rollout wait until Thursday?" }
+```
+
+`comment` and `block` record the user's discussion text or explicit blocker
+reason on an open item; neither conveys approval or completion.
 
 Every mutation requires the current `revision` returned by `list`/`get`. `answer`
 applies to questions and requires nonempty answer text (at most 16,000 characters).
@@ -305,8 +334,10 @@ arguments are plain text, without IDs/status/origin prefixes. Stored text is nev
 silently stripped.
 
 An open requesting session receives a visible message automatically when the user
-resolves or reopens its item: for a question the exact question and answer, for an
-operator action the request, the outcome and the user's note. A report of done
+updates its item. A discussion update includes the open state, the current blocker
+if any, and up to five recent activity entries. A resolution includes the question
+and answer or the action, its outcome, and the user's note, distinct from any
+recent discussion. A report of done
 tells the agent to check the result where it can be observed; a dismissal tells it
 that the action was not performed and that this is not leave to reach its effect
 another way. A busy session receives it at the next
@@ -326,8 +357,9 @@ compaction and tree navigation do not reset receipts. New/forked session IDs hav
 independent index receipts. A receipt records durable session content, not proof
 that a model understood it.
 
-Successful persisted full JSON results from `get`/`answer`/`done`/`dismiss` also count as
-full delivery. List summaries and details-only `ask`/`request` results do not. The latter
+Successful persisted JSON results from `get` (latest page), `answer`, `done`,
+`dismiss`, `block`, or `comment` also count as full delivery of the revision.
+Older activity pages, list summaries, and details-only `ask`/`request` results do not. The latter
 matters for an idempotent replay whose stored record may already be resolved.
 Nested tool execution without its own persisted result cannot supply a receipt.
 Full origin notifications are admitted in batches of at most five; omitted
@@ -344,6 +376,7 @@ The first automatic index is ID/status only, with no titles, answers or notes:
 Inbox — same project, index only
 Unanswered questions in current session: Q8
 Pending operator actions in current session: OA3
+Blocked in current session: Q7
 Unanswered questions in other sessions: Q1, Q3 (+6 more)
 Pending operator actions in other sessions: OA2
 Answered in other sessions: Q2, Q4 (+12 more)
@@ -356,8 +389,8 @@ Current-session items come first in the initial index and subsequent changes,
 oldest by creation time first. For other sessions, pending items are
 oldest-first and resolutions use latest modification rather than the number.
 Subsequent insertions contain only uncommunicated revisions, at most five per
-message. Answer and note edits, reports, dismissals and reopenings are
-explicit; reopening withdraws the previous answer or report. Omitted records are never
+message. Comments, blocker changes, answer and note edits, reports, dismissals,
+and reopenings are explicit; reopening withdraws the previous answer or report. Omitted records are never
 marked delivered, so later runs can drain overflow. Unchanged state adds no new
 message—not even “No changes.” The live badge continues updating independently.
 An index receipt is not a receipt of the full item; use `get` for current scoped details.
@@ -393,9 +426,9 @@ session branches: forks and `/new` do not roll back the project's inbox. The sav
 resolved or reopened it. Resuming that session restores its `[this session]`
 markers; a new or forked session does not inherit them.
 
-Creation timestamps are retained permanently. Every successful save (answer,
-report, edit, dismissal, reopening, or same-value save) updates the modification
-timestamp; reads, duplicate posts and rejected stale writes do not.
+Creation timestamps are retained permanently. Every successful save updates the
+modification timestamp and revision, including comments and blocker changes.
+Reads, duplicate posts, and rejected stale writes change neither.
 
 Questions live in the tables of the first schema (`projects`, `decisions`). What
 came later is added to that schema in place, without a new schema version: a
@@ -407,7 +440,10 @@ they are restarted, and a question they ask recommends nothing. A session that
 runs the code from before the markers requests and resolves actions as before; an
 action it requests has no marker, and it closes none on a marker. Tests run the
 earlier store beside the current one on one file, and the current one on a file
-from before the markers.
+from before the markers. Discussion adds an activity column to each item table.
+Earlier extensions still read and resolve items, but a blocked item appears
+pending to them; reload those Pi sessions to see blocker reasons, comments, and
+corresponding notices.
 
 Concurrent writes allocate IDs atomically. Changes compare the item's
 revision, so a stale editor cannot silently overwrite someone else's response.
@@ -435,7 +471,7 @@ frame before). A list of both kinds is read inside one read transaction, so it i
 a state that existed.
 
 The database and its immediate directory are private to the Unix user. Questions,
-requests, context, answers and notes remain plaintext local data and appear in
+requests, context, answers, notes and discussion remain plaintext local data and appear in
 relevant session transcripts. Do not put credentials in them. Back up the database with
 SQLite's backup facility, or close Pi sessions before copying it (including any
 SQLite journal/WAL sidecars).

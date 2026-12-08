@@ -5,19 +5,23 @@ import {
   type Component, type DefaultTextStyle, type Focusable, type MarkdownTheme, type TUI,
 } from "@earendil-works/pi-tui";
 import { HINT, KEY, MARKER_WIDTH, PanelLayout, type PanelParts, ctrlKey, fit as fitCell, frameRule, frameTitle, keyHints, listRow, type KeyHint, type UiFg } from "@ponygirls/pi-ui";
-import type { InboxItem, ItemStatus, Resolution } from "./store.ts";
+import { blockerOf, isOpen, type DiscussionUpdate, type InboxItem, type ItemStatus, type Resolution } from "./store.ts";
 import { relativeTime } from "./time.ts";
 
 /** What the user means to do with an item. */
-type Intent = "answer" | "done" | "dismiss" | "reopen";
+type Intent = "answer" | "done" | "dismiss" | "reopen" | DiscussionUpdate["kind"];
+type EditorIntent = Exclude<Intent, "unblock" | "reopen">;
 /**
- * Text typed and left unsaved, kept across closing the pane: one draft per item and outcome (see `draftKey`),
- * valid for the revision it was written at.
+ * Text typed and left unsaved, with its original CAS base even when the item changes while the editor is closed.
  */
-export type RetainedDrafts = Map<string, { revision: number; text: string }>;
-/** The outcomes that take text. */
-const TEXT_INTENTS: readonly Intent[] = ["answer", "done", "dismiss"];
+export type RetainedDrafts = Map<string, { base: InboxItem; text: string }>;
+const DRAFT_KEYS: Readonly<Record<EditorIntent, string>> = { answer: "a/e", done: "x", dismiss: "d", comment: "c", block: "b" };
+const SAVE_MESSAGE: Readonly<Record<Intent, string>> = {
+  answer: "Answer saved.", done: "Marked done.", dismiss: "Dismissed.", reopen: "Reopened.",
+  comment: "Comment saved.", block: "Marked blocked.", unblock: "Unblocked.",
+};
 const draftKey = (id: string, intent: Intent): string => `${id} ${intent}`;
+const isDiscussionEditor = (intent: Intent): boolean => intent === "comment" || intent === "block";
 /** The ages of these instants as a frame at `now` writes them: it differs exactly when one of them reads differently. */
 const ageTexts = (instants: readonly string[], now: number): string => instants.map((instant) => relativeTime(instant, now)).join("\n");
 
@@ -31,6 +35,7 @@ export interface InboxPaneCallbacks {
   load(): readonly InboxItem[];
   /** Must throw on a stale revision or failed save; the pane retains the draft. */
   resolve(item: InboxItem, resolution: Resolution): void;
+  discuss(item: InboxItem, update: DiscussionUpdate): void;
   close(): void;
   requestRender(): void;
 }
@@ -71,6 +76,7 @@ const STATUS_STYLE: Readonly<Record<Exclude<ItemStatus, "pending">, { glyph: str
   answered: { glyph: "✓", color: "success" },
   done: { glyph: "✓", color: "success" },
   dismissed: { glyph: "–", color: "muted" },
+  blocked: { glyph: "⏸", color: "warning" },
 };
 const statusLabel = (item: InboxItem) => `${item.status === "pending" ? PENDING_GLYPH[item.kind] : STATUS_STYLE[item.status].glyph} ${item.status}`;
 const statusColor = (item: InboxItem): UiFg => (item.status === "pending" ? "warning" : STATUS_STYLE[item.status].color);
@@ -105,15 +111,25 @@ const CHOICE_HINTS: readonly KeyHint[] = [
   { key: "↑↓/1–9", action: "choose" }, { key: SAVE_KEY, action: "save" }, { key: "e", action: "edit" }, { key: KEY.esc, action: "discard" },
 ];
 
-const QUESTION_HINTS: readonly KeyHint[] = [
-  { key: "1–9", action: "choose an option" }, { key: "a/e", action: "write an answer" }, { key: "d", action: "dismiss" }, { key: "u", action: "reopen" },
-];
-const ACTION_HINTS: readonly KeyHint[] = [{ key: "x", action: "done" }, { key: "d", action: "dismiss" }, { key: "u", action: "reopen" }];
+function itemHints(item: InboxItem): KeyHint[] {
+  const hints = item.kind === "question"
+    ? [{ key: "1–9", action: "choose an option" }, { key: "a/e", action: "write an answer" }]
+    : [{ key: "x", action: "done" }];
+  hints.push({ key: "d", action: "dismiss" });
+  if (!isOpen(item.status)) hints.push({ key: "u", action: "reopen" });
+  else {
+    hints.push({ key: "c", action: "comment" }, { key: "b", action: item.status === "blocked" ? "edit blocker" : "mark blocked" });
+    if (item.status === "blocked") hints.push({ key: "u", action: "unblock" });
+  }
+  return hints;
+}
 
-const EDITOR_PROMPT: Readonly<Record<Exclude<Intent, "reopen">, string>> = {
+const EDITOR_PROMPT: Readonly<Record<EditorIntent, string>> = {
   answer: "Answer",
   done: "Mark done: note for the requesting session (optional)",
   dismiss: "Dismiss as not done: reason for the requesting session (optional)",
+  comment: "Add comment: leaves the item open",
+  block: "Mark blocked: reason required",
 };
 
 /** A part of an item's detail: a label over a Markdown body, or a question's options with their marks. */
@@ -192,7 +208,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     this.refresh();
     const initial = this.items.find((d) => d.id === initialId);
     if (initial) {
-      this.all = initial.status !== "pending";
+      this.all = !isOpen(initial.status);
       this.selectedId = initial.id;
       this.detail = true;
     } else if (initialId) this.notice = "The requested item was not found.";
@@ -209,7 +225,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
   /** The list, the detail's window and a chosen option's place depend on the height: draw them for the new one. */
   protected override viewportChanged(): void { this.redraw(); }
 
-  /** Also called on every render and key event; does not replace an active draft. */
+  /** Also called on every render and key event; keeps typed drafts but drops stale choices and confirmations. */
   refresh(): void {
     try {
       const items = this.callbacks.load();
@@ -218,12 +234,11 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       if (items === this.items) return;
       const index = Math.max(0, this.visible().findIndex((d) => d.id === this.selectedId));
       this.items = items;
-      if (this.draft?.mode === "choice" && this.changed()) {
-        // The list is on the screen with the choice, and it follows the stored items: a choice made on what the
-        // question was is not carried to another row. Nothing was typed, so nothing is lost with it.
+      if (this.draft && this.draft.mode !== "editor" && this.changed()) {
         const id = oneLine(this.draft.base.id);
+        const staged = this.draft.mode === "choice" ? "choice" : "confirmation";
         this.resetDraft();
-        this.notice = `${id} changed elsewhere; the choice was dropped.`;
+        this.notice = `${id} changed elsewhere; the ${staged} was dropped.`;
       }
       this.keepSelection(index);
     } catch (error) { this.loadError = `Cannot load the inbox: ${String(error)}`; }
@@ -250,7 +265,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
 
   private listed(): { list: readonly InboxItem[]; pending: number; idWidth: number } {
     if (this.listing === null || this.listing.items !== this.items || this.listing.all !== this.all) {
-      const pending = this.items.filter((d) => d.status === "pending");
+      const pending = this.items.filter((d) => isOpen(d.status));
       const list = this.all ? this.items : pending;
       let idWidth = 0;
       for (const item of list) idWidth = Math.max(idWidth, visibleWidth(oneLine(item.id)));
@@ -267,6 +282,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
 
   /** The text an editor for this intent starts from: what is stored for the state the intent leads to. */
   private stored(item: InboxItem, intent: Intent): string {
+    if (intent === "block") return blockerOf(item) ?? "";
     if (item.kind === "question") return intent === "answer" ? item.answer ?? "" : "";
     return (intent === "done" && item.status === "done") || (intent === "dismiss" && item.status === "dismissed") ? item.note ?? "" : "";
   }
@@ -286,8 +302,12 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       this.draft.text = this.stored(item, intent);
       // A draft for another outcome of the same item is kept beside this one, not used here.
       const key = draftKey(item.id, intent), retained = this.callbacks.retainedDrafts.get(key);
-      if (retained !== undefined && retained.revision !== item.revision) this.callbacks.retainedDrafts.delete(key);
-      else if (retained !== undefined) this.draft.text = retained.text;
+      if (retained !== undefined) {
+        if (retained.base.revision === item.revision || isDiscussionEditor(intent)) {
+          this.draft.base = retained.base;
+          this.draft.text = retained.text;
+        } else this.callbacks.retainedDrafts.delete(key);
+      }
       this.edit();
     }
   }
@@ -331,10 +351,10 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
 
   retainDraft(): boolean {
     if (this.draft?.mode !== "editor") return false;
-    const { id, revision } = this.draft.base;
-    const key = draftKey(id, this.draft.intent);
+    const { base, intent } = this.draft;
+    const key = draftKey(base.id, intent);
     const text = this.dirtyText();
-    if (text !== undefined) this.callbacks.retainedDrafts.set(key, { revision, text });
+    if (text !== undefined) this.callbacks.retainedDrafts.set(key, { base, text });
     // An editor opened on an option and left as it was says nothing about the free text kept before it.
     else if (this.draft.optionSeed === undefined) this.callbacks.retainedDrafts.delete(key);
     return text !== undefined;
@@ -350,32 +370,45 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     this.scroll = 0;
   }
 
-  private resolution(draft: Draft): Resolution {
-    const note = draft.text === null || draft.text.trim() === "" ? null : draft.text.trim();
-    if (draft.intent === "answer") return { status: "answered", answer: draft.text ?? "" };
-    if (draft.intent === "done") return { status: "done", note };
-    if (draft.intent === "dismiss") return { status: "dismissed", note: draft.base.kind === "action" ? note : null };
-    return { status: "pending" };
+  private persist(draft: Draft): void {
+    const { base, intent, text } = draft;
+    const words = text ?? "";
+    if (intent === "comment" || intent === "block") this.callbacks.discuss(base, { kind: intent, comment: words });
+    else if (intent === "unblock") this.callbacks.discuss(base, { kind: intent });
+    else if (intent === "answer") this.callbacks.resolve(base, { status: "answered", answer: words });
+    else if (intent === "done") this.callbacks.resolve(base, { status: "done", note: words.trim() || null });
+    else if (intent === "dismiss") this.callbacks.resolve(base, { status: "dismissed", note: base.kind === "action" ? words.trim() || null : null });
+    else this.callbacks.resolve(base, { status: "pending" });
   }
 
   private save(): void {
     const draft = this.draft;
     if (!draft) return;
     if (draft.mode === "editor") draft.text = this.editorText();
-    if (draft.intent === "answer" && !draft.text?.trim()) { this.notice = "An answer cannot be empty."; return; }
+    if (!draft.text?.trim()) {
+      if (draft.intent === "answer") { this.notice = "An answer cannot be empty."; return; }
+      if (draft.intent === "comment") { this.notice = "A comment cannot be empty."; return; }
+      if (draft.intent === "block") { this.notice = "A blocker needs a reason."; return; }
+    }
     if (this.loadError) { this.notice = "Cannot save while loading the inbox fails; your draft is retained."; return; }
     try {
       // The owner's poll may run inside the save; the pane settles its own state below.
       this.saving = true;
-      try { this.callbacks.resolve(draft.base, this.resolution(draft)); } finally { this.saving = false; }
-      for (const intent of TEXT_INTENTS) this.callbacks.retainedDrafts.delete(draftKey(draft.base.id, intent));
-      this.detail = false;
+      try { this.persist(draft); } finally { this.saving = false; }
+      if (isDiscussionEditor(draft.intent) || draft.intent === "unblock") {
+        this.callbacks.retainedDrafts.delete(draftKey(draft.base.id, draft.intent));
+      } else {
+        if (draft.intent !== "reopen") {
+          for (const intent of Object.keys(DRAFT_KEYS)) this.callbacks.retainedDrafts.delete(draftKey(draft.base.id, intent as EditorIntent));
+        }
+        this.detail = false;
+      }
       this.resetDraft();
-      this.notice = draft.intent === "reopen" ? "Reopened." : draft.intent === "dismiss" ? "Dismissed." : draft.intent === "done" ? "Marked done." : "Answer saved.";
+      this.notice = SAVE_MESSAGE[draft.intent];
       this.refresh();
       const settled = draft.intent === "answer" || draft.intent === "done";
-      if (draft.base.status === "pending" && settled && !this.loadError
-        && !this.items.some((item) => item.status === "pending")) this.callbacks.close();
+      if (isOpen(draft.base.status) && settled && !this.loadError
+        && !this.items.some((item) => isOpen(item.status))) this.callbacks.close();
     } catch (error) { this.notice = `Save failed; draft retained: ${String(error)}`; }
   }
 
@@ -405,12 +438,12 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
   }
 
   handleInput(data: string): void {
-    const items = this.items, loadError = this.loadError, choosing = this.draft?.mode === "choice";
+    const items = this.items, loadError = this.loadError, staged = this.draft !== null && this.draft.mode !== "editor";
     this.refresh();
     // A key bound to nothing where the pane stands leaves the frame as it is, unless this refresh found a change.
     const unbound = (): void => { if (this.items !== items || this.loadError !== loadError) this.redraw(); };
-    // The key was pressed for a choice that this refresh dropped: it is not given to whatever is selected now.
-    if (choosing && this.draft === null) { this.redraw(); return; }
+    // A key pressed for a stale choice or confirmation is not given to whatever is selected now.
+    if (staged && this.draft === null) { this.redraw(); return; }
     // Paste bytes are text, not pane shortcuts, even across input packets.
     if (this.draft?.mode === "editor" && (this.pasteBuffer !== null || data.includes("\x1b[200~"))) {
       this.exitArmed = false;
@@ -429,8 +462,11 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       }
       this.exitArmed = false;
       if (cancel) {
-        const key = this.draft.intent === "answer" ? "a/e" : this.draft.intent === "done" ? "x" : "d";
-        this.notice = this.draft.mode !== "editor" ? "Draft discarded." : this.retainDraft() ? `Draft kept. Press ${key} to resume.` : "";
+        const key = DRAFT_KEYS[this.draft.intent as EditorIntent];
+        const latest = this.latest();
+        const discussionClosed = isDiscussionEditor(this.draft.intent) && latest !== undefined && !isOpen(latest.status);
+        this.notice = this.draft.mode !== "editor" ? "Draft discarded." : !this.retainDraft() ? ""
+          : discussionClosed ? "Draft kept until the item is open again." : `Draft kept. Press ${key} to resume.`;
         // A choice was made where the options stand: discarding it leaves the view where it is.
         const scroll = this.draft.mode === "choice" ? this.scroll : 0;
         this.resetDraft();
@@ -474,7 +510,8 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     // A question is dismissed once; an action's note can be written again, as an answer can be edited.
     else if (item?.kind === "action" && data === "d") this.start("editor", "dismiss", 0);
     else if (item && data === "d" && item.status !== "dismissed") this.start("confirm", "dismiss", 0);
-    else if (item && data === "u" && item.status !== "pending") this.start("confirm", "reopen", 0);
+    else if (item && isOpen(item.status) && (data === "c" || data === "b")) this.start("editor", data === "c" ? "comment" : "block", 0);
+    else if (item && data === "u" && item.status !== "pending") this.start("confirm", item.status === "blocked" ? "unblock" : "reopen", 0);
     else {
       const previous = up || data === "k", next = down || data === "j";
       if (pgUp || pgDown) this.scrollBy((pgUp ? -1 : 1) * this.detailRows);
@@ -534,14 +571,21 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
   /** What the item says, then when it was created and changed, then what the user said to it, then where it came from. */
   private detailBlocks(item: InboxItem, chosen: number | null, now: number): Block[] {
     const origin: Block = { label: "Originating session", body: item.sessionId };
+    const blocker = blockerOf(item);
+    const currentBlocker: Block[] = blocker === null ? [] : [{ label: "Blocker", body: blocker }];
+    const activeBlock = blocker === null ? -1 : item.activity.findLastIndex((entry) => entry.kind === "block");
+    const activity: Block[] = item.activity.flatMap((entry, index) => index === activeBlock ? []
+      : entry.kind === "unblock" ? [{ label: "Unblocked", body: "Blocker cleared." }]
+      : [{ label: entry.kind === "comment" ? "Comment" : "Marked blocked", body: entry.comment }]);
     if (item.kind === "action") {
       return [
         { label: "Action", body: item.request },
         ...(item.instructions ? [{ label: "Instructions", body: item.instructions }] : []),
         ...(item.context ? [{ label: "Context", body: item.context }] : []),
+        ...currentBlocker,
         ...this.times(item, now),
         ...(item.note !== null ? [{ label: "User's note", body: item.note }] : []),
-        origin,
+        ...activity, origin,
       ];
     }
     return [
@@ -549,9 +593,10 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
       ...(item.context ? [{ label: "Context", body: item.context }] : []),
       ...(item.options.length ? [{ label: "Options", options: item.options, recommended: item.recommended, chosen }] : []),
       ...(item.recommendation ? [{ label: "Recommendation", body: item.recommendation }] : []),
+      ...currentBlocker,
       ...this.times(item, now),
       ...(item.answer !== null ? [{ label: "Saved answer", body: item.answer }] : []),
-      origin,
+      ...activity, origin,
     ];
   }
 
@@ -621,7 +666,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
     const hints: (readonly KeyHint[])[] = draft?.mode === "editor" ? [editorHints(draft.base), REBASE_HINTS]
       : draft?.mode === "choice" ? [CHOICE_HINTS]
       : draft ? [[{ key: SAVE_KEY, action: `confirm ${draft.intent}` }, { key: KEY.esc, action: "cancel" }]]
-      : [this.detail ? DETAIL_HINTS : LIST_HINTS, d === undefined ? [] : d.kind === "question" ? QUESTION_HINTS : ACTION_HINTS];
+      : [this.detail ? DETAIL_HINTS : LIST_HINTS, d === undefined ? [] : itemHints(d)];
     const foot = [
       ...warning ? wrapTextWithAnsi(this.theme.fg("warning", oneLine(warning)), w).slice(0, MAX_WARNING_LINES) : [],
       ...hints.flatMap((group) => (group.length > 0 ? keyHints(this.theme, w, group).lines : [])).slice(0, MAX_HINT_LINES),
@@ -677,7 +722,7 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
         out.push([dim(oneLine(d.id)), this.statusCell(d, visibleWidth(statusLabel(d))), this.sessionLabel(d)].filter(Boolean).join(COLUMN_GAP));
         rows--;
       }
-      if (draft?.mode === "editor" && draft.intent !== "reopen") {
+      if (draft?.mode === "editor" && draft.intent !== "reopen" && draft.intent !== "unblock") {
         const lines = this.editor!.render(w);
         // The item the text is written for stays above the editor and scrolls there; the editor has up to half
         // the rows, and all of them when none is left for the item. The builtin editor has a five-line minimum:
@@ -694,11 +739,12 @@ export class InboxPane extends PanelLayout implements Component, Focusable {
         out.push(...lines.slice(start, start + editorRows));
       } else if (draft?.mode === "confirm") {
         const subject = d.kind === "question" ? "question" : "operator action";
-        const consequence = draft.intent === "reopen"
-          ? (d.kind === "question" ? "It becomes pending again and its answer is withdrawn." : "It becomes pending again and its note is withdrawn.")
+        const consequence = draft.intent === "unblock" ? "It returns to pending. This does not resolve it."
+          : draft.intent === "reopen" ? (d.kind === "question" ? "It becomes pending again and its answer is withdrawn." : "It becomes pending again and its note is withdrawn.")
           : "This changes its status; it does not answer the question.";
+        const verb = draft.intent === "unblock" ? "Unblock" : draft.intent === "reopen" ? "Reopen" : "Dismiss";
         out.push(...this.viewport(this.blocks([{
-          label: `${draft.intent === "reopen" ? "Reopen" : "Dismiss"} this ${subject}?`,
+          label: `${verb} this ${subject}?`,
           body: `${titleOf(d)}\n\n${consequence}`,
         }], w).lines, rows));
       } else {

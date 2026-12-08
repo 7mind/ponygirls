@@ -2,10 +2,18 @@ import { constants, closeSync, fchmodSync, fstatSync, lstatSync, mkdirSync, open
 import { dirname, resolve } from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 
-export type QuestionStatus = "pending" | "answered" | "dismissed";
-export type ActionStatus = "pending" | "done" | "dismissed";
+type OpenStatus = "pending" | "blocked";
+export type QuestionStatus = OpenStatus | "answered" | "dismissed";
+export type ActionStatus = OpenStatus | "done" | "dismissed";
 export type ItemStatus = QuestionStatus | ActionStatus;
 export type ItemKind = "question" | "action";
+
+export const isOpen = (status: ItemStatus): status is OpenStatus => status === "pending" || status === "blocked";
+
+export type DiscussionUpdate =
+	| { kind: "comment" | "block"; comment: string }
+	| { kind: "unblock" };
+export type ItemActivity = DiscussionUpdate & { revision: number; at: string };
 
 interface ItemBase {
 	/** `Q<number>` for a question, `OA<number>` for an operator action; each kind has its own sequence per project. */
@@ -16,6 +24,7 @@ interface ItemBase {
 	revision: number;
 	createdAt: string;
 	updatedAt: string;
+	activity: readonly ItemActivity[];
 	sessionId: string;
 	toolCallId: string;
 }
@@ -40,7 +49,7 @@ export interface OperatorAction extends ItemBase {
 	/** Absolute path of a file that the action creates when it ends; null when it leaves none. */
 	marker: string | null;
 	status: ActionStatus;
-	/** The user's note on the outcome; null while pending and when none was written. */
+	/** The user's note on the outcome; null while open and when none was written. */
 	note: string | null;
 	/** The action stands as closed by `closeOnMarker`: its marker appeared and nobody has reported on it since. */
 	closedOnMarker: boolean;
@@ -87,9 +96,11 @@ export interface InboxStore {
 	request(project: string, input: RequestInput): OperatorAction;
 	/** Every successful compare-and-swap increments revision, including a same-value edit. */
 	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem;
+	/** Records a nonterminal change with the same compare-and-swap used for resolutions. */
+	discuss(project: string, id: string, revision: number, update: DiscussionUpdate): InboxItem;
 	/**
-	 * Closes an operator action as done because its marker appeared. Only an action that has a marker and that
-	 * nobody has resolved or reopened is closed so: any other is a conflict, and the item stays as it is.
+	 * Closes an operator action as done because its marker appeared. A comment leaves the marker armed;
+	 * blocking or resolving the action hands completion back to the user.
 	 */
 	closeOnMarker(project: string, id: string): OperatorAction;
 	/**
@@ -110,6 +121,7 @@ export const INBOX_LIMITS = Object.freeze({
 	recommendation: 4_000,
 	answer: 16_000,
 	note: 16_000,
+	comment: 2_000,
 	marker: 4_096,
 	project: 16_384,
 	sessionId: 4_096,
@@ -239,7 +251,8 @@ function resolved(kind: ItemKind, resolution: Resolution): { status: ItemStatus;
 }
 
 function copy<T extends InboxItem>(item: T): T {
-	return item.kind === "question" ? { ...item, options: [...item.options], recommended: [...item.recommended] } : { ...item };
+	const activity = item.activity.map((entry) => ({ ...entry }));
+	return item.kind === "question" ? { ...item, activity, options: [...item.options], recommended: [...item.recommended] } : { ...item, activity };
 }
 
 function notFound(id: string): never {
@@ -252,23 +265,60 @@ function checkRevision(item: InboxItem, revision: number): void {
 	}
 }
 
-/** The revision of an item that nobody has resolved or reopened, and the one its closing on the marker gives it. */
 const FIRST_REVISION = 1;
 const MARKER_REVISION = FIRST_REVISION + 1;
+
+/** A plain comment advances the public CAS revision, not the lifecycle revision shared with old sessions. */
+function commentCount(activity: readonly ItemActivity[]): number {
+	return activity.reduce((count, entry) => count + (entry.kind === "comment" ? 1 : 0), 0);
+}
+
+function lifecycleRevision(item: InboxItem): number {
+	return item.revision - commentCount(item.activity);
+}
+
+export function currentActivity(item: InboxItem): ItemActivity | undefined {
+	const latest = item.activity.at(-1);
+	return latest?.revision === item.revision ? latest : undefined;
+}
+
+/** A gap before a blocker means a resolution (possibly from an old session) has superseded it. */
+export function blockerOf(item: Pick<InboxItem, "activity" | "revision">): string | null {
+	let revision = item.revision;
+	for (let i = item.activity.length - 1; i >= 0; i--) {
+		const entry = item.activity[i]!;
+		if (entry.revision !== revision-- || entry.kind === "unblock") break;
+		if (entry.kind === "block") return entry.comment;
+	}
+	return null;
+}
+
+function withDiscussion(item: InboxItem, update: DiscussionUpdate): InboxItem {
+	if (!update || (update.kind !== "comment" && update.kind !== "block" && update.kind !== "unblock")) {
+		throw new InboxStoreError("validation", "A discussion update must be a comment, block or unblock");
+	}
+	if (!isOpen(item.status)) throw new InboxStoreError("validation", `${item.id} is not open`);
+	if (update.kind === "unblock") {
+		if (item.status !== "blocked") throw new InboxStoreError("validation", `${item.id} is not blocked`);
+	} else text(update.comment, "comment", INBOX_LIMITS.comment, true);
+	const status = update.kind === "block" ? "blocked" : update.kind === "unblock" ? "pending" : item.status;
+	const revision = item.revision + 1, updatedAt = new Date().toISOString();
+	const entry: ItemActivity = update.kind === "unblock" ? { kind: update.kind, revision, at: updatedAt }
+		: { kind: update.kind, comment: update.comment, revision, at: updatedAt };
+	return { ...item, status, revision, updatedAt, activity: [...item.activity, entry] };
+}
 
 /** An operator action with a marker; one that `awaitsMarker` is still to be closed on it. */
 export type MarkedAction = OperatorAction & { marker: string };
 
-/** Whether an item is an operator action that its marker may close: one that nobody has resolved or reopened. */
 export function awaitsMarker(item: InboxItem): item is MarkedAction {
-	return item.kind === "action" && item.marker !== null && item.status === "pending" && item.revision === FIRST_REVISION;
+	return item.kind === "action" && item.marker !== null && item.status === "pending" && lifecycleRevision(item) === FIRST_REVISION;
 }
 
-/** What `closeOnMarker` makes of an item, or the error that says why this item is not closed so. */
 function markerClosure(item: InboxItem, updatedAt: string): OperatorAction {
 	if (item.kind !== "action" || item.marker === null) throw new InboxStoreError("validation", `${item.id} has no marker to close it on`);
-	checkRevision(item, FIRST_REVISION);
-	return { ...item, status: "done", note: null, closedOnMarker: true, revision: MARKER_REVISION, updatedAt };
+	if (!awaitsMarker(item)) throw new InboxStoreError("conflict", `${item.id} no longer awaits its completion marker`);
+	return { ...item, status: "done", note: null, closedOnMarker: true, revision: item.revision + 1, updatedAt };
 }
 
 /**
@@ -286,6 +336,7 @@ function interleave(questions: readonly Question[], actions: readonly OperatorAc
 }
 
 function withState<T extends InboxItem>(item: T, state: { status: ItemStatus; text: string | null }, revision: number, updatedAt: string): T {
+	if (item.status === "blocked" && state.status === "pending") throw new InboxStoreError("validation", `${item.id} is open but blocked; use unblock ${item.id}`);
 	return item.kind === "question"
 		? { ...item, status: state.status as QuestionStatus, answer: state.text, revision, updatedAt }
 		: { ...item, status: state.status as ActionStatus, note: state.text, closedOnMarker: false, revision, updatedAt };
@@ -334,7 +385,7 @@ export class MemoryInboxStore implements InboxStore {
 		const now = new Date().toISOString();
 		const question: Question = {
 			...input, options: [...input.options], recommended: [...input.recommended], kind: "question", id: itemId("question", questions.length + 1),
-			project, number: questions.length + 1, status: "pending", answer: null, revision: 1, createdAt: now, updatedAt: now,
+			project, number: questions.length + 1, status: "pending", answer: null, revision: 1, createdAt: now, updatedAt: now, activity: [],
 		};
 		questions.push(question);
 		this.changes++;
@@ -350,7 +401,7 @@ export class MemoryInboxStore implements InboxStore {
 		const now = new Date().toISOString();
 		const action: OperatorAction = {
 			...input, kind: "action", id: itemId("action", actions.length + 1), project, number: actions.length + 1,
-			status: "pending", note: null, closedOnMarker: false, revision: 1, createdAt: now, updatedAt: now,
+			status: "pending", note: null, closedOnMarker: false, revision: 1, createdAt: now, updatedAt: now, activity: [],
 		};
 		actions.push(action);
 		this.changes++;
@@ -358,14 +409,20 @@ export class MemoryInboxStore implements InboxStore {
 	}
 
 	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem {
+		return this.change(project, id, revision, (item) => withState(item, resolved(item.kind, resolution), revision + 1, new Date().toISOString()));
+	}
+
+	discuss(project: string, id: string, revision: number, update: DiscussionUpdate): InboxItem {
+		return this.change(project, id, revision, (item) => withDiscussion(item, update));
+	}
+
+	private change(project: string, id: string, revision: number, apply: (item: InboxItem) => InboxItem): InboxItem {
 		this.ensureOpen();
 		validateRevision(revision);
-		const { kind, number } = parseItemId(id);
-		const state = resolved(kind, resolution);
 		const item = this.get(project, id);
 		checkRevision(item, revision);
-		const updated = withState(item, state, revision + 1, new Date().toISOString());
-		(this.items(project)[kind] as InboxItem[])[number - 1] = updated;
+		const updated = apply(item);
+		(this.items(project)[item.kind] as InboxItem[])[item.number - 1] = updated;
 		this.changes++;
 		return copy(updated);
 	}
@@ -394,18 +451,47 @@ const ACTION_COLUMNS = "project, number, request, instructions, context, status,
 
 type Row = Record<string, unknown>;
 
+function readActivity(value: unknown): ItemActivity[] {
+	const parsed: unknown = JSON.parse(value as string);
+	if (!Array.isArray(parsed)) throw new Error("Invalid activity");
+	let previous = FIRST_REVISION;
+	const activity: ItemActivity[] = [];
+	for (const entry of parsed) {
+		if (typeof entry !== "object" || entry === null || !Number.isSafeInteger(entry.revision) || entry.revision <= previous ||
+			typeof entry.at !== "string" || !Number.isFinite(Date.parse(entry.at))) throw new Error("Invalid activity entry");
+		const { kind, revision, at } = entry;
+		if (kind === "unblock") activity.push({ kind, revision, at });
+		else {
+			if (kind !== "comment" && kind !== "block") throw new Error("Invalid activity kind");
+			text(entry.comment, "comment", INBOX_LIMITS.comment, true);
+			activity.push({ kind, revision, at, comment: entry.comment });
+		}
+		previous = revision;
+	}
+	return activity;
+}
+
 function rowBase(row: Row, kind: ItemKind): ItemBase {
 	const number = row.number as number;
 	parseItemId(itemId(kind, number));
-	if (!Number.isSafeInteger(row.revision) || (row.revision as number) < 1) throw new Error("Invalid revision");
+	if (!Number.isSafeInteger(row.revision) || (row.revision as number) < FIRST_REVISION) throw new Error("Invalid revision");
+	const activity = readActivity(row.activity);
+	const revision = (row.revision as number) + commentCount(activity);
+	if (!Number.isSafeInteger(revision) || (activity.length > 0 && activity.at(-1)!.revision > revision)) throw new Error("Invalid activity revision");
 	if (typeof row.created_at !== "string" || typeof row.updated_at !== "string" ||
 		!Number.isFinite(Date.parse(row.created_at)) || !Number.isFinite(Date.parse(row.updated_at))) {
 		throw new Error("Invalid timestamps");
 	}
 	return {
-		id: itemId(kind, number), project: row.project as string, number, context: row.context as string, revision: row.revision as number,
+		id: itemId(kind, number), project: row.project as string, number, context: row.context as string, revision, activity,
 		createdAt: row.created_at, updatedAt: row.updated_at, sessionId: row.session_id as string, toolCallId: row.tool_call_id as string,
 	};
+}
+
+function projectedStatus<S extends ItemStatus>(status: S, item: ItemBase): S | "blocked" {
+	if (blockerOf(item) === null) return status;
+	if (status !== "pending") throw new Error("A resolved item has an active blocker");
+	return "blocked";
 }
 
 function questionFromRow(row: Row): Question {
@@ -421,7 +507,8 @@ function questionFromRow(row: Row): Question {
 		};
 		validateAsk(row.project as string, input);
 		validateQuestionState(row.status, row.answer);
-		return { ...input, ...rowBase(row, "question"), kind: "question", status: row.status as QuestionStatus, answer: row.answer as string | null };
+		const item = rowBase(row, "question");
+		return { ...input, ...item, kind: "question", status: projectedStatus(row.status as QuestionStatus, item), answer: row.answer as string | null };
 	} catch (cause) {
 		throw new InboxStoreError("schema", "Invalid question record; database was not reset", { cause });
 	}
@@ -439,11 +526,12 @@ function actionFromRow(row: Row): OperatorAction {
 		};
 		validateRequest(row.project as string, input);
 		validateActionState(row.status, row.note);
-		// `closeOnMarker` writes one revision, and any later change of the item leaves it behind.
+		// A marker closes only at the second lifecycle revision, even if comments advanced the public revision first.
 		if (row.marker_revision !== null && row.marker_revision !== MARKER_REVISION) throw new Error("Invalid marker revision");
 		const closedOnMarker = row.marker_revision !== null && row.revision === MARKER_REVISION;
 		if (closedOnMarker && (row.status !== "done" || row.note !== null || input.marker === null)) throw new Error("Invalid marker closure");
-		return { ...input, ...rowBase(row, "action"), kind: "action", status: row.status as ActionStatus, note: row.note as string | null, closedOnMarker };
+		const item = rowBase(row, "action");
+		return { ...input, ...item, kind: "action", status: projectedStatus(row.status as ActionStatus, item), note: row.note as string | null, closedOnMarker };
 	} catch (cause) {
 		throw new InboxStoreError("schema", "Invalid operator action record; database was not reset", { cause });
 	}
@@ -534,8 +622,8 @@ export class SqliteInboxStore implements InboxStore {
 		this.database.prepare("SELECT project, number, question, context, options, recommendation, status, answer, revision, created_at, updated_at, session_id, tool_call_id FROM decisions LIMIT 0").all();
 		this.database.prepare("SELECT project, next_number FROM projects LIMIT 0").all();
 		this.extend();
-		this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions LIMIT 0`).all();
-		this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions LIMIT 0`).all();
+		this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions LIMIT 0`).all();
+		this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions LIMIT 0`).all();
 		this.database.prepare("SELECT project, next_number, next_action_number FROM projects LIMIT 0").all();
 	}
 
@@ -574,6 +662,9 @@ export class SqliteInboxStore implements InboxStore {
 		if (!has("operator_actions", "marker_revision")) {
 			this.database.exec("ALTER TABLE operator_actions ADD COLUMN marker_revision INTEGER CHECK(marker_revision IS NULL OR marker_revision > 1)");
 		}
+		for (const table of ["decisions", "operator_actions"]) {
+			if (!has(table, "activity")) this.database.exec(`ALTER TABLE ${table} ADD COLUMN activity TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(activity) AND json_type(activity) = 'array')`);
+		}
 	}
 
 	private ensureOpen(): void {
@@ -600,8 +691,8 @@ export class SqliteInboxStore implements InboxStore {
 		// It is not a change, so it does not go through transaction() and leaves the generation alone.
 		this.database.exec("BEGIN");
 		try {
-			const questions = this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions WHERE project = ? ORDER BY number`).all(project).map(questionFromRow);
-			const actions = this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions WHERE project = ? ORDER BY number`).all(project).map(actionFromRow);
+			const questions = this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions WHERE project = ? ORDER BY number`).all(project).map(questionFromRow);
+			const actions = this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions WHERE project = ? ORDER BY number`).all(project).map(actionFromRow);
 			return interleave(questions, actions);
 		} finally {
 			this.database.exec("COMMIT");
@@ -613,10 +704,10 @@ export class SqliteInboxStore implements InboxStore {
 		validateProject(project);
 		const { kind, number } = parseItemId(id);
 		if (kind === "question") {
-			const row = this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions WHERE project = ? AND number = ?`).get(project, number);
+			const row = this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions WHERE project = ? AND number = ?`).get(project, number);
 			return row ? questionFromRow(row) : notFound(id);
 		}
-		const row = this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions WHERE project = ? AND number = ?`).get(project, number);
+		const row = this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions WHERE project = ? AND number = ?`).get(project, number);
 		return row ? actionFromRow(row) : notFound(id);
 	}
 
@@ -635,7 +726,7 @@ export class SqliteInboxStore implements InboxStore {
 		this.ensureOpen();
 		validateAsk(project, input);
 		return this.transaction(() => {
-			const existing = this.database.prepare(`SELECT ${QUESTION_COLUMNS} FROM decisions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
+			const existing = this.database.prepare(`SELECT ${QUESTION_COLUMNS}, activity FROM decisions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
 				.get(project, input.sessionId, input.toolCallId);
 			if (existing) return questionFromRow(existing);
 			const number = this.allocate(project, "next_number");
@@ -646,7 +737,7 @@ export class SqliteInboxStore implements InboxStore {
 			);
 			return {
 				...input, options: [...input.options], recommended: [...input.recommended], kind: "question", id: itemId("question", number), project, number,
-				status: "pending", answer: null, revision: 1, createdAt: now, updatedAt: now,
+				status: "pending", answer: null, revision: 1, createdAt: now, updatedAt: now, activity: [],
 			};
 		});
 	}
@@ -655,7 +746,7 @@ export class SqliteInboxStore implements InboxStore {
 		this.ensureOpen();
 		validateRequest(project, input);
 		return this.transaction(() => {
-			const existing = this.database.prepare(`SELECT ${ACTION_COLUMNS} FROM operator_actions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
+			const existing = this.database.prepare(`SELECT ${ACTION_COLUMNS}, activity FROM operator_actions WHERE project = ? AND session_id = ? AND tool_call_id = ?`)
 				.get(project, input.sessionId, input.toolCallId);
 			if (existing) return actionFromRow(existing);
 			const number = this.allocate(project, "next_action_number");
@@ -663,22 +754,32 @@ export class SqliteInboxStore implements InboxStore {
 			this.database.prepare(`INSERT INTO operator_actions (${ACTION_COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
 				project, number, input.request, input.instructions, input.context, "pending", null, 1, now, now, input.sessionId, input.toolCallId, input.marker, null,
 			);
-			return { ...input, kind: "action", id: itemId("action", number), project, number, status: "pending", note: null, closedOnMarker: false, revision: 1, createdAt: now, updatedAt: now };
+			return { ...input, kind: "action", id: itemId("action", number), project, number, status: "pending", note: null, closedOnMarker: false, revision: 1, createdAt: now, updatedAt: now, activity: [] };
 		});
 	}
 
 	resolve(project: string, id: string, revision: number, resolution: Resolution): InboxItem {
+		return this.change(project, id, revision, (item) => withState(item, resolved(item.kind, resolution), revision + 1, new Date().toISOString()));
+	}
+
+	discuss(project: string, id: string, revision: number, update: DiscussionUpdate): InboxItem {
+		return this.change(project, id, revision, (item) => withDiscussion(item, update));
+	}
+
+	private change(project: string, id: string, revision: number, apply: (item: InboxItem) => InboxItem): InboxItem {
 		this.ensureOpen();
 		validateRevision(revision);
-		const { kind } = parseItemId(id);
-		const state = resolved(kind, resolution);
 		return this.transaction(() => {
 			const item = this.get(project, id);
 			checkRevision(item, revision);
-			const statement = kind === "question"
-				? "UPDATE decisions SET status = ?, answer = ?, revision = revision + 1, updated_at = ? WHERE project = ? AND number = ? AND revision = ?"
-				: "UPDATE operator_actions SET status = ?, note = ?, revision = revision + 1, updated_at = ? WHERE project = ? AND number = ? AND revision = ?";
-			this.database.prepare(statement).run(state.status, state.text, new Date().toISOString(), project, item.number, revision);
+			const updated = apply(item);
+			const statement = updated.kind === "question"
+				? "UPDATE decisions SET status = ?, answer = ?, revision = ?, updated_at = ?, activity = ? WHERE project = ? AND number = ? AND revision = ?"
+				: "UPDATE operator_actions SET status = ?, note = ?, revision = ?, updated_at = ?, activity = ? WHERE project = ? AND number = ? AND revision = ?";
+			// Readers from before discussion see a blocked item as pending, never resolved.
+			const status = updated.status === "blocked" ? "pending" : updated.status;
+			this.database.prepare(statement).run(status, updated.kind === "question" ? updated.answer : updated.note, lifecycleRevision(updated),
+				updated.updatedAt, JSON.stringify(updated.activity), project, item.number, lifecycleRevision(item));
 			return this.get(project, id);
 		});
 	}
@@ -688,7 +789,7 @@ export class SqliteInboxStore implements InboxStore {
 		return this.transaction(() => {
 			const closed = markerClosure(this.get(project, id), new Date().toISOString());
 			this.database.prepare("UPDATE operator_actions SET status = ?, note = ?, revision = ?, marker_revision = ?, updated_at = ? WHERE project = ? AND number = ? AND revision = ?")
-				.run(closed.status, closed.note, closed.revision, closed.revision, closed.updatedAt, project, closed.number, FIRST_REVISION);
+				.run(closed.status, closed.note, MARKER_REVISION, MARKER_REVISION, closed.updatedAt, project, closed.number, FIRST_REVISION);
 			return closed;
 		});
 	}

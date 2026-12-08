@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { completeInboxArguments } from "../src/complete.ts";
 import type { InboxItem, OperatorAction, Question } from "../src/store.ts";
 
-const base = { project: "p", context: "", revision: 1, createdAt: "", updatedAt: "", sessionId: "s", toolCallId: "t" };
+const base = { project: "p", context: "", revision: 1, createdAt: "", updatedAt: "", sessionId: "s", toolCallId: "t", activity: [] };
 const question = (number: number, status: Question["status"], text: string): Question => ({
   ...base, kind: "question", id: `Q${number}`, number, question: text, options: [], recommended: [], recommendation: "", status,
   answer: status === "answered" ? "yes" : null,
@@ -16,8 +16,8 @@ const ITEMS: InboxItem[] = [question(1, "pending", "Use a\nshared kit?"), action
 const plain = (text: string): string => text.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, "");
 const values = (prefix: string): string[] | null => completeInboxArguments(prefix, ITEMS, plain)?.map((item) => item.value) ?? null;
 
-test("first position: the four verbs, then every item id", () => {
-  assert.deepEqual(values(""), ["answer ", "done ", "dismiss ", "reopen ", "Q1", "OA1", "Q2", "OA2", "Q3", "OA3"]);
+test("first position: the verbs, then every item id", () => {
+  assert.deepEqual(values(""), ["answer ", "done ", "dismiss ", "reopen ", "comment ", "block ", "unblock ", "Q1", "OA1", "Q2", "OA2", "Q3", "OA3"]);
   assert.deepEqual(values("q"), ["Q1", "Q2", "Q3"]);
   assert.deepEqual(values("oa"), ["OA1", "OA2", "OA3"]);
   assert.deepEqual(values("re"), ["reopen "]);
@@ -30,6 +30,16 @@ test("after a verb only the items it applies to are offered", () => {
   assert.deepEqual(values("dismiss "), ["dismiss Q1", "dismiss OA1", "dismiss Q2", "dismiss OA2"]);
   assert.deepEqual(values("REOPEN q"), ["REOPEN Q2", "REOPEN Q3"]);
   assert.deepEqual(values("reopen o"), ["reopen OA2", "reopen OA3"]);
+});
+
+test("new discussions target only open items; unblocking targets only blocked items", () => {
+  const items = [...ITEMS, question(4, "blocked", "Waiting?"), action(4, "blocked", "Wait")];
+  const offered = (verb: string) => completeInboxArguments(verb + " ", items, plain)!.map((item) => item.value);
+  for (const verb of ["block", "comment"]) assert.deepEqual(offered(verb), [`${verb} Q1 `, `${verb} OA1 `, `${verb} Q4 `, `${verb} OA4 `]);
+  assert.deepEqual(offered("unblock"), ["unblock Q4", "unblock OA4"]);
+  assert.deepEqual(offered("answer"), ["answer Q1 ", "answer Q4 "]);
+  assert.deepEqual(offered("done"), ["done OA1 ", "done OA4 "]);
+  assert.deepEqual(offered("reopen"), ["reopen Q2", "reopen OA2", "reopen Q3", "reopen OA3"]);
 });
 
 test("answer text, a note and anything after a complete form is free text", () => {

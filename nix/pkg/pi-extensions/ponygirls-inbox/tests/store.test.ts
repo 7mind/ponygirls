@@ -105,7 +105,7 @@ for (const adapter of [
 			const first = store.ask("project-a", question);
 			assert.deepEqual(first, {
 				...question, kind: "question", id: "Q1", number: 1, project: "project-a", status: "pending", answer: null,
-				revision: 1, createdAt: first.createdAt, updatedAt: first.createdAt,
+				revision: 1, createdAt: first.createdAt, updatedAt: first.createdAt, activity: [],
 			});
 			assert.equal(new Date(first.createdAt).toISOString(), first.createdAt);
 			assert.equal(store.ask("project-a", input({ toolCallId: "call-2" })).id, "Q2");
@@ -295,7 +295,7 @@ for (const adapter of [
 			const first = store.request("a", payload);
 			assert.deepEqual(first, {
 				...payload, kind: "action", id: "OA1", number: 1, project: "a", status: "pending", note: null, closedOnMarker: false,
-				revision: 1, createdAt: first.createdAt, updatedAt: first.createdAt,
+				revision: 1, createdAt: first.createdAt, updatedAt: first.createdAt, activity: [],
 			});
 			assert.equal(store.ask("a", input({ toolCallId: "call-2" })).id, "Q2");
 			assert.equal(store.request("a", request({ toolCallId: "request-2" })).id, "OA2");
@@ -413,6 +413,77 @@ for (const adapter of [
 			assert.throws(() => store.closeOnMarker("a", "OA9"), errorCode("not_found"));
 			assert.throws(() => store.closeOnMarker("b", "OA1"), errorCode("not_found"));
 			assert.throws(() => store.closeOnMarker("a", "oa1"), errorCode("validation"));
+		});
+
+		test("questions and actions remain open through discussion, with durable ordered activity", (t) => {
+			const store = fresh(t);
+			const originals = [store.ask("a", input()), store.request("a", request())];
+			const discussion = [
+				{ kind: "comment", comment: "Can we check the dependency first?" },
+				{ kind: "block", comment: "Waiting for review." },
+				{ kind: "comment", comment: "I sent the patch.\nNo reply yet." },
+				{ kind: "block", comment: "Review received; waiting for operations." },
+				{ kind: "unblock" },
+			] as const;
+			for (const original of originals) {
+				let item: Question | OperatorAction = original;
+				for (const [index, update] of discussion.entries()) {
+					const generation = store.generation();
+					item = store.discuss("a", original.id, item.revision, update);
+					assert.equal(item.status, ["pending", "blocked", "blocked", "blocked", "pending"][index]);
+					assert.equal(item.kind === "question" ? item.answer : item.note, null);
+					assert.equal(item.revision, index + 2);
+					assert.equal(item.createdAt, original.createdAt);
+					assert.deepEqual(item.activity.at(-1), { ...update, revision: item.revision, at: item.updatedAt });
+					assert.notEqual(store.generation(), generation);
+					assert.throws(() => store.discuss("a", item.id, item.revision - 1, update), errorCode("conflict"));
+				}
+				assert.deepEqual(store.list("a").find((record) => record.id === item.id), item);
+				const blocked = store.discuss("a", item.id, item.revision, { kind: "block", comment: "A new dependency" });
+				assert.throws(() => store.resolve("a", item.id, blocked.revision, pending), /use unblock/);
+				assert.deepEqual(store.get("a", item.id), blocked);
+				const closed = store.resolve("a", item.id, blocked.revision, item.kind === "question" ? answered("Yes") : done("Reported"));
+				assert.equal(closed.status, item.kind === "question" ? "answered" : "done");
+				assert.deepEqual(closed.activity, blocked.activity);
+				assert.throws(() => store.discuss("a", item.id, closed.revision, { kind: "comment", comment: "Too late" }), errorCode("validation"));
+				assert.throws(() => store.discuss("a", item.id, closed.revision, { kind: "block", comment: "Too late" }), errorCode("validation"));
+				const reopened = store.resolve("a", item.id, closed.revision, pending);
+				assert.equal(reopened.status, "pending", "a cleared blocker does not reappear after reopening");
+				const commented = store.discuss("a", item.id, reopened.revision, { kind: "comment", comment: "Open again." });
+				assert.equal(commented.status, "pending", "old blockers stay cleared even after a new comment");
+			}
+		});
+
+		test("discussion requires valid text and unblocking requires an active blocker", (t) => {
+			const store = fresh(t);
+			for (const item of [store.ask("a", input()), store.request("a", request())]) {
+				for (const comment of ["", " \n", "bad\0text", "a".repeat(2_001)]) {
+					assert.throws(() => store.discuss("a", item.id, item.revision, { kind: "comment", comment }), errorCode("validation"));
+					assert.throws(() => store.discuss("a", item.id, item.revision, { kind: "block", comment }), errorCode("validation"));
+				}
+				assert.throws(() => store.discuss("a", item.id, item.revision, { kind: "unblock" }), errorCode("validation"));
+				assert.deepEqual(store.get("a", item.id), item);
+			}
+		});
+
+		test("an ordinary comment leaves a completion marker armed, but a user block takes over completion", (t) => {
+			const store = fresh(t);
+			const action = store.request("a", request({ marker: "/x/reference.done" }));
+			const commented = store.discuss("a", action.id, action.revision, { kind: "comment", comment: "Running now." });
+			assert.equal(awaitsMarker(commented), true);
+			const closed = store.closeOnMarker("a", action.id);
+			assert.deepEqual([closed.status, closed.closedOnMarker, closed.revision, closed.activity], ["done", true, 3, commented.activity]);
+			assert.deepEqual(store.get("a", action.id), closed);
+			assert.throws(() => store.resolve("a", action.id, commented.revision, done(null)), errorCode("conflict"));
+
+			const other = store.request("a", request({ toolCallId: "other", marker: "/x/review.done" }));
+			const blocked = store.discuss("a", other.id, other.revision, { kind: "block", comment: "Needs independent review." });
+			assert.equal(awaitsMarker(blocked), false);
+			assert.throws(() => store.closeOnMarker("a", other.id), errorCode("conflict"));
+			const unblocked = store.discuss("a", other.id, blocked.revision, { kind: "unblock" });
+			assert.equal(unblocked.status, "pending");
+			assert.equal(awaitsMarker(unblocked), false, "clearing a blocker does not report completion");
+			assert.throws(() => store.closeOnMarker("a", other.id), errorCode("conflict"));
 		});
 
 		test("the list holds both kinds oldest first, each kind in the order of its numbers", (t) => {
@@ -560,6 +631,28 @@ describe("SQLite durability and exact semantics", () => {
 		assert.equal(new DatabaseSync(path, { readOnly: true }).prepare("PRAGMA user_version").get()!.user_version, 1);
 	});
 
+	test("discussion survives reload and older clients can resolve a blocked question without erasing its activity", (t) => {
+		const path = databasePath(t);
+		const earlier = new StoreV1(path);
+		t.after(() => earlier.close());
+		let store = new SqliteInboxStore(path);
+		const item = store.ask("a", input());
+		const commented = store.discuss("a", item.id, item.revision, { kind: "comment", comment: "Review requested." });
+		const blocked = store.discuss("a", item.id, commented.revision, { kind: "block", comment: "Waiting for the reviewer." });
+		store.close();
+		store = new SqliteInboxStore(path);
+		t.after(() => store.close());
+		assert.deepEqual(store.get("a", item.id), blocked);
+		const oldView = earlier.get("a", item.id);
+		assert.equal(oldView.status, "pending");
+		const oldAnswer = earlier.resolve("a", item.id, oldView.revision, "answered", "Proceed");
+		const current = asQuestion(store.get("a", item.id));
+		assert.deepEqual([current.status, current.answer, current.revision, current.activity], ["answered", "Proceed", blocked.revision + 1, blocked.activity]);
+		assert.throws(() => store.resolve("a", item.id, blocked.revision, dismissed), errorCode("conflict"));
+		earlier.resolve("a", item.id, oldAnswer.revision, "pending", null);
+		assert.equal(store.get("a", item.id).status, "pending", "an old reopen does not re-activate a blocker");
+	});
+
 	test("a database this store created is one the earlier store opens", (t) => {
 		const path = databasePath(t);
 		const store = new SqliteInboxStore(path);
@@ -616,7 +709,8 @@ describe("SQLite durability and exact semantics", () => {
 		const store = new SqliteInboxStore(path);
 		t.after(() => store.close());
 		const columns = () => database.prepare("SELECT name FROM pragma_table_info('operator_actions')").all().map((row) => row.name);
-		assert.deepEqual(columns().slice(-2), ["marker", "marker_revision"]);
+		assert.ok(columns().includes("marker"));
+		assert.ok(columns().includes("marker_revision"));
 		assert.deepEqual([asAction(store.get("p", "OA1")).marker, asAction(store.get("p", "OA1")).closedOnMarker], [null, false]);
 		assert.throws(() => store.closeOnMarker("p", "OA1"), errorCode("validation"));
 		const marked = store.request("p", request({ marker: "/x/job.done" }));
