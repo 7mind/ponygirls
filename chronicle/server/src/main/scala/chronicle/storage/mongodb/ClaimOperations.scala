@@ -6,8 +6,8 @@ import ponygirls.mongodb.WriteUnit
 
 /** What `renew`, `progress` and `defer` write of a claim's job, each the work of one unit after the claim's authority
   * was read ([[Authority]]): the job's one document, written whole, and nothing where the claim is no longer current
-  * or nothing would change. A lease's end is counted from the unit's reading of the store's clock, and never from
-  * this process's. */
+  * or nothing would change. Each is decided at its unit's judging instant, at which the claim is current or not; a
+  * lease's end is counted from the unit's reading of the store's clock, and never from this process's. */
 private[mongodb] object Fenced {
   def renew(unit: WriteUnit, standing: Standing, leaseSeconds: Int, progressed: Boolean): Boolean = standing.current match {
     case None => false
@@ -36,14 +36,20 @@ private[mongodb] object Fenced {
   * finds its claim no longer current, or nothing to change, writes nothing and moves no head. A renewal that lost its
   * claim says so: it answers false, at its read. It waits for the units in front of it in its process, each of them
   * short but an ingest's, which lasts as long as its content takes to write; another process's commit can refuse it
-  * (`conflict-with-writer`), after which the lease is as it was. */
+  * (`conflict-with-writer`), after which the lease is as it was. A renewal and the authorization read the claim's
+  * attempt and take no claim whose attempt this storage did not hand out ([[MongoAttempt.of]]), whatever else the
+  * claim says. */
 private[mongodb] trait ClaimOperations extends SessionArchive with ClaimUnits {
   def renew(claim: Claim, leaseSeconds: Int): Boolean = {
     Check(leaseSeconds > 0, "invalid", "invalid claim lease")
-    unit(Units.Renew)(unit => Fenced.renew(unit, standing(unit, claim), leaseSeconds, MongoAttempt.of(claim).progressed))
+    val attempt = MongoAttempt.of(claim)
+    unit(Units.Renew)(unit => Fenced.renew(unit, standing(unit, claim), leaseSeconds, attempt.progressed))
   }
   /** A read: the claim's authority in one state. */
-  def authorizeModelDispatch(claim: Claim): Unit = reading { unit => authorized(standing(unit, claim), prefix = false); () }
+  def authorizeModelDispatch(claim: Claim): Unit = {
+    MongoAttempt.of(claim)
+    reading { unit => authorized(standing(unit, claim), prefix = false); () }
+  }
   def progress(claim: Claim, completedWindows: Int, totalWindows: Int): Boolean = {
     Check(completedWindows >= 0 && totalWindows >= completedWindows, "invalid", "invalid indexing progress")
     unit(Units.Progress)(unit => Fenced.progress(unit, standing(unit, claim), completedWindows, totalWindows))

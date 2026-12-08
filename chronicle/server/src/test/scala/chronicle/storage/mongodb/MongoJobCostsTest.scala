@@ -4,6 +4,7 @@ import chronicle.*
 import chronicle.api.*
 import java.time.Instant
 import java.util.UUID
+import ponygirls.mongodb.Doc
 import scala.concurrent.duration.*
 
 /** What a claim and the operations of a claimed job cost on the MongoDB storage: the statements that the server took
@@ -71,13 +72,15 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       val queue = Set("ch_users", "ch_targets", "ch_jobs", "ch_sources", "ch_revisions", "ponygirls_store")
       val superseding = log.during { claim = owned(storage).get }.filter(statement => queue(statement.collection))
       println(s"chronicle-mongodb cost: claim, an older revision's job ended superseded and the head's job taken: ${superseding.size}: ${superseding.mkString("; ")}")
-      // The read finds the older job to end and no job to take, since the head's job waits for it: it reads no
-      // revision. The unit that ends the older job reads the same; the take's unit then finds the head's job, reads
-      // its revision in the unit and writes it.
-      val reading = oneOwner ++ poll ++ List(sources)
-      assertEquals(superseding.map(_.named).toList, reading ++ reading ++ written ++ reading ++ List(revisions) ++ written)
+      // The read finds the older job Running with its lease ended and reads its source, by which the rule ends it;
+      // so its source's head job is offered, whose source is known, and its revision is read. The unit that ends
+      // the older job reads the same but the revision; the take's unit then finds no job Running and takes the
+      // head's job.
+      val judging = oneOwner ++ List(jobs, sources, jobs)
+      assertEquals(superseding.map(_.named).toList, judging ++ List(revisions) ++ judging ++ written ++ oneOwner ++ poll ++ List(sources) ++ written)
       assertEquals((claim.jobId, jobOf(storage, queued.job).error), (next.job, Some(Jobs.supersededRevision)))
-      cost("reseedClaimOrder", List("ch_layout query", "ch_jobs aggregate", "ch_jobs update", "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
+      // The layout, the count that is admitted, the jobs read whole, the two updates.
+      cost("reseedClaimOrder", List("ch_layout query", "ch_jobs aggregate", jobs, "ch_jobs update", "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
     } finally log.close()
   }}
 
@@ -188,6 +191,25 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       assertEquals((unfinished.plan, unfinished.answered, unfinished.documents), (Some("IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"), 45L, 45L))
       val ofSource = one("a source's unfinished jobs")(assertEquals(storage.reading(JobDocs.unfinished(_, ofA.last.source)).map(_.id), Vector(ofA.last.job)))
       assertEquals((ofSource.plan, ofSource.answered, ofSource.keys), (Some("IXSCAN { source: 1, revision: 1, profile: 1 }"), 1L, 1L))
+    } finally log.close()
+  }}
+
+  test("a claim's take decides before its first write: a claim of a revision whose envelope cannot be read fails, a fault of the store, and its unit has sent no write") { MongoFixture { fixture =>
+    val storage = started(fixture); val log = new StatementLog(fixture)
+    try {
+      val queued = ingested(storage, "a")
+      storage.writing { unit =>
+        val revisions = Revisions.collection.in(unit)
+        val document = revisions.get(Revisions.key(queued.source, queued.revision)).getOrElse(fail("the revision's document"))
+        document.put("envelope", Doc.text("{"))
+        revisions.put(document)
+      }
+      var refused = Option.empty[StorageFailure]
+      val sent = log.during { refused = Some(intercept[StorageFailure](storage.claim(profiles, ClaimScope.Owner("a"), 300))) }
+      println(s"chronicle-mongodb cost: claim, a revision whose envelope cannot be read: ${sent.size}: ${sent.mkString("; ")}")
+      assertEquals(refused.map(failure => (failure.failureClass, failure.state)), Some((StorageFailureClass.Fault, Some("stored-row"))))
+      assertEquals(sent.map(_.named).filterNot(_.endsWith(" query")), Vector.empty, "the unit read, and wrote nothing")
+      assertEquals(jobOf(storage, queued.job).state, JobState.Queued)
     } finally log.close()
   }}
 }
