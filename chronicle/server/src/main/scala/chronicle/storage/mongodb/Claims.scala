@@ -9,17 +9,19 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   * queue's indexes show of the queue in one state, and its answer applied. Nothing is decided here.
   *
   * '''What a claim reads''' ([[read]]), in one state: the owners it asks, from the users and their targets; then,
-  * for each target profile and its asked owners, the Running jobs, whole ([[JobDocs.running]]), and of the Queued
-  * ones the first [[ClaimRule.maxProbes]] that are due, have attempts left and are of no source with a Running job
-  * of the profile, in the order of the claim: today's order by owner and source ([[JobDocs.today]]), the waiting
-  * order for each step of the lane by the time since which a job waits and its source ([[JobDocs.waiting]]). Then
-  * the sources of the Queued jobs found, and of the Running ones that the rule can end or replace (a lease that is
-  * not valid, an attempt of another indexing epoch than its owner's): a Running job under a valid lease in its
-  * owner's epoch only holds a head back, which needs no source. The rule is asked over exactly these jobs and
-  * sources, at the unit's judging instant ([[JobDocs.judged]]): it takes a job only when the job's own document and
-  * its source's in this state make it a candidate, so a read's selection decides which jobs the rule looks at and
-  * never what a claim may take. A Queued job of a source that has a Running job of the profile is not offered: it
-  * waits for that job, or that job is one the rule ends first, after which the claim's next unit offers it. The
+  * for each target profile and its asked owners, the Running jobs, whole ([[JobDocs.running]]), with the sources of
+  * those that the rule can end or replace (a lease that is not valid, an attempt of another indexing epoch than its
+  * owner's: a Running job under a valid lease in its owner's epoch only holds a head back, which needs no source);
+  * and of the Queued jobs the first [[ClaimRule.maxProbes]] that are due, have attempts left and are of no source
+  * with a Running job of the profile that the rule leaves Running, in the order of the claim: today's order by
+  * owner and source ([[JobDocs.today]]), the waiting order for each step of the lane by the time since which a job
+  * waits and its source ([[JobDocs.waiting]]). Then the sources of the Queued jobs found. The rule is asked over
+  * exactly these jobs and sources, at the unit's judging instant ([[JobDocs.judged]]): it takes a job only when the
+  * job's own document and its source's in this state make it a candidate, so a read's selection decides which jobs
+  * the rule looks at and never what a claim may take. A Queued job of a source that has a Running job of the
+  * profile is not offered while the rule leaves that job Running: it waits for it, or is not its source's head
+  * job. Where the rule ends the Running job superseded in this state, the Queued job that waited for it is offered
+  * in the same read, so a unit that ends a job takes the job that the rule takes of the queue without it. The
   * store's own units leave no Queued job that is not its source's head job, so the first of those offered is the
   * rule's; a queue that a case planted otherwise can hold [[ClaimRule.maxProbes]] Queued jobs that are no
   * candidates in front of one that is, and a claim then takes none of them.
@@ -82,22 +84,26 @@ private[mongodb] object Claims {
       val judged = JobDocs.judged(unit)
       val epochs = asking.map(pair => pair.owner -> pair.indexingEpoch).toMap
       val groups = asking.groupBy(_.profile).toVector.sortBy(_._1)(using JobDocs.textOrder).flatMap((profile, of) => of.map(_.owner).grouped(limits.asked).map(profile -> _))
-      val (_, selected) = groups.foldLeft((0, Vector.empty[StoredJob])) { case ((judging, found), (profile, owners)) =>
+      def sourcesOf(jobs: Vector[StoredJob], known: Map[UUID, ClaimRule.Source]): Map[UUID, ClaimRule.Source] =
+        known ++ Sources.all(unit, jobs.map(_.source).distinct.filterNot(known.contains)).map((id, source) => id -> ClaimRule.Source(id, source.owner, source.head, !source.tombstone))
+      val (_, selected, judgedRunning) = groups.foldLeft((0, Vector.empty[StoredJob], Map.empty[UUID, ClaimRule.Source])) { case ((judging, found, known), (profile, owners)) =>
         val running = JobDocs.running(unit, profile, owners, limits.running - judging + 1)
         Check(judging + running.size <= limits.running, "internal", s"more than ${limits.running} jobs of the asked owners are Running")
-        val blocked = running.map(_.source).distinct
+        // A Running job under a valid lease in its owner's indexing epoch is no candidate and is ended in no way: the
+        // rule reads no source for it.
+        val sources = sourcesOf(running.filter(job => !ClaimRule.leased(job.ruled, judged) || !epochs.get(job.owner).contains(job.indexingEpoch)), known)
+        // A Running job that the rule ends superseded in this state holds no head back in it.
+        val ended = ClaimRule.superseded(ClaimRule.Queue(sources, running.map(_.ruled).toList, judged), asking).map(_.id).toSet
+        val blocked = running.filterNot(job => ended(job.id)).map(_.source).distinct
         val queued = order match {
           case Order.Today(large) => JobDocs.today(unit, profile, owners, judged, blocked, large == LargeJobs.Admitted, ClaimRule.maxProbes)
           case Order.Waiting(lane) => ClaimRule.steps(lane).toVector.flatMap(step => JobDocs.waiting(unit, profile, owners, judged, blocked, step, ClaimRule.maxProbes))
         }
-        (judging + running.size, found ++ running ++ queued)
+        (judging + running.size, found ++ running ++ queued, sources)
       }
       // A step of a lane that admits any job offers again what its sized step offered.
       val offered = selected.distinctBy(_.id)
-      // A Running job under a valid lease in its owner's indexing epoch is no candidate and is ended in no way: the
-      // rule reads no source for it.
-      val judgedBySource = offered.filter(job => job.state == JobState.Queued || !ClaimRule.leased(job.ruled, judged) || !epochs.get(job.owner).contains(job.indexingEpoch))
-      val sources = Sources.all(unit, judgedBySource.map(_.source).distinct).map((id, source) => id -> ClaimRule.Source(id, source.owner, source.head, !source.tombstone))
+      val sources = sourcesOf(offered.filter(_.state == JobState.Queued), judgedRunning)
       val queue = ClaimRule.Queue(sources, offered.map(_.ruled).toList, judged)
       Reading(asking, offered.map(job => job.id -> job).toMap, order match {
         case Order.Today(large) => ClaimRule.today(queue, asking, large, _ => true)
@@ -117,7 +123,8 @@ private[mongodb] object Claims {
     * the job it takes, Running under a new fence in its owner's epochs, leased from the unit's reading of the
     * store's clock, its window counts cleared, the attempts the rule charges added; its last failure and its count
     * of consecutive failures stay. Everything is counted and admitted under `bounds`, and the claimed revision is
-    * read, before the first write: a claim of a revision that is not there is refused and has written nothing.
+    * read and its envelope decoded, before the first write: a claim of a revision that is not there, or whose
+    * envelope cannot be read, is refused and has sent no write.
     * `revision`: the claimed revision's document, read where the caller says (a revision's document never changes,
     * so one that was read before the unit is the document of this state as long as the source lives, which the rule
     * has judged). `messages`: the reader of the claimed revision's messages ([[Content.claimed]]), which reads
@@ -128,14 +135,13 @@ private[mongodb] object Claims {
     val taking = reading.plan.taken.map(taken => (taken, reading.jobs(taken.job.id)))
     val own = (exhausted.size + taking.size).toLong
     bounds.admit(ended.documents + own, ended.indexEntries + own * JobDocs.collection.entries)
-    val claimed = taking.map((taken, job) => (taken, job, revision(job.source, job.revision)))
+    val claimed = taking.map { (taken, job) => val stored = revision(job.source, job.revision); (taken, job, stored, stored.request) }
     ended.write(unit)
     exhausted.foreach(job => JobDocs.put(unit, job.copy(state = JobState.Failed, error = Some(LeaseExhausted), failureStage = None, until = None, fence = job.fence + 1)))
-    claimed.map { (taken, job, stored) =>
+    claimed.map { (taken, job, stored, snapshot) =>
       val running = job.copy(state = JobState.Running, attempts = job.attempts + taken.charge, fence = job.fence + 1, indexingEpoch = taken.pair.indexingEpoch,
         targetEpoch = taken.pair.targetEpoch, until = Some(unit.now.plusSeconds(leaseSeconds.toLong)), completed = 0, total = None)
       JobDocs.put(unit, running)
-      val snapshot = stored.request
       val reader = messages(stored)
       Claim(running.id, running.source, running.revision, running.fence, running.profile, snapshot, taken.pair.owner, taken.pair.targetEpoch, running.run,
         RevisionBinding.captured(stored.binding, running.source, running.revision, snapshot, reader), reader, new MongoAttempt(running.retryEpoch), taken.pair.indexingEpoch, taken.facts)

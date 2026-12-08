@@ -73,7 +73,7 @@ final class MongoJobDocsTest extends munit.FunSuite {
     assertEquals(kept(storage, bare.id).flatMap(_.error), Some("x" * 64))
   }}
 
-  test("a stored document of a job that the storage did not write so is a fault of the store, stored-row, never a default: a field that is missing or of another type, an id that is not in its canonical form, a state or a stage that is none") { MongoFixture { fixture =>
+  test("a stored document of a job that the storage did not write so is a fault of the store, stored-row, never a default: a field that is missing or of another type, an id that is not in its canonical form, a state or a stage that is none, an order key that is not its job's") { MongoFixture { fixture =>
     val storage = started(fixture)
     val job = queuedJob("a").copy(failureStage = Some(IndexingStage.Annotation), error = Some("model-timeout"))
     put(storage, job)
@@ -85,7 +85,12 @@ final class MongoJobDocsTest extends munit.FunSuite {
       assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("stored-row")), other.toJson)
     }
     List("source", "owner", "profile", "run", "revision", "attempts", "completed", "consecutive", "state", "fence", "indexingEpoch", "targetEpoch", "retryEpoch", "until", "error", "stage", "total",
-      "waitingSince", "bulk").foreach(field => broken { other => other.remove(field); () })
+      "waitingSince", "bulk", "sized", "since", "cost", "parkedCost").foreach(field => broken { other => other.remove(field); () })
+    // The order keys are the job's own: the queue's indexes would show a claim another job than the document holds.
+    broken { other => other.put("sized", Doc.flag(true)); () }
+    broken { other => other.put("since", Doc.long(Doc.micros(at) + 1)); () }
+    broken { other => other.put("since", Doc.long(Long.MaxValue)); () }
+    broken { other => other.put("cost", Doc.int(1)); () }
     broken { other => other.put("revision", Doc.long(1L)); () }
     broken { other => other.put("fence", Doc.int(0)); () }
     broken { other => other.put("until", Doc.text("2026-01-01T00:00:00Z")); () }
@@ -156,6 +161,33 @@ final class MongoJobDocsTest extends munit.FunSuite {
     assertEquals(kept(storage, untouched.id), Some(ended(untouched)))
     val composed = JobWrites(1L, 5L, _ => ()).and(JobWrites(2L, 2L, _ => ()))
     assertEquals((composed.documents, composed.indexEntries, JobWrites.none.documents, JobWrites.none.indexEntries), (3L, 7L, 0L, 0L))
+  }}
+
+  test("a job is written under a claim's lease only while its document stands Running under the fence and the run it was read with and its lease has not ended by the server's clock at the write: then it is written whole, as every write writes a job; a job whose lease has ended, that another fence or run holds, or that is not Running is as it was, and the write says so") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val now = storage.reading(_.now)
+    val leased = queuedJob("a").copy(state = JobState.Running, attempts = 1, fence = 3L, until = Some(now.plusSeconds(300)), completed = 2, total = Some(7))
+    val recorded = leased.copy(state = JobState.Queued, attempts = 0, until = Some(now.plusSeconds(60)), error = Some(Jobs.transientCode), failureStage = Some(IndexingStage.Annotation), consecutive = 1,
+      completed = 0, total = None)
+    put(storage, leased)
+    val before = head(storage)
+    assert(storage.writing(JobDocs.putLeased(_, leased, recorded)))
+    assertEquals((kept(storage, leased.id), head(storage)), (Some(recorded), before + 1))
+    val written = document(fixture, leased.id)
+    put(storage, recorded)
+    assertEquals(document(fixture, leased.id), written, "the document that a write of the job whole leaves")
+    def refused(stands: StoredJob, read: StoredJob): Unit = {
+      put(storage, stands)
+      assert(!storage.writing(JobDocs.putLeased(_, read, recorded)), s"$stands read as $read")
+      assertEquals(kept(storage, leased.id), Some(stands))
+    }
+    refused(leased.copy(until = Some(now.minusSeconds(1))), leased.copy(until = Some(now.minusSeconds(1))))
+    refused(leased.copy(until = Some(now)), leased.copy(until = Some(now)))
+    refused(leased.copy(until = None), leased.copy(until = None))
+    refused(leased.copy(fence = 4L), leased)
+    refused(leased.copy(run = UUID.randomUUID()), leased)
+    refused(leased.copy(state = JobState.Queued), leased)
+    assertEquals(intercept[IllegalArgumentException](storage.writing(JobDocs.putLeased(_, leased, recorded.copy(id = UUID.randomUUID())))).getMessage, "requirement failed: a job is written in the place of its own document")
   }}
 
   test("the renewal of the claim order writes every unfinished job, and only its time and its class: it waits from the one time given, as bulk work when it was retried and as fresh work otherwise; a finished job is as it was; made again it changes the time alone") { MongoFixture { fixture =>

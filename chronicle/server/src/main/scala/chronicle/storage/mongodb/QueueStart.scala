@@ -41,12 +41,15 @@ private[mongodb] object QueueStart {
     * filed by [[bulkWork]]; no state, fence, run or attempt changes, and a second call changes the time alone.
     * `migration-required` on a store that no start of this release laid out. The unit writes every unfinished job,
     * a document and [[Collection.entries]] index entries each: they are counted first, and a renewal beyond `bounds`
-    * is refused, `UnitTooLarge`, before it writes: production's bounds admit the renewal of 20 000 unfinished
-    * jobs. */
+    * is refused, `UnitTooLarge`, before it reads or writes one: production's bounds admit the renewal of 20 000
+    * unfinished jobs. The jobs it admitted are then read, whole (some half a KiB each): the writes are two uniform
+    * updates that select by a job's fields, and a job whose document the storage did not write so would be passed
+    * over by them, so such a document fails the unit, `stored-row`, before it writes. */
   def reseed(unit: WriteUnit, bounds: UnitBounds): ClaimOrderReseed = {
     Layout.require(unit)
     val jobs = JobDocs.count(unit, JobDocs.Unfinished)
     bounds.admit(jobs, jobs * JobDocs.collection.entries)
+    JobDocs.read(unit, JobDocs.Unfinished)
     val (written, bulk) = JobDocs.reseed(unit, unit.now)
     ClaimOrderReseed(Math.toIntExact(written), Math.toIntExact(bulk))
   }
