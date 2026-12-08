@@ -77,6 +77,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
 
   import MemorySearch.*
   val ranking: ArchiveRanking = MemorySearch.ranking
+  val searchRanking: ArchiveRanking = MemorySearch.searchRanking
 
   /** A read over one reading; `unavailable` when an owner's indexing was switched while it ran (IndexedRead): when the
     * archive's indexing epoch is no longer the one the read began with. */
@@ -412,6 +413,9 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
 object MemorySearch {
   /** The in-memory archive index's ranking of a relevance-ordered page, as its cursors name it. */
   val ranking: ArchiveRanking = ArchiveRanking.named("chronicle-memory/operand-evidence-count/v1","[0-9]{1,9}")
+  /** The in-memory archive index's ranking of a page of a search by clauses, as its cursors name it: a session's
+    * best score of its clauses, a decimal text. */
+  val searchRanking: ArchiveRanking = ArchiveRanking.named("chronicle-memory/clauses/v1","-?[01](\\.[0-9]{1,40})?")
   /** A piece's document: what the lexical leg of search reads of it ([[SearchWords.document]]). */
   def document(chunk: Chunk): String = SearchWords.document(chunk)
   private def reciprocal(rank: Int): Double = 1.0/(SearchPolicy.reciprocalRankConstant+rank)
