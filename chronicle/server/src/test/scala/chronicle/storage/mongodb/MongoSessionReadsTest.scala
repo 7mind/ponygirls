@@ -5,7 +5,7 @@ import chronicle.api.*
 import com.mongodb.client.model.Filters
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.mongodb.Doc
+import ponygirls.mongodb.{Doc, ServerSuite}
 import scala.concurrent.duration.*
 
 /** The reads of a session on the MongoDB storage (`Reads`, `Views`, `Content`, `ClaimedContent`): who reads a source,
@@ -412,10 +412,62 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
     assertEquals(code(reader.read(11)), ("stale-claim", "indexing claim is no longer current"), "also where the numbers were read before the removal")
   }}
 
-  test("every statement of a read under an admitted budget travels with the limits' bound of an admitted statement, 5 seconds in production, the reads of the reader's user and of the indexing epoch among them, and one that the server ends there fails the read as DeadlineExceeded; the statements of a read without a budget have the store's bound") { MongoFixture { fixture =>
+  test("a claim's reader keeps no numbers of a batch that it refused: a message whose decode is beyond the fetch's budget is refused by every read of that reader, each before a value is fetched") { MongoFixture { fixture =>
     val storage = started(fixture)
-    // A page of sixty messages of 512 KiB each: the statement that fetches their pieces answers 31 MiB.
-    val original = request(List.tabulate(60)(index => s"message $index " + ("lorem ipsum dolor sit amet " * 19418)))
+    val id = storage.ingest("a", request(List("a"))).sessionId
+    val reader = Content.claimed(storage, revisionOf(storage, id, 1).extent).reader(MessageFetch(0, new LargeDecodes { def apply[A](decode: => A): A = decode }))
+    (1 to 2).foreach { read =>
+      val statements = sent(fixture)(assertEquals(intercept[DomainError](reader.read(0)).code, IndexingBudget.exceededCode, s"read $read"))
+      assertEquals(statements.map(_.named), Vector("ch_messages query"), s"read $read: the numbers, and no value")
+    }
+  }}
+
+  test("stored octets that are no UTF-8, which no writer of this storage stores, are the store's fault where a text is read, never a replacement character: a page of messages, a claim's read and the context of a message fail as a stored row that this storage does not write, and the message beside it reads as it did") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val id = storage.ingest("a", request(List("h\u00e9llo", "second"))).sessionId
+    val extent = revisionOf(storage, id, 1).extent
+    // The piece of the first text with the second byte of its two-byte letter replaced: a byte that begins a scalar of
+    // two bytes, and no byte that continues it.
+    val key = Pieces.key(extent.epoch, 0, 0)
+    val piece = fixture.db.rows("ch_message_pieces").find(_.getString("_id").getValue == key).getOrElse(fail("the piece of the first text"))
+    assertEquals(piece.getString("octets").getValue, "h\u00c3\u00a9llo")
+    piece.put("octets", Doc.text("h\u00c3Xllo"))
+    storage.writing(_.in("ch_message_pieces").put(piece))
+    val fault = (Some(StorageFailureClass.Fault), Some("stored-row"))
+    def claimed: ProblemPassages.SourceMessages = Content.claimed(storage, extent).reader(MessageFetch(1L << 30, new LargeDecodes { def apply[A](decode: => A): A = decode }))
+    assertEquals(failure(storage.messages("a", id, 0, 10, None)), fault, "a page of messages")
+    assertEquals(failure(storage.readMessageContext("a", id, view(1), Span("m0", 0, 6), 0, 0)), fault, "the context of a message")
+    assertEquals(failure(claimed.read(0)), fault, "a claim's read")
+    assertEquals(storage.messages("a", id, 1, 10, None).messages.map(_.text), List("second"))
+    assertEquals(storage.readMessageContext("a", id, view(1), Span("m1", 0, 6), 0, 0).excerpts.map(_.text), List("second"))
+  }}
+
+  test("a read of a view with a generation bounds the read of the generation as its other statements: every statement of an admitted read of a session, and of Find and of the context of a message whatever their budget, travels with the admitted bound when the view is indexed") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val id = storage.ingest("a", request(List("first source text", "second source text", "third source text"))).sessionId
+    val claimed = storage.claim(Set(config.profile), ClaimScope.AllOwners, 300).getOrElse(fail("no job to claim"))
+    assert(storage.publish(claimed, Fragments.split(claimed.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId = claimed.sessionId), List(1.0, 0.0, 0.0)))))
+    val indexed = storage.session("a", id).view
+    assert(indexed.generationId.nonEmpty, indexed.toString)
+    def admitted: ReadBudget = limited(1L << 30)
+    def bounded(what: String)(read: => Any): Unit = {
+      val statements = sent(fixture) { read; () }.filterNot(_.named.endsWith("getmore"))
+      assert(statements.exists(_.named == "ch_generations query"), s"$what: $statements")
+      assertEquals(statements.filter(_.bound != Some(5000L)).map(statement => statement.named -> statement.bound), Vector.empty, what)
+    }
+    bounded("readSession, the default view")(storage.readSession("a", id, None, admitted))
+    bounded("readSession, the indexed view")(storage.readSession("a", id, Some(indexed), admitted))
+    bounded("messages")(storage.messages("a", id, 0, 100, Some(indexed), admitted))
+    bounded("pageChunks")(storage.pageChunks("a", id, 0, 100, Some(indexed), admitted))
+    List[(String, () => ReadBudget)]("without a budget" -> (() => ReadBudget.unrestricted), "admitted" -> (() => admitted)).foreach { (budgeted, budget) =>
+      bounded(s"Find, $budgeted")(storage.searchSessionMessages("a", id, indexed, "source", None, 100, budget()))
+      bounded(s"the context of a message, $budgeted")(storage.readMessageContext("a", id, indexed, Span("m1", 0, 6), 4, 4, budget()))
+    }
+  }}
+
+  test("every statement of a read under an admitted budget travels with the limits' bound of an admitted statement, 5 seconds in production, the reads of the reader's user and of the indexing epoch among them; the statements of a read without a budget have the store's bound; a read that the store ended for its time, one whose unit outlived its store's bound so that its next statement is not sent, fails as DeadlineExceeded") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val original = request(List.tabulate(60)(index => s"message $index " + ("lorem ipsum dolor sit amet " * 8)))
     val id = storage.ingest("a", original).sessionId
     assertEquals(ContentLimits.production.admittedStatement, 5.seconds)
     def bounds(read: => Any): Vector[(String, Option[Long])] = sent(fixture) { read; () }.filterNot(_.named.endsWith("getmore")).map(statement => statement.named -> statement.bound)
@@ -454,12 +506,19 @@ final class MongoSessionReadsTest extends munit.FunSuite with SessionReadsFixtur
       ()
     }.filterNot(_.named.endsWith("getmore"))
     assertEquals((called.size, called.map(_.bound).distinct), (16, Vector(Some(1234L))), called.mkString("; "))
-    // Real time, of the server: a storage whose admitted statements are ended after a millisecond does not fetch 31 MiB.
-    val quick = beside(fixture, Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 1.milli)))
+    // The bound is the limits': a storage of another bound of an admitted statement sends that one with every
+    // statement of an admitted read, and the store's with those of a read without a budget; both answer the page.
+    val other = beside(fixture, Limits.production.copy(content = ContentLimits.production.copy(admittedStatement = 1234.millis)))
     val page = storage.messages("a", id, 0, 100, Some(view(1)))
-    assertEquals(page.messages.map(_.text.length).sum, original.messages.map(_.text.length).sum)
-    assertEquals(failure(quick.messages("a", id, 0, 100, Some(view(1)), admitted)), (Some(StorageFailureClass.DeadlineExceeded), Some("unit-too-long")))
-    assert(storage.messages("a", id, 0, 100, Some(view(1)), admitted) == page, "under production's bound the same admitted read is answered")
-    assert(quick.messages("a", id, 0, 100, Some(view(1))) == page, "a read without a budget is not bounded so")
+    assertEquals(page.messages.map(_.text), original.messages.map(_.text))
+    assertEquals(bounds(assert(other.messages("a", id, 0, 100, Some(view(1)), admitted) == page)).map(_._2).distinct, Vector(Some(1234L)))
+    assertEquals(bounds(assert(other.messages("a", id, 0, 100, Some(view(1))) == page)).map(_._2).distinct, Vector(stores))
+    // A read that the store ended for its time fails as DeadlineExceeded. No case here waits for the server to end a
+    // statement at its bound: whether it does within a case's time depends on the speed of the server and of this
+    // host, and that it does is the runtime's to show. The read's unit is held beyond its store's bound of a unit
+    // instead (half a second against 300 ms), so that the statement that follows the first charge is not sent: the
+    // store's failure of the same class, by construction.
+    val brief = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unit = 300.millis)), config, Limits.production, UnitSeam.none)
+    assertEquals(failure(brief.messages("a", id, 0, 100, Some(view(1)), meanwhile(Thread.sleep(500)))), (Some(StorageFailureClass.DeadlineExceeded), Some("unit-too-long")))
   }}
 }

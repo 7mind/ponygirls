@@ -1437,7 +1437,8 @@ its revision (`Content.claimed`).
   began its epoch, the count of messages, the files, the message chain, the latest time of its messages, what its
   description costs a read, and the request without messages and files as its JSON text; written once),
   `ch_receipts` (`<source>/<request id>`), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
-  with what a read charges and cuts by; the index `named` on epoch and message id), `ch_message_pieces`
+  its id and its role also as fields of their own, with what a read charges and cuts by; the index `named` on epoch
+  and message id), `ch_message_pieces`
   (`<source>/<base>/<position>/<n>`: the text), `ch_raw` (`<source>/<base>/<file>/<byte>`: strides of 1 MiB) and
   `ch_ingests` (`<owner>/<source key>`: who owns the content that no revision holds). An epoch is the content of
   revisions that each extend the one before; it is named by its source and the revision that began it. A revision
@@ -1465,9 +1466,11 @@ its revision (`Content.claimed`).
   the pieces by two ranges of keys. A status page counts and pages by the jobs' index of their owners. Find is
   statements over the pieces' folds that the server matches by bytes, in the order of the keys. The context of a
   message is computed in the process from numbers: whether a byte continues a scalar, and what a part of a text
-  measures. Every statement of a read under an admitted budget, and of Find and the context whatever their budget,
-  is ended after 5 seconds (`DeadlineExceeded`; `deadline` from the two), the reads of the reader's user and of the
-  indexing epoch among them.
+  measures; of a message it fetches the parts of the text that it charged, the id and the role (which the rules of
+  a request bound: 256 and 64 UTF-16 units), and nothing of its other fields, which no rule bounds. Every statement
+  of a read under an admitted budget, and of Find and the context whatever their budget, is ended after 5 seconds
+  (`DeadlineExceeded`; `deadline` from the two), the reads of the reader's user and of the indexing epoch among
+  them.
 - **Other than on ClickHouse.**
   - Nothing is staged: a revision's content is written inside units. So a unit of an ingest lasts as long as its
     content takes to write, the process's other writing units wait behind it (a renewal of a lease among them),
@@ -1503,21 +1506,25 @@ its revision (`Content.claimed`).
   MiB read back in 166 ms. Find over 50 000 messages (59 MiB of folds): 126 ms where no message matches, 105 ms
   for a page of every 500th, 5.8 ms where every message matches. The context of a message, 2 048 bytes a side
   across four messages or 64 bytes a side inside the message of 20 MiB: 10 ms.
-- Tests: the legs `ArchiveMongoTest` (5 cases), `SessionReadsMongoTest` (4), `SessionReadsBoundaryMongoTest` (2,
-  one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (9) and `MessageContextMongoTest`
-  (12), declared in `MongoContentLegs.scala`: the contracts' cases that name Content, Find and Context and no other
-  part. `MongoContentRowsTest`: each document field by field, a document that is not this store's (`stored-row`),
-  who may read a source, the ranges of keys, what a document measures, and a revision cut and read back.
-  `MongoIngestTest`: what a first revision, an append, an equal and a replacing revision write; the refusals and
-  the replay; the jobs of a head switch; the decision of the unit that writes; two stores; the bound of a document
-  at its last byte; a message of 20 MiB; and an ingest larger than a unit under small bounds: its units, an
-  attempt abandoned for a source that exists and for one that does not, a take-over between two units in one
-  process and with two stores, and that every unit decides again. `MongoSessionReadsTest`: who reads, the views,
-  the charges and that the statements before a charge answer numbers, pages across the appends of an epoch, the
-  status page, the last step, a read beside a writer and beside an ingest in flight, a claim's reads, the bound
-  of an admitted statement. `MongoFindTest`: Find over generated texts and literals against the port's rule and
-  the context over generated anchors and budgets against the in-memory reader, in texts of many pieces; a
-  message of megabytes; one state while a revision lands; the costs, the bounds and `deadline`. `CaseSeam`
+- Tests: the legs `ArchiveMongoTest` (10 cases), `SessionReadsMongoTest` (22), `SessionReadsBoundaryMongoTest`
+  (2, one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (12) and
+  `MessageContextMongoTest` (13), declared in `MongoContentLegs.scala`: the contracts' cases whose parts this
+  storage states. `MongoContentRowsTest`: each document field by field, a document that is not this store's
+  (`stored-row`), who may read a source, the ranges of keys, what a document measures, and a revision cut and read
+  back. `MongoIngestTest`: what a first revision, an append, an equal and a replacing revision write; the refusals
+  and the replay; the jobs of a head switch, and that it reads none of the finished jobs of its source's history;
+  the decision of the unit that writes; two stores; the bound of a document at its last byte; a message of 20 MiB;
+  and an ingest larger than a unit under small bounds: its units, an attempt abandoned for a source that exists and
+  for one that does not, a take-over that asks nothing of a head that no revision may extend, a take-over between
+  two units in one process and with two stores, and that every unit decides again. `MongoSessionReadsTest`: who
+  reads, the views, the charges and that the statements before a charge answer numbers, pages across the appends
+  of an epoch, the status page, the last step, a read beside a writer and beside an ingest in flight, a claim's
+  reads and that its reader refuses a message beyond the fetch's budget at every read, octets that are no UTF-8,
+  the bound of an admitted statement, the read of a view's generation among them. `MongoFindTest`: Find over
+  generated texts and literals against the port's rule and the context over generated anchors and budgets against
+  the in-memory reader, in texts of many pieces; a message of megabytes, and one whose other fields are megabytes;
+  one state while a revision lands; the costs, the bounds and `deadline`. No case waits for the server to end a
+  statement at its bound: a case holds a read's unit beyond its store's bound of a unit instead. `CaseSeam`
   (`MongoIngestTest.scala`) is a case's place before a named unit or inside it before its commit.
 
 **Jobs: the queue, its claims, the operations of a claimed job and the records of a failure** (unit C3a of the build;

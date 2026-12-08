@@ -138,7 +138,7 @@ final class MongoJobDocsTest extends munit.FunSuite {
     assertEquals((kept(storage, other.id), head(storage), fixture.db.rows("ch_jobs").size), (None, before, 1))
     // Another revision or another profile of the source is another key.
     storage.writing { unit => JobDocs.queued(unit, queuedJob("a", job.source, revision = 2)); JobDocs.queued(unit, queuedJob("a", job.source).copy(profile = "another-profile")) }
-    assertEquals(storage.reading(JobDocs.unfinished(_, job.source)).map(found => (found.revision, found.profile)).toSet, Set((1, profile), (2, profile), (1, "another-profile")))
+    assertEquals(storage.reading(JobDocs.unfinished(_, job.source, "a")).map(found => (found.revision, found.profile)).toSet, Set((1, profile), (2, profile), (1, "another-profile")))
   }}
 
   test("a supersession is decided and counted before it is written: each job a document and the collection's index entries; written, each job is Failed superseded-revision under a new fence, without a lease, a hold or the stage of a last failure, and everything else of it is as it was") { MongoFixture { fixture =>
@@ -221,8 +221,8 @@ final class MongoJobDocsTest extends munit.FunSuite {
     def ids(jobs: Seq[StoredJob]): List[String] = jobs.map(_.id.toString).toList
     assertEquals(storage.reading(JobDocs.all(_, all.map(_.id) ++ List(UUID.randomUUID(), older.id))).sortBy(_.id.toString), all.sortBy(_.id.toString).toVector)
     assertEquals(storage.reading(JobDocs.all(_, Nil)), Vector.empty[StoredJob])
-    assertEquals(storage.reading(JobDocs.unfinished(_, source)).sortBy(_.revision), Vector(older, headJob))
-    assertEquals(storage.reading(JobDocs.unfinished(_, UUID.randomUUID())), Vector.empty[StoredJob])
+    assertEquals(storage.reading(JobDocs.unfinished(_, source, "a")).sortBy(_.revision), Vector(older, headJob))
+    assertEquals(storage.reading(JobDocs.unfinished(_, UUID.randomUUID(), "a")), Vector.empty[StoredJob])
     assertEquals(ids(storage.reading(JobDocs.read(_, JobDocs.Unfinished))).sorted, ids(all.filter(_.unfinished)).sorted)
     val owned = all.filter(_.owner == "a").sortBy(_.id.toString)
     assertEquals(storage.reading(JobDocs.read(_, JobDocs.owned(List("a")))), owned.toVector, "an owner's jobs, of every state, by their ids")

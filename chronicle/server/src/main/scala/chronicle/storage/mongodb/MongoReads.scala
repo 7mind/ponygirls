@@ -74,7 +74,7 @@ private[mongodb] object Reads {
   def viewed(unit: ReadUnit, indexing: Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration]) = {
     val source = Sources.readable(unit, reader, id, within).getOrElse(noSession)
     budget.admit(viewCharge(source, indexing))
-    val (selected, generation) = Views.selected(unit, source, selector, indexing)
+    val (selected, generation) = Views.selected(unit, source, selector, indexing, within)
     (source, selected, generation)
   }
   /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by a statement that
@@ -93,13 +93,14 @@ private[mongodb] object Views {
     * names. Refused as the port orders it: `invalid` a revision below 1; then what the publications refuse of a
     * generation ([[PublicationPorts.forView]]: one that is no published generation of this source and this revision,
     * a retired one, one that is not in a current format); then `indexed-view-disabled` any generation while the
-    * owner's indexing is off. That the view's revision exists is asked afterwards, of the revision. */
-  def selected(unit: ReadUnit, source: StoredSource, selector: Option[ContentView], indexing: Indexing): (ContentView, Option[ViewedGeneration]) = {
+    * owner's indexing is off. That the view's revision exists is asked afterwards, of the revision. The read of the
+    * generation travels under `within`, as the other statements of its read. */
+  def selected(unit: ReadUnit, source: StoredSource, selector: Option[ContentView], indexing: Indexing, within: Option[FiniteDuration]): (ContentView, Option[ViewedGeneration]) = {
     val shown = Reads.published(source, indexing)
     val chosen = selector.getOrElse(ContentView(shown.fold(source.head)(_.revision), shown.map(_.generation)))
     Check(chosen.revision > 0, "invalid", "content revision must be positive")
     chosen -> chosen.generationId.map { generation =>
-      val viewed = PublicationPorts.forView(unit, source.id, generation, chosen.revision)
+      val viewed = PublicationPorts.forView(unit, source.id, generation, chosen.revision, within)
       Check(indexing.allowed, "indexed-view-disabled", "indexing is off for this session")
       viewed
     }
