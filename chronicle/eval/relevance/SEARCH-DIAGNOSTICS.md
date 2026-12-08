@@ -137,7 +137,9 @@ work, not anything about relevance.
 
 Semantic search selects up to 1,000 normalized-halfvec ANN chunks, then orders
 those candidates by full-vector cosine distance. Hybrid adds up to 1,000
-independently selected lexical chunks and recomputes both ranks over their union:
+independently selected lexical chunks, where its lexical leg has candidates of
+its own ("The production statement the tool captures", below), and recomputes
+both ranks over their union:
 
 ```text
 hybridScore(chunk) = 1 / (60 + vectorRankInUnion)
@@ -277,10 +279,14 @@ historical captures are not rewritten.
 The production statement the tool captures is the one the product sends on its
 first pass through the vector index, without a session scope: the relations of
 the retrieval of the pieces of one text. In a Hybrid case its lexical leg has
-candidates of its own only while at most 10,000 of the principal's pieces match
-the text: above that `lexicalMember` is false in every row, and the words only
-give their credit to the ANN members (within the tool's bound of 100,000 chunks
-a case a frequent word can pass that number). Two things the product does
+candidates of its own only where the ANN leg holds 1,000 chunks (with fewer it
+holds every chunk of the principal already) and at most 10,000 of the
+principal's pieces match the text. Otherwise `lexicalMember` is false in every
+row, `lexicalChunks` is 0, the membership-only RRF layer has no lexical term,
+and the words only give their credit to the ANN members: so in every case of
+fewer than 1,000 chunks, as the demonstration's are, and for a frequent word
+(within the tool's bound of 100,000 chunks a case a word can pass 10,000
+matches). Two things the product does
 beyond it are not followed. First, under a structured filter the product counts
 the principal's admitted pieces before any leg and, where they are at most
 20,000, ranks them exactly through their sessions: the pass through the index
