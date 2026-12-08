@@ -659,8 +659,9 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     }
   )
 
-  private final case class Paged(pairs: List[(UUID,UUID)],level: List[UUID],rest: List[UUID]) {
+  private final case class Paged(pairs: List[(UUID,UUID)],level: List[UUID],rest: List[UUID],nearby: UUID,dotted: UUID) {
     val ofC: List[UUID] = pairs.flatMap((nearer,worded) => List(nearer,worded))++level++rest
+    val ofA: List[UUID] = List(nearby,dotted)
   }
   private val pagePairs=6
   private val pageLevel=6
@@ -671,7 +672,11 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     *    `pageword` once less than the other, and a pair holds it more often than the next one. So the nearer is one
     *    place ahead by the vector and one behind by the words, and the two fused scores of a pair are one number.
     *  - `level`, farther: six sessions at one vector, without the word: by meaning their scores are one number.
-    *  - `rest`: four more, farther still. */
+    *  - `rest`: four more, farther still.
+    *
+    * And of owner `a`, whom `c` shares no group with: `nearby`, more pieces than a window, nearest the query, so
+    * that a word leg reads; and `dotted`, outside the window, whose one piece holds `gateway_deploy.py`, a term that
+    * the lists hold cut into three words. */
   private def paged(s: PostgresStore): Paged = {
     def words(count: Int): String = List.fill(count)("pageword").mkString(" ")
     val pairs=List.tabulate(pagePairs) { pair =>
@@ -681,8 +686,10 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     }
     val level=List.tabulate(pageLevel)(n => publish(s,"c",s"level $n","main",List(s"plain level $n"),0.5,0.0)._1)
     val rest=List.tabulate(4)(n => publish(s,"c",s"rest $n","main",List(s"plain rest $n"),0.7+0.05*n,0.0)._1)
+    val (nearby,_)=publish(s,"a","nearby","wide",List.tabulate(window+100)(index => s"plain nearby $index"),0.05,0.0005)
+    val (dotted,_)=publish(s,"a","dotted","main",List("the script gateway_deploy.py is kept here"),1.3,0.0)
     s.db.transaction { c => Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE") }
-    Paged(pairs,level,rest)
+    Paged(pairs,level,rest,nearby,dotted)
   }
 
   cases("the pages",paged)(
@@ -710,6 +717,22 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           }
         }
       }
+    }},
+    "specified: ruling 6, 2c: a text that the rewrite of its terms changes is searched as rewritten: `gateway_deploy.py`, which as typed matches no list and as rewritten the one piece that holds it, outside the vector window: in hybrid mode that piece's session is a hit by its words, the page is the page of the statement of before, and under a scope the model's" -> { (s,f) => door(s) { d =>
+      val text="gateway_deploy.py"
+      def lists(query: String): Int = count(s,"SELECT count(*) FROM ch_search_words w WHERE w.words @@ websearch_to_tsquery('english',?)",query)
+      assertEquals((WordRule.websearch(text)==text,lists(WordRule.websearch(text)),lists(text)),(false,1,0),"the fixture: the rewrite changes the text and the lists that match it")
+      val admitted=pieces(s,"a",none,text)
+      val holding=admitted.filter(_.holds)
+      assertEquals((admitted.map(_.session).toSet,holding.map(_.session)),(f.ofA.toSet,List(f.dotted)))
+      assert(admitted.count(_.distance<holding.head.distance)>=window,"the fixture: the piece that holds the term lies outside the window")
+      assertEquals(d.product.search("a",asked(text,SearchMode.Semantic),Some(east)).hits.map(_.session.id),List(f.nearby),"by meaning the session of the term is no hit")
+      val q=asked(text,SearchMode.Hybrid)
+      val result=d.product.search("a",q,Some(east))
+      assertEquals((result.total,result.hits.map(_.session.id).toSet,result.hits.find(_.session.id==f.dotted).map(_.chunks.head.id)),(2,f.ofA.toSet,Some(holding.head.id)))
+      assertEquals(shown(result),before(s,"a",q))
+      assertPage(shown(d.product.search("a",q,SessionScope(f.ofA++f.ofC,Nil),Some(east),ReadBudget.unrestricted)),model(admitted,q,SearchPolicy.hybridPieces),"a scope of every session")
+      assertNothingHidden(result,f.ofC.toSet,Set.empty,"the term")
     }}
   )
 
