@@ -783,10 +783,12 @@ summary. `operand` is the clause's text. `matchedView` is the published view whe
 a piece of the session was found; a row that only a metadata value selected has no
 evidence and its `matchedView` is the HEAD's view. A piece that is shown is read
 through the row's published view and checked as a witness is checked today: a
-word's place needs a piece of one span whose text is that span's bytes, else the
-whole request fails `projection`. A search with a candidate whose score is no finite
-number (a stored vector of length zero) is refused, `projection`, with the UUIDs of
-the session and of the chunk.
+word's place needs a piece of one span whose text has that span's length in bytes,
+else the whole request fails `projection`. The text's bytes are not compared with
+the source's, so a stored text of that length and other bytes is answered, and its
+place is where the item stands in the stored text. A search with a candidate whose
+score is no finite number (in Semantic, a stored vector of length zero) is refused,
+`projection`, with the UUIDs of the session and of the chunk.
 
 The bounds of "Archive-expression source cards" hold (page size, matches per row,
 source admission, the result's cap, the statement deadline; in Hybrid the floor of
