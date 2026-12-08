@@ -1333,6 +1333,133 @@ job), `ClickHousePublicationCostsTest` (a publication, a version's switch, a ret
 generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseActivityTest` (`ActivityIndex`,
 `ExpressionHintStore`) and `ClickHouseSearchCostsTest` (`SearchIndex`, and the hints' published tags).
 
+## Storage on MongoDB
+
+`chronicle.storage.mongodb` (main sources of the server) is the beginning of Chronicle's storage in one database of a
+MongoDB replica set, on the shared store of units of work (`shared/mongodb-runtime`; owner decision Q519). Its design
+is `docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It is to have what the storage on ClickHouse has and no
+more: the start's first phase and the epochs, content, Find, the context of a message, jobs, publications, the search
+index, Activity, the expression hints, the collectors and the upkeep of what publications leave. Not built on
+MongoDB, and no unit is to build them: the account plane and the owner's mutations, uploads, the raw files' port, the
+archive index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the
+embedding parts of ended runs, and the models' readings. **No configuration selects it and `Main` does not name it**:
+PostgreSQL is the only store a deployment can run on. Its code names no PostgreSQL class, `java.sql` type or SQL.
+
+```scala
+// One store for a process and a database.
+val store = MongoStore.open(MongoEndpoint(uri, database, login), MongoLimits.production, "chronicle")
+// ArchiveLifecycle & AccessEpochs & SessionArchive & SessionReads & SearchIndex, as far as built.
+new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
+```
+
+**What exists** is the skeleton (unit S0 of the storage's build; the units after it build one concern each):
+
+- `MongoStorage`, the one object over one store that implements the storage ports. Each concern is a trait in a file
+  of its own, mixed into it: `LifecyclePorts` (the start and the epochs, which are built), `ContentPorts`, `FindPorts`,
+  `JobPorts`, `PublicationPorts`, `SearchPorts` and `ActivityPorts` (every member raises `NotBuilt` and names the unit
+  that builds it: C1 content with Find and the context, C3 jobs, C4 publications, C5 the search index and the hints,
+  C7 Activity and the collectors), and `UnbuiltPorts` (what this storage is not to have: `NotBuilt` without a unit).
+  The rest of the storage names three things of a concern's file: its trait, the collections that the trait's
+  companion declares, and the concern's limits. So a unit builds its concern in its own files.
+- The units (`StorageUnits`): `reading`, `writing`, `unit(name)`, `within(deadline, name)`, and `direct`, the calls
+  outside any unit, which are for the layout alone: nothing of the archive is written outside a unit. A unit that
+  only reads reads one state and waits for nobody; a unit that may write takes effect whole or not at all; in a
+  process such units run one at a time, and between processes the one of two open units that ends first commits
+  while the other fails `conflict-with-writer` and is made again by its caller (`StoreUnits`); a unit that wrote
+  nothing cannot fail so. Each classifies the store's failures where it ends (`Failures`): `store-unavailable` and
+  the admission's refusals are `Unavailable`, `runtime-closed` is `Closed`, `outcome-unknown` is `OutcomeUnknown`,
+  `unit-too-long` is `DeadlineExceeded`, `conflict-with-writer` and `unit-too-large` pass as the stores' common type,
+  and `store-fault`, `store-layout` and `stored-row` are `Fault`, with the store's code as the failure's state.
+- The named units and their seam. A named unit is one a case can stand around (`UnitSeam`; the names are `Units`,
+  those of the storage on ClickHouse): the suites' double of a failing store fails the unit of an operation inside
+  it, after its work and before its commit, or once it has committed (whether a unit wrote is the unit's own word,
+  `WriteUnit.wrote`); the unit that records a part of a publication tells the seam the part (`StagedPart`) before it
+  writes. `within(deadline, name)` is a named unit for a try that a deadline bounds, its wait for its turn
+  included: a try that is overdue before it begins is refused `Unavailable` (state `deadline`) and nothing of it
+  exists; otherwise the unit runs on a thread of its own, and a caller whose deadline passes is told
+  `OutcomeUnknown` while the unit goes on to its end, also where it still waits for its turn (ClickHouse's engine
+  withdraws such a unit). The same call made again runs after it.
+- The limits (`Limits`, a value of the storage's constructor, so that a suite makes them small): what any unit may
+  write (`UnitBounds`: in production 25 000 documents and 100 000 index entries, the bounds that
+  `shared/mongodb-runtime/README.md` states under "What a unit can hold"), and a type for each concern, declared in
+  the concern's file and empty so far (`ContentLimits`, `JobLimits`, `PublicationLimits`, `SearchLimits`). A unit
+  beyond a bound is refused by the storage itself, `UnitTooLarge` (state `unit-bounds`), before its first write
+  (`UnitBounds.admit`). One document holds at most `MongoStore.DocumentBytes`.
+- The catalogue (`Catalogue`): every collection with its indexes, declared by its concern and made by a start. Every
+  collection begins with `ch_`. The `_id` of a document is its key as text: a key of one component as it is, a key
+  of several as `Keys` writes it (the components joined by `/`, a text with `%` as `%25` and `/` as `%2F`, a number
+  zero-padded so that keys order as the numbers do). The start's own collections: `ch_layout` (one document,
+  `chronicle`: the layout's number, `Layout.Number`, 1), `ch_epochs` (`security` and `indexing`: `value`), `ch_users`
+  (under the user's id: login, enabled, admin, credential hash; a unique index on the login), `ch_targets` (under the
+  owner's id: profile, epoch), `ch_profiles` (under the profile's name: space, policy, descriptor) and `ch_spaces`
+  (under the space's id: descriptor). A descriptor is kept as its JSON text and compared as a JSON value. A stored
+  document that cannot be read is a `StorageFailure` of the class `Fault` (state `stored-row`), never a default.
+- **`AccessEpochs`.** `security()` and `indexing()` are each a unit that only reads; it waits for no unit that
+  writes, of this process or another. The security counter advances in the unit of the change it counts
+  (`Epochs.secure`): there is no trigger. Nothing advances the indexing epoch on this store: it counts the switches
+  of an owner's indexing, which is the account plane's. On a database that no start laid out a reading is a
+  `StorageFailure` of the class `Fault` (state `store-layout`), and `security-state` on a laid-out store without the
+  counter.
+- **`ArchiveLifecycle.start`, its first phase.** The database is laid out as a store of units; a store of another
+  layout number is refused, `migration-required`, before anything of it is made; the catalogue's collections and
+  indexes are made where they are missing; then one unit. Everything that can refuse the unit is read and decided
+  before its first write. A store without the layout's document is laid out (the document, both counters at 0); the
+  declaration's profiles and spaces are registered or compared (`config` when one is described otherwise); every
+  user the store knows is disabled and each declared user written, in the declaration's order (a login another user
+  holds at that point is the store's own refusal, a `StorageFailure` of the class `Fault`, state `login-held`); the
+  switch of the imperative accounts and the configured tokens are read, so that a declaration that cannot give them
+  refuses the start; every user without a target gets the preferred profile at epoch 0. What a start does with jobs
+  is a step of the same unit that unit C3 fills (`JobPorts.startJobs`). The unit writes only the documents that
+  differ from what it read, and the security epoch advances by one for each user whose login, credential or
+  `enabled` differs in the end; a new user advances nothing. A start whose declaration the store already holds
+  writes nothing and moves no head; a refused start writes nothing. There is no later phase: no earlier release
+  wrote this store. A start keeps no token, deletes no session, enables no imperative account and retargets no
+  owner: those are the account plane's and the rule of a second embedding space. **What the phase's unit admits**
+  (the port leaves it to the backend to state): it writes two documents and three index entries for a user the
+  store did not know, one document and two entries for a user that differs, the counter where a user changed, a
+  document for each profile and space it registers, three where it lays the store out, and what the jobs' step
+  writes; beyond the unit's bounds it is refused `UnitTooLarge` before it writes, and the start fails so until its
+  unit fits. Production's bounds admit a first start of some 12 000 declared users.
+- Where the account plane would attach: who may read a source is one function (`Users.readable`: a reader its own
+  sessions while it is an enabled user), and every owner's indexing is one value (`StorageUnits.ownersIndexing`, an
+  `Indexing`: the configuration's default, in epoch 0).
+
+**Tests.** `nix develop .#chronicle --command chronicle/scripts/test-mongodb.sh` (the part `mongodb` of
+`scripts/test.sh`; the check `chronicle-mongodb-jvm`, a member of `verify-chronicle`) runs the suites whose names hold
+`Mongo` (sbt configuration `MongoSuites`) against MongoDB servers it owns (`nix/tests/with-owned-mongodb.py`: one
+member of a replica set of its own on a loopback port, its data in a private temporary directory); they are in no
+other lane, and a case fails without the runner's server. The lane runs in groups, as the ClickHouse lane does: one
+run of the fixture, so one server, and one forked test JVM a group, the suites of a group one after the other on its
+server, the groups side by side (`CHRONICLE_MONGODB_TEST_GROUPS`: by default as many groups as processors and at
+most 6; `1` is the serial lane). Every server is removed when the lane ends, whatever ends it: the suites, a server
+or sbt that does not start, a signal to the script, the fixture's bound of an hour on a command. A second run of
+the lane in the same worktree is refused while an earlier one can still write the reports (the script's head says
+how, and what it cannot guarantee). One suite on a server of its own, from the repository root:
+
+```bash
+nix develop .#chronicle --command python3 nix/tests/with-owned-mongodb.py \
+  bash scripts/backend-sbt.sh 'chronicleServer/MongoSuites/testOnly chronicle.storage.mongodb.MongoStartTest'
+```
+
+The contract suites take `MongoAdapter` as a backend, beside `MemoryAdapter`, `PostgresAdapter` and
+`ClickHouseAdapter`: an empty store for each case, in a database of its own on the group's server, with the hooks of
+each concern in a file of its own (`MongoContentHooks`, `MongoJobHooks`, `MongoPublicationHooks`, `MongoSearchHooks`,
+`MongoActivityHooks`; `MongoUnbuiltHooks` for the parts this storage is not to have). A contract case names the parts
+of the archive it needs (`StorePart`) and is a case of this backend once `MongoAdapter.parts` holds them: the parts
+that the concerns state, each in the file of its hooks, and none so far. So four legs run: `AccessEpochsContract`,
+`ArchiveLifecycleContract` and `ActivityClaimOrderContract`, each with its case that needs no part, and
+`StoreFailureContract` with its three. A leg is declared (`MongoLegs.scala`, every leg of this backend) once it
+defines a case, because the lane's gate fails a run that holds a suite without one; the head of that file lists the
+legs that wait, each with the parts or the unit it waits for. Two suites hold what only this store has.
+`MongoStartTest`: the layout written and refused; that a start whose declaration the store holds writes nothing, and
+a refused start nothing either; what a reading answers on a database that no start laid out; two stores on one
+database, as two processes, on an empty database and on one that is laid out; the users' reconciliation, with a login
+that passes from one user to another, and the security epoch's advances, which no reader finds without the change
+they count; a start at and beyond the bounds of a unit, with production's two numbers; how each failure of the store
+reaches a caller; a case's place around a named unit; the three answers of a try with a deadline.
+`MongoKeysTest`: that a key of several components has one reading, that the keys under some components are exactly
+theirs as the server compares them, and that the server orders text by its code points, the order the ports state.
+
 ## Durability and authorization
 
 Ingest validates bounded exact JSONL files/digests and normalized source provenance, CASes archive head and writes immutable revision + durable job + payload-bound receipt in one transaction before ACK. A collector namespace/discovery-root/format/producer/subagent identity distinguishes copied sources. Historian episodes use the same source/revision/job/index/read path with `SourceFormat.Historian`, normalized `historian` summary messages and structured raw JSONL containing evidence references/metadata, not underlying evidence bodies; no separate domain parser or evidence fetch is performed. Retrying an unchanged lost acknowledgement returns the same receipt; changed payload or stale head conflicts. Pi parent edges may point to preserved metadata records, not only normalized messages. recordIndex is in the concatenated nonempty JSONL records in files order.
