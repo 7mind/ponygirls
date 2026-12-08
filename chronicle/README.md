@@ -2054,14 +2054,15 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   that storage does each in one statement; a search with hits is 7 to 20 statements where that storage's is 9, or
   11 under a scope. Every statement that the server ends fails the read `DeadlineExceeded`, also a read by key
   (that storage's reads by key fail `Unavailable` at the engine's bound). The limits above.
-- **What it costs** (`MongoSearchCostsTest`, by the server's profiler, which also pins each read's statements and
-  that none reads a collection without an index: an owner of 500 published sessions of 16 pieces, 8 000 pieces, and
-  then of 2 500, 40 000 pieces; a piece of 80 words drawn from 100 000 by Zipf's law, a tag of 5 000 and a vector
-  of 1 024 dimensions; a page of 20 hits without a budget; five reads each, the median; one run on the suites'
-  owned server, at a 1-minute load of 31 to 51). "Examined" is what the server says the statement that ranks or
-  counts examined: for a text with words the index's keys of the word it is read by and one key for each joined
-  scope document, each with its document; for the others the scope documents and, for a semantic leg, the vectors
-  of their runs. A read under an admitted budget is one statement more, the stored costs of the page's chunks.
+- **What it costs** (`MongoSearchMeasurement`, run by hand on an owned server, by the server's profiler: an owner of
+  500 published sessions of 16 pieces, 8 000 pieces, and then of 2 500, 40 000 pieces; a piece of 80 words drawn from
+  100 000 by Zipf's law, a tag of 5 000 and a vector of 1 024 dimensions; a page of 20 hits without a budget; five
+  reads each, the median; one run, at a 1-minute load of 31 to 51. It stops at a statement that reads a collection
+  without an index and at a read that is not answered whole; `MongoSearchCostsTest` pins each read's statements and
+  holds the two over the same reads at 1 600 pieces). "Examined" is what the server says the statement that ranks or
+  counts examined: for a text with words the index's keys of the word it is read by and one key for each joined scope
+  document, each with its document; for the others the scope documents and, for a semantic leg, the vectors of their
+  runs. A read under an admitted budget is one statement more, the stored costs of the page's chunks.
 
   | Read | Statements | At 8 000 pieces: examined; the read | At 40 000 pieces |
   |---|---|---|---|
@@ -2104,9 +2105,12 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   version of its lineage, which writes pieces of its parent again, and a root that replaces the lineage, each
   stopped before its switch and then switched, and a retirement; at every point each read answers what the
   in-memory index answers of the pieces that a read of the published view shows. Taking the test of the runs out
-  of the lexical statement fails both of those cases. `MongoSearchCostsTest` (3 cases): the statements and the two
-  sizes above, and that every statement of an admitted read and of a hint travels under the admitted read's bound,
-  by the bound that the server's profiler kept of each.
+  of the lexical statement fails both of those cases. `MongoSearchCostsTest` (3 cases): the statements of each
+  read with their plans; that every statement of an admitted read and of a hint travels under the admitted read's
+  bound, by the bound that the server's profiler kept of each; and, over the sixteen reads of the table above at
+  1 600 pieces of three dimensions in 100 published sessions, that no statement reads a collection without an
+  index and that every read is answered whole. A vector is in no index, so its width is in no plan;
+  `MongoSearchMeasurement` asks the same reads at the table's two sizes, is run by hand and is in no lane.
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-mongodb.sh` (the part `mongodb` of
 `scripts/test.sh`; the check `chronicle-mongodb-jvm`, a member of `verify-chronicle`) runs the suites whose names hold

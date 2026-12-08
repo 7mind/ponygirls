@@ -4,20 +4,23 @@ import chronicle.*
 import chronicle.api.*
 import java.util.UUID
 import ponygirls.mongodb.ServerSuite
-import scala.concurrent.duration.*
 
 /** What the reads of the search index and of the hints' tags cost on this store: the statements of each read with
-  * their plans, by the server's profiler ([[StatementLog]]), pinned; and each read at two sizes of an owner, printed
-  * for the README's table (`chronicle-mongodb search cost:`). The times are of this host under its load, which each
-  * line states; none is a benchmark, and no case asserts one. The documents are planted as a publication's units
-  * write them ([[MongoSearchCorpus]]), in units within the storage's bounds of a unit. */
+  * their plans, by the server's profiler ([[StatementLog]]), pinned; the bound of time that every statement of an
+  * admitted read and of a hint travels with; and that no statement of the reads of the README's table of costs reads
+  * a collection without an index. The documents are planted as a publication's units write them
+  * ([[MongoSearchCorpus]], [[SearchPlanting]]), in units within the storage's bounds of a unit. What those reads
+  * take at two sizes of an owner is [[MongoSearchMeasurement]]'s, run by hand: no case asserts a time. */
 final class MongoSearchCostsTest extends munit.FunSuite {
-  /** The second case plants 40 000 pieces of 1 024 dimensions and asks its sixteen reads six times at each size: 70 s
-    * on the development host at a load of 42, and the lane runs its groups side by side. */
-  override val munitTimeout: Duration = 10.minutes
+  /** What the third case plants: 100 sessions of 16 pieces each, 1 600 pieces, with vectors of three dimensions,
+    * which the case takes a few seconds for. The plan of every statement of its reads is held there. A vector is in
+    * no index (the collection of the vectors has the index of its keys alone), so its width is in no plan;
+    * [[MongoSearchMeasurement]] asks the same reads at 8 000 and at 40 000 pieces of 1 024 dimensions and stops at a
+    * statement that reads a collection without an index. */
+  private val PlannedSessions = 100
+  private val PlannedDimensions = 3
   private val none = SearchFilter(None, None, None, None, Nil)
   private val east = List(1.0, 0.0, 0.0)
-  private def load: String = java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')
   private def started(config: Config)(run: (MongoFixture, MongoStorage) => Unit): Unit = MongoFixture { fixture =>
     val storage = fixture.storage(config)
     storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
@@ -140,114 +143,19 @@ final class MongoSearchCostsTest extends munit.FunSuite {
     } finally log.close()
   }}
 
-  /** A corpus of an owner as the measurements of the storage's design had it: 16 pieces a source, a piece of 80 words
-    * drawn from 100 000 by Zipf's law (the word of rank r in a share 1/r of the tokens), a tag of 5 000 drawn the same
-    * way, and a vector of `dimensions` numbers; projects, branches and starts that a filter tells apart. */
-  private final class Planted(storage: MongoStorage, owner: String, dimensions: Int, random: scala.util.Random) {
-    private val Vocabulary = 100000
-    private def cumulative(size: Int): Array[Double] = { var total = 0.0; Array.tabulate(size) { rank => total += 1.0 / (rank + 1); total } }
-    private val (words, tags) = (cumulative(Vocabulary), cumulative(5000))
-    private def drawn(weights: Array[Double]): Int = { val at = java.util.Arrays.binarySearch(weights, random.nextDouble() * weights.last); if (at >= 0) at else -at - 1 }
-    /** The word of a rank, from 0: the most frequent first. */
-    def word(rank: Int): String = "t" + Integer.toString(rank, 36)
-    private val profile = storage.knownProfiles.head
-    var sources: Vector[UUID] = Vector.empty
-    /** Plants `count` published sources more, in units that the storage's bounds of a unit admit. */
-    def plant(count: Int): Unit = {
-      var (documents, entries) = (0L, 0L)
-      var pending = Vector.empty[Planted.Source]
-      def flush(): Unit = if (pending.nonEmpty) {
-        storage.limits.unit.admit(documents, entries)
-        val batch = pending
-        storage.writing { unit =>
-          PieceWrite.insert(unit, batch.flatMap(_.pieces))
-          batch.foreach { of =>
-            MongoSearchCorpus.source(unit, owner, of.id, of.request)
-            MongoSearchCorpus.switched(unit, owner, of.id, of.generation, 1, profile, of.request, None, of.pieces.size, of.pieces.flatMap(_.tags))
-          }
-        }
-        pending = Vector.empty; documents = 0L; entries = 0L
-      }
-      (0 until count).foreach { _ =>
-        val index = sources.size
-        val (id, generation) = (UUID.randomUUID(), UUID.randomUUID())
-        val base = Fixtures.snapshot()
-        val request = base.copy(metadata = base.metadata.copy(project = Some(s"project-${index % 10}"), gitBranch = Some(s"branch-${index % 3}"), startedAt = Some(f"2026-02-${1 + index % 28}%02dT00:00:00Z"),
-          tags = List(s"meta-${index % 20}", s"meta-${index % 7}", "shared").distinct))
-        val written = Vector.fill(16) {
-          val tokens = Vector.fill(80)(word(drawn(words)))
-          IndexedChunk(Chunk(UUID.randomUUID(), id, tokens.mkString(" "), tokens.take(12).mkString(" "), List(f"tag-${drawn(tags)}%04d"), Nil, 0.0), List.fill(dimensions)(random.nextGaussian()))
-        }
-        val pieces = written.zipWithIndex.map((indexed, ordinal) => MongoSearchCorpus.piece(owner, id, generation, ordinal, indexed))
-        val (more, added) = (Planted.OfSource.size.toLong + PieceWrite.Documents.toLong * pieces.size, pieces.map(_.indexEntries.toLong).sum + Planted.OfSource.map(_.entries).sum)
-        if (documents + more > storage.limits.unit.documents || entries + added > storage.limits.unit.indexEntries) flush()
-        pending :+= Planted.Source(id, generation, request, pieces); documents += more; entries += added
-        sources :+= id
-      }
-      flush()
-    }
-  }
-  private object Planted {
-    /** What a unit of the planting writes of one source: the pieces of its generation, with what makes them
-      * searchable. */
-    final case class Source(id: UUID, generation: UUID, request: IngestRequest, pieces: Vector[PieceWrite])
-    /** The collections that hold a document of a planted source beside its pieces: the source, its revision, its
-      * generation and its scope document. */
-    val OfSource: Vector[Collection] = Vector(Sources.collection, Revisions.collection, GenerationDocs.collection, Published.collection)
-  }
-
-  test("the reads of the search index at two sizes of an owner, 8 000 and 40 000 pieces of 1 024 dimensions in 500 and 2 500 published sessions: each read's statements with what the server examined for them, and its time, printed; every read is answered at both sizes") {
-    val config = { val base = Fixtures.config(); base.copy(embedding = base.embedding.copy(dimensions = 1024)) }
+  test(s"the sixteen reads of the README's table of costs, over an owner of ${PlannedSessions * SearchPlanting.Pieces} pieces of $PlannedDimensions dimensions in $PlannedSessions published sessions: no statement of a read reads a collection without an index, and every read is answered whole") {
+    val config = { val base = Fixtures.config(); base.copy(embedding = base.embedding.copy(dimensions = PlannedDimensions)) }
     started(config) { (fixture, storage) =>
       val random = new scala.util.Random(20261208L)
-      val planted = new Planted(storage, "a", 1024, random)
-      def vector(): Option[List[Double]] = Some(List.fill(1024)(random.nextGaussian()))
+      val planted = new SearchPlanting(storage, "a", PlannedDimensions, random)
+      planted.plant(PlannedSessions)
+      val reads = new SearchCostReads(storage, planted, random)
       val log = new StatementLog(fixture)
-      try {
-        def measured(size: String, what: String)(read: () => Int): Unit = {
-          val samples = (1 to 5).map { _ => val began = System.nanoTime(); val found = read(); ((System.nanoTime() - began) / 1000000L, found) }
-          var found = 0
-          val statements = log.during { found = read() }
-          assert(!statements.exists(_.scanned), s"$what: $statements")
-          // Of the read's statements those that examined more than a hundred keys or documents: the ones its cost is of.
-          val large = statements.filter(statement => statement.keys > 100 || statement.documents > 100)
-          println(s"chronicle-mongodb search cost: $what at $size: ${statements.size} statements${if (large.isEmpty) "" else large.mkString(" (", "; ", ")")}; " +
-            s"${samples.map(_._1).sorted.apply(2)} ms at the median of five (${samples.map(_._1).mkString(", ")}), found ${(samples.map(_._2) :+ found).distinct.mkString(", ")}; load $load")
-        }
-        for ((size, sources) <- List("8 000 pieces in 500 sessions" -> 500, "40 000 pieces in 2 500 sessions" -> 2000)) {
-          val began = System.nanoTime()
-          planted.plant(sources)
-          println(s"chronicle-mongodb search cost: planting $sources sessions of 16 pieces: ${(System.nanoTime() - began) / 1000000L} ms; load $load")
-          val owned = planted.sources
-          def ten: SessionScope = SessionScope(random.shuffle(owned).take(10).toList, Nil)
-          def lexical(text: String, filter: SearchFilter, within: SessionScope): Int = storage.search("a", SearchQuery(text, SearchMode.Lexical, filter, 20, 0), within, None, ReadBudget.unrestricted).total
-          def ranked(mode: SearchMode, text: String, filter: SearchFilter, within: SessionScope): Int = storage.search("a", SearchQuery(text, mode, filter, 20, 0), within, vector(), ReadBudget.unrestricted).total
-          def words(ranks: Int*): String = ranks.map(planted.word).mkString(" ")
-          val project = none.copy(project = Some("project-3"))
-          measured(size, "a lexical search, two words, one rare (ranks 10 and 5 000)")(() => lexical(words(10, 5000), none, SessionScope.none))
-          measured(size, "a lexical search, two words of medium frequency (ranks 100 and 150)")(() => lexical(words(100, 150), none, SessionScope.none))
-          measured(size, "a lexical search, two frequent words (ranks 10 and 20)")(() => lexical(words(10, 20), none, SessionScope.none))
-          measured(size, "a lexical search, one frequent word (rank 10)")(() => lexical(words(10), none, SessionScope.none))
-          measured(size, "a lexical search, the most frequent word (rank 0)")(() => lexical(words(0), none, SessionScope.none))
-          measured(size, "a lexical search, one frequent word, a scope of 10 sessions")(() => lexical(words(10), none, ten))
-          measured(size, "a lexical search, one frequent word, a project of ten")(() => lexical(words(10), project, SessionScope.none))
-          measured(size, "a lexical search, the empty text")(() => lexical("", none, SessionScope.none))
-          measured(size, "a semantic search")(() => ranked(SearchMode.Semantic, "", none, SessionScope.none))
-          measured(size, "a semantic search, a project of ten")(() => ranked(SearchMode.Semantic, "", project, SessionScope.none))
-          measured(size, "a semantic search, a scope of 10 sessions")(() => ranked(SearchMode.Semantic, "", none, ten))
-          measured(size, "a hybrid search, two words of medium frequency")(() => ranked(SearchMode.Hybrid, words(100, 150), none, SessionScope.none))
-          measured(size, "facets")(() => storage.facets("a", none, SessionScope.none, ReadBudget.unrestricted).tags.size)
-          measured(size, "facets, a project of ten")(() => storage.facets("a", project, SessionScope.none, ReadBudget.unrestricted).tags.size)
-          measured(size, "a tag page")(() => storage.tags("a", TagSearchQuery("tag-00", none, None, 100, SessionScope.none), ReadBudget.unrestricted).size)
-          val clock = java.time.Clock.systemUTC()
-          val hints = new MongoExpressionHints(storage, storage.activity(ActivityClaimOrderView.default, clock), clock)
-          measured(size, "the hints of the archive's tags by a prefix")(() => hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "tag-00", 20).values.size)
-          // Every read is answered: the corpus is whole at this size.
-          assertEquals(lexical("", none, SessionScope.none), owned.size)
-          assertEquals(ranked(SearchMode.Semantic, "", none, ten), 10)
-          assertEquals(storage.facets("a", none, SessionScope.none, ReadBudget.unrestricted).projects.map(_.count).sum, owned.size)
-        }
+      try for ((what, read) <- reads.all) {
+        val statements = log.during { read(); () }
+        assert(!statements.exists(_.scanned), s"$what: $statements")
       } finally log.close()
+      for ((what, found, expected) <- reads.whole()) assertEquals(found, expected, what)
     }
   }
 }
