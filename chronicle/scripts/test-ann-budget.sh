@@ -39,12 +39,14 @@
 # set and the leg again under the second pass's budget, whether the request is then answered or fails `unavailable`;
 # under the project filter, in every state, the count and then the leg exactly, with no pass through the index. A
 # statement of a leg that the script cannot name fails the run, as a missing one does, so a fixture that does not
-# crowd the leg fails it. The budget and the assertions are the same in the four runs. Every assertion prints
-# `ok - <form>, work_mem <memory>, …`; each run ends with a line of JSON, its summary; the script fails if a run fails,
-# and a run that fails does not keep the others from running. The four runs with the native server on 2026-12-07
-# (N = 220,000; beside other work on the host): under 64MB 448 s and 13.6 GB for the form piece, 481 s and 8.4 GB for
-# the form text; under 4MB 473 s and 13.6 GB, 470 s and 8.4 GB. About 32 minutes and 44 GB together. From the
-# repository root:
+# crowd the leg fails it: with N = 20,000 (form piece, 64MB, 2026-12-08) every first pass came back full and the
+# eight assertions of the two crowded states failed. The budget and the assertions are the same in the four runs.
+# Every assertion prints `ok - <form>, work_mem <memory>, …`; each run ends with a line of JSON, its summary; the
+# script fails if a run fails, and a run that fails does not keep the others from running.
+# The four runs with the native server on 2026-12-08
+# (N = 220,000; beside other work on the host; a run's directory by `du` at the run's end): under 64MB 443 s and
+# 11.7 GiB for the form piece, 456 s and 6.9 GiB for the form text; under 4MB 438 s and 11.7 GiB, 456 s and 6.9 GiB.
+# About 30 minutes and 37 GiB together. From the repository root:
 #
 #   nix develop .#chronicle --command bash -c '
 #     export TMPDIR=$(mktemp -d /tmp/ann-budget.XXXXXX)        # short: the PostgreSQL sockets live here
