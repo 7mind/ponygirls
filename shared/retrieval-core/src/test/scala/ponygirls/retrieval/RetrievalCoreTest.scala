@@ -43,6 +43,7 @@ class RetrievalCoreTest extends munit.FunSuite {
     assertEquals(CandidateSql.rerankCtes(RetrievalMode.Lexical,"source_id","vector"),ranked+"lex"+sessions)
     assertEquals(CandidateSql.rerankCtes(RetrievalMode.Semantic,"source_id","vector"),ranked+"1.0-distance"+sessions)
     assertEquals(CandidateSql.rerankCtes(RetrievalMode.Hybrid,"source_id","vector"),ranked+"(CASE WHEN lex>0 THEN 1.0/(60+lr) ELSE 0 END)+1.0/(60+vr)"+sessions)
+    assertEquals(CandidateSql.rerankCtes(RetrievalMode.Hybrid,"source_id","vector",List("id"),Some("query")),ranked.replace("websearch_to_tsquery('english',?)","query")+"(CASE WHEN lex>0 THEN 1.0/(60+lr) ELSE 0 END)+1.0/(60+vr)"+sessions)
   }
   test("BA: the settings of a candidate scan through the HNSW index, as production sets them") {
     assertEquals(CandidateSql.configureStatements,List("SET LOCAL hnsw.iterative_scan = strict_order","SET LOCAL hnsw.ef_search = 1000",

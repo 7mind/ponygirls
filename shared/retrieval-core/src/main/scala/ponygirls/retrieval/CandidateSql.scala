@@ -27,7 +27,7 @@ object CandidateSql {
   /** Input candidates: id, entity key, document (tsvector), embedding (the stored vector, of the type `stored`) and the
     * `tieBreak` columns, which order exactly equal scores (ascending, NULLs last; the last one unique). The distance
     * is between a candidate's stored vector and the query's vector, the statement's parameter cast to `stored`. */
-  def rerankCtes(mode: RetrievalMode,entityColumn: String,stored: String,tieBreak: List[String]=List("id")): String = {
+  def rerankCtes(mode: RetrievalMode,entityColumn: String,stored: String,tieBreak: List[String]=List("id"),lexical: Option[String]=None): String = {
     val entity=column(entityColumn)
     RetrievalChecks(tieBreak.nonEmpty,"config","invalid ranking tie-break")
     val ties=tieBreak.map(column).mkString(",")
