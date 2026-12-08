@@ -4,7 +4,7 @@ import chronicle.*
 import chronicle.api.*
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
 import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import ponygirls.mongodb.WriteUnit
 import scala.collection.mutable
@@ -25,7 +25,7 @@ private[mongodb] final class UnitGate extends UnitSeam {
 }
 
 /** What the suites of jobs on the MongoDB storage share: storages over one database, each a process of its own, and
-  * sources with their jobs. */
+  * sources with their jobs, which the storage's own ingest makes. */
 private[mongodb] trait MongoJobFixtures { self: munit.FunSuite =>
   protected val config: Config = Fixtures.config()
   protected val profiles: Set[String] = IndexProfileCatalog.current(config).knownProfiles
@@ -62,41 +62,24 @@ private[mongodb] trait MongoJobFixtures { self: munit.FunSuite =>
 
   /** A source's head with its job. */
   protected final case class Queued(source: UUID, revision: Int, job: UUID)
-  private def stored(source: UUID, revision: Int): StoredRevision = {
+  /** The owner and the request of each source that a case ingested, by which its next revision is ingested. */
+  private val ingests = new ConcurrentHashMap[UUID, (String, IngestRequest)]
+  /** A new source of `owner`, by an ingest: the source at its first revision, with that revision's job under the
+    * owner's target profile, Queued as fresh work that waits from its unit's time. */
+  protected def ingested(storage: MongoStorage, owner: String): Queued = {
     val request = Fixtures.snapshot()
-    StoredRevision(source, revision, UUID.randomUUID(), revision, 0, Nil, Vector.fill(32)(0.toByte), extendable = false, None, Revisions.described(request), Revisions.envelope(request))
+    val receipt = storage.ingest(owner, request)
+    ingests.put(receipt.sessionId, owner -> request)
+    Queued(receipt.sessionId, receipt.revision, receipt.jobId)
   }
-  private def queued(source: UUID, owner: String, revision: Int, target: String, since: Instant, bulk: Boolean): StoredJob =
-    StoredJob(UUID.randomUUID(), source, owner, revision, target, JobState.Queued, 0L, UUID.randomUUID(), 0, None, None, None, 0, None, 0L, 0L, Some(since), Some(bulk), 0, 0L)
-  /** A new source of `owner` as its first ingest leaves it, as far as jobs read it: the source at revision 1, that
-    * revision's document, and its job under the owner's target profile, Queued as fresh work that waits from the
-    * unit's time. Written through the documents' own writers, in one unit. */
-  protected def ingested(storage: MongoStorage, owner: String): Queued = storage.writing { unit =>
-    val source = StoredSource(UUID.randomUUID(), owner, Wire.hash(UUID.randomUUID().toString), 1, tombstone = false, "producer-session", None, None)
-    val target = Targets.get(unit, owner).getOrElse(fail(s"no target of $owner"))
-    Sources.insert(unit, source)
-    Revisions.insert(unit, stored(source.id, 1))
-    val job = queued(source.id, owner, 1, target.profile, unit.now, bulk = false)
-    JobDocs.queued(unit, job)
-    Queued(source.id, 1, job.id)
-  }
-  /** The next revision of a source as its ingest leaves it, as far as jobs read it (`SessionArchive.ingest`, the
-    * head switch): the unfinished jobs of the older revisions end superseded, but a Running one under a valid lease,
-    * which keeps its claim; the source's head moves on; the head's job is queued with the time and the class that
-    * `Jobs.successorOrder` gives it. One unit. */
-  protected def revised(storage: MongoStorage, of: Queued): Queued = storage.writing { unit =>
-    val source = Sources.get(unit, of.source).getOrElse(fail(s"no source ${of.source}"))
-    val next = source.head + 1
-    val (kept, ended) = JobDocs.unfinished(unit, of.source).partition(job => ClaimRule.leased(job.ruled, JobDocs.judged(unit)))
-    def predecessor(job: StoredJob): Jobs.Predecessor = Jobs.Predecessor(job.id, job.revision, job.state == JobState.Queued, ClaimRule.invalidated(job.ruled, storage.ownersIndexing.epoch))
-    val inherited = Jobs.successorOrder(ended.map(predecessor).toList, kept.map(predecessor).toList).flatMap(id => (kept ++ ended).find(_.id == id))
-    JobDocs.superseded(unit, ended)
-    Sources.advance(unit, of.source, next)
-    Revisions.insert(unit, stored(of.source, next))
-    val target = Targets.get(unit, source.owner).getOrElse(fail(s"no target of ${source.owner}"))
-    val job = queued(of.source, source.owner, next, target.profile, inherited.flatMap(_.waitingSince).getOrElse(unit.now), inherited.flatMap(_.bulk).getOrElse(false))
-    JobDocs.queued(unit, job)
-    Queued(of.source, next, job.id)
+  /** The next revision of a source, by an ingest (`SessionArchive.ingest`, the head switch): the unfinished jobs of
+    * the older revisions end superseded, but a Running one under a valid lease, which keeps its claim; the source's
+    * head moves on; the head's job is queued with the time and the class that `Jobs.successorOrder` gives it. */
+  protected def revised(storage: MongoStorage, of: Queued): Queued = {
+    val (owner, request) = Option(ingests.get(of.source)).getOrElse(fail(s"no source ${of.source} of this case"))
+    val head = storage.reading(Sources.get(_, of.source)).getOrElse(fail(s"no source ${of.source}")).head
+    val receipt = storage.ingest(owner, request.copy(requestId = UUID.randomUUID(), expectedRevision = head))
+    Queued(receipt.sessionId, receipt.revision, receipt.jobId)
   }
 }
 

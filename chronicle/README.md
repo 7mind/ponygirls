@@ -1526,7 +1526,7 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   a hold by the store's clock; a lease of no seconds; parking; the bounds of a claim's reads and of its units; a
   start's step and the renewal of the claim order with their bounds), `MongoClaimRuleTest` (over generated queues, a claim of either order does what
   `ClaimRule` says of the whole queue and writes a unit only where the rule changes a job) and `MongoJobCostsTest`.
-  The suites write their sources and revisions through the documents' own writers.
+  Their sources, revisions and jobs are made by the storage's own ingest and its head switch.
 
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
