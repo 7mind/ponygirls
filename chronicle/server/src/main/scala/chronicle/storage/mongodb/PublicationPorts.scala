@@ -1,30 +1,238 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Claim, DomainError, ProblemRows, PublicationParent, SessionArchive, SessionReads, StorageMaintenance}
-import chronicle.api.{Chunk, ContentView, PassageSpansResult, PassagesResult}
+import chronicle.{Check, Claim, DomainError, IndexPolicy, PassageStorage, ProblemRows, PublicationParent, PublicationRules, ReadBudget, SessionArchive, SessionReads, StagedPhase, StorageMaintenance}
+import chronicle.api.{Chunk, ContentView, PassageFormat, PassageSpansResult, PassagesResult}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.mongodb.ReadUnit
+import ponygirls.mongodb.{ReadUnit, WriteUnit}
+import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 
 /** Publications (`StorePart.Publications`): of [[SessionArchive]] the publication of a claim's revision, its parent
-  * and the retirement after a switch; of [[SessionReads]] the chunks, the passages and the spans of a view's
-  * generation; and the store's upkeep of what publications leave ([[maintenance]]). The other members of the two
-  * ports are other concerns' ([[ContentPorts]], [[FindPorts]], [[JobPorts]]).
+  * and the retirement after a switch; of [[SessionReads]] the passages and the spans of a view's generation; and the
+  * store's upkeep of what publications leave ([[maintenance]]). The other members of the two ports are other
+  * concerns' ([[ContentPorts]], [[FindPorts]], [[JobPorts]]); the page of a view's chunks is content's, over
+  * [[PublicationPorts.forView]] and [[PublicationPorts.chunkPage]].
   *
-  * The unit that records a part of a publication tells the storage the part before it writes anything of it
-  * ([[StorageUnits.refusing]]).
+  * A publication is units of work ([[Publication]]): its start, the parts of its passages and of its pieces that the
+  * run has not recorded yet, and its switch, each a unit of its own under the name of [[Units]] that a case can
+  * stand around. The unit that records a part tells the storage the part before it writes anything of it
+  * ([[StorageUnits.refusing]]). A publication has no last phase on this store: a piece is written with what makes it
+  * searchable, and a search finds it once a published generation holds it.
   *
-  * Unit C4 builds the concern in this file. The rest of the storage names three things of it: this trait,
-  * [[PublicationPorts.collections]] and [[PublicationLimits]]. */
-private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads with StorageUnits {
-  private def later(what: String): Nothing = throw new NotBuilt(what, Some("C4"))
-  def publishProblems(claim: Claim, rows: ProblemRows): Boolean = later("SessionArchive.publishProblems")
-  def publicationParent(claim: Claim): Option[PublicationParent] = later("SessionArchive.publicationParent")
-  def retire(claim: Claim): Unit = later("SessionArchive.retire")
-  def passages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassagesResult = later("PassageReader.passages")
-  def passageSpans(reader: String, id: UUID, passageId: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassageSpansResult = later("PassageReader.passageSpans")
+  * The rest of the storage names three things of the concern: this trait, [[PublicationPorts.collections]] and
+  * [[PublicationLimits]]. */
+private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads with StorageUnits with ClaimUnits {
+  /** What the units of the upkeep and of a retirement do ([[Retiring]]). */
+  private[mongodb] lazy val retiring: Retiring = new Retiring(this)
   /** [[StorageMaintenance]] on this store. */
-  def maintenance: StorageMaintenance = later("StorageMaintenance")
+  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring)
+
+  /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
+    * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the
+    * store inside a part leaves the parts before it recorded: the publication made again, by this claim or by a
+    * later one of the job's run, continues after them. */
+  def publishProblems(claim: Claim, rows: ProblemRows): Boolean = try {
+    // A recorded part is progress of the claim's attempt, which this storage handed out with the claim: a claim that
+    // carries another attempt was not made here, and is refused before any unit (`internal`).
+    val attempt = MongoAttempt.of(claim)
+    start(claim, rows.parent) match {
+      case None => false
+      case Some((staging, deleted)) =>
+        // What the start deleted of the job's earlier staged generations: their rows, in bounded units.
+        if (deleted > 0) retiring.left(claim.sessionId, Retiring.staged)
+        val written = if (staging.phase == StagedPhase.Passages) writePassages(claim, attempt, staging, rows) else staging
+        val counts = written.counts.getOrElse(throw DomainError("internal", "staged generation without its counts"))
+        val valid = if (written.invalid) rewritePieces(claim, written) else written
+        // Where a read of the parent stopped the parts (Publication.Replaced), `whole` is the staged generation as
+        // the last recorded part left it, and the switch decides as for any publication. It cannot publish such a
+        // one: a generation is published once, so the source's pointer never returns to the parent and the rule
+        // answers abandoned, superseded or refused; and the step of the pieces is below the publication's steps,
+        // which a completed switch refuses before it writes.
+        val whole = if (valid.step < counts.steps) writePieces(claim, attempt, valid, counts, rows) else valid
+        unit(Units.PublishSwitch) { unit =>
+          Publication.switch(unit, standing(unit, claim), StagedDocs.get(unit, claim.jobId, claim.runId), whole, rows.parent, limits.publications, limits.unit, job => supersede(unit, Seq(job)))
+        }
+    }
+  } catch { case _: Publication.Stale => false }
+
+  private def start(claim: Claim, parent: Option[PublicationParent]): Option[(StoredStaging, Int)] = unit(Units.PublishStart) { unit =>
+    val found = standing(unit, claim)
+    if (found.current.nonEmpty) Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
+    val staged = StagedDocs.ofJob(unit, claim.jobId)
+    Check(staged.size <= StagedDocs.OfJob, "internal", "a job with more staged generations than a start reads")
+    Publication.start(unit, found, staged, parent, deployment.indexing.metadataHorizonWindows, limits.unit)
+  }
+
+  /** A unit of the call that holds the staged generation as `call`: the claim's authority and the run's staged
+    * generation in its state, which must be that document ([[Publication.held]]), then `write`. What it answers is
+    * the staged generation as the unit leaves it: the one that the call holds from then on. */
+  private def part(claim: Claim, call: StoredStaging, name: String)(write: (WriteUnit, StoredStaging) => StoredStaging): StoredStaging = unit(name) { unit =>
+    write(unit, Publication.held(standing(unit, claim), StagedDocs.get(unit, claim.jobId, claim.runId), call))
+  }
+  /** A read of a part's rows: a unit that only reads, under what a part is written under. `work` is given the
+    * source's published generation of the read's own state (the claim's authority reads the source with it). */
+  private def reads[A](claim: Claim, generation: UUID)(work: (ReadUnit, Option[PublishedGeneration]) => A): A = reading { unit =>
+    val found = standing(unit, claim)
+    Publication.owned(found, StagedDocs.get(unit, claim.jobId, claim.runId), generation)
+    work(unit, found.source.flatMap(_.published))
+  }
+
+  private def writePassages(claim: Claim, attempt: MongoAttempt, start: StoredStaging, rows: ProblemRows): StoredStaging = {
+    var current = start
+    // The passages that this publication may still be given spans of: those open, and those that closed in the step at hand.
+    val known = mutable.Map.from(start.open)
+    val closedAt = mutable.Map.empty[UUID, Int]
+    // The ordinal of each span's passage, found when the span is given and kept until its part is recorded: a part
+    // is recorded in a later step than the one that closed the passages of its first spans.
+    val placed = mutable.Map.empty[(UUID, Long), Int]
+    def record(batch: Vector[ProblemRows.Passages], step: Int, last: Option[(ProblemRows.Counts, Option[ProblemRows.Cut])]): Unit = {
+      val spans = batch.flatMap(_.spans).map(span => placed.remove((span.passageId, span.ordinal)).getOrElse(throw DomainError("internal", "a publication's span without its passage")) -> span)
+      val open = known.iterator.filterNot((id, _) => closedAt.contains(id)).toVector.sortBy(_._2)
+      val told = StagedPart.Passages(batch.flatMap(row => (row.opened ++ row.closed).map(_.ordinal)).toSet)
+      val cut = last.map((counts, cut) => counts -> cut.map(ProblemRows.Cut.json(_).noSpaces))
+      cut.flatMap(_._2).map(_.getBytes(UTF_8).length.toLong).filter(_ > limits.publications.cutBytes).foreach(bytes =>
+        Publication.tooLarge(Publication.Beyond.CutBytes, s"the cut of a generation would measure $bytes bytes, and a generation of this store holds at most ${limits.publications.cutBytes}"))
+      current = part(claim, current, Units.PublishPassages) { (unit, staging) =>
+        refusing(told)
+        Publication.passages(unit, claim, staging, Publication.PassagePart(step, batch.flatMap(_.closed), spans, open, cut), limits.unit)
+      }
+      attempt.advance()
+    }
+    val batches = new PublicationRules.Batches[ProblemRows.Passages](PublicationRules.passageBytes, (batch, step) => record(batch, step, None))
+    val replayed = rows.passages(start.step) { (step, value) =>
+      closedAt.filterInPlace { (id, at) => if (at < step) known.remove(id); at >= step }
+      value.opened.foreach { passage => known(passage.id) = passage.ordinal; batches.add(step, ProblemRows.Passages(Vector(passage), Vector.empty, Vector.empty, Vector.empty)) }
+      value.closed.foreach { passage =>
+        known(passage.id) = passage.ordinal; closedAt(passage.id) = step
+        batches.add(step, ProblemRows.Passages(Vector.empty, Vector(passage), Vector.empty, Vector.empty))
+      }
+      value.spans.foreach { span =>
+        placed((span.passageId, span.ordinal)) = known.getOrElse(span.passageId, throw DomainError("internal", "a publication's span without its passage"))
+        batches.add(step, ProblemRows.Passages(Vector.empty, Vector.empty, Vector(span), Vector.empty))
+      }
+      // A Context span is no row of this store; it counts in the part's measure as on the other stores.
+      value.context.foreach(span => batches.add(step, ProblemRows.Passages(Vector.empty, Vector.empty, Vector.empty, Vector(span))))
+    }
+    record(batches.drain(), 0, Some((replayed.counts, replayed.cut)))
+    current
+  }
+
+  /** Discarded embedding parts: the pieces that the staged generation wrote are removed, a bounded number a unit,
+    * and the pieces are then written again from the first step. */
+  private def rewritePieces(claim: Claim, start: StoredStaging): StoredStaging = {
+    var current = start
+    while (current.invalid) current = part(claim, current, Units.PublishRewrite)((unit, staging) => Publication.rewrite(unit, staging, limits.publications.maintenanceRows, limits.unit))
+    current
+  }
+
+  /** The parts of the pieces from the step of `start` on; the staged generation as the last of them leaves it. */
+  private def writePieces(claim: Claim, attempt: MongoAttempt, start: StoredStaging, counts: ProblemRows.Counts, rows: ProblemRows): StoredStaging = {
+    var current = start
+    val dimensions = deployment.embedding.dimensions
+    def parentOf(unit: ReadUnit, parent: PublicationParent): StoredGeneration =
+      GenerationDocs.get(unit, parent.generation, None).filter(found => found.lineage == parent.lineage && found.version.contains(parent.version))
+        .getOrElse(throw DomainError("internal", "a publication's parent is not the version of its lineage that the publication names"))
+    val stored = new ProblemRows.Stored {
+      private var finals = (0, Vector.empty[ProblemRows.Final])
+      // A passage's pieces are consecutive: one batch of final passages read at a time.
+      def passage(ordinal: Int): ProblemRows.Final = {
+        if (ordinal < finals._1 || ordinal >= finals._1 + finals._2.size)
+          finals = (ordinal, reads(claim, start.generation)((unit, _) => Generations.finals(unit, start.generation, ordinal, PassageStorage.rowsPerBatch)))
+        finals._2.lift(ordinal - finals._1).getOrElse(throw DomainError("internal", "staged passage missing"))
+      }
+      private def parent: PublicationParent = rows.parent.getOrElse(throw DomainError("internal", "a root publication has no parent's pieces"))
+      /** The parent, which must hold its rows as its lineage's latest version (`stale-claim` otherwise, the port's
+        * sentence) and as the source's published generation `published`, of the same state: where it is not, the
+        * parts stop and the switch decides ([[Publication.Replaced]]). */
+      private def held(unit: ReadUnit, published: Option[PublishedGeneration]): StoredGeneration = {
+        Check(GenerationDocs.latest(unit, parent.lineage).exists(version => version.generation == parent.generation && version.version == parent.version), "stale-claim",
+          "the parent is no longer its lineage's latest version")
+        if (!published.exists(_.generation == parent.generation)) throw new Publication.Replaced
+        parentOf(unit, parent)
+      }
+      def carried(ordinals: Vector[Long]): Vector[ProblemRows.Final] = if (ordinals.isEmpty) Vector.empty else reads(claim, start.generation) { (unit, published) =>
+        val found = Generations.carried(unit, held(unit, published), ordinals)
+        ordinals.map(ordinal => found.get(ordinal).map(chunk => ProblemRows.Final(chunk.summary, chunk.tags)).getOrElse(throw DomainError("internal", "the parent's piece is not its member")))
+      }
+      def members(from: Long, until: Long): Vector[ProblemRows.Piece] = reads(claim, start.generation)((unit, published) => Generations.members(unit, held(unit, published), from, until))
+    }
+    def record(batch: Vector[(Int, ProblemRows.Piece)], step: Int): Unit = {
+      Check(batch.forall(_._2.vector.size == dimensions), "invalid", "publication embedding")
+      // A unit writes as many of the part's pieces as its bounds admit, and the next goes on above them.
+      var recorded = false
+      while (!recorded) {
+        current = part(claim, current, Units.PublishPieces) { (unit, staging) =>
+          Publication.pieces(unit, claim.owner, staging, Publication.PiecePart(step, batch), rows.parent.map(parent => parentOf(unit, parent) -> parent.cut), limits.unit, refusing)
+        }
+        attempt.advance()
+        recorded = batch.forall(_._2.ordinal <= current.last.piece)
+      }
+    }
+    val batches = new PublicationRules.Batches[(Int, ProblemRows.Piece)]((_, piece) => PublicationRules.pieceBytes(piece), (batch, step) => record(batch, step))
+    // A read of the parent that finds it replaced ends the parts here: what was recorded stays recorded for the
+    // staged generation, the part in hand is not recorded, and the switch decides what becomes of both.
+    try {
+      rows.pieces(start.step, stored) { (step, pieces) => pieces.foreach(piece => batches.add(step, step -> piece)) }
+      record(batches.drain(), counts.steps)
+    } catch { case _: Publication.Replaced => () }
+    current
+  }
+
+  /** A read of one unit: the source and what it has published, the published generation's document, the extents of
+    * that generation's revision and of the claim's, and the generation's cut. Some when the port's conditions hold:
+    * the published generation is a version of a lineage with a cut under the configured horizon, of the claim's
+    * profile, not retired and in a current format; its revision is not above the claim's, both are revisions of one
+    * epoch and the claim's holds at least its messages. No run of this store is a rebuild's, so no rebuild forbids a
+    * parent. */
+  def publicationParent(claim: Claim): Option[PublicationParent] = if (!deployment.indexing.incrementalPublication) None else reading { unit =>
+    for {
+      source <- Sources.get(unit, claim.sessionId) if !source.tombstone
+      published <- source.published
+      generation <- GenerationDocs.get(unit, published.generation, None)
+      version <- generation.version
+      if generation.profile == claim.profile && !generation.retired && generation.current && generation.revision <= claim.revision
+      extents = Content.extents(unit, source.id, List(generation.revision, claim.revision).distinct)
+      of <- extents.get(generation.revision)
+      claimed <- extents.get(claim.revision)
+      if claimed.continues(of)
+      cut <- GenerationDocs.cut(unit, generation.id)
+      restored = ProblemRows.Cut.decode(io.circe.parser.parse(cut).getOrElse(PublicationRows.broken(GenerationDocs.collection, "cut")), claim.sessionId, claim.runId)
+      if restored.horizon == deployment.indexing.metadataHorizonWindows
+    } yield PublicationParent(generation.id, generation.lineage, version, restored)
+  }
+
+  /** What the switches of the claim's source left without a reader, in bounded units ([[Retiring]]): the search
+    * entries and the tag counts of the lineages that a root's switch replaced, and the search entries of the pieces
+    * that a version put pieces of its own in the place of. It may fail at any unit and be repeated; the maintenance
+    * completes what it leaves. The embedding parts of the claim's run are not removed on this store. */
+  def retire(claim: Claim): Unit = retiring.left(claim.sessionId, Retiring.switched)
+
+  /** A page of the passages of the view's generation, by their ordinals, with the count of the generation's
+    * passages; a view without a generation has none. The frame of a session read ([[Reads]]): who may read, the
+    * view, the view's revision, and the port's last step for a read that can return indexed content. It takes no
+    * budget (`PassageReader`). */
+  def passages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassagesResult = {
+    Check.contentPage(offset, limit)
+    Reads.answered(this, selector.forall(_.generationId.nonEmpty)) { unit =>
+      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, None)
+      generation.fold(PassagesResult(selected, PassageFormat.Unindexed, Nil, 0L, offset)) { held =>
+        PassagesResult(selected, PassageFormat.ContextAwareProblems, Generations.passages(unit, held, offset, limit).toList, held.passages.toLong, offset)
+      }
+    }
+  }
+  /** A page of the spans of the passage of the id `passageId` that the view's generation holds, by their ordinals,
+    * with the count of the passage's spans: `invalid` for a view without a generation, `not-found`, "passage not
+    * found", for an id that names no passage of the generation. */
+  def passageSpans(reader: String, id: UUID, passageId: UUID, offset: Int, limit: Int, selector: Option[ContentView]): PassageSpansResult = {
+    Check.contentPage(offset, limit)
+    Reads.answered(this, selector.forall(_.generationId.nonEmpty)) { unit =>
+      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, None)
+      val held = generation.getOrElse(throw DomainError("invalid", "passage spans require an indexed content view"))
+      val passage = Generations.passage(unit, held, passageId).getOrElse(throw DomainError("not-found", "passage not found"))
+      PassageSpansResult(selected, passageId, Generations.spans(unit, held, passage, offset, limit).toList, passage.spanCount, offset)
+    }
+  }
 }
 private[mongodb] object PublicationPorts {
   /** The collections of the concern, which a start makes with their indexes ([[Catalogue]]): the staged generations

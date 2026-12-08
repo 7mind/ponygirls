@@ -53,10 +53,10 @@ import scala.concurrent.duration.FiniteDuration
 final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: IndexProfileCatalog, order: ActivityClaimOrderView, clock: Clock) extends ActivityEvaluation(clock) {
   /** The viewing owner: `unauthorized` unless it is an enabled user with a target; where `registered`, `unavailable`
     * when its target is no profile that the store has registered. Two reads by the owner's id and one by the
-    * profile's name, each with the store's bound of a statement. */
-  private def viewer(unit: ReadUnit, owner: String, registered: Boolean): QueueSnapshot.Owner = {
-    val target = Users.get(unit, owner).filter(_.enabled).flatMap(_ => Targets.get(unit, owner)).getOrElse(throw DomainError("unauthorized", "owner disabled"))
-    Check(!registered || Registry.get(unit, target.profile).nonEmpty, "unavailable", "index profile has no verified descriptor")
+    * profile's name, each under `within` as the read's other statements are. */
+  private def viewer(unit: ReadUnit, owner: String, registered: Boolean, within: Option[FiniteDuration]): QueueSnapshot.Owner = {
+    val target = Users.get(unit, owner, within).filter(_.enabled).flatMap(_ => Targets.get(unit, owner, within)).getOrElse(throw DomainError("unauthorized", "owner disabled"))
+    Check(!registered || Registry.get(unit, target.profile, within).nonEmpty, "unavailable", "index profile has no verified descriptor")
     val indexing = storage.ownersIndexing
     QueueSnapshot.Owner(owner, true, target.profile, target.epoch, indexing.allowed, indexing.epoch)
   }
@@ -64,11 +64,11 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
     * sources, and the descriptions of the revisions that the jobs and the heads are of. */
   private final case class Found(viewer: QueueSnapshot.Owner, reports: List[(CollectorProgressUpdate, Instant)], heads: Map[UUID, StoredSource], jobs: Vector[StoredJob],
     revisions: Map[(UUID, Int), DescribedRevision])
-  /** `within`: the time bound of each of the read's own statements, which are the owner's collectors
-    * ([[Collectors.of]]), its sources ([[Sources.owned]]), its jobs ([[JobDocs.owned]]) and the revisions'
+  /** `within`: the time bound of each of the read's statements, which are the viewer's ([[viewer]]), the owner's
+    * collectors ([[Collectors.of]]), its sources ([[Sources.owned]]), its jobs ([[JobDocs.owned]]) and the revisions'
     * descriptions ([[Content.descriptions]]); None: the store's bound of a statement. */
   private def found(unit: ReadUnit, owner: String, registered: Boolean, within: Option[FiniteDuration]): Found = {
-    val of = viewer(unit, owner, registered)
+    val of = viewer(unit, owner, registered, within)
     val reports = Collectors.of(unit, owner, within)
     val heads = Sources.owned(unit, owner, within).map(source => source.id -> source).toMap
     val jobs = JobDocs.read(unit, ContentRows.bounded(JobDocs.owned(Vector(owner)), within)).filter(job => heads.contains(job.source))

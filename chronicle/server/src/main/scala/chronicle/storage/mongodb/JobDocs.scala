@@ -214,14 +214,17 @@ private[mongodb] object JobDocs {
   }
   /** What ending `jobs` superseded writes, decided of the unit's state before the unit's first write: each job
     * Failed `superseded-revision` under a new fence, without a lease, a hold or the stage of a last failure
-    * ([[StoredJob.superseded]]), and what the store keeps for its windows removed ([[CheckpointPorts.superseding]]).
-    * A document and [[Collection.entries]] index entries for each job, and what the removal counts. A unit that can
-    * end many jobs admits these with everything else it writes ([[UnitBounds.admit]]) and then runs them. */
-  def superseding(unit: ReadUnit, jobs: Seq[StoredJob]): JobWrites = if (jobs.isEmpty) JobWrites.none else
-    JobWrites(jobs.size.toLong, jobs.size.toLong * collection.entries, writing => jobs.foreach(job => put(writing, job.superseded))).and(CheckpointPorts.superseding(unit, jobs.map(_.id)))
+    * ([[StoredJob.superseded]]), and what the store keeps for its windows removed, within `bounds`
+    * ([[CheckpointPorts.superseding]], [[CheckpointLimits.superseded]]). A document and [[Collection.entries]] index
+    * entries for each job, and what the removal counts. A unit that can end many jobs admits these with everything
+    * else it writes ([[UnitBounds.admit]]) and then runs them. */
+  def superseding(unit: ReadUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): JobWrites = if (jobs.isEmpty) JobWrites.none else
+    JobWrites(jobs.size.toLong, jobs.size.toLong * collection.entries, writing => jobs.foreach(job => put(writing, job.superseded))).and(CheckpointPorts.superseding(unit, jobs.map(_.id), bounds))
+  /** [[superseding]] under production's bounds, for the callers that do not yet pass their storage's. */
+  def superseding(unit: ReadUnit, jobs: Seq[StoredJob]): JobWrites = superseding(unit, jobs, CheckpointLimits.production)
   /** Ends `jobs` superseded ([[superseding]]) in a unit that is bounded otherwise: the few unfinished jobs of one
     * source, or the job of one claim. */
-  def superseded(unit: WriteUnit, jobs: Seq[StoredJob]): Unit = superseding(unit, jobs).write(unit)
+  def superseded(unit: WriteUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): Unit = superseding(unit, jobs, bounds).write(unit)
   /** `reseedClaimOrder`'s writes: every unfinished job waits from `at` and is filed as bulk work when it was retried
     * (its ledger's budget epoch is above 0: [[QueueStart.bulkWork]], as a filter), else as fresh work. Two uniform
     * updates, which change nothing else of a job; returns how many jobs were written and how many of them were

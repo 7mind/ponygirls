@@ -42,9 +42,11 @@ import ponygirls.mongodb.{ReadUnit, WriteUnit}
   * state is applied whole; a claim that then fails has ended nothing of it, and a later claim does).
   *
   * '''What a claim's unit writes.''' A document and [[Collection.entries]] index entries for each job it ends and
-  * for the job it takes, and what the supersessions remove of the ended jobs' windows
-  * ([[CheckpointPorts.superseding]]). It ends at most the Running jobs it read, [[JobLimits.running]] of them: 4097
-  * documents and 20 485 index entries of jobs under production's bound. Each unit counts what it is about to write
+  * for the job it takes, and what the supersessions remove of the ended jobs' windows, which has a bound of its
+  * own ([[CheckpointPorts.superseding]], [[CheckpointLimits.superseded]]). It ends at most the Running jobs it
+  * read, [[JobLimits.running]] of them: 4097 documents and 20 485 index entries of jobs under production's bound,
+  * and at most 4097 documents with as many index entries of what the ended jobs kept. Each unit counts what it is
+  * about to write
   * and is refused beyond the bounds of a unit before its first write (`UnitTooLarge`), as the port lets a claim that
   * ends very many jobs be. */
 private[mongodb] object Claims {
@@ -112,29 +114,29 @@ private[mongodb] object Claims {
     }
   }
   /** A claim's unit of its own before it selects: the Running jobs of older revisions that the rule ends superseded
-    * in this unit's state, counted and admitted under `bounds` before the first write. */
-  def supersede(unit: WriteUnit, reading: Reading, bounds: UnitBounds): Unit = {
-    val ended = JobDocs.superseding(unit, reading.plan.superseded.map(job => reading.jobs(job.id)))
-    bounds.admit(ended.documents, ended.indexEntries)
+    * in this unit's state, counted and admitted under the bounds of a unit (`limits`) before the first write. */
+  def supersede(unit: WriteUnit, reading: Reading, limits: Limits): Unit = {
+    val ended = JobDocs.superseding(unit, reading.plan.superseded.map(job => reading.jobs(job.id)), limits.jobs.checkpoints)
+    limits.unit.admit(ended.documents, ended.indexEntries)
     ended.write(unit)
   }
   /** A claim's take, one unit: the rule's plan of this unit's state applied whole, the jobs it ends superseded, the
     * jobs it ends `lease-exhausted` (Failed under a new fence, without a lease or the stage of a last failure) and
     * the job it takes, Running under a new fence in its owner's epochs, leased from the unit's reading of the
     * store's clock, its window counts cleared, the attempts the rule charges added; its last failure and its count
-    * of consecutive failures stay. Everything is counted and admitted under `bounds`, and the claimed revision is
-    * read and its envelope decoded, before the first write: a claim of a revision that is not there, or whose
-    * envelope cannot be read, is refused and has sent no write.
+    * of consecutive failures stay. Everything is counted and admitted under the bounds of a unit (`limits`), and
+    * the claimed revision is read and its envelope decoded, before the first write: a claim of a revision that is
+    * not there, or whose envelope cannot be read, is refused and has sent no write.
     * `revision`: the claimed revision's document, read where the caller says (a revision's document never changes,
     * so one that was read before the unit is the document of this state as long as the source lives, which the rule
     * has judged). `messages`: the reader of the claimed revision's messages ([[Content.claimed]]), which reads
     * nothing here: each of its reads is a unit of its own, after the claim. */
-  def take(unit: WriteUnit, reading: Reading, leaseSeconds: Int, revision: (UUID, Int) => StoredRevision, messages: StoredRevision => ClaimedMessages, bounds: UnitBounds): Option[Claim] = {
-    val ended = JobDocs.superseding(unit, reading.plan.superseded.map(job => reading.jobs(job.id)))
+  def take(unit: WriteUnit, reading: Reading, leaseSeconds: Int, revision: (UUID, Int) => StoredRevision, messages: StoredRevision => ClaimedMessages, limits: Limits): Option[Claim] = {
+    val ended = JobDocs.superseding(unit, reading.plan.superseded.map(job => reading.jobs(job.id)), limits.jobs.checkpoints)
     val exhausted = reading.plan.exhausted.map(job => reading.jobs(job.id))
     val taking = reading.plan.taken.map(taken => (taken, reading.jobs(taken.job.id)))
     val own = (exhausted.size + taking.size).toLong
-    bounds.admit(ended.documents + own, ended.indexEntries + own * JobDocs.collection.entries)
+    limits.unit.admit(ended.documents + own, ended.indexEntries + own * JobDocs.collection.entries)
     val claimed = taking.map { (taken, job) => val stored = revision(job.source, job.revision); (taken, job, stored, stored.request) }
     ended.write(unit)
     exhausted.foreach(job => JobDocs.put(unit, job.copy(state = JobState.Failed, error = Some(LeaseExhausted), failureStage = None, until = None, fence = job.fence + 1)))
@@ -171,10 +173,10 @@ private[mongodb] trait ClaimPorts extends JobClaims with StorageUnits {
       (first.idle, first.plan.superseded.nonEmpty, first.plan.taken.map(taken => Claims.revision(unit, taken.job.source, taken.job.revision)))
     }
     if (idle) None else {
-      if (superseding) unit(Units.Supersede)(unit => Claims.supersede(unit, found(unit), limits.unit))
+      if (superseding) unit(Units.Supersede)(unit => Claims.supersede(unit, found(unit), limits))
       unit(Units.Claim) { unit =>
         Claims.take(unit, found(unit), leaseSeconds, (source, revision) => read.filter(stored => stored.source == source && stored.revision == revision).getOrElse(Claims.revision(unit, source, revision)),
-          stored => Content.claimed(this, stored.extent), limits.unit)
+          stored => Content.claimed(this, stored.extent), limits)
       }
     }
   }

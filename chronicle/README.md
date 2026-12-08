@@ -1425,6 +1425,101 @@ new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
   sessions while it is an enabled user), and every owner's indexing is one value (`StorageUnits.ownersIndexing`, an
   `Indexing`: the configuration's default, in epoch 0).
 
+**Content, Find and the context of a message** (unit C1 of the build; `MongoContentRows.scala`, `MongoContent.scala`,
+`MongoIngest.scala`, `MongoReads.scala`, `MongoFind.scala`). Built: `SessionArchive.ingest`; of `SessionReads`
+`session`, `readSession`, `messages`, `pageChunks` (its frame: the page of a generation's chunks is the
+publications'), `locateMessage` and `statuses`; `MessageSearchReader` and `ContextReader`; and what a claim reads of
+its revision (`Content.claimed`).
+
+- **Seven collections.** `ch_sources` (`<source>`: owner, source key, head, `tombstone`, the producer's session id,
+  and the published generation that a publication's switch sets; the indexes `keyed` on owner and source key,
+  unique, and `produced` on owner and producer), `ch_revisions` (`<source>/<revision>`: binding, the revision that
+  began its epoch, the count of messages, the files, the message chain, the latest time of its messages, what its
+  description costs a read, and the request without messages and files as its JSON text; written once),
+  `ch_receipts` (`<source>/<request id>`), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
+  with what a read charges and cuts by; the index `named` on epoch and message id), `ch_message_pieces`
+  (`<source>/<base>/<position>/<n>`: the text), `ch_raw` (`<source>/<base>/<file>/<byte>`: strides of 1 MiB) and
+  `ch_ingests` (`<owner>/<source key>`: who owns the content that no revision holds). An epoch is the content of
+  revisions that each extend the one before; it is named by its source and the revision that began it. A revision
+  holds the messages below its count and the bytes of each raw file below that file's size, and **every read reads
+  a revision below its counts**.
+- **A text is pieces**: the bytes of its UTF-8 form in steps of 64 KiB, each byte stored as the code point of its
+  number, so that the server cuts and measures a text by bytes (it cuts a string only between characters, and has
+  no operator on binary); and beside each step a slice of the text's fold (at most 128 KiB) followed by the next
+  12 288 bytes of the fold, the longest fold of a literal that Find takes, so that an occurrence lies whole in the
+  piece where it begins. A byte above 0x7F takes two bytes in the store.
+- **`ingest`.** A unit that only reads decides (the port's refusals in PostgreSQL's order, or the receipt of a
+  repeat) and reads what the request may extend; the content is cut in the process; then the units that may write,
+  each of which decides again at its own state before its first write. An ingest that fits one unit (25 000
+  documents, 100 000 index entries, 32 MiB of content) is one unit of inserts: content, revision, source, the jobs'
+  head switch and the receipt together. **A larger one writes its content in units of its own, each within those
+  bounds, and names it in a last one**, so an ingest is bounded by the configuration alone. Meanwhile the document
+  of `ch_ingests` says that the source holds content that no revision holds, and no reader finds any of it. An
+  ingest that meets that document, of an attempt in flight or of an abandoned one, takes the ownership over in its
+  first unit, deletes in bounded units what no revision holds, writes its own content and names it; the attempt it
+  took over fails at its next unit, `ConflictWithWriter` (state `ingest-owner`), and is made again by its caller.
+- **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
+  content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
+  of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
+  A page of messages reads the numbers of its positions, is cut and charged by them, and then reads the heads and
+  the pieces by two ranges of keys. A status page counts and pages by the jobs' index of their owners. Find is
+  statements over the pieces' folds that the server matches by bytes, in the order of the keys. The context of a
+  message is computed in the process from numbers: whether a byte continues a scalar, and what a part of a text
+  measures. Every statement of a read under an admitted budget, and of Find and the context whatever their budget,
+  is ended after 5 seconds (`DeadlineExceeded`; `deadline` from the two), the reads of the reader's user and of the
+  indexing epoch among them.
+- **Other than on ClickHouse.**
+  - Nothing is staged: a revision's content is written inside units. So a unit of an ingest lasts as long as its
+    content takes to write, the process's other writing units wait behind it (a renewal of a lease among them),
+    and of two processes' open units the one that ends later is refused and its ingest made again by the caller
+    (`StoreUnits`: 20 times): a large ingest beside a second process that commits often can use its repeats up and
+    is then answered as an unavailable store. Two ingests of one source that are both larger than a unit take the
+    ownership from each other until one of them names its revision or one caller's repeats are used up.
+  - What an abandoned attempt of a large ingest wrote (a process that ended between two of its units) stays, read
+    by nobody, until the next ingest of that source deletes it. Nothing sweeps it.
+  - One document holds 16 MiB (`MongoStore.DocumentBytes`). A text and a raw file are cut and have no bound of
+    their own; a request whose revision's document (the request without messages and files) or one of whose
+    messages without its text would measure more is refused whole, `UnitTooLarge` (states `revision-row`,
+    `message-row`), before anything is written. On ClickHouse a revision's row holds 11 MiB; PostgreSQL has no
+    such bound.
+  - Not stored, because no member that is built here reads them: the fragments of the lexical projection
+    (`ArchiveProjection.fragments`, which `ingest`'s port states and the archive index reads) and the keys of raw
+    records (which uploads read). The first would be a collection keyed as the pieces are, the second one keyed
+    `<source>/<base>/<record>`. Nor the archive projection of a head and the digest state of a raw file.
+  - Nothing removes a source or sets `tombstone`; a source is read by its owner alone. The raw files' port is not
+    built: `Content.raw` reads a file whole, for the suites.
+  - The rows that a context read charges between its view and its excerpts are those of the storage on
+    ClickHouse, not PostgreSQL's (the port leaves them to the backend).
+- **What does not hold, as on ClickHouse.** Find has no index: it reads every fold of the revision past its cursor
+  until its page is full, half a GiB of folds a second in the run below, and answers `deadline` for a revision
+  whose folds take longer than 5 seconds. A status page's count reads every key of the reader's jobs in their
+  index, and a page at an offset skips the keys before it.
+- **What it costs** (`MongoContentMeasurement`, run by hand on an owned server under production's limits; one run,
+  load 90 to 106; medians of 51 ingests and of 21 reads). An ingest of 20 messages of 300 bytes: a first revision
+  16 statements, in a unit that reads and one that writes, 28 ms; an append of two messages 20 statements, 21 ms.
+  10 000 such messages: one unit of 20 004 documents, 1.0 s. 100 101 messages without a text: 6 units, 2.2 s. 50 000 messages of 1 KiB (121 MiB of texts and raw): 9
+  units, 7.7 s. One message of 20 MiB of two-byte letters with as much raw: 4 units, 1.2 s. `session` 3.9 ms; a
+  page of 100 messages 7 to 9 ms, at any position; `locateMessage` 2.3 ms; a status page 4.4 ms; the message of 20
+  MiB read back in 166 ms. Find over 50 000 messages (59 MiB of folds): 126 ms where no message matches, 105 ms
+  for a page of every 500th, 5.8 ms where every message matches. The context of a message, 2 048 bytes a side
+  across four messages or 64 bytes a side inside the message of 20 MiB: 10 ms.
+- Tests: the legs `ArchiveMongoTest` (5 cases), `SessionReadsMongoTest` (4), `SessionReadsBoundaryMongoTest` (2,
+  one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (9) and `MessageContextMongoTest`
+  (12), declared in `MongoContentLegs.scala`: the contracts' cases that name Content, Find and Context and no other
+  part. `MongoContentRowsTest`: each document field by field, a document that is not this store's (`stored-row`),
+  who may read a source, the ranges of keys, what a document measures, and a revision cut and read back.
+  `MongoIngestTest`: what a first revision, an append, an equal and a replacing revision write; the refusals and
+  the replay; the jobs of a head switch; the decision of the unit that writes; two stores; the bound of a document
+  at its last byte; a message of 20 MiB; and an ingest larger than a unit under small bounds: its units, an
+  attempt abandoned for a source that exists and for one that does not, a take-over between two units in one
+  process and with two stores, and that every unit decides again. `MongoSessionReadsTest`: who reads, the views,
+  the charges and that the statements before a charge answer numbers, pages across the appends of an epoch, the
+  status page, the last step, a read beside a writer and beside an ingest in flight, a claim's reads, the bound
+  of an admitted statement. `MongoFindTest`: Find over generated texts and literals against the port's rule and
+  the context over generated anchors and budgets against the in-memory reader, in texts of many pieces; a
+  message of megabytes; one state while a revision lands; the costs, the bounds and `deadline`. `CaseSeam`
+  (`MongoIngestTest.scala`) is a case's place before a named unit or inside it before its commit.
+
 **Jobs: the queue, its claims, the operations of a claimed job and the records of a failure** (unit C3a of the build;
 `JobDocs.scala`, `MongoAttempt.scala`, `Authority.scala`, `Claims.scala`, `ClaimOperations.scala`, `Records.scala`,
 `QueueStart.scala`). Built: of `JobClaims` both claims; of `SessionArchive` `defer`, `renew`, `authorizeModelDispatch`,
@@ -1454,15 +1549,15 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   its source, the owner's user and the owner's target, with the owners' indexing and the profiles the deployment
   executes. The source stands for the revision, whose document is written once and never changed. A unit judges
   the claim's lease at its judging instant. No other unit takes effect between a unit's reads and its writes, so
-  the job it writes is the job it read; but a lease ends by the clock and needs no writer, so **a failure's record
-  judges the lease again at the write itself**: its statement writes the job only while the job is Running under
-  the claim's fence and run and the stored end of the lease is later than the server's clock at that statement
-  (`JobDocs.putLeased`: `$$NOW`, which moves on inside a unit). A lease that ends while the record is made leaves
-  the job as it was, and the record answers what it answers a claim that is no longer current; its unit has then
-  sent a write that changed nothing, and ends as a unit that wrote. A renewal, a progress report and a deferral are
-  decided at the judging instant alone (the port asks no more of them; a renewed lease is counted from that
-  instant), and a parking needs no lease. A claim whose attempt this storage did not hand out is refused,
-  `internal`, by every operation that reads the attempt (`MongoAttempt.of`).
+  the job it writes is the job it read; but a lease ends by the clock and needs no writer, so **an operation that
+  writes the job on the strength of the claim's lease judges the lease again at the write itself** (a renewal, a
+  progress report, a deferral, a failure's record): its statement writes the job only while the job is Running
+  under the claim's fence and run and the stored end of the lease is later than the server's clock at that
+  statement (`JobDocs.putLeased`: `$$NOW`, which moves on inside a unit). A lease that ends while the unit runs
+  leaves the job as it was, and the operation answers what it answers a claim that is no longer current; its unit
+  has then sent a write that changed nothing, and ends as a unit that wrote. A parking needs no lease. A claim
+  whose attempt this storage did not hand out is refused, `internal`, by every operation that reads the attempt
+  (`MongoAttempt.of`).
 - **A claim is a unit that only reads, and then units that write only where that read found work** (`Claims`). The
   read asks the users and their targets (two reads by id for one owner, both collections whole for all), then for
   each target profile the Running jobs of the asked owners, whole, with the sources of those the rule can end or
@@ -1479,8 +1574,10 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
 - **The operations of a claim and the records of a failure** are one unit each: the authority's four reads and the
   job's one document. A unit that finds its claim no longer current, or nothing to change, writes nothing and moves
   no head. A record keeps the job's fence, so a repeated call finds the job as the record left it and answers the
-  record (a provider's record only while the owner's indexing admits the claim: `Ended` otherwise, as the port says
-  of it). A hold's end is the unit's reading of the store's clock and the delay. A hold is a try that its deadline
+  record. A provider's record that is repeated is answered as the in-memory archive and the other stores answer
+  it: the owner's indexing is asked of a claim whose owner is enabled and has the claim's target (parked, or `Ended`
+  where the claim no longer holds its job), and every other claim that is no longer current is answered with its
+  record. A hold's end is the unit's reading of the store's clock and the delay. A hold is a try that its deadline
   bounds (`within`): refused `Unavailable` before it begins, or answered, or cut with `OutcomeUnknown` while its
   unit goes on; the same call made again runs after it.
 - **A start and the renewal of the claim order.** The jobs' step of a start reads every unfinished job with its
@@ -1492,12 +1589,11 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   `UnitTooLarge` beyond the bounds of a unit: a job written is one document and five index entries, so production's
   bounds admit a renewal of the claim order of 20 000 unfinished jobs, and a start that ends or fills that many less
   what the rest of its unit writes. A claim judges at most `JobLimits.running` Running jobs of the owners it asks
-  (4096; `internal` beyond, because each decides what the rule may take), so its largest unit writes 4097 jobs; it
-  names at most `JobLimits.asked` owners in a statement (1000) and reads more in groups.
-- **Other than on ClickHouse.** A renewal, a progress report and a deferral judge the lease once, at their unit's
-  judging instant, and not again at the commit: one whose unit came to its write after the lease's end is written
-  (a unit lasts at most the store's bound of a unit), where the storage on ClickHouse answers false; a failure's
-  record judges it again at its write, as there. A lease of no seconds has ended for the next unit at once (there: once the store's millisecond has
+  (4096; `internal` beyond, because each decides what the rule may take), so its largest unit writes 4097 jobs,
+  and of what the jobs it ends kept for their windows what the ledger's bound of a supersession lets it remove
+  (`CheckpointLimits.superseded`, passed by every unit that ends a job); it names at most `JobLimits.asked` owners
+  in a statement (1000) and reads more in groups.
+- **Other than on ClickHouse.** A lease of no seconds has ended for the next unit at once (there: once the store's millisecond has
   passed). A claim reads every Running job of the owners it asks (there: those the rule can act on), which grows
   with the jobs in work, and its candidates of the waiting order pass by the Queued jobs of owners it does not ask.
   The renewal of the claim order and a start's jobs are bounded by the documents of one unit. A job is one document
@@ -1521,12 +1617,14 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   (what each of the four documents must say for a claim to be current), `MongoJobsTest` (two workers of a process and
   two processes never hold one job; a claim's unit that another process overtook is refused and has taken nothing; a
   claim decides again in its unit, and a take that ends a job takes the job that waited for it; the three answers
-  of a record with a deadline; a record whose lease ends inside its unit, and a renewal, a progress report and a
-  deferral in the same place; a provider's and a transient record repeated; a claim with another kind of attempt;
-  a hold by the store's clock; a lease of no seconds; parking; the bounds of a claim's reads and of its units; a
-  start's step and the renewal of the claim order with their bounds), `MongoClaimRuleTest` (over generated queues, a claim of either order does what
+  of a record with a deadline; a record, a renewal, a progress report and a deferral whose lease ends inside their
+  unit; a provider's and a transient record repeated, beside the in-memory archive's answers; a claim with another
+  kind of attempt;
+  a hold by the store's clock; a lease of no seconds; parking; the bounds of a claim's reads and of its units, and
+  the bound of a supersession at every unit that ends a job; a start's step and the renewal of the claim order with
+  their bounds), `MongoClaimRuleTest` (over generated queues, a claim of either order does what
   `ClaimRule` says of the whole queue and writes a unit only where the rule changes a job) and `MongoJobCostsTest`.
-  The suites write their sources and revisions through the documents' own writers.
+  Their sources, revisions and jobs are made by the storage's own ingest and its head switch.
 
 **Jobs: the annotation ledger and the accepted work** (unit C3b of the build; `Values.scala`, `Ledger.scala`,
 `Work.scala`, `CheckpointPorts.scala`). `IndexCheckpoints` is built as far as the storage on ClickHouse has it: the
@@ -1689,8 +1787,8 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   of owners' ids, the bytes of their ids (`JobDocs.textOrder`). A source that was removed is not shown, nor are its
   jobs; a job or a head whose revision the store does not hold is left out, as on the other stores.
 - What the hints of an expression read of the job list and of the collectors is `MongoActivity.read(owner, now,
-  within)`: of an enabled owner whatever its target, each of the read's own statements under `within`; the two
-  reads of the viewer by its id have the store's bound of a statement.
+  within)`: of an enabled owner whatever its target, every statement of the read under `within`, the reads of the
+  viewer by its id among them.
 - Other than on ClickHouse: a job row shows the revision that its source has published
   (`SessionInfo.indexedRevision`) while the owners' indexing is on, from the source's document and at no statement,
   as PostgreSQL shows it (the storage on ClickHouse leaves it out); an owner's rows are found by indexes of the

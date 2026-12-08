@@ -26,7 +26,8 @@ import scala.jdk.CollectionConverters.*
 private[mongodb] object SearchDocs {
   val words: Collection = Collection("ch_words", Vector(SearchEntry.owned))
   val vectors: Collection = Collection("ch_vectors", Vector.empty)
-  private val Embedding = "v"
+  /** The field of a document of `ch_vectors` that holds the piece's vector. */
+  val Embedding = "v"
   private def owned(key: String, owner: String, source: UUID, generation: UUID, ordinal: Int): List[(String, org.bson.BsonValue)] = List("_id" -> Doc.text(key), SearchEntry.Owner -> Doc.text(owner),
     SearchEntry.Source -> Doc.text(source.toString), SearchEntry.Generation -> Doc.text(generation.toString), SearchEntry.Ordinal -> Doc.int(ordinal))
   /** The document of `ch_words` of the piece at `ordinal` of `generation`, a generation of `source`, whose owner is
@@ -37,6 +38,10 @@ private[mongodb] object SearchDocs {
     * precision. */
   def vector(owner: String, source: UUID, generation: UUID, ordinal: Int, values: Seq[Double]): BsonDocument =
     Doc((owned(PieceDocs.key(generation, ordinal), owner, source, generation, ordinal) :+ (Embedding -> Doc.vector(values.iterator.map(_.toFloat).toArray)))*)
+  /** The index entries of a document of `ch_words` that holds `words` words, as it is stored: its key, and of the
+    * index of the words one for each word, or one where it has none. What `SearchEntry.entries` counts of the
+    * document before it is written. */
+  def wordEntries(words: Int): Int = 1 + math.max(1, words)
   val vectorFields: Bson = ContentRows.only(Embedding)
   /** The vector of a document that holds [[vectorFields]]. */
   def vector(stored: Stored): Seq[Double] = stored.vector(Embedding).iterator.map(_.toDouble).toVector

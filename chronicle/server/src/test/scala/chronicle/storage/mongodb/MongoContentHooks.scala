@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Check, LegacyStart, StorePart}
+import chronicle.{Check, LegacyStart, ReadBudget, StorePart}
 import chronicle.api.{ContentView, IngestReceipt, IngestRequest, MessagesResult, RawFile, RawResult}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
@@ -12,16 +12,16 @@ import ponygirls.mongodb.ReadUnit
   * through the storage's own units and building blocks ([[MongoContentHooks]], the object). */
 trait MongoContentHooks {
   protected def storage: MongoStorage
-  private def later(what: String): Nothing = throw new NotBuilt(what, Some("C1"))
   def headSnapshot(reader: String, id: UUID): IngestRequest = MongoContentHooks.headSnapshot(storage, reader, id)
   def ingestLegacy(owner: String, request: IngestRequest): IngestReceipt = storage.ingest(owner, request, LegacyStart.judged(request))
   def raw(reader: String, id: UUID, revision: Int): RawResult = MongoContentHooks.raw(storage, reader, id, revision)
-  def messagesWithin(reader: String, id: UUID, offset: Int, limit: Int, view: ContentView, pageBytes: Long): MessagesResult = later("ContractStore.messagesWithin")
+  def messagesWithin(reader: String, id: UUID, offset: Int, limit: Int, view: ContentView, pageBytes: Long): MessagesResult =
+    storage.messages(reader, id, offset, limit, Some(view), ReadBudget.unrestricted, pageBytes)
 }
 object MongoContentHooks {
-  /** The parts of the archive that this concern has built (`MongoAdapter.parts`): none yet. Unit C1 states here
-    * `StorePart.Content`, `StorePart.Find` and `StorePart.Context`, each once the storage has it. */
-  val parts: Set[StorePart] = Set.empty
+  /** The parts of the archive that this concern has built (`MongoAdapter.parts`): content, Find within a session
+    * and the context of a message. */
+  val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Find, StorePart.Context)
   /** The positions of one read of a revision's messages. */
   private val Page = 1000
   /** The revision `stored` as the request that it was: its envelope, its messages by the storage's own reads of
