@@ -2,7 +2,9 @@ package ponygirls.retrieval
 
 /** Whether every candidate of a fusion has a stored vector. `Required`: each has one, as every caller's candidates
   * had before the value. `Optional`: a candidate may have none (`embedding` is NULL): it has no distance, takes no
-  * place among the vector ranks of the others, and its hybrid score is its lexical part alone. */
+  * place among the vector ranks of the others, and its hybrid score is its lexical part alone: the reciprocal of
+  * 60 and its lexical rank where it has lexical credit (`lex>0`), and 0 where it has none. The lexical ranks are
+  * of all candidates, those without a vector included. */
 enum CandidateVectors { case Required, Optional }
 
 /** Shared executable PostgreSQL ranking policy. Authorization remains inside each
@@ -27,7 +29,11 @@ object CandidateSql {
     * ([[CandidateVectors.Optional]]): the first form's lexical part, and the vector part of a candidate that has a
     * distance alone. A candidate without a vector has a NULL distance, which the vector ranks order after every
     * distance, so the ranks of the candidates that have one are numbered as without it; its own vector rank is not
-    * read, and its score is its lexical part. [[score]] is the first form and is not changed by this one. */
+    * read, and its score is its lexical part: `1.0/(60+lr)` where `lex>0`, and 0 where its document satisfies the
+    * query without credit (a query of negated terms alone), with which it stays a candidate after every candidate
+    * of a positive score. `lr` numbers all candidates, so a candidate without a vector that has more credit
+    * stands before one with a vector, whose lexical rank is then later than among the candidates with a vector
+    * alone. [[score]] is the first form and is not changed by this one. */
   private def scoreWithoutVectors: String =
     s"(CASE WHEN lex>0 THEN 1.0/(${CandidatePolicy.reciprocalRankConstant}+lr) ELSE 0 END)+(CASE WHEN distance IS NULL THEN 0 ELSE 1.0/(${CandidatePolicy.reciprocalRankConstant}+vr) END)"
   /** The type of a stored vector, to which a statement casts the query's vector that it is given as a parameter:

@@ -33,9 +33,21 @@ private[chronicle] enum VectorWay { case Index, Sessions, Scope }
   * names it, and what that door sends does not change. Under [[WordReach.Every]], for the web's door alone, the
   * word leg also takes the admitted pieces that have no vector of the deployed embedding space (a session that
   * waits after a change of the embedding model): such a piece is a candidate by its words alone, in no vector leg,
-  * without a distance, scored by its lexical rank ([[ponygirls.retrieval.CandidateVectors.Optional]]). The wider
-  * reach drops one test, the profile's; who may be found is decided by the admission and by the test of the
-  * published generation's piece, which stand in both forms of the leg under either reach. */
+  * without a distance, scored by its lexical part alone ([[ponygirls.retrieval.CandidateVectors.Optional]]): the
+  * reciprocal of 60 and its lexical rank where it has lexical credit, and 0 where its list satisfies the text
+  * without a word of it (a text of negated terms alone). The wider reach drops one test, the profile's; who may
+  * be found is decided by the admission and by the test of the published generation's piece, which stand in both
+  * forms of the leg under either reach.
+  *
+  * What the wider reach changes for an embedded candidate (4.7; OR.R37): never its distance. The lexical ranks
+  * are of all candidates, so its lexical rank is later by the waiting candidates that precede it by their words,
+  * the score of an embedded match is lower by that, and the order of two embedded candidates can differ between
+  * the reaches. Its vector rank and the set of the embedded candidates are those of [[WordReach.Embedded]] where
+  * at most a window of admitted pieces match the words; with more, the window's best by words are taken of all
+  * matches, a waiting piece can stand there in the place of an embedded match, which is then a candidate under
+  * [[WordReach.Embedded]] alone where the vector leg has it not, and an embedded candidate farther from the query
+  * has an earlier vector rank. A text can be under the bound under [[WordReach.Embedded]] and over it under
+  * [[WordReach.Every]]. */
 private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLegBudget,ranking: LexicalRanking) {
   private def space: Sql.Param = EmbeddingSpaceDescriptor.from(config.embedding).id
   private val window=SearchPolicy.candidatesPerLeg
