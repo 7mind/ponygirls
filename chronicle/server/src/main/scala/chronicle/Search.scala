@@ -412,7 +412,7 @@ private[chronicle] enum PlaceForms { case Sent, Withheld }
   *    scope, for a text without a phrase, in two steps; under a scope, for every text with an indexable part. */
 private[chronicle] enum Ranked { case Every, Many, Placed }
 object LexicalRanking {
-  val production: LexicalRanking = LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,SearchPolicy.rankedPieces,SearchPolicy.rankedWindow)
+  val production: LexicalRanking = LexicalRanking(SearchPolicy.rankedPieces,SearchPolicy.rankedSessionPieces,SearchPolicy.rankedPieces,SearchPolicy.rankedWindow,hybridPieces=SearchPolicy.hybridPieces)
 }
 /** `ann`: the statement holds a semantic leg (CTE `ann`) whose rows the page reports. */
 private[chronicle] final case class SearchStatement(sql: String,args: List[Sql.Param],ann: Boolean=false)
