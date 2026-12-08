@@ -92,8 +92,8 @@ that is `unit-too-long` where the server's answer arrives within the client's wa
 bound and 5 s), and `store-unavailable` where it does not.
 
 A store on this runtime therefore bounds its units by what it puts into them, and refuses beyond its bound itself:
-**at most 25 000 documents and 100 000 index entries a unit (`_id` and every element of an indexed array count), and
-some tens of MiB**; what is larger is several units.
+**at most 25 000 documents and 100 000 index entries a unit (`_id` and every element of an indexed array count:
+`MongoStore.UnitDocuments`, `UnitIndexEntries`), and some tens of MiB**; what is larger is several units.
 
 ## What was measured
 

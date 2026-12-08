@@ -183,6 +183,13 @@ object MongoStore {
   /** What one document may hold, in bytes of its BSON form: the server's `maxBsonObjectSize`, which no configuration
     * of a deployment changes. A unit that writes a larger one fails `unit-too-large`. */
   val DocumentBytes: Int = 16 * 1024 * 1024
+  /** What a store on this runtime lets one unit write at the most: documents, and index entries (`_id` and every
+    * element of an indexed array count). The server gives no such bound and no one answer beyond it: at a cache of
+    * 1 GiB a transaction failed from about 200 000 records and index entries together, as too large, as a writer's
+    * conflict at every try, or by a statement that stalled (the README, "What a unit can hold"). These are half of
+    * that and less; a store counts what its units write and refuses `unit-too-large` beyond them itself. */
+  val UnitDocuments: Int = 25000
+  val UnitIndexEntries: Int = 100000
   private val CommitPause = 100.millis
   /** Acknowledged by a majority of the replica set, from the journal. */
   private[mongodb] val Durable: WriteConcern = WriteConcern.MAJORITY.withJournal(true)
