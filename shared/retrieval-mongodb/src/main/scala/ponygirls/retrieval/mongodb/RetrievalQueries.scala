@@ -73,12 +73,13 @@ private[mongodb] final class RetrievalQueries(ns: String) {
   /** The jobs of `profile`'s queue that a claim may take, by the documents of their sources: not expired at `expiry`
     * (the caller's clock), allowed by their owners, and due. A queued job is due when its earliest retry is not after
     * `retry` (the caller's clock, in microseconds); a claimed job when its lease has ended at `at` (the store's
-    * clock, in microseconds) or, with `everyClaimed`, whatever its lease: an account-controlled index then decides by
-    * the owners' preferences, which no filter can add up. */
+    * clock, in microseconds: the lease is not after it, which is exactly where its claim is no longer current) or,
+    * with `everyClaimed`, whatever its lease: an account-controlled index then decides by the owners' preferences,
+    * which no filter can add up. */
   def due(profile: String, expiry: String, retry: Long, at: Long, allowance: Allowance, everyClaimed: Boolean): Vector[BsonDocument] = {
     val queued = all(List(Doc("job.state" -> Doc.text(JobState.Queued.code)), any(Doc("job.retry" -> BsonNull.VALUE), Doc("job.retry" -> Doc("$lte" -> Doc.long(retry))))))
     val claimed = if (everyClaimed) Doc("job.state" -> Doc.text(JobState.Running.code))
-      else all(List(Doc("job.state" -> Doc.text(JobState.Running.code)), Doc("job.lease" -> Doc("$lt" -> Doc.long(at)))))
+      else all(List(Doc("job.state" -> Doc.text(JobState.Running.code)), Doc("job.lease" -> Doc("$lte" -> Doc.long(at)))))
     Vector(namespace, Doc("queue" -> Doc.text(profile)), unexpired(expiry)) ++ allowed("owners", allowance) :+ any(queued, claimed)
   }
   /** The key of the index `queue`, which the claim's read is told to use. */

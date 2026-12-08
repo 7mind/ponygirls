@@ -2,7 +2,6 @@ package ponygirls.retrieval.mongodb
 
 import io.circe.Json
 import java.time.Instant
-import java.time.temporal.ChronoUnit
 import java.util.UUID
 import org.bson.BsonDocument
 import ponygirls.mongodb.{Doc, MongoFailure, MongoStore, Stored, WriteUnit}
@@ -264,9 +263,10 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   }
 
   def fail(claim: WorkClaim, now: Instant): Option[Instant] = current(claim).map { (key, held, taken) =>
-    val retryAt = now.plusNanos(RetrievalUnit.retryDelay(claim.attempt).toNanos).truncatedTo(ChronoUnit.MICROS)
-    make(Vector(left(key, held, held.copy(job = Some(taken.copy(state = JobState.Queued, lease = None, retry = Some(micros(retryAt))))))))
-    retryAt
+    // `now` cut to the microsecond and the back-off, which is whole microseconds: `invalid` where 64 bits do not hold it.
+    val retry = micros(now, RetrievalUnit.retryDelay(claim.attempt).toMicros)
+    make(Vector(left(key, held, held.copy(job = Some(taken.copy(state = JobState.Queued, lease = None, retry = Some(retry)))))))
+    Doc.ofMicros(retry)
   }
 }
 private[mongodb] object RetrievalWrites {

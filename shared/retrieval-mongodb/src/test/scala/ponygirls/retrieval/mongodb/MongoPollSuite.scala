@@ -191,4 +191,48 @@ final class MongoPollSuite extends ServerSuite {
     } finally held.end()
     assertEquals(run(store.claim(30, t0)).map(claim => (claim.sourceId, claim.attempt)), Some(("due", 1)), "the refused claims claimed nothing")
   }
+
+  database.test("a lease has ended at its own instant: in a unit whose instant is the lease's, the claim is not current and its job is due, in the look and in the claim, without account control and with it") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
+    List(None, Some(policy)).foreach { controlled =>
+      val namespace = s"instant-${controlled.nonEmpty}"
+      val adapter = backend.adapter(namespace, Some(profile), Window, controlled)
+      backend.store.write(adapter.on(_).put(one("claimed").copy(owners = Set("owner"))))
+      val claim = backend.store.write(adapter.on(_).claim(30, t0)).get
+      val observed = backend.store.write { unit =>
+        // The lease of the claimed job is set to this unit's own instant, which the unit reads once.
+        unit.in(MongoRetrieval.Sources).updateAll(Doc("ns" -> Doc.text(Keys.base64(namespace))), Doc("$set" -> Doc("job.lease" -> Doc.long(Doc.micros(unit.now)))))
+        val view = adapter.on(unit)
+        val current = try { view.requireCurrent(claim); true } catch { case refused: RetrievalError if refused.code == "stale-claim" => false }
+        val looked = new RetrievalViews(adapter, unit).due(30, t0).map(found => Keys.id(Keys.base64(namespace), found.key))
+        (current, looked, view.claim(30, t0).map(next => (next.sourceId, next.fence)))
+      }
+      assertEquals(observed, (false, Some("claimed"), Some(("claimed", claim.fence + 1))), namespace)
+    }
+  }
+
+  database.test("an instant of the caller's clock that 64 bits of microseconds do not hold is invalid, the greatest and the least instants among them: for a claim in a unit, for the look of the store's own claim and for the return of a current claim; nothing is written and the claim stays current") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val store = backend.adapter("instants", Some(profile), Window, None).units(backend.store)
+    run(store.unit(_.putAll(List(one("claimed"), one("due")))))
+    val claim = run(store.unit(_.claim(3600, t0))).get
+    val before = backend.held("instants")
+    // The last instant that microseconds hold, to its last nanosecond, is read to the nearest microsecond: one beyond.
+    val last = Doc.ofMicros(Long.MaxValue)
+    List(Instant.MAX, Instant.MAX.minusSeconds(1), Instant.MIN, last.plusNanos(1000), last.plusNanos(999), last.plusNanos(500)).foreach { beyond =>
+      assertEquals(run(store.unit(_.claim(30, beyond)).attempt).left.map(ControlledFixtures.refusal), Left("invalid"), s"a claim at $beyond")
+      assertEquals(run(store.claim(30, beyond).attempt).left.map(ControlledFixtures.refusal), Left("invalid"), s"the look at $beyond")
+    }
+    // A return adds the back-off to the instant it is given: an instant whose sum is beyond is refused as one that is.
+    List(Instant.MAX, Instant.MAX.minusSeconds(1), Instant.MIN, last.plusNanos(1000), last, last.minusSeconds(1)).foreach { beyond =>
+      assertEquals(run(store.unit(_.fail(claim, beyond)).attempt).left.map(ControlledFixtures.refusal), Left("invalid"), s"a return at $beyond")
+    }
+    assertEquals(backend.held("instants"), before)
+    run(store.read(_.requireCurrent(claim)))
+    // Within the bound: the last instant whose back-off microseconds hold.
+    val within = last.minusSeconds(2)
+    assertEquals(run(store.unit(_.fail(claim, within))), Some(last))
+    assertEquals(run(store.claim(30, last.plusNanos(499))).map(_.sourceId), Some("claimed"), "the returned job is due at its instant, read to the nearest microsecond")
+  }
 }

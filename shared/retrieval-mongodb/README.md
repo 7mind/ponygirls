@@ -146,6 +146,10 @@ nothing. An account-controlled index adds the owners' preferences to the read an
 candidate, 16 at a time: the first that is queued, or whose lease has ended, or whose claim was taken under another
 fence of its owners' preferences than they have now, is the due one.
 
+A lease has ended at every instant that is not before it: at its own instant the claim is no longer current and its
+job is due. A `now` that 64 bits of microseconds do not hold is `invalid`, for a claim and for the return of one
+(`fail`), whose back-off is added to it.
+
 **The store's clock** is `unit.now`, the server's, read once a unit. **A lease is judged once a unit**, at that
 instant: a unit that began inside the lease commits also when the lease ends before its commit, at most the store's
 bound of a unit (45 s) later. It is sound, since no other claim of the job can have committed in between (serial

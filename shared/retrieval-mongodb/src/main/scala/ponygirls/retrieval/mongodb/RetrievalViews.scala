@@ -116,7 +116,8 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   protected def at: Long = Doc.micros(unit.now)
   /** The source and the job of a claim that is current: nothing of what the claim was taken under has changed (epoch,
     * version, chunks, profile, eligibility, the owners' preferences), the job is the claim's (id, fence, run) and its
-    * lease has not ended at the unit's instant, nor has the source expired there. */
+    * lease has not ended at the unit's instant, nor has the source expired there. A lease has ended at every instant
+    * that is not before it: at its own instant the claim is no longer current and its job is due ([[due]]). */
   protected def current(claim: WorkClaim): Option[(String, SourceDoc, JobDoc)] = {
     sourceId(claim.sourceId); encodable(claim.version)
     val key = keyOf(claim.sourceId)
@@ -140,9 +141,11 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   def requireCurrent(claim: WorkClaim): Unit = { claimed(claim); () }
 
   protected def lease(seconds: Int): Unit = RetrievalChecks(seconds > 0 && seconds <= RetrievalUnit.MaxLeaseSeconds, "invalid", "invalid retrieval lease")
-  /** An instant of the caller's clock in whole microseconds, `invalid` beyond what 64 bits hold. */
-  protected def micros(instant: Instant): Long =
-    try Doc.micros(instant) catch { case _: ArithmeticException => throw RetrievalError("invalid", "retrieval instant outside its bounds") }
+  /** An instant of the caller's clock in whole microseconds, cut and not rounded, and `more` of them beside:
+    * `invalid` where 64 bits do not hold the instant or the sum. Nothing is added to the instant itself, which need
+    * not hold it. */
+  protected def micros(instant: Instant, more: Long): Long =
+    try Math.addExact(Doc.micros(instant), more) catch { case _: ArithmeticException => throw RetrievalError("invalid", "retrieval instant outside its bounds") }
 
   /** What a claim asks first, in a unit that writes and in one that only looks: `claim`'s refusals in `claim`'s order
     * (the lease; with a profile, the instant), then the read of the profile's queue, in the order of the sources'
@@ -158,7 +161,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     lease(leaseSeconds)
     index.profile.flatMap { configured =>
       // Back-off is kept to the microsecond and `now` read to the nearest one; the source's expiry is compared exactly.
-      val retry = micros(if (now.getNano % RetrievalViews.NanosPerMicro >= RetrievalViews.NanosPerMicro / 2) now.plusNanos(RetrievalViews.NanosPerMicro.toLong) else now)
+      val retry = micros(now, if (now.getNano % RetrievalViews.NanosPerMicro >= RetrievalViews.NanosPerMicro / 2) 1L else 0L)
       val expiry = Moment.of(now)
       val instant = at
       def read(found: BsonDocument): (String, SourceDoc, JobDoc) = {
@@ -176,7 +179,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
           val page = sources.all(Query(queries.all(clauses ++ beyond.map(key => Doc("_id" -> Doc("$gt" -> Doc.text(key)))))).sorted(queries.byKey).limited(RetrievalViews.CandidatesPerRead)
             .hinted(queries.queueIndex)).map(read)
           found = page.iterator.flatMap { (key, held, job) =>
-            preference(held.owners).filter(policy => job.state == JobState.Queued || job.lease.exists(_ < instant) || !job.preference.contains(policy)).map(Due(key, held, job, _))
+            preference(held.owners).filter(policy => job.state == JobState.Queued || job.lease.exists(_ <= instant) || !job.preference.contains(policy)).map(Due(key, held, job, _))
           }.nextOption()
           beyond = page.lastOption.map(_._1)
           more = page.size == RetrievalViews.CandidatesPerRead
