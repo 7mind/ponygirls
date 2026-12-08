@@ -154,11 +154,10 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     val raw=messages.map(message => Json.obj("id"->Json.fromString(message.id),"text"->Json.fromString(message.text)).noSpaces+"\n").mkString
     base.copy(metadata=base.metadata.copy(title=title,project=Some(project),tags=Nil),messages=messages,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
   }
-  private def claim(s: PostgresStore,owner: String,session: UUID): Claim = {
-    val taken=s.postgres.claim(Set(s.config.profile),ClaimScope.Owner(owner),300).get
-    assertEquals(taken.sessionId,session)
-    taken
-  }
+  /** The claim of the job of `session`: the owner's waiting jobs are claimed in their order until it comes (a
+    * head that the fixture leaves waiting is claimed before it and stays unpublished). */
+  private def claim(s: PostgresStore,owner: String,session: UUID): Claim =
+    Iterator.continually(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner(owner),300)).take(4).takeWhile(_.isDefined).flatten.find(_.sessionId==session).getOrElse(fail(s"no job of $session to claim"))
   /** One piece a message, the piece of message `i` at `theta+step*i` from the query. */
   private def pieces(session: UUID,request: IngestRequest,theta: Double,step: Double): List[IndexedChunk] =
     Fragments.split(request.messages).zipWithIndex.map((chunk,index) => IndexedChunk(chunk.copy(sessionId=session),at(theta+step*index,index*2.399)))
