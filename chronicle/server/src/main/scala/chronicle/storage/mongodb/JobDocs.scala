@@ -194,9 +194,9 @@ private[mongodb] object JobDocs {
     * source, or the job of one claim. */
   def superseded(unit: WriteUnit, jobs: Seq[StoredJob]): Unit = superseding(unit, jobs).write(unit)
   /** `reseedClaimOrder`'s writes: every unfinished job waits from `at` and is filed as bulk work when it was retried
-    * (its ledger's budget epoch is above 0), else as fresh work. Two uniform updates, which change nothing else of a
-    * job; returns how many jobs were written and how many of them were filed bulk. Its unit has counted the
-    * unfinished jobs and admitted them ([[Unfinished]], [[count]]). */
+    * (its ledger's budget epoch is above 0: [[QueueStart.bulkWork]], as a filter), else as fresh work. Two uniform
+    * updates, which change nothing else of a job; returns how many jobs were written and how many of them were
+    * filed bulk. Its unit has counted the unfinished jobs and admitted them ([[Unfinished]], [[count]]). */
   def reseed(unit: WriteUnit, at: Instant): (Long, Long) = {
     def filed(bulk: Boolean): Long = collection.in(unit).updateAll(
       Filters.and(Unfinished.filter, if (bulk) Filters.gt(RetryEpoch, Doc.long(0L)) else Filters.lte(RetryEpoch, Doc.long(0L))),
