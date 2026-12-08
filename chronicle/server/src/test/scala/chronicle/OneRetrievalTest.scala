@@ -249,6 +249,20 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     checks.foreach((name,_) => test(name) { outcomes.get.getOrElse(name,fail(s"the fixture $fixture did not reach this case")).get })
   }
 
+  /** What makes the walk of the statement of before whole on this suite's fixtures, held of each of them: no vector
+    * stands at more search rows than the vector index keeps at one of its elements ([[PieceArchive.tiedPlaces]]:
+    * with 600 pieces at one vector a walk left pieces of another group out of its reach). A case that compares a
+    * page with the page of [[before]] takes that walk whole; the door completes a short walk and the statement of
+    * before, run once, does not. The vectors are counted as the index holds them, each a unit vector of 2-byte
+    * numbers; a search row is counted for its vector, so a text that several pieces share counts for each. */
+  private def walkable[F](made: PostgresStore => F)(s: PostgresStore): F = {
+    val fixture=made(s)
+    val vector=s"l2_normalize((${PostgresAdapter.vectorText(stored(s),"sc")})::vector)::halfvec(${SearchPolicy.dimensions(s.config)})::text"
+    val most=count(s,s"SELECT COALESCE(max(placed.rows),0) FROM (SELECT count(*) AS rows FROM (SELECT $vector AS place FROM ch_search_chunks sc) at WHERE at.place IS NOT NULL GROUP BY at.place) placed")
+    assert(most>=1 && most<=archive.tiedPlaces,s"$most search rows at one vector")
+    fixture
+  }
+
   // ---- The states ----
 
   private def snapshot(title: String,project: String,texts: List[String]): IngestRequest = {
@@ -394,7 +408,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     }
   }
 
-  cases("the states",states)(
+  cases("the states",walkable(states))(
     "specified: authorization through the door, where the vector leg is exact (the reader has fewer pieces than a window, a filter, a scope): each page is the model's over the pieces the exact search admits, in semantic and in hybrid mode, for a word, a phrase, negated terms and negated terms alone, under the product's bound of the word leg and under a bound of 3, with 64 MB and with 4 MB of working memory; and no page, count or representing piece is of a session or a row that the fixture lists as hidden, where the hidden rows lie nearest the query and hold the words" -> { (s,f) =>
       val texts=List("needle","copper","half","finding7","needle -later","\"needle thread\"","-later","-needle -copper","harbour")
       def compared(d: Door,label: String,reader: String,filter: SearchFilter,scope: Option[List[UUID]],bounds: List[Int]): Unit =
@@ -639,7 +653,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     Profiled(filler,near,far,zero)
   }
 
-  cases("the profiles",profiled)(
+  cases("the profiles",walkable(profiled))(
     "specified: ruling 4 (a): a piece of a profile of another embedding space is no candidate of the word leg of a hybrid search, in each of the leg's two forms: the session that the words alone find is a hit and is represented by its best piece of a compatible profile, where the piece of the other space holds the word most often" -> { (s,f) =>
       val q=asked("profword",SearchMode.Hybrid)
       val module=new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production)
@@ -701,7 +715,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     Paged(pairs,level,rest,nearby,dotted,crowd)
   }
 
-  cases("the pages",paged)(
+  cases("the pages",walkable(paged))(
     "specified: ruling 6, 2a: a full page: of 22 sessions found, the pages of 1, of 5 and of 7 sessions at every offset are the model's and are the slices of the whole answer, in semantic and in hybrid mode, where the two scores at an edge of a page are equal: six sessions at one vector, and six pairs of sessions whose places by the words and by the vector are exchanged" -> { (s,f) => door(s) { d =>
       val admitted=pieces(s,"c",none,"pageword")
       assertEquals((admitted.size,admitted.map(_.session).toSet,admitted.count(_.holds)),(f.ofC.size,f.ofC.toSet,2*pagePairs))
@@ -777,7 +791,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     (sessions,rows)
   }
 
-  cases("the archive",archive.plant)(
+  cases("the archive",walkable(archive.plant))(
     "specified: 4.8, K3: under a filter, on an archive of 31,800 pieces: the count is sent first; a filter that leaves fewer pieces than a window, or more and at most the exact bound, is answered by the admitted sessions' pieces ranked exactly, with no statement that walks a vector index, and the page is the model's, under the product's bound of the word leg and under a bound of 3; a filter that leaves more than the exact bound walks the index, and its page is the page of the statement of before; nothing of a page is hidden, where 3,020 hidden rows lie nearest the query and hold every word" -> { (s,f) => door(s) { d =>
       val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
       val budget=SemanticLegBudget.production
