@@ -165,6 +165,64 @@ final class MongoPublicationTest extends munit.FunSuite with MongoPublicationFix
     assertEquals((kept.phase, kept.step, kept.last.piece, keys(fixture, PieceDocs.collection).count(_.startsWith(kept.generation.toString)), publishedOf(narrow, third.session)), (StagedPhase.Pieces, 0, -1L, 0, None))
   }}
 
+  private def worker(archive: SessionArchive, of: Config, model: ProblemPassageAnnotator): Worker = ModelFixtures.worker(archive, model, new PublicationFixtures.Vectors, of, new WorkerLog().logger)
+  /** The worker's attempts over `archive` until no job waits: each job's accepted work replayed as the rows of its publication. */
+  private def drain(archive: SessionArchive, of: Config, model: ProblemPassageAnnotator): Unit = while (worker(archive, of, model).once.unsafeRunSync()) {}
+  /** What a reader is shown of a view, with the ids of the passages replaced by their places: rows carry the ids of the runs that wrote them. */
+  private def placed(storage: MongoStorage, source: UUID, view: ContentView, reader: String = "a"): Outline.Content = {
+    val content = read(storage, source, view, reader)
+    content.copy(passages = content.passages.map(passage => passage.copy(id = new UUID(1, passage.ordinal))))
+  }
+
+  for (horizon <- List(ProblemRows.metadataHorizonWindows, 2))
+  test(s"the worker's publications of a session that grows (metadata horizon $horizon): each append is published as the next version of the root's lineage, from annotations of the windows from its parent's cut on only, and reads, through every page of passages, spans and chunks, as a root of the same revision of another source does, where the open passage's summary and tags change and after it closed; every earlier view reads as when it was published; a version writes the pieces that it holds as its own and no piece that it shares; after each switch and the worker's retirement a search selects exactly the pieces that the published generation holds, no other entry exists, and the lineage's tag counts and the session's generated tags are those pieces' tags") { MongoFixture { fixture =>
+    import PublicationFixtures.{long, request, windows, Scripted}
+    val of = config.copy(indexing = config.indexing.copy(metadataHorizonWindows = horizon))
+    val storage = started(fixture, of = of)
+    val model = new Scripted
+    val revisions = List(long(150), long(260), long(300, 270))
+    val first = storage.ingest("a", request(revisions.head)); drain(storage, of, model)
+    val source = MongoContentHooks.headSnapshot(storage, "a", first.sessionId).source
+    assertEquals((model.calls.get, jobOf(storage, first.jobId).state), (windows(revisions.head), JobState.Complete))
+    val views = mutable.ListBuffer(viewOf(storage, first.sessionId) -> placed(storage, first.sessionId, viewOf(storage, first.sessionId)))
+    assert(views.head._2.passages.nonEmpty && views.head._2.chunks.nonEmpty, "the root holds passages and pieces")
+    /** What a search reads of the session is what its published generation holds, and nothing else is kept. */
+    def searchable(): Unit = {
+      val pieces = held(storage, first.sessionId).sorted
+      val scope = storage.reading(Published.get(_, first.sessionId)).getOrElse(fail("the source has no scope document"))
+      val tags = TagCounts.counted(read(storage, first.sessionId, viewOf(storage, first.sessionId)).chunks.map(_._3))
+      assertEquals((keys(fixture, SearchDocs.words).sorted, keys(fixture, SearchDocs.vectors).sorted, selected(fixture, storage).view.mapValues(_.sorted).toMap), (pieces, pieces, Map(first.sessionId -> pieces)))
+      assertEquals((tagCounts(storage, scope.lineage), scope.generated, rows(fixture, TagCounts.deltas.collection)), (tags, tags.keys.toVector.sorted(using TextOrder.codePoints), Vector.empty))
+    }
+    searchable()
+    for ((values, revision) <- revisions.zipWithIndex.drop(1)) {
+      val asked = model.calls.get
+      val job = storage.ingest("a", request(values, Some(source), revision)).jobId; drain(storage, of, model)
+      assertEquals(model.calls.get - asked, windows(values) - (windows(revisions(revision - 1)) - 1), "the windows from the parent's cut on")
+      val published = viewOf(storage, first.sessionId)
+      val incremental = placed(storage, first.sessionId, published)
+      assertEquals((published.revision, jobOf(storage, job).state, publications(storage).retirements, rows(fixture, StagedDocs.collection)), (revision + 1, JobState.Complete, 0, Vector.empty))
+      searchable()
+      views += (published -> incremental)
+    }
+    // The same revisions published whole, as roots of other sources: what each version has to read as.
+    for (((values, revision), (_, incremental)) <- revisions.zipWithIndex.drop(1).zip(views.toList.drop(1))) {
+      val whole = storage.ingest("b", request(values)); drain(storage, of, new Scripted)
+      assertEquals(incremental, placed(storage, whole.sessionId, viewOf(storage, whole.sessionId), "b"), s"revision ${revision + 1}")
+    }
+    views.foreach((pin, read) => assertEquals(placed(storage, first.sessionId, pin), read, s"the view of revision ${pin.revision}"))
+    // One lineage, the root's, in versions 0, 1 and 2.
+    val lineage = views.head._1.generationId.get
+    val versions = storage.reading(unit => Generations.versions(unit, lineage, 10).flatMap(version => Generations.get(unit, version.generation)))
+    assertEquals((versions.map(of => (of.version, of.lineage, of.revision)), views.map(_._1.generationId).toList), (Vector(0, 1, 2).map(version => (Option(version), lineage, version + 1)), versions.map(of => Option(of.id)).toList))
+    // Under a horizon of two windows a version writes again the open passage's pieces of the last windows alone, and
+    // writes fewer pieces than it holds; under the default horizon it writes every piece of that passage again while
+    // the passage's summary and tags change, and never more than it holds.
+    def written(generation: UUID): Int = keys(fixture, PieceDocs.collection).count(_.startsWith(generation.toString))
+    assertEquals(written(lineage), versions.head.pieces, "the root wrote every piece it holds")
+    versions.tail.foreach(of => assert(if (horizon == 2) written(of.id) < of.pieces else written(of.id) <= of.pieces, s"version ${of.version} wrote ${written(of.id)} of its ${of.pieces} pieces"))
+  }}
+
   test("an incremental version reads as a root through every page: each append's publication continues the published generation as the next version of its lineage, writes the passages, the spans and the pieces from its parent's cut on and, where the passage open at the cut changed its summary and tags, that passage's pieces before the cut again; it reads, through every page of passages, spans and chunks, as its rows say, and every earlier view reads as when it was published; a search selects the pieces that the latest version holds, by the runs of the scope document, the lineage's tag counts and the session's generated tags are those pieces' tags, and after the retirement no other entry exists") { MongoFixture { fixture =>
     val seam = new CaseSeam
     val storage = started(fixture, seam = seam)
