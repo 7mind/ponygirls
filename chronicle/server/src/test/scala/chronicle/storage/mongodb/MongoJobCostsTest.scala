@@ -1,0 +1,153 @@
+package chronicle.storage.mongodb
+
+import chronicle.*
+import chronicle.api.*
+import java.time.Instant
+import java.util.UUID
+import scala.concurrent.duration.*
+
+/** What a claim and the operations of a claimed job cost on the MongoDB storage: the statements that the server took
+  * for each on the storage's collections and on the store's head, in their order, as the server's profiler kept them
+  * (StatementLog); and how a claim's reads of its candidates read the queue: by its two indexes, in their order,
+  * examining few more keys than they answer and pass by, whatever the queue holds. The lists are pinned: an operation
+  * that came to read a document by a statement more, or to write where it only read, fails here. A unit's reading of
+  * the store's clock, its commit and its end without one are commands of other namespaces and are not among the
+  * statements: a unit that only reads has one statement more than is listed, a unit that wrote two. */
+final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
+  override val munitTimeout: Duration = 3.minutes
+  private val (users, targets, jobs, sources, revisions) = ("ch_users query", "ch_targets query", "ch_jobs query", "ch_sources query", "ch_revisions query")
+  private val written = List("ch_jobs update", "ponygirls_store findAndModify")
+  /** The authority of a claim: its job, its source, its owner's user and target. */
+  private val authority = List(jobs, sources, users, targets)
+  /** The owners that a claim asks: every user with its target, each collection read whole, or one owner's two documents. */
+  private val everyOwner = List(targets, users)
+  private val oneOwner = List(users, targets)
+  private val today = "IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"
+  private val waiting = "IXSCAN { state: 1, profile: 1, sized: 1, bulk: 1, since: 1, source: 1 }"
+  private def owned(storage: MongoStorage, owner: String = "a"): Option[Claim] = storage.claim(profiles, ClaimScope.Owner(owner), 300)
+
+  test("what a claim and the operations of a claimed job cost: a poll that finds no job is a unit that only reads, the owners it asks and the queue by its index; a claim that takes a job is that read with the job's source and its revision, and one unit that reads the same again and writes the job; every operation of a claim reads its authority by four ids and writes the job's one document") { MongoFixture { fixture =>
+    val storage = started(fixture); val log = new StatementLog(fixture)
+    try {
+      def cost(what: String, expected: List[String])(work: => Unit): Vector[Statement] = {
+        val sent = log.during(work)
+        println(s"chronicle-mongodb cost: $what: ${sent.size}: ${sent.mkString("; ")}")
+        assertEquals(sent.map(_.named).toList, expected, what)
+        // The users and their targets are read whole by a claim that asks all owners; every other read is by an index.
+        assert(!sent.exists(statement => statement.scanned && !everyOwner.contains(statement.named)), s"$what: no statement reads the queue, a source or a revision without an index")
+        sent
+      }
+      // What a claim reads of the queue when it finds no job: the Running jobs of the owners it asks, and the
+      // candidates of its order, of each step of a lane.
+      val poll = List(jobs, jobs)
+      cost("claim, a poll of all owners that finds no job", everyOwner ++ poll)(assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300), None))
+      cost("claimInLane, a lane's poll that finds no job: its two steps", everyOwner ++ poll :+ jobs)(assertEquals(storage.claimInLane(profiles, ClaimScope.AllOwners, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle))
+      cost("claim, a poll of one owner that finds no job", oneOwner ++ poll)(assertEquals(owned(storage), None))
+      val queued = ingested(storage, "a")
+      var claim: Claim = null
+      cost("claim, a job taken", everyOwner ++ poll ++ List(sources, revisions) ++ everyOwner ++ poll ++ List(sources) ++ written) { claim = storage.claim(profiles, ClaimScope.AllOwners, 300).get }
+      assertEquals(claim.jobId, queued.job)
+      cost("renew", authority ++ written)(assert(storage.renew(claim, 300)))
+      cost("authorizeModelDispatch", authority)(storage.authorizeModelDispatch(claim))
+      cost("progress", authority ++ written)(assert(storage.progress(claim, 1, 3)))
+      cost("progress, the same counts again", authority)(assert(storage.progress(claim, 1, 3)))
+      cost("holdTransient", authority ++ written)(assert(storage.holdTransient(claim, Some(IndexingStage.Annotation), Deadline.now + 30.seconds).isInstanceOf[TransientOutcome.Held]))
+      cost("holdTransient, the record answered again", authority)(assert(storage.holdTransient(claim, Some(IndexingStage.Annotation), Deadline.now + 30.seconds).isInstanceOf[TransientOutcome.Held]))
+      hooks(storage).advance(Jobs.transientBackoff.delay(1))
+      claim = owned(storage).get
+      cost("holdProvider", authority ++ written)(assert(storage.holdProvider(claim, ProviderFailure("model-http", IndexingStage.Annotation, ProviderFailureClass.Refunded, Some(1)), Deadline.now + 30.seconds).isInstanceOf[ProviderOutcome.Held]))
+      hooks(storage).advance(Jobs.transientBackoff.delay(2))
+      claim = owned(storage).get
+      cost("fail, the job queued again", authority ++ written)(storage.fail(claim, "model-timeout", IndexingStage.Annotation))
+      claim = owned(storage).get
+      cost("defer", authority ++ written)(assert(storage.defer(claim, 150)))
+      cost("renew, a claim that is no longer current", authority)(assert(!storage.renew(claim, 300)))
+      // A newer revision while the older job is Running under a lease that then ends: the next claim ends the older job
+      // superseded in a unit of its own and takes the head's. What the supersession reads and removes of the job's
+      // windows is the ledger's, in collections of its own: the statements on the queue's collections are these.
+      claim = owned(storage).get
+      val next = revised(storage, queued)
+      hooks(storage).advance(301.seconds)
+      val queue = Set("ch_users", "ch_targets", "ch_jobs", "ch_sources", "ch_revisions", "ponygirls_store")
+      val superseding = log.during { claim = owned(storage).get }.filter(statement => queue(statement.collection))
+      println(s"chronicle-mongodb cost: claim, an older revision's job ended superseded and the head's job taken: ${superseding.size}: ${superseding.mkString("; ")}")
+      // The read finds the older job to end and no job to take, since the head's job waits for it: it reads no
+      // revision. The unit that ends the older job reads the same; the take's unit then finds the head's job, reads
+      // its revision in the unit and writes it.
+      val reading = oneOwner ++ poll ++ List(sources)
+      assertEquals(superseding.map(_.named).toList, reading ++ reading ++ written ++ reading ++ List(revisions) ++ written)
+      assertEquals((claim.jobId, jobOf(storage, queued.job).error), (next.job, Some(Jobs.supersededRevision)))
+      cost("reseedClaimOrder", List("ch_layout query", "ch_jobs aggregate", "ch_jobs update", "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
+    } finally log.close()
+  }}
+
+  test("a claim's reads of its candidates read the queue's two indexes in their order and sort nothing: they examine no more keys than they answer and pass by, the Queued jobs in front that are held, without attempts left or of an owner that is not asked, and a key more for each range of the index; so whatever the queue holds behind") { MongoFixture { fixture =>
+    val storage = started(fixture); val view = hooks(storage); val log = new StatementLog(fixture)
+    try {
+      val at = now(storage)
+      /** `count` Queued jobs of `owner`, each of a source of its own, as `planted` makes each of its row. */
+      def queue(owner: String, count: Int)(planted: (Int, QueueRow) => QueueRow): List[UUID] = (0 until count).toList.map { index =>
+        val job = ingested(storage, owner).job
+        view.plant(job)(planted(index, _))
+        job
+      }
+      def since(seconds: Int): Option[Instant] = Some(at.minusSeconds(3600L).plusSeconds(seconds.toLong))
+      // Owner a: jobs of every kind a candidate read passes by or answers. Owner b is not asked by a claim of a's scope.
+      queue("a", 60) { (index, row) =>
+        val ordered = row.copy(waitingSince = since(index % 7), bulk = Some(index % 3 == 0))
+        index % 6 match {
+          case 0 => ordered.copy(until = Some(at.plusSeconds(3600)), error = Some(Jobs.transientCode))
+          case 1 => ordered.copy(attempts = Jobs.attemptLimit)
+          case 2 => ordered.copy(total = Some(150))
+          case _ => ordered
+        }
+      }
+      queue("b", 30)((index, row) => row.copy(waitingSince = since(index % 7)))
+      val scope = ClaimScope.Owner("a")
+      /** The statements on the queue of a poll: a claim that takes nothing because its lease would be refused is no
+        * poll, so the queue is read as a claim reads it, by the storage's own read. */
+      def candidates(order: Claims.Order): Vector[Statement] =
+        log.during { storage.reading(Claims.read(_, profiles, scope, order, storage.ownersIndexing, storage.limits.jobs)); () }.filter(_.named == "ch_jobs query")
+      val kept = storage.reading(JobDocs.read(_, JobDocs.owned(List("a", "b"))))
+      /** The Queued jobs that the index of an order holds in front of the last one a read answers, in that order,
+        * and that the read passes by: every job the index names there that is no candidate. */
+      def passed(read: Vector[StoredJob], indexed: StoredJob => Boolean, order: Ordering[StoredJob]): Int = read.lastOption.fold(0) { last =>
+        kept.count(job => indexed(job) && order.lteq(job, last) && !read.exists(_.id == job.id))
+      }
+      val judged = storage.reading(JobDocs.judged)
+      val bySource = Ordering.by[StoredJob, UUID](_.source)(using ClaimRule.sourceOrder)
+      val byWaiting = Ordering.by[StoredJob, ClaimRule.Job](_.ruled)(using ClaimRule.waitingOrder)
+      def queuedOf(owner: String)(job: StoredJob): Boolean = job.state == JobState.Queued && job.owner == owner
+      def check(what: String, statement: Statement, plan: String, ranges: Int, answered: Vector[StoredJob], passedBy: Int): Unit = {
+        assertEquals(statement.plan.map(_.split(", (?=IXSCAN)").toList), Some(List.fill(ranges)(plan)), s"$what: the plan")
+        assertEquals(statement.answered, answered.size.toLong, s"$what: answered")
+        assert(statement.keys <= answered.size + passedBy + ranges && statement.documents <= statement.keys, s"$what: $statement examines more than it answers (${answered.size}), passes by ($passedBy) and a key for each of its $ranges ranges")
+      }
+      def run(round: String): Unit = {
+        // Today's order, with the large-job permit and without it: the Running jobs, then the candidates.
+        for (large <- List(LargeJobs.Admitted, LargeJobs.Skipped)) {
+          val Vector(running, queued) = candidates(Claims.Order.Today(large)): @unchecked
+          val read = storage.reading(JobDocs.today(_, profile, List("a"), judged, Nil, large == LargeJobs.Admitted, ClaimRule.maxProbes))
+          assertEquals(read.size, ClaimRule.maxProbes)
+          check(s"$round: today's order, the Running jobs ($large)", running, today, 1, Vector.empty, 0)
+          check(s"$round: today's order ($large)", queued, today, 1, read, passed(read, queuedOf("a"), bySource))
+        }
+        // The waiting order: a class lane's two steps, each one range, and lane 0's, three and six.
+        for ((lane, ranges) <- List(ClaimLane.of(1, 1) -> List(1, 1), ClaimLane.of(2, 1) -> List(1, 1), ClaimLane.of(0, 1) -> List(3, 6))) {
+          val found = candidates(Claims.Order.Waiting(lane))
+          assertEquals(found.size, 3, s"the Running jobs and the lane's two steps: $found")
+          ClaimRule.steps(lane).zip(found.tail).zip(ranges).foreach { case ((step, statement), merged) =>
+            val read = storage.reading(JobDocs.waiting(_, profile, List("a"), judged, Nil, step, ClaimRule.maxProbes))
+            // The index of the waiting order holds the Queued jobs of every owner that the step admits.
+            check(s"$round: lane ${lane.index}, step ${step.kind}", statement, waiting, merged, read, passed(read, job => job.state == JobState.Queued && step.admits(job.ruled), byWaiting))
+          }
+        }
+      }
+      run("60 and 30 jobs")
+      // Twice the queue behind: the same reads examine what they examined.
+      queue("a", 60)((index, row) => row.copy(waitingSince = Some(at.plusSeconds(index.toLong))))
+      queue("c", 60)((index, row) => row.copy(waitingSince = Some(at.plusSeconds(index.toLong))))
+      run("120, 30 and 60 jobs")
+    } finally log.close()
+  }}
+}
