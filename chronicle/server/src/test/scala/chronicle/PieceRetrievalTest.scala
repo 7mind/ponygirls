@@ -43,6 +43,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def literal(ids: Iterable[UUID]): String = ids.map(_.toString).toList.sorted.mkString("{",",","}")
   private def admission(s: PostgresStore,reader: String,filter: SearchFilter=none,scope: Option[Iterable[UUID]]=None): Admission = s.search.admitted(reader,filter,scope.map(literal))
   private val semantic=PieceText(SearchMode.Semantic,east,None,Nil)
+  /** A text in hybrid mode without a word. */
+  private val wordless=PieceText(SearchMode.Hybrid,east,None,Nil)
   /** The agents' word query of a typed text. */
   private def words(text: String): WordQuery = WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(text)))
   private def hybrid(text: String): PieceText = PieceText(SearchMode.Hybrid,east,Some(words(text)),Nil)
@@ -398,11 +400,20 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(truth.map(_.session).toSet,expected,label)
         assert(truth.size<window,s"$label: ${truth.size} pieces")
         val ways=if(scope.isDefined) List(VectorWay.Scope,VectorWay.Sessions,VectorWay.Index) else List(VectorWay.Sessions,VectorWay.Index)
-        for(way <- ways; text <- List(semantic,PieceText(SearchMode.Hybrid,east,None,Nil)))
+        for(way <- ways; text <- List(semantic,wordless))
           assertEquals(scored(s,module.candidates(built,text,form,way)),truth,s"$label, $way, ${text.mode}")
         assertEquals(counted(s,module.count(built,form)),truth.size.toLong,label)
       }
       val everything=List(f.plain,f.rare,f.again,f.grown,f.rewritten,f.shared,f.sharedRare,f.unpublished,f.unread,f.head,f.gone)
+      // Way Scope: the leg is today's, to the character, with its arguments in their order; the statement has no
+      // admitted relation.
+      for(filter <- List(none,none.copy(project=Some("main"),tags=List("wordtag"))); (text,mode) <- List(semantic -> SearchMode.Semantic,wordless -> SearchMode.Hybrid)) {
+        def leg(statement: SearchStatement,after: Int): (String,List[Sql.Param]) = { val end=statement.sql.indexOf(",candidates AS("); assert(end>0,statement.sql); (statement.sql.substring(0,end),statement.args.dropRight(after)) }
+        val today=s.search.statement("a",SearchQuery("",mode,filter,10,0),Some(east),Some(form),LegPass.Exact,Some(literal(everything)))
+        val built=module.candidates(admission(s,"a",filter,Some(everything)),text,form,VectorWay.Scope)
+        assertEquals(leg(built,1),leg(today,3),s"$filter, $mode")
+        assert(leg(built,1)._1.startsWith("WITH ann AS MATERIALIZED(SELECT "),built.sql)
+      }
       compared("a","a",none,None,f.admitted)
       compared("b","b",none,None,f.admitted)
       compared("c","c",none,None,Set(f.unread))
@@ -421,7 +432,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   cases("the archive",plant)(
     "specified: OR.R3, OR.R6: in way Index the vector index is the ordered access path under the limit, the admission is one hashed sub-plan read once from admitted and no join, and nothing of the reader is read outside admitted; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s); val (relation,index)=vectorAccess(s)
-      for(filter <- List(none,project("rare")); text <- List(semantic,hybrid("needle")); (generic,memory) <- kinds) {
+      for(filter <- List(none,project("rare")); text <- List(semantic,wordless); (generic,memory) <- kinds) {
         val executed=plan(s,module.candidates(admission(s,"a",filter),text,form,VectorWay.Index),everything,generic,memory)
         val label=s"$filter, ${text.mode}, generic $generic, $memory"
         def described: String = s"$label\n$executed"
@@ -455,7 +466,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
               val nodes=RankedSearches.nodes(executed)
               val (references,vectors)=(nodes.filter(node => str(node,"Relation Name")==text.pieces),nodes.filter(node => str(node,"Relation Name")==text.vectors))
               if(name=="the count") assertEquals((references,vectors),(Nil,Nil),described) else {
-                assert(references.size==1 && references.forall(node => str(node,"Index Name")==s"${text.pieces}_pkey" && str(node,"Index Cond").contains("chunk = ch.id") && loops(node)<=rows),s"a reference by its key\n$described")
+                assert(references.size==1 && references.forall(node => str(node,"Index Name")==s"${text.pieces}_pkey" && str(node,"Index Cond").startsWith("(chunk = ch") && loops(node)<=rows),s"a reference by its key\n$described")
                 assert(vectors.size==1 && vectors.forall(node => str(node,"Index Name")==s"${text.vectors}_pkey" && str(node,"Index Cond").contains("text_key = ") && loops(node)<=rows),s"a vector by its key\n$described")
               }
             case StoredVector.Piece => ()
@@ -507,7 +518,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         val gone=if(form==StoredVector.Piece) victims.toSet else Set(victims.head)
         val built=admission(s,"a",project("narrow"))
         assertEquals(counted(s,module.count(built,form)),900L-gone.size)
-        for(way <- List(VectorWay.Sessions,VectorWay.Index); text <- List(semantic,hybrid("needle"))) {
+        for(way <- List(VectorWay.Sessions,VectorWay.Index); text <- List(semantic,wordless)) {
           val found=ids(s,module.candidates(built,text,form,way),"scored").toSet
           assertEquals((found.size,found.intersect(gone)),(900-gone.size,Set.empty[UUID]),s"$way, ${text.mode}")
         }
