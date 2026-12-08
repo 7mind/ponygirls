@@ -311,17 +311,17 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     // The version's own: the passage 2 and those after it; the passage's last span of the parent, 1, and those after it.
     val second = published(storage, next, 1, Runs.next(first.holds, List(GenerationRows.Kind.Piece -> List(((0, 9L), Points.Open)), GenerationRows.Kind.Passage -> List(((0, 2L), Points.Open)),
       GenerationRows.Kind.Span -> List(((2, 1L), Points.Open))), next.id))
-    def summaries(of: StoredGeneration, offset: Int, limit: Int): List[String] = storage.reading(Generations.passages(_, of, offset, limit)).map(_.summary).toList
+    def summaries(of: StoredGeneration, offset: Int, limit: Int): List[String] = storage.reading(Generations.passages(_, of, offset, limit, None)).map(_.summary).toList
     assertEquals(summaries(second, 0, 100), List("passage 0", "passage 1", "passage 2 continued", "passage 3"))
     assertEquals(summaries(second, 1, 2), List("passage 1", "passage 2 continued"))
     assertEquals(summaries(second, 4, 10), Nil)
     assertEquals(summaries(first, 0, 100), List("passage 0", "passage 1", "passage 2"))
-    def found(of: StoredGeneration, id: UUID): Option[(Int, String, Long)] = storage.reading(Generations.passage(_, of, id)).map(info => (info.ordinal, info.summary, info.spanCount))
+    def found(of: StoredGeneration, id: UUID): Option[(Int, String, Long)] = storage.reading(Generations.passage(_, of, id, None)).map(info => (info.ordinal, info.summary, info.spanCount))
     assertEquals((found(second, ids(2)), found(first, ids(2))), (Some((2, "passage 2 continued", 5L)), Some((2, "passage 2", 2L))))
     assertEquals((found(second, ids(0)), found(second, ids(3)), found(first, ids(3)), found(second, UUID.randomUUID())), (Some((0, "passage 0", 2L)), Some((3, "passage 3", 1L)), None, None))
     def starts(of: StoredGeneration, id: UUID, offset: Int, limit: Int): List[Int] = storage.reading { unit =>
-      val info = Generations.passage(unit, of, id).getOrElse(fail("the generation holds the passage"))
-      Generations.spans(unit, of, info, offset, limit).map(_.start).toList
+      val info = Generations.passage(unit, of, id, None).getOrElse(fail("the generation holds the passage"))
+      Generations.spans(unit, of, info, offset, limit, None).map(_.start).toList
     }
     // The version holds the parent's first span of the passage 2 and its own from the second on.
     assertEquals(starts(second, ids(2), 0, 100), List(0, 1000, 2000, 3000, 4000))
@@ -330,9 +330,9 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     assertEquals(starts(first, ids(2), 0, 100), List(0, 100))
     assertEquals((starts(second, ids(1), 0, 100), starts(second, ids(3), 0, 100)), (List(0, 100), List(7)))
     // A passage whose count of spans is beyond the rows that the runs hold.
-    val more = storage.reading(Generations.passage(_, second, ids(3))).get.copy(spanCount = 2L)
-    assertEquals(refused(storage.reading(Generations.spans(_, second, more, 0, 100))), ("projection", "publication projection missing"))
-    assertEquals(refused(storage.reading(Generations.passages(_, second.copy(passages = 5), 0, 100))), ("projection", "publication projection missing"))
+    val more = storage.reading(Generations.passage(_, second, ids(3), None)).get.copy(spanCount = 2L)
+    assertEquals(refused(storage.reading(Generations.spans(_, second, more, 0, 100, None))), ("projection", "publication projection missing"))
+    assertEquals(refused(storage.reading(Generations.passages(_, second.copy(passages = 5), 0, 100, None))), ("projection", "publication projection missing"))
     // What a publication reads back of what it staged: the final values of its own passages from an ordinal on.
     assertEquals(storage.reading(Generations.finals(_, next.id, 2, 500)), Vector(ProblemRows.Final("passage 2 continued", List("p", "t2")), ProblemRows.Final("passage 3", List("p", "t3"))))
     assertEquals(storage.reading(Generations.finals(_, next.id, 3, 1)), Vector(ProblemRows.Final("passage 3", List("p", "t3"))))
