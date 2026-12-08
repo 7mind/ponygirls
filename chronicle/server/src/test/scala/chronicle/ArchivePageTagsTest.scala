@@ -519,7 +519,6 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
       val (page,sent)=pages(r,view,"a",q,1)
       val (tagged,taggedSent)=pages(r,view,"a",inCorpus(q),1)
       assertEquals(page.map(content),tagged.map(content),what)
-      compared(r,"a",q,Form.Page)
       assertEquals((page.head.page.rows.size,page.head.page.nextCursor.nonEmpty),(limit,true),s"$what: a full page that is not the last")
       assertEquals(page.head.page.rows.map(row => row.head.id -> row.tags),page.head.page.rows.map(row => row.head.id -> stored.shown(row.head.id)),what)
       val (statements,taggedStatements)=(sent.filter(_.sql.contains(pageRelation)),taggedSent.filter(_.sql.contains(pageRelation)))
@@ -527,6 +526,7 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
       // Every execution of the page statement, the second of a leg that the first left short too.
       assertEquals(taggedStatements.map(probes(s,_)),taggedStatements.map(_ => visible.toLong),s"$what: built in the corpus, a tag list for every visible session")
       assertEquals(statements.map(probes(s,_)),statements.map(_ => limit+1L),s"$what: built for the page, a tag list for each of its rows and the lookahead")
+      compared(r,"a",q,Form.Page)
     }
   }}
 }
