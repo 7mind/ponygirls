@@ -25,9 +25,13 @@ import chronicle.*
 //     ClaimOrderReplayContract, ProviderBackoffContract, ProviderCoolDownContract, ProviderHoldContract,
 //     PublicationContract, StorageMaintenanceContract, TransientRecordContract.
 //   Content, Jobs, Publications, Search: SearchIndexContract.
-// Three legs wait for a unit and not for a part, because their cases name no part and need what the unit builds:
-// ActivityContract (`StoreAdapter.activity`) and CollectorProgressContract (the collectors' port) for unit C7,
-// ExpressionHintsContract (`StoreAdapter.hints`) for unit C5. Each is declared by its unit.
+// Four legs wait for a unit and not for a part, because their cases need what the unit builds: ActivityContract
+// (`StoreAdapter.activity`), ActivityClaimOrderContract (its cases of Content and Jobs read through the Activity port)
+// and CollectorProgressContract (the collectors' port) for unit C7, ExpressionHintsContract (`StoreAdapter.hints`)
+// for unit C5. Each is declared by its unit.
+//
+// A concern declares the legs that its parts complete in a file of its own beside its hooks, so that no two units
+// write this file; the legs whose parts come from several units are declared where the units are brought together.
 //
 // The other contracts have no leg here, as on ClickHouse: their cases wait for a part that is not built on MongoDB
 // (accounts, uploads, the raw files, the archive index, a second embedding space, the removal of embedding parts), or
@@ -36,6 +40,3 @@ import chronicle.*
 final class AccessEpochsMongoTest extends AccessEpochsContract(MongoAdapter)
 final class ArchiveLifecycleMongoTest extends ArchiveLifecycleContract(MongoAdapter)
 final class StoreFailureMongoTest extends StoreFailureContract(MongoAdapter)
-// Its one case without a part needs no store. Its cases of Content and Jobs read through the Activity port, which
-// unit C7 builds: they fail `NotBuilt` if those two parts are stated before that unit's Activity is in the tree.
-final class ActivityClaimOrderMongoTest extends ActivityClaimOrderContract(MongoAdapter)

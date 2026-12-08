@@ -1447,11 +1447,11 @@ The contract suites take `MongoAdapter` as a backend, beside `MemoryAdapter`, `P
 each concern in a file of its own (`MongoContentHooks`, `MongoJobHooks`, `MongoPublicationHooks`, `MongoSearchHooks`,
 `MongoActivityHooks`; `MongoUnbuiltHooks` for the parts this storage is not to have). A contract case names the parts
 of the archive it needs (`StorePart`) and is a case of this backend once `MongoAdapter.parts` holds them: the parts
-that the concerns state, each in the file of its hooks, and none so far. So four legs run: `AccessEpochsContract`,
-`ArchiveLifecycleContract` and `ActivityClaimOrderContract`, each with its case that needs no part, and
-`StoreFailureContract` with its three. A leg is declared (`MongoLegs.scala`, every leg of this backend) once it
-defines a case, because the lane's gate fails a run that holds a suite without one; the head of that file lists the
-legs that wait, each with the parts or the unit it waits for. Two suites hold what only this store has.
+that the concerns state, each in the file of its hooks, and none so far. So three legs run: `AccessEpochsContract`
+and `ArchiveLifecycleContract`, each with its case that needs no part, and `StoreFailureContract` with its three. A
+leg is declared once it defines a case, because the lane's gate fails a run that holds a suite without one: the legs
+of the skeleton in `MongoLegs.scala`, whose head lists the legs that wait, each with the parts or the unit it waits
+for; a concern's legs in a file of its own beside its hooks. Two suites hold what only this store has.
 `MongoStartTest`: the layout written and refused; that a start whose declaration the store holds writes nothing, and
 a refused start nothing either; what a reading answers on a database that no start laid out; two stores on one
 database, as two processes, on an empty database and on one that is laid out; the users' reconciliation, with a login

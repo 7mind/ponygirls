@@ -1,6 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.{StorageFailure, StorageFailureClass}
+import ponygirls.mongodb.MongoStore
 
 /** What one unit of the storage may write: so many documents, and so many index entries, where the `_id` of a
   * document, each of its collection's indexes and every element of an indexed array is an entry.
@@ -20,9 +21,9 @@ final case class UnitBounds(documents: Int, indexEntries: Int) {
       s"a unit would write $documents documents and $indexEntries index entries, and one unit of this store writes at most ${this.documents} and ${this.indexEntries}"))
 }
 object UnitBounds {
-  /** 25 000 documents and 100 000 index entries: what the runtime's README states for a store on it, an eighth and a
-    * half of what failed a transaction there. */
-  val production: UnitBounds = UnitBounds(25000, 100000)
+  /** The runtime's bound for a store on it (`MongoStore.UnitDocuments`, `UnitIndexEntries`): 25 000 documents and
+    * 100 000 index entries, an eighth and a half of what failed a transaction there. */
+  val production: UnitBounds = UnitBounds(MongoStore.UnitDocuments, MongoStore.UnitIndexEntries)
   /** The state of the storage's refusal of a unit beyond its bounds. */
   val State = "unit-bounds"
 }
