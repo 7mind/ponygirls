@@ -121,11 +121,14 @@ private[mongodb] object Ingest {
   }
 
   /** The places of the content of `source` that no committed revision holds, as ranges of keys: in the epoch of its
-    * head `head`, the heads and the pieces from the head's count of messages on and the strides of each raw file from
-    * that file's size on; and everything of the epoch that its next revision would begin. For a source without a
-    * revision, the whole epoch of its first. */
+    * head `head`, where a revision may extend that head, the heads and the pieces from the head's count of messages
+    * on and the strides of its raw file from that file's size on; and everything of the epoch that its next revision
+    * would begin. For a source without a revision, the whole epoch of its first. The epoch of a head that no
+    * revision may extend ([[HeadLayout.extendable]]) has no such place, and nothing is asked of it: an ingest writes
+    * into its head's epoch only where its request extends the head ([[Cut.extendedFrom]]), and a head that may be
+    * extended has one raw file. So a take-over asks of six ranges at the most, whatever its head holds. */
   def unnamed(source: UUID, head: Option[HeadLayout]): Vector[(Collection, Bson)] = {
-    val beyond = head.toVector.flatMap { known =>
+    val beyond = head.toVector.filter(_.extendable).flatMap { known =>
       val (epoch, count) = (known.extent.epoch, known.extent.messages)
       Vector(Heads.collection -> Heads.from(epoch, count), Pieces.collection -> Pieces.from(epoch, count)) ++
         known.files.zipWithIndex.map((file, index) => RawStrides.collection -> RawStrides.from(epoch, index, file.bytes))

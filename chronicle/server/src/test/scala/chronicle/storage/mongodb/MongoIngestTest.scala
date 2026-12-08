@@ -656,6 +656,29 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     assertEquals((head(storage, id), revisionOf(storage, id, 4).base, content(fixture).keySet), (fourth, 4, cut(id, small, List(first, next, third, fourth))))
   }}
 
+  test("a take-over asks nothing of the epoch of a head that no revision may extend: of a source whose head holds several raw files, the unit that deletes what no revision holds sends the statements of the three ranges of the epoch that the next revision begins, whatever the number of the head's files") { MongoFixture { fixture =>
+    val seam = new CaseSeam
+    val storage = started(fixture, small, seam)
+    val of = identity()
+    // A head of three raw files: no revision extends it, so every later revision begins an epoch.
+    val files = (0 until 3).toList.map(index => file(s"part-$index.jsonl", List(header, line(s"r$index", "a record"))))
+    val first = revision(of, 0, numbered(1)).copy(files = files, digest = Wire.hash(files.map(_.content).mkString))
+    val id = storage.ingest("a", first).sessionId
+    assert(!storage.reading(Content.layout(_, id, 1)).getOrElse(fail("the head's layout")).extendable)
+    // An attempt of the next revision that ends after its first unit: its content stays, in the epoch that it began.
+    seam.outside { case (Ingest.ContentUnit, 0) => throw new Abandoned }
+    intercept[Abandoned](storage.ingest("a", revision(of, 1, numbered(40))))
+    seam.reset()
+    val left = content(fixture).keySet -- cut(id, small, List(first))
+    assert(owner(storage, first).nonEmpty && left.nonEmpty && left.forall((_, key) => key.startsWith(ContentEpoch(id, 2).key())), left.toString)
+    val next = revision(of, 1, numbered(2))
+    var receipt = Option.empty[IngestReceipt]
+    val statements = sent(fixture) { receipt = Some(storage.ingest("a", next)) }.map(_.named)
+    val asked = statements.filter(name => contentCollections.exists(collection => name.startsWith(collection.name + " ")) && !name.endsWith(" insert"))
+    assertEquals(asked, Vector("ch_messages query", "ch_messages remove", "ch_message_pieces query", "ch_message_pieces remove", "ch_raw query", "ch_raw remove"), statements.mkString(", "))
+    assertEquals((receipt.map(_.revision), content(fixture).keySet, fixture.db.rows("ch_ingests")), (Some(2), cut(id, small, List(first, next)), Vector.empty))
+  }}
+
   test("an abandoned attempt of a source that does not exist yet leaves its content under the id that the ownership document stores; no reader finds a source; the next ingest of that source key takes that id for the source, deletes what was left and stores its own revision; a request that was cut under another id is refused for the other writer and made again under that id") { MongoFixture { fixture =>
     val seam = new CaseSeam
     val storage = started(fixture, small, seam)
