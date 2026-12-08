@@ -405,7 +405,7 @@ final case class LexicalRanking(rankedPieces: Int,sessionPieces: Int,manyAbove: 
   * the forms through the index. It switches that choice and nothing else: not the count, not the scoped statement
   * for few matches, not the working memory. */
 private[chronicle] enum PlaceForms { case Sent, Withheld }
-/** The statement a search with a text takes ([[PostgresSearch.statement]], [[LexicalRanking]]).
+/** The statement a lexical search with a text takes ([[PostgresSearch.statement]], [[LexicalRanking]]).
   *
   *  - `Every`: the statement that ranks every matching piece, for a text whose words stand together in at most
   *    `manyAbove` lists.
@@ -602,8 +602,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * A mode that ranks by meaning has the relations of the retrieval of pieces ([[PieceRetrieval.candidates]];
     * docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 5.2) over the reader's admitted sessions
     * ([[admitted]]), with the typed text as its one text, in the way that `pass` and `scope` name: the pass through
-    * the index the walk of the vector index, the exact pass the admitted sessions' pieces, and under a scope the
-    * scope's ranking. `stored` is the stored form of the vectors of the configured embedding space, by which those
+    * the index the walk of the vector index, the exact pass the admitted sessions' pieces, and the exact pass under
+    * a scope the scope's ranking. The pass through the index with a scope is the walk confined to the scope's
+    * admitted sessions, a statement that no search sends: [[run]] ranks a scope exactly. `stored` is the stored form of the vectors of the configured embedding space, by which those
     * relations are built; None for the lexical mode's statement, which reads no vector. No ranking chooses another
     * statement of these modes. What follows is of lexical mode.
     *
@@ -832,7 +833,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
       retrieval.candidates(admitted(reader,q.filter,scope),pieceText(q,vector),PostgresSearch.compared(stored),way)
     }
   }
-  /** The one count that chooses the statement of a search with a text ([[LexicalRanking]]): the word lists that hold
+  /** The one count that chooses the statement of a lexical search with a text ([[LexicalRanking]]): the word lists that hold
     * the text's words together ([[PostgresSearch.together]]), counted to one past `manyAbove` and no further; NULL,
     * and nothing counted, for a text without an indexable part, which may match any list. The count applies no
     * authorization, no filter and no scope (when it was made a scope had no index on the lists, and its predicate
@@ -844,7 +845,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   private[chronicle] def bound(q: SearchQuery): SearchStatement =
     SearchStatement(s"SELECT CASE WHEN bound.tree<>'${PostgresSearch.unindexable}' THEN (SELECT count(*) FROM (SELECT 1 FROM ch_search_words ch WHERE ch.words @@ ${PostgresSearch.together("bound.tree")} LIMIT ?) m) END,bound.phrase FROM (SELECT querytree(websearch_to_tsquery('english',?)) AS tree,${PostgresSearch.phrased("websearch_to_tsquery('english',?)")} AS phrase) bound",
       List(ranking.manyAbove+1L,WordRule.websearch(q.query),WordRule.websearch(q.query)))
-  /** The statement a search with a text takes ([[Ranked]]). The statement for many matches: more lists than
+  /** The statement a lexical search with a text takes ([[Ranked]]). The statement for many matches: more lists than
     * `manyAbove` hold its words together, or the text has no indexable part. Of its two forms, the one through the
     * index of a list's place where the text has an indexable part and either no phrase or a scope, unless the forms
     * are withheld ([[PlaceForms]]); whether the text has a phrase is the count's second column, PostgreSQL's reading

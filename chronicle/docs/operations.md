@@ -1019,8 +1019,9 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     reads the lists, whatever the role has; a session that has more keeps it, and nothing outside that transaction
     changes. A hybrid search does not take these statements: its lexical leg reads at most 10001 matching passages
     (`CONTRACT.md`). Where the search admits less than half of the published sessions it reads them through both
-    indexes, and only where its session has at least 64 MB of `work_mem`, which it does not set; else through the word
-    index. Production's role has 64 MB. Keep it so, and give the
+    indexes, and only where its text has an indexable part (a text of negated terms alone has none: it reads through
+    the word index whatever the share) and its session has at least 64 MB of `work_mem`, which it does not set; else
+    through the word index. Production's role has 64 MB. Keep it so, and give the
     service's role 64 MB elsewhere: with less, the bitmaps of these statements keep whole pages and every list on such a
     page is read and tested again. On the copy, single runs: a hybrid search under 16 MB took 25.9 s through the index
     where the statement of the release before took 3.7 s, and did not end within 60 s for two more frequent words, which
