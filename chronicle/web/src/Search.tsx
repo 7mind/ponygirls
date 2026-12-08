@@ -29,6 +29,7 @@ const SKELETON_RESULTS = 4;
 const LOAD_AHEAD_MARGIN = '0px 0px 400px 0px';
 const VISIBLE_TAGS = 3;
 const EXAMPLE_QUERIES: readonly string[] = ['migration retry', '"lock timeout" project:chronicle', 'tag:flaky after:2026-11-01', 'producer:pi AND NOT branch:main'];
+const SYNTAX_NOTE = <p>In Search ordered by relevance, when every alternative of the query has a text and the mode is not lexical: texts joined by <code>AND</code> are searched as one text, so one passage or one metadata value has to hold them all, and <code>NOT</code> leaves out passages that contain the word.</p>;
 function Icon({ name, small }: { name: IconName; small: boolean }) {
   return <svg className={small ? 'icon icon-sm' : 'icon'} viewBox="0 0 24 24" aria-hidden="true" focusable="false"><use href={`${ICON_SPRITE}#${name}`}/></svg>;
 }
@@ -187,7 +188,7 @@ export function Search({ connection, stats, user, query, presentation }: SearchS
   const counter = edited ? <span className="stale-hint">Query edited · Enter to update</span>
     : chain.loading ? 'Searching…' : chain.error !== null ? 'Not loaded' : meta === null ? '' : chain.rows.length === 0 ? 'No matches' : <><strong>{meta.total.toString()}</strong> conversations · {chain.rows.length} loaded</>;
   return <main className="search-page" aria-label="Search" data-view="search" ref={root} onFocus={returnFocus}>
-    <div className="search-editor"><ExpressionEditor submission="explicit" completion={{ connection, stats, owner: user.id, target: new ExpressionHintTarget_Archive() }} value={draft} applied={submitted ?? ''} change={setDraft} submit={submit} compositionChange={setComposing} composing={composing} disabled={stats.activeId === null} fields={archiveFields} help={null}
+    <div className="search-editor"><ExpressionEditor submission="explicit" completion={{ connection, stats, owner: user.id, target: new ExpressionHintTarget_Archive() }} value={draft} applied={submitted ?? ''} change={setDraft} submit={submit} compositionChange={setComposing} composing={composing} disabled={stats.activeId === null} fields={archiveFields} help={SYNTAX_NOTE}
       bar={<div className="search-bar" data-view-bar>{submitted !== null && <div className="viewbar-meta" role="status" aria-live="polite">{counter}</div>}<PresentationSwitch current="cards" links={presentation}/>{submitted !== null && meta !== null && <ResultsInfo meta={meta}/>}</div>}/></div>
     {cleared !== null && submitted === null && <div className="search-notice"><Notice title="Search results cleared" actions={null}>{cleared}</Notice></div>}
     {submitted === null ? <section className="empty" data-state="intro"><Icon name="search" small={false}/><h2>Search every conversation you can read</h2><p>Plain words find passages by meaning and by whole words. Fields narrow the set. Results load as you scroll — no pages.</p>
