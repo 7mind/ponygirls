@@ -60,15 +60,16 @@ class MongoStoreSuite extends ServerSuite {
     }
   }
 
-  database.test("the head counts the writing units that committed; a unit that wrote nothing moves none") { db =>
+  database.test("the head counts the units that sent a write and committed; a unit that sent none moves none") { db =>
     val store = db.store()
     assertEquals(store.read(_.head), 0L)
     store.write(_.in("t").insert(row("a", 1)))
-    store.write(unit => unit.in("t").get("a"))
-    assertEquals(store.read(_.head), 1L)
-    assertEquals(store.write { unit => val before = unit.head; unit.in("t").put(row("a", 2)); (before, unit.head) }, (1L, 1L))
-    intercept[IllegalStateException](store.write { unit => unit.in("t").put(row("a", 3)); throw new IllegalStateException("no commit") })
+    assertEquals(store.write { unit => unit.in("t").get("a"); unit.wrote }, false)
+    assertEquals(store.write { unit => val before = unit.wrote; unit.in("t").delete("none"); (before, unit.wrote) }, (false, true))
     assertEquals(store.read(_.head), 2L)
+    assertEquals(store.write { unit => val before = unit.head; unit.in("t").put(row("a", 2)); (before, unit.head) }, (2L, 2L))
+    intercept[IllegalStateException](store.write { unit => unit.in("t").put(row("a", 3)); throw new IllegalStateException("no commit") })
+    assertEquals(store.read(_.head), 3L)
   }
 
   database.test("writing units of one store run one at a time, in the order they arrive") { db =>

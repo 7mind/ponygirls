@@ -24,7 +24,8 @@ was measured.
 - `ReadUnit`, `WriteUnit`: `in(collection)` gives the collection as the unit sees it (`Reads`: `get`, `all`, `first`,
   `foreach`, `count`, `aggregate`; `Writes` adds `insert`, `insertAll`, `put`, `update`, `updateAll`, `upsert`,
   `updated`, `delete`, `deleteAll`); `now` is the server's clock, read once a unit; `head` counts the writing units
-  the store has committed. A unit that only reads cannot write: its view has no call that does.
+  the store had committed in the unit's state; `wrote` (of a `WriteUnit`) says whether the unit has sent a write. A
+  unit that only reads cannot write: its view has no call that does.
 - `Doc` and `Stored`: the values of a stored document with explicit BSON types, and their reads, which fail
   `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds.
 

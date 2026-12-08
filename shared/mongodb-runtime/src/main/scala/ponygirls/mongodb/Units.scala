@@ -95,6 +95,8 @@ sealed trait ReadUnit {
   * effect together, when the unit's work has returned, or not at all. */
 sealed trait WriteUnit extends ReadUnit {
   def in(name: String): Writes
+  /** Whether the unit has sent a write so far. A unit that sent none commits nothing and moves no head. */
+  def wrote: Boolean
 }
 
 /** The unit a store runs: a session with one transaction open. */
@@ -103,8 +105,7 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
   private var clock: Option[Instant] = None
   private var count: Option[Long] = None
   private var written = false
-  /** Whether the unit has sent a write. */
-  private[mongodb] def wrote: Boolean = written
+  def wrote: Boolean = written
   private[mongodb] def aged: Boolean = System.nanoTime() - opened >= limits.unit.toNanos
   /** The time a statement sent now may take on the server: `asked`, or the store's bound of a statement, and no more
     * than the unit has left. A unit with nothing left sends nothing more. */
