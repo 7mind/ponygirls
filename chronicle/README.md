@@ -1522,17 +1522,18 @@ new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
   `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (18 cases: 1 names no part, 13 name Content and
   Jobs and are cases of this leg once `MongoAdapter.parts` holds both, 4 name Accounts as well), declared in
   `MongoActivityLegs.scala`. `MongoPlanting` (`MongoActivityHooks.scala`) plants a revision, a source, a job and a
-  report, each through the writer of the concern that keeps it. `MongoActivityTest`, over planted documents: a
-  read of more revisions than one statement names; what the reads cost, that each statement goes by an index, and
-  the bound of time that the statements of a hint's read travel with; what Activity shows of a job's document (a
-  queued job, one under its lease, a Running attempt of another indexing epoch listed parked, a failure's code and
-  stage), the latest time of a revision, a source's published revision and that it is not shown where the owners'
-  indexing is off, and what is left out; a registered profile that this deployment does not execute, an
-  unregistered one, a disabled and an unknown owner; the ranks of the claim-order reads in the store's own order of
-  owners, for two owners whose ids order one way by UTF-16 units and the other way by UTF-8 bytes. Not held by a
-  case of this store: a read's one state while a write lands between its statements (the runtime has no seam
-  between the statements of a unit; the sentence is the runtime's, which `MongoStoreSuite` holds), and the ranks
-  against successive real claims, which `ActivityClaimOrderContract` holds once the adapter has Content and Jobs.
+  report, each through the writer of the concern that keeps it. `MongoActivityTest`, over planted sources,
+  revisions and jobs and over the real claims and failure records of those jobs: a read of more revisions than one
+  statement names; what the reads cost, that each statement goes by an index, and the bound of time that the
+  statements of a hint's read travel with; what Activity shows of a job after the units that change it (a queued
+  job, the job that a claim took under its lease, a Running attempt of another indexing epoch listed parked, the
+  code and the stage of a failure's record), the latest time of a revision, a source's published revision and that
+  it is not shown where the owners' indexing is off, and what is left out; a registered profile that this
+  deployment does not execute, an unregistered one, a disabled and an unknown owner; the ranks of the claim-order
+  reads in the order in which this store's claim asks the owners, against successive real claims, for two owners
+  whose ids order one way by UTF-16 units and the other way by UTF-8 bytes. Not held by a case of this store: a
+  read's one state while a write lands between its statements (the runtime has no seam between the statements of a
+  unit; the sentence is the runtime's, which `MongoStoreSuite` holds).
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-mongodb.sh` (the part `mongodb` of
 `scripts/test.sh`; the check `chronicle-mongodb-jvm`, a member of `verify-chronicle`) runs the suites whose names hold

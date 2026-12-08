@@ -41,14 +41,16 @@ private[mongodb] object ActivityPlanting {
 }
 
 /** The Activity index on the MongoDB storage ([[MongoActivity]]): what the contracts cannot arrange on this store, over
-  * documents that the suite plants through the writers of the concerns that keep them. A read of more revisions than
-  * one statement names; what the reads cost and that each goes by an index; the bound of time that the statements of
-  * a hint's read travel with; what Activity shows of a job's document and of a source's published revision, and what
-  * it leaves out; a registered profile that this deployment does not execute; the ranks of the claim-order reads in
-  * the store's own order of owners. What every store has of Activity is ActivityContract's and
+  * sources, revisions and jobs that the suite plants through the writers of the concerns that keep them, and over
+  * the real claims and failure records of those jobs. A read of more revisions than one statement names; what the
+  * reads cost and that each goes by an index; the bound of time that the statements of a hint's read travel with;
+  * what Activity shows of a job after the units that change it, and of a source's published revision, and what it
+  * leaves out; a registered profile that this deployment does not execute; the ranks of the claim-order reads in the
+  * store's own order of owners, against real claims. What every store has of Activity is ActivityContract's and
   * ActivityClaimOrderContract's, whose MongoDB legs run the cases this storage has the parts for. */
 final class MongoActivityTest extends munit.FunSuite {
   private val config = Fixtures.config()
+  private val profiles = IndexProfileCatalog.current(config).knownProfiles
   private val user = UserInfo("a", "a", List(Scope.Read))
   private val at = Instant.now().truncatedTo(ChronoUnit.SECONDS)
   private def started(fixture: MongoFixture, of: Config): MongoStorage = {
@@ -130,7 +132,7 @@ final class MongoActivityTest extends munit.FunSuite {
     } finally log.close()
   }}
 
-  test("what Activity shows of a job is the job's document as the unit that changed the job left it: a queued one; one that runs under its lease; a Running attempt of another indexing epoch than its owner's, listed parked without its lease; a failure's code and stage. The latest time of a job's revision is its messages' where they have one, before its description's end and start. A source's published revision is shown while the owners' indexing is on. A job whose revision the store does not hold and a head without its revision are left out") { MongoFixture { fixture =>
+  test("what Activity shows of a job is the job's document as the unit that changed the job left it: a queued job; the job that a claim took, Running under its lease; a Running attempt of another indexing epoch than its owner's, listed parked without its lease; the code and the stage of a failure's record. The latest time of a job's revision is its messages' where they have one, before its description's end and start. A source's published revision is shown while the owners' indexing is on. A job whose revision the store does not hold and a head without its revision are left out") { MongoFixture { fixture =>
     val storage = started(fixture)
     val (source, timed, bare) = (UUID.randomUUID(), UUID.randomUUID(), UUID.randomUUID())
     val base = Fixtures.snapshot()
@@ -140,44 +142,47 @@ final class MongoActivityTest extends munit.FunSuite {
       MongoPlanting.revision(unit, source, 1, described, None)
       MongoPlanting.revision(unit, source, 2, described, Some(Instant.parse("2026-01-02T03:04:05.123456789Z")))
       MongoPlanting.source(unit, source, "a", 2, described, tombstone = false, Some(1))
-      JobDocs.put(unit, job)
-      // A source whose head revision the store does not hold, with a job; and a job of a revision that it does not hold.
+      JobDocs.queued(unit, job)
+    }
+    val index = activity(storage)
+    def listed: List[ActivityJob] = index.jobs("a", jobs(10, None)).jobs
+    def shown: (JobState, Int, Option[String], Boolean, Option[String], Option[IndexingFailureStage]) = {
+      val row = listed.find(_.job.id == job.id).get
+      assertEquals((row.lastTimestamp, row.session.metadata.title, row.session.revision, row.session.indexedRevision, row.session.view.revision), (Some("2026-01-02T03:04:05.123456789Z"), "shown", 2, Some(1), 2))
+      (row.job.state, row.job.attempts, row.leaseExpiresAt, row.leaseActive, row.job.error, row.job.failureStage)
+    }
+    val queued = (JobState.Queued, 0, Option.empty[String], false, Option.empty[String], Option.empty[IndexingFailureStage])
+    assertEquals(shown, queued)
+    val claim = storage.claim(profiles, ClaimScope.Owner("a"), 300).getOrElse(fail("a queued job is free"))
+    assertEquals(claim.jobId, job.id)
+    val running = shown
+    assertEquals((running._1, running._2, running._4, running._3.nonEmpty), (JobState.Running, 1, true, true))
+    // A Running attempt of another indexing epoch than its owner's is listed parked, as a status page shows it.
+    def epoch(of: Long): Unit = storage.writing(unit => JobDocs.put(unit, JobDocs.get(unit, job.id).get.copy(indexingEpoch = of)))
+    epoch(1L)
+    assertEquals(shown, queued)
+    epoch(0L)
+    assertEquals(shown, running)
+    // A deployment whose owners' indexing is off shows no published revision, and the Running attempt parked.
+    assert(config.indexingPolicy.defaultEnabled)
+    val off = config.copy(indexingPolicy = config.indexingPolicy.copy(defaultEnabled = false))
+    val closed = fixture.storage(off).activity(ActivityClaimOrderView.of(off), Clock.fixed(at, ZoneOffset.UTC)).jobs("a", jobs(10, None)).jobs.find(_.job.id == job.id).get
+    assertEquals((closed.session.indexedRevision, closed.job.state, closed.job.attempts, closed.leaseExpiresAt, closed.leaseActive), (None, JobState.Queued, 0, None, false))
+    storage.fail(claim, "model-timeout", IndexingStage.Embedding)
+    assertEquals(shown, (JobState.Queued, 1, None, false, Some("model-timeout"), Some(IndexingFailureStage.Embedding)))
+    // What the store does not hold is left out: a source whose head revision it does not hold, with its job, and a job
+    // of a revision that it does not hold. A revision without a time of a message shows its description's end.
+    storage.writing { unit =>
       MongoPlanting.source(unit, bare, "a", 1, described, tombstone = false, None)
       JobDocs.put(unit, ActivityPlanting.queued(UUID.randomUUID(), bare, "a", 1, config.profile, at))
       JobDocs.put(unit, ActivityPlanting.queued(UUID.randomUUID(), source, "a", 3, config.profile, at))
-      // A second source, whose revision has no time of a message.
       MongoPlanting.revision(unit, timed, 1, described, None)
       MongoPlanting.source(unit, timed, "a", 1, described, tombstone = false, None)
       JobDocs.put(unit, ActivityPlanting.queued(UUID.randomUUID(), timed, "a", 1, config.profile, at))
     }
-    val index = activity(storage)
-    def listed: List[ActivityJob] = index.jobs("a", jobs(10, None)).jobs
-    def shown: (JobState, Int, Option[String], Boolean, Option[String], Option[IndexingFailureStage], Int, Option[Int]) = {
-      val row = listed.find(_.job.id == job.id).get
-      assertEquals((row.lastTimestamp, row.session.metadata.title, row.session.revision, row.session.indexedRevision, row.session.view.revision), (Some("2026-01-02T03:04:05.123456789Z"), "shown", 2, Some(1), 2))
-      (row.job.state, row.job.attempts, row.leaseExpiresAt, row.leaseActive, row.job.error, row.job.failureStage, row.job.completedWindows, row.job.totalWindows)
-    }
     assertEquals(listed.map(_.job.sessionId).toSet, Set(source, timed), "the jobs of the revisions that the store holds, under the heads that it holds")
     assertEquals(listed.find(_.job.sessionId == timed).map(_.lastTimestamp), Some(Some("2026-01-02T00:00:00Z")), "the end of the description where no message has a time")
     assertEquals(index.summary(user, collectors).archiveHeads, 2L)
-    val queued = (JobState.Queued, 0, Option.empty[String], false, Option.empty[String], Option.empty[IndexingFailureStage], 0, Option.empty[Int])
-    assertEquals(shown, queued)
-    val lease = at.plusSeconds(300)
-    val running = job.copy(state = JobState.Running, fence = 2L, attempts = 1, until = Some(lease), completed = 2, total = Some(4))
-    storage.writing(JobDocs.put(_, running))
-    assertEquals(shown, (JobState.Running, 1, Option(lease.toString), true, Option.empty[String], Option.empty[IndexingFailureStage], 2, Option(4)))
-    // A Running attempt of another indexing epoch than its owner's is listed parked, as a status page shows it.
-    storage.writing(JobDocs.put(_, running.copy(indexingEpoch = 1L)))
-    assertEquals(shown, queued)
-    storage.writing(JobDocs.put(_, running.copy(state = JobState.Queued, until = None, error = Some("model-timeout"), failureStage = Some(IndexingStage.Embedding), consecutive = 1)))
-    assertEquals(shown, (JobState.Queued, 1, None, false, Option("model-timeout"), Option(IndexingFailureStage.Embedding), 2, Option(4)))
-    // A deployment whose owners' indexing is off shows no published revision, and a Running attempt parked.
-    assert(config.indexingPolicy.defaultEnabled)
-    val off = config.copy(indexingPolicy = config.indexingPolicy.copy(defaultEnabled = false))
-    val closed = fixture.storage(off).activity(ActivityClaimOrderView.of(off), Clock.fixed(at, ZoneOffset.UTC))
-    storage.writing(JobDocs.put(_, running))
-    val row = closed.jobs("a", jobs(10, None)).jobs.find(_.job.id == job.id).get
-    assertEquals((row.session.indexedRevision, row.job.state, row.job.attempts, row.leaseExpiresAt, row.leaseActive), (None, JobState.Queued, 0, None, false))
   }}
 
   test("the claim-order reads answer for an owner whose target is a profile that the store has registered and this deployment does not execute: over a storage of a rotated configuration on the same database, which no start of its own prepared, the owner's jobs read ProfileNotRun without a rank and the queue counts them, and the job list and the summary are refused `unavailable`; a target whose profile no start registered is `unavailable` to every read") { MongoFixture { fixture =>
@@ -215,7 +220,7 @@ final class MongoActivityTest extends munit.FunSuite {
     }
   }}
 
-  test("the ranks of the claim-order reads are counted in the store's own order of owners, the bytes of their ids, in which its claim asks them: of two owners whose ids order one way by UTF-16 code units and the other way by UTF-8 bytes, under today's order with one lane, the candidates of all owners rank owner by owner in the order of the bytes and within an owner by their sources' ids; an owner's `largeAhead` is the rank of its sized job; the job of a removed source is no candidate and takes no rank") { MongoFixture { fixture =>
+  test("the ranks of the claim-order reads are counted in the order in which this store's claim asks the owners, the bytes of their ids: of two owners whose ids order one way by UTF-16 code units and the other way by UTF-8 bytes, under today's order with one lane, successive real claims take the jobs in the order of their ranks, owner by owner and within an owner by their sources' ids; an owner's `largeAhead` is the place of its sized job among those claims; the job of a removed source is no candidate, takes no rank and is taken by no claim") { MongoFixture { fixture =>
     // U+1F600 is two UTF-16 units of which the first is D83D, below U+FF21's one unit; its UTF-8 bytes begin F0, above U+FF21's EF.
     val (astral, wide) = ("\uD83D\uDE00 owner", "\uFF21 owner")
     assert(astral < wide && JobDocs.textOrder.lt(wide, astral), "the two ids order differently by UTF-16 code units and by UTF-8 bytes")
@@ -246,6 +251,10 @@ final class MongoActivityTest extends munit.FunSuite {
     }
     val large = sized.map((owner, _) => owner -> index.claimOrderSummary(UserInfo(owner, owner, List(Scope.Read))).queue.largeAhead)
     assertEquals(large, sized.map((owner, job) => owner -> advertised.find(_._1 == job).map(_._2)), "an owner's largeAhead is the rank of its sized job")
+    val taken = advertised.map(_ => storage.claim(profiles, ClaimScope.AllOwners, 300, LargeJobs.Admitted).map(_.jobId))
+    assertEquals(storage.claim(profiles, ClaimScope.AllOwners, 300, LargeJobs.Admitted), None, "no candidate was left unranked")
+    assertEquals(taken, advertised.map(rank => Option(rank._1)), "successive real claims take the jobs in the order of their ranks")
+    assertEquals(large, sized.map((owner, job) => owner -> Option(taken.indexOf(Some(job)).toLong)), "an owner's largeAhead is the place of its sized job among the claims")
   }}
 }
 
