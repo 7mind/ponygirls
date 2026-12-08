@@ -40,14 +40,17 @@ private[chronicle] enum VectorWay { case Index, Sessions, Scope }
   * forms of the leg under either reach.
   *
   * What the wider reach changes for an embedded candidate (4.7; OR.R37): never its distance. The lexical ranks
-  * are of all candidates, so its lexical rank is later by the waiting candidates that precede it by their words,
-  * the score of an embedded match is lower by that, and the order of two embedded candidates can differ between
-  * the reaches. Its vector rank and the set of the embedded candidates are those of [[WordReach.Embedded]] where
-  * at most a window of admitted pieces match the words; with more, the window's best by words are taken of all
-  * matches, a waiting piece can stand there in the place of an embedded match, which is then a candidate under
-  * [[WordReach.Embedded]] alone where the vector leg has it not, and an embedded candidate farther from the query
-  * has an earlier vector rank. A text can be under the bound under [[WordReach.Embedded]] and over it under
-  * [[WordReach.Every]]. */
+  * are of all candidates, so its lexical rank is its rank under [[WordReach.Embedded]], later by the waiting
+  * candidates that precede it by their words and earlier by the embedded matches that preceded it there and are
+  * no longer taken; its vector rank is earlier by those of them that were nearer the query. Its score follows
+  * the two ranks either way (lower, equal or higher), and the order of two embedded candidates can differ between
+  * the reaches. Where at most a window of admitted pieces match the words no embedded match is lost: the
+  * embedded candidates and their vector ranks are those of [[WordReach.Embedded]], and a lexical rank is later
+  * by the waiting candidates before it alone. An embedded match is no longer taken, and is then a candidate
+  * under [[WordReach.Embedded]] alone where the vector leg has it not, in two cases: with more than a window of
+  * matches the window's best by words are taken of all matches, and a waiting piece can stand there in its
+  * place; and a text can be under the bound under [[WordReach.Embedded]] and over it under [[WordReach.Every]],
+  * which then takes no piece by its words alone. */
 private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLegBudget,ranking: LexicalRanking) {
   private def space: Sql.Param = EmbeddingSpaceDescriptor.from(config.embedding).id
   private val window=SearchPolicy.candidatesPerLeg
