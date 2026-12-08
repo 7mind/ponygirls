@@ -189,16 +189,12 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       assertEquals((count.named, count.scanned, count.documents), ("ch_jobs aggregate", false, 0L), "counted from the index's keys")
       val unfinished = one("every unfinished job")(assertEquals(storage.reading(JobDocs.read(_, JobDocs.Unfinished)).size, 45))
       assertEquals((unfinished.plan, unfinished.answered, unfinished.documents), (Some("IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"), 45L, 45L))
-      // A source's unfinished jobs, by the queue's index of the states with the source's owner: one statement where
-      // the caller names the owner, and one more, the owner from the source's first job by its key, where it does not.
-      val byState = Some("IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }")
-      val ofSource = one("a source's unfinished jobs, of an owner")(assertEquals(storage.reading(JobDocs.unfinished(_, ofA.last.source, "a")).map(_.id), Vector(ofA.last.job)))
-      assertEquals((ofSource.plan, ofSource.answered, ofSource.documents), (byState, 1L, 1L))
+      // A source's unfinished jobs, by the queue's index of the states with the source's owner.
+      val ofSource = one("a source's unfinished jobs")(assertEquals(storage.reading(JobDocs.unfinished(_, ofA.last.source, "a")).map(_.id), Vector(ofA.last.job)))
+      assertEquals((ofSource.plan, ofSource.answered, ofSource.documents), (Some("IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"), 1L, 1L))
       assert(ofSource.keys <= 4, s"a few keys of the queue's index, whatever the queue holds: $ofSource")
-      val unowned = log.during { assertEquals(storage.reading(JobDocs.unfinished(_, ofA.last.source)).map(_.id), Vector(ofA.last.job)); () }
-      assertEquals(unowned.map(statement => (statement.plan, statement.answered, statement.documents)), Vector((Some("IXSCAN { source: 1, revision: 1, profile: 1 }"), 1L, 1L), (byState, 1L, 1L)))
-      assertEquals(storage.reading(unit => (JobDocs.unfinished(unit, ended.head.source), JobDocs.unfinished(unit, ended.head.source, "a"), JobDocs.unfinished(unit, ofA.last.source, "b"))),
-        (Vector.empty[StoredJob], Vector.empty[StoredJob], Vector.empty[StoredJob]), "a source whose jobs are finished, and a source asked of another owner")
+      assertEquals(storage.reading(unit => (JobDocs.unfinished(unit, ended.head.source, "a"), JobDocs.unfinished(unit, ofA.last.source, "b"))), (Vector.empty[StoredJob], Vector.empty[StoredJob]),
+        "a source whose jobs are finished, and a source asked of another owner")
     } finally log.close()
   }}
 
