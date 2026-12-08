@@ -66,7 +66,7 @@ class MongoStoreSuite extends ServerSuite {
     store.write(_.in("t").insert(row("a", 1)))
     store.write(unit => unit.in("t").get("a"))
     assertEquals(store.read(_.head), 1L)
-    assertEquals(store.write { unit => val before = unit.head; unit.in("t").put(row("a", 2)); (before, unit.head) }, (1L, 2L))
+    assertEquals(store.write { unit => val before = unit.head; unit.in("t").put(row("a", 2)); (before, unit.head) }, (1L, 1L))
     intercept[IllegalStateException](store.write { unit => unit.in("t").put(row("a", 3)); throw new IllegalStateException("no commit") })
     assertEquals(store.read(_.head), 2L)
   }
@@ -109,19 +109,27 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(ns(db.rows("t")), Vector("a" -> 1, "b" -> 2))
   }
 
-  database.test("a unit that meets another process's open unit is refused at its first write") { db =>
+  database.test("of two processes' units that are open at once the one that ends first commits, and the other is refused where it ends") { db =>
     val one = db.store(); val other = db.store()
     val holding = new CountDownLatch(1); val release = new CountDownLatch(1)
-    val held = background(one.write { unit => unit.in("t").insert(row("a", 1)); holding.countDown(); assert(release.await(30, TimeUnit.SECONDS)) })
+    val held = background(failureClass(one.write { unit => unit.in("t").insert(row("a", 1)); holding.countDown(); assert(release.await(30, TimeUnit.SECONDS)) }))
     assert(holding.await(30, TimeUnit.SECONDS))
-    assertEquals(failureClass(other.write(_.in("t").insert(row("b", 1)))), Some(StorageFailureClass.ConflictWithWriter))
-    // A unit that only reads, and one that may write and writes nothing, wait for nobody and are refused by nobody.
-    assertEquals(other.read(_.in("t").count(Filters.empty(), None)), 0L)
-    assertEquals(other.write(_.in("t").count(Filters.empty(), None)), 0L)
-    release.countDown()
-    held.get(30, TimeUnit.SECONDS)
+    // The open unit holds nothing the other needs: the other writes and commits beside it.
     other.write(_.in("t").insert(row("b", 1)))
-    assertEquals(ns(db.rows("t")), Vector("a" -> 1, "b" -> 1))
+    // A unit that only reads, and one that may write and writes nothing, wait for nobody and are refused by nobody.
+    assertEquals(other.read(_.in("t").count(Filters.empty(), None)), 1L)
+    assertEquals(other.write(_.in("t").count(Filters.empty(), None)), 1L)
+    release.countDown()
+    assertEquals(held.get(30, TimeUnit.SECONDS), Some(StorageFailureClass.ConflictWithWriter))
+    assertEquals(ns(db.rows("t")), Vector("b" -> 1))
+    // A write of a document that an open unit of another process wrote is refused at once.
+    val again = new CountDownLatch(1); val let = new CountDownLatch(1)
+    val second = background(failureClass(one.write { unit => unit.in("t").put(row("b", 2)); again.countDown(); assert(let.await(30, TimeUnit.SECONDS)) }))
+    assert(again.await(30, TimeUnit.SECONDS))
+    assertEquals(failureClass(other.write(_.in("t").put(row("b", 3)))), Some(StorageFailureClass.ConflictWithWriter))
+    let.countDown()
+    assertEquals(second.get(30, TimeUnit.SECONDS), None)
+    assertEquals(ns(db.rows("t")), Vector("b" -> 2))
   }
 
   database.test("the store's clock is the server's, the same for every reading of a unit") { db =>

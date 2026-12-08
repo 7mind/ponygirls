@@ -32,15 +32,29 @@ was measured.
 
 MongoDB gives a transaction one snapshot and refuses the later of two transactions that change the same document
 (`WriteConflict`, at once: nothing waits). It does not refuse two transactions that read each other's documents and
-write different ones: both commit (write skew). A store therefore makes every writing unit change one document of
-its own, the head (`ponygirls_store`, `_id: "head"`), with its first write. Of two units that read the same head at
-most one commits, whatever the two write; so writing units are serial across processes, and a unit decides on nothing
-that another changed since its state. In one process they queue instead of meeting. Between processes nothing waits:
-the unit that meets another one fails `conflict-with-writer` (`ponygirls.storage.StorageFailureClass`), nothing of it
-exists, and its caller makes it again. A unit that wrote nothing changes no head and cannot fail so.
+write different ones: both commit (write skew). A store therefore makes every unit that wrote change one document of
+its own, the head (`ponygirls_store`, `_id: "head"`), as its last write before the commit. Of two units that read the
+same head at most one commits, whatever the two write; so writing units are serial across processes, and a unit
+decides on nothing that another changed since its state. In one process they queue instead of meeting. Between
+processes nothing waits: of two units that are open at once the one that ends first commits, the other fails
+`conflict-with-writer` (`ponygirls.storage.StorageFailureClass`), nothing of it exists, and its caller makes it again.
+A unit that wrote nothing changes no head and cannot fail so.
 
 `MongoStoreSuite` holds each sentence as a case; with the head's change taken out of a unit, the cases of two
 processes fail (two units that read each other's documents both commit).
+
+## A transaction left open
+
+The server keeps a transaction whose client went away until it is as old as `transactionLifetimeLimitSeconds` (60 by
+default), and the documents it changed stay held against every other writer. The head is a unit's last write, so a
+unit holds it for the time of its commit alone. Where the server did not confirm the end of a unit of this process (a
+commit of unknown outcome, an abort that did not arrive), the store ends that unit's session on the server before its
+next writing unit (`killSessions`), so no writer waits for it. `MongoCommitSuite` cuts the connection at a commit, once
+after the server took it and once before: the caller is told `outcome-unknown` both times, the unit is whole in the
+first case and absent in the second, and the store's next unit commits at once; without the session's end that unit
+fails `conflict-with-writer`. What is left: a process that dies between a unit's last write and its commit holds the
+head until the server ends its transaction; every writing unit of every process fails `conflict-with-writer` until
+then.
 
 ## Failures
 
@@ -71,5 +85,5 @@ MongoDB server it owns (`nix/tests/with-owned-mongodb.py`: one member of a repli
 data in a private temporary directory, removed with the run). A suite accepts only the server whose URI the fixture's
 marker file names, and each case works in a database of its own.
 
-Not covered yet: a login (the owned server has no access control), a commit whose answer is lost
-(`outcome-unknown`), and a start's bounded wait for the deployment.
+Not covered: a login (the owned server has no access control). Not built: a start's bounded wait for the
+deployment.

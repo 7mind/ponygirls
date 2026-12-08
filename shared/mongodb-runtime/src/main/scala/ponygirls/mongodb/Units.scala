@@ -86,8 +86,8 @@ sealed trait ReadUnit {
   /** The store's clock, the primary's, read by the unit's first call of this and the same for every later one: the one
     * clock by which a unit judges leases and holds. Whole milliseconds. */
   def now: Instant
-  /** How many writing units the store has committed in the unit's state: two units that read the same number read
-    * the same state. */
+  /** How many writing units the store had committed in the unit's state: two units that read the same number read
+    * the same state. A unit's own writes do not change it. */
   def head: Long
 }
 
@@ -102,9 +102,9 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
   private val opened = System.nanoTime()
   private var clock: Option[Instant] = None
   private var count: Option[Long] = None
-  private var fenced = false
-  /** Whether the unit has sent a write, beside the fence. */
-  private[mongodb] def wrote: Boolean = fenced
+  private var written = false
+  /** Whether the unit has sent a write. */
+  private[mongodb] def wrote: Boolean = written
   private[mongodb] def aged: Boolean = System.nanoTime() - opened >= limits.unit.toNanos
   /** The time a statement sent now may take on the server: `asked`, or the store's bound of a statement, and no more
     * than the unit has left. A unit with nothing left sends nothing more. */
@@ -117,16 +117,21 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
   private[mongodb] def expire(): Unit = { bound(None); () }
   private def raw(name: String): MongoCollection[BsonDocument] = database.getCollection(name, classOf[BsonDocument])
 
-  /** The unit's first write is the fence: the store's head moves on by one. Of two units that read the same head at
-    * most one commits, whatever the two write: the server refuses the later change of the head's document. */
-  private def fence(): Unit = if (!fenced) {
-    if (!writing) throw new IllegalStateException("a unit that only reads writes nothing")
-    bound(None)
+  /** The fence, the last write of a unit that wrote, sent by the store before the commit: the store's head moves on by
+    * one. Of two units that read the same head at most one commits, whatever the two write: the server refuses a
+    * change of the head's document by a transaction whose state is older than the document's last change, or while
+    * another transaction's change of it is open. It is the last write so that a unit holds the head for the time of
+    * its commit alone: a unit that dies earlier holds nothing that every other writer needs. */
+  private[mongodb] def fence(): Unit = {
     val head = raw(MongoStore.StoreCollection).findOneAndUpdate(session, Filters.eq("_id", MongoStore.HeadId), new BsonDocument("$inc", new BsonDocument("n", new BsonInt64(1L))),
       new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).maxTime(bound(None), TimeUnit.MILLISECONDS))
     if (head == null) throw MongoFailure(MongoFailure.Kind.Layout)
-    count = Some(Stored(MongoStore.StoreCollection, head).long("n"))
-    fenced = true
+  }
+  /** A write of the unit is about to be sent. */
+  private def writes(): Unit = {
+    if (!writing) throw new IllegalStateException("a unit that only reads writes nothing")
+    bound(None)
+    written = true
   }
 
   def now: Instant = clock.getOrElse {
@@ -174,21 +179,21 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     }
     /** Every document a unit writes names its `_id`: the driver would add one of its own to a document without. */
     private def identified(document: BsonDocument): BsonDocument = { require(document.containsKey("_id"), s"a document of $name is written with its _id"); document }
-    def insert(document: BsonDocument): Unit = { fence(); collection.insertOne(session, identified(document)); () }
-    def insertAll(documents: Seq[BsonDocument]): Unit = if (documents.nonEmpty) { fence(); collection.insertMany(session, documents.map(identified).asJava); () }
+    def insert(document: BsonDocument): Unit = { writes(); collection.insertOne(session, identified(document)); () }
+    def insertAll(documents: Seq[BsonDocument]): Unit = if (documents.nonEmpty) { writes(); collection.insertMany(session, documents.map(identified).asJava); () }
     def put(document: BsonDocument): Unit = {
-      fence()
+      writes()
       collection.replaceOne(session, Filters.eq("_id", identified(document).get("_id")), document, new ReplaceOptions().upsert(true))
       ()
     }
-    def update(filter: Bson, update: Bson): Boolean = { fence(); collection.updateOne(session, filter, update).getMatchedCount > 0 }
-    def updateAll(filter: Bson, update: Bson): Long = { fence(); collection.updateMany(session, filter, update).getMatchedCount }
-    def upsert(filter: Bson, update: Bson): Unit = { fence(); collection.updateOne(session, filter, update, new UpdateOptions().upsert(true)); () }
+    def update(filter: Bson, update: Bson): Boolean = { writes(); collection.updateOne(session, filter, update).getMatchedCount > 0 }
+    def updateAll(filter: Bson, update: Bson): Long = { writes(); collection.updateMany(session, filter, update).getMatchedCount }
+    def upsert(filter: Bson, update: Bson): Unit = { writes(); collection.updateOne(session, filter, update, new UpdateOptions().upsert(true)); () }
     def updated(filter: Bson, update: Bson): Option[BsonDocument] = {
-      fence()
+      writes()
       Option(collection.findOneAndUpdate(session, filter, update, new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).maxTime(bound(None), TimeUnit.MILLISECONDS)))
     }
-    def delete(id: String): Boolean = { fence(); collection.deleteOne(session, Filters.eq("_id", id)).getDeletedCount > 0 }
-    def deleteAll(filter: Bson): Long = { fence(); collection.deleteMany(session, filter).getDeletedCount }
+    def delete(id: String): Boolean = { writes(); collection.deleteOne(session, Filters.eq("_id", id)).getDeletedCount > 0 }
+    def deleteAll(filter: Bson): Long = { writes(); collection.deleteMany(session, filter).getDeletedCount }
   }
 }
