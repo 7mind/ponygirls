@@ -387,7 +387,10 @@ private[chronicle] object ProducerSessionRows {
   * `hybridPieces` is the bound of the word leg of the retrieval of pieces ([[SearchPolicy.hybridPieces]],
   * [[PieceRetrieval]]), which a hybrid search runs on, and of nothing in the statements above
   * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.4). The leg reads at most `hybridPieces`+1 of the
-  * reader's admitted pieces of a compatible profile whose list satisfies the text. At most `hybridPieces`: its
+  * reader's admitted pieces of its reach whose list satisfies the text: under [[WordReach.Embedded]], which the
+  * agents' search names, the pieces of a compatible profile; under [[WordReach.Every]], which only the web's Search
+  * is to name, the pieces of every profile, so that a piece of a session that waits after a change of the
+  * embedding model counts to the bound and may be a candidate by its words alone. At most `hybridPieces`: its
   * candidates are the best [[SearchPolicy.candidatesPerLeg]] of them. More: it has none of its own, and the text's
   * words only give the lexical credit to the vector leg's candidates that satisfy it. The leg reads in one of two
   * forms: through the word index, with the admission tested on each list it returns, where the search admits at
@@ -904,7 +907,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   private def pieceText(q: SearchQuery,vector: Option[List[Double]]): PieceText = {
     val asked=vector.getOrElse(throw DomainError("unavailable","query embedding unavailable"))
     val words=Option.when(q.mode==SearchMode.Hybrid && q.query.nonEmpty)(WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(q.query))))
-    PieceText(q.mode,asked,words,Nil)
+    PieceText(q.mode,asked,words,WordReach.Embedded,Nil)
   }
   private def referenceBytes(total: Int,reference: Option[Reference]): Long = JsonUtf8Size(io.circe.Json.obj(
     "total"->io.circe.Json.fromInt(total),"id"->reference.map(r => io.circe.Json.fromString(r.id.toString)).getOrElse(io.circe.Json.Null),

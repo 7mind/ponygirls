@@ -44,12 +44,12 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def bounded(pieces: Int): LexicalRanking = LexicalRanking.production.copy(hybridPieces=pieces)
   private def literal(ids: Iterable[UUID]): String = ids.map(_.toString).toList.sorted.mkString("{",",","}")
   private def admission(s: PostgresStore,reader: String,filter: SearchFilter=none,scope: Option[Iterable[UUID]]=None): Admission = s.search.admitted(reader,filter,scope.map(literal))
-  private val semantic=PieceText(SearchMode.Semantic,east,None,Nil)
+  private val semantic=PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,Nil)
   /** A text in hybrid mode without a word. */
-  private val wordless=PieceText(SearchMode.Hybrid,east,None,Nil)
+  private val wordless=PieceText(SearchMode.Hybrid,east,None,WordReach.Embedded,Nil)
   /** The agents' word query of a typed text. */
   private def words(text: String): WordQuery = WordQuery("websearch_to_tsquery('english',?)",List(WordRule.websearch(text)))
-  private def hybrid(text: String): PieceText = PieceText(SearchMode.Hybrid,east,Some(words(text)),Nil)
+  private def hybrid(text: String): PieceText = PieceText(SearchMode.Hybrid,east,Some(words(text)),WordReach.Embedded,Nil)
   /** The rows of `select`, read after the relations of `statement`, in a transaction of a read with the scan's
     * settings and `memory` of `work_mem`. */
   private def read[A](s: PostgresStore,statement: SearchStatement,select: String,memory: String=roomy)(row: ResultSet => A): List[A] = IndexedRead.transaction(s.db) { c =>
@@ -289,6 +289,28 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
 
   test("specified: 4.1 (round 1): the product's bound of the word leg is 10,000 admitted pieces, and the product's ranking has it") {
     assertEquals((SearchPolicy.hybridPieces,LexicalRanking.production.hybridPieces),(10000,10000))
+  }
+
+  /** The digest of a statement: of its text and of its arguments in their order. */
+  private def digest(statement: SearchStatement): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest((statement.sql+"\u0000"+statement.args.map(_.toString).mkString("\u0001")).getBytes(java.nio.charset.StandardCharsets.UTF_8)).map(byte => f"${byte&0xff}%02x").mkString
+  test("specified: unit W, W-4 (8): what the retrieval builds under today's reach of the word leg is what it built before the reach had a name: the text and the arguments of the count and of each way's statement, for each kind of admission and of text that this suite's cases build, pinned by their digests") {
+    PostgresAdapter.database(Fixtures.config(),form) { s =>
+      val vectors=stored(s)
+      val scope=Some(List(new UUID(0,1),new UUID(0,2)))
+      val admissions=List("no filter" -> admission(s,"a"),"a project" -> admission(s,"a",project("rare")),"a tag" -> admission(s,"c",none.copy(tags=List("wordtag"))),
+        "a project and a branch" -> admission(s,"b",none.copy(project=Some("main"),gitBranch=Some("no such branch"))),"a scope" -> admission(s,"a",none,scope),"a scope and a filter" -> admission(s,"a",project("main"),scope))
+      val texts=List("semantic" -> semantic,"hybrid, no word" -> wordless,"hybrid, a word" -> hybrid("half"),"hybrid, a negated word beside one" -> hybrid("needle -half"),"hybrid, a phrase" -> hybrid("\"amber lantern\""),
+        "hybrid, no indexable part" -> hybrid("-needle"),"hybrid, two exclusions" -> PieceText(SearchMode.Hybrid,east,Some(words("half")),WordReach.Embedded,List(words("tenth"),words("the"))),
+        "semantic, an exclusion" -> PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,List(words("tenth"))))
+      val modules=List("the product's" -> retrieval(s),"the bound 3" -> retrieval(s,bounded(3)),"the largest bound" -> retrieval(s,bounded(Int.MaxValue)),"an exact bound of 5000" -> retrieval(s,budget=SemanticLegBudget.production.copy(exactScanChunks=5000)))
+      val built=for((ranking,module) <- modules; (admitted,built) <- admissions) yield {
+        val ways=VectorWay.values.toList.filter(way => way!=VectorWay.Scope || built.scope.isDefined)
+        val statements=module.count(built,vectors) :: (for((_,text) <- texts; way <- ways) yield module.candidates(built,text,vectors,way))
+        s"$ranking, $admitted" -> digest(SearchStatement(statements.map(_.sql).mkString("\u0002"),statements.flatMap(_.args)))
+      }
+      assertEquals(built,PieceRetrievalPins.embedded(form))
+    }
   }
 
   cases("the states",states)(
@@ -607,16 +629,16 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val module=retrieval(s)
       val plain=rows(module.candidates(built,hybrid("half"),form,VectorWay.Sessions))
       assert(plain.map(_.id).toSet.intersect(tenth).nonEmpty)
-      val excluding=module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),List(words("tenth"),words("the"))),form,VectorWay.Sessions)
+      val excluding=module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),WordReach.Embedded,List(words("tenth"),words("the"))),form,VectorWay.Sessions)
       val kept=rows(excluding)
       assertEquals(kept.map(_.id).toSet,plain.map(_.id).toSet--tenth,"hybrid")
       numbered(kept,"hybrid")
       assertEquals(read(s,excluding,"SELECT count(*) FROM excluded")(_.getLong(1)),List(1L),"a query of stop words alone is no row of excluded")
-      assertEquals(rows(module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),List(words("the"))),form,VectorWay.Sessions)),plain,"stop words alone exclude nothing")
+      assertEquals(rows(module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),WordReach.Embedded,List(words("the"))),form,VectorWay.Sessions)),plain,"stop words alone exclude nothing")
       // In semantic mode: the vector leg's rows less those; no further candidate in the place of a dropped one.
       for(way <- List(VectorWay.Index,VectorWay.Sessions)) {
         val bare=module.candidates(built,semantic,form,way)
-        val dropping=module.candidates(built,PieceText(SearchMode.Semantic,east,None,List(words("tenth"))),form,way)
+        val dropping=module.candidates(built,PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,List(words("tenth"))),form,way)
         assertEquals((bare.sql.contains("ch_search_words"),dropping.sql.contains("ch_search_words")),(false,true),way.toString)
         val (whole,left)=(rows(bare),rows(dropping))
         assertEquals(left.map(_.id).toSet,whole.map(_.id).toSet--tenth,way.toString)
@@ -718,10 +740,10 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // A scope's ranking; the count and the admitted sessions' pieces; the walk.
         val reads=List("a scope" -> admission(s,"a",project("rare"),Some(f.rare++f.hidden)),"a filter" -> admission(s,"a",project("rare")),"neither" -> admission(s,"a"))
         for((label,built) <- reads) {
-          val texts=sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth trio")),List(words("quad"))))
+          val texts=sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth trio")),WordReach.Embedded,List(words("quad"))))
           assert(texts.exists(_.contains("asked AS MATERIALIZED(")) && texts.exists(_.contains("excluded AS MATERIALIZED(")),s"$label: the read's statement was recorded")
           for(text <- texts; token <- tokens) assert(!text.toLowerCase.contains(token),s"$label: the typed token $token stands in a statement's text:\n$text")
-          sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth o'trio")),List(words("it's quad"))))
+          sent(built,PieceText(SearchMode.Hybrid,east,Some(words("tenth o'trio")),WordReach.Embedded,List(words("it's quad"))))
         }
       } finally db.close()
     },
@@ -738,6 +760,582 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(scored(s,module.candidates(admission(s,"a",none,Some(f.rare++f.hidden)),semantic,form,VectorWay.Scope)),truth.take(window))
     }
   )
+
+  // ---- The reach of the word leg (unit W of the campaign of 2026-12-08; the owner's answer Q142) ----
+
+  private def reaching(text: String,reach: WordReach,excluded: List[String]=Nil): PieceText = PieceText(SearchMode.Hybrid,east,Some(words(text)),reach,excluded.map(words))
+  private def rare: SearchFilter = project("rare")
+  /** A piece of the published generation of one of `sessions`, read from the generation's chunks and the words that
+    * their passages give (`ch_passage_words`): no search row, no list and no profile is read. Whether its words
+    * satisfy `text`, their cover density for it, and whether they satisfy one of `excluded`. The generations of the
+    * archive have no lineage: a published generation's pieces are its own chunks. */
+  private final case class Worded(id: UUID,session: UUID,ordinal: Int,holds: Boolean,lex: Double,dropped: Boolean)
+  private def worded(s: PostgresStore,sessions: Iterable[UUID],text: String,excluded: List[String]): List[Worded] = s.db.transaction { c =>
+    Sql.rows(c,"""SELECT ch.id,src.id,ch.ordinal,d.words @@ q.query,ts_rank_cd(d.words,q.query),EXISTS(SELECT 1 FROM unnest(?::text[]) x(term) WHERE d.words @@ websearch_to_tsquery('english',x.term))
+      FROM ch_sources src JOIN ch_chunks ch ON ch.generation=src.published CROSS JOIN LATERAL(SELECT ch_passage_words(ch.value) AS words) d CROSS JOIN (SELECT websearch_to_tsquery('english',?) AS query) q
+      WHERE src.id=ANY(?::uuid[])""",excluded.map(WordRule.websearch).mkString("{",",","}"),WordRule.websearch(text),literal(sessions))(r => Worded(uuid(r,1),uuid(r,2),r.getInt(3),r.getBoolean(4),r.getDouble(5),r.getBoolean(6)))
+  }
+  /** A candidate as the fusion leaves it: its lexical rank; its vector rank and its distance where it has a vector of
+    * the store's space; its score. */
+  private final case class Fused(id: UUID,session: UUID,lr: Long,vr: Option[Long],distance: Option[Double],score: Double)
+  private def fused(s: PostgresStore,statement: SearchStatement,memory: String=roomy): List[Fused] =
+    read(s,statement,"SELECT id,session_id,lr,vr,distance,score,embedding IS NULL,score=1.0/(60+lr) FROM scored",memory) { r =>
+      val distance=Option(r.getObject(5)).map(_ => r.getDouble(5))
+      // A candidate without a vector has no distance, and its score is the reciprocal of its lexical rank, as the
+      // store divides: asked of the store beside the row, since a binary division is not that number.
+      assertEquals((distance.isEmpty,distance.isEmpty && !r.getBoolean(8)),(r.getBoolean(7),false),s"the candidate ${uuid(r,1)}")
+      Fused(uuid(r,1),uuid(r,2),r.getLong(3),distance.map(_ => r.getLong(4)),distance,r.getDouble(6))
+    }.sortBy(_.id.toString)
+  /** The candidates that the rule gives, by a model over the fixture's rows. `leg`: the pieces that the vector leg
+    * may take, each at its distance (the oracle's, less the pieces that the fixture labels with the second space).
+    * `vectors`: the distance of each piece that has a vector of the store's space. `lists`: the pieces whose lists
+    * the word leg may read under its reach. The vector leg is the `window` nearest of `leg`; the word leg adds the
+    * `window` best of the pieces of `lists` that hold the text while at most `bound` hold it, and none above; a
+    * candidate whose words satisfy an excluded term is none; the lexical rank is by the credit, the vector rank
+    * among the candidates that have a vector, both then by session, place and id; the score is the reciprocal rank
+    * of the credit where there is one, and of the vector where there is one. */
+  private def model(leg: List[Near],vectors: Map[UUID,Double],lists: List[Worded],every: List[Worded],bound: Int): List[Fused] = {
+    val byId=every.map(piece => piece.id -> piece).toMap
+    def ties(id: UUID): (String,Int,String) = (byId(id).session.toString,byId(id).ordinal,id.toString)
+    val nearest=leg.sortBy(piece => (piece.distance,ties(piece.id))).take(window).map(_.id)
+    val holding=lists.filter(_.holds)
+    val added=if(holding.size<=bound) holding.sortBy(piece => (-piece.lex,ties(piece.id))).take(window).map(_.id) else Nil
+    val candidates=(nearest++added).distinct.filterNot(byId(_).dropped)
+    def credit(id: UUID): Double = if(byId(id).holds) byId(id).lex else 0.0
+    val lr=candidates.sortBy(id => (-credit(id),ties(id))).zipWithIndex.map((id,place) => id -> (place+1L)).toMap
+    val vr=candidates.filter(vectors.contains).sortBy(id => (vectors(id),ties(id))).zipWithIndex.map((id,place) => id -> (place+1L)).toMap
+    val k=SearchPolicy.reciprocalRankConstant
+    candidates.map(id => Fused(id,byId(id).session,lr(id),vr.get(id),vectors.get(id),(if(credit(id)>0) 1.0/(k+lr(id)) else 0.0)+vr.get(id).fold(0.0)(rank => 1.0/(k+rank)))).sortBy(_.id.toString)
+  }
+  /** Each session's best candidate: by the score, then by session, place and id. */
+  private def best(candidates: List[Fused],every: List[Worded]): Map[UUID,UUID] = {
+    val place=every.map(piece => piece.id -> piece.ordinal).toMap
+    candidates.groupBy(_.session).map((session,pieces) => session -> pieces.sortBy(piece => (-piece.score,place(piece.id),piece.id.toString)).head.id)
+  }
+  private def assertFused(obtained: List[Fused],expected: List[Fused],clue: String): Unit = {
+    assertEquals(obtained.map(piece => (piece.id,piece.session,piece.lr,piece.vr,piece.distance)),expected.map(piece => (piece.id,piece.session,piece.lr,piece.vr,piece.distance)),clue)
+    obtained.zip(expected).foreach((found,wanted) => assertEqualsDouble(found.score,wanted.score,1e-12,s"$clue: the score of ${found.id}"))
+  }
+  /** The fixture of the reach: the planted archive with the sessions of [[PieceArchive.waiting]]. */
+  private final case class Reach(planted: Archive,added: Waiting) {
+    /** The sessions reader `a` is admitted to, by the fixture's list. */
+    val admitted: Set[UUID] = planted.admitted++added.admitted
+    val hiddenPieces: Set[UUID] = added.hidden.values.flatten.toSet
+  }
+  /** What a case of the reach compares a statement with, for reader `a` under `filter` and `scope` on the sessions
+    * `sessions` of the fixture's list: the model's candidates under each reach. In the form `piece` a piece has a
+    * vector of the store's space where its search row is of a profile of it; in the form `text` where it has a
+    * reference of the space, which the pieces that the fixture labels with the second space keep. */
+  private def expected(s: PostgresStore,f: Reach,sessions: Set[UUID],filter: SearchFilter,text: String,reach: WordReach,bound: Int=LexicalRanking.production.hybridPieces,excluded: List[String]=Nil): (List[Fused],List[Worded]) = {
+    val every=worded(s,sessions,text,excluded)
+    val truth=oracle(s,"a",filter).filter(piece => sessions(piece.session))
+    val leg=truth.filterNot(piece => f.added.relabelled(piece.id))
+    val embedded=leg.map(_.id).toSet
+    val vectors=(stored(s) match { case StoredVector.Piece => leg; case _: StoredVector.Text => truth }).map(piece => piece.id -> piece.distance).toMap
+    (model(leg,if(reach==WordReach.Every) vectors else vectors.filter((id,_) => embedded(id)),if(reach==WordReach.Every) every else every.filter(piece => embedded(piece.id)),every,bound),every)
+  }
+  /** The sessions of the fixture's list that pass the filter of a project. */
+  private def inProject(f: Reach,name: Option[String]): Set[UUID] = name match {
+    case None => f.admitted
+    case Some("rare") => f.planted.rare.toSet++Set(f.added.waiting,f.added.shared,f.added.mixed)
+    case Some("narrow") => f.planted.narrow.toSet+f.added.aside
+    case other => fail(s"no list of the sessions of $other")
+  }
+  /** The three reads on which each form of the word leg is shown: the word index form where most sessions are
+    * admitted, the read through both indexes under a filter with 64 MB, and the word index form under it with 4 MB. */
+  private val forms=List(("no filter",None,roomy,true),("rare, 64 MB",Some("rare"),roomy,false),("rare, 4 MB",Some("rare"),tight,true))
+
+  // ---- What the cases of the correction round read and compare (unit W, ruling 3 of 2026-12-08) ----
+
+  /** The candidates as [[fused]] reads them, without its assertion that a candidate without a distance scores the
+    * reciprocal of its lexical rank: that is so of a candidate with lexical credit and of no other (the review's
+    * finding 2). A candidate has no distance exactly where it has no vector. */
+  private def fusion(s: PostgresStore,statement: SearchStatement,memory: String): List[Fused] =
+    read(s,statement,"SELECT id,session_id,lr,vr,distance,score,embedding IS NULL FROM scored",memory) { r =>
+      val distance=Option(r.getObject(5)).map(_ => r.getDouble(5))
+      assertEquals(distance.isEmpty,r.getBoolean(7),s"the candidate ${uuid(r,1)}: no distance exactly where no vector")
+      Fused(uuid(r,1),uuid(r,2),r.getLong(3),distance.map(_ => r.getLong(4)),distance,r.getDouble(6))
+    }.sortBy(_.id.toString)
+  /** The lexical credit of each piece by the fixture's rows: the cover density of its words where they satisfy the
+    * text, else 0. */
+  private def credits(every: List[Worded]): Map[UUID,Double] = every.map(piece => piece.id -> (if(piece.holds) piece.lex else 0.0)).toMap
+  /** The tie-break of a piece: its session, its place and its id. */
+  private def tie(every: List[Worded]): UUID => (String,Int,String) = {
+    val byId=every.map(piece => piece.id -> piece).toMap
+    id => (byId(id).session.toString,byId(id).ordinal,id.toString)
+  }
+  /** The order of the lexical ranks, by the fixture's rows: by the credit, the greatest first, then by the tie-break. */
+  private def lexicalOrder(every: List[Worded]): Ordering[UUID] = { val (credit,ties)=(credits(every),tie(every)); Ordering.by((id: UUID) => (-credit(id),ties(id))) }
+  /** The candidates of `statement` whose score is not, as the store divides, the sum that the model's candidate
+    * gives, and the candidates that the model has not: the reciprocal of 60 and the model's lexical rank where the
+    * piece has lexical credit by the fixture's rows and 0 where it has none, and the reciprocal of 60 and the
+    * model's vector rank where the model's candidate has a vector and 0 where it has none. The model's ranks are
+    * bound after the statement's arguments and divided by the store: a binary division is not that number. */
+  private def inexact(s: PostgresStore,statement: SearchStatement,wanted: List[Fused],every: List[Worded],memory: String): List[UUID] = {
+    val credit=credits(every)
+    def array[A](values: List[A]): String = values.mkString("{",",","}")
+    val k=SearchPolicy.reciprocalRankConstant
+    read(s,statement.copy(args=statement.args++List[Sql.Param](array(wanted.map(_.id)),array(wanted.map(_.lr)),array(wanted.map(_.vr.fold("NULL")(_.toString))),array(wanted.map(piece => credit(piece.id)>0)))),
+      s"SELECT sc.id FROM scored sc LEFT JOIN unnest(?::uuid[],?::bigint[],?::bigint[],?::boolean[]) m(id,lr,vr,credited) ON m.id=sc.id WHERE m.id IS NULL OR sc.score IS DISTINCT FROM (CASE WHEN m.credited THEN 1.0/($k+m.lr) ELSE 0 END)+(CASE WHEN m.vr IS NULL THEN 0 ELSE 1.0/($k+m.vr) END)",memory)(uuid(_,1))
+  }
+  /** What a case of the correction round holds of one read: the statement of way Sessions for reader `a` under
+    * `filter`, its candidates, and the model's over the sessions `sessions` of the fixture's list. */
+  private final case class Answer(statement: SearchStatement,rows: List[Fused],wanted: List[Fused],every: List[Worded])
+  /** The read of the typed `text` under `reach`, compared with the model: each candidate's ranks and distance, its
+    * score as a binary number, and its score as the store divides the model's ranks ([[inexact]]). */
+  private def answer(s: PostgresStore,f: Reach,module: PieceRetrieval,sessions: Set[UUID],filter: SearchFilter,text: String,reach: WordReach,memory: String,clue: String): Answer = {
+    val statement=module.candidates(admission(s,"a",filter),reaching(text,reach),stored(s),VectorWay.Sessions)
+    val (wanted,every)=expected(s,f,sessions,filter,text,reach)
+    val rows=fusion(s,statement,memory)
+    assertFused(rows,wanted,clue)
+    assertEquals(inexact(s,statement,wanted,every,memory),Nil,s"$clue: the candidates whose score is not, as the store divides, the sum of the reciprocals of the model's ranks")
+    Answer(statement,rows,wanted,every)
+  }
+  /** W-4 (1) as ruling 3 narrows it, for every candidate that the model has under both reaches: under the wider
+    * reach it has the distance that the statement of today's reach gives it; its lexical rank is the model's rank
+    * under today's reach, later by the candidates of the wider reach alone that precede it by their words and
+    * earlier by those of today's reach alone that do; its vector rank is the model's under today's reach, later by
+    * the candidates of the wider reach alone that have a vector and are nearer, and earlier by those of today's
+    * reach alone that are. Gives the model's candidates of the wider reach alone and of today's reach alone. */
+  private def assertBetween(today: Answer,wider: Answer,clue: String): (List[Fused],List[Fused]) = {
+    val (words,ties)=(lexicalOrder(wider.every),tie(wider.every))
+    val nearer=Ordering.by((piece: Fused) => (piece.distance.get,ties(piece.id)))
+    val (todays,widers)=(today.wanted.map(_.id).toSet,wider.wanted.map(_.id).toSet)
+    val (added,lost)=(wider.wanted.filterNot(piece => todays(piece.id)),today.wanted.filterNot(piece => widers(piece.id)))
+    val (was,is)=(today.rows.map(piece => piece.id -> piece).toMap,wider.rows.map(piece => piece.id -> piece).toMap)
+    for(piece <- today.wanted if widers(piece.id)) {
+      val lr=piece.lr+added.count(other => words.lt(other.id,piece.id))-lost.count(other => words.lt(other.id,piece.id))
+      val vr=piece.vr.map(rank => rank+added.count(other => other.distance.isDefined && nearer.lt(other,piece))-lost.count(other => other.distance.isDefined && nearer.lt(other,piece)))
+      assertEquals((is(piece.id).lr,is(piece.id).vr,is(piece.id).distance),(lr,vr,was(piece.id).distance),s"$clue: the candidate ${piece.id} under the wider reach, by today's ranks and the candidates of one reach alone")
+    }
+    (added,lost)
+  }
+  /** The first sessions of the page that the agents' door makes of a statement's sessions
+    * (`PostgresSearch.pageStatement`: by the score, then by the session): each with its best piece and its score. */
+  private val pageRows=10
+  private def page(s: PostgresStore,statement: SearchStatement,memory: String): List[(UUID,UUID,Double)] =
+    read(s,s.search.pageStatement(statement,SearchQuery("",SearchMode.Hybrid,none,pageRows,0)),"",memory)(r => (r.getObject("session_id",classOf[UUID]),r.getObject("id",classOf[UUID]),r.getDouble("score")))
+  /** The same page by the model: each session's best candidate ([[best]]), the sessions by its score and their id. */
+  private def pageOf(candidates: List[Fused],every: List[Worded]): List[(UUID,UUID,Double)] = {
+    val score=candidates.map(piece => piece.id -> piece.score).toMap
+    best(candidates,every).toList.map((session,piece) => (session,piece,score(piece))).sortBy(row => (-row._3,row._1.toString)).take(pageRows)
+  }
+  private def assertPage(obtained: List[(UUID,UUID,Double)],expected: List[(UUID,UUID,Double)],clue: String): Unit = {
+    assertEquals(obtained.map(row => (row._1,row._2)),expected.map(row => (row._1,row._2)),clue)
+    obtained.zip(expected).foreach((found,wanted) => assertEqualsDouble(found._3,wanted._3,1e-12,s"$clue: the score of the session ${found._1}"))
+  }
+
+  cases("the archive with the waiting sessions",s => { val made=plant(s); Reach(made,waiting(s,made)) })(
+    "specified: unit W, W-1: the wider reach is refused, internal, where a text has no word leg: in semantic mode, and in hybrid mode without a word query; today's reach is answered there as before" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      for(text <- List(PieceText(SearchMode.Semantic,east,None,WordReach.Every,Nil),PieceText(SearchMode.Hybrid,east,None,WordReach.Every,Nil),PieceText(SearchMode.Semantic,east,None,WordReach.Every,List(words("veto")))); way <- List(VectorWay.Index,VectorWay.Sessions))
+        assertEquals(Try(module.candidates(admission(s,"a",rare),text,form,way)).toEither.left.map { case refused: DomainError => refused.code; case other => throw other }.map(_ => "built"),Left("internal"),s"${text.mode}, $way")
+      assertEquals(ids(s,module.candidates(admission(s,"a",rare),wordless,form,VectorWay.Sessions),"scored").size,window)
+    },
+    "specified: unit W, W-4 (1), (2): under the wider reach a waiting session that holds the word is found, represented by its best piece by words, which has no distance and scores the reciprocal of its lexical rank; every candidate has the ranks, the distance and the score that a model over the fixture's rows gives, under each reach, in each form of the word leg (the form by the gate's value) and under a scope; and for a word that every embedded match holds more often than the waiting piece, each embedded candidate has the vector rank, the distance and the score it has under today's reach" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      for(word <- List("calm","wide"); (label,project,memory,byWords) <- forms) {
+        val filter=project.fold(none)(this.project); val sessions=inProject(f,project)
+        val built=admission(s,"a",filter)
+        val found=WordReach.values.toList.map { reach =>
+          val statement=module.candidates(built,reaching(word,reach),form,VectorWay.Sessions)
+          val (wanted,every)=expected(s,f,sessions,filter,word,reach)
+          val rows=fused(s,statement,memory)
+          assertFused(rows,wanted,s"$word, $label, $reach")
+          assertEquals((wordIndexForm(s,statement,memory),read(s,statement,"SELECT session_id,id FROM sessions",memory)(r => uuid(r,1) -> uuid(r,2)).toMap),(byWords,best(wanted,every)),s"$word, $label, $reach")
+          reach -> (rows,every)
+        }.toMap
+        val (today,_)=found(WordReach.Embedded); val (wider,every)=found(WordReach.Every)
+        // The waiting session: no candidate today; under the wider reach its best piece by words, without a distance.
+        val ofWaiting=every.filter(piece => piece.session==f.added.waiting && piece.holds).sortBy(piece => (-piece.lex,piece.ordinal))
+        assert(ofWaiting.nonEmpty,s"$word: the waiting session holds the word")
+        assertEquals(today.filter(piece => f.added.published(piece.session)),Nil,s"$word, $label: today's reach")
+        assertEquals(wider.filter(_.session==f.added.waiting).map(piece => (piece.id,piece.vr,piece.distance)),ofWaiting.map(piece => (piece.id,None,None)).sortBy(_._1.toString),s"$word, $label")
+        assertEquals(best(wider,every).get(f.added.waiting),Some(ofWaiting.head.id),s"$word, $label")
+        // The embedded candidates, under both reaches.
+        val waitingOrLabelled=(piece: Fused) => f.added.published(piece.session) || f.added.relabelled(piece.id)
+        assertEquals(wider.filterNot(waitingOrLabelled).map(_.id),today.map(_.id),s"$word, $label: the embedded candidates are today's")
+        if(word=="calm") assertEquals(wider.filterNot(waitingOrLabelled).map(piece => (piece.id,piece.vr,piece.distance,piece.score)),today.map(piece => (piece.id,piece.vr,piece.distance,piece.score)),s"$label: the vector rank, the distance and the score of each embedded candidate")
+      }
+      // Under a scope, in the scope's ranking: the sessions of rare and of the fixture, the hidden ones named too.
+      val named=f.planted.rare++f.planted.hidden++List(f.added.waiting,f.added.shared,f.added.aside,f.added.mixed,f.added.unread,f.added.gone,f.added.unpublished)
+      val within=f.planted.rare.toSet++f.added.admitted
+      for(reach <- WordReach.values.toList; (memory,byWords) <- List(roomy -> false,tight -> true)) {
+        val statement=module.candidates(admission(s,"a",none,Some(named)),reaching("wide",reach),form,VectorWay.Scope)
+        assertFused(fused(s,statement,memory),expected(s,f,within,none,"wide",reach)._1,s"a scope, $reach, $memory")
+        assertEquals(wordIndexForm(s,statement,memory),byWords,s"a scope, $reach, $memory")
+      }
+      // The walk of the vector index: the word leg's candidates are the model's, each without a vector as there.
+      val walked=module.candidates(admission(s,"a"),reaching("wide",WordReach.Every),form,VectorWay.Index)
+      val (wanted,_)=expected(s,f,f.admitted,none,"wide",WordReach.Every)
+      val added=relations(s,walked,roomy,"lexical")("lexical").toSet
+      assertEquals(fused(s,walked).filter(piece => added(piece.id)).map(piece => (piece.id,piece.lr,piece.distance.isEmpty)),wanted.filter(piece => added(piece.id)).map(piece => (piece.id,piece.lr,piece.distance.isEmpty)),"the walk")
+      assertEquals(added.size,9,"the walk: the nine admitted pieces that hold the word")
+    },
+    "specified: unit W, W-4 (3): where the vector leg has fewer rows than a window the wider reach still reads the lists and finds the waiting session, in each form of the word leg, and today's reach reads no list: no branch of matched and nothing of reached is executed; planned with values and generic" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      val built=admission(s,"a",project("narrow")); val sessions=inProject(f,Some("narrow"))
+      def executed(statement: SearchStatement,generic: Boolean,memory: String): (List[Json],List[Json],String) = {
+        val text=plan(s,statement,everything,generic,memory)
+        val placed=RankedSearches.placed(text)
+        (of(placed,"matched").filter(node => str(node,"Relation Name").nonEmpty || Set("reached","admitted")(str(node,"CTE Name"))),of(placed,"reached").filter(node => str(node,"Relation Name").nonEmpty),text)
+      }
+      val today=module.candidates(built,reaching("wide",WordReach.Embedded),form,VectorWay.Sessions)
+      val wider=module.candidates(built,reaching("wide",WordReach.Every),form,VectorWay.Sessions)
+      for(generic <- List(false,true); (memory,byWords) <- List(roomy -> false,tight -> true)) {
+        val (matched,reached,text)=executed(today,generic,memory)
+        assert((matched++reached).nonEmpty && (matched++reached).forall(loops(_)==0),s"today's reach, generic $generic, $memory\n$text")
+        val (read,through,shown)=executed(wider,generic,memory)
+        // The branch of the form that the gate names is executed, and the other is not.
+        val lists=read.filter(node => str(node,"Relation Name")=="ch_search_words")
+        assert(lists.exists(loops(_)>0) && lists.exists(loops(_)==0),s"the wider reach, generic $generic, $memory: one branch reads the lists\n$shown")
+        assertEquals(through.forall(loops(_)>0),!byWords,s"the wider reach, generic $generic, $memory: reached\n$shown")
+      }
+      for((memory,byWords) <- List(roomy -> false,tight -> true)) {
+        assertEquals((wordIndexForm(s,wider,memory),relations(s,wider,memory,"ann")("ann").size),(byWords,900),memory)
+        assertFused(fused(s,wider,memory),expected(s,f,sessions,project("narrow"),"wide",WordReach.Every)._1,s"the wider reach, $memory")
+        assertFused(fused(s,today,memory),expected(s,f,sessions,project("narrow"),"wide",WordReach.Embedded)._1,s"today's reach, $memory")
+        val rows=relations(s,wider,memory,"lexical","matched")
+        assertEquals((rows("lexical").size,rows("matched").size,relations(s,today,memory,"matched","lexical").values.flatten.toList),(1,1,Nil),memory)
+        assertEquals(fused(s,wider,memory).filter(_.session==f.added.aside).map(piece => (piece.lr,piece.distance)),List((1L,None)),memory)
+      }
+    },
+    "specified: unit W, W-4 (4): above the bound no piece is a candidate by its words alone, waiting or not, in each form of the word leg; the bound counts the pieces of the reach: eight admitted pieces hold the word under the wider reach and two under today's, so that with the bound 7 today's reach has its two and the wider reach none, and with the bound 8 the wider reach has its eight" -> { (s,f) =>
+      val form=stored(s)
+      for((label,project,memory,byWords) <- forms.tail; (bound,reach,own,matched) <- List((8,WordReach.Every,8,8),(7,WordReach.Every,0,8),(7,WordReach.Embedded,2,2),(1,WordReach.Embedded,0,2))) {
+        val filter=project.fold(none)(this.project); val sessions=inProject(f,project)
+        val statement=retrieval(s,bounded(bound)).candidates(admission(s,"a",filter),reaching("wide",reach),form,VectorWay.Sessions)
+        val clue=s"$label, the bound $bound, $reach"
+        val rows=relations(s,statement,memory,"lexical","matched","ann","scored")
+        assertEquals((wordIndexForm(s,statement,memory),rows("lexical").size,rows("matched").size,(rows("scored").toSet--rows("ann").toSet).size,rows("ann").size),(byWords,own,matched,own,window),clue)
+        val found=fused(s,statement,memory)
+        assertFused(found,expected(s,f,sessions,filter,"wide",reach,bound)._1,clue)
+        if(own==0) assertEquals(found.filter(piece => f.added.published(piece.session) || piece.distance.isEmpty),Nil,s"$clue: no candidate by its words alone")
+      }
+    },
+    "specified: unit W, W-4 (5): with equal dimensions in both spaces, the pieces of the waiting sessions, each nearer to the query than every embedded piece, are in no vector leg, through the index, exactly or under a scope, under either reach, and as candidates of the wider reach they have no vector and no distance; a piece of an embedded session whose search row is labelled with the second space has none either in the form piece, whatever its dimensions, and in the form text the vector that its reference names" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      assertEquals(f.added.space.embedding.dimensions,s.config.embedding.dimensions)
+      val second=PostgresAdapter.stored(s.db,f.added.space)
+      val nearest=oracle(s,"a").head.distance
+      val waiting=s.db.transaction(c => Sql.rows(c,"SELECT ch.id FROM ch_chunks ch JOIN ch_sources src ON src.published=ch.generation WHERE src.id=ANY(?::uuid[])",literal(f.added.published))(uuid(_,1))).toSet
+      assertEquals((waiting.size,count(s,s"SELECT count(*) FROM ch_search_chunks sc WHERE sc.session_id=ANY(?::uuid[]) AND sc.id=ANY(?::uuid[]) AND (${PostgresAdapter.vectorText(second,"sc")})::vector <=> '[1,0,0]'::vector < $nearest",literal(f.added.published),literal(waiting))),(8,8),"the waiting pieces, and those nearer than the nearest embedded admitted piece")
+      if(form==StoredVector.Piece) assertEquals(count(s,s"SELECT count(*) FROM ch_search_chunks sc WHERE sc.id=ANY(?::uuid[]) AND vector_dims(sc.embedding)=${SearchPolicy.dimensions(s.config)}",literal(waiting++f.added.relabelled)),11,"their search rows hold a vector of the store's dimensions")
+      val named=f.planted.rare++List(f.added.waiting,f.added.shared,f.added.aside,f.added.mixed)
+      for(reach <- WordReach.values.toList; (label,built,way) <- List(("the index",admission(s,"a"),VectorWay.Index),("exactly",admission(s,"a"),VectorWay.Sessions),("a scope",admission(s,"a",none,Some(named)),VectorWay.Scope))) {
+        val statement=module.candidates(built,reaching("wide",reach),form,way)
+        val clue=s"$reach, $label"
+        assertEquals((relations(s,statement,roomy,"ann")("ann").toSet.intersect(waiting++f.added.relabelled),read(s,statement,"SELECT count(*) FROM ann")(_.getInt(1))),(Set.empty[UUID],List(window)),clue)
+        val candidates=read(s,statement,"SELECT id,embedding IS NULL,distance IS NULL FROM scored")(r => (uuid(r,1),r.getBoolean(2),r.getBoolean(3)))
+        val (ofWaiting,labelled)=(candidates.filter(row => waiting(row._1)),candidates.filter(row => f.added.relabelled(row._1)))
+        if(reach==WordReach.Embedded) assertEquals((ofWaiting,labelled),(Nil,Nil),clue) else {
+          assertEquals((ofWaiting.size,ofWaiting.forall(row => row._2 && row._3)),(5,true),clue)
+          assertEquals((labelled.size,labelled.forall(row => row._2 && row._3),labelled.forall(row => !row._2 && !row._3)),(2,form==StoredVector.Piece,form!=StoredVector.Piece),clue)
+        }
+      }
+    },
+    "specified: unit W, W-4 (6): an excluded word in the list of a waiting piece drops it under the wider reach: the waiting session is then represented by its next piece by words, and the ranks of the other candidates are numbered without the dropped one; in each form of the word leg" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      for((label,project,memory,byWords) <- forms) {
+        val filter=project.fold(none)(this.project); val sessions=inProject(f,project)
+        val statement=module.candidates(admission(s,"a",filter),reaching("wide",WordReach.Every,List("veto","the")),form,VectorWay.Sessions)
+        val (wanted,every)=expected(s,f,sessions,filter,"wide",WordReach.Every,excluded=List("veto"))
+        val found=fused(s,statement,memory)
+        assertFused(found,wanted,label)
+        val ofWaiting=every.filter(piece => piece.session==f.added.waiting && piece.holds).sortBy(piece => (-piece.lex,piece.ordinal))
+        assertEquals((ofWaiting.map(_.dropped),found.map(_.id).contains(ofWaiting.head.id),read(s,statement,s"SELECT id FROM sessions WHERE session_id='${f.added.waiting}'::uuid",memory)(uuid(_,1))),(List(true,false,false),false,List(ofWaiting(1).id)),label)
+        assertEquals((found.map(_.lr).sorted,found.flatMap(_.vr).sorted,wordIndexForm(s,statement,memory)),((1L to found.size).toList,(1L to found.count(_.vr.isDefined)).toList,byWords),s"$label: the ranks have no gap")
+      }
+    },
+    "specified: unit W, W-4 (7), who may be found: under the wider reach, in each form of the word leg, the pieces that the leg reads and the candidates are those of the sessions that the fixture lists as the reader's, and no piece that holds the word more often than any of them is one when it is of a session of an owner the reader may not read, of a tombstone, of a session without a published generation, or of a staged, a retired or a replaced generation of an admitted session; nor a piece of an owner whose indexing is off, or of a session that the filter or the scope leaves out; the other owner finds its own waiting session and none of the reader's" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      // What is hidden holds the word in a list of the second space's profile, with a greater cover density than the
+      // list of any piece of the reader's sessions has.
+      assertEquals(f.added.hidden.keySet.size,6)
+      for((kind,pieces) <- f.added.hidden)
+        assertEquals(count(s,"""SELECT count(*) FROM ch_search_words w WHERE w.id=ANY(?::uuid[]) AND w.profile=?
+          AND ts_rank_cd(w.words,websearch_to_tsquery('english','wide'))>(SELECT max(ts_rank_cd(own.words,websearch_to_tsquery('english','wide'))) FROM ch_search_words own WHERE own.session_id=ANY(?::uuid[]) AND NOT own.id=ANY(?::uuid[]))""",
+          literal(pieces),f.added.space.profile,literal(f.admitted),literal(f.hiddenPieces)),2,kind)
+      /** The pieces `matched` read and the candidates beside the vector leg's, for `reader` under `filter` and `scope` in `way`. */
+      def compared(clue: String,reader: String,filter: SearchFilter,scope: Option[Iterable[UUID]],way: VectorWay,memory: String,byWords: Boolean,sessions: Set[UUID]): Unit = {
+        val statement=module.candidates(admission(s,reader,filter,scope),reaching("wide",WordReach.Every),form,way)
+        val holding=worded(s,sessions,"wide",Nil).filter(_.holds).map(_.id).toSet
+        val rows=relations(s,statement,memory,"matched","lexical","scored","ann")
+        assertEquals((wordIndexForm(s,statement,memory),rows("matched").toSet,rows("lexical").toSet,rows("scored").toSet--rows("ann").toSet--holding),(byWords,holding,holding,Set.empty[UUID]),clue)
+        if(reader=="a") assertEquals((rows("scored").toSet++rows("matched").toSet).intersect(f.hiddenPieces),Set.empty[UUID],s"$clue: a piece that no search of the reader may find")
+      }
+      val everything=f.admitted.toList++f.planted.hidden++f.planted.extra++List(f.added.unread,f.added.gone,f.added.unpublished)
+      val ofRare=inProject(f,Some("rare"))
+      for((label,project,memory,byWords) <- forms) compared(label,"a",project.fold(none)(this.project),None,VectorWay.Sessions,memory,byWords,inProject(f,project))
+      compared("the walk","a",none,None,VectorWay.Index,roomy,true,f.admitted)
+      for((memory,byWords) <- List(roomy -> false,tight -> true)) {
+        // The filter leaves a session out; the scope does; both do.
+        compared(s"narrow, $memory","a",project("narrow"),None,VectorWay.Sessions,memory,byWords,inProject(f,Some("narrow")))
+        compared(s"a scope of every session, $memory","a",none,Some(everything),VectorWay.Scope,memory,true,f.admitted)
+        compared(s"a scope of the waiting session and of the hidden ones, $memory","a",none,Some(f.planted.rare++List(f.added.waiting,f.added.unread,f.added.gone,f.added.unpublished)),VectorWay.Scope,memory,byWords,f.planted.rare.toSet+f.added.waiting)
+        compared(s"a scope and a filter, $memory","a",rare,Some(f.planted.narrow++f.planted.rare++List(f.added.aside,f.added.shared,f.added.unread)),VectorWay.Scope,memory,byWords,f.planted.rare.toSet+f.added.shared)
+        // The other owner: its own sessions, the waiting one among them, and none of the reader's.
+        compared(s"the other owner, $memory","c",rare,None,VectorWay.Sessions,memory,byWords,Set(f.added.unread))
+      }
+      // The owner whose indexing is off: its waiting session, and its embedded ones, are no longer the reader's.
+      s.chooseIndexing("b",false)
+      try for((label,project,memory,byWords) <- forms) compared(s"b's indexing off, $label","a",project.fold(none)(this.project),None,VectorWay.Sessions,memory,byWords,inProject(f,project)--f.planted.twin-f.added.shared)
+      finally s.chooseIndexing("b",true)
+      compared("b's indexing on again","a",rare,None,VectorWay.Sessions,roomy,false,ofRare)
+    },
+    "specified: unit W, W-2: under the wider reach each form of the word leg reads as it does under today's: the word index form reads the lists through the word index alone under a hashed membership and the limit, with reached never executed; the read through both indexes intersects the two indexes inside the fence over the admitted sessions and joins admitted by a full hash or merge join; planned with values and generic; no word of the text stands in the statement" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      for((label,project,memory,byWords) <- forms; generic <- List(false,true)) {
+        val statement=module.candidates(admission(s,"a",project.fold(none)(this.project)),reaching("wide",WordReach.Every,List("veto")),form,VectorWay.Sessions)
+        assert(!statement.sql.contains("wide") && !statement.sql.contains("veto"),statement.sql)
+        val executed=plan(s,statement,everything,generic,memory)
+        def described: String = s"$label, generic $generic\n$executed"
+        decidedOnce(executed,ofReader,label)
+        val placed=RankedSearches.placed(executed)
+        val (matched,reached)=(of(placed,"matched"),of(placed,"reached"))
+        assertEquals(matched.find(node => str(node,"Subplan Name")=="CTE matched").map(str(_,"Node Type")),Some("Limit"),described)
+        val root=reached.find(node => str(node,"Subplan Name")=="CTE reached").getOrElse(fail(described))
+        def listIndexes(nodes: List[Json],ran: Boolean): Set[String] = nodes.filter(node => str(node,"Index Name").startsWith("ch_search_words") && (loops(node)>0)==ran).map(str(_,"Index Name")).toSet
+        if(byWords) {
+          assertEquals((listIndexes(matched,true),listIndexes(matched,false),loops(root)),(Set(Database.wordIndex),Set("ch_search_words_pkey"),0L),described)
+          assert(matched.exists(node => str(node,"Filter").contains("hashed SubPlan") && loops(node)>0),s"the membership is hashed\n$described")
+        } else {
+          assertEquals((listIndexes(matched,true),listIndexes(matched,false),loops(root)),(Set("ch_search_words_pkey"),Set(Database.wordIndex),1L),described)
+          val both=reached.find(node => str(node,"Node Type")=="BitmapAnd").getOrElse(fail(described))
+          assertEquals(inputs(both).map(str(_,"Index Name")).toSet,Set(Database.wordIndex,Database.placeIndex),described)
+          val joins=reached.filter(node => str(node,"Node Type").contains("Join") || str(node,"Node Type")=="Nested Loop").map(node => (str(node,"Node Type"),str(node,"Join Type")))
+          assert(joins==List(("Hash Join","Full")) || joins==List(("Merge Join","Full")),s"$joins\n$described")
+          // The lists of the admitted sessions that hold the word: the eight of their published generations, and the
+          // six of the waiting session's staged, retired and replaced generations, which matched then leaves out.
+          // No list of a session that is not admitted is among them.
+          assertEquals((RankedSearches.returned(root),matched.find(node => str(node,"Subplan Name")=="CTE matched").map(RankedSearches.returned)),(14L,Some(8L)),described)
+        }
+      }
+    },
+    // ---- The correction round of the reach (unit W, ruling 3 of 2026-12-08, on the two findings of the review) ----
+    "specified: unit W, ruling 3, finding 1 (a), W-4 (1) as narrowed: for a word that at most a window of admitted pieces hold, every candidate of today's reach is a candidate of the wider reach with the vector rank and the distance it has under today's; its lexical rank is its place among all candidates, those of the wider reach alone included: today's rank where none of them precedes it by its words (calm), and later by the number of them that precede it otherwise (wide); its score is, as the store divides, the sum of the reciprocals of the two ranks, lower than today's for an embedded match that one precedes and today's for every other; the waiting session stands on the page where the score of its best piece by words places it; in each form of the word leg, by the model" -> { (s,f) =>
+      val module=retrieval(s)
+      for(word <- List("wide","calm"); (label,project,memory,byWords) <- forms) {
+        val filter=project.fold(none)(this.project); val sessions=inProject(f,project)
+        val clue=s"$word, $label"
+        val today=answer(s,f,module,sessions,filter,word,WordReach.Embedded,memory,s"$clue, today's reach")
+        val wider=answer(s,f,module,sessions,filter,word,WordReach.Every,memory,s"$clue, the wider reach")
+        assertEquals((wordIndexForm(s,wider.statement,memory),wider.every.count(_.holds)<=window),(byWords,true),clue)
+        val (added,lost)=assertBetween(today,wider,clue)
+        assertEquals(lost,Nil,s"$clue: every candidate of today's reach is one of the wider reach")
+        assert(added.exists(piece => piece.session==f.added.waiting && piece.distance.isEmpty),s"$clue: a piece of the waiting session is a candidate of the wider reach alone")
+        // The embedded matches: today's candidates with lexical credit, and how many candidates of the wider reach
+        // alone precede each by their words, both by the model.
+        val credit=credits(wider.every); val order=lexicalOrder(wider.every)
+        val matches=today.wanted.filter(piece => credit(piece.id)>0)
+        val preceding=matches.map(piece => piece.id -> added.count(other => order.lt(other.id,piece.id)).toLong).toMap
+        assertEquals((matches.nonEmpty,matches.map(piece => preceding(piece.id)>0).distinct),(true,List(word=="wide")),s"$clue: of wide a candidate of the wider reach alone precedes each embedded match by its words, of calm none does")
+        val (was,is)=(today.rows.map(piece => piece.id -> piece).toMap,wider.rows.map(piece => piece.id -> piece).toMap)
+        for(piece <- matches) {
+          assertEquals((is(piece.id).vr,is(piece.id).distance,is(piece.id).lr),(was(piece.id).vr,was(piece.id).distance,piece.lr+preceding(piece.id)),s"$clue: the embedded match ${piece.id}")
+          assertEquals((is(piece.id).score<was(piece.id).score,is(piece.id).score==was(piece.id).score),(preceding(piece.id)>0,preceding(piece.id)==0),s"$clue: the score of the embedded match ${piece.id}")
+        }
+        // A candidate of today's reach without lexical credit: its score is its vector part, under either reach.
+        assertEquals(today.rows.filter(piece => credit(piece.id)==0).filterNot(piece => is(piece.id).score==piece.score).map(_.id),Nil,s"$clue: the candidates without lexical credit whose score differs between the reaches")
+        // The page of sessions, as the agents' door orders one: by the score, then by the session.
+        val (shown,wantedPage)=(page(s,wider.statement,memory),pageOf(wider.wanted,wider.every))
+        assertPage(shown,wantedPage,s"$clue: the page of the wider reach")
+        assertPage(page(s,today.statement,memory),pageOf(today.wanted,today.every),s"$clue: the page of today's reach")
+        val ofWaiting=wider.every.filter(piece => piece.session==f.added.waiting && piece.holds).sortBy(piece => (-piece.lex,piece.ordinal)).head.id
+        val place=wantedPage.indexWhere(_._1==f.added.waiting)
+        assert(place>=0,s"$clue: the model's page has the waiting session")
+        assertEquals((shown(place)._1,shown(place)._2,page(s,today.statement,memory).exists(_._1==f.added.waiting)),(f.added.waiting,ofWaiting,false),s"$clue: the waiting session at place ${place+1} of the page, by its best piece by words")
+        println(s"UNIT W ROUND 1, finding 1 (a), form $form, $clue: ${matches.map(piece => s"the embedded match ${piece.id}: lr ${was(piece.id).lr} -> ${is(piece.id).lr} (${preceding(piece.id)} before it), vr ${was(piece.id).vr.get} -> ${is(piece.id).vr.get}, score ${was(piece.id).score} -> ${is(piece.id).score}").mkString("; ")}; the waiting session at place ${place+1} of the page, score ${shown(place)._3}")
+      }
+    },
+    "specified: unit W, ruling 3, finding 1 (b): the order of two embedded candidates differs between the reaches where candidates of the wider reach alone stand between or before them by their words: for wide an embedded match stands before the nearest embedded candidate under today's reach and after it under the wider reach; the embedded candidates stand in the model's order of scores under each reach, in each form of the word leg" -> { (s,f) =>
+      val module=retrieval(s)
+      for((label,project,memory,byWords) <- forms) {
+        val filter=project.fold(none)(this.project); val sessions=inProject(f,project)
+        val today=answer(s,f,module,sessions,filter,"wide",WordReach.Embedded,memory,s"$label, today's reach")
+        val wider=answer(s,f,module,sessions,filter,"wide",WordReach.Every,memory,s"$label, the wider reach")
+        assertEquals(wordIndexForm(s,wider.statement,memory),byWords,label)
+        // The candidates of both reaches: every candidate of today's reach, all embedded.
+        val both=today.wanted.map(_.id).toSet.intersect(wider.wanted.map(_.id).toSet)
+        assertEquals((both.size,today.wanted.forall(_.distance.isDefined)),(today.wanted.size,true),label)
+        val ties=tie(wider.every)
+        def ordered(of: Answer): List[UUID] = read(s,of.statement,"SELECT id FROM scored ORDER BY score DESC,session_id,ordinal,id",memory)(uuid(_,1)).filter(both)
+        def modelled(of: Answer): List[UUID] = of.wanted.filter(piece => both(piece.id)).sortBy(piece => (-piece.score,ties(piece.id))).map(_.id)
+        val (before,after)=(ordered(today),ordered(wider))
+        assertEquals(before,modelled(today),s"$label: the order of the embedded candidates under today's reach")
+        assertEquals(after,modelled(wider),s"$label: the order of the embedded candidates under the wider reach")
+        // By the model: the embedded matches that stand before the nearest embedded candidate today and after it
+        // under the wider reach.
+        val credit=credits(wider.every)
+        def score(of: Answer,id: UUID): Double = of.wanted.find(_.id==id).get.score
+        val nearest=today.wanted.find(_.vr.contains(1L)).get.id
+        val turned=today.wanted.map(_.id).filter(id => credit(id)>0 && score(today,id)>score(today,nearest) && score(wider,id)<score(wider,nearest))
+        assert(turned.nonEmpty && credit(nearest)==0,s"$label: the model has an embedded match whose order with the nearest embedded candidate differs between the reaches")
+        for(id <- turned) assertEquals((before.indexOf(id)<before.indexOf(nearest),after.indexOf(id)<after.indexOf(nearest)),(true,false),s"$label: the embedded match $id and the nearest embedded candidate $nearest")
+        val places=before.zipWithIndex.toMap
+        println(s"UNIT W ROUND 1, finding 1 (b), form $form, $label: ${turned.map(id => s"the embedded match $id at place ${before.indexOf(id)+1} under today's reach and ${after.indexOf(id)+1} under the wider, the nearest embedded candidate at ${before.indexOf(nearest)+1} and ${after.indexOf(nearest)+1}").mkString("; ")}; ${after.zipWithIndex.count((id,place) => places(id)!=place)} of ${both.size} embedded candidates stand at another place")
+      }
+    },
+    "specified: unit W, ruling 3, finding 1, more matches than a window: where more than a window of admitted pieces hold the text under the bound, the 1,000 best by words of the wider reach hold pieces of that reach alone (waiting ones, in no vector leg) in the place of as many embedded matches, which are then candidates of today's reach alone where the vector leg has them not; an embedded candidate farther from the query than such a one has an earlier vector rank under the wider reach, and its distance; every candidate of both reaches has the lexical rank and the vector rank that today's and the candidates of one reach alone that precede it give; in each form of the word leg, by the model" -> { (s,f) =>
+      val module=retrieval(s)
+      for((label,project,memory,byWords) <- forms.tail) {
+        val filter=project.fold(none)(this.project); val sessions=inProject(f,project)
+        val text="wide or needle"
+        val today=answer(s,f,module,sessions,filter,text,WordReach.Embedded,memory,s"$label, today's reach")
+        val wider=answer(s,f,module,sessions,filter,text,WordReach.Every,memory,s"$label, the wider reach")
+        val holding=wider.every.count(_.holds)
+        assertEquals((wordIndexForm(s,wider.statement,memory),holding>window,holding<=LexicalRanking.production.hybridPieces),(byWords,true,true),s"$label: $holding pieces hold the text")
+        val (added,lost)=assertBetween(today,wider,label)
+        val credit=credits(wider.every)
+        // By the model: the embedded matches that the wider reach has not, each outside the vector leg, and as many
+        // candidates of the wider reach alone, each a piece that the fixture publishes or labels under the second space.
+        assert(lost.nonEmpty && lost.forall(piece => credit(piece.id)>0 && piece.vr.exists(_>window)),s"$label: ${lost.size} embedded matches are candidates of today's reach alone")
+        assertEquals((added.size,added.count(_.distance.isEmpty)>0,added.forall(piece => f.added.published(piece.session) || f.added.relabelled(piece.id))),(lost.size,true,true),s"$label: the candidates of the wider reach alone")
+        assertEquals(wider.rows.map(_.id).toSet.intersect(lost.map(_.id).toSet),Set.empty[UUID],label)
+        // By the model: the candidates of both reaches whose vector rank is earlier under the wider reach.
+        val (was,is)=(today.rows.map(piece => piece.id -> piece).toMap,wider.rows.map(piece => piece.id -> piece).toMap)
+        val earlier=today.wanted.filter(piece => wider.wanted.exists(other => other.id==piece.id && other.vr.get<piece.vr.get))
+        assert(earlier.nonEmpty,s"$label: the model has a candidate of both reaches with an earlier vector rank under the wider reach")
+        for(piece <- earlier) assertEquals((is(piece.id).vr.get<was(piece.id).vr.get,is(piece.id).distance),(true,was(piece.id).distance),s"$label: the candidate ${piece.id}")
+        println(s"UNIT W ROUND 1, finding 1, more matches than a window, form $form, $label: $holding pieces hold the text; ${lost.size} embedded matches are candidates of today's reach alone (vr ${lost.flatMap(_.vr).sorted.mkString(",")}); ${added.size} candidates of the wider reach alone, ${added.count(_.distance.isEmpty)} without a vector; ${earlier.size} candidates have an earlier vector rank under the wider reach, the first: ${earlier.sortBy(_.vr).headOption.map(piece => s"${piece.id} vr ${was(piece.id).vr.get} -> ${is(piece.id).vr.get}, lr ${was(piece.id).lr} -> ${is(piece.id).lr}, score ${was(piece.id).score} -> ${is(piece.id).score}").mkString}; a higher score under the wider reach: ${today.rows.count(piece => is.get(piece.id).exists(_.score>piece.score))}")
+      }
+    },
+    "specified: unit W, ruling 3, finding 1, where the reaches agree (OR.R37's condition, of the retrieval): for a text under the bound that no admitted piece without a vector of the store's space holds, the wider reach gives the candidates of today's reach, each with today's ranks, distance and score, and the same page; also where the vector leg has fewer rows than a window, where today's reach reads no list and the wider reach reads them; in each form of the word leg" -> { (s,f) =>
+      val module=retrieval(s)
+      val reads=forms.map((label,project,memory,byWords) => ("trio",label,project,memory,byWords,3,3))++List(("tenth","narrow, 64 MB",Some("narrow"),roomy,false,0,90),("tenth","narrow, 4 MB",Some("narrow"),tight,true,0,90))
+      for((word,label,project,memory,byWords,lists,listsWider) <- reads) {
+        val filter=project.fold(none)(this.project); val sessions=inProject(f,project)
+        val clue=s"$word, $label"
+        val today=answer(s,f,module,sessions,filter,word,WordReach.Embedded,memory,s"$clue, today's reach")
+        val wider=answer(s,f,module,sessions,filter,word,WordReach.Every,memory,s"$clue, the wider reach")
+        // The condition, by the fixture's rows: of the admitted pieces without a vector of the store's space (the
+        // waiting sessions' and the pieces labelled with the second space) none holds the word; some piece does.
+        val without=wider.every.filter(piece => f.added.published(piece.session) || f.added.relabelled(piece.id))
+        assertEquals((without.nonEmpty,without.count(_.holds),wider.every.count(_.holds)),(true,0,listsWider.max(lists)),clue)
+        assertEquals((wordIndexForm(s,wider.statement,memory),relations(s,today.statement,memory,"matched")("matched").size,relations(s,wider.statement,memory,"matched")("matched").size),(byWords,lists,listsWider),s"$clue: the form, and the lists that each reach reads")
+        assertEquals(wider.rows,today.rows,s"$clue: the candidates, their ranks, distances and scores")
+        assertEquals(assertBetween(today,wider,clue),(Nil,Nil),clue)
+        assertEquals(page(s,wider.statement,memory),page(s,today.statement,memory),s"$clue: the page")
+        assertPage(page(s,wider.statement,memory),pageOf(wider.wanted,wider.every),s"$clue: the page")
+      }
+    },
+    "specified: unit W, ruling 3, finding 2, OR.R52 as narrowed: a candidate without a vector is scored by its lexical part alone, which is the reciprocal of 60 and its lexical rank where it has lexical credit and 0 where it has none: for a text of a negated term alone, and for one of a word or a negated term, a piece of a waiting session whose list satisfies the text without a word of it stays a candidate, has no distance, a lexical rank and the score 0 exactly, and stands after every candidate with a positive score; its session stands on the page by its best piece, the last where no piece of it has credit; by the model" -> { (s,f) =>
+      val module=retrieval(s)
+      val filter=project("narrow"); val sessions=inProject(f,Some("narrow"))
+      for((text,credited) <- List("-absent" -> 0,"wide or -absent" -> 1); memory <- List(roomy,tight)) {
+        val clue=s"$text, $memory"
+        val today=answer(s,f,module,sessions,filter,text,WordReach.Embedded,memory,s"$clue, today's reach")
+        val wider=answer(s,f,module,sessions,filter,text,WordReach.Every,memory,s"$clue, the wider reach")
+        // A text without an indexable part: the word index form, whatever the working memory; the vector leg has
+        // every embedded piece of the filter, fewer than a window.
+        assertEquals((wordIndexForm(s,wider.statement,memory),relations(s,wider.statement,memory,"ann")("ann").size),(true,900),clue)
+        // The fixture's rows: both pieces of the waiting session satisfy the text; `credited` of them hold a word of it.
+        val credit=credits(wider.every)
+        val ofAside=wider.every.filter(_.session==f.added.aside)
+        val uncredited=ofAside.filter(piece => credit(piece.id)==0).map(_.id).toSet
+        assertEquals((ofAside.size,ofAside.count(_.holds),ofAside.size-uncredited.size,today.rows.count(_.session==f.added.aside)),(2,2,credited,0),clue)
+        // The candidates in the order of their scores, each with its credit, whether its score is 0 as the store
+        // has it, whether it has no distance, and its lexical rank.
+        val scores=read(s,wider.statement,"SELECT id,lex,score=0,distance IS NULL,lr FROM scored ORDER BY score DESC,session_id,ordinal,id",memory)(r => (uuid(r,1),r.getDouble(2),r.getBoolean(3),r.getBoolean(4),r.getLong(5)))
+        val (positive,rest)=scores.span(row => !row._3)
+        assertEquals((rest.map(_._1).toSet,rest.forall(row => row._2==0.0 && row._3 && row._4),positive.size),(uncredited,true,wider.wanted.size-uncredited.size),s"$clue: the candidates without a vector and without lexical credit have the score 0 and stand after every candidate with a positive score")
+        assertEquals(wider.rows.filter(piece => uncredited(piece.id)).map(piece => (piece.distance,piece.score)),uncredited.toList.map(_ => (None,0.0)),clue)
+        // The page: the waiting session by its best piece: the piece with credit where it has one, else the last.
+        val (shown,wantedPage)=(page(s,wider.statement,memory),pageOf(wider.wanted,wider.every))
+        assertPage(shown,wantedPage,s"$clue: the page")
+        val place=shown.indexWhere(_._1==f.added.aside)
+        assertEquals((shown.size,place==shown.size-1,shown(place)._3==0.0,uncredited(shown(place)._2)),(4,credited==0,credited==0,credited==0),s"$clue: the waiting session on the page")
+        println(s"UNIT W ROUND 1, finding 2, form $form, $clue: ${rest.map(row => s"the candidate ${row._1}: lex ${row._2}, lr ${row._5}, no distance ${row._4}, score 0 ${row._3} (the reciprocal of its lexical rank were ${1.0/(SearchPolicy.reciprocalRankConstant+row._5)})").mkString("; ")}; ${positive.size} candidates with a positive score before them, the least ${wider.rows.filterNot(piece => uncredited(piece.id)).map(_.score).min}; the waiting session at place ${place+1} of ${shown.size} of the page, score ${shown(place)._3}")
+      }
+    },
+    // ---- The addition from the runs of deliberate faults (unit W, ruling 5 of 2026-12-08) ----
+    "specified: unit W, ruling 5 (ii): under the wider reach a piece that both legs give is one candidate: for a text that embedded pieces of the vector leg and waiting pieces hold, each embedded piece that the vector leg and the word leg both give stands once among the candidates, with the vector rank, the lexical rank and the score that the model gives it, and the candidates number the rows of the two legs less the pieces of both; where the vector leg is a window and where it is shorter, in each form of the word leg" -> { (s,f) =>
+      val module=retrieval(s)
+      val text="wide or tenth"
+      val reads=forms.tail.map((label,project,memory,byWords) => (label,project,memory,byWords,window))++List(("narrow, 64 MB",Some("narrow"),roomy,false,900),("narrow, 4 MB",Some("narrow"),tight,true,900))
+      for((label,project,memory,byWords,nearest) <- reads) {
+        val filter=project.fold(none)(this.project); val sessions=inProject(f,project)
+        val wider=answer(s,f,module,sessions,filter,text,WordReach.Every,memory,s"$label, the wider reach")
+        val credit=credits(wider.every)
+        // By the model: every piece that holds the text is the word leg's (at most a window hold it), the waiting
+        // ones among them; the pieces of both legs are the candidates with credit that the vector leg has, which
+        // are those with a vector rank within the leg's rows (a candidate of the word leg alone is farther).
+        val holding=wider.every.filter(_.holds).map(_.id).toSet
+        val ofBoth=wider.wanted.filter(piece => credit(piece.id)>0 && piece.vr.exists(_<=nearest)).map(_.id).toSet
+        assert(holding.size<=window && ofBoth.nonEmpty && wider.wanted.exists(piece => credit(piece.id)>0 && piece.distance.isEmpty),s"$label: ${holding.size} pieces hold the text, ${ofBoth.size} of them in the vector leg")
+        // The statement: the rows of each leg, and how often each piece stands among the candidates.
+        val rows=relations(s,wider.statement,memory,"ann","lexical")
+        val counted=read(s,wider.statement,"SELECT id,count(*) FROM scored GROUP BY id",memory)(r => uuid(r,1) -> r.getInt(2)).toMap
+        assertEquals((wordIndexForm(s,wider.statement,memory),rows("ann").size,rows("lexical").toSet,rows("ann").toSet.intersect(rows("lexical").toSet)),(byWords,nearest,holding,ofBoth),s"$label: the form, the vector leg's rows, the word leg's rows and the pieces of both legs")
+        assertEquals((counted.filter((_,times) => times!=1),counted.size,counted.keySet),(Map.empty[UUID,Int],rows("ann").size+rows("lexical").size-ofBoth.size,wider.wanted.map(_.id).toSet),s"$label: each piece is one candidate")
+        // Each piece of both legs, as the model has it: a vector rank, a lexical rank among the pieces with credit, a
+        // score of both parts.
+        val k=SearchPolicy.reciprocalRankConstant
+        for(piece <- wider.rows if ofBoth(piece.id)) assertEqualsDouble(piece.score,1.0/(k+piece.lr)+1.0/(k+piece.vr.get),1e-12,s"$label: the piece ${piece.id} of both legs")
+        assertEquals(wider.rows.filter(piece => ofBoth(piece.id)).map(_.lr).max<=holding.size,true,s"$label: the lexical ranks of the pieces of both legs are among those of the pieces that hold the text")
+        println(s"UNIT W ROUND 1, ruling 5 (ii), form $form, $label: ${rows("ann").size} rows of the vector leg, ${rows("lexical").size} of the word leg, ${ofBoth.size} pieces of both, ${counted.size} candidates, ${wider.wanted.count(_.distance.isEmpty)} without a vector")
+      }
+    }
+  )
 }
 class PieceRetrievalTest extends PieceRetrievalCases(SpaceForm.Text)
 class PieceRetrievalPieceTest extends PieceRetrievalCases(SpaceForm.Piece)
+
+/** The digests of what [[PieceRetrieval]] built at the commit unit W started from (fb48d05ba; its id was 329dabf23
+  * before the repository's history was rewritten on 2026-12-08), before the reach of its word leg had a name
+  * (unit W, W-4 (8)), by the stored form of the configured space: for each ranking or budget and each admission,
+  * one digest of the count and of the statements of every text of the case in every way, texts and arguments. */
+private[chronicle] object PieceRetrievalPins {
+  def embedded(form: SpaceForm): List[(String,String)] = form match {
+    case SpaceForm.Piece => List(
+      "the product's, no filter" -> "95a18a0f7fa31eb136cdb50704c5d390dc4f5809113402636b61890e7be21405",
+      "the product's, a project" -> "969b7f0d3fa2cf3a1846c541bb696e9058f4009f2b751b9087efc84e6f106544",
+      "the product's, a tag" -> "5f0a6840456851e577f99db8cffc614ef56fe7a59f615bd40954f19d326b81fe",
+      "the product's, a project and a branch" -> "20bf3d3aa4dac7cba6063357192f05ea0e8622680b81e0ac4c7c8b46d940431c",
+      "the product's, a scope" -> "1e6a5a5aaeaeb21909c33abb0c49d73eae5445f8bc1f2883f605ca791f0c076e",
+      "the product's, a scope and a filter" -> "000d86191c04b0ff362c0c8f98e52e40c50426c952a70f208da2bcc313346a9b",
+      "the bound 3, no filter" -> "9dcc4dfadea315f679c0285eb9ec620a4aaec938d12d5b8d1024c1416921bcb4",
+      "the bound 3, a project" -> "13a4a0a1c9c69b0426b6917b267207bfb47405621910f5876cb99688e3aa68b0",
+      "the bound 3, a tag" -> "aecfa272d3a9d5958d0dcdab9499ed53d05cf17531de164693dd52e08b94ebee",
+      "the bound 3, a project and a branch" -> "81b6dd68882cfac81411ef36fcf8e4a0b2d3d9d7531a399ac5875aeb1ced3a62",
+      "the bound 3, a scope" -> "10ce446abc830a1b39f1a0ba9b510aec8744fe5d19605b4057d01dbe4510ce05",
+      "the bound 3, a scope and a filter" -> "3015f2b6165b4e855037433c54060e81316abdee657e8bded1259793666b9cae",
+      "the largest bound, no filter" -> "90e5d12ed3c376ca62ddb2d33ce028752bfc74b99a80c74d981097fc8aef44a1",
+      "the largest bound, a project" -> "ce99e4cca1bc65b9056e0662ebbaaa5b8436e787c0350dfa8bfaff4cd10b8ccc",
+      "the largest bound, a tag" -> "490ea036b800a5d18413aa46f752350bf1eb053b80d96ed26a8a59f2c7d92da5",
+      "the largest bound, a project and a branch" -> "fff2630fe11279661e9feb1f096ca032041fef82f97b52c33af3a23437da7dfb",
+      "the largest bound, a scope" -> "20a67579ecd54dc56ad45cc17adcbf94128ce3e2b52118dc6be368a9fd83a050",
+      "the largest bound, a scope and a filter" -> "2803f9210fec32627ec6f0561fee4ade4049af7dadd82804c65e544292e4d88d",
+      "an exact bound of 5000, no filter" -> "b42941d1e51a71996b5a7ada5e755de25e40b60092f6ba20d5b72c46ce9bf905",
+      "an exact bound of 5000, a project" -> "6e023378701ef4460b3f2f9ff4d5c52d380f1d225c5c4c4551afcbfeebdeab19",
+      "an exact bound of 5000, a tag" -> "87430fdbea36636731b958bf924a7d34db19975bb29d620d47e8a817d500b639",
+      "an exact bound of 5000, a project and a branch" -> "074eaf40ec00a05a2d6958df525856cfb1c12549d59dda3b0199a945aa6d01ee",
+      "an exact bound of 5000, a scope" -> "c62a5d3221cafc9a71713517e082856840ae1887e62de5e7f016b60c6946cf12",
+      "an exact bound of 5000, a scope and a filter" -> "7ad460ec2d16812eee0957fa1830d801dc11d92f0361b17ed6aafac2c4851fd4")
+    case SpaceForm.Text => List(
+      "the product's, no filter" -> "b624627ad42d12bc4bb9d3ba428d766a9ebea33b4c607b5f99ca22f723535a32",
+      "the product's, a project" -> "0110e8e3a5f4f7c6f164a9eb6662b944e4642896fcc34e909fa36ccccfe13735",
+      "the product's, a tag" -> "ed6cab75d3e60c7f8af7b7b89507bdfb60dd99be1ed3b41a330cc28db4d05748",
+      "the product's, a project and a branch" -> "8d85b87824c81ad3d5656c834079fdce245b244c63cab3615f95c3c035d8028a",
+      "the product's, a scope" -> "9beeeff67f154ff29c5257907c11fc44f8d73e351db368a04ff80cf3696ad861",
+      "the product's, a scope and a filter" -> "49d9c092f38ae08328951cce6fe2297cf5a962cbcdf8111326c9c2222f942ca6",
+      "the bound 3, no filter" -> "931b710817e45e1ce24132d700c69597f48f15b23bc5770a4bbfb471e2e7a15d",
+      "the bound 3, a project" -> "fdd718b7f62db7382b223625eaac9b1f326ab97c11e387c0f18eba8b07547406",
+      "the bound 3, a tag" -> "3403d5ab8371f2a86a73baa13e9d8b23a105ae6e151de8dfa246fb94f151bfa6",
+      "the bound 3, a project and a branch" -> "ece45b8689d207956515a9ef9a201f4cadff3092708c9565bbbe99ec9a692b7a",
+      "the bound 3, a scope" -> "dcd2a7cf8abf13ac07a5d773f59bda3a4ef5f7fb6f0646d8a1a03de7dd09843a",
+      "the bound 3, a scope and a filter" -> "d47de966a217271647c0498d908d01a20c809ef5ab386e3bdf391157533db4bb",
+      "the largest bound, no filter" -> "92f9e2b3db9d3c899e280af0c39fe8173e573f502f8eeaf3ef4bbaa8691884a8",
+      "the largest bound, a project" -> "ca73a1ac00eef6bc4cc0de53583ffdcea6637e2b37f4101cd4f517b8fa0fd460",
+      "the largest bound, a tag" -> "e12d51fbb1de3838bc7210176a69cf8cc4ba1f19ae569a05035cc8261257b61b",
+      "the largest bound, a project and a branch" -> "dcfbd0e801656e65a609ef8cafdf073056f8c319a09d99af7b2a905caed99c6e",
+      "the largest bound, a scope" -> "438b06c9a50da4ead57a7876e81d6b027a112fed5ae193f70c307554e72bde09",
+      "the largest bound, a scope and a filter" -> "c707d75ad3e4ef5b89ebdda12655098237de98c2c9387a92f9311f1ce612fc5c",
+      "an exact bound of 5000, no filter" -> "c872e8e3c53e7df198bc56e3aeed04174ea533656689f840d77e290ceb36e048",
+      "an exact bound of 5000, a project" -> "2f473bae35e240191b12ddad6fd38adb53f25caa65651a722c7654bdc7492ed1",
+      "an exact bound of 5000, a tag" -> "800b3e04256f8e0aff0e47d290972d4c0257f125c34fdb43b1f8d1e471567118",
+      "an exact bound of 5000, a project and a branch" -> "000646ccc702ee64052cde26e0470d78db70462e4ebe59cef42161128dc73e58",
+      "an exact bound of 5000, a scope" -> "6f97c35b98b9c0916cdb75d7e8d644897f4c6b88bea5b716114ed0479425237a",
+      "an exact bound of 5000, a scope and a filter" -> "4ceafc341879e8f5db386370b01ef658851854eab0b43b34639fcf29e72a4a96")
+  }
+}
