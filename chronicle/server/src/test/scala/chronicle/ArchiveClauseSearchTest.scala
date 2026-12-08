@@ -114,7 +114,7 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     assertEquals((score("copper OR zinc"),score("zinc"),score("copper")),("0.03278688524590163934","0.03278688524590163934","0.03226645849596669269"))
   }}
 
-  test("H8 (OR.R47): one pass over the heads a request: for `harbour OR granite OR (project:x AND slate)` exactly one statement reads the heads' metadata lists, and it follows the statements of the third clause") { database { s =>
+  test("H8 (OR.R47): one pass over the heads a request: for `harbour OR granite OR (project:x AND slate)` exactly one statement reads the heads' metadata lists, and it follows the statements of the third clause; for the one clause of `harbour` one too") { database { s =>
     filler(s,beyondWindow)
     val titled=publish(s,"a",head("harbour notes",List("an unrelated passage"),time=Some("2026-02-01T00:00:00Z")),_ => far)
     door(s) { d =>
@@ -131,6 +131,11 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       val lists=sent.zipWithIndex.collect { case (sql,at) if sql.contains(metadataLists) => at }
       assertEquals(lists.size,1,sent.filter(_.contains(metadataLists)).mkString("\n"))
       assert(lists.head>sent.lastIndexWhere(_.contains(admitted)),"the statement of the heads follows the last clause's statements")
+      // A request of one clause: one such statement too, after the clause's statements.
+      val (alone,one)=d.sent(searched(d.index,card("harbour")))
+      assert(ids(alone).contains(titled))
+      assertEquals(one.count(_.contains(metadataLists)),1,one.filter(_.contains(metadataLists)).mkString("\n"))
+      assert(one.indexWhere(_.contains(metadataLists))>one.lastIndexWhere(_.contains(admitted)),"the statement of the heads follows the clause's statements")
     }
   }}
 
@@ -228,6 +233,30 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       assertEquals(semantic.map(_.sql).filter(_.contains("work_mem")),Nil)
       assertEquals(semantic.map(_.sql).filter(_.startsWith(locks)),List(semanticLocks))
       assert(semantic.indexWhere(_.sql.startsWith(locks))<semantic.indexWhere(_.sql.contains(admitted)))
+    }
+  }}
+
+  // ---- Values are bound (the brief's rule; OneRetrievalTest's "ruling 3" holds it of the agents' door) ----
+
+  test("every typed value of a request that is answered by clauses is a bound parameter: no item of a clause, no excluded word, no value of a field and no id of a candidate or of the page stands in the text of a statement that the request sends, in the default mode and by meaning, without a field and with fields; each request answers, and each value that the store is to have is the value of a parameter") { database { s =>
+    val (project,tag,branch)=("projectw3x8m","tagj6n4c","branchk2v5t")
+    val request={ val base=head("tokens",List("needle thread token5y2b here"),project=project); base.copy(metadata=base.metadata.copy(gitBranch=Some(branch))) }
+    val session=publish(s,"a",request,_ => east,_ => List(tag))
+    val other=publish(s,"a",head("others",List("needle thread plain")),_ => at(0.2))
+    val tokens=List("token5y2b","vetoq4r7",project,tag,branch,session.toString,other.toString)
+    door(s) { d =>
+      for(mode <- List("","mode:semantic "); fields <- List("",s"project:$project tag:$tag branch:$branch ")) {
+        val expression=s"$mode${fields}needle token5y2b NOT vetoq4r7"
+        val (found,sent)=d.executed(searched(d.index,card(expression)))
+        assert(ids(found).contains(session),expression)
+        assert(sent.exists(_.sql.contains(admitted)) && sent.exists(_.sql.contains(corpus)),s"$expression: a clause's statements and the statement of rows were recorded")
+        for(statement <- sent; token <- tokens) assert(!statement.sql.toLowerCase.contains(token),s"$expression: the typed value $token stands in a statement's text:\n${statement.sql}")
+        // What the store is to have of them: the excluded word and the ids in both modes, the clause's item where
+        // the words are asked for, the fields' values where the request has fields.
+        val values=sent.flatMap(_.bound.map(_.value.toLowerCase))
+        val sentTo=List("vetoq4r7",session.toString)++(if(mode.isEmpty) List("token5y2b") else Nil)++(if(fields.isEmpty) Nil else List(project,tag,branch))
+        for(token <- sentTo) assert(values.exists(_.contains(token)),s"$expression: $token is the value of no parameter")
+      }
     }
   }}
 
