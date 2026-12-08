@@ -149,10 +149,15 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
 
   protected def lease(seconds: Int): Unit = RetrievalChecks(seconds > 0 && seconds <= RetrievalUnit.MaxLeaseSeconds, "invalid", "invalid retrieval lease")
   /** An instant of the caller's clock in whole microseconds, cut and not rounded, and `more` of them beside:
-    * `invalid` where 64 bits do not hold the instant or the sum. Nothing is added to the instant itself, which need
-    * not hold it. */
-  protected def micros(instant: Instant, more: Long): Long =
-    try Math.addExact(Doc.micros(instant), more) catch { case _: ArithmeticException => throw RetrievalError("invalid", "retrieval instant outside its bounds") }
+    * `invalid` where 64 bits do not hold the instant's microseconds, or do not hold the sum, and nowhere else. The
+    * least and the greatest microsecond that 64 bits hold are instants like any other: the seconds are multiplied in
+    * more bits, since 64 do not hold that product in the least second whose microseconds they hold (`Doc.micros`
+    * refuses that second whole). Nothing is added to the instant itself, which need not hold it. */
+  protected def micros(instant: Instant, more: Long): Long = {
+    val cut = BigInt(instant.getEpochSecond) * RetrievalViews.MicrosPerSecond + instant.getNano / RetrievalViews.NanosPerMicro
+    val sum = cut + more
+    if (cut.isValidLong && sum.isValidLong) sum.toLong else throw RetrievalError("invalid", "retrieval instant outside its bounds")
+  }
 
   /** What a claim asks first, in a unit that writes and in one that only looks: `claim`'s refusals in `claim`'s order
     * (the lease; with a profile, the instant), then the read of the profile's queue, in the order of the sources'

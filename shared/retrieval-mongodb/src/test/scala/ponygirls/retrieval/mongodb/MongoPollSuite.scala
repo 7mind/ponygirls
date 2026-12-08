@@ -235,4 +235,37 @@ final class MongoPollSuite extends ServerSuite {
     assertEquals(run(store.unit(_.fail(claim, within))), Some(last))
     assertEquals(run(store.claim(30, last.plusNanos(499))).map(_.sourceId), Some("claimed"), "the returned job is due at its instant, read to the nearest microsecond")
   }
+
+  database.test("a return is answered wherever 64 bits of microseconds hold its instant and its retry, and is invalid elsewhere, at both ends: at the least instant that they hold, a first claim's return answers that instant and two seconds, and a nanosecond before it is invalid; at the last instant whose retry they hold, a second claim's return answers the last instant that they hold, and a microsecond after it is invalid; a claim, and the look, read the least instant as any other") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val store = backend.adapter("ends", Some(profile), Window, None).units(backend.store)
+    def refused(call: IO[Any]): Either[String, Any] = run(call.attempt).left.map(ControlledFixtures.refusal)
+    run(store.unit(_.put(one("returned"))))
+    val (least, last) = (Doc.ofMicros(Long.MinValue), Doc.ofMicros(Long.MaxValue))
+    val first = run(store.unit(_.claim(3600, t0))).get
+    assertEquals(first.attempt, 1)
+    val claimed = backend.held("ends")
+    // Below the least instant that microseconds hold: by a nanosecond, by the back-off of the attempt, and the least instant there is.
+    List(least.minusNanos(1), least.minusSeconds(2), Instant.MIN).foreach { below =>
+      assertEquals(refused(store.unit(_.fail(first, below))), Left("invalid"), s"a return at $below")
+      assertEquals(refused(store.unit(_.claim(30, below))), Left("invalid"), s"a claim at $below")
+      assertEquals(refused(store.claim(30, below)), Left("invalid"), s"the look at $below")
+    }
+    assertEquals(backend.held("ends"), claimed)
+    // The least instant: the retry of a first attempt is two seconds after it.
+    val retry = Doc.ofMicros(Long.MinValue + 2000000L)
+    assertEquals(run(store.unit(_.fail(first, least))), Some(retry))
+    // A claim reads the least instant: the returned job is not due at it, nor a microsecond before its retry, and is due at its retry.
+    assertEquals((run(store.unit(_.claim(3600, least))), run(store.claim(3600, least)), run(store.claim(3600, retry.minusNanos(1000)))), (None, None, None))
+    val second = run(store.unit(_.claim(3600, retry))).get
+    assertEquals((second.sourceId, second.attempt), ("returned", 2))
+    // The last instant whose retry microseconds hold: the back-off of a second attempt is four seconds.
+    val within = last.minusSeconds(4)
+    val again = backend.held("ends")
+    List(within.plusNanos(1000), last, last.plusNanos(999), Instant.MAX).foreach(beyond => assertEquals(refused(store.unit(_.fail(second, beyond))), Left("invalid"), s"a return at $beyond"))
+    assertEquals(backend.held("ends"), again)
+    // To its last nanosecond, cut to the microsecond.
+    assertEquals(run(store.unit(_.fail(second, within.plusNanos(999)))), Some(last))
+    assertEquals((run(store.claim(3600, last.minusNanos(1000))), run(store.claim(3600, last)).map(_.attempt)), (None, Some(3)))
+  }
 }

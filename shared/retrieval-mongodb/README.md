@@ -240,8 +240,10 @@ candidate, 16 at a time: the first that is queued, or whose lease has ended, or 
 fence of its owners' preferences than they have now, is the due one.
 
 A lease has ended at every instant that is not before it: at its own instant the claim is no longer current and its
-job is due. A `now` that 64 bits of microseconds do not hold is `invalid`, for a claim and for the return of one
-(`fail`), whose back-off is added to it.
+job is due. A `now` whose microsecond 64 bits do not hold is `invalid`, for a claim and for the return of one
+(`fail`). So is a claim whose `now`, read to the nearest microsecond, they do not hold, and a return whose retry
+they do not hold: the instant's microsecond and the back-off. Every other instant is read and answered: the least
+and the greatest microsecond that 64 bits hold are instants like any other.
 
 **The store's clock** is `unit.now`, the server's, read once a unit. **A lease is judged once a unit**, at that
 instant: a unit that began inside the lease commits also when the lease ends before its commit, at most the store's
@@ -441,7 +443,7 @@ own.
     unit; a call that is refused, of which nothing is counted.
   - `MongoPollSuite`: a poll beside a held unit that writes, a job taken between the look and the unit, two stores
     that poll one index, the look against the claim, a lease at its own instant, instants that microseconds do not
-    hold.
+    hold, and a return at both ends of those whose retry they hold.
   - `MongoAccountSuite`: choice, override, default and epoch over the preference documents; preferences read in the
     asking unit; a document that is not as stated, in a call about one source and in a statement over many; an
     attribution whose callback uses its view.
