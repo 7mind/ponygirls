@@ -671,6 +671,66 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assert(left.size<whole.size && left.forall(row => !row.credited && math.abs(row.score-(1.0-row.distance))<1e-12),way.toString)
         numbered(left,s"semantic, $way")
       }
+    },
+    "specified: OR.R4, OR.R5: a read sends, under a scope, the scope's ranking alone and no count; under a filter the count first, then for at most the exact bound of pieces the statement of way Sessions and no walk of a vector index, and for more the statement of way Index, once more under the second pass's budget where it came back short; without either what SemanticLeg.complete sends; a counted leg with fewer rows than min(1,000, its count) fails the read unavailable, hybrid included" -> { (s,f) =>
+      val form=stored(s)
+      val recorded=new RecordedStatements(Some(s"-c work_mem=$roomy"))
+      val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),recorded)
+      try {
+        val page=SearchQuery("",SearchMode.Semantic,none,10,0)
+        val incomplete=Left(("unavailable",SemanticLeg.incompleteDetail))
+        /** What a read of `text` under `built` sends of statements that read search rows, each by its kind (the
+          * count, or the way of its leg), and its answer: the leg's rows, or the refusal. */
+        def sent(budget: SemanticLegBudget,built: Admission,text: PieceText): (List[String],Either[(String,String),Long]) = {
+          val module=retrieval(s,budget=budget)
+          val ways=VectorWay.values.toList.filter(way => way!=VectorWay.Scope || built.scope.isDefined)
+          val kinds=Map(module.count(built,form).sql -> "count")++ways.map(way => s.search.pageStatement(module.candidates(built,text,form,way),page).sql -> way.toString)
+          recorded.taken()
+          val answer=Try(IndexedRead.transaction(db) { c =>
+            SemanticLeg.configure(c,budget)
+            module.run(c,built,text,form)(s.search.pageStatement(_,page))(_.getLong("ann_rows"))(_.head)
+          }).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other }.map(_.head)
+          (recorded.taken().filter(_.contains("ch_search_chunks")).map(statement => kinds.getOrElse(statement,fail(s"a statement of no way:\n$statement"))),answer)
+        }
+        val product=SemanticLegBudget.production
+        val (all,narrow,rare,scoped)=(admission(s,"a"),admission(s,"a",project("narrow")),admission(s,"a",project("rare")),admission(s,"a",project("rare"),Some(f.rare++f.hidden)))
+        val full=Right(window.toLong)
+        // A scope, with or without a filter.
+        assertEquals(sent(product,scoped,semantic),(List("Scope"),full))
+        assertEquals(sent(product,scoped,hybrid("half")),(List("Scope"),full))
+        // A filter that leaves at most the exact bound: 900 pieces, and 9,000.
+        assertEquals(sent(product,narrow,semantic),(List("count","Sessions"),Right(900L)))
+        assertEquals(sent(product,rare,hybrid("half")),(List("count","Sessions"),full))
+        // A filter that leaves more than the exact bound, here 5,000.
+        assertEquals(sent(product.copy(exactScanChunks=5000),rare,semantic),(List("count","Index"),full))
+        // The same where the first walk ends after one batch, every row of which is of a session that is not
+        // admitted (SemanticLegBudgetTest's device): once more under the second pass's budget, and refused where
+        // that one ends as early.
+        val starved=SemanticLegBudget(1,5000,1000000,64,5000)
+        val exhausted=starved.copy(secondScanTuples=1)
+        assertEquals(sent(starved,rare,semantic),(List("count","Index","Index"),full))
+        assertEquals(sent(exhausted,rare,semantic),(List("count","Index","Index"),incomplete))
+        assertEquals(sent(exhausted,rare,hybrid("half")),(List("count","Index","Index"),incomplete))
+        // Neither: the walk; where it is short the count, and then the admitted sessions' pieces exactly or the
+        // second pass.
+        assertEquals(sent(product,all,semantic),(List("Index"),full))
+        assertEquals(sent(product,all,hybrid("half")),(List("Index"),full))
+        assertEquals(sent(starved,all,semantic),(List("Index","count","Index"),full))
+        assertEquals(sent(starved.copy(exactScanChunks=30000),all,semantic),(List("Index","count","Sessions"),full))
+        assertEquals(sent(exhausted,all,hybrid("half")),(List("Index","count","Index"),incomplete))
+        // In the form text a counted piece that lost its reference: the count has it, the leg has it not.
+        form match {
+          case text: StoredVector.Text =>
+            val victim=oracle(s,"a",project("narrow")).head.id
+            val (owner,key)=s.db.transaction(c => Sql.one(c,s"DELETE FROM ${text.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",victim)(r => (r.getString(1),r.getString(2))).get)
+            try {
+              assertEquals(sent(product,narrow,semantic),(List("count","Sessions"),incomplete))
+              assertEquals(sent(product,narrow,hybrid("half")),(List("count","Sessions"),incomplete))
+            } finally s.db.transaction(c => Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",victim,owner,key))
+            assertEquals(sent(product,narrow,semantic),(List("count","Sessions"),Right(900L)))
+          case StoredVector.Piece => ()
+        }
+      } finally db.close()
     }
   )
 }
