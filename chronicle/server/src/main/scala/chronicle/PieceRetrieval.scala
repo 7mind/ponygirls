@@ -84,7 +84,7 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
       s"UNION ALL SELECT r.id,r.generation,r.session_id,r.revision,r.ordinal,list.words FROM reached r JOIN ch_search_words list ON list.id=r.id WHERE $gate AND NOT $byWords AND (r.own OR ${GenerationRows.piece("NULL::uuid","r.lineage","r.lineage_version","r")})) m LIMIT ?),"+
       "worded AS MATERIALIZED(SELECT count(*)<=? AS own FROM matched),"+
       s"lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT m.* FROM matched m WHERE (SELECT own FROM worded) ORDER BY ts_rank_cd(m.words,$asked) DESC,${SearchPolicy.tieBreakSql("m.")} LIMIT $window) best$bestJoin)",
-      List[Sql.Param](SearchPolicy.minimumListWorkMemory,space,space,ranking.hybridPieces+1,ranking.hybridPieces))
+      List[Sql.Param](SearchPolicy.minimumListWorkMemory,space,space,ranking.hybridPieces+1L,ranking.hybridPieces.toLong))
   }
   /** "WITH admitted[, asked][, excluded], ann[, form, reached, matched, worded, lexical], candidates, ranked,
     * ranked2, scored, sessions": the relations of a search, without a final select. ann = true. In way `Scope`
