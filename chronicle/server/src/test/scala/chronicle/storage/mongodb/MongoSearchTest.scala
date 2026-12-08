@@ -102,7 +102,7 @@ final class MongoSearchTest extends munit.FunSuite {
   private def both(config: Config)(run: Both => Unit): Unit = MongoFixture { fixture =>
     val storage = fixture.storage(config)
     storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
-    MemoryAdapter.store(config)(memory => run(new Both(memory, storage)))
+    MongoSearchTest.reference.store(config)(memory => run(new Both(memory, storage)))
   }
   private val ascii: Vector[String] = (('a' to 'z') ++ ('0' to '9')).map(_.toString).toVector
   /** A letter of four bytes that folds to itself and is no letter of [[ascii]]: an ideograph beyond U+FFFF. */
@@ -312,7 +312,7 @@ final class MongoSearchTest extends munit.FunSuite {
     val kept = new MongoSearchHooks { protected def storage: MongoStorage = mongo }
     val profiles = IndexProfileCatalog.current(config).knownProfiles
     val nowhere = new UUID(0L, 0L)
-    MemoryAdapter.store(config) { memory =>
+    MongoSearchTest.reference.store(config) { memory =>
       /** A session of both stores, under the id that each store gave it. */
       final case class Twin(owner: String, ours: UUID, theirs: UUID)
       var twins = Vector.empty[Twin]
@@ -630,4 +630,12 @@ final class MongoSearchTest extends munit.FunSuite {
       assertEquals(hints(storage).read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("head-tag", "newer", "Shared"))
     }
   }
+}
+
+object MongoSearchTest {
+  /** The in-memory index that this store's answers are compared with: its spaces in the form `piece`, a vector for
+    * each piece, which is what this storage keeps (as the storage on ClickHouse does). The in-memory index of the form
+    * in which a start registers a space (`text`: one vector for each distinct text of an owner) ranks two pieces of
+    * one text by one vector, which no store without that form does. */
+  val reference: StoreAdapter = new MemoryFormAdapter(SpaceForm.Piece)
 }
