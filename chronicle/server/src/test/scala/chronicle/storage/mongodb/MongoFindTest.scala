@@ -297,6 +297,24 @@ final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with 
     assertEquals(brief.readMessageContext("a", id, view(1), Span("m7", 500, 507), 64, 64).excerpts.size, 1)
   }}
 
+  test("the context of a message fetches no more of a message than what it charged: of a message whose other fields are megabytes it answers the excerpt with the id and the role, in answers of some hundred bytes together, under a budget that the message's stored value is far beyond") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val megabytes = 3 * 1024 * 1024
+    val original = request(List("a", "b"))
+    val id = storage.ingest("a", original.copy(messages = original.messages.map(message => if (message.id == "m0") message.copy(id = "m", timestamp = Some("9" * megabytes)) else message))).sessionId
+    var result = Option.empty[MessageContextResult]
+    val statements = sent(fixture) { result = Some(storage.readMessageContext("a", id, view(1), Span("m", 0, 1), 0, 0, limited(1024))) }
+    assertEquals(result.get.excerpts, List(ContextExcerpt(PassageSourceSpan("m", 0, 0, 1), "user", "a")))
+    assert(statements.map(_.bytes).sum < 4096, s"the read was answered in ${statements.map(_.bytes).sum} bytes: ${statements.mkString("; ")}")
+    // Also where a side reads the message as a neighbour, and for an id and a role that the row's measure escapes.
+    val beside = sent(fixture) { result = Some(storage.readMessageContext("a", id, view(1), Span("m1", 0, 1), 4, 0, limited(1024))) }
+    assertEquals(result.get.excerpts.map(excerpt => (excerpt.source.messageId, excerpt.role, excerpt.text)), List(("m", "user", "a"), ("m1", "assistant", "b")))
+    assert(beside.map(_.bytes).sum < 4096, s"the read was answered in ${beside.map(_.bytes).sum} bytes: ${beside.mkString("; ")}")
+    val odd = storage.ingest("a", revision(identity(), 0, List("i\"d\\\n\u0001 é😀" -> "text")).copy(messages = List(Message("i\"d\\\n\u0001 é😀", None, "r\"o\\le\t\u007f é", "text", None, 1)))).sessionId
+    assertEquals(storage.readMessageContext("a", odd, view(1), Span("i\"d\\\n\u0001 é😀", 0, 4), 0, 0).excerpts,
+      List(ContextExcerpt(PassageSourceSpan("i\"d\\\n\u0001 é😀", 0, 0, 4), "r\"o\\le\t\u007f é", "text")))
+  }}
+
   test("a reader who may not read the session is told that there is none, by Find and by the context of a message alike: another user, an id that no session has, and the owner once it is disabled, each with a cursor and an anchor that exist; nothing is charged and no statement follows the frame's") { MongoFixture { fixture =>
     val storage = started(fixture)
     val id = storage.ingest("a", revision(identity(), 0, (0 until 4).map(index => s"m$index" -> s"needle $index").toList)).sessionId

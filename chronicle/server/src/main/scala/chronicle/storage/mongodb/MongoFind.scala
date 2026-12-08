@@ -72,10 +72,12 @@ private[mongodb] object Find {
     found.result()
   }
   /** The ids of the messages at `positions`, which a read has charged: one statement, by the keys of their heads. */
-  def ids(unit: ReadUnit, extent: RevisionExtent, positions: Vector[Int], within: Option[FiniteDuration]): Map[Int, String] = described(unit, extent, positions, "id", within)(_.text("id"))
-  private def described[A](unit: ReadUnit, extent: RevisionExtent, positions: Vector[Int], field: String, within: Option[FiniteDuration])(read: Stored => A): Map[Int, A] =
+  def ids(unit: ReadUnit, extent: RevisionExtent, positions: Vector[Int], within: Option[FiniteDuration]): Map[Int, String] = described(unit, extent, positions, within, "id")(_.text("id"))
+  /** What `read` takes of the fields `fields` of the heads at `positions`: one statement, by the heads' keys, which
+    * answers those fields and nothing else of a head. `projection` when the store does not hold one of the heads. */
+  private def described[A](unit: ReadUnit, extent: RevisionExtent, positions: Vector[Int], within: Option[FiniteDuration], fields: String*)(read: Stored => A): Map[Int, A] =
     if (positions.isEmpty) Map.empty else {
-      val found = Heads.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", positions.map(Heads.key(extent.epoch, _)).asJava)).projected(ContentRows.only(field)), within)).map { document =>
+      val found = Heads.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", positions.map(Heads.key(extent.epoch, _)).asJava)).projected(ContentRows.only(fields*)), within)).map { document =>
         val stored = Stored(Heads.collection.name, document)
         Heads.position(stored.id) -> read(stored)
       }.toMap
@@ -160,7 +162,9 @@ private[mongodb] object Find {
     * anchor's message where the anchor and the two sides may end; where a side goes on, the numbers of the heads
     * beside the anchor's, and the flags of the one message of each side that the side ends inside (a message taken
     * whole, and an empty one, need none); the measures of the excerpts' parts; then the parts, and the ids and the
-    * roles from the heads. The first byte of a stored text begins a scalar, and so does the point at its end. */
+    * roles from the heads, by their two fields: what the excerpts' charge counted, and nothing else of a head, whose
+    * other fields no rule of a request bounds ([[StoredHead]]). The first byte of a stored text begins a scalar, and
+    * so does the point at its end. */
   def context(unit: ReadUnit, extent: RevisionExtent, session: UUID, selected: ContentView, anchor: Span, before: Int, after: Int, budget: ReadBudget, within: Option[FiniteDuration]): MessageContextResult = {
     def number(name: String, value: Long): (String, Json) = name -> Json.fromLong(value)
     def size(message: SizedMessage): Int = Math.toIntExact(message.size)
@@ -232,12 +236,13 @@ private[mongodb] object Find {
     // An excerpt's text costs its quotes and what its parts measure, which add up across the pieces.
     budget.admit(taken.map((message, from, until, held) => ExcerptFrame + message.idCost + message.roleCost + digits(message.position) + digits(from) + digits(until) + 2L + held.map(part => measured(part._1)).sum).sum)
     val texts = slices(unit, taken.flatMap(_._4), within)
-    val heads = described(unit, extent, taken.map(_._1.position), "rest", within)(stored => Content.stored(stored.text("rest")))
+    val heads = described(unit, extent, taken.map(_._1.position), within, "id", "role")(stored => stored.text("id") -> stored.text("role"))
     val read = taken.toList.map { (message, from, until, held) =>
       val text = new java.io.ByteArrayOutputStream(until - from)
       held.foreach(part => text.write(texts(part._1)))
       if (text.size != until - from) missing
-      ContextExcerpt(PassageSourceSpan(heads(message.position).id, message.position, from, until), heads(message.position).role, new String(text.toByteArray, UTF_8))
+      val (id, role) = heads(message.position)
+      ContextExcerpt(PassageSourceSpan(id, message.position, from, until), role, new String(text.toByteArray, UTF_8))
     }
     val (head, last) = (read.head.source, read.last.source)
     val previous = if (head.start > 0 || head.messagePosition > 0) Some(Span(head.messageId, head.start, head.start)) else None

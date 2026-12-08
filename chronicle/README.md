@@ -1437,7 +1437,8 @@ its revision (`Content.claimed`).
   began its epoch, the count of messages, the files, the message chain, the latest time of its messages, what its
   description costs a read, and the request without messages and files as its JSON text; written once),
   `ch_receipts` (`<source>/<request id>`), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
-  with what a read charges and cuts by; the index `named` on epoch and message id), `ch_message_pieces`
+  its id and its role also as fields of their own, with what a read charges and cuts by; the index `named` on epoch
+  and message id), `ch_message_pieces`
   (`<source>/<base>/<position>/<n>`: the text), `ch_raw` (`<source>/<base>/<file>/<byte>`: strides of 1 MiB) and
   `ch_ingests` (`<owner>/<source key>`: who owns the content that no revision holds). An epoch is the content of
   revisions that each extend the one before; it is named by its source and the revision that began it. A revision
@@ -1465,9 +1466,11 @@ its revision (`Content.claimed`).
   the pieces by two ranges of keys. A status page counts and pages by the jobs' index of their owners. Find is
   statements over the pieces' folds that the server matches by bytes, in the order of the keys. The context of a
   message is computed in the process from numbers: whether a byte continues a scalar, and what a part of a text
-  measures. Every statement of a read under an admitted budget, and of Find and the context whatever their budget,
-  is ended after 5 seconds (`DeadlineExceeded`; `deadline` from the two), the reads of the reader's user and of the
-  indexing epoch among them.
+  measures; of a message it fetches the parts of the text that it charged, the id and the role (which the rules of
+  a request bound: 256 and 64 UTF-16 units), and nothing of its other fields, which no rule bounds. Every statement
+  of a read under an admitted budget, and of Find and the context whatever their budget, is ended after 5 seconds
+  (`DeadlineExceeded`; `deadline` from the two), the reads of the reader's user and of the indexing epoch among
+  them.
 - **Other than on ClickHouse.**
   - Nothing is staged: a revision's content is written inside units. So a unit of an ingest lasts as long as its
     content takes to write, the process's other writing units wait behind it (a renewal of a lease among them),

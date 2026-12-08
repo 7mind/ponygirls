@@ -98,7 +98,7 @@ private[mongodb] object Cut {
   def message(position: Int, message: Message, limits: ContentLimits): (StoredHead, Vector[StoredPiece]) = {
     val bytes = message.text.getBytes(UTF_8)
     val idCost = Math.toIntExact(ReadBudget.bytes(Json.fromString(message.id)))
-    val head = StoredHead(position, message.id, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))),
+    val head = StoredHead(position, message.id, message.role, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))),
       bytes.length.toLong, limits.pieceBytes, idCost, Math.toIntExact(ReadBudget.bytes(Json.fromString(message.role))))
     val octets = (0L until bytes.length.toLong by limits.pieceBytes.toLong).map(from => new String(bytes, from.toInt, math.min(limits.pieceBytes.toLong, bytes.length - from).toInt, ISO_8859_1)).toVector
     val fold = TextFold.fold(message.text).getBytes(UTF_8)
@@ -141,7 +141,7 @@ private[mongodb] object Cut {
     if (row > MongoStore.DocumentBytes) tooLarge(RevisionRow, "the revision's document, which holds the request without its messages and files,", row)
     delta.iterator.zipWithIndex.foreach { (message, index) =>
       // Only a message whose texts beside its text could fill a document is cut to be measured.
-      if (CharacterBytes * (2L * message.id.length + message.role.length + message.parentId.fold(0)(_.length) + message.timestamp.fold(0)(_.length)) + HeadFrame > MongoStore.DocumentBytes) {
+      if (CharacterBytes * (2L * (message.id.length + message.role.length) + message.parentId.fold(0)(_.length) + message.timestamp.fold(0)(_.length)) + HeadFrame > MongoStore.DocumentBytes) {
         val bytes = ContentRows.size(Heads.document(epoch, this.message(position + index, message.copy(text = ""), limits)._1))
         if (bytes > MongoStore.DocumentBytes) tooLarge(MessageRow, s"the document of message ${position + index} without its text", bytes)
       }

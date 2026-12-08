@@ -173,7 +173,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     // The content: a head for each message, a piece for each text that is not empty, the raw file as one stride.
     val epoch = ContentEpoch(id, 1)
     assertEquals(fixture.db.rows("ch_messages").map(Heads.head), request.messages.zipWithIndex.map { (message, position) =>
-      StoredHead(position, message.id, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))),
+      StoredHead(position, message.id, message.role, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))),
         message.text.getBytes(UTF_8).length.toLong, 65536, ReadBudget.bytes(Json.fromString(message.id)).toInt, ReadBudget.bytes(Json.fromString(message.role)).toInt)
     }.toVector)
     assertEquals(keys(fixture, Heads.collection), (0 to 2).map(position => Heads.key(epoch, position)).toVector)
