@@ -1200,15 +1200,18 @@ whose start runs the file of migration 043 and then the file of migration 044. T
 runs on the team's deployment since 2026-12-07 (the deployment's Helm revision 76; the service's pod started at
 19:15:38 UTC). Read there at 19:46:49 UTC of that day: the ledger had row 43, no relation was named `ch_search_fts`,
 and the database was 482,292,586,175 bytes; at 19:04:45 UTC, before that start, it had been 485,816,571,583 bytes.
-Both are read-only readings of the embedding-models campaign, its readings 66 and 67, one statement each: the earlier
-one read the database's size and the sessions of the service's role, the later one the size, the ledger's rows from 40
-on, the relations of that name and the registry of embedding spaces. How long that start took was not read, and no way
-back was tried there. The times of whole starts in this section (319 ms, 476 ms and 490 ms of this release, 418 ms and
-394 ms of the release before, and the starts that failed) are the reviewer's and are of starts without migration 044.
-A start of the release that has both migrations also runs the file of migration 044, which on a database that has not
-had it takes the registry's `ACCESS EXCLUSIVE` lock ("The first start of this release" under "Vectors of a `text`
-space (migration 044)"): no such start was timed by that review, and no record of the release with migration 044 times
-one.
+Both are read-only readings of the embedding-models campaign, one statement each:
+`docs/drafts/20261205-0030-embedding-models/production-readings/out/66-chronicle-database-size-and-role-sessions.tsv`
+(reading 66, the earlier: the database's size and the sessions of the service's role) and
+`docs/drafts/20261205-0030-embedding-models/production-readings/out/67-size-ledger-and-old-index-after-helm-76.tsv`
+(reading 67, the later: the size, the ledger's rows from 40 on, the relations of that name and the registry of
+embedding spaces), each with its statement of the same name under `sql/` beside `out/`; the pod's start is in
+`67-restarts-before.txt` beside the second. How long that start took was not read, and no way back was tried there.
+The times of whole starts in this section (319 ms, 476 ms and 490 ms of this release, 418 ms and 394 ms of the release
+before, and the starts that failed) are the reviewer's and are of starts without migration 044. A start of the release
+that has both migrations also runs the file of migration 044, which on a database that has not had it takes the
+registry's `ACCESS EXCLUSIVE` lock ("The first start of this release" under "Vectors of a `text` space (migration
+044)"): no such start was timed by that review, and no record of the release with migration 044 times one.
 
 From this release on no publication writes the two old `tsvector` columns named `document` (`ch_chunks.document`,
 `ch_search_chunks.document`), and the full-text index `ch_search_fts` over the second is dropped. No statement of the
