@@ -67,8 +67,10 @@ abstract class ArchiveRowTagsCases(form: SpaceForm) extends munit.FunSuite {
     * word, unless a case asks for another. */
   private def query(cursor: Option[String],expression: String=word): ArchiveQuery = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,cursor,ArchiveSearchPolicy.maximumPageSize,true)
   private def vectors(expression: String): List[ArchiveVector] = ArchiveExpression.parse(expression).textOperands.map(ArchiveVector(_,east))
-  private def search(s: PostgresStore,reader: String,cursor: Option[String],budget: ReadBudget,expression: String=word): ArchiveSearchResult =
-    s.archiveIndex.sourceSearch(reader,query(cursor,expression),ArchiveExpression.parse(expression),vectors(expression),budget)
+  private def search(s: PostgresStore,reader: String,cursor: Option[String],budget: ReadBudget,expression: String=word): ArchiveSearchResult = {
+    val q=query(cursor,expression); val parsed=ArchiveExpression.parse(expression)
+    s.archiveIndex.sourceSearch(reader,q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,east)),budget)
+  }
   /** A read that is to be answered: a refusal fails the case in the refusal's own words. */
   private def answered[A](what: String)(read: => A): A = try read catch { case DomainError(code,detail) => fail(s"$what is refused: $code, \"$detail\"") }
   /** The first page of the search for `reader`, and what it was charged for its page relation: the first charge of the

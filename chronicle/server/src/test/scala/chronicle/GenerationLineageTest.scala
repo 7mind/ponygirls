@@ -652,8 +652,8 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     }
     def archiveSearch(budget: SemanticLegBudget,expression: String,reader: String): ArchiveSearchResult = {
       val parsed=ArchiveExpression.parse(expression)
-      val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,hiddenVector))
-      new PostgresArchiveIndex(r.db,r.archive,r.config,budget).sourceSearch(reader,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true),parsed,vectors,ReadBudget.unrestricted)
+      val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+      new PostgresArchiveIndex(r.db,r.archive,r.config,budget).sourceSearch(reader,q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,hiddenVector)),ReadBudget.unrestricted)
     }
     /** The archive's page statement fills the page's table. Its text is not to be had for a pass
       * ([[PostgresArchiveIndex.statement]] gives the index pass's, without the witnesses): a pass is known by how its

@@ -6,6 +6,16 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.util.{Base64,UUID}
 import scala.concurrent.duration.*
 
+/** The texts whose vectors a request of the Search view is given, as Application's plan of `ArchiveSearch` embeds
+  * them: of a request that is answered by clauses each distinct clause's text, else each term's text; none in
+  * `Lexical` mode. For the suites that hand [[ArchiveIndex.sourceSearch]] its vectors themselves. */
+private[chronicle] object SearchTexts {
+  def of(query: ArchiveQuery,parsed: ParsedArchiveExpression): List[String] = ArchiveClauses.route(query,parsed) match {
+    case ClauseRoute.Clauses(clauses) => clauses.map(_.text).distinct
+    case ClauseRoute.Statements => if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands
+  }
+}
+
 /** What the cases of Search by clauses arrange and read alike, on any store: sessions of one piece a message with a
   * vector of the case's choice, the filler that takes a whole candidate window, a request with the vectors of its
   * route's texts, and what every page of the route is. */
@@ -58,13 +68,8 @@ private[chronicle] trait ClauseSearchFixtures { self: munit.FunSuite =>
     ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,cursor,limit,true)
   /** The vectors that a request is given: for a request that is answered by clauses the vector of each distinct
     * clause's text, else that of each term's text; [[east]] unless `vectors` names another for the text. */
-  protected def asked(q: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: Map[String,List[Double]]): List[ArchiveVector] = {
-    val texts=ArchiveClauses.route(q,parsed) match {
-      case ClauseRoute.Clauses(clauses) => clauses.map(_.text).distinct
-      case ClauseRoute.Statements => if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands
-    }
-    texts.map(text => ArchiveVector(text,vectors.getOrElse(text,east)))
-  }
+  protected def asked(q: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: Map[String,List[Double]]): List[ArchiveVector] =
+    SearchTexts.of(q,parsed).map(text => ArchiveVector(text,vectors.getOrElse(text,east)))
   protected def searched(index: ArchiveIndex,q: ArchiveQuery,reader: String="a",vectors: Map[String,List[Double]]=Map.empty,budget: ReadBudget=ReadBudget.unrestricted): ArchiveSearchResult = {
     val parsed=ArchiveExpression.parse(q.expression)
     index.sourceSearch(reader,q,parsed,asked(q,parsed,vectors),budget)

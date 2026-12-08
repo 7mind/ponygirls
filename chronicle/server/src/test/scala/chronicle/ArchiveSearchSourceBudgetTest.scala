@@ -86,7 +86,7 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
   private def query(cursor: Option[String]): ArchiveQuery = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,cursor,ArchiveSearchPolicy.maximumPageSize,true)
   /** The search as the browser's operation asks it of the store, every operand's vector that of every piece. */
   private def search(s: PostgresStore,cursor: Option[String],budget: ReadBudget): ArchiveSearchResult =
-    s.archiveIndex.sourceSearch("a",query(cursor),parsed,parsed.textOperands.map(ArchiveVector(_,east)),budget)
+    s.archiveIndex.sourceSearch("a",query(cursor),parsed,SearchTexts.of(query(cursor),parsed).map(ArchiveVector(_,east)),budget)
   /** The code and the words of the refusal of the first page. */
   private def refusal(s: PostgresStore,budget: ReadBudget): (String,String) = { val error=intercept[DomainError](search(s,None,budget)); (error.code,error.detail) }
   /** A read that is to be answered: a refusal fails the case in the refusal's own words. */

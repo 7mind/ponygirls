@@ -147,7 +147,7 @@ abstract class ArchiveIndexSqlCases(form: SpaceForm) extends munit.FunSuite {
         val selected=q.copy(limit=ArchiveSearchPolicy.maximumPageSize,preferRelevance=relevance)
         val parsed=ArchiveExpression.parse(selected.expression)
         val vectors=parsed.textOperands.map(text => ArchiveVector(text,List(1.0,0.0,0.0)))
-        val cards=exactIndex.sourceSearch("a",selected,parsed,vectors,ReadBudget.unrestricted)
+        val cards=exactIndex.sourceSearch("a",selected,parsed,SearchTexts.of(selected,parsed).map(text => ArchiveVector(text,List(1.0,0.0,0.0))),ReadBudget.unrestricted)
         assertEquals(cards.page,browse(exactIndex,"a",selected),body)
         assertEquals(cards.page.total,ranked.total,body)
       }

@@ -65,7 +65,7 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
   private def query(expression: String,relevance: Boolean=false,limit: Int=100): ArchiveQuery = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,limit,relevance)
   private def vectors(parsed: ParsedArchiveExpression): List[ArchiveVector] = if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,west))
   private def browse(s: PostgresStore,q: ArchiveQuery): ArchiveResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.browse("a",q,parsed,vectors(parsed)) }
-  private def search(s: PostgresStore,q: ArchiveQuery,budget: ReadBudget=ReadBudget.unrestricted): ArchiveSearchResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.sourceSearch("a",q,parsed,vectors(parsed),budget) }
+  private def search(s: PostgresStore,q: ArchiveQuery,budget: ReadBudget=ReadBudget.unrestricted): ArchiveSearchResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,west)),budget) }
   private def rows(s: PostgresStore,expression: String): List[ArchiveRow] = browse(s,query(expression)).rows
   /** The corpus of a membership case: the filler, which the window of every term selects and nothing else. */
   private final class Corpus(val s: PostgresStore) {

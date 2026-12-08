@@ -34,7 +34,9 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
   private def query(expression: String,sort: ArchiveSort,direction: SortDirection,cursor: Option[String],limit: Int): ArchiveQuery = ArchiveQuery(expression,sort,direction,cursor,limit,false)
   private def vectors(parsed: ParsedArchiveExpression): List[ArchiveVector] = if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(text => ArchiveVector(text,if(text=="west") List(0.0,1.0,0.0) else east))
   private def browse(s: ContractStore,reader: String,q: ArchiveQuery): ArchiveResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.browse(reader,q,parsed,vectors(parsed)) }
-  private def cards(s: ContractStore,reader: String,q: ArchiveQuery,budget: ReadBudget=ReadBudget.unrestricted): ArchiveSearchResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.sourceSearch(reader,q,parsed,vectors(parsed),budget) }
+  /** The vectors a search is given: of the texts its route asks for ([[SearchTexts]]). */
+  private def searchVectors(q: ArchiveQuery,parsed: ParsedArchiveExpression): List[ArchiveVector] = SearchTexts.of(q,parsed).map(text => ArchiveVector(text,if(text=="west") List(0.0,1.0,0.0) else east))
+  private def cards(s: ContractStore,reader: String,q: ArchiveQuery,budget: ReadBudget=ReadBudget.unrestricted): ArchiveSearchResult = { val parsed=ArchiveExpression.parse(q.expression); s.archiveIndex.sourceSearch(reader,q,parsed,searchVectors(q,parsed),budget) }
   /** Every page of a query from its first, for reader a. */
   private def paged(s: ContractStore,q: ArchiveQuery): List[ArchiveRow] = {
     var cursor=Option.empty[String]; val values=List.newBuilder[ArchiveRow]; var more=true
@@ -923,7 +925,7 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     val id=publish(s,"a",source(List("a piece along the first axis","a piece along the second axis")),index => if(index==0) List(1.0,0.0,0.0) else List(0.0,1.0,0.0))
     def first(vector: List[Double]): String = {
       val q=card("mode:semantic needle"); val parsed=ArchiveExpression.parse(q.expression)
-      val found=s.archiveIndex.sourceSearch("a",q,parsed,parsed.textOperands.map(ArchiveVector(_,vector)),ReadBudget.unrestricted)
+      val found=s.archiveIndex.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,vector)),ReadBudget.unrestricted)
       assertEquals(found.page.rows.map(_.head.id),List(id),vector.toString)
       found.evidence.head.matches.head.span.messageId
     }

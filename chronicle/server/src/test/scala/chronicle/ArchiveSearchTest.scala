@@ -22,7 +22,7 @@ abstract class ArchiveSearchCases(form: SpaceForm) extends munit.FunSuite {
     def vectors(parsed: ParsedArchiveExpression): List[ArchiveVector] = if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(value => ArchiveVector(value,List(1.0,0.0,0.0)))
     def search(q: ArchiveQuery,reader: String): ArchiveSearchResult = {
       val parsed=ArchiveExpression.parse(q.expression)
-      index.sourceSearch(reader,q,parsed,vectors(parsed),ReadBudget.unrestricted)
+      index.sourceSearch(reader,q,parsed,SearchTexts.of(q,parsed).map(value => ArchiveVector(value,List(1.0,0.0,0.0))),ReadBudget.unrestricted)
     }
     def browse(q: ArchiveQuery,reader: String): ArchiveResult = {
       val parsed=ArchiveExpression.parse(q.expression)
