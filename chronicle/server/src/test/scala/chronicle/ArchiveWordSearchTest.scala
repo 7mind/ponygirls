@@ -75,6 +75,14 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
     s.archiveIndex.statement("a",query(expression),parsed,vectors(parsed),None,stored(s)).text
   }
   private def count(s: PostgresStore,sql: String,args: Sql.Param*): Int = s.db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)
+  /** Leaves no entry of the word index pending, as ArchiveOneTermCases.settled does and for its reason: what a
+    * fixture's last merge of the pending list left decides between the index and a sequential scan of the lists,
+    * and a merge by another session while the fixture is written (an autovacuum worker's) moves it. Measured on
+    * 2026-12-08 (PostgreSQL 18.7) with the 5,000 passages of the case of the word in every passage: written
+    * undisturbed, by one statement, they leave 222 pages pending and the index costs 1,050 against the sequential
+    * scan's 1,313; with one merge by a second session while the statement ran, 300, 459 and 508 pages were left
+    * and the planner took the sequential scan (index 1,378 at 300 pages). */
+  private def settled(s: PostgresStore): Unit = s.db.transaction { c => Sql.exec(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex); () }
   private def published(s: PostgresStore,owner: String,session: UUID): ContentView = { val view=s.postgres.session(owner,session).view; assert(view.generationId.nonEmpty); view }
   private val generic="force_generic_plan"
   private val automatic="auto"
@@ -308,6 +316,7 @@ final class ArchiveWordSearchTest extends munit.FunSuite {
       PostgresAdapter.settled(c,s.config)
       Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",generation,session)
     }
+    settled(s)
     assertEquals(count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ phraseto_tsquery('english','everyword')"),passages)
     val parsed=ArchiveExpression.parse("everyword")
     val page=s.archiveIndex.statement("a",query("everyword"),parsed,vectors(parsed),None,stored(s))
