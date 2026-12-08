@@ -3,11 +3,10 @@ package chronicle.storage.mongodb
 import chronicle.{ActivityClaimOrderView, ActivityEvaluation, ActivityOrder, ActivityPositionKind, ActivityQueueSql, ActivityRows, ArchiveProjection, Check, DomainError, IndexProfileCatalog,
   MemoryActivityQueue, QueueSnapshot}
 import chronicle.api.*
-import com.mongodb.client.model.Filters
 import java.time.{Clock, Instant}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
-import ponygirls.mongodb.{Doc, Query, ReadUnit}
+import ponygirls.mongodb.ReadUnit
 import scala.concurrent.duration.FiniteDuration
 
 /** `ActivityIndex` on the MongoDB storage. Activity keeps no document of its own: what it shows of a job is the job's
@@ -65,16 +64,16 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
     * sources, and the descriptions of the revisions that the jobs and the heads are of. */
   private final case class Found(viewer: QueueSnapshot.Owner, reports: List[(CollectorProgressUpdate, Instant)], heads: Map[UUID, StoredSource], jobs: Vector[StoredJob],
     revisions: Map[(UUID, Int), DescribedRevision])
-  /** `within`: the time bound of each of the read's own statements, which are the owner's collectors, its sources, its
-    * jobs and the revisions' descriptions (None: the store's bound of a statement). */
+  /** `within`: the time bound of each of the read's own statements, which are the owner's collectors
+    * ([[Collectors.of]]), its sources ([[Sources.owned]]), its jobs ([[JobDocs.owned]]) and the revisions'
+    * descriptions ([[Content.descriptions]]); None: the store's bound of a statement. */
   private def found(unit: ReadUnit, owner: String, registered: Boolean, within: Option[FiniteDuration]): Found = {
     val of = viewer(unit, owner, registered)
     val reports = Collectors.of(unit, owner, within)
-    val heads = Sources.collection.in(unit).all(ContentRows.bounded(Query(MongoActivity.live(owner)), within)).map(Sources.source).map(source => source.id -> source).toMap
+    val heads = Sources.owned(unit, owner, within).map(source => source.id -> source).toMap
     val jobs = JobDocs.read(unit, ContentRows.bounded(JobDocs.owned(Vector(owner)), within)).filter(job => heads.contains(job.source))
     val wanted = (jobs.map(job => job.source -> job.revision) ++ heads.valuesIterator.map(source => source.id -> source.head)).distinct
-    val revisions = wanted.grouped(MongoActivity.IdsAStatement).flatMap(keys => Revisions.collection.in(unit).all(
-      ContentRows.bounded(Query(Filters.in("_id", keys.map(Revisions.key(_, _))*)).projected(Revisions.describedFields), within)).map(Revisions.described)).map(revision => (revision.source, revision.revision) -> revision).toMap
+    val revisions = wanted.grouped(MongoActivity.IdsAStatement).flatMap(keys => Content.descriptions(unit, keys, within)).toMap
     Found(of, reports, heads, jobs, revisions)
   }
   /** `heads` and `jobs` of PostgreSQL's corpus with what its job page joins to them: the viewer's sources, each under
@@ -159,7 +158,4 @@ object MongoActivity {
     * (the design's measurement 02): the smaller statement costs a fifth more and stays far from every bound of a
     * request. */
   val IdsAStatement = 1000
-  /** The owner's sources that were not removed: a filter that the index of an owner's source keys answers by its
-    * first key. */
-  private def live(owner: String) = Filters.and(Filters.eq("owner", owner), Filters.eq("tombstone", Doc.flag(false)))
 }
