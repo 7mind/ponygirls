@@ -34,7 +34,7 @@ abstract class IndexedSearchSnapshotCases(form: SpaceForm) extends munit.FunSuit
         Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Connection]),new InvocationHandler {
           def invoke(proxy: AnyRef,method: Method,args: Array[AnyRef]): AnyRef = {
             val result=MutatingDriver.this.invoke(connection,method,args)
-            if(method.getName=="prepareStatement" && args(0).asInstanceOf[String].startsWith("WITH ann AS")) {
+            if(method.getName=="prepareStatement" && args(0).asInstanceOf[String].contains("ann AS MATERIALIZED(")) {
               val statement=result
               Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[PreparedStatement]),new InvocationHandler {
                 def invoke(proxy: AnyRef,method: Method,args: Array[AnyRef]): AnyRef = {
