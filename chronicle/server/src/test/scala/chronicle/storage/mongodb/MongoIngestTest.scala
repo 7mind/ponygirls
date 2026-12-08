@@ -5,8 +5,10 @@ import chronicle.api.*
 import io.circe.Json
 import java.nio.charset.StandardCharsets.{ISO_8859_1, UTF_8}
 import java.util.UUID
-import org.bson.BsonDocument
+import com.mongodb.client.MongoClients
+import org.bson.{BsonDocument, BsonInt32}
 import ponygirls.mongodb.{MongoStore, WriteUnit}
+import scala.jdk.CollectionConverters.*
 import scala.concurrent.duration.*
 
 /** A case's place around the units that the storage makes for the case's own calls (`UnitSeam`): their names, in
@@ -81,6 +83,38 @@ private[mongodb] trait MongoContentFixtures { self: munit.FunSuite =>
     * code: the state the storage classified it with, or the code of a class of the stores' common vocabulary. */
   protected def failure(body: => Any): (Option[StorageFailureClass], Option[String]) = raised(body) match { case error => (StorageFailure.classOf(error), StorageFailure.state(error).orElse(StorageFailure.code(error))) }
 
+  /** A statement on the storage's collections as the server's profiler kept it: its collection and its operation in
+    * the server's word for it, the bytes that the server answered it with, and the time bound that it travelled
+    * with, in milliseconds (of a later batch of an answer, its first statement's). */
+  protected final case class Sent(named: String, bytes: Long, bound: Option[Long])
+  /** The statements that the server ran on the storage's collections while `work` ran, in the order in which it took
+    * them: the database's profiler, read by a client of the case's own. */
+  protected def sent(fixture: MongoFixture)(work: => Unit): Vector[Sent] = {
+    val client = MongoClients.create(fixture.db.server.uri)
+    try {
+      val database = client.getDatabase(fixture.db.name)
+      def level(value: Int): Unit = { database.runCommand(new BsonDocument("profile", new BsonInt32(value))); () }
+      def bound(of: BsonDocument): Option[Long] = Option(of.get("maxTimeMS")).map(_.asNumber.longValue)
+      database.getCollection("system.profile").drop()
+      level(2)
+      try work finally level(0)
+      database.getCollection("system.profile", classOf[BsonDocument]).find().sort(new BsonDocument("$natural", new BsonInt32(1))).asScala.toVector.flatMap { kept =>
+        val collection = kept.getString("ns").getValue.stripPrefix(fixture.db.name + ".")
+        val command = kept.getDocument("command", new BsonDocument())
+        val operation = kept.getString("op").getValue match { case "command" => command.getFirstKey; case other => other }
+        Option.when(collection.startsWith("ch_"))(Sent(s"$collection $operation", Option(kept.get("responseLength")).fold(0L)(_.asNumber.longValue),
+          bound(command).orElse(Option(kept.get("originatingCommand")).flatMap(first => bound(first.asDocument)))))
+      }
+    } finally client.close()
+  }
+  /** `work` on a thread of its own, awaited: what a case does beside a unit that its own thread holds open. */
+  protected def elsewhere(work: => Unit): Unit = {
+    var failed = Option.empty[Throwable]
+    val thread = new Thread(() => try work catch { case error: Throwable => failed = Some(error) })
+    thread.start(); thread.join()
+    failed.foreach(error => throw error)
+  }
+
   protected val contentCollections: Vector[Collection] = Vector(Heads.collection, Pieces.collection, RawStrides.collection)
   protected def keys(fixture: MongoFixture, collection: Collection): Vector[String] = fixture.db.rows(collection.name).map(_.getString("_id").getValue)
   /** The documents of content as the server holds them now, each under its collection's name and its key. */
@@ -139,7 +173,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     // The content: a head for each message, a piece for each text that is not empty, the raw file as one stride.
     val epoch = ContentEpoch(id, 1)
     assertEquals(fixture.db.rows("ch_messages").map(Heads.head), request.messages.zipWithIndex.map { (message, position) =>
-      StoredHead(position, message.id, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))),
+      StoredHead(position, message.id, message.role, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))),
         message.text.getBytes(UTF_8).length.toLong, 65536, ReadBudget.bytes(Json.fromString(message.id)).toInt, ReadBudget.bytes(Json.fromString(message.role)).toInt)
     }.toVector)
     assertEquals(keys(fixture, Heads.collection), (0 to 2).map(position => Heads.key(epoch, position)).toVector)
@@ -192,8 +226,9 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     val log = new StatementLog(fixture)
     val statements = try log.during(assertEquals(storage.ingest("a", again(second, 2)).revision, 3)) finally log.close()
     val decision = Vector("ch_users query", "ch_sources query", "ch_receipts query", "ch_targets query")
-    assertEquals(statements.map(_.named), (decision :+ "ch_revisions query") ++ decision ++ Vector("ch_ingests query", "ch_jobs query", "ch_revisions insert", "ch_sources update", "ch_jobs update", "ch_jobs insert",
-      "ch_receipts insert", "ponygirls_store findAndModify"), "the head's document is read once, without its envelope, and the one unit that writes ends the head's job and queues the next")
+    assertEquals(statements.map(_.named), (decision :+ "ch_revisions query") ++ decision ++ Vector("ch_ingests query", "ch_jobs query", "ch_windows query", "ch_revisions insert", "ch_sources update", "ch_jobs update",
+      "ch_jobs insert", "ch_receipts insert", "ponygirls_store findAndModify"),
+      "the head's document is read once, without its envelope, and the one unit that writes reads the head's job and what it keeps for its windows, ends it and queues the next")
     assert(!statements.exists(_.scanned), statements.mkString("\n"))
     val r3 = revisionOf(storage, id, 3)
     assertEquals((r3.base, r3.messages, r3.files, r3.chain, held), (1, 4, r2.files, r2.chain, two))
@@ -324,6 +359,34 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     assertEquals(fixture.db.rows("ch_jobs").find(_.getString("_id").getValue == first.jobId.toString), untouched, "a finished job is not written again")
     assertEquals(fixture.db.rows("ch_jobs").map(JobDocs.job).map(job => (job.revision, job.state)).sortBy(_._1), Vector((1, JobState.Failed), (2, JobState.Failed), (3, JobState.Failed), (4, JobState.Queued)))
     assertEquals(sourceOf(storage, id).head, 4)
+  }}
+
+  test("a head switch reads its source's unfinished jobs and none of the finished ones: of a source with a thousand finished jobs of older revisions and one unfinished, the unit that names the next revision examines the keys of the queue's index that hold the one, and fetches the one document") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val request = revision(identity(), 0, List("u1" -> "first question"))
+    val first = storage.ingest("a", request)
+    val id = first.sessionId
+    // A history of a thousand revisions, each with its job, ended: the head is revision 1001, whose job is Queued.
+    val (one, queued) = (revisionOf(storage, id, 1), jobOf(storage, first.jobId))
+    storage.writing { unit =>
+      (1 to 1000).foreach(number => JobDocs.put(unit, queued.copy(id = if (number == 1) queued.id else UUID.randomUUID(), revision = number).superseded))
+      JobDocs.put(unit, queued.copy(id = UUID.randomUUID(), revision = 1001))
+      Revisions.insert(unit, one.copy(revision = 1001))
+      Sources.advance(unit, id, 1001)
+    }
+    // Other owners' and other sources' unfinished jobs, of the same profile.
+    (0 until 20).foreach(index => storage.ingest(if (index % 2 == 0) "a" else "b", revision(identity(), 0, List("o" -> "another session"))))
+    val log = new StatementLog(fixture)
+    var next = Option.empty[IngestReceipt]
+    val statements = try log.during { next = Some(storage.ingest("a", again(request, 1001))) } finally log.close()
+    val jobs = statements.filter(statement => statement.collection == "ch_jobs" && statement.operation == "query")
+    assertEquals(jobs.map(statement => (statement.plan, statement.answered, statement.documents)), Vector((Some("IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"), 1L, 1L)), jobs.mkString("; "))
+    assert(jobs.forall(_.keys <= 4), s"the keys of the unfinished jobs of the profile that lie before and at the source's: ${jobs.mkString("; ")}")
+    // The head's job ended superseded and the next revision's is queued: what the switch did before, by the other reading.
+    val of = fixture.db.rows("ch_jobs").map(JobDocs.job).filter(_.source == id)
+    assertEquals(of.groupMapReduce(_.state)(_ => 1)(_ + _), Map(JobState.Failed -> 1001, JobState.Queued -> 1))
+    assertEquals((next.map(_.revision), of.filter(_.unfinished).map(job => (job.id, job.revision)), of.filter(_.revision == 1001).map(job => (job.state, job.error))),
+      (Some(1002), Vector((next.get.jobId, 1002)), Vector((JobState.Failed, Some(Jobs.supersededRevision)))))
   }}
 
   test("the unit that may write decides again at its own state, in one process: a request that another ingest stored meanwhile answers that ingest's receipt, and the revision is there once; a source that another request advanced is a conflict that names the new head; a source's first revision by two requests is one source, the other's; an owner disabled meanwhile is unauthorized, and nothing is written") { MongoFixture { fixture =>
@@ -591,6 +654,29 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     val fourth = again(replacing, 3)
     assertEquals(storage.ingest("a", fourth).revision, 4)
     assertEquals((head(storage, id), revisionOf(storage, id, 4).base, content(fixture).keySet), (fourth, 4, cut(id, small, List(first, next, third, fourth))))
+  }}
+
+  test("a take-over asks nothing of the epoch of a head that no revision may extend: of a source whose head holds several raw files, the unit that deletes what no revision holds sends the statements of the three ranges of the epoch that the next revision begins, whatever the number of the head's files") { MongoFixture { fixture =>
+    val seam = new CaseSeam
+    val storage = started(fixture, small, seam)
+    val of = identity()
+    // A head of three raw files: no revision extends it, so every later revision begins an epoch.
+    val files = (0 until 3).toList.map(index => file(s"part-$index.jsonl", List(header, line(s"r$index", "a record"))))
+    val first = revision(of, 0, numbered(1)).copy(files = files, digest = Wire.hash(files.map(_.content).mkString))
+    val id = storage.ingest("a", first).sessionId
+    assert(!storage.reading(Content.layout(_, id, 1)).getOrElse(fail("the head's layout")).extendable)
+    // An attempt of the next revision that ends after its first unit: its content stays, in the epoch that it began.
+    seam.outside { case (Ingest.ContentUnit, 0) => throw new Abandoned }
+    intercept[Abandoned](storage.ingest("a", revision(of, 1, numbered(40))))
+    seam.reset()
+    val left = content(fixture).keySet -- cut(id, small, List(first))
+    assert(owner(storage, first).nonEmpty && left.nonEmpty && left.forall((_, key) => key.startsWith(ContentEpoch(id, 2).key())), left.toString)
+    val next = revision(of, 1, numbered(2))
+    var receipt = Option.empty[IngestReceipt]
+    val statements = sent(fixture) { receipt = Some(storage.ingest("a", next)) }.map(_.named)
+    val asked = statements.filter(name => contentCollections.exists(collection => name.startsWith(collection.name + " ")) && !name.endsWith(" insert"))
+    assertEquals(asked, Vector("ch_messages query", "ch_messages remove", "ch_message_pieces query", "ch_message_pieces remove", "ch_raw query", "ch_raw remove"), statements.mkString(", "))
+    assertEquals((receipt.map(_.revision), content(fixture).keySet, fixture.db.rows("ch_ingests")), (Some(2), cut(id, small, List(first, next)), Vector.empty))
   }}
 
   test("an abandoned attempt of a source that does not exist yet leaves its content under the id that the ownership document stores; no reader finds a source; the next ingest of that source key takes that id for the source, deletes what was left and stores its own revision; a request that was cut under another id is refused for the other writer and made again under that id") { MongoFixture { fixture =>

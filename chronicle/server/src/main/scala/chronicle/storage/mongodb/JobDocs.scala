@@ -50,8 +50,8 @@ private[mongodb] final case class StoredJob(id: UUID, source: UUID, owner: Strin
 
 /** The jobs of the store, a document each under the job's id (`ch_jobs`), and the one object that writes them: the
   * ingest's head switch, the claims, the operations of a claimed job, the records of a failure, a publication's
-  * switch and the start all change a job through [[put]], [[queued]], [[superseded]] and [[reseed]], and through
-  * nothing else, so that a job's order keys and its costs always say what the job says.
+  * switch and the start all change a job through [[put]], [[putLeased]], [[queued]], [[superseded]] and [[reseed]],
+  * and through nothing else, so that a job's order keys and its costs always say what the job says.
   *
   * '''The document.''' Every field is always there (None is BSON's null); a time is microseconds since the epoch.
   *
@@ -145,6 +145,10 @@ private[mongodb] object JobDocs {
       "state" -> Json.fromString(shown.state.toString), "attempts" -> Json.fromInt(shown.attempts), "error" -> text(shown.error), "failure_stage" -> text(shown.failureStage.map(_.toString)),
       "completed_windows" -> Json.fromInt(shown.completedWindows), "total_windows" -> shown.totalWindows.fold(Json.Null)(Json.fromInt)))
   }
+  /** The order keys of a job: whether it is sized (`ClaimRule.sized`), and the time since which it waits, the largest
+    * number for a job without one. */
+  private def sized(job: StoredJob): Boolean = ClaimRule.sized(job.ruled)
+  private def since(job: StoredJob): Long = job.waitingSince.fold(Long.MaxValue)(Doc.micros)
   private def document(job: StoredJob): BsonDocument = {
     require(job.error.forall(_.length <= ErrorChars), s"a job's error code has at most $ErrorChars characters")
     Doc(Id -> Doc.text(job.id.toString), Source -> Doc.text(job.source.toString), Owned -> Doc.text(job.owner), Profile -> Doc.text(job.profile), Run -> Doc.text(job.run.toString),
@@ -152,10 +156,13 @@ private[mongodb] object JobDocs {
       Fence -> Doc.long(job.fence), IndexingEpoch -> Doc.long(job.indexingEpoch), TargetEpoch -> Doc.long(job.targetEpoch), RetryEpoch -> Doc.long(job.retryEpoch),
       Until -> Doc.optional(job.until)(Doc.instant), Error -> Doc.optional(job.error)(Doc.text), Stage -> Doc.optional(job.failureStage)(stage => Doc.text(stage.toString)),
       Total -> Doc.optional(job.total)(Doc.int), WaitingSince -> Doc.optional(job.waitingSince)(Doc.instant), Bulk -> Doc.optional(job.bulk)(Doc.flag),
-      Sized -> Doc.flag(ClaimRule.sized(job.ruled)), Since -> Doc.long(job.waitingSince.fold(Long.MaxValue)(Doc.micros)),
+      Sized -> Doc.flag(sized(job)), Since -> Doc.long(since(job)),
       Cost -> Doc.long(cost(job)), ParkedCost -> Doc.long(cost(job.parked)))
   }
-  /** The job of a document of the collection. A document that [[put]] did not write so is `stored-row`. */
+  /** The job of a document of the collection. A document that [[put]] did not write so is `stored-row`: one without a
+    * field or with a field of another type, and one whose order keys are not those of its job, which the queue's
+    * indexes would show a claim as another job than the document holds (the costs are held to their type: a status
+    * page charges what the document says). */
   def job(document: BsonDocument): StoredJob = {
     val stored = Stored(collection.name, document)
     def broken(field: String): Nothing = throw MongoFailure.stored(collection.name, field)
@@ -169,14 +176,36 @@ private[mongodb] object JobDocs {
       case _ => broken(Bulk)
     }
     val stage = stored.textOption(Stage).map(text => IndexingStage.values.find(_.toString == text).getOrElse(broken(Stage)))
-    StoredJob(id(Id), id(Source), stored.text(Owned), stored.int(Revision), stored.text(Profile), JobState.parse(stored.text(State)).getOrElse(broken(State)), stored.long(Fence), id(Run),
+    val job = StoredJob(id(Id), id(Source), stored.text(Owned), stored.int(Revision), stored.text(Profile), JobState.parse(stored.text(State)).getOrElse(broken(State)), stored.long(Fence), id(Run),
       stored.int(Attempts), stored.instantOption(Until), stored.textOption(Error), stage, stored.int(Completed), stored.intOption(Total), stored.long(IndexingEpoch), stored.long(TargetEpoch),
       stored.instantOption(WaitingSince), bulk, stored.int(Consecutive), stored.long(RetryEpoch))
+    if (stored.flag(Sized) != sized(job)) broken(Sized)
+    if (stored.long(Since) != since(job)) broken(Since)
+    stored.long(Cost)
+    stored.long(ParkedCost)
+    job
   }
 
   /** Writes `job` whole in the place of the document of its id, with its order keys and its costs derived from it:
     * how every unit changes a job that it read. One document and [[Collection.entries]] index entries of its unit. */
   def put(unit: WriteUnit, job: StoredJob): Unit = collection.in(unit).put(document(job))
+  /** Writes `job`, as [[put]] writes it, in the place of the document that its unit read as `leased`, only while
+    * that document stands Running under the fence and the run it was read with and its lease has not ended by the
+    * server's clock at this statement; whether it was written. That clock is the server's `$$NOW`, which moves on
+    * while a unit runs, where the unit's own reading of it stays ([[judged]]); a lease is judged by it as `judged`
+    * judges one by the reading: a lease whose end the clock has reached has ended. So a failure's record is written
+    * (`SessionArchive`, ''Failure records''): only while the claim's job is Running under the claim's fence and run
+    * with its lease not ended at the write itself. A statement that changed nothing is still a write that its unit
+    * sent: the unit ends as one that wrote. One document and [[Collection.entries]] index entries of its unit at
+    * the most. */
+  def putLeased(unit: WriteUnit, leased: StoredJob, job: StoredJob): Boolean = {
+    require(leased.id == job.id, "a job is written in the place of its own document")
+    val fields = document(job)
+    fields.remove(Id)
+    val unended = Doc("$gt" -> Doc.array(List(Doc.text("$" + Until), Doc("$multiply" -> Doc.array(List(Doc("$toLong" -> Doc.text("$$NOW")), Doc.long(1000L)))))))
+    collection.in(unit).update(Filters.and(Filters.eq(Id, leased.id.toString), Filters.eq(State, state(JobState.Running)), Filters.eq(Fence, Doc.long(leased.fence)),
+      Filters.eq(Run, leased.run.toString), Filters.expr(unended)), Doc("$set" -> fields))
+  }
   /** A job that a head switch queues, inserted. Its unit has read that its source's revision has no job of the
     * profile ([[unfinished]] and the head it switches from): a second one would fail the unit at the unique index. */
   def queued(unit: WriteUnit, job: StoredJob): Unit = {
@@ -185,18 +214,20 @@ private[mongodb] object JobDocs {
   }
   /** What ending `jobs` superseded writes, decided of the unit's state before the unit's first write: each job
     * Failed `superseded-revision` under a new fence, without a lease, a hold or the stage of a last failure
-    * ([[StoredJob.superseded]]), and what the store keeps for its windows removed ([[CheckpointPorts.superseding]]).
-    * A document and [[Collection.entries]] index entries for each job, and what the removal counts. A unit that can
-    * end many jobs admits these with everything else it writes ([[UnitBounds.admit]]) and then runs them. */
-  def superseding(unit: ReadUnit, jobs: Seq[StoredJob]): JobWrites = if (jobs.isEmpty) JobWrites.none else
-    JobWrites(jobs.size.toLong, jobs.size.toLong * collection.entries, writing => jobs.foreach(job => put(writing, job.superseded))).and(CheckpointPorts.superseding(unit, jobs.map(_.id)))
+    * ([[StoredJob.superseded]]), and what the store keeps for its windows removed, within `bounds`
+    * ([[CheckpointPorts.superseding]], [[CheckpointLimits.superseded]]). A document and [[Collection.entries]] index
+    * entries for each job, and what the removal counts. A unit that can end many jobs admits these with everything
+    * else it writes ([[UnitBounds.admit]]) and then runs them. */
+  def superseding(unit: ReadUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): JobWrites = if (jobs.isEmpty) JobWrites.none else
+    JobWrites(jobs.size.toLong, jobs.size.toLong * collection.entries, writing => jobs.foreach(job => put(writing, job.superseded))).and(CheckpointPorts.superseding(unit, jobs.map(_.id), bounds))
   /** Ends `jobs` superseded ([[superseding]]) in a unit that is bounded otherwise: the few unfinished jobs of one
     * source, or the job of one claim. */
-  def superseded(unit: WriteUnit, jobs: Seq[StoredJob]): Unit = superseding(unit, jobs).write(unit)
+  def superseded(unit: WriteUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): Unit = superseding(unit, jobs, bounds).write(unit)
   /** `reseedClaimOrder`'s writes: every unfinished job waits from `at` and is filed as bulk work when it was retried
     * (its ledger's budget epoch is above 0: [[QueueStart.bulkWork]], as a filter), else as fresh work. Two uniform
     * updates, which change nothing else of a job; returns how many jobs were written and how many of them were
-    * filed bulk. Its unit has counted the unfinished jobs and admitted them ([[Unfinished]], [[count]]). */
+    * filed bulk. Its unit has counted the unfinished jobs, admitted them and read each ([[Unfinished]], [[count]],
+    * [[QueueStart.reseed]]): the updates select by a job's fields, and would pass over a job without them. */
   def reseed(unit: WriteUnit, at: Instant): (Long, Long) = {
     def filed(bulk: Boolean): Long = collection.in(unit).updateAll(
       Filters.and(Unfinished.filter, if (bulk) Filters.gt(RetryEpoch, Doc.long(0L)) else Filters.lte(RetryEpoch, Doc.long(0L))),
@@ -227,9 +258,15 @@ private[mongodb] object JobDocs {
   val Unfinished: Query = Query(unfinishedStates).hinted(QueueToday.keys)
   /** The jobs of the sources of `owners`, of every state, in the order of their ids: through [[Owner]]. */
   def owned(owners: Seq[String]): Query = Query(Filters.in(Owned, owners*)).sorted(ascending(Id)).hinted(Owner.keys)
-  /** The unfinished jobs of a source, of every revision and profile: through [[Key]]. A source has few. */
-  def unfinished(unit: ReadUnit, source: UUID): Vector[StoredJob] =
-    read(unit, Query(Filters.and(Filters.eq(Source, source.toString), unfinishedStates)).hinted(Key.keys))
+  /** The unfinished jobs of the source `source`, whose owner is `owner`, of every revision and profile: through
+    * [[QueueToday]], the index that leads with a job's state, by the two unfinished states, the owner and the
+    * source. So the read examines none of the source's finished jobs, however long the source's history is. A job
+    * states its source's owner, and a source's owner does not change. No profile is named, so that a job of a
+    * profile that is no longer registered is answered too: the server passes from the keys of one profile to those
+    * of the next, and examines a few keys for each state and profile that an unfinished job of the store has. A
+    * source has few unfinished jobs. */
+  def unfinished(unit: ReadUnit, source: UUID, owner: String): Vector[StoredJob] =
+    read(unit, Query(Filters.and(unfinishedStates, Filters.eq(Owned, owner), Filters.eq(Source, source.toString))).hinted(QueueToday.keys))
 
   /** The Running jobs of `profile` of the sources of `owners`, whole, at most `limit`: through [[QueueToday]]. */
   def running(unit: ReadUnit, profile: String, owners: Seq[String], limit: Int): Vector[StoredJob] =

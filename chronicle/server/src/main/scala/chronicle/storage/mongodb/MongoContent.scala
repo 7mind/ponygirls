@@ -5,6 +5,8 @@ import chronicle.{ArchiveProjection, Check, ClaimedMessages, DomainError, Indexi
 import chronicle.api.{IngestRequest, Message}
 import com.mongodb.client.model.Filters
 import io.circe.Json
+import java.nio.ByteBuffer
+import java.nio.charset.{CharacterCodingException, CodingErrorAction}
 import java.nio.charset.StandardCharsets.{ISO_8859_1, UTF_8}
 import java.security.MessageDigest
 import java.time.Instant
@@ -98,7 +100,7 @@ private[mongodb] object Cut {
   def message(position: Int, message: Message, limits: ContentLimits): (StoredHead, Vector[StoredPiece]) = {
     val bytes = message.text.getBytes(UTF_8)
     val idCost = Math.toIntExact(ReadBudget.bytes(Json.fromString(message.id)))
-    val head = StoredHead(position, message.id, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))),
+    val head = StoredHead(position, message.id, message.role, Wire.encode(Message.codecJson, message.copy(text = "")).noSpaces, ReadBudget.bytes(Json.obj("value" -> Wire.encode(Message.codecJson, message))),
       bytes.length.toLong, limits.pieceBytes, idCost, Math.toIntExact(ReadBudget.bytes(Json.fromString(message.role))))
     val octets = (0L until bytes.length.toLong by limits.pieceBytes.toLong).map(from => new String(bytes, from.toInt, math.min(limits.pieceBytes.toLong, bytes.length - from).toInt, ISO_8859_1)).toVector
     val fold = TextFold.fold(message.text).getBytes(UTF_8)
@@ -141,7 +143,7 @@ private[mongodb] object Cut {
     if (row > MongoStore.DocumentBytes) tooLarge(RevisionRow, "the revision's document, which holds the request without its messages and files,", row)
     delta.iterator.zipWithIndex.foreach { (message, index) =>
       // Only a message whose texts beside its text could fill a document is cut to be measured.
-      if (CharacterBytes * (2L * message.id.length + message.role.length + message.parentId.fold(0)(_.length) + message.timestamp.fold(0)(_.length)) + HeadFrame > MongoStore.DocumentBytes) {
+      if (CharacterBytes * (2L * (message.id.length + message.role.length) + message.parentId.fold(0)(_.length) + message.timestamp.fold(0)(_.length)) + HeadFrame > MongoStore.DocumentBytes) {
         val bytes = ContentRows.size(Heads.document(epoch, this.message(position + index, message.copy(text = ""), limits)._1))
         if (bytes > MongoStore.DocumentBytes) tooLarge(MessageRow, s"the document of message ${position + index} without its text", bytes)
       }
@@ -181,8 +183,10 @@ private[mongodb] object Content {
     Revisions.collection.in(unit).first(ContentRows.bounded(Query.id(Revisions.key(source, revision)).projected(Revisions.extentFields), within)).map(Revisions.extent)
   def extent(unit: ReadUnit, source: UUID, revision: Int): Option[RevisionExtent] = extent(unit, source, revision, None)
   /** The extents of the revisions `revisions` of `source`, each that the source has: one statement, by their keys. */
-  def extents(unit: ReadUnit, source: UUID, revisions: Iterable[Int]): Map[Int, RevisionExtent] = if (revisions.isEmpty) Map.empty else
-    Revisions.collection.in(unit).all(Query(Filters.in("_id", keys(revisions.map(source -> _)))).projected(Revisions.extentFields)).map(Revisions.extent).map(found => found.revision -> found).toMap
+  def extents(unit: ReadUnit, source: UUID, revisions: Iterable[Int], within: Option[FiniteDuration]): Map[Int, RevisionExtent] = if (revisions.isEmpty) Map.empty else
+    Revisions.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", keys(revisions.map(source -> _)))).projected(Revisions.extentFields), within)).map(Revisions.extent)
+      .map(found => found.revision -> found).toMap
+  def extents(unit: ReadUnit, source: UUID, revisions: Iterable[Int]): Map[Int, RevisionExtent] = extents(unit, source, revisions, None)
   /** The revision `revision` of `source`, its whole document, which holds the envelope; None for a revision the
     * source does not have. */
   def revision(unit: ReadUnit, source: UUID, revision: Int, within: Option[FiniteDuration]): Option[StoredRevision] =
@@ -190,14 +194,19 @@ private[mongodb] object Content {
   def revision(unit: ReadUnit, source: UUID, revision: Int): Option[StoredRevision] = this.revision(unit, source, revision, None)
   /** The revisions `keys`, each a source and a revision of it, whole: each that the store has. One statement, by
     * their keys; a caller bounds how many it names, since each answers its envelope. */
-  def revisions(unit: ReadUnit, keys: Iterable[(UUID, Int)]): Map[(UUID, Int), StoredRevision] = if (keys.isEmpty) Map.empty else
-    Revisions.collection.in(unit).all(Query(Filters.in("_id", this.keys(keys)))).map(Revisions.revision).map(found => (found.source, found.revision) -> found).toMap
+  def revisions(unit: ReadUnit, keys: Iterable[(UUID, Int)], within: Option[FiniteDuration]): Map[(UUID, Int), StoredRevision] = if (keys.isEmpty) Map.empty else
+    Revisions.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", this.keys(keys))), within)).map(Revisions.revision).map(found => (found.source, found.revision) -> found).toMap
+  def revisions(unit: ReadUnit, keys: Iterable[(UUID, Int)]): Map[(UUID, Int), StoredRevision] = revisions(unit, keys, None)
   /** The descriptions of the revisions `keys`, each that the store has: their envelopes and latest times and nothing
     * else of their documents. One statement, by their keys. */
   def descriptions(unit: ReadUnit, keys: Iterable[(UUID, Int)], within: Option[FiniteDuration]): Map[(UUID, Int), DescribedRevision] = if (keys.isEmpty) Map.empty else
     Revisions.collection.in(unit).all(ContentRows.bounded(Query(Filters.in("_id", this.keys(keys))).projected(Revisions.describedFields), within)).map(Revisions.described)
       .map(found => (found.source, found.revision) -> found).toMap
   def descriptions(unit: ReadUnit, keys: Iterable[(UUID, Int)]): Map[(UUID, Int), DescribedRevision] = descriptions(unit, keys, None)
+  /** The description of the revision `revision` of `source`: its envelope and its latest time, by its key; None for
+    * a revision the source does not have. */
+  def description(unit: ReadUnit, source: UUID, revision: Int, within: Option[FiniteDuration]): Option[DescribedRevision] =
+    Revisions.collection.in(unit).first(ContentRows.bounded(Query.id(Revisions.key(source, revision)).projected(Revisions.describedFields), within)).map(Revisions.described)
   /** What the stored members of the description of the revision `revision` of `source` cost a read
     * ([[Revisions.described]]), by a statement that answers nothing else of the revision; None for a revision the
     * source does not have. */
@@ -228,7 +237,8 @@ private[mongodb] object Content {
   /** The stored messages `messages`, consecutive positions that [[sizes]] gave, in their order: of each its head's
     * rest and the bytes of its text from its pieces. Two statements, each over a range of keys; the pieces answer
     * their octets and not their folds. `projection` when the store does not hold exactly these heads, or the pieces
-    * of a message do not hold exactly the bytes that its head states. */
+    * of a message do not hold exactly the bytes that its head states; `stored-row` when those bytes are no UTF-8
+    * ([[decoded]]). */
   def values(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], within: Option[FiniteDuration]): Vector[Message] = if (messages.isEmpty) Vector.empty else {
     val (from, until) = (messages.head.position, messages.last.position + 1)
     require(messages.map(_.position) == (from until until).toVector && until <= extent.messages, "the messages of one fetch are consecutive positions of the revision")
@@ -249,14 +259,21 @@ private[mongodb] object Content {
     }
     messages.lazyZip(rests).lazyZip(texts).map { (message, rest, text) =>
       if (text.size.toLong != message.size) missing
-      stored(rest._2).copy(text = new String(text.toByteArray, UTF_8))
+      stored(rest._2).copy(text = decoded(text.toByteArray))
     }
   }
+  /** The text whose UTF-8 form the stored octets `bytes` are: a whole text, or the part of one between two points at
+    * which it may be cut. Octets that are no UTF-8, which no writer of this storage stores, are the store's
+    * `stored-row`: a read answers no replacement character for them. */
+  def decoded(bytes: Array[Byte]): String =
+    try UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(bytes)).toString
+    catch { case _: CharacterCodingException => ContentRows.broken(Pieces.collection, "octets") }
   /** The largest code point of a stored octet. */
   private val Octet = '\u00ff'
-  /** The bytes that the field `octets` of a piece's document holds. */
-  def octets(piece: Stored): Array[Byte] = {
-    val held = piece.text("octets")
+  /** The bytes that the field `field` of a piece's document holds as octets: the field `octets`, or a part of it
+    * that a statement answered under another name. */
+  def octets(piece: Stored, field: String = "octets"): Array[Byte] = {
+    val held = piece.text(field)
     if (held.exists(_ > Octet)) ContentRows.broken(Pieces.collection, "octets")
     held.getBytes(ISO_8859_1)
   }
@@ -302,7 +319,8 @@ private[mongodb] final case class SizedMessage(position: Int, cost: Long, size: 
   * `StoredMessages.sizeBatch` positions, which fetches no value, then the values of consecutive messages up to
   * `StoredMessages.runBytes` together; a message above `SnapshotAdmission.largeBodyBytes` alone, inside the fetch's
   * large-decode admission, with no unit open while it waits; a message whose decode would exceed the fetch's budget
-  * refused (`index-budget-exceeded`) before a value of its batch is fetched. The size of a message is what PostgreSQL
+  * refused (`index-budget-exceeded`) before a value of its batch is fetched, by every read of its reader: a reader
+  * keeps the numbers of a batch only once it has judged them. The size of a message is what PostgreSQL
   * measures of it (the bytes of its value as `jsonb` writes it), which is its stored cost less the eleven bytes of
   * the row around it.
   *
@@ -336,12 +354,14 @@ private[mongodb] final class ClaimedContent(storage: StorageUnits, extent: Revis
       at(from) match {
         case Some(message) => if (large(message)) admitted(message) else storage.reading(unit => run(unit, message))
         case None => storage.reading { unit =>
-          sized = current(Content.sizes(unit, extent, from, math.min(count.toLong, from.toLong + StoredMessages.sizeBatch).toInt, None))
-          sized.foreach { message =>
+          val batch = current(Content.sizes(unit, extent, from, math.min(count.toLong, from.toLong + StoredMessages.sizeBatch).toInt, None))
+          batch.foreach { message =>
             Check(BigInt(bytes(message)) * IndexingBudget.messageDecodeFactor <= BigInt(fetch.budgetBytes), IndexingBudget.exceededCode,
               s"message ${message.position} of ${bytes(message)} stored bytes would take ${BigInt(bytes(message)) * IndexingBudget.messageDecodeFactor} bytes to decode, above the budget of ${fetch.budgetBytes}")
           }
-          Option.unless(large(sized.head))(run(unit, sized.head))
+          // The numbers of a batch are kept for the reads that follow only once every message of it is within the budget.
+          sized = batch
+          Option.unless(large(batch.head))(run(unit, batch.head))
         }.getOrElse(admitted(sized.head))
       }
     }

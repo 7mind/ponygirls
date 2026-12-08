@@ -40,12 +40,15 @@ private[mongodb] final case class Standing(claim: Claim, job: Option[StoredJob],
   * operation of a claim asks here and nowhere else, so each is decided on the same four documents of one state: the
   * job, its source, the owner's user and the owner's target, each read by its id.
   *
-  * '''The lease is judged once''', at the unit's judging instant. A unit is one transaction that decides at one
-  * instant: no other unit takes effect between its reads and its writes (in a process the units that write run one
-  * at a time; between processes the later of two is refused, `conflict-with-writer`, and nothing of it exists), and
-  * a unit that outlasts the store's bound of a unit fails and leaves nothing. So "a lease that ends while the record
-  * is made leaves the job as it was" holds as: what a unit writes on the strength of a lease is decided at its
-  * judging instant, and whatever a later claim does is decided after it and against it. */
+  * '''The lease''' is judged at the unit's judging instant, once for all that the unit decides. No other unit takes
+  * effect between a unit's reads and its writes (in a process the units that write run one at a time; between
+  * processes the later of two is refused, `conflict-with-writer`, and nothing of it exists), so the job that a
+  * unit writes is the job it read: Running under the claim's fence and run. A lease, though, ends by the clock and
+  * needs no writer. A unit that writes the job on the strength of the claim's lease (a renewal, a progress report,
+  * a deferral, a failure's record) therefore judges the lease a second time, in the statement that writes the job
+  * and by the server's clock at that statement ([[JobDocs.putLeased]]): "a lease that ends while the record is made
+  * leaves the job as it was" (`SessionArchive`, ''Failure records''), and a renewal that lost its claim so answers
+  * false, as on the other stores. */
 private[mongodb] object Authority {
   def stale: Nothing = throw DomainError("stale-claim", "indexing claim is no longer current")
   /** The claim's standing in the unit's state: four reads by id. `indexing`: the owner's indexing; `executed`: the
@@ -63,18 +66,30 @@ private[mongodb] trait ClaimUnits extends StorageUnits {
     * this deployment executes. */
   private[mongodb] def standing(unit: ReadUnit, claim: Claim): Standing = Authority.read(unit, claim, ownersIndexing, executable.knownProfiles)
   /** The job of a claim that may write the ledger or accepted work: the claim is current and, with `prefix` (the
-    * window has committed kept parts), its revision is its source's head; `stale-claim` otherwise. A claim that this
-    * storage did not hand out is `internal`. */
+    * window has committed kept parts), its revision is its source's head; `stale-claim` otherwise. A claim whose
+    * attempt this storage did not hand out is `internal`, whatever else it says ([[MongoAttempt.of]]), and so is one
+    * whose attempt was handed out in another budget epoch than the job's. */
   private[mongodb] def authorized(standing: Standing, prefix: Boolean): StoredJob = {
+    val attempt = MongoAttempt.of(standing.claim)
     val job = standing.current.filter((_, head) => !prefix || head == standing.claim.revision).map(_._1).getOrElse(Authority.stale)
-    Check(job.retryEpoch == MongoAttempt.epoch(standing.claim), "internal", "the claim's attempt was not handed out by this archive")
+    Check(job.retryEpoch == attempt.retryEpoch, "internal", "the claim's attempt was not handed out by this archive")
     job
   }
   /** Ends `jobs` superseded as everything that the unit writes ([[JobDocs.superseding]]): counted and admitted under
     * the bounds of a unit before the first write. */
   private[mongodb] def supersede(unit: WriteUnit, jobs: Seq[StoredJob]): Unit = {
-    val writes = JobDocs.superseding(unit, jobs)
+    val writes = JobDocs.superseding(unit, jobs, limits.jobs.checkpoints)
     limits.unit.admit(writes.documents, writes.indexEntries)
     writes.write(unit)
+  }
+  /** Ends superseded the job that the unit read as `leased` under a claim's lease, as `ended` (the job with what
+    * the unit records of it), only while the lease has not ended at the write itself ([[JobDocs.putLeased]]);
+    * whether it did. What the store keeps for the job's windows is removed only then
+    * ([[CheckpointPorts.superseding]]); everything is counted and admitted under the bounds of a unit before the
+    * first write. */
+  private[mongodb] def supersedeLeased(unit: WriteUnit, leased: StoredJob, ended: StoredJob): Boolean = {
+    val removal = CheckpointPorts.superseding(unit, Seq(leased.id), limits.jobs.checkpoints)
+    limits.unit.admit(1L + removal.documents, JobDocs.collection.entries + removal.indexEntries)
+    JobDocs.putLeased(unit, leased, ended.superseded) && { removal.write(unit); true }
   }
 }

@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import chronicle.{Check, DomainError, JsonUtf8Size, ReadBudget}
-import chronicle.api.{ContentView, IngestRequest, SessionInfo}
+import chronicle.api.{Chunk, ContentView, IngestRequest, SessionInfo}
 import io.circe.Json
 import java.util.UUID
 import ponygirls.mongodb.ReadUnit
@@ -15,11 +15,11 @@ import scala.concurrent.duration.FiniteDuration
   * computed, before the statement that fetches what was charged: a read whose charge is refused has fetched nothing
   * of the refused selection. A read without a budget skips the statements that only a charge needs.
   *
-  * '''The deadline class.''' A read under an admitted budget gives each statement of content the bound
-  * [[ContentLimits.admittedStatement]]; the server ends the statement there, the unit fails `unit-too-long`, and the
-  * caller gets a storage failure of the class `DeadlineExceeded`. A read without a budget runs under the store's
-  * bound of a statement. The reads of the reader's user and of the indexing epoch are the start's and the epochs'
-  * own, and run under the store's bound of a statement in either class. */
+  * '''The deadline class.''' A read under an admitted budget gives every statement of its own the bound
+  * [[ContentLimits.admittedStatement]], the reads of the reader's user and of the indexing epoch among them, the
+  * epoch's second read too; the server ends a statement there, the unit fails `unit-too-long`, and the caller gets a
+  * storage failure of the class `DeadlineExceeded`. A read without a budget runs under the store's bound of a
+  * statement. */
 private[mongodb] object Reads {
   def noSession: Nothing = throw DomainError("not-found", "session not found")
   def noView: Nothing = throw DomainError("not-found", "content view not found")
@@ -27,19 +27,29 @@ private[mongodb] object Reads {
   /** A read's unit and, for a read that can return indexed content (`indexed`), the port's last step: the indexing
     * epoch read again in a second unit of that one statement, and the read refused `unavailable` when it is another
     * than the one of the state that the read answered of (an owner's indexing was switched meanwhile). Nothing of
-    * this storage moves that epoch: an owner's choice is the account plane's. */
-  def answered[A](storage: StorageUnits, indexed: Boolean)(work: ReadUnit => A): A = {
-    val (answer, epoch) = storage.reading(unit => (work(unit), Option.when(indexed)(Epochs.indexing(unit))))
-    epoch.foreach(read => Check(storage.reading(Epochs.indexing) == read, "unavailable", "indexing policy changed during read; retry the request"))
+    * this storage moves that epoch: an owner's choice is the account plane's. `within` is the time bound of each of
+    * the two statements that read the epoch: the bound of the read's statements ([[bound]]). */
+  def answered[A](storage: StorageUnits, indexed: Boolean, within: Option[FiniteDuration])(work: ReadUnit => A): A = {
+    val (answer, epoch) = storage.reading(unit => (work(unit), Option.when(indexed)(Epochs.indexing(unit, within))))
+    epoch.foreach(read => Check(storage.reading(Epochs.indexing(_, within)) == read, "unavailable", "indexing policy changed during read; retry the request"))
     answer
   }
-  /** The time bound of a statement of content in a read under `budget`. */
+  /** [[answered]] for a read without a budget: its two statements that read the epoch run under the store's bound of
+    * a statement. */
+  def answered[A](storage: StorageUnits, indexed: Boolean)(work: ReadUnit => A): A = answered(storage, indexed, None)(work)
+  /** The time bound of a statement of a read under `budget`: an admitted read's is ended after
+    * [[ContentLimits.admittedStatement]]; a read without a budget has none of its own. */
   def bound(storage: StorageUnits, budget: ReadBudget): Option[FiniteDuration] = budget match {
     case ReadBudget.Unrestricted => None
     case _ => Some(storage.limits.content.admittedStatement)
   }
   /** What a derived count costs a read: the JSON `{name: value}`. */
   def count(name: String, value: Int): Long = JsonUtf8Size(Json.obj(name -> Json.fromInt(value)))
+  /** A page of the chunks of the view's generation, at the ordinals from `offset`, at most `limit`, with what it
+    * charges and the count of the generation's chunks ([[PublicationPorts.chunkPage]]): the fetch runs once the read
+    * has charged. A view without a generation has no chunks and charges nothing. */
+  def chunkPage(unit: ReadUnit, generation: Option[ViewedGeneration], offset: Int, limit: Int, within: Option[FiniteDuration]): (Long, Int, () => List[Chunk]) =
+    generation.fold((0L, 0, () => List.empty[Chunk]))(viewed => PublicationPorts.chunkPage(unit, viewed, offset, limit, within))
 
   /** What a session shows of its published generation: nothing while nothing is published or while its owner's
     * indexing is off. */
@@ -64,7 +74,7 @@ private[mongodb] object Reads {
   def viewed(unit: ReadUnit, indexing: Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration]) = {
     val source = Sources.readable(unit, reader, id, within).getOrElse(noSession)
     budget.admit(viewCharge(source, indexing))
-    val (selected, generation) = Views.selected(unit, source, selector, indexing)
+    val (selected, generation) = Views.selected(unit, source, selector, indexing, within)
     (source, selected, generation)
   }
   /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by a statement that
@@ -83,13 +93,14 @@ private[mongodb] object Views {
     * names. Refused as the port orders it: `invalid` a revision below 1; then what the publications refuse of a
     * generation ([[PublicationPorts.forView]]: one that is no published generation of this source and this revision,
     * a retired one, one that is not in a current format); then `indexed-view-disabled` any generation while the
-    * owner's indexing is off. That the view's revision exists is asked afterwards, of the revision. */
-  def selected(unit: ReadUnit, source: StoredSource, selector: Option[ContentView], indexing: Indexing): (ContentView, Option[ViewedGeneration]) = {
+    * owner's indexing is off. That the view's revision exists is asked afterwards, of the revision. The read of the
+    * generation travels under `within`, as the other statements of its read. */
+  def selected(unit: ReadUnit, source: StoredSource, selector: Option[ContentView], indexing: Indexing, within: Option[FiniteDuration]): (ContentView, Option[ViewedGeneration]) = {
     val shown = Reads.published(source, indexing)
     val chosen = selector.getOrElse(ContentView(shown.fold(source.head)(_.revision), shown.map(_.generation)))
     Check(chosen.revision > 0, "invalid", "content revision must be positive")
     chosen -> chosen.generationId.map { generation =>
-      val viewed = PublicationPorts.forView(unit, source.id, generation, chosen.revision)
+      val viewed = PublicationPorts.forView(unit, source.id, generation, chosen.revision, within)
       Check(indexing.allowed, "indexed-view-disabled", "indexing is off for this session")
       viewed
     }

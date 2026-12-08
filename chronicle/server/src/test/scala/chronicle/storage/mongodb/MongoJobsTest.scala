@@ -2,28 +2,31 @@ package chronicle.storage.mongodb
 
 import chronicle.*
 import chronicle.api.*
+import io.circe.Json
 import java.time.Instant
 import java.util.UUID
-import java.util.concurrent.{ConcurrentLinkedQueue, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
-import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger}
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue, CountDownLatch, ExecutionException, FutureTask, TimeUnit}
+import java.util.concurrent.atomic.{AtomicBoolean, AtomicInteger, AtomicReference}
 import ponygirls.mongodb.WriteUnit
 import scala.collection.mutable
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
-/** A case's two places around the named units of the storage (`UnitSeam`): `before` runs when an operation is about
+/** A case's places around the named units of the storage (`UnitSeam`): `before` runs when an operation is about
   * to make a unit, after whatever it read first and on its caller's thread; `inside` when that unit has opened and
-  * taken its state (it has read the store's head), before its work. */
+  * taken its state (it has read the store's head), before its work; `timed`, where a case sets it, after that and
+  * once the unit has also read the store's clock, by which it judges every lease and hold: it is given the reading. */
 private[mongodb] final class UnitGate extends UnitSeam {
   @volatile var before: String => Unit = _ => ()
   @volatile var inside: String => Unit = _ => ()
-  def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = { before(name); unit => { unit.head; inside(name); work(unit) } }
+  @volatile var timed: Option[(String, Instant) => Unit] = None
+  def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = { before(name); unit => { unit.head; inside(name); timed.foreach(_(name, unit.now)); work(unit) } }
   def left(name: String): Unit = ()
   def part(part: StagedPart): Unit = ()
 }
 
 /** What the suites of jobs on the MongoDB storage share: storages over one database, each a process of its own, and
-  * sources with their jobs. */
+  * sources with their jobs, which the storage's own ingest makes. */
 private[mongodb] trait MongoJobFixtures { self: munit.FunSuite =>
   protected val config: Config = Fixtures.config()
   protected val profiles: Set[String] = IndexProfileCatalog.current(config).knownProfiles
@@ -60,51 +63,37 @@ private[mongodb] trait MongoJobFixtures { self: munit.FunSuite =>
 
   /** A source's head with its job. */
   protected final case class Queued(source: UUID, revision: Int, job: UUID)
-  private def stored(source: UUID, revision: Int): StoredRevision = {
+  /** The owner and the request of each source that a case ingested, by which its next revision is ingested. */
+  private val ingests = new ConcurrentHashMap[UUID, (String, IngestRequest)]
+  /** A new source of `owner`, by an ingest: the source at its first revision, with that revision's job under the
+    * owner's target profile, Queued as fresh work that waits from its unit's time. */
+  protected def ingested(storage: MongoStorage, owner: String): Queued = {
     val request = Fixtures.snapshot()
-    StoredRevision(source, revision, UUID.randomUUID(), revision, 0, Nil, Vector.fill(32)(0.toByte), extendable = false, None, Revisions.described(request), Revisions.envelope(request))
+    val receipt = storage.ingest(owner, request)
+    ingests.put(receipt.sessionId, owner -> request)
+    Queued(receipt.sessionId, receipt.revision, receipt.jobId)
   }
-  private def queued(source: UUID, owner: String, revision: Int, target: String, since: Instant, bulk: Boolean): StoredJob =
-    StoredJob(UUID.randomUUID(), source, owner, revision, target, JobState.Queued, 0L, UUID.randomUUID(), 0, None, None, None, 0, None, 0L, 0L, Some(since), Some(bulk), 0, 0L)
-  /** A new source of `owner` as its first ingest leaves it, as far as jobs read it: the source at revision 1, that
-    * revision's document, and its job under the owner's target profile, Queued as fresh work that waits from the
-    * unit's time. Written through the documents' own writers, in one unit. */
-  protected def ingested(storage: MongoStorage, owner: String): Queued = storage.writing { unit =>
-    val source = StoredSource(UUID.randomUUID(), owner, Wire.hash(UUID.randomUUID().toString), 1, tombstone = false, "producer-session", None, None)
-    val target = Targets.get(unit, owner).getOrElse(fail(s"no target of $owner"))
-    Sources.insert(unit, source)
-    Revisions.insert(unit, stored(source.id, 1))
-    val job = queued(source.id, owner, 1, target.profile, unit.now, bulk = false)
-    JobDocs.queued(unit, job)
-    Queued(source.id, 1, job.id)
-  }
-  /** The next revision of a source as its ingest leaves it, as far as jobs read it (`SessionArchive.ingest`, the
-    * head switch): the unfinished jobs of the older revisions end superseded, but a Running one under a valid lease,
-    * which keeps its claim; the source's head moves on; the head's job is queued with the time and the class that
-    * `Jobs.successorOrder` gives it. One unit. */
-  protected def revised(storage: MongoStorage, of: Queued): Queued = storage.writing { unit =>
-    val source = Sources.get(unit, of.source).getOrElse(fail(s"no source ${of.source}"))
-    val next = source.head + 1
-    val (kept, ended) = JobDocs.unfinished(unit, of.source).partition(job => ClaimRule.leased(job.ruled, JobDocs.judged(unit)))
-    def predecessor(job: StoredJob): Jobs.Predecessor = Jobs.Predecessor(job.id, job.revision, job.state == JobState.Queued, ClaimRule.invalidated(job.ruled, storage.ownersIndexing.epoch))
-    val inherited = Jobs.successorOrder(ended.map(predecessor).toList, kept.map(predecessor).toList).flatMap(id => (kept ++ ended).find(_.id == id))
-    JobDocs.superseded(unit, ended)
-    Sources.advance(unit, of.source, next)
-    Revisions.insert(unit, stored(of.source, next))
-    val target = Targets.get(unit, source.owner).getOrElse(fail(s"no target of ${source.owner}"))
-    val job = queued(of.source, source.owner, next, target.profile, inherited.flatMap(_.waitingSince).getOrElse(unit.now), inherited.flatMap(_.bulk).getOrElse(false))
-    JobDocs.queued(unit, job)
-    Queued(of.source, next, job.id)
+  /** The next revision of a source, by an ingest (`SessionArchive.ingest`, the head switch): the unfinished jobs of
+    * the older revisions end superseded, but a Running one under a valid lease, which keeps its claim; the source's
+    * head moves on; the head's job is queued with the time and the class that `Jobs.successorOrder` gives it. */
+  protected def revised(storage: MongoStorage, of: Queued): Queued = {
+    val (owner, request) = Option(ingests.get(of.source)).getOrElse(fail(s"no source ${of.source} of this case"))
+    val head = storage.reading(Sources.get(_, of.source)).getOrElse(fail(s"no source ${of.source}")).head
+    val receipt = storage.ingest(owner, request.copy(requestId = UUID.randomUUID(), expectedRevision = head))
+    Queued(receipt.sessionId, receipt.revision, receipt.jobId)
   }
 }
 
 /** Jobs on the MongoDB storage: what stands in the place of PostgreSQL's row locks, and what only this store has. Two
   * storages over two stores of one database are two processes: of two claims at once one holds the job and the other
   * is refused for the other writer; a unit that another process overtook after it took its state is refused whole,
-  * and a claim that read before another unit decides again in its own state; a try with a deadline is refused, or
-  * answered, or cut while its unit goes on, and the same call made again answers the record it left; a hold is the
-  * store's state and is judged by the store's clock, whichever process reads it; a lease of no seconds has ended for
-  * the next unit; a claim's reads and its units keep their bounds; a start and the renewal of the claim order do
+  * and a claim that read before another unit decides again in its own state, also where its take ends a job that a
+  * head's job waited for; a try with a deadline is refused, or answered, or cut while its unit goes on, and the same
+  * call made again answers the record it left, as the in-memory archive answers it; an operation of a claim writes
+  * the job only while the claim's lease has not ended at the write itself; a hold is the store's state and is judged
+  * by the store's clock, whichever process reads it; a lease of no seconds has ended for the next unit; a claim's
+  * reads and its units keep their bounds, and every unit that ends a job keeps the storage's bound of what a
+  * supersession removes; a start and the renewal of the claim order do
   * what the port says of them and keep the bounds of a unit. What every store has of these operations is the
   * contract suites', whose MongoDB legs run the cases this storage has the parts for; the rule of a claim over
   * generated queues is MongoClaimRuleTest's, and what the ledger and the accepted work add is unit C3b's suites'. */
@@ -365,6 +354,159 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     assertEquals(jobOf(storage, queued.job).consecutive, 0)
   }}
 
+  /** `run` with the claim of a new job of `owner` whose lease ends inside the unit `operation` that `run` makes:
+    * after the unit read the store's clock, by which it judges the lease, and before its work. Nobody writes
+    * meanwhile: the unit goes on once the store's clock, as another process (`other`) reads it, has passed the
+    * lease's end. What `run` answered, the claim, the job as it was leased, and the unit's reading of the clock. */
+  private def expiring(storage: MongoStorage, gate: UnitGate, other: MongoStorage, owner: String, operation: String)(run: Claim => Any): (Any, Claim, StoredJob, Instant) = {
+    val queued = ingested(storage, owner)
+    val claim = owned(storage, owner, lease = 4).getOrElse(fail(s"the job of $owner is claimable"))
+    val leased = jobOf(storage, queued.job)
+    val judged = new AtomicReference(Option.empty[Instant])
+    gate.timed = Some((name, read) => if (name == operation && judged.compareAndSet(None, Some(read))) while (!now(other).isAfter(leased.until.get)) Thread.sleep(50))
+    val answer = try run(claim) finally gate.timed = None
+    val read = judged.get.getOrElse(fail(s"the unit of $operation ran"))
+    assert(read.isBefore(leased.until.get), s"the unit of $operation read the store's clock, $read, before the lease's end, ${leased.until}")
+    (answer, claim, leased, read)
+  }
+
+  test("a record of a failure is written only while the claim's lease has not ended at the write itself: `fail`, a transient record and a provider's record whose unit judged the lease valid and came to its write after the lease's end leave the job as it was and answer what they answer a claim that is no longer current; so does the same call once a unit's read finds the lease ended") { MongoFixture { fixture =>
+    val (storage, gate) = gated(fixture); val other = beside(fixture)
+    val refused = ProviderFailure("model-http", IndexingStage.Annotation, ProviderFailureClass.Refunded, Some(1))
+    List[(String, String, Claim => Any, Any)](
+      ("a", Units.Fail, storage.fail(_, "model-timeout", IndexingStage.Annotation), ()),
+      ("b", Units.HoldTransient, storage.holdTransient(_, Some(IndexingStage.Publication), Deadline.now + 1.minute), TransientOutcome.Ended),
+      ("c", Units.HoldProvider, storage.holdProvider(_, refused, Deadline.now + 1.minute), ProviderOutcome.Ended)
+    ).foreach { (owner, operation, record, ended) =>
+      val (answer, claim, leased, _) = expiring(storage, gate, other, owner, operation)(record)
+      assertEquals((answer, jobOf(storage, claim.jobId)), (ended, leased), operation)
+      assertEquals((record(claim), jobOf(storage, claim.jobId)), (ended, leased), s"$operation once a unit's read finds the lease ended")
+    }
+  }}
+
+  test("a renewal, a progress report and a deferral write the job only while the claim's lease has not ended at the write itself, as a record does: one whose unit judged the lease valid and came to its write after the lease's end leaves the job as it was and answers false, as it does once a unit's read finds the lease ended") { MongoFixture { fixture =>
+    val (storage, gate) = gated(fixture); val other = beside(fixture)
+    List[(String, String, Claim => Boolean)](("a", Units.Renew, storage.renew(_, 300)), ("b", Units.Progress, storage.progress(_, 1, 3)), ("c", Units.Defer, storage.defer(_, 150))).foreach { (owner, operation, run) =>
+      val (answer, claim, leased, _) = expiring(storage, gate, other, owner, operation)(run)
+      assertEquals((answer, jobOf(storage, claim.jobId)), (false, leased), operation)
+      assertEquals((run(claim), jobOf(storage, claim.jobId)), (false, leased), s"$operation once a unit's read finds the lease ended")
+    }
+  }}
+
+  test("a claim's take offers the rule the head's job of a source whose Running job it ends: where the lease of an older revision's job ends between a claim's read and its take, the take ends that job superseded and takes the head's job that waited for it, as the rule says of that state, and not the job that the read found; so in a lane and in today's order") { MongoFixture { fixture =>
+    val (storage, gate) = gated(fixture)
+    /** `owner` has two sources. The job of the one that today's order asks first is taken under a short lease and
+      * its source gets its next revision, whose job waits for the taken one and, in the waiting order, longer than
+      * the other source's job. `claimed`, a claim for the owner, reads while the lease is valid and makes its take
+      * once the lease has ended. */
+    def overtaken(owner: String)(claimed: => Option[Claim]): Unit = {
+      val List(older, beside) = List(ingested(storage, owner), ingested(storage, owner)).sortBy(_.source)(using ClaimRule.sourceOrder): @unchecked
+      val first = owned(storage, owner, lease = 4).getOrElse(fail("the owner's first job is claimable"))
+      assertEquals(first.jobId, older.job)
+      val next = revised(storage, older)
+      hooks(storage).plant(beside.job)(_.copy(waitingSince = jobOf(storage, next.job).waitingSince.map(_.plusSeconds(60))))
+      val leased = jobOf(storage, older.job)
+      val units = new ConcurrentLinkedQueue[String]
+      gate.before = name => { units.add(name); if (name == Units.Claim) while (!now(storage).isAfter(leased.until.get)) Thread.sleep(50) }
+      val taken = try claimed finally gate.before = _ => ()
+      assertEquals(units.asScala.toList, List(Units.Claim), "the claim's read found the older job under its lease: nothing to end, and the other source's job to take")
+      assertEquals((taken.map(_.jobId), jobOf(storage, older.job).error, jobOf(storage, beside.job).state), (Some(next.job), Some(Jobs.supersededRevision), JobState.Queued), owner)
+    }
+    overtaken("a")(storage.claimInLane(profiles, ClaimScope.Owner("a"), 300, ClaimLane.of(2, 1)) match { case ClaimOutcome.Claimed(claim) => Some(claim); case _ => None })
+    overtaken("b")(owned(storage, "b"))
+  }}
+
+  test("a job of an older revision that a claim finds endable when it begins is ended before the claim's take and stays ended whatever becomes of the take: a claim that fails where it reads the revision it would take, of the head's job that waited for the ended one, has ended the older job; made again once the revision reads, it takes the head's job") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val older = ingested(storage, "a")
+    assertEquals(owned(storage).map(_.jobId), Some(older.job))
+    val next = revised(storage, older)
+    assertEquals(jobOf(storage, older.job).state, JobState.Running, "a valid lease keeps its claim under a newer head")
+    hooks(storage).advance(301.seconds)
+    // The document of the head's revision cannot be read: it lacks a field.
+    val revisions = Revisions.collection.name
+    val whole = storage.reading(_.in(revisions).get(Revisions.key(next.source, next.revision))).getOrElse(fail("the document of the head's revision"))
+    val broken = whole.clone(); broken.remove("binding")
+    storage.writing(_.in(revisions).put(broken))
+    val failure = intercept[StorageFailure](owned(storage))
+    assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("stored-row")))
+    assertEquals({ val job = jobOf(storage, older.job); (job.state, job.error, job.until) }, (JobState.Failed, Some(Jobs.supersededRevision), None), "ended before the take, whatever became of it")
+    assertEquals(facts(jobOf(storage, next.job)), (JobState.Queued, 0L, 0))
+    storage.writing(_.in(revisions).put(whole))
+    assertEquals(owned(storage).map(_.jobId), Some(next.job))
+  }}
+
+  test("a record that is repeated for a claim that is no longer current is answered as the in-memory archive answers it: a provider's record with the record that the job stands as, also where the claim's owner is disabled, whatever the owner's indexing, and `Ended` where the indexing no longer admits the claim of an enabled owner; a transient record with its record in each of these states") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    // The same store under a configuration whose owners' indexing is off: an owner's own choice is the account plane's.
+    val off = beside(fixture, of = config.copy(indexingPolicy = config.indexingPolicy.copy(defaultEnabled = false)))
+    val refused = ProviderFailure("model-http", IndexingStage.Annotation, ProviderFailureClass.Refunded, Some(1))
+    def deadline: Deadline = Deadline.now + 30.seconds
+    /** A record, and whether each repetition of it answers that record: with the owner as it was; with the owner
+      * disabled; with the owner disabled and its indexing off; with the owner enabled again, its indexing off. */
+    def repeated(record: () => Any, disable: () => Unit, indexingOff: () => Unit, enable: () => Unit): (Any, List[Boolean]) = {
+      val first = record()
+      val asItWas = record() == first
+      disable()
+      val disabled = record() == first
+      indexingOff()
+      val disabledAndOff = record() == first
+      enable()
+      (first, List(asItWas, disabled, disabledAndOff, record() == first))
+    }
+    /** The same on the in-memory archive, where the owner chooses its indexing. */
+    def reference(record: (SessionArchive, Claim) => Any): List[Boolean] = {
+      var answers = List.empty[Boolean]
+      MemoryAdapter.store(config) { memory =>
+        memory.archive.ingest("a", Fixtures.snapshot())
+        val claim = memory.archive.claim(memory.archive.knownProfiles, ClaimScope.Owner("a"), 300).getOrElse(fail("the reference's job is claimable"))
+        answers = repeated(() => record(memory.archive, claim), () => memory.disable("a"), () => memory.chooseIndexing("a", false), () => memory.enable("a"))._2
+      }
+      answers
+    }
+    def here(owner: String)(record: (SessionArchive, Claim) => Any): (Any, List[Boolean], StoredJob) = {
+      val queued = ingested(storage, owner)
+      val claim = owned(storage, owner).getOrElse(fail(s"the job of $owner is claimable"))
+      var archive: SessionArchive = storage
+      val (first, answers) = repeated(() => record(archive, claim), () => disable(storage, owner), () => archive = off, () => enable(storage, owner))
+      (first, answers, jobOf(storage, queued.job))
+    }
+    val provider: (SessionArchive, Claim) => Any = (archive, claim) => archive.holdProvider(claim, refused, deadline)
+    val (held, repeatedProvider, left) = here("a")(provider)
+    assertEquals(held, ProviderOutcome.Held(1, left.until.getOrElse(fail("the job is held"))), "the repetitions wrote nothing")
+    // The port's sentence of `holdProvider` reads otherwise for the third state (`Ended` while the indexing no longer
+    // admits the claim). The stores ask the owner's indexing of an enabled owner with the claim's target alone, and
+    // answer the record: DummyArchive.holdProvider, PostgresArchive.holdProvider, Records.holdProvider on ClickHouse.
+    assertEquals((repeatedProvider, reference(provider)), (List(true, true, true, false), List(true, true, true, false)))
+    val transient: (SessionArchive, Claim) => Any = (archive, claim) => archive.holdTransient(claim, Some(IndexingStage.Publication), deadline)
+    val (kept, repeatedTransient, stands) = here("b")(transient)
+    assertEquals(kept, TransientOutcome.Held(1, stands.until.getOrElse(fail("the job is held"))), "the repetitions wrote nothing")
+    assertEquals((repeatedTransient, reference(transient)), (List(true, true, true, true), List(true, true, true, true)))
+  }}
+
+  test("an operation that reads a claim's attempt takes no claim whose attempt this storage did not hand out: the authorization of a model dispatch, a renewal, a transient record and a provider's record refuse it, internal, and the job is as it was") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val queued = ingested(storage, "a")
+    val claim = owned(storage).get
+    val foreign = claim.copy(attempt = ClaimAttempt.unclaimed())
+    val before = (jobOf(storage, queued.job), head(storage))
+    def deadline: Deadline = Deadline.now + 30.seconds
+    List[(String, () => Any)](
+      "authorizeModelDispatch" -> (() => storage.authorizeModelDispatch(foreign)),
+      "renew" -> (() => storage.renew(foreign, 300)),
+      "holdTransient" -> (() => storage.holdTransient(foreign, None, deadline)),
+      "holdProvider" -> (() => storage.holdProvider(foreign, ProviderFailure("model-http", IndexingStage.Annotation, ProviderFailureClass.Refunded, Some(1)), deadline))
+    ).foreach { (operation, call) =>
+      assertEquals(try { call(); "admitted" } catch { case refused: DomainError => refused.code }, "internal", operation)
+      assertEquals((jobOf(storage, queued.job), head(storage)), before, operation)
+    }
+    // So for a claim that is no longer current.
+    val stale = foreign.copy(fence = foreign.fence - 1)
+    List[() => Any](() => storage.authorizeModelDispatch(stale), () => storage.renew(stale, 300), () => storage.holdTransient(stale, None, deadline)).foreach(call => assertEquals(intercept[DomainError](call()).code, "internal"))
+    storage.authorizeModelDispatch(claim)
+    assert(storage.renew(claim, 300), "the claim with its own attempt is current")
+  }}
+
   test("a claim judges at most so many Running jobs as its bound says: with one more Running among the owners it asks it is refused, internal, and takes nothing; and it names at most so many owners in a statement: asking more, it reads them in groups and still takes the first job of its order") { MongoFixture { fixture =>
     val storage = started(fixture)
     def bounded(running: Int, asked: Int): MongoStorage = beside(fixture, Limits.production.copy(jobs = Limits.production.jobs.copy(running = running, asked = asked)))
@@ -417,6 +559,76 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     assertEquals((olders.map(_._2.job).contains(taken.jobId), head(storage)), (true, before._2 + 2), "the unit that ended the three, and the take")
   }}
 
+  test("every unit of jobs that ends a job superseded removes what the job kept for its windows within the storage's own bound of a supersession, and beyond it lists the job for the later removal: a claim's unit of its own, a take, a parking, a record and a deferral under a newer head, and a start; under production's bound the same end removes what the job kept") { MongoFixture { fixture =>
+    // A window keeps its document and a chunk of its kept parts: the two windows of a job are beyond three documents.
+    val narrow = Limits.production.copy(jobs = Limits.production.jobs.copy(checkpoints = CheckpointLimits.production.copy(valueChunks = 2, superseded = 3)))
+    val gate = new UnitGate
+    val storage = started(fixture, narrow, gate)
+    val off = beside(fixture, narrow, of = config.copy(indexingPolicy = config.indexingPolicy.copy(defaultEnabled = false)))
+    val view = hooks(storage)
+    /** A source of owner a whose job is taken and has kept the answers of two windows, and then is of an older
+      * revision than its source's head, still Running under its lease: the claim, and the head's job. */
+    def keeping(): (Claim, Queued) = {
+      val older = ingested(storage, "a")
+      val claim = owned(storage).getOrElse(fail("the job is claimable"))
+      assertEquals(claim.jobId, older.job)
+      (0 to 1).foreach { window =>
+        val key = IndexCheckpoints.annotation(claim, window, Json.fromString(s"the input of window $window"))
+        val partial = AnnotationPartial(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(2, 0), false, "synthetic goal", Nil))), 8, 2, 1, Vector(2), UUID.randomUUID())
+        storage.reserveAnnotation(claim, key, false) match {
+          case AnnotationReservation.Reserved(attempt) => storage.continueAnnotation(claim, key, attempt, partial)
+          case other => fail(s"a reservation was to be made: $other")
+        }
+      }
+      claim -> revised(storage, older)
+    }
+    def windows(job: UUID): Int = fixture.db.rows(Windows.collection.name).count(_.getString("_id").getValue.startsWith(job.toString))
+    def listed: Set[UUID] = storage.reading(WindowLeftovers.first(_, 100)).flatMap(_.jobs).toSet
+    /** `job` ended superseded, and what it kept: listed and still there, or removed. */
+    def ended(job: UUID, left: Boolean, what: String): Unit =
+      assertEquals((jobOf(storage, job).error, listed(job), windows(job)), (Some(Jobs.supersededRevision), left, if (left) 2 else 0), what)
+    /** No job of owner a is claimable afterwards: each is taken and failed for good. */
+    def drained(): Unit = while (owned(storage).map(storage.fail(_, AnnotationAttempts.exhaustedCode)).nonEmpty) {}
+    // A claim's unit of its own: the older job's lease has ended when the claim reads.
+    val (first, _) = keeping()
+    view.advance(301.seconds)
+    assert(owned(storage).nonEmpty)
+    ended(first.jobId, left = true, "a claim's unit of its own")
+    drained()
+    // A take: the older job's lease ends between the claim's read, which found another source's job, and its take.
+    val (second, _) = keeping()
+    ingested(storage, "a")
+    val units = new ConcurrentLinkedQueue[String]
+    gate.before = name => { units.add(name); if (name == Units.Claim) view.advance(301.seconds) }
+    try assert(owned(storage).nonEmpty) finally gate.before = _ => ()
+    assertEquals(units.asScala.toList, List(Units.Claim), "the claim's read found nothing to end")
+    ended(second.jobId, left = true, "a take")
+    drained()
+    // A parking, a record and a deferral, each under a newer head.
+    val (parked, _) = keeping()
+    off.fail(parked, "model-timeout")
+    ended(parked.jobId, left = true, "a parking")
+    drained()
+    val (failed, _) = keeping()
+    storage.fail(failed, "model-timeout")
+    ended(failed.jobId, left = true, "a record")
+    drained()
+    val (deferred, _) = keeping()
+    assert(!storage.defer(deferred, 150))
+    ended(deferred.jobId, left = true, "a deferral")
+    drained()
+    // A start, of another process under the same bounds.
+    val (running, _) = keeping()
+    beside(fixture, narrow).start(declared(), _ => ())
+    ended(running.jobId, left = true, "a start")
+    drained()
+    // Production's bound holds what a job kept: the same end removes it.
+    val (removed, _) = keeping()
+    beside(fixture).fail(removed, "model-timeout")
+    ended(removed.jobId, left = false, "under production's bound")
+    assertEquals(listed, Set(first, second, parked, failed, deferred, running).map(_.jobId))
+  }}
+
   test("a start ends the unfinished jobs of revisions older than their source's head superseded, whatever their lease, and gives every other unfinished job that lacks them the time since which it waits, the phase's one time, and its class; a job that has both, and a finished job, stay as they are; it reports how many it filled, and a second start finds nothing to do and writes nothing") { MongoFixture { fixture =>
     val storage = started(fixture); val view = hooks(storage)
     def start(of: MongoStorage = storage): List[String] = { val lines = mutable.ListBuffer.empty[String]; of.start(declared(), line => { lines += line; () }); lines.toList }
@@ -465,7 +677,7 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     assertEquals((lines.toList, jobs.map(jobOf(storage, _).bulk).distinct, head(storage)), (List("claim order start fill rows=4"), List(Some(false)), before._2 + 1))
   }}
 
-  test("reseedClaimOrder gives every unfinished job one time, the unit's, and files it as fresh work unless it was retried; it changes no state, fence, run or attempt, finished jobs stay, and a second call changes the time alone; beyond the bounds of a unit it is refused before it writes; a store that no start laid out is refused") { MongoFixture { fixture =>
+  test("reseedClaimOrder gives every unfinished job one time, the unit's, and files it as fresh work unless it was retried; it changes no state, fence, run or attempt, finished jobs stay, and a second call changes the time alone; beyond the bounds of a unit it is refused before it writes; an unfinished job whose document the storage did not write so fails it, stored-row, before it writes; a store that no start laid out is refused") { MongoFixture { fixture =>
     val storage = started(fixture); val view = hooks(storage)
     val jobs = (0 until 4).map(_ => ingested(storage, "a").job).toList
     view.plant(jobs(0))(_.copy(waitingSince = None, bulk = None)); view.plant(jobs(1))(_.copy(bulk = Some(true)))
@@ -491,6 +703,15 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
       "a unit would write 3 documents and 15 index entries, and one unit of this store writes at most 2 and 100"))
     assertEquals((jobs.map(jobOf(storage, _)), head(storage)), unchanged)
     assertEquals(beside(fixture, Limits.production.copy(unit = UnitBounds(3, 15))).reseedClaimOrder(), ClaimOrderReseed(3, 1))
+    // A job whose document lacks the field that the renewal's updates select by: they would pass it over.
+    val whole = fixture.db.rows(JobDocs.collection.name).find(_.getString("_id").getValue == jobs(1).toString).getOrElse(fail("the job's document"))
+    val without = whole.clone(); without.remove("retryEpoch")
+    storage.writing(_.in(JobDocs.collection.name).put(without))
+    val planted = (List(0, 3).map(index => jobOf(storage, jobs(index))), head(storage))
+    val broken = intercept[StorageFailure](storage.reseedClaimOrder())
+    assertEquals((broken.failureClass, broken.state), (StorageFailureClass.Fault, Some("stored-row")))
+    assertEquals((List(0, 3).map(index => jobOf(storage, jobs(index))), head(storage)), planted, "nothing was written")
+    storage.writing(_.in(JobDocs.collection.name).put(whole))
     // A database that no start laid out.
     assertEquals(MongoFixture { bare => val unprepared = beside(bare); unprepared.direct(_.prepare()); intercept[DomainError](unprepared.reseedClaimOrder()).code }, "migration-required")
   }}

@@ -75,8 +75,8 @@ final class MongoContentRowsTest extends munit.FunSuite {
       (Some(receipt), None, None))
 
     val epoch = ContentEpoch(id, 3)
-    val head = StoredHead(11, "m/11", """{"id":"m/11"}""", 1L << 33, 1L << 32, 65536, 6, 6)
-    assertEquals(Heads.document(epoch, head), Doc("_id" -> text(s"$id/0000000003/0000000011"), "epoch" -> text(s"$id/0000000003"), "id" -> text("m/11"), "rest" -> text("""{"id":"m/11"}"""),
+    val head = StoredHead(11, "m/11", "user", """{"id":"m/11"}""", 1L << 33, 1L << 32, 65536, 6, 6)
+    assertEquals(Heads.document(epoch, head), Doc("_id" -> text(s"$id/0000000003/0000000011"), "epoch" -> text(s"$id/0000000003"), "id" -> text("m/11"), "role" -> text("user"), "rest" -> text("""{"id":"m/11"}"""),
       "cost" -> Doc.long(1L << 33), "size" -> Doc.long(1L << 32), "step" -> Doc.int(65536), "idCost" -> Doc.int(6), "roleCost" -> Doc.int(6)))
     assertEquals(Heads.head(Heads.document(epoch, head)), head)
     val piece = StoredPiece(11, 4, "\u0000\u007f\u0080\u00ff", "fold \ud83d\ude42", 6)
@@ -154,14 +154,28 @@ final class MongoContentRowsTest extends munit.FunSuite {
     }
     storedRow(storage.reading(Content.extent(_, id, 7)))
     storedRow(storage.reading(Content.extents(_, id, List(1, 7))))
+    // The latest time of a revision's messages is the text of an instant as this storage writes it, kept with every
+    // digit: a text that is no instant, and an instant written another way, are no documents of this storage.
+    List("yesterday", "2026-01-01", "2026-01-01T00:00:00.5Z", "2026-01-01T00:00:00+00:00", "").zipWithIndex.foreach { (text, index) =>
+      revised(10 + index)(_.put("last", Doc.text(text)))
+      storedRow(storage.reading(Content.revision(_, id, 10 + index)))
+      storedRow(storage.reading(Content.descriptions(_, List(id -> (10 + index)), None)))
+      storedRow(storage.reading(Content.layout(_, id, 10 + index)))
+      assertEquals(storage.reading(Content.extent(_, id, 10 + index)), Some(RevisionExtent(id, 10 + index, 1, 1)), "an extent reads no time")
+    }
+    List("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.500Z", "2026-01-01T00:00:00.123456789Z", "+12026-01-01T00:00:00Z", "-0001-12-31T23:59:59.000001Z").zipWithIndex.foreach { (text, index) =>
+      revised(20 + index)(_.put("last", Doc.text(text)))
+      assertEquals(storage.reading(unit => (Content.revision(unit, id, 20 + index).flatMap(_.last), Content.descriptions(unit, List(id -> (20 + index)), None).values.flatMap(_.last).toList,
+        Content.layout(unit, id, 20 + index).flatMap(_.last))), (Some(text), List(text), Some(text)))
+    }
     // Keys that this storage does not write.
     List(s"$id/1", s"$id/000000000a", s"$id/0000000001/0", s"${id.toString.toUpperCase}/0000000001", s"$id/9999999999").foreach { key =>
       val document = Revisions.document(stored); document.put("_id", Doc.text(key))
       storedRow(Revisions.revision(document)); storedRow(Revisions.extent(document)); storedRow(Revisions.described(document))
     }
     val epoch = ContentEpoch(id, 1)
-    val head = Heads.document(epoch, StoredHead(0, "m", "{}", 1L, 0L, 1, 3, 6))
-    List[BsonDocument => Unit](_.remove("step"), _.put("cost", Doc.int(1)), _.put("_id", Doc.text(s"$id/0000000001")), _.put("_id", Doc.text(s"$id/0000000001/1"))).foreach { change =>
+    val head = Heads.document(epoch, StoredHead(0, "m", "user", "{}", 1L, 0L, 1, 3, 6))
+    List[BsonDocument => Unit](_.remove("step"), _.remove("role"), _.put("cost", Doc.int(1)), _.put("_id", Doc.text(s"$id/0000000001")), _.put("_id", Doc.text(s"$id/0000000001/1"))).foreach { change =>
       val changed = head.clone(); change(changed)
       storedRow(Heads.head(changed))
     }
@@ -198,6 +212,7 @@ final class MongoContentRowsTest extends munit.FunSuite {
     assertEquals(storage.reading(unit => (Sources.keyed(unit, "a", mine.key), Sources.keyed(unit, "b", mine.key), Sources.keyed(unit, "a", other.key))), (Some(mine), None, None))
     assertEquals(storage.reading(Sources.all(_, List(mine.id, removed.id, UUID.randomUUID(), mine.id))), Map(mine.id -> mine, removed.id -> removed))
     assertEquals(storage.reading(Sources.all(_, Nil)), Map.empty[UUID, StoredSource])
+    assertEquals(storage.reading(Sources.all(_, List(mine.id, other.id, UUID.randomUUID()), Some(scala.concurrent.duration.Duration(5, "s")))), Map(mine.id -> mine, other.id -> other))
     // An owner's sources that were not removed, by the owner's keys of the index.
     val second = source("a", 3)
     storage.writing(Sources.insert(_, second))
@@ -249,7 +264,7 @@ final class MongoContentRowsTest extends munit.FunSuite {
     val (epoch, next, far) = (ContentEpoch(id, 1), ContentEpoch(id, 2), ContentEpoch(id, 10))
     val another = ContentEpoch(UUID.randomUUID(), 1)
     val positions = List(0, 1, 2, 9, 10, 11, 99, 100, 1000000000, Int.MaxValue)
-    def head(position: Int): StoredHead = StoredHead(position, s"m$position", "{}", 1L, 0L, 1, 3, 6)
+    def head(position: Int): StoredHead = StoredHead(position, s"m$position", "user", "{}", 1L, 0L, 1, 3, 6)
     val offsets = List(0L, 1L, 9L, 10L, 1048576L, Int.MaxValue + 1L, Long.MaxValue)
     storage.writing { unit =>
       List(epoch, next, far, another).foreach { of =>

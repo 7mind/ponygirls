@@ -73,7 +73,7 @@ final class MongoJobDocsTest extends munit.FunSuite {
     assertEquals(kept(storage, bare.id).flatMap(_.error), Some("x" * 64))
   }}
 
-  test("a stored document of a job that the storage did not write so is a fault of the store, stored-row, never a default: a field that is missing or of another type, an id that is not in its canonical form, a state or a stage that is none") { MongoFixture { fixture =>
+  test("a stored document of a job that the storage did not write so is a fault of the store, stored-row, never a default: a field that is missing or of another type, an id that is not in its canonical form, a state or a stage that is none, an order key that is not its job's") { MongoFixture { fixture =>
     val storage = started(fixture)
     val job = queuedJob("a").copy(failureStage = Some(IndexingStage.Annotation), error = Some("model-timeout"))
     put(storage, job)
@@ -85,7 +85,12 @@ final class MongoJobDocsTest extends munit.FunSuite {
       assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("stored-row")), other.toJson)
     }
     List("source", "owner", "profile", "run", "revision", "attempts", "completed", "consecutive", "state", "fence", "indexingEpoch", "targetEpoch", "retryEpoch", "until", "error", "stage", "total",
-      "waitingSince", "bulk").foreach(field => broken { other => other.remove(field); () })
+      "waitingSince", "bulk", "sized", "since", "cost", "parkedCost").foreach(field => broken { other => other.remove(field); () })
+    // The order keys are the job's own: the queue's indexes would show a claim another job than the document holds.
+    broken { other => other.put("sized", Doc.flag(true)); () }
+    broken { other => other.put("since", Doc.long(Doc.micros(at) + 1)); () }
+    broken { other => other.put("since", Doc.long(Long.MaxValue)); () }
+    broken { other => other.put("cost", Doc.int(1)); () }
     broken { other => other.put("revision", Doc.long(1L)); () }
     broken { other => other.put("fence", Doc.int(0)); () }
     broken { other => other.put("until", Doc.text("2026-01-01T00:00:00Z")); () }
@@ -133,7 +138,7 @@ final class MongoJobDocsTest extends munit.FunSuite {
     assertEquals((kept(storage, other.id), head(storage), fixture.db.rows("ch_jobs").size), (None, before, 1))
     // Another revision or another profile of the source is another key.
     storage.writing { unit => JobDocs.queued(unit, queuedJob("a", job.source, revision = 2)); JobDocs.queued(unit, queuedJob("a", job.source).copy(profile = "another-profile")) }
-    assertEquals(storage.reading(JobDocs.unfinished(_, job.source)).map(found => (found.revision, found.profile)).toSet, Set((1, profile), (2, profile), (1, "another-profile")))
+    assertEquals(storage.reading(JobDocs.unfinished(_, job.source, "a")).map(found => (found.revision, found.profile)).toSet, Set((1, profile), (2, profile), (1, "another-profile")))
   }}
 
   test("a supersession is decided and counted before it is written: each job a document and the collection's index entries; written, each job is Failed superseded-revision under a new fence, without a lease, a hold or the stage of a last failure, and everything else of it is as it was") { MongoFixture { fixture =>
@@ -144,18 +149,45 @@ final class MongoJobDocsTest extends munit.FunSuite {
     val untouched = queuedJob("b")
     put(storage, running, held, untouched)
     val before = head(storage)
-    val writes = storage.reading(JobDocs.superseding(_, List(running, held)))
+    val writes = storage.reading(JobDocs.superseding(_, List(running, held), storage.limits.jobs.checkpoints))
     assertEquals((writes.documents, writes.indexEntries), (2L, 10L))
     assertEquals((kept(storage, running.id), kept(storage, held.id), head(storage)), (Some(running), Some(held), before), "nothing is written by the decision")
-    assertEquals(storage.reading(JobDocs.superseding(_, Nil)).documents, 0L)
+    assertEquals(storage.reading(JobDocs.superseding(_, Nil, storage.limits.jobs.checkpoints)).documents, 0L)
     storage.writing(writes.write)
     def ended(job: StoredJob): StoredJob = job.copy(state = JobState.Failed, error = Some(Jobs.supersededRevision), failureStage = None, fence = job.fence + 1, until = None)
     assertEquals((kept(storage, running.id), kept(storage, held.id), kept(storage, untouched.id), head(storage)), (Some(ended(running)), Some(ended(held)), Some(untouched), before + 1))
     assertEquals(storage.reading(JobDocs.read(_, JobDocs.Unfinished)).map(_.id), Vector(untouched.id), "an ended job is no longer of the queue")
-    storage.writing(JobDocs.superseded(_, List(untouched)))
+    storage.writing(JobDocs.superseded(_, List(untouched), storage.limits.jobs.checkpoints))
     assertEquals(kept(storage, untouched.id), Some(ended(untouched)))
     val composed = JobWrites(1L, 5L, _ => ()).and(JobWrites(2L, 2L, _ => ()))
     assertEquals((composed.documents, composed.indexEntries, JobWrites.none.documents, JobWrites.none.indexEntries), (3L, 7L, 0L, 0L))
+  }}
+
+  test("a job is written under a claim's lease only while its document stands Running under the fence and the run it was read with and its lease has not ended by the server's clock at the write: then it is written whole, as every write writes a job; a job whose lease has ended, that another fence or run holds, or that is not Running is as it was, and the write says so") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val now = storage.reading(_.now)
+    val leased = queuedJob("a").copy(state = JobState.Running, attempts = 1, fence = 3L, until = Some(now.plusSeconds(300)), completed = 2, total = Some(7))
+    val recorded = leased.copy(state = JobState.Queued, attempts = 0, until = Some(now.plusSeconds(60)), error = Some(Jobs.transientCode), failureStage = Some(IndexingStage.Annotation), consecutive = 1,
+      completed = 0, total = None)
+    put(storage, leased)
+    val before = head(storage)
+    assert(storage.writing(JobDocs.putLeased(_, leased, recorded)))
+    assertEquals((kept(storage, leased.id), head(storage)), (Some(recorded), before + 1))
+    val written = document(fixture, leased.id)
+    put(storage, recorded)
+    assertEquals(document(fixture, leased.id), written, "the document that a write of the job whole leaves")
+    def refused(stands: StoredJob, read: StoredJob): Unit = {
+      put(storage, stands)
+      assert(!storage.writing(JobDocs.putLeased(_, read, recorded)), s"$stands read as $read")
+      assertEquals(kept(storage, leased.id), Some(stands))
+    }
+    refused(leased.copy(until = Some(now.minusSeconds(1))), leased.copy(until = Some(now.minusSeconds(1))))
+    refused(leased.copy(until = Some(now)), leased.copy(until = Some(now)))
+    refused(leased.copy(until = None), leased.copy(until = None))
+    refused(leased.copy(fence = 4L), leased)
+    refused(leased.copy(run = UUID.randomUUID()), leased)
+    refused(leased.copy(state = JobState.Queued), leased)
+    assertEquals(intercept[IllegalArgumentException](storage.writing(JobDocs.putLeased(_, leased, recorded.copy(id = UUID.randomUUID())))).getMessage, "requirement failed: a job is written in the place of its own document")
   }}
 
   test("the renewal of the claim order writes every unfinished job, and only its time and its class: it waits from the one time given, as bulk work when it was retried and as fresh work otherwise; a finished job is as it was; made again it changes the time alone") { MongoFixture { fixture =>
@@ -189,8 +221,8 @@ final class MongoJobDocsTest extends munit.FunSuite {
     def ids(jobs: Seq[StoredJob]): List[String] = jobs.map(_.id.toString).toList
     assertEquals(storage.reading(JobDocs.all(_, all.map(_.id) ++ List(UUID.randomUUID(), older.id))).sortBy(_.id.toString), all.sortBy(_.id.toString).toVector)
     assertEquals(storage.reading(JobDocs.all(_, Nil)), Vector.empty[StoredJob])
-    assertEquals(storage.reading(JobDocs.unfinished(_, source)).sortBy(_.revision), Vector(older, headJob))
-    assertEquals(storage.reading(JobDocs.unfinished(_, UUID.randomUUID())), Vector.empty[StoredJob])
+    assertEquals(storage.reading(JobDocs.unfinished(_, source, "a")).sortBy(_.revision), Vector(older, headJob))
+    assertEquals(storage.reading(JobDocs.unfinished(_, UUID.randomUUID(), "a")), Vector.empty[StoredJob])
     assertEquals(ids(storage.reading(JobDocs.read(_, JobDocs.Unfinished))).sorted, ids(all.filter(_.unfinished)).sorted)
     val owned = all.filter(_.owner == "a").sortBy(_.id.toString)
     assertEquals(storage.reading(JobDocs.read(_, JobDocs.owned(List("a")))), owned.toVector, "an owner's jobs, of every state, by their ids")

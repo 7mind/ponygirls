@@ -102,7 +102,9 @@ sealed trait WriteUnit extends ReadUnit {
     * of an indexed array). The counts of a unit add up, whoever of its stores declares them. A count that takes the
     * unit beyond the store's bound of a unit ([[MongoLimits.unitDocuments]], [[MongoLimits.unitIndexEntries]]) fails
     * the unit `unit-too-large`, here and not at the server, whose answer beyond that bound is not one
-    * ([[MongoStore.UnitDocuments]]). The runtime counts nothing itself: a write that no call declared is not counted. */
+    * ([[MongoStore.UnitDocuments]]). A count that is refused is not counted: a caller that goes on with the unit has
+    * what the unit had declared before. The runtime counts nothing itself: a write that no call declared is not
+    * counted. */
   def admit(documents: Long, indexEntries: Long): Unit
 }
 
@@ -118,10 +120,11 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
   def admit(documents: Long, indexEntries: Long): Unit = {
     require(documents >= 0 && indexEntries >= 0, "what a unit writes is counted from 0")
     if (!writing) throw new IllegalStateException("a unit that only reads writes nothing")
-    this.documents = Math.addExact(this.documents, documents)
-    this.indexEntries = Math.addExact(this.indexEntries, indexEntries)
-    if (this.documents > limits.unitDocuments || this.indexEntries > limits.unitIndexEntries) throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(new IllegalStateException(
-      s"a unit would write ${this.documents} documents and ${this.indexEntries} index entries, and one unit of this store writes at most ${limits.unitDocuments} and ${limits.unitIndexEntries}")))
+    val counted = (Math.addExact(this.documents, documents), Math.addExact(this.indexEntries, indexEntries))
+    if (counted._1 > limits.unitDocuments || counted._2 > limits.unitIndexEntries) throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(new IllegalStateException(
+      s"a unit would write ${counted._1} documents and ${counted._2} index entries, and one unit of this store writes at most ${limits.unitDocuments} and ${limits.unitIndexEntries}")))
+    this.documents = counted._1
+    this.indexEntries = counted._2
   }
   private[mongodb] def aged: Boolean = System.nanoTime() - opened >= limits.unit.toNanos
   /** The time a statement sent now may take on the server: `asked`, or the store's bound of a statement, and no more
