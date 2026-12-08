@@ -258,9 +258,19 @@ private[mongodb] object JobDocs {
   val Unfinished: Query = Query(unfinishedStates).hinted(QueueToday.keys)
   /** The jobs of the sources of `owners`, of every state, in the order of their ids: through [[Owner]]. */
   def owned(owners: Seq[String]): Query = Query(Filters.in(Owned, owners*)).sorted(ascending(Id)).hinted(Owner.keys)
-  /** The unfinished jobs of a source, of every revision and profile: through [[Key]]. A source has few. */
+  /** The unfinished jobs of the source `source` of `owner`, of every revision and profile: through [[QueueToday]],
+    * the index that leads with a job's state, by the two unfinished states, the owner and the source. So the read
+    * examines none of the source's finished jobs, however long the source's history is: with no profile named, the
+    * server passes from the keys of one profile to those of the next, and examines a few keys for each state and
+    * profile that an unfinished job of the store has. A source has few unfinished jobs. */
+  def unfinished(unit: ReadUnit, source: UUID, owner: String): Vector[StoredJob] =
+    read(unit, Query(Filters.and(unfinishedStates, Filters.eq(Owned, owner), Filters.eq(Source, source.toString))).hinted(QueueToday.keys))
+  /** [[unfinished]] for a caller that does not know the source's owner, which is read first: every job states its
+    * source's owner, which never changes, so it is that of the source's first job by [[Key]], one key and one
+    * document. A source that has no job has no unfinished one. Two statements. */
   def unfinished(unit: ReadUnit, source: UUID): Vector[StoredJob] =
-    read(unit, Query(Filters.and(Filters.eq(Source, source.toString), unfinishedStates)).hinted(Key.keys))
+    collection.in(unit).first(Query(Filters.eq(Source, source.toString)).hinted(Key.keys).projected(Doc(Owned -> Doc.int(1))))
+      .fold(Vector.empty[StoredJob])(first => unfinished(unit, source, Stored(collection.name, first).text(Owned)))
 
   /** The Running jobs of `profile` of the sources of `owners`, whole, at most `limit`: through [[QueueToday]]. */
   def running(unit: ReadUnit, profile: String, owners: Seq[String], limit: Int): Vector[StoredJob] =

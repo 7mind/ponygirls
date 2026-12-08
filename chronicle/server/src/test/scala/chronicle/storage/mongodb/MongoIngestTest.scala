@@ -361,6 +361,34 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     assertEquals(sourceOf(storage, id).head, 4)
   }}
 
+  test("a head switch reads its source's unfinished jobs and none of the finished ones: of a source with a thousand finished jobs of older revisions and one unfinished, the unit that names the next revision examines the keys of the queue's index that hold the one, and fetches the one document") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val request = revision(identity(), 0, List("u1" -> "first question"))
+    val first = storage.ingest("a", request)
+    val id = first.sessionId
+    // A history of a thousand revisions, each with its job, ended: the head is revision 1001, whose job is Queued.
+    val (one, queued) = (revisionOf(storage, id, 1), jobOf(storage, first.jobId))
+    storage.writing { unit =>
+      (1 to 1000).foreach(number => JobDocs.put(unit, queued.copy(id = if (number == 1) queued.id else UUID.randomUUID(), revision = number).superseded))
+      JobDocs.put(unit, queued.copy(id = UUID.randomUUID(), revision = 1001))
+      Revisions.insert(unit, one.copy(revision = 1001))
+      Sources.advance(unit, id, 1001)
+    }
+    // Other owners' and other sources' unfinished jobs, of the same profile.
+    (0 until 20).foreach(index => storage.ingest(if (index % 2 == 0) "a" else "b", revision(identity(), 0, List("o" -> "another session"))))
+    val log = new StatementLog(fixture)
+    var next = Option.empty[IngestReceipt]
+    val statements = try log.during { next = Some(storage.ingest("a", again(request, 1001))) } finally log.close()
+    val jobs = statements.filter(statement => statement.collection == "ch_jobs" && statement.operation == "query")
+    assertEquals(jobs.map(statement => (statement.plan, statement.answered, statement.documents)), Vector((Some("IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"), 1L, 1L)), jobs.mkString("; "))
+    assert(jobs.forall(_.keys <= 4), s"the keys of the unfinished jobs of the profile that lie before and at the source's: ${jobs.mkString("; ")}")
+    // The head's job ended superseded and the next revision's is queued: what the switch did before, by the other reading.
+    val of = fixture.db.rows("ch_jobs").map(JobDocs.job).filter(_.source == id)
+    assertEquals(of.groupMapReduce(_.state)(_ => 1)(_ + _), Map(JobState.Failed -> 1001, JobState.Queued -> 1))
+    assertEquals((next.map(_.revision), of.filter(_.unfinished).map(job => (job.id, job.revision)), of.filter(_.revision == 1001).map(job => (job.state, job.error))),
+      (Some(1002), Vector((next.get.jobId, 1002)), Vector((JobState.Failed, Some(Jobs.supersededRevision)))))
+  }}
+
   test("the unit that may write decides again at its own state, in one process: a request that another ingest stored meanwhile answers that ingest's receipt, and the revision is there once; a source that another request advanced is a conflict that names the new head; a source's first revision by two requests is one source, the other's; an owner disabled meanwhile is unauthorized, and nothing is written") { MongoFixture { fixture =>
     val seam = new CaseSeam
     val storage = started(fixture, seam = seam)

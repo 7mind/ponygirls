@@ -77,7 +77,9 @@ private[mongodb] final case class Naming(receipt: IngestReceipt, documents: Long
   *
   * '''Jobs''' ([[naming]], `Jobs.switched`): the unfinished jobs of older revisions end superseded, but a Running one
   * whose lease has not ended at the unit's judging instant ([[JobDocs.judged]]); the new head's job is queued, and
-  * waits since, and in the class of, the predecessor that `Jobs.successorOrder` names. */
+  * waits since, and in the class of, the predecessor that `Jobs.successorOrder` names. The unfinished jobs are read
+  * by the queue's index of the jobs' states ([[JobDocs.unfinished]]), so a head switch reads none of the finished
+  * jobs of its source's history. */
 private[mongodb] object Ingest {
   /** The last revision a source can have: a revision is an `Int`. */
   val MaxRevision: Int = Int.MaxValue
@@ -191,7 +193,7 @@ private[mongodb] object Ingest {
     val (id, next) = (cut.revision.source, cut.revision.revision)
     Check(source.forall(_.id == id) && source.fold(0)(_.head) + 1 == next, "internal", "an ingest's content was cut for another head")
     val judged = JobDocs.judged(unit)
-    val unfinished = source.fold(Vector.empty[StoredJob])(known => JobDocs.unfinished(unit, known.id)).filter(_.revision < next)
+    val unfinished = source.fold(Vector.empty[StoredJob])(known => JobDocs.unfinished(unit, known.id, known.owner)).filter(_.revision < next)
     val (kept, ended) = unfinished.partition(job => ClaimRule.leased(job.ruled, judged))
     val superseding = JobDocs.superseding(unit, ended, checkpoints)
     def predecessors(of: Vector[StoredJob]): List[Jobs.Predecessor] =
