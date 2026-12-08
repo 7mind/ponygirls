@@ -226,8 +226,9 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     val log = new StatementLog(fixture)
     val statements = try log.during(assertEquals(storage.ingest("a", again(second, 2)).revision, 3)) finally log.close()
     val decision = Vector("ch_users query", "ch_sources query", "ch_receipts query", "ch_targets query")
-    assertEquals(statements.map(_.named), (decision :+ "ch_revisions query") ++ decision ++ Vector("ch_ingests query", "ch_jobs query", "ch_revisions insert", "ch_sources update", "ch_jobs update", "ch_jobs insert",
-      "ch_receipts insert", "ponygirls_store findAndModify"), "the head's document is read once, without its envelope, and the one unit that writes ends the head's job and queues the next")
+    assertEquals(statements.map(_.named), (decision :+ "ch_revisions query") ++ decision ++ Vector("ch_ingests query", "ch_jobs query", "ch_windows query", "ch_revisions insert", "ch_sources update", "ch_jobs update",
+      "ch_jobs insert", "ch_receipts insert", "ponygirls_store findAndModify"),
+      "the head's document is read once, without its envelope, and the one unit that writes reads the head's job and what it keeps for its windows, ends it and queues the next")
     assert(!statements.exists(_.scanned), statements.mkString("\n"))
     val r3 = revisionOf(storage, id, 3)
     assertEquals((r3.base, r3.messages, r3.files, r3.chain, held), (1, 4, r2.files, r2.chain, two))
