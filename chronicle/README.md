@@ -1520,6 +1520,109 @@ its revision (`Content.claimed`).
   message of megabytes; one state while a revision lands; the costs, the bounds and `deadline`. `CaseSeam`
   (`MongoIngestTest.scala`) is a case's place before a named unit or inside it before its commit.
 
+**Jobs: the queue, its claims, the operations of a claimed job and the records of a failure** (unit C3a of the build;
+`JobDocs.scala`, `MongoAttempt.scala`, `Authority.scala`, `Claims.scala`, `ClaimOperations.scala`, `Records.scala`,
+`QueueStart.scala`). Built: of `JobClaims` both claims; of `SessionArchive` `defer`, `renew`, `authorizeModelDispatch`,
+`progress`, `fail`, `holdTransient` and `holdProvider`; of `ArchiveLifecycle` `reseedClaimOrder` and what a start does
+with jobs (`JobPorts.startJobs`). The annotation ledger and the accepted work (`IndexCheckpoints`) are the second part
+of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is the ports' own (`ClaimRule`,
+`FailureRecord`): the storage reads the facts in a unit, asks, and applies the answer.
+
+- `ch_jobs` holds a document a job under the job's id, and `JobDocs` is the one object that writes it (`put` a job
+  whole, `putLeased` a job whole only while its lease has not ended at the write, `queued` a new one, `superseded`,
+  `reseed`): the ingest's head switch, the claims, the operations, the records, a publication's switch and the
+  start change a job through it. A document whose order keys are not its job's is `stored-row`, as one without a
+  field is. Beside the job's own fields (source, owner,
+  profile, run, revision, state, fence, attempts, the end of its lease or hold, its last failure with its stage, its
+  window counts, the epochs of its last take, since when it waits and its class; a time in microseconds, what a job
+  lacks as null) each write derives two order keys (`sized`: Queued with a window count; `since`: the time since
+  which it waits, the largest number for a job without one) and what the job costs a status page as it is kept and
+  as it is shown parked. Four indexes, each over every job (the runtime has no partial index): `key` (source,
+  revision, profile; unique), `queue_today` (state, profile, owner, source), `queue_waiting` (state, profile, sized,
+  bulk, since, source) and `owner` (owner, `_id`). A renewal and a progress report change no key of any.
+- **The judging instant** (`JobDocs.judged`). The store's clock has whole milliseconds, and so has every stored end
+  of a lease or a hold. A unit judges them a microsecond after its reading of the clock, and counts a new end from
+  the reading itself: an end that equals the reading has been reached and passed, so a lease of no seconds has ended
+  for the next unit while the clock stands, as in the in-memory archive. Every concern that judges a lease or a hold
+  judges it there.
+- **A claim's authority** (`Authority`, `Standing`) is four documents of one state, each read by its id: the job,
+  its source, the owner's user and the owner's target, with the owners' indexing and the profiles the deployment
+  executes. The source stands for the revision, whose document is written once and never changed. A unit judges
+  the claim's lease at its judging instant. No other unit takes effect between a unit's reads and its writes, so
+  the job it writes is the job it read; but a lease ends by the clock and needs no writer, so **a failure's record
+  judges the lease again at the write itself**: its statement writes the job only while the job is Running under
+  the claim's fence and run and the stored end of the lease is later than the server's clock at that statement
+  (`JobDocs.putLeased`: `$$NOW`, which moves on inside a unit). A lease that ends while the record is made leaves
+  the job as it was, and the record answers what it answers a claim that is no longer current; its unit has then
+  sent a write that changed nothing, and ends as a unit that wrote. A renewal, a progress report and a deferral are
+  decided at the judging instant alone (the port asks no more of them; a renewed lease is counted from that
+  instant), and a parking needs no lease. A claim whose attempt this storage did not hand out is refused,
+  `internal`, by every operation that reads the attempt (`MongoAttempt.of`).
+- **A claim is a unit that only reads, and then units that write only where that read found work** (`Claims`). The
+  read asks the users and their targets (two reads by id for one owner, both collections whole for all), then for
+  each target profile the Running jobs of the asked owners, whole, with the sources of those the rule can end or
+  replace, and the first `ClaimRule.maxProbes` Queued candidates in the claim's order: today's order by
+  `queue_today`, the waiting order for each step of the lane by `queue_waiting`, where a step that admits several
+  classes or sizes is a merge of at most six ranges of the index and no sort; then the sources of the Queued jobs
+  found. A Queued job of a source with a Running job is offered only where the rule ends that Running job
+  superseded in the same state, so a unit that ends a job takes the job that waited for it when that is the rule's
+  first. `ClaimRule` is asked over exactly these jobs. A poll that finds nothing writes nothing. Otherwise one unit ends superseded what the rule ends before it
+  selects, where the read found any, and one unit ends the lease-exhausted jobs and takes the job; each reads the
+  queue again and decides in its own state. In a process the units that write run one after another; between
+  processes the one that ends later is refused `conflict-with-writer`, has taken and ended nothing, and its caller
+  makes the claim again. Nothing is ever held, so no candidate is passed and no claim ends `Contended`.
+- **The operations of a claim and the records of a failure** are one unit each: the authority's four reads and the
+  job's one document. A unit that finds its claim no longer current, or nothing to change, writes nothing and moves
+  no head. A record keeps the job's fence, so a repeated call finds the job as the record left it and answers the
+  record (a provider's record only while the owner's indexing admits the claim: `Ended` otherwise, as the port says
+  of it). A hold's end is the unit's reading of the store's clock and the delay. A hold is a try that its deadline
+  bounds (`within`): refused `Unavailable` before it begins, or answered, or cut with `OutcomeUnknown` while its
+  unit goes on; the same call made again runs after it.
+- **A start and the renewal of the claim order.** The jobs' step of a start reads every unfinished job with its
+  source's head, ends those of older revisions superseded and gives the others a missing time and class; it is
+  decided before the first phase writes and counted with the phase's unit. `reseedClaimOrder` is one unit of two
+  uniform updates over the unfinished jobs, which it counts first, admits, and then reads whole: a job whose
+  document the storage did not write so fails it, `stored-row`, where the updates would pass it over.
+- **Bounds.** Every unit that can write many documents counts them before its first write and is refused
+  `UnitTooLarge` beyond the bounds of a unit: a job written is one document and five index entries, so production's
+  bounds admit a renewal of the claim order of 20 000 unfinished jobs, and a start that ends or fills that many less
+  what the rest of its unit writes. A claim judges at most `JobLimits.running` Running jobs of the owners it asks
+  (4096; `internal` beyond, because each decides what the rule may take), so its largest unit writes 4097 jobs; it
+  names at most `JobLimits.asked` owners in a statement (1000) and reads more in groups.
+- **Other than on ClickHouse.** A renewal, a progress report and a deferral judge the lease once, at their unit's
+  judging instant, and not again at the commit: one whose unit came to its write after the lease's end is written
+  (a unit lasts at most the store's bound of a unit), where the storage on ClickHouse answers false; a failure's
+  record judges it again at its write, as there. A lease of no seconds has ended for the next unit at once (there: once the store's millisecond has
+  passed). A claim reads every Running job of the owners it asks (there: those the rule can act on), which grows
+  with the jobs in work, and its candidates of the waiting order pass by the Queued jobs of owners it does not ask.
+  The renewal of the claim order and a start's jobs are bounded by the documents of one unit. A job is one document
+  with its indexes (there: five rows), and a time is kept in microseconds.
+- What it costs, in statements of the storage's collections as the server's profiler keeps them (`MongoJobCostsTest`;
+  a unit reads the store's clock by one statement more, and a unit that wrote ends with its commit): a poll that
+  finds no job 4 for today's order (the users, the targets, the Running jobs, the candidates) and 5 for a lane (a
+  statement for each of its two steps); a claim that takes a job 13 (the poll's four with the job's source and its
+  revision, then the unit: the same reads again, the job's document, the store's head); `renew`, `progress`, `defer`,
+  `fail` and a hold 6 (the authority's four reads, the job's document, the store's head), and 4 where nothing
+  changes; `authorizeModelDispatch` 4; `reseedClaimOrder` 6 (the layout, the count, the jobs, two updates, the
+  head). A claim that finds a Running job whose lease has ended, or of another indexing epoch, reads that job's
+  source by a statement of its own, before the candidates. The candidates are read by an `IXSCAN` of their index in
+  its order: a read examines the keys it answers, those it passes by (held jobs, jobs without attempts left, jobs of
+  owners that are not asked) and at most one more for each range, whatever the queue holds behind. The other reads
+  of jobs go by an index too: an owner's jobs by `owner` in the order of their ids (a page examines the keys it
+  skips and answers, also where it reads only what the jobs cost a status page, and a count reads keys alone), a
+  source's unfinished jobs by `key`, every unfinished job by `queue_today`.
+- Tests: `MongoJobDocsTest` (the document and its types, the keys and costs a write derives, the writes, the reads,
+  and the candidates of both orders against the rule's order and conditions over generated jobs), `MongoAuthorityTest`
+  (what each of the four documents must say for a claim to be current), `MongoJobsTest` (two workers of a process and
+  two processes never hold one job; a claim's unit that another process overtook is refused and has taken nothing; a
+  claim decides again in its unit, and a take that ends a job takes the job that waited for it; the three answers
+  of a record with a deadline; a record whose lease ends inside its unit, and a renewal, a progress report and a
+  deferral in the same place; a provider's and a transient record repeated; a claim with another kind of attempt;
+  a hold by the store's clock; a lease of no seconds; parking; the bounds of a claim's reads and of its units; a
+  start's step and the renewal of the claim order with their bounds), `MongoClaimRuleTest` (over generated queues, a claim of either order does what
+  `ClaimRule` says of the whole queue and writes a unit only where the rule changes a job) and `MongoJobCostsTest`.
+  The suites write their sources and revisions through the documents' own writers.
+
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
 
@@ -1629,6 +1732,149 @@ its revision (`Content.claimed`).
   whose ids order one way by UTF-16 units and the other way by UTF-8 bytes. Not held by a case of this store: a
   read's one state while a write lands between its statements (the runtime has no seam between the statements of a
   unit; the sentence is the runtime's, which `MongoStoreSuite` holds).
+
+**The search index and the hints of an expression** (unit C5 of the build; `SearchEntry.scala`,
+`SearchStatements.scala`, `SearchPorts.scala`, `MongoExpressionHints.scala`). Of `SearchIndex`, `search` in its
+three modes, `facets` and `tags` are built, each under a `SessionScope`, and `ExpressionHintStore`
+(`MongoExpressionHints` behind `CorpusExpressionHintIndex`, which `MongoStorage.hints(order, clock)` gives).
+`SearchIndex.embeddingProgress` and the archive index are not built.
+
+- **No collection of its own, and no unit of it writes.** A read is one unit that only reads, of one state, and ends
+  as every read that can return indexed content: the indexing epoch read again in a second unit (`Reads.answered`).
+  It reads what the units of a publication wrote. `ch_words`, a piece's search entry under the piece's key
+  (`SearchEntry.of(chunk)`): `w`, the words of the piece's text, summary and tags by the lexical rule, each once;
+  `c`, how often each stands there; `id`, the chunk's id; and the index `owned` (owner, `w`), the one index that
+  holds a word. `ch_vectors`, the piece's vector in single precision, with no index beside the key's. `ch_pieces`,
+  the chunk and what its row costs a read. `ch_published`, the scope document of a published source: its view, the
+  cost of the published revision's description, the values a filter asks, the runs of pieces that the generation
+  holds, and the session's tags with their folds; an index on the owner. And content's `ch_sources` and
+  `ch_revisions`. A piece's search entry adds one index entry for its key and one for each word that differs, one
+  for a piece without a word, to the unit that writes it (`SearchEntry.entries`, which the server's own count of the
+  keys confirms): 1 708 for a piece of the largest size that the profile admits (695 words of a fragment of 2 048
+  bytes, 500 of a summary, 512 of 16 tags), so a unit of the largest pieces holds 58 of them.
+- **The corpus** is the published sources of the owners whose sessions the reader may read (`Users.readable`: an
+  enabled user its own) while the owners' indexing is on. It stands inside every statement that ranks, counts or
+  lists: `owner` among those owners, the filter (project and branch exactly, the start between the bounds'
+  microseconds, each tag among the session's tags) and the scope. **A piece is of the corpus exactly when a run of
+  its source's scope document holds its generation and its ordinal**: an entry of a staged generation, of a replaced
+  lineage or of a piece that a later version wrote again is in no run, whether or not a retirement has removed it. A
+  scope's sessions are taken among the sessions the reader may read, published or not, by two statements at the
+  most (the ids, and the sources that carry a producer's session id, by the index of an owner's producers); more
+  than 1,000 are refused `invalid`, never cut, also for a reader whose indexing is off.
+- **Lexical.** The language is `words` (`chronicle.SearchWords`), as on ClickHouse, and `MongoSearchTest` holds the
+  store equal to the in-memory reference over generated texts. One statement over the entries: by the index, the
+  owners' entries that hold the first word; of each fetched entry the other words and the scope; the score from
+  `c`; the scope document of the entry's source joined by its id, with the filter, and the test of its runs, once
+  an entry (two entries of one source and generation can differ in being held); a session's best entry, the count
+  of the sessions and the page in the port's order. The server reads the index by the first word it is given, so a
+  text of several words first asks, of at most 8 of them, how many of the owners' entries hold each (counted off
+  the index, up to 100 000) and puts the rarest first: that changes what a read costs and no answer. The empty text
+  is one statement over the scope documents, a text without a word none.
+- **Semantic and hybrid.** A semantic leg is exact, under a scope too: one statement goes from the corpus's scope
+  documents to the vectors of each of their runs, a range of the vectors' keys (`<generation>/<ordinal>` orders a
+  generation's vectors, so `ch_vectors` needs no index of its own: the statement examines the vectors of the runs
+  and no other, `MongoSearchCostsTest`), compares each with the query's vector (`$similarityCosine`) and answers
+  the nearest 1,000 pieces. A filter and a scope cut what it compares. A hybrid search adds the 1,000 entries that
+  match the text best, the similarity of those that the window does not hold and the lexical score of the window's
+  pieces that match. The sessions, their scores (for a hybrid search the reciprocal of 60 plus a piece's rank by
+  similarity plus, where it matches, the reciprocal of 60 plus its rank by lexical score) and the page are computed
+  in the process, over at most 2,000 pieces.
+- **Facets, the tag catalog and the hints.** `facets` and `tags` are one statement each over the owners' scope
+  documents: the answer, and beside it what the read asks of the corpus as a whole (a publication that is not in a
+  current format, and not retired, refuses them `unavailable`). The hints of a field of the archive read the
+  reader's sources and the descriptions of their heads, a thousand a statement, at every call; for a tag field
+  also the tags of what is published, by one statement that asks their stored folds for the prefix and orders and
+  bounds them on the server. The hints of the job list and of the collectors read what Activity reads
+  (`MongoActivity.read`).
+- **Refusals, charges and bounds** are the port's, in its order: the query's bounds; for a semantic leg the reader,
+  its target and the profiles of the corpus; a malformed scope or filter; the scope's bound; the vector. Then the
+  page's references, each hit's view (charged, then refused as a read of the session refuses it), and the hits' rows
+  from stored costs, before a revision or a chunk is fetched. Each statement of this concern's own in a read under
+  an admitted budget, and each of a hint's own, is ended by the server at the bound of a statement of every such
+  read (`ContentLimits.admittedStatement`, 5 seconds in production), any other at the store's bound of a statement
+  (20 seconds): the read fails `DeadlineExceeded` and returns nothing. A document of these collections that this
+  store's units do not write (folds that are not as many as the tags, a label that is no flag, a word without its
+  count) fails the read that reads it, `Fault` with the state `stored-row`.
+- **Limits of this store** (accepted for now and reported to the owner; the figures are of the table below, at a
+  load of 31 to 51):
+  - *The semantic leg is linear in the vectors it compares, on one thread*: 40 to 46 µs a vector of 1 024
+    dimensions, so 0.34 s for an owner of 8 000 pieces and 1.8 s for one of 40 000. By that rate a statement of an
+    admitted read ends at some 110 000 vectors and any statement at some 450 000; beyond, the read fails and
+    answers no partial window. The storage on ClickHouse compares the same vectors on several threads: its
+    statement takes 144 ms at 8 000 pieces (the table of "Storage on ClickHouse") and 712 ms for 200 000 vectors
+    in its design's measurement (`docs/drafts/20261201-1717-chronicle-clickhouse-design.md`), for which this
+    store's rate gives some 8 s. What a configuration that selects this store would need first: a runtime in which
+    one read asks several statements of one state at once, so that the leg is cut into parts that run side by
+    side. It is not built: a unit of `shared/mongodb-runtime` sends one statement at a time.
+  - *A lexical read costs the entries that hold its rarest word*: 28 to 33 µs for each entry that holds every word
+    of the text (its fetch, its score and the join of its scope document), a few µs for one that holds the rarest
+    word and not the others, and about 1 µs for one that a scope leaves out. A word in nearly every piece takes
+    0.23 s at 8 000 pieces and 1.1 s at 40 000; by that rate one owner's most frequent word passes the 5 seconds
+    of an admitted read from some 150 000 entries on. The storage on ClickHouse asks the engine's text index,
+    whose cost does not grow so: its statement takes about 100 ms at 2 000 and at 8 000 pieces (the same table),
+    and its design measured 12 ms for a lexical search of 800 000 pieces. PostgreSQL met the same at a word in 1.5
+    million pieces and, above 200,000 matching pieces, ranks a session by its first 8 (`LexicalRanking`); every
+    matching piece is ranked here, and no such rule is built.
+  - *A filter and a scope do not narrow a lexical read*: they are asked of each fetched entry and of the joined
+    scope document, so a scoped read costs at most what the unscoped one does (28 ms against 506 ms for a frequent
+    word under a scope of 10 sessions) and never less than the index's keys of the word. The semantic leg is
+    narrowed by both.
+  - *The hints read every head of the reader at every keystroke*, as on ClickHouse and as Activity's reads: 30 ms
+    for 500 heads, 138 ms for 2 500.
+- **Other than on ClickHouse.** The words of a piece are an indexed array of a document of their own beside the
+  piece, an index entry a distinct word, where that storage asks the engine's text index over a column of the
+  piece's row; so what a part of a publication writes is bounded by its words (above). A lexical page is ranked,
+  counted and cut by its statement, a semantic and a hybrid one in the process after the legs' statements, where
+  that storage does each in one statement; a search with hits is 7 to 20 statements where that storage's is 9, or
+  11 under a scope. Every statement that the server ends fails the read `DeadlineExceeded`, also a read by key
+  (that storage's reads by key fail `Unavailable` at the engine's bound). The limits above.
+- **What it costs** (`MongoSearchCostsTest`, by the server's profiler, which also pins each read's statements and
+  that none reads a collection without an index: an owner of 500 published sessions of 16 pieces, 8 000 pieces, and
+  then of 2 500, 40 000 pieces; a piece of 80 words drawn from 100 000 by Zipf's law, a tag of 5 000 and a vector
+  of 1 024 dimensions; a page of 20 hits without a budget; five reads each, the median; one run on the suites'
+  owned server, at a 1-minute load of 31 to 51). "Examined" is what the server says the statement that ranks or
+  counts examined: for a text with words the index's keys of the word it is read by and one key for each joined
+  scope document, each with its document; for the others the scope documents and, for a semantic leg, the vectors
+  of their runs. A read under an admitted budget is one statement more, the stored costs of the page's chunks.
+
+  | Read | Statements | At 8 000 pieces: examined; the read | At 40 000 pieces |
+  |---|---|---|---|
+  | `search`, lexical, two words, one of them rare (2 and 24 sessions found) | 9, two of them the counts | under 100 keys, after counts of 3 598 keys and of under 100; 7 ms | under 100 keys, after counts of 18 048 and of under 100; 8 ms |
+  | `search`, lexical, two words of medium frequency | 9 | 400 keys, after counts of 539 and 372; 10 ms | 1 842 keys, after counts of 2 533 and 1 733; 14 ms |
+  | `search`, lexical, two frequent words | 9 | 3 112 keys, after counts of 3 598 and 2 174; 41 ms | 15 693 keys, after counts of 18 048 and 10 849; 172 ms |
+  | `search`, lexical, one frequent word (in 3 598 and 18 048 pieces) | 7 | 7 197 keys; 118 ms | 36 097 keys; 506 ms |
+  | `search`, lexical, the most frequent word (in nearly every piece) | 7 | 15 995 keys; 232 ms | 79 943 keys; 1.1 s |
+  | `search`, lexical, one frequent word, under a scope of 10 sessions | 8 | 3 665 keys; 12 ms | 18 123 keys; 28 ms |
+  | `search`, lexical, one frequent word, a project of ten | 7 | 7 197 keys; 169 ms | 36 097 keys; 624 ms |
+  | `search`, lexical, the empty text (every session is a hit) | 8 | 500 documents; 9 ms | 2 500 documents; 15 ms |
+  | `search`, semantic | 12 | 8 500 documents; 340 ms | 42 500 documents; 1.8 s |
+  | `search`, semantic, a project of ten | 12 | 1 300 documents; 44 ms | 6 500 documents; 180 ms |
+  | `search`, semantic, under a scope of 10 sessions | 13 | 170 documents; 19 ms | 170 documents; 21 ms |
+  | `search`, hybrid, two words of medium frequency | 18; 20 at the larger size, where two more answers come in two parts | 8 500 documents and 399 keys; 345 ms | 42 500 documents and 1 841 keys; 1.7 s |
+  | `facets`; with a project | 4 | 500 documents; 7 ms; 3 ms | 2 500 documents; 25 ms; 25 ms |
+  | `tags`, a page of 100 | 4 | 500 documents; 9 ms | 2 500 documents; 49 ms |
+  | `ExpressionHintStore.read`, a tag field of the archive by a prefix | 8; 12 at the larger size (the heads' descriptions a thousand a statement) | 500 sources, 500 revisions and 500 scope documents; 30 ms | 2 500 of each; 138 ms |
+
+  The statements of a lexical search of two words under an admitted budget are ten: the reader's user; the two
+  counts; the search; the page's sources; the stored costs of its chunks; the revisions' descriptions; the chunks;
+  and the indexing epoch twice, of the read's state and of a second unit. A semantic search under a budget is 13:
+  the user and its target; the corpus as a whole; the window, whose answer comes in two parts; the chunks' ids and
+  the scope documents of the page's sessions by their keys; then the six that end a lexical search. A scope adds
+  one statement or two.
+- Tests. `MongoSearchTest` (13 cases), over documents that it plants through the writers of the publications
+  (`MongoSearchCorpus`: `PieceWrite`, a generation's document with the runs of a root or of a version,
+  `Published.of` and `put`) and against the in-memory index under one configuration, with the charges of both: the
+  largest piece's entry and the server's count of its keys; the lexical rule over generated texts; semantic, hybrid
+  and lexical searches, facets and tags over a corpus of more pieces than a leg's bound, under filters and scopes;
+  that the entries of a staged generation, of a replaced lineage and of pieces that a version wrote again
+  contribute no hit, score, place in a window, count or tag, before and after the switches; the tag catalog's pages
+  under a bound of the start; a scope at 1,000 and at 1,001 sessions, also for a reader whose indexing is off; the
+  hints' published tags, and `unavailable` while a publication is stale; `stored-row`; and the bound of an admitted
+  read's statement, which a suite makes one millisecond. `MongoSearchCostsTest` (2 cases): above. The leg
+  `ExpressionHintsMongoTest`, declared in `MongoSearchLegs.scala`: the contract's 7 cases that name no part, over
+  the seed that `MongoHintSeed` plants; its case of the published tags names Publications and Search, and 3 name
+  Accounts. `SearchIndexContract` has no leg yet: its cases name Content, Jobs, Publications and Search, and
+  `MongoSearchHooks.parts` states Search once the publications' units are there to run them.
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-mongodb.sh` (the part `mongodb` of
 `scripts/test.sh`; the check `chronicle-mongodb-jvm`, a member of `verify-chronicle`) runs the suites whose names hold

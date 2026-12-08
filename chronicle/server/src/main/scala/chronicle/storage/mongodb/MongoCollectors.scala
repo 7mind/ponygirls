@@ -25,12 +25,14 @@ private[mongodb] object Collectors {
   private val Report = "report"
   private val Received = "received"
   private def id(owner: String, collector: String): String = Keys.of(Keys.text(owner), Keys.text(collector))
-  /** The report of a document and when it was received. A report that the wire does not read, and one whose sequence
-    * is not the document's, is no document of this store's. */
-  private def kept(document: BsonDocument): (CollectorProgressUpdate, Instant) = {
+  /** The report of a document of `owner`'s and when it was received. A report that the wire does not read, one whose
+    * sequence is not the document's and one of another collector than the document's key names is no document of
+    * this store's. */
+  private def kept(owner: String)(document: BsonDocument): (CollectorProgressUpdate, Instant) = {
     val stored = Stored(collection.name, document)
     val report = try Wire.decode(CollectorProgressUpdate.codecJson, Wire.parse(stored.text(Report))) catch { case _: DomainError => throw MongoFailure.stored(collection.name, Report) }
     if (report.sequence != stored.long(Sequence)) throw MongoFailure.stored(collection.name, Sequence)
+    if (stored.id != id(owner, report.collectorId)) throw MongoFailure.stored(collection.name, "_id")
     report -> stored.instant(Received)
   }
   /** The sequence of the report that the store keeps of the owner's collector in the unit's state. */
@@ -45,7 +47,7 @@ private[mongodb] object Collectors {
     * and the store keeps. */
   def of(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): List[(CollectorProgressUpdate, Instant)] = {
     val owned = Query(Keys.under(Keys.text(owner)))
-    collection.in(unit).all(within.fold(owned)(bound => owned.within(bound))).map(kept).toList.sortBy(_._1.collectorId)(using Keys.textOrder)
+    collection.in(unit).all(within.fold(owned)(bound => owned.within(bound))).map(kept(owner)).toList.sortBy(_._1.collectorId)(using Keys.textOrder)
   }
   /** The document of the owner's collector with `report` as its last report, in the place of the one before. An
     * instant beyond what 64 bits of microseconds hold is no time of a receipt: `ArithmeticException`, and nothing is
