@@ -631,6 +631,46 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val rows=read(s,statement,"SELECT id,lex>0 FROM scored")(r => uuid(r,1) -> r.getBoolean(2))
       assertEquals((rows.map(_._1).toSet,rows.collect { case (id,true) => id }.toSet,relations(s,statement,roomy,"lexical")("lexical")),(truth.map(_.id).toSet,holding,Nil))
       assertEquals(holding.size,450)
+    },
+    "specified: OR.R12, OR.R13: every candidate whose list satisfies the word query has its credit and no other has, at the bound and above it, in each way; a candidate whose list satisfies an excluded query is no candidate and the ranks of the others are numbered without it, in both modes; an excluded query of stop words alone excludes nothing; a statement in semantic mode reads lists only where it excludes" -> { (s,f) =>
+      val form=stored(s)
+      val built=admission(s,"a",project("rare"))
+      final case class Scored(id: UUID,credited: Boolean,lexical: Long,vector: Long,score: Double,distance: Double)
+      def rows(statement: SearchStatement): List[Scored] = read(s,statement,"SELECT id,lex>0,lr,vr,score,distance FROM scored")(r => Scored(uuid(r,1),r.getBoolean(2),r.getLong(3),r.getLong(4),r.getDouble(5),r.getDouble(6)))
+      def numbered(found: List[Scored],label: String): Unit = assertEquals((found.map(_.lexical).sorted,found.map(_.vector).sorted),((1L to found.size).toList,(1L to found.size).toList),s"$label: the ranks have no gap")
+      val admitted=oracle(s,"a",project("rare")).map(_.id).toSet
+      val (half,tenth)=(matching(s,"a",project("rare"),"half").toSet,matching(s,"a",project("rare"),"tenth").toSet)
+      assertEquals((half.size,tenth.size),(4500,900))
+      // The credit: 4,500 admitted pieces hold the word, which is above the bound 3 and under the product's.
+      for(module <- List(retrieval(s,bounded(3)),retrieval(s)); way <- List(VectorWay.Index,VectorWay.Sessions,VectorWay.Scope)) {
+        val found=rows(module.candidates(if(way==VectorWay.Scope) admission(s,"a",none,Some(f.rare++f.hidden)) else built,hybrid("half"),form,way))
+        val label=s"$way, ${found.size} candidates"
+        assert(found.size>=window && found.map(_.id).toSet.subsetOf(admitted),label)
+        assertEquals(found.filter(_.credited).map(_.id).toSet,found.map(_.id).toSet.intersect(half),label)
+        assert(found.exists(_.credited) && found.exists(!_.credited),label)
+        assert(found.forall(row => math.abs(row.score-((if(row.credited) 1.0/(60+row.lexical) else 0.0)+1.0/(60+row.vector)))<1e-12),label)
+        numbered(found,label)
+      }
+      // The exclusion, in hybrid mode: the candidates of both legs less those whose list holds the excluded word.
+      val module=retrieval(s)
+      val plain=rows(module.candidates(built,hybrid("half"),form,VectorWay.Sessions))
+      assert(plain.map(_.id).toSet.intersect(tenth).nonEmpty)
+      val excluding=module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),List(words("tenth"),words("the"))),form,VectorWay.Sessions)
+      val kept=rows(excluding)
+      assertEquals(kept.map(_.id).toSet,plain.map(_.id).toSet--tenth,"hybrid")
+      numbered(kept,"hybrid")
+      assertEquals(read(s,excluding,"SELECT count(*) FROM excluded")(_.getLong(1)),List(1L),"a query of stop words alone is no row of excluded")
+      assertEquals(rows(module.candidates(built,PieceText(SearchMode.Hybrid,east,Some(words("half")),List(words("the"))),form,VectorWay.Sessions)),plain,"stop words alone exclude nothing")
+      // In semantic mode: the vector leg's rows less those; no further candidate in the place of a dropped one.
+      for(way <- List(VectorWay.Index,VectorWay.Sessions)) {
+        val bare=module.candidates(built,semantic,form,way)
+        val dropping=module.candidates(built,PieceText(SearchMode.Semantic,east,None,List(words("tenth"))),form,way)
+        assertEquals((bare.sql.contains("ch_search_words"),dropping.sql.contains("ch_search_words")),(false,true),way.toString)
+        val (whole,left)=(rows(bare),rows(dropping))
+        assertEquals(left.map(_.id).toSet,whole.map(_.id).toSet--tenth,way.toString)
+        assert(left.size<whole.size && left.forall(row => !row.credited && math.abs(row.score-(1.0-row.distance))<1e-12),way.toString)
+        numbered(left,s"semantic, $way")
+      }
     }
   )
 }
