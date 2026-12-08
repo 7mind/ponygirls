@@ -14,7 +14,7 @@ import { ArchiveSearch, SEARCH_DIRECTORY_SUFFIX, SYSTEM_SEARCH_PORTS, type Searc
 import { SESSION_SETTING_TYPE, SESSION_THRESHOLDS_TYPE } from "./src/session-settings.ts";
 import { ArchiveSettings, createArchiveSettingsController, createArchiveSettingsControllerWith, newArchiveSettingsView, type ArchiveSettingsSnapshot } from "./src/settings.ts";
 import { stripStaleThinking } from "./src/stale-thinking.ts";
-import { decidePass, firstChanged, latestAnswer, markBefore, markRoom, type Pass } from "./src/cache-mark.ts";
+import { MARK_TYPE, UNMARKED_BATCH, decidePass, firstChanged, latestAnswer, markAt, markPlace, markRecord, markRoom, type Pass } from "./src/cache-mark.ts";
 
 export const PREFERENCE_FILENAME = "context-archive.json";
 export const BADGE_KEY = "context-archive";
@@ -332,7 +332,8 @@ export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: P
         const decision = decidePass(pass, firstChanged(plan.entries, branch), latestAnswer(branch), markable);
         pass = decision.pass;
         const waits = plan.entries.length > 0 && !decision.apply;
-        additions = waits ? [] : plan.entries;
+        // A batch that no request marked the cache for says so beside its manifests.
+        additions = waits ? [] : decision.apply && decision.pass === null ? [...plan.entries, { type: "custom", customType: MARK_TYPE, data: UNMARKED_BATCH }] : plan.entries;
         lastReason = waits ? `${plan.reason}; applied after one request that marks the prompt cache before it` : plan.reason;
         planned = plannedOriginals(additions, (id) => ctx.sessionManager.getEntry(id), payloads);
       }
@@ -510,9 +511,14 @@ export function registerContextArchiveWithPanes(pi: ExtensionAPI, preferences: P
   pi.on("before_provider_request", (event) => {
     const room = markRoom(event.payload);
     markable = room !== null;
-    if (room === null || pass === null) return;
-    const marked = markBefore(event.payload as Record<string, unknown>, pass.key, room.cacheControl);
-    if (marked !== null && marked !== event.payload) return marked;
+    if (pass === null) return;
+    const payload = event.payload as Record<string, unknown>;
+    const place = room === null ? "no room" : markPlace(payload, pass.key);
+    // Why a request after a batch read little cannot be told from its usage: each request that was to carry the mark says what it sent.
+    pi.appendEntry(MARK_TYPE, markRecord(payload, place, pass.applied));
+    if (room === null || typeof place === "string") return;
+    const marked = markAt(payload, place, room.cacheControl);
+    if (marked !== payload) return marked;
   });
   pi.on("turn_end", boundary);
   pi.on("agent_before_settle", boundary);

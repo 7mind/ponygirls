@@ -13,11 +13,48 @@
  * earlier at the median of those batches. A batch therefore waits for one request that carries the mark (live
  * probes of 7 December 2026: Haystack ponygirls:fact-context-edit-rewrites-whole-prompt-cache).
  */
+import { createHash } from "node:crypto";
 import type { SessionBoundaryDraft, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { ARCHIVE_TYPE, type ArchiveRecord } from "./archive.ts";
 
 /** The API takes at most this many cache breakpoints in a request. */
 const MAX_BREAKPOINTS = 4;
+
+/** The session entry that a request leaves which was to carry the mark: not sent to a model. */
+export const MARK_TYPE = "ponygirls.context-archive.mark";
+
+/** Where a mark stands in a request: a block of a message. */
+export interface MarkPlace {
+  message: number;
+  block: number;
+}
+
+/** Why a request that was to carry the mark carries none. */
+export type MarkMiss = "no room" | "block absent" | "no user message before";
+
+/** How many messages one step of a record's `steps` covers. */
+export const DIGEST_STEP = 64;
+
+/**
+ * What the archive writes into the session about its mark, for whoever asks afterwards why the request after a
+ * batch read little of the prompt cache; a request's usage does not show what it sent.
+ *
+ * A request that was to carry the mark leaves one record: `applied` tells the request after a batch from the one
+ * before it. `head` is a digest of what the request sends before its conversation, `prefix` one of its messages
+ * through the marked one, `steps` the first characters of that digest after every `DIGEST_STEP` messages, all
+ * without breakpoints. Where the request after a batch has the digests of the marked request before it and still
+ * read little, the provider found no entry; where they differ, something changed what stands before the mark,
+ * and the first step that differs says where.
+ *
+ * A batch that was applied without a mark, because the latest request had no room for one, leaves the third form.
+ */
+export type MarkRecord =
+  | { version: 1; applied: boolean; placed: true; message: number; block: number; count: number; head: string; prefix: string; steps: string[] }
+  | { version: 1; applied: boolean; placed: false; count: number; reason: MarkMiss }
+  | { version: 1; batch: "unmarked" };
+
+/** The record of a batch that was applied without a mark. */
+export const UNMARKED_BATCH: MarkRecord = { version: 1, batch: "unmarked" };
 
 /** The block of a request that an archived entry is sent as: a tool result by the call it answers, a call by its own id. */
 export type MarkKey = { kind: "tool_result" | "tool_use"; id: string };
@@ -32,6 +69,8 @@ export interface Due {
 export interface Pass extends Due {
   /** The session's latest answer when the mark was set or its batch applied: another one since means that a request went out. */
   since: string | null;
+  /** Whether a batch was applied under the mark: the requests from then on are those after a batch. */
+  applied: boolean;
 }
 
 type Block = Record<string, unknown>;
@@ -86,8 +125,8 @@ export function firstChanged(plan: readonly SessionBoundaryDraft[], branch: read
 export function decidePass(pass: Pass | null, due: Due | null, answer: string | null, markable: boolean): { pass: Pass | null; apply: boolean } {
   if (pass !== null && pass.since === answer) return { pass, apply: false };
   if (due === null) return { pass: null, apply: false };
-  if (pass !== null && pass.index <= due.index) return { pass: { ...pass, since: answer }, apply: true };
-  return markable ? { pass: { ...due, since: answer }, apply: false } : { pass: null, apply: true };
+  if (pass !== null && pass.index <= due.index) return { pass: { ...pass, since: answer, applied: true }, apply: true };
+  return markable ? { pass: { ...due, since: answer, applied: false }, apply: false } : { pass: null, apply: true };
 }
 
 /**
@@ -108,36 +147,63 @@ export function markRoom(payload: unknown): { cacheControl: Record<string, unkno
 }
 
 /**
- * The request with a breakpoint on the last text or tool result before the block of `key`. Null when that block
- * is not in the request or nothing before it can carry a breakpoint; the request itself when the block found is
- * marked already.
+ * Where the mark for the block of `key` stands: the last block of the last user message before the message that
+ * holds the block, when that block is a text or a tool result.
+ *
+ * Not nearer: the API takes a run of consecutive tool results as one cache position, so a mark on a result
+ * beside the keyed one is lost with it (reproduced on 8 December 2026 with the requests of a session: the mark
+ * on the first of two results, the second changed, and the request read only up to an older mark). The end of a
+ * user message is where Pi's own breakpoint stood when that message ended a request.
  */
-export function markBefore(payload: Record<string, unknown>, key: MarkKey, cacheControl: Record<string, unknown>): Record<string, unknown> | null {
+export function markPlace(payload: Record<string, unknown>, key: MarkKey): MarkPlace | MarkMiss {
   const messages = payload["messages"] as unknown[];
   const idField = key.kind === "tool_result" ? "tool_use_id" : "id";
-  let at: { message: number; block: number } | null = null;
-  for (let m = 0; m < messages.length && at === null; m++) {
+  const holder = messages.findIndex((message) => isRecord(message) && Array.isArray(message["content"])
+    && message["content"].some((candidate) => isRecord(candidate) && candidate["type"] === key.kind && candidate[idField] === key.id));
+  if (holder < 0) return "block absent";
+  for (let m = holder - 1; m >= 0; m--) {
     const message = messages[m];
-    if (!isRecord(message) || !Array.isArray(message["content"])) continue;
-    const block = message["content"].findIndex((candidate) => isRecord(candidate) && candidate["type"] === key.kind && candidate[idField] === key.id);
-    if (block >= 0) at = { message: m, block };
-  }
-  if (at === null) return null;
-  const withContent = (m: number, content: unknown[]): Record<string, unknown> =>
-    ({ ...payload, messages: messages.map((message, index) => index === m ? { ...(message as Record<string, unknown>), content } : message) });
-  for (let m = at.message; m >= 0; m--) {
-    const message = messages[m];
-    if (!isRecord(message)) continue;
+    if (!isRecord(message) || message["role"] !== "user") continue;
     const content: unknown = message["content"];
     // A text given as a string is one text block.
-    if (hasText(content)) return withContent(m, [{ type: "text", text: content, cache_control: cacheControl }]);
+    if (hasText(content)) return { message: m, block: 0 };
     if (!Array.isArray(content)) continue;
-    for (let b = (m === at.message ? at.block : content.length) - 1; b >= 0; b--) {
-      const block: unknown = content[b];
-      if (!isRecord(block) || !(block["type"] === "tool_result" || (block["type"] === "text" && hasText(block["text"])))) continue;
-      if (isRecord(block["cache_control"])) return payload;
-      return withContent(m, content.map((item, index) => index === b ? { ...block, cache_control: cacheControl } : item));
-    }
+    const last: unknown = content[content.length - 1];
+    if (isRecord(last) && (last["type"] === "tool_result" || (last["type"] === "text" && hasText(last["text"])))) return { message: m, block: content.length - 1 };
   }
-  return null;
+  return "no user message before";
+}
+
+/** The request with a breakpoint at a place that `markPlace` gave; the request itself when that block is marked already. */
+export function markAt(payload: Record<string, unknown>, place: MarkPlace, cacheControl: Record<string, unknown>): Record<string, unknown> {
+  const messages = payload["messages"] as unknown[];
+  const message = messages[place.message] as Record<string, unknown>;
+  const content: unknown = message["content"];
+  const blocks: unknown[] = typeof content === "string" ? [{ type: "text", text: content }] : content as unknown[];
+  const block = blocks[place.block] as Block;
+  if (isRecord(block["cache_control"])) return payload;
+  const marked = blocks.map((item, index) => index === place.block ? { ...block, cache_control: cacheControl } : item);
+  return { ...payload, messages: messages.map((item, index) => index === place.message ? { ...message, content: marked } : item) };
+}
+
+const unmarked = (key: string, item: unknown): unknown => key === "cache_control" ? undefined : item;
+
+/** The digests of a `MarkRecord`: of what a request sends before its conversation, and of its messages through the marked one. */
+export function prefixDigest(payload: Record<string, unknown>, place: MarkPlace): { head: string; prefix: string; steps: string[] } {
+  const head = createHash("sha256").update(JSON.stringify([payload["model"], payload["tools"], payload["system"], payload["thinking"], payload["output_config"]], unmarked) ?? "").digest("hex");
+  const running = createHash("sha256");
+  const steps: string[] = [];
+  (payload["messages"] as unknown[]).slice(0, place.message + 1).forEach((message, index) => {
+    // A text given as a string is hashed as the one text block that a mark would make of it.
+    const plain = isRecord(message) && typeof message["content"] === "string" ? { ...message, content: [{ type: "text", text: message["content"] }] } : message;
+    running.update(JSON.stringify(plain, unmarked) ?? "").update("\n");
+    if ((index + 1) % DIGEST_STEP === 0) steps.push(running.copy().digest("hex").slice(0, 8));
+  });
+  return { head, prefix: running.digest("hex"), steps };
+}
+
+/** The record of a request that was to carry the mark, taken of the request before the mark is put on it. */
+export function markRecord(payload: Record<string, unknown>, place: MarkPlace | MarkMiss, applied: boolean): MarkRecord {
+  const count = Array.isArray(payload["messages"]) ? payload["messages"].length : 0;
+  return typeof place === "string" ? { version: 1, applied, placed: false, count, reason: place } : { version: 1, applied, placed: true, ...place, count, ...prefixDigest(payload, place) };
 }

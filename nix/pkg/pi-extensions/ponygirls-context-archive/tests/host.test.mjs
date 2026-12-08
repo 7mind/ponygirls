@@ -7,6 +7,7 @@ import * as sdk from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { collectPonyEntries } from "@ponygirls/pi-ui";
 import { ARCHIVE_TYPE, RECALL_TOOL, recallArchive } from "../src/archive.ts";
+import { MARK_TYPE } from "../src/cache-mark.ts";
 import { FilePreferenceStore } from "../src/preferences.ts";
 import { SESSION_SETTING_TYPE, sessionOverrides } from "../src/session-settings.ts";
 import { assistant, manifests, productionHistory, recentTurns, toolGroup, usage } from "./fixtures.mjs";
@@ -187,9 +188,11 @@ test("real Pi: one boundary archives the 64 oldest results, the default bound, a
   const entries = f.manager.getEntries();
   assert.deepEqual(entries.filter((e) => e.type === "context_edit").map((e) => e.targetId), f.ids.slice(0, 64));
   assert.equal(manifests(entries).length, 64);
-  // One batch: after the answer the turn holds a manifest and an edit per target, and nothing else.
+  // One batch: after the answer the turn holds a manifest and an edit per target, then the record that no request
+  // marked the prompt cache for it (requests of this API carry no breakpoints), and nothing else.
   const answer = entries.findLastIndex((e) => e.type === "message" && e.message.role === "assistant");
-  assert.deepEqual(entries.slice(answer + 1).map((e) => e.type), Array.from({ length: 64 }, () => ["custom", "context_edit"]).flat());
+  assert.deepEqual(entries.slice(answer + 1).map((e) => e.type), [...Array.from({ length: 64 }, () => ["custom", "context_edit"]).flat(), "custom"]);
+  assert.deepEqual([entries.at(-1).customType, entries.at(-1).data], [MARK_TYPE, { version: 1, batch: "unmarked" }]);
   f.replies.push("Stubs seen"); await f.session.prompt("Continue with the archived context");
   const sent = f.contexts[1].messages.filter((m) => m.role === "toolResult").map((m) => JSON.stringify(m.content));
   assert.equal(sent.length, 160);

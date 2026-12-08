@@ -402,9 +402,10 @@ While the archive is ON, a request of that API therefore carries one more
 breakpoint, the mark, in two places of a batch's life:
 
 1. **Before the batch.** At the boundary where a batch is planned, the batch is
-   not applied. The next request carries the mark on the last text or tool
-   result before the first block the batch will change. This costs nothing: the
-   request reads its cache as before, and the API writes an entry at the mark.
+   not applied. The next request carries the mark at the end of the last user
+   message before the message that holds the first block the batch will change.
+   This costs nothing: the request reads its cache as before, and the API
+   writes an entry at the mark.
 2. **After the batch.** At the next boundary the batch planned then is applied,
    and the request after it carries the mark in the same place. It reads
    everything up to the mark and writes what follows.
@@ -426,14 +427,45 @@ minutes earlier at the median of those 696 batches.
   (no caching), carried four already (a session on an OAuth token), or belonged
   to a message thread, whose requests hold only what is new.
 - Where the block of the batch's first entry is not found in the request, or
-  nothing before it can carry a mark, the request goes out unmarked and the
-  batch is still applied at the next boundary: it then costs what it cost
+  no user message before it can carry a mark, the request goes out unmarked and
+  the batch is still applied at the next boundary: it then costs what it cost
   before.
-- The mark stands on a text or a tool result, the kinds of block that Pi's
-  adapter marks itself; a text that a message gives as a string is sent as one
-  text block. Nothing else of a request changes, and no message of the session.
+- The mark stands on the last block of a user message, a text or a tool result:
+  where Pi's own breakpoint stood when that message ended a request. A text
+  that a message gives as a string is sent as one text block. Nothing else of a
+  request changes, and no message of the session. Not nearer to the changed
+  block: the API takes a run of consecutive tool results as one cache position,
+  so a mark on a result beside the changed one is lost with it. Seen in a
+  session of 8 December 2026 and reproduced with its requests: with the mark
+  on the first of two results and a change of the second, the request read
+  302,444 tokens, up to an older mark; with the mark at the end of the user
+  message before, 397,200.
 - What the mark is for is lost when the next request comes after the entries
   have expired: it then writes everything, as any request does.
+
+### What the session keeps of it
+
+A request's usage does not show what the request sent. Every request that was
+to carry the mark therefore leaves a session entry of the type
+`ponygirls.context-archive.mark`, which no model is sent:
+
+- `applied`: `false` in the request before a batch, `true` in those after it;
+- `placed` with `message` and `block` (where the mark stands in the request) and
+  `count` (the request's messages), or `placed: false` with the `reason`:
+  `no room` (four breakpoints already), `block absent` (the batch's first block
+  is not in the request) or `no user message before`;
+- `head`, a digest of what the request sends before its conversation (model,
+  tools, system prompt, thinking and effort settings), and `prefix`, one of its
+  messages through the marked one, both without breakpoints; `steps` holds the
+  first characters of that digest after every 64 messages.
+
+Read with the usage of the request after a batch: where its record has the
+digests of the request before the batch and it still read little, the provider
+found no entry at the mark; where `head` differs, the tools or the system
+prompt changed; where `prefix` differs, something changed the conversation
+before the mark, and the first step that differs says within which 64
+messages. A batch applied without a mark (see above) leaves
+`{ "version": 1, "batch": "unmarked" }` beside its manifests instead.
 
 ## Disable, compaction and failures
 

@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import * as sdk from "@earendil-works/pi-coding-agent";
 import { ARCHIVE_TYPE, RECALL_TOOL, recallArchive } from "../src/archive.ts";
-import { decidePass, firstChanged, latestAnswer, markBefore, markRoom } from "../src/cache-mark.ts";
+import { DIGEST_STEP, MARK_TYPE, decidePass, firstChanged, latestAnswer, markAt, markPlace, markRecord, markRoom, prefixDigest } from "../src/cache-mark.ts";
 import { assistant } from "./fixtures.mjs";
 
 const extensionPath = resolve(import.meta.dirname, "../index.ts");
@@ -76,17 +76,29 @@ async function wireFixture(t, contextWindow, history) {
 }
 
 const OLD_COMMAND = "# Historical invocation";
-/** A small call with its result, then a large one with a large result, then seven recent answers. */
-function wireHistory(manager) {
+const historyOf = (build) => (manager) => {
   let clock = 0;
   const answer = (...content) => manager.appendMessage(assistant(content, { api: "anthropic-messages", provider: PROVIDER, model: MODEL, timestamp: ++clock }));
+  const result = (id, text) => manager.appendMessage({ role: "toolResult", toolCallId: id, toolName: "bash", content: [{ type: "text", text }], isError: false, timestamp: ++clock });
   manager.appendMessage({ role: "user", content: "Preserve authorization: only local fixture edits allowed.", timestamp: ++clock });
-  answer({ type: "text", text: "Looking." }, { type: "toolCall", id: "first-call", name: "bash", arguments: { command: "echo small" } });
-  manager.appendMessage({ role: "toolResult", toolCallId: "first-call", toolName: "bash", content: [{ type: "text", text: "small" }], isError: false, timestamp: ++clock });
-  answer({ type: "toolCall", id: "old-call", name: "bash", arguments: { command: `${OLD_COMMAND}\n` + "s".repeat(100000) } });
-  manager.appendMessage({ role: "toolResult", toolCallId: "old-call", toolName: "bash", content: [{ type: "text", text: "OLD_OBSERVATION=17\n" + "o".repeat(100000) }], isError: false, timestamp: ++clock });
+  build(answer, result);
   for (let i = 0; i < 7; i++) answer({ type: "text", text: `Recent working state ${i}\n` + "t".repeat(12000) });
-}
+};
+/** A small call with its result, then a large one with a large result, then seven recent answers. */
+const wireHistory = historyOf((answer, result) => {
+  answer({ type: "text", text: "Looking." }, { type: "toolCall", id: "first-call", name: "bash", arguments: { command: "echo small" } });
+  result("first-call", "small");
+  answer({ type: "toolCall", id: "old-call", name: "bash", arguments: { command: `${OLD_COMMAND}\n` + "s".repeat(100000) } });
+  result("old-call", "OLD_OBSERVATION=17\n" + "o".repeat(100000));
+});
+/** A small call with its result; then one answer with two calls, whose second result is the large one. */
+const siblingHistory = historyOf((answer, result) => {
+  answer({ type: "toolCall", id: "first-call", name: "bash", arguments: { command: "echo small" } });
+  result("first-call", "small");
+  answer({ type: "toolCall", id: "sibling-call", name: "bash", arguments: { command: "echo sibling" } }, { type: "toolCall", id: "old-call", name: "bash", arguments: { command: "cat old" } });
+  result("sibling-call", "sibling");
+  result("old-call", "OLD_OBSERVATION=17\n" + "o".repeat(200000));
+});
 
 const contentBlocks = (message) => Array.isArray(message.content) ? message.content : [{ type: "text", text: message.content }];
 /** The breakpoints of a request, each named by where it stands. */
@@ -131,12 +143,38 @@ test("real Pi, the Anthropic Messages API: a batch waits for one request that ma
   f.replies.push("Last"); await f.session.prompt("Continue");
   assert.deepEqual(breakpoints(f.bodies[3]), ["system", `tool ${RECALL_TOOL}`, "user text"], "the mark is dropped when no batch needs it");
   assert.equal(archived(f.manager), 2);
+  // Each marked request leaves a record: what stood before the mark is the same in both.
+  const records = f.manager.getEntries().filter((entry) => entry.type === "custom" && entry.customType === MARK_TYPE).map((entry) => entry.data);
+  assert.deepEqual(records.map(({ head, prefix, ...rest }) => rest), [
+    { version: 1, applied: false, placed: true, message: 2, block: 0, count: announced.messages.length, steps: [] },
+    { version: 1, applied: true, placed: true, message: 2, block: 0, count: after.messages.length, steps: [] },
+  ]);
+  for (const part of ["head", "prefix"]) {
+    assert.match(records[0][part], /^[0-9a-f]{64}$/);
+    assert.equal(records[1][part], records[0][part], part);
+  }
+  assert.deepEqual(f.errors, []);
+});
+
+test("real Pi, the Anthropic Messages API: the mark stands before the message of the first changed block, not on a tool result beside it", { timeout: 20000 }, async (t) => {
+  const f = await wireFixture(t, 80000, siblingHistory);
+  f.replies.push([{ type: "toolCall", id: "list", name: RECALL_TOOL, arguments: { action: "list" } }], "Done.");
+  await f.session.prompt("Continue, then look at the archive");
+  assert.deepEqual(f.errors, []);
+  const announced = f.bodies[1];
+  assert.equal(archived(f.manager), 1, "the large result is archived after the marked request");
+  // The API takes a run of tool results as one cache position: a mark on the small result beside the large one
+  // would be keyed through the large one, which the batch changes.
+  assert.deepEqual(breakpoints(announced), ["system", `tool ${RECALL_TOOL}`, "result of first-call", "result of list"]);
+  f.replies.push("Next"); await f.session.prompt("Continue");
+  assert.deepEqual(breakpoints(f.bodies[2]), ["system", `tool ${RECALL_TOOL}`, "result of first-call", "user text"]);
+  assert.equal(prefixThrough(f.bodies[2], "first-call"), prefixThrough(announced, "first-call"));
   assert.deepEqual(f.errors, []);
 });
 
 const CONTROL = { type: "ephemeral", ttl: "1h" };
 const due = (index, id = `call-${index}`) => ({ key: { kind: "tool_result", id }, index });
-const passAt = (index, since) => ({ ...due(index), since });
+const passAt = (index, since, applied = false) => ({ ...due(index), since, applied });
 
 test("a batch is applied under a mark that a request carried and that stands at or before its first block; otherwise it waits one request for its mark", () => {
   // No mark yet: the batch is announced where requests can be marked, and applied at once where they cannot.
@@ -147,10 +185,10 @@ test("a batch is applied under a mark that a request carried and that stands at 
   assert.deepEqual(decidePass(passAt(5, "a1"), due(5), "a1", true), { pass: passAt(5, "a1"), apply: false });
   assert.deepEqual(decidePass(passAt(5, "a1"), null, "a1", true), { pass: passAt(5, "a1"), apply: false });
   // A request went out under the mark: the batch is applied, and the mark stays for the request after it.
-  assert.deepEqual(decidePass(passAt(5, "a1"), due(5), "a2", true), { pass: passAt(5, "a2"), apply: true });
+  assert.deepEqual(decidePass(passAt(5, "a1"), due(5), "a2", true), { pass: passAt(5, "a2", true), apply: true });
   // So is a batch that begins after the mark: the mark stays where the requests carried it.
-  assert.deepEqual(decidePass(passAt(5, "a1"), due(9), "a2", true), { pass: passAt(5, "a2"), apply: true });
-  assert.deepEqual(decidePass(passAt(5, "a1"), due(9), "a2", false), { pass: passAt(5, "a2"), apply: true });
+  assert.deepEqual(decidePass(passAt(5, "a1"), due(9), "a2", true), { pass: passAt(5, "a2", true), apply: true });
+  assert.deepEqual(decidePass(passAt(5, "a1"), due(9), "a2", false), { pass: passAt(5, "a2", true), apply: true });
   // A batch that begins before the mark waits for a mark of its own; without room for one it is applied at once.
   assert.deepEqual(decidePass(passAt(5, "a1"), due(3), "a2", true), { pass: passAt(3, "a2"), apply: false });
   assert.deepEqual(decidePass(passAt(5, "a1"), due(3), "a2", false), { pass: null, apply: true });
@@ -184,30 +222,75 @@ test("a request has room for a mark when it holds its conversation, carries brea
   assert.equal(markRoom(undefined), null);
 });
 
-test("the mark goes on the last text or tool result before the block, in a copy of the request", () => {
+test("the mark goes on the last block of the last user message before the message of the block, in a copy of the request", () => {
   const payload = request(conversation());
   const snapshot = JSON.stringify(payload);
-  const marksOf = (marked) => breakpoints(marked).slice(2);
-  // Before a result that is not the first block of its message: its neighbour.
-  assert.deepEqual(marksOf(markBefore(payload, { kind: "tool_result", id: "b" }, CONTROL)), ["result of a", "user text"]);
-  // Before the first result of a message: the answer's text, past the calls, which carry no mark.
-  assert.deepEqual(marksOf(markBefore(payload, { kind: "tool_result", id: "a" }, CONTROL)), ["assistant text", "user text"]);
-  // Before a call: the text of the same answer when one precedes it, else the result before the answer, past the thinking.
-  assert.deepEqual(marksOf(markBefore(payload, { kind: "tool_use", id: "b" }, CONTROL)), ["assistant text", "user text"]);
-  assert.deepEqual(marksOf(markBefore(payload, { kind: "tool_use", id: "c" }, CONTROL)), ["result of b", "user text"]);
-  // A text given as a string becomes one text block.
-  const first = { ...payload, messages: [payload.messages[0], { role: "assistant", content: [use("z")] }, ...payload.messages.slice(1)] };
-  const marked = markBefore(first, { kind: "tool_use", id: "z" }, CONTROL);
-  assert.deepEqual(marked.messages[0], { role: "user", content: [text("Begin", CONTROL)] });
-  // The mark is the one given, and nothing else of the request changes.
-  const expected = request(conversation()); expected.messages[2].content[0].cache_control = CONTROL;
-  assert.deepEqual(markBefore(payload, { kind: "tool_result", id: "b" }, CONTROL), expected);
+  const key = (kind, id) => ({ kind, id });
+  // A result beside others: not on a neighbour, which is of the same run of tool results, but before the answer.
+  assert.deepEqual(markPlace(payload, key("tool_result", "b")), { message: 0, block: 0 });
+  assert.deepEqual(markPlace(payload, key("tool_result", "a")), { message: 0, block: 0 });
+  // A call: not on the text of its own answer.
+  assert.deepEqual(markPlace(payload, key("tool_use", "b")), { message: 0, block: 0 });
+  // The message before is the user's: its last block, here the second result.
+  assert.deepEqual(markPlace(payload, key("tool_use", "c")), { message: 2, block: 1 });
+  assert.deepEqual(markPlace(payload, key("tool_result", "c")), { message: 2, block: 1 });
+  // A user message whose last block cannot carry a mark is passed over, and so is a system message.
+  const odd = request(conversation()); odd.messages[2].content.push({ type: "document", source: {} }); odd.messages.splice(3, 0, { role: "system", content: [text("An update.")] });
+  assert.deepEqual(markPlace(odd, key("tool_use", "c")), { message: 0, block: 0 });
+  // A block that is not in the request, or has no user message before it, gets no mark, and the reason is said.
+  assert.equal(markPlace(payload, key("tool_result", "absent")), "block absent");
+  assert.equal(markPlace({ ...payload, messages: payload.messages.slice(1) }, key("tool_use", "a")), "no user message before");
+  assert.equal(markPlace({ ...payload, messages: [{ role: "user", content: " " }, ...payload.messages.slice(1)] }, key("tool_use", "a")), "no user message before", "a blank text carries no mark");
+
+  // The mark is the one given; a text given as a string becomes one text block; nothing else of the request changes.
+  const expected = request(conversation()); expected.messages[2].content[1].cache_control = CONTROL;
+  assert.deepEqual(markAt(payload, { message: 2, block: 1 }, CONTROL), expected);
+  assert.deepEqual(markAt(payload, { message: 0, block: 0 }, CONTROL).messages[0], { role: "user", content: [text("Begin", CONTROL)] });
   assert.equal(JSON.stringify(payload), snapshot, "the request given is not changed");
-  // A block that is marked already needs no second mark; a block that is not in the request, or has nothing before it, gets none.
-  const already = request(conversation()); already.messages[2].content[0].cache_control = CONTROL;
-  assert.equal(markBefore(already, { kind: "tool_result", id: "b" }, CONTROL), already);
-  assert.equal(markBefore(payload, { kind: "tool_result", id: "absent" }, CONTROL), null);
-  assert.equal(markBefore({ ...payload, messages: payload.messages.slice(3) }, { kind: "tool_use", id: "c" }, CONTROL), null, "only thinking stands before it");
+  // A block that is marked already needs no second mark.
+  assert.equal(markAt(expected, { message: 2, block: 1 }, CONTROL), expected);
+});
+
+test("the digests of a marked request: of what it sends before the conversation, and of its messages through the marked one, without the marks", () => {
+  const payload = request(conversation());
+  const place = { message: 2, block: 1 };
+  const digest = prefixDigest(payload, place);
+  assert.match(digest.head, /^[0-9a-f]{64}$/);
+  assert.match(digest.prefix, /^[0-9a-f]{64}$/);
+  assert.deepEqual(digest.steps, [], "fewer messages than one step");
+  assert.deepEqual(prefixDigest(markAt(payload, place, CONTROL), place), digest, "a mark does not change them");
+  assert.deepEqual(prefixDigest(markAt(payload, { message: 0, block: 0 }, CONTROL), place), digest, "nor a mark that turns a string into a block");
+  const later = request(conversation()); later.messages[4].content[0].content = "changed"; later.messages.push({ role: "assistant", content: [text("More.")] });
+  assert.deepEqual(prefixDigest(later, place), digest, "what follows the marked message does not change them");
+  const changed = (change) => { const other = request(conversation()); change(other); return prefixDigest(other, place); };
+  for (const inConversation of [(p) => { p.messages[2].content[0].content = "changed"; }, (p) => { p.messages[1].content.shift(); }]) {
+    assert.equal(changed(inConversation).head, digest.head);
+    assert.notEqual(changed(inConversation).prefix, digest.prefix);
+  }
+  for (const before of [(p) => { p.tools.push({ name: "more" }); }, (p) => { p.system[0].text = "other"; }]) {
+    assert.notEqual(changed(before).head, digest.head);
+    assert.equal(changed(before).prefix, digest.prefix);
+  }
+});
+
+test("the steps of a record say where the conversation before the mark changed", () => {
+  const long = (edit) => request(Array.from({ length: 3 * DIGEST_STEP }, (_, index) => ({ role: index % 2 === 0 ? "user" : "assistant", content: [text(index === edit ? "changed" : `message ${index}`)] })));
+  const place = { message: 2 * DIGEST_STEP + 10, block: 0 };
+  const steps = (edit) => prefixDigest(long(edit), place).steps;
+  assert.equal(steps(-1).length, 2, "one step for every full run of messages through the mark");
+  assert.ok(steps(-1).every((step) => /^[0-9a-f]{8}$/.test(step)));
+  assert.deepEqual(steps(DIGEST_STEP + 5).map((step, index) => step === steps(-1)[index]), [true, false], "a change in the second run leaves the first step");
+  assert.deepEqual(steps(5).map((step, index) => step === steps(-1)[index]), [false, false], "a change in the first run changes every step");
+  assert.deepEqual(steps(2 * DIGEST_STEP + 5), steps(-1), "a change after the last full run shows in the prefix alone");
+  assert.notEqual(prefixDigest(long(2 * DIGEST_STEP + 5), place).prefix, prefixDigest(long(-1), place).prefix);
+});
+
+test("a request that was to carry the mark and carries none says why", () => {
+  const payload = request(conversation());
+  assert.deepEqual(markRecord(payload, "no room", true), { version: 1, applied: true, placed: false, count: 5, reason: "no room" });
+  assert.deepEqual(markRecord(payload, markPlace(payload, { kind: "tool_use", id: "absent" }), false), { version: 1, applied: false, placed: false, count: 5, reason: "block absent" });
+  const placed = markRecord(payload, { message: 2, block: 1 }, false);
+  assert.deepEqual({ ...placed, head: "", prefix: "" }, { version: 1, applied: false, placed: true, message: 2, block: 1, count: 5, head: "", prefix: "", steps: [] });
 });
 
 test("the first block of a plan is the call or the result of its first archived entry, by its place on the branch", () => {
