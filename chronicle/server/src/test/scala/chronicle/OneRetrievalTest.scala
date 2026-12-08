@@ -546,7 +546,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         val steady=shown(s.search.search("a",q,Some(east)))
         assert(Set(f.rare,f.sharedRare).subsetOf(steady._2.map(_._1).toSet),s"$mode: the sessions of the project")
         var late=Option.empty[UUID]
-        val acting=new ActingOnce(_.endsWith("LIMIT ?) visible"),() => late=Some(publish(s,"a",s"late $mode","rare",List(s"needle thread late $mode"),if(mode==SearchMode.Semantic) 0.000001 else 0.000002,0.0)._1))
+        val acting=new ActingOnce(_.endsWith("LIMIT ?) visible"),() => late=Some(publish(s,"a",s"late $mode","rare",List(s"needle thread late $mode"),if(mode==SearchMode.Semantic) 0.000002 else 0.000001,0.0)._1))
         val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),acting)
         try {
           val result=new PostgresSearch(db,new PostgresArchive(db,s.config),s.config).search("a",q,Some(east))
