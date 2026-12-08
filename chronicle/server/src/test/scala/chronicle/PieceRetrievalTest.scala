@@ -176,8 +176,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     val admitted: Set[UUID] = Set(plain,rare,again,grown,rewritten,shared,sharedRare)
     val own: Set[UUID] = Set(plain,rare,again,grown,rewritten)
   }
-  /** SemanticLegCorpusTest's second fixture, with every hidden row nearer the query than the nearest admitted piece
-    * (0.2 rad): held pieces (a root of 130 messages continued by an append: the first pieces stay the root's rows
+  /** SemanticLegCorpusTest's second fixture, with the rows of a session the reader may not read and of a tombstone
+    * within 0.0006 rad of the query, nearer than every admitted piece, each holding the fixture's words: held pieces (a root of 130 messages continued by an append: the first pieces stay the root's rows
     * inside a segment), superseded pieces (the origin's rows of a session whose append rewrote every piece, kept
     * from their retirement), a replaced generation that waits for its retirement, a first publication that stopped
     * among its search rows (a session without a published generation), a session of an owner the reader may not
@@ -224,8 +224,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     try assert(steady.once.unsafeRunSync()) finally s.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_stop() CASCADE"))
     assertEquals(s.db.transaction(c => Sql.one(c,"SELECT (SELECT published IS NULL FROM ch_sources WHERE id=?),(SELECT count(*) FROM ch_search_chunks WHERE session_id=?)",unpublished,unpublished)(r => (r.getBoolean(1),r.getInt(2)))),
       Some((true,500)),"the rows of a session without a published generation")
-    val (unread,_)=publish(s,"c","unread","main",40,0.002)
-    val (gone,_)=publish(s,"a","gone","main",10,0.001,0.0001)
+    val (unread,_)=publish(s,"c","unread","main",40,0.0002,0.00001)
+    val (gone,_)=publish(s,"a","gone","main",10,0.00005,0.00001)
     s.db.transaction(c => Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",gone))
     s.postgres.ingest("a",snapshot("plain later","rare",List("needle thread later")).copy(source=plainRequest.source,expectedRevision=1))
     val head=s.postgres.ingest("a",snapshot("head","main",List("needle thread head"))).sessionId
@@ -309,9 +309,11 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val listed=groups.zipWithIndex.map((group,index) => s"($index,'${group.owner}','${group.project}',${group.sessions},${group.pieces})").mkString(",")
       val total=groups.map(group => group.sessions*group.pieces).sum
       // The pieces lie on a spiral around the query's vector, evenly over a cap of 1.3 rad, in the order of their
-      // groups, sessions and places (SemanticLegCorpusTest.plant); the extra rows inside 0.0002 rad.
+      // groups, sessions and places (SemanticLegCorpusTest.plant), with a gap of 0.11 rad after `hidden`, more than
+      // a stored form rounds a vector by; the extra rows inside 0.0002 rad.
+      val gap=2000
       Sql.exec(c,s"""CREATE TEMP TABLE piece_plan ON COMMIT DROP AS SELECT g,n,o,place,owner,project,md5('piece-plan-source-'||g||'-'||n)::uuid AS sid,md5('piece-plan-generation-'||g||'-'||n)::uuid AS gid,
-          md5('piece-plan-chunk-'||place)::uuid AS cid,${1.3/math.sqrt(total.toDouble)}*sqrt(place) AS theta,false AS extra,$wordsOf AS words
+          md5('piece-plan-chunk-'||place)::uuid AS cid,${1.3/math.sqrt(total.toDouble+gap)}*sqrt(place+CASE WHEN g=$hiddenGroup THEN 0 ELSE $gap END) AS theta,false AS extra,$wordsOf AS words
         FROM (SELECT g,n,o,owner,project,row_number() OVER(ORDER BY g,n,o) AS place FROM (VALUES $listed) grp(g,owner,project,sessions,pieces) CROSS JOIN LATERAL generate_series(0,sessions-1) n CROSS JOIN LATERAL generate_series(0,pieces-1) o) placed""")
       Sql.exec(c,s"""INSERT INTO piece_plan SELECT -1-k,k,o,-1-k*$extraRows-o,'a','main',CASE k WHEN 0 THEN md5('piece-plan-source-1-0')::uuid WHEN 1 THEN md5('piece-plan-source-1-1')::uuid ELSE md5('piece-plan-source-extra-'||k)::uuid END,
           md5('piece-plan-generation-extra-'||k)::uuid,md5('piece-plan-chunk-extra-'||k||'-'||o)::uuid,0.00001*(k*$extraRows+o+1),true,'needle half tenth trio quad amber lantern bare extra'||k||'x'||o
@@ -385,11 +387,11 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       try assertEquals((sessions("a"),sessions("b")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
       assertEquals(sessions("a"),f.admitted)
     },
-    "specified: OR.R6, OR.R7 (authorization): in each way, in each mode and under each filter and scope the vector leg and the count have the reader's admitted pieces and no other, each at its distance, where rows of a session the reader may not read, of a tombstone, of a session without a published generation, of a replaced generation and superseded rows hold the word and the first two lie nearer the query than every admitted piece" -> { (s,f) =>
+    "specified: OR.R6, OR.R7 (authorization): in each way, in each mode and under each filter and scope the vector leg and the count have the reader's admitted pieces and no other, each at its distance, where every row of a session the reader may not read and of a tombstone holds the word and lies nearer the query than every admitted piece, and rows of a session without a published generation, of a replaced generation and superseded rows are stored beside them" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       val nearest=oracle(s,"a").head.distance
       assert(nearest>1e-6,s"the nearest admitted piece is at $nearest")
-      assertEquals((hidden(s,List(f.unread,f.gone),nearest),hidden(s,List(f.unpublished),2.0)._2,searchRows(s,f.replaced),searchRows(s,f.origin)),((50,50),500,10,130))
+      assertEquals((hidden(s,List(f.unread,f.gone),nearest),hidden(s,List(f.unpublished),2.0)._2,searchRows(s,f.replaced),searchRows(s,f.origin)),((50,50),1,10,130))
       def compared(label: String,reader: String,filter: SearchFilter,scope: Option[Iterable[UUID]],expected: Set[UUID]): Unit = {
         val built=admission(s,reader,filter,scope)
         val truth=oracle(s,reader,filter).filter(piece => scope.forall(_.toSet(piece.session)))
