@@ -416,6 +416,26 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     overtaken("b")(owned(storage, "b"))
   }}
 
+  test("a job of an older revision that a claim finds endable when it begins is ended before the claim's take and stays ended whatever becomes of the take: a claim that fails where it reads the revision it would take, of the head's job that waited for the ended one, has ended the older job; made again once the revision reads, it takes the head's job") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val older = ingested(storage, "a")
+    assertEquals(owned(storage).map(_.jobId), Some(older.job))
+    val next = revised(storage, older)
+    assertEquals(jobOf(storage, older.job).state, JobState.Running, "a valid lease keeps its claim under a newer head")
+    hooks(storage).advance(301.seconds)
+    // The document of the head's revision cannot be read: it lacks a field.
+    val revisions = Revisions.collection.name
+    val whole = storage.reading(_.in(revisions).get(Revisions.key(next.source, next.revision))).getOrElse(fail("the document of the head's revision"))
+    val broken = whole.clone(); broken.remove("binding")
+    storage.writing(_.in(revisions).put(broken))
+    val failure = intercept[StorageFailure](owned(storage))
+    assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some("stored-row")))
+    assertEquals({ val job = jobOf(storage, older.job); (job.state, job.error, job.until) }, (JobState.Failed, Some(Jobs.supersededRevision), None), "ended before the take, whatever became of it")
+    assertEquals(facts(jobOf(storage, next.job)), (JobState.Queued, 0L, 0))
+    storage.writing(_.in(revisions).put(whole))
+    assertEquals(owned(storage).map(_.jobId), Some(next.job))
+  }}
+
   test("a record that is repeated for a claim that is no longer current is answered as the in-memory archive answers it: a provider's record with the record that the job stands as, also where the claim's owner is disabled, whatever the owner's indexing, and `Ended` where the indexing no longer admits the claim of an enabled owner; a transient record with its record in each of these states") { MongoFixture { fixture =>
     val storage = started(fixture)
     // The same store under a configuration whose owners' indexing is off: an owner's own choice is the account plane's.

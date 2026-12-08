@@ -13,7 +13,8 @@ import ponygirls.mongodb.Doc
   * reads it; a call of clearEnded with no list reads and answers false, and with one it is a bounded unit that
   * removes windows in the order of their keys and takes off the list the jobs that have none left, until no list is
   * left. The jobs are ended in a unit of the suite's own, by the function that every ending unit of the storage
-  * asks, under the bounds of the case. */
+  * asks, under the bounds of the case, and by an ingest of the next revision of a source whose job a claim took and
+  * kept answers for, within the storage's bound and beyond it. */
 final class MongoWindowLeftoversTest extends MongoCheckpointCases {
   private val leftovers = WindowLeftovers.collection
   /** Bounds under which a value has at most three chunks and one unit removes `superseded` documents of ended jobs. */
@@ -274,6 +275,39 @@ final class MongoWindowLeftoversTest extends MongoCheckpointCases {
     assertEquals((rows(fixture, Windows.collection), rows(fixture, Values.collection), rows(fixture, leftovers)), (Vector.empty, Vector.empty, Vector.empty))
     assertEquals(refusal(storage.loadPartial(claim, decision(claim, 0))), stale)
     assertEquals(step(storage), (false, 0L))
+  }}
+
+  test("an ingest whose naming unit ends a job that kept more than the storage's bound holds names its revision all the same, in one unit: the unit lists the job beside the revision and removes nothing of what the job kept, which the hooks show and no port reads; the next revision's job is claimed and served meanwhile; clearEnded then removes what was kept, a bounded unit a call, and the job's ledger stays") { MongoFixture { fixture =>
+    val storage = started(fixture, bounded(checkpoints(4)))
+    // Three windows, a document and a chunk each: six documents, two more than a unit removes.
+    val (first, job, claim) = kept(storage, 3)
+    val view = hooks(storage)
+    val partials = view.partials(job)
+    val markers = view.chainMarkers(job)
+    assertEquals((partials.map(_.window), markers.map(_.nonEmpty), rows(fixture, Values.collection).size), (List(0, 1, 2), List(true, true, true), 3))
+    val windows = (rows(fixture, Windows.collection), rows(fixture, Values.collection))
+    val before = head(storage)
+    val receipt = storage.ingest("a", first.copy(requestId = UUID.randomUUID(), expectedRevision = 1))
+    assertEquals((receipt.revision, head(storage)), (2, before + 1), "one unit names the revision, ends the job and lists it")
+    assertEquals(storage.reading(JobDocs.get(_, job)).map(stored => stored.state -> stored.error), Some(chronicle.api.JobState.Failed -> Some(Jobs.supersededRevision)))
+    assertEquals(rows(fixture, leftovers), Vector(list(job, Vector(job))))
+    assertEquals((rows(fixture, Windows.collection), rows(fixture, Values.collection)), windows, "nothing of what the job kept is removed")
+    assertEquals((view.partials(job), view.chainMarkers(job)), (partials, markers))
+    assertEquals(refusal(storage.loadPartial(claim, decision(claim, 0))), stale)
+    assertEquals(refusal(storage.discardPartial(claim, decision(claim, 0))), stale)
+    // The head's job is taken and served beside what the ended job left.
+    val next = storage.claim(IndexProfileCatalog.current(config).knownProfiles, ClaimScope.Owner("a"), lease).getOrElse(fail("the head's job is claimed"))
+    assertEquals((next.jobId, next.revision), (receipt.jobId, 2))
+    assertEquals(storage.loadPartial(next, decision(next, 0)), PartialLoad.Missing(0))
+    assertEquals(storage.reserveAnnotation(next, decision(next, 0), false), AnnotationReservation.Reserved(1))
+    // Two windows are the bound's four documents; the third goes with the list.
+    assertEquals(step(storage), (true, 1L))
+    assertEquals((view.partials(job), view.chainMarkers(job).size, rows(fixture, Values.collection).size, rows(fixture, leftovers)), (partials.drop(2), 1, 1, Vector(list(job, Vector(job)))))
+    assertEquals(step(storage), (false, 1L))
+    assertEquals((view.partials(job), view.chainMarkers(job), rows(fixture, Windows.collection), rows(fixture, Values.collection), rows(fixture, leftovers)), (Nil, Nil, Vector.empty, Vector.empty, Vector.empty))
+    assertEquals(step(storage), (false, 0L))
+    assertEquals((0 to 2).map(window => view.ledger(job, window).map(_.reason)).toList, List.fill(3)(List(Some(AnnotationAttempts.continuedReason))))
+    assertEquals(view.ledger(next.jobId, 0).map(_.reason), List(None))
   }}
 
   test("two processes that clear at once leave what one leaves: a step whose unit took its state before another process's step committed is refused for the other writer where it writes, and nothing of it exists; made again it removes what is left; and a step that read a list which another process cleared before its unit finds none there, writes nothing and answers false") { MongoFixture { fixture =>

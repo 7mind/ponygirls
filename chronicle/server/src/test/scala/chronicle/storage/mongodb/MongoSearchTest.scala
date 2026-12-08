@@ -302,6 +302,145 @@ final class MongoSearchTest extends munit.FunSuite {
     assertEquals(stores.storage.reading(unit => SearchDocs.words.in(unit).count(Doc(), None)), (8 + 6 + 4 + 12 + 4 + 3 + 8).toLong)
   }}
 
+  test("over real publications a search answers of the pieces that a read of the published view shows, as the in-memory index answers of them: what a publication staged before its switch, the pieces of its parent that a version wrote again and every piece of a lineage that a root replaced contribute no hit, no score, no place in a window, no count and no tag, while the store holds what made them searchable and after a retirement removed it") { MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val (dimensions, horizon) = (config.embedding.dimensions, config.indexing.metadataHorizonWindows)
+    val seam = new CaseSeam
+    val mongo = fixture.storage(fixture.store(), config, Limits.production, seam)
+    mongo.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val publications = new MongoPublicationHooks { protected def storage: MongoStorage = mongo }
+    val kept = new MongoSearchHooks { protected def storage: MongoStorage = mongo }
+    val profiles = IndexProfileCatalog.current(config).knownProfiles
+    val nowhere = new UUID(0L, 0L)
+    MemoryAdapter.store(config) { memory =>
+      /** A session of both stores, under the id that each store gave it. */
+      final case class Twin(owner: String, ours: UUID, theirs: UUID)
+      var twins = Vector.empty[Twin]
+      /** The request ingested by both stores: a new session of both, or the next revision of one. */
+      def ingested(owner: String, request: IngestRequest): Twin = {
+        val twin = Twin(owner, mongo.ingest(owner, request).sessionId, memory.archive.ingest(owner, request).sessionId)
+        twins = twins.filterNot(_.ours == twin.ours) :+ twin
+        twin
+      }
+      def claimed(owner: String): Claim = mongo.claim(profiles, ClaimScope.Owner(owner), 300).getOrElse(fail(s"no job of $owner to claim"))
+      /** From now on the in-memory index holds of the session what a read of its published view shows here: the
+        * chunks of the view's generation, each with the vector of its ordinal, as a publication of them all. */
+      def mirrored(twin: Twin, vector: Int => Seq[Double]): Unit = {
+        val published = mongo.reading(Sources.get(_, twin.ours)).flatMap(_.published).getOrElse(fail("nothing of the session is published"))
+        val chunks = mongo.reading { unit =>
+          val view = PublicationPorts.forView(unit, twin.ours, published.generation, published.revision)
+          PublicationPorts.chunkPage(unit, view, 0, view.pieces, None)._3()
+        }
+        val taken = memory.archive.claim(Set(memory.config.profile), ClaimScope.Owner(twin.owner), 300).getOrElse(fail("the in-memory archive has no job to claim"))
+        assertEquals((taken.sessionId, taken.revision), (twin.theirs, published.revision))
+        memory.storePublication(taken, chunks.zipWithIndex.map((chunk, ordinal) => IndexedChunk(chunk.copy(sessionId = twin.theirs), vector(ordinal))))
+      }
+      /** The claim's publication, stopped before its switch, with `staged` while its rows are staged and no reader
+        * is to find them, and then made again, which switches. */
+      def published(claim: Claim, rows: () => ProblemRows)(staged: => Unit): Unit = {
+        seam.outside { case (Units.PublishSwitch, _) => throw new Abandoned }
+        intercept[Abandoned](mongo.publishProblems(claim, rows()))
+        seam.reset()
+        assert(mongo.reading(StagedDocs.get(_, claim.jobId, claim.runId)).exists(_.phase == StagedPhase.Pieces), "the publication staged its pieces")
+        staged
+        assert(mongo.publishProblems(claim, rows()))
+      }
+      /** A session whose pieces differ from every other session's in their words and in their vectors, published in
+        * both stores as the contracts' fixture stores a publication. */
+      def control(owner: String, word: String, vectors: List[List[Double]]): Twin = {
+        val twin = ingested(owner, Fixtures.snapshot())
+        val claim = claimed(owner)
+        assertEquals(claim.sessionId, twin.ours)
+        publications.storePublication(claim, vectors.zipWithIndex.map((vector, index) => IndexedChunk(Chunk(UUID.randomUUID(), twin.ours, s"$word ledge $index", s"a $word", List(word), Nil, 0.0), vector)))
+        mirrored(twin, vectors)
+        twin
+      }
+      /** What a result shows whatever ids its store gave: the count, and each hit by its session's place among the
+        * case's sessions, in the order of those places, with its score. */
+      def shown(result: SearchResult, places: Map[UUID, Int]) = (result.total, result.countScope, result.rankingLimit, result.hits.map { hit =>
+        (places(hit.session.id), (hit.session.view.revision, hit.session.ownerId, hit.session.revision, hit.session.indexedRevision, hit.session.metadata, hit.chunks.map(_.copy(sessionId = nowhere, score = 0.0))), hit.score)
+      }.sortBy(_._1))
+      val texts = List("", "root", "next", "new", "every", "root 15", "next 15", "piece 21", "granite", "absent")
+      def lexical(reader: String, text: String): Int = mongo.search(reader, SearchQuery(text, SearchMode.Lexical, none, 10, 0), SessionScope.none, None, ReadBudget.unrestricted).total
+      /** Every read of both stores answers the same, with the same charges; a semantic search's scores within what
+        * two computations of one cosine differ by. */
+      def same(what: String, vectors: List[List[Double]]): Unit = {
+        val (ours, theirs) = (twins.zipWithIndex.map((twin, place) => twin.ours -> place).toMap, twins.zipWithIndex.map((twin, place) => twin.theirs -> place).toMap)
+        for (reader <- List("a", "b"); mode <- SearchMode.all; text <- if (mode == SearchMode.Semantic) List("") else texts; vector <- if (mode == SearchMode.Lexical) List(None) else vectors.map(Some(_))) {
+          val asked = s"$what: $reader $mode '$text' ${vector.fold("")(_.mkString(","))}"
+          val (charged, expected) = (ListBuffer.empty[Long], ListBuffer.empty[Long])
+          val q = SearchQuery(text, mode, none, 10, 0)
+          val found = shown(mongo.search(reader, q, SessionScope.none, vector, recording(charged)), ours)
+          val reference = shown(memory.search.search(reader, q, SessionScope.none, vector, recording(expected)), theirs)
+          assertEquals((found._1, found._2, found._3, found._4.map(hit => (hit._1, hit._2))), (reference._1, reference._2, reference._3, reference._4.map(hit => (hit._1, hit._2))), asked)
+          if (mode == SearchMode.Semantic) found._4.zip(reference._4).foreach((one, other) => assertEqualsDouble(one._3, other._3, 1e-9, asked))
+          else assertEquals((found._4.map(_._3), charged.toList), (reference._4.map(_._3), expected.toList), asked)
+        }
+        for (reader <- List("a", "b")) {
+          assertEquals(mongo.facets(reader, none, SessionScope.none, ReadBudget.unrestricted), memory.search.facets(reader, none, SessionScope.none, ReadBudget.unrestricted), s"$what: the facets of $reader")
+          val catalog = TagSearchQuery("", none, None, 100, SessionScope.none)
+          assertEquals(mongo.tags(reader, catalog, ReadBudget.unrestricted), memory.search.tags(reader, catalog, ReadBudget.unrestricted), s"$what: the tags of $reader")
+        }
+      }
+      control("a", "granite", List(List(0.25, 1.0, 0.5), List(0.25, 1.0, 0.25), List(0.25, 0.5, 1.0)))
+      control("b", "marble", List(List(0.5, 0.25, 1.0), List(0.5, 0.125, 1.0)))
+      // The pieces of the two sessions that stay as they are.
+      val controls = 5
+      // A root, published by the port: 23 pieces in three passages, five to a window.
+      val first = PublicationFixtures.request(PublicationFixtures.dense(3))
+      val made = ingested("a", first)
+      val root = Outline.root(made.ours, pieces = 23, perPassage = 10, perWindow = 5, "root")
+      def vector(of: Outline)(ordinal: Int): Seq[Double] = of.piece(nowhere, ordinal, dimensions).vector
+      val wanted = List(east, vector(root)(15).toList)
+      val rooted = claimed("a")
+      published(rooted, () => new OutlinedRows(root, rooted.runId, dimensions, horizon, None, None)) {
+        same("a root that is staged", wanted)
+        assertEquals((lexical("a", "root"), lexical("a", ""), kept.searchRows.entries), (0, 1, 23 + controls))
+      }
+      mirrored(made, vector(root))
+      same("the root", wanted)
+      assertEquals((lexical("a", "root 15"), lexical("a", "")), (1, 2))
+      // The next version of its lineage: the passage that is open at the root's cut, the second, changes its summary
+      // and tags, so the version writes that passage's ten pieces before the cut again, and thirteen from the cut on.
+      ingested("a", PublicationFixtures.request(PublicationFixtures.dense(5), Some(first.source), 1))
+      val continuing = claimed("a")
+      val grown = root.continued(pieces = 33, label = "next", relabel = true)
+      published(continuing, () => new OutlinedRows(grown, continuing.runId, dimensions, horizon, Some(mongo.publicationParent(continuing).getOrElse(fail("the version has no parent"))), Some(root))) {
+        same("a version that is staged", wanted)
+        assertEquals((lexical("a", "root 15"), lexical("a", "next"), kept.searchRows.entries), (1, 0, 23 + 23 + controls))
+      }
+      mirrored(made, vector(grown))
+      same("the version", wanted)
+      assertEquals(mongo.reading(Published.get(_, made.ours)).map(_.runs.map(run => (run.lo, run.hi))), Some(Vector((0, 10), (10, 33))))
+      assertEquals((lexical("a", "root 15"), lexical("a", "next 15"), lexical("a", "root"), kept.searchRows.entries), (0, 1, 1, 23 + 23 + controls))
+      // A revision that replaces the content: a root of a lineage of its own, in the place of the lineage.
+      ingested("a", PublicationFixtures.request(PublicationFixtures.passages(2), Some(first.source), 2))
+      val replacing = claimed("a")
+      assertEquals(mongo.publicationParent(replacing), None)
+      val other = Outline.root(made.ours, pieces = 4, perPassage = 2, perWindow = 2, "new")
+      published(replacing, () => new OutlinedRows(other, replacing.runId, dimensions, horizon, None, None)) {
+        same("a root that is staged in the place of a lineage", wanted)
+        assertEquals((lexical("a", "new"), kept.searchRows.entries), (0, 23 + 23 + 4 + controls))
+      }
+      mirrored(made, vector(other))
+      def held(what: String): Unit = {
+        same(what, wanted)
+        assertEquals((lexical("a", "root"), lexical("a", "next"), lexical("a", "new"), lexical("a", "")), (0, 0, 1, 2), what)
+        // The vector of a piece of the replaced lineage finds the session by a piece of the root, which is farther.
+        val nearest = mongo.search("a", SearchQuery("", SearchMode.Semantic, none, 10, 0), SessionScope(List(made.ours), Nil), Some(wanted.last), ReadBudget.unrestricted).hits
+        assertEquals(nearest.map(hit => (hit.session.id, hit.chunks.map(_.summary))), List((made.ours, List("new passage 1"))), what)
+        assert(nearest.head.score < 1.0 - 1e-5, s"$what: ${nearest.head.score}")
+        assertEquals(mongo.facets("a", none, SessionScope(List(made.ours), Nil), ReadBudget.unrestricted).tags.map(_.value).toSet, Set("new", "p0", "p1", "every", "synthetic"), what)
+      }
+      held("the root that replaced the lineage")
+      // What the two switches left for a retirement: the root's pieces that the version superseded, and the lineage.
+      assertEquals((kept.searchRows.entries, publications.retirements), (23 + 23 + 4 + controls, 2))
+      mongo.retire(replacing)
+      assertEquals((kept.searchRows.entries, publications.retirements), (4 + controls, 0))
+      held("after the retirement")
+    }
+  }}
+
   test("the tag catalog pages under a filter's lower bound of the start: the page after a tag keeps the bound, every tag of the sessions that pass is listed once and in order, and no tag of a session that began before the bound") { both(Fixtures.config()) { stores =>
     def published(start: String, tags: List[String]): Unit = {
       val base = Fixtures.snapshot()
