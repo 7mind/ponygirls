@@ -1,6 +1,7 @@
 /** Pure /usage pane logic. No Pi runtime imports, so the tests can run under node; styling goes through the kit's UiTheme. */
 
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { sliceByColumn, visibleWidth } from "@earendil-works/pi-tui";
 import {
 	GRID_SEPARATOR,
 	HINT,
@@ -18,13 +19,14 @@ import {
 	type PonySummary,
 	type UiTheme,
 } from "@ponygirls/pi-ui";
-import { TAB_ORDER } from "./ponygirls-usage-data.ts";
-import type {
-	BaseStats,
-	InputSize,
-	TabName,
-	TimeFilteredStats,
-	TotalStats,
+import {
+	TAB_ORDER,
+	USAGE_COMPONENT_KEYS,
+	type BaseStats,
+	type InputSize,
+	type TabName,
+	type TimeFilteredStats,
+	type TotalStats,
 } from "./ponygirls-usage-data.ts";
 import { clampScrollTop, scrollPosition, visibleRange } from "./scroll-state.ts";
 
@@ -48,33 +50,15 @@ export const USAGE_TAB_DEFAULT_MODE: Record<TabName, UsageTableMode> = {
 	allTime: "aggregates",
 };
 
-export interface UsageTableRow {
+export interface UsageTableRow extends BaseStats {
 	provider: string;
 	/** Model name, or null for the provider total. */
 	model: string | null;
 	sessions: number;
-	messages: number;
-	cost: number;
-	tokens: number;
-	input: number;
-	output: number;
-	cache: number;
 }
 
-function toRow(provider: string, model: string | null, stats: BaseStats, sessions: number): UsageTableRow {
-	// ↑In folds cacheWrite in (as of the upstream 0.2.0 formula); Tokens counts it too.
-	const input = stats.tokens.input + stats.tokens.cacheWrite;
-	return {
-		provider,
-		model,
-		sessions,
-		messages: stats.messages,
-		cost: stats.cost,
-		tokens: stats.tokens.total + stats.tokens.cacheWrite,
-		input,
-		output: stats.tokens.output,
-		cache: stats.tokens.cacheRead + stats.tokens.cacheWrite,
-	};
+function toRow(provider: string, model: string | null, { messages, cost, costBreakdown, tokens }: BaseStats, sessions: number): UsageTableRow {
+	return { provider, model, sessions, messages, cost, costBreakdown, tokens };
 }
 
 /**
@@ -101,8 +85,10 @@ export function buildUsageRows(stats: TimeFilteredStats, mode: UsageTableMode): 
 	return rows;
 }
 
+const TOTAL_LABEL = "Total";
+
 export function usageTotalsRow(totals: TotalStats): UsageTableRow {
-	return toRow("Total", null, totals, totals.sessions);
+	return toRow(TOTAL_LABEL, null, totals, totals.sessions);
 }
 
 function formatCost(cost: number): string {
@@ -132,10 +118,10 @@ const NUMERIC_COLUMNS = [
 	{ label: "Sessions", minWidth: 8, value: (row: UsageTableRow) => formatNumber(row.sessions) },
 	{ label: "Msgs", minWidth: 8, value: (row: UsageTableRow) => formatNumber(row.messages) },
 	{ label: "Cost", minWidth: 8, value: (row: UsageTableRow) => formatCost(row.cost) },
-	{ label: "Tokens", minWidth: 7, value: (row: UsageTableRow) => formatTokens(row.tokens) },
-	{ label: "↑In", minWidth: 7, value: (row: UsageTableRow) => formatTokens(row.input) },
-	{ label: "↓Out", minWidth: 7, value: (row: UsageTableRow) => formatTokens(row.output) },
-	{ label: "Cache", minWidth: 7, value: (row: UsageTableRow) => formatTokens(row.cache) },
+	{ label: "Tokens", minWidth: 7, value: (row: UsageTableRow) => formatTokens(row.tokens.total) },
+	{ label: "↑In", minWidth: 7, value: (row: UsageTableRow) => formatTokens(row.tokens.input + row.tokens.cacheWrite) },
+	{ label: "↓Out", minWidth: 7, value: (row: UsageTableRow) => formatTokens(row.tokens.output) },
+	{ label: "Cache", minWidth: 7, value: (row: UsageTableRow) => formatTokens(row.tokens.cacheRead + row.tokens.cacheWrite) },
 ] as const;
 
 type NumericColumn = (typeof NUMERIC_COLUMNS)[number];
@@ -159,22 +145,14 @@ function padRight(text: string, width: number): string {
 	return text.length >= width ? text : text + " ".repeat(width - text.length);
 }
 
-/**
- * Columns of text whose characters are all one column wide (provider and model
- * ids, digits, the table glyphs). The kit does not export pi-tui's
- * visibleWidth, and pi-tui is not resolvable from the tests.
- */
-function cellWidth(text: string): number {
-	return [...text].length;
-}
-
 /** Keep both ends of a label wider than `width`: `ai-gateway-…-fable-5-2`. */
 function shortenMiddle(text: string, width: number): string {
-	const chars = [...text];
-	if (chars.length <= width) return text;
-	const kept = width - ELLIPSIS.length;
+	const size = visibleWidth(text);
+	if (size <= width) return text;
+	const kept = width - visibleWidth(ELLIPSIS);
 	const head = Math.ceil(kept / 2);
-	return `${chars.slice(0, head).join("")}${ELLIPSIS}${chars.slice(chars.length - (kept - head)).join("")}`;
+	const tail = kept - head;
+	return `${sliceByColumn(text, 0, head, true)}${ELLIPSIS}${sliceByColumn(text, size - tail, tail, true)}`;
 }
 
 /** First-column text: the provider, or its model indented under it. */
@@ -197,10 +175,10 @@ interface UsageTableLayout {
  * wide does the first column shrink, down to MIN_LABEL_WIDTH.
  */
 function layoutUsageTable(labels: readonly string[], rows: readonly UsageTableRow[], width: number): UsageTableLayout {
-	const longestLabel = Math.max(MIN_LABEL_WIDTH, ...labels.map(cellWidth));
+	const longestLabel = Math.max(MIN_LABEL_WIDTH, ...labels.map(visibleWidth));
 	let columns = NUMERIC_COLUMNS.map((column) => ({
 		column,
-		width: Math.max(column.minWidth, ...rows.map((row) => cellWidth(column.value(row)))),
+		width: Math.max(column.minWidth, ...rows.map((row) => visibleWidth(column.value(row)))),
 	}));
 	const numericWidth = (): number => columns.reduce((sum, placed) => sum + GRID_SEPARATOR.length + placed.width, 0);
 	const hidden: string[] = [];
@@ -265,8 +243,7 @@ export function renderUsageTable(
 	};
 }
 
-/** Top-level /usage view: the cost table, or the input-size distribution. */
-export type UsageView = "table" | "dist";
+export type UsageView = "table" | "breakdown" | "dist";
 
 /** Distribution rendering: ascii bar chart, or a plain count/share table. */
 export type InputDistStyle = "chart" | "table";
@@ -482,19 +459,22 @@ export interface RenderedUsagePane {
 /** Each toggle names the view its key switches to. */
 function usageHints(pane: UsagePaneState): KeyHint[] {
 	const toggles: KeyHint[] =
-		pane.view === "table"
+		pane.view === "dist"
 			? [
-					{ key: "m", action: pane.mode === "models" ? "hide models" : "show models" },
-					{ key: "v", action: "input sizes" },
-				]
-			: [
 					{ key: "v", action: "usage table" },
 					{ key: "c", action: pane.distStyle === "chart" ? "show table" : "show chart" },
+				]
+			: [
+					{ key: "m", action: pane.mode === "models" ? "hide models" : "show models" },
+					{ key: "b", action: pane.view === "table" ? "breakdown" : "summary" },
+					{ key: "v", action: "input sizes" },
 				];
 	return [PERIOD_HINT, ...toggles, HINT.scroll, HINT.page, HEIGHT_HINT, HINT.close];
 }
 
 interface PaneBody {
+	/** A caption that stays above the scrollable rows. */
+	caption?: string;
 	/** Lines the viewport scrolls over. */
 	content: string[];
 	/** Lines kept under the viewport at every scroll position. */
@@ -504,6 +484,57 @@ interface PaneBody {
 function tableBody(theme: UiTheme, width: number, stats: TimeFilteredStats, mode: UsageTableMode): PaneBody {
 	const table = renderUsageTable(buildUsageRows(stats, mode), usageTotalsRow(stats.totals), theme, { width, mode });
 	return { content: [...table.header, ...table.rows, ...table.totals], pinned: table.hidden };
+}
+
+const BREAKDOWN_LABELS = { input: "Input", output: "Output", cacheRead: "Cache read", cacheWrite: "Cache write" };
+const MIN_BREAKDOWN_COST = 0.0001;
+
+function formatBreakdownCost(cost: number): string {
+	if (cost === 0) return "$0.00";
+	if (cost < MIN_BREAKDOWN_COST) return `<${formatCost(MIN_BREAKDOWN_COST)}`;
+	return formatCost(cost);
+}
+
+function breakdownBody(theme: UiTheme, width: number, stats: TimeFilteredStats, mode: UsageTableMode): PaneBody {
+	const rows = buildUsageRows(stats, mode);
+	if (rows.length === 0) return { content: ["(no usage for this period)"], pinned: [] };
+
+	const total = usageTotalsRow(stats.totals);
+	const headers = USAGE_COMPONENT_KEYS.map((key) => BREAKDOWN_LABELS[key]);
+	const data = [...rows, total].map((row) => {
+		const { known, hasMissing } = row.costBreakdown;
+		return {
+			label: rowLabel(row),
+			bold: row.model === null,
+			tokens: USAGE_COMPONENT_KEYS.map((key) => formatCompact(row.tokens[key])),
+			costs: USAGE_COMPONENT_KEYS.map((key) => known === null ? "—" : `${formatBreakdownCost(known[key])}${hasMissing ? "*" : ""}`),
+		};
+	});
+	const widths = headers.map((header, i) => Math.max(header.length, ...data.map((row) => Math.max(row.tokens[i]!.length, row.costs[i]!.length))));
+	const available = width - widths.reduce((sum, w) => sum + w + GRID_SEPARATOR.length, 0);
+	if (available < TOTAL_LABEL.length) return { content: ["Widen the terminal to see the breakdown."], pinned: [] };
+
+	const header = mode === "models" && available < LABEL_HEADER.models.length ? "Provider/model" : LABEL_HEADER[mode];
+	const labelWidth = Math.min(available, Math.max(header.length, ...data.map((row) => visibleWidth(row.label))));
+	const cells = (label: string, numbers: readonly string[]): string[] => [
+		fit(shortenMiddle(label, labelWidth), labelWidth),
+		...numbers.map((text, i) => fitRight(text, widths[i]!)),
+	];
+	const renderRow = (row: (typeof data)[number]): string[] => [
+		gridRow(theme, cells(row.label, row.tokens), row.bold),
+		gridRow(theme, cells("", row.costs), row.bold),
+	];
+	const gridWidths = [labelWidth, ...widths];
+	const caption = theme.fg("muted", "Breakdown · tokens above est. USD · Input excludes cache");
+	const content = [
+		gridHeader(theme, cells(header.length <= labelWidth ? header : "Name", headers)),
+		gridRule(theme, gridWidths, "┼"),
+		...data.slice(0, -1).flatMap(renderRow),
+		gridRule(theme, gridWidths, "┴"),
+		...renderRow(data.at(-1)!),
+	];
+	const pinned = total.costBreakdown.hasMissing ? [theme.fg("muted", "* Partial cost    — No usable split")] : [];
+	return { caption, content, pinned };
 }
 
 /** Stacked-segment colors; empty segments stay empty (no stray escapes). */
@@ -544,13 +575,15 @@ function distBody(theme: UiTheme, width: number, stats: TimeFilteredStats, style
 
 /**
  * The whole pane for one period: title rule with the period tabs and the scroll
- * position, `budget` content lines from `scrollTop`, the hidden-columns note
- * (kept in view while the table scrolls), a rule and the key hints. Every line
- * is at most `width` columns.
+ * position, optional caption, `budget` content lines from `scrollTop`, pinned
+ * notes, a rule and the key hints. Every line is at most `width` columns.
  */
 export function renderUsagePane(theme: UiTheme, width: number, stats: TimeFilteredStats, pane: UsagePaneState): RenderedUsagePane {
-	const { content, pinned } =
-		pane.view === "table" ? tableBody(theme, width, stats, pane.mode) : distBody(theme, width, stats, pane.distStyle);
+	const { caption, content, pinned } = pane.view === "dist"
+		? distBody(theme, width, stats, pane.distStyle)
+		: pane.view === "breakdown"
+			? breakdownBody(theme, width, stats, pane.mode)
+			: tableBody(theme, width, stats, pane.mode);
 	const scrollTop = clampScrollTop(pane.scrollTop, content.length, pane.budget);
 	const { start, end } = visibleRange(content.length, scrollTop, pane.budget);
 	const right = content.length > pane.budget ? theme.fg("dim", scrollPosition(content.length, start, end)) : undefined;
@@ -558,6 +591,7 @@ export function renderUsagePane(theme: UiTheme, width: number, stats: TimeFilter
 	return {
 		lines: [
 			frameTitle(theme, width, { title: USAGE_TITLE, tabs, right }, "none").line,
+			...(caption === undefined ? [] : [fit(caption, width)]),
 			...[...content.slice(start, end), ...pinned].map((line) => fit(line, width)),
 			frameRule(theme, width),
 			...keyHints(theme, width, usageHints(pane)).lines,

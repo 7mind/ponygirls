@@ -1,13 +1,12 @@
 /**
- * ponygirls-usage — period tabs with a flat per-provider/per-model table, scrollable,
- * plus a global input-size distribution view (ascii chart/table, switchable).
+ * ponygirls-usage — period tabs with scrollable provider/model tables and a
+ * global input-size distribution. [b] switches summary and token/cost breakdown.
  *
  * A replacement for the pinned tmustier usage-extension table tab: the same
  * period tabs (Today / This Week / Last 30 Days / All Time), each a flat
  * grouped table (provider total, then its models, by cost) instead of the
- * expandable tree. Insights, graphs, and export are out of scope. Data
- * collection and caching are vendored in ./ponygirls-usage-data.ts and run unchanged,
- * so the on-disk cache stays compatible; see that file's header for the pin.
+ * expandable tree. Insights, graphs, and export are out of scope. Data collection
+ * and caching live in ./ponygirls-usage-data.ts; see that file's header for the pin.
  * The distribution view histograms per-assistant-message ctx tokens
  * (input + cacheRead + cacheWrite) globally across providers/models per
  * period; see ./ponygirls-usage-state.ts. [v] switches table/distribution, [c] switches
@@ -48,8 +47,9 @@ class UsageTableView implements Component {
 
 	private tab: TabName = "allTime";
 	private modes: Record<TabName, UsageTableMode> = { ...USAGE_TAB_DEFAULT_MODE };
-	/** Table vs distribution; distribution style. Both global, sticky across tabs. */
-	private view: UsageView = "table";
+	/** The table variant and distribution style carry across periods and view switches. */
+	private tableView: Exclude<UsageView, "dist"> = "table";
+	private distributionOpen = false;
 	private distStyle: InputDistStyle = "chart";
 	private readonly viewport: TableViewport;
 
@@ -70,7 +70,10 @@ class UsageTableView implements Component {
 			this.theme,
 			width,
 			this.data[this.tab],
-			{ tab: this.tab, mode: this.modes[this.tab], view: this.view, distStyle: this.distStyle, scrollTop: this.viewport.scrollTop, budget: this.viewport.budget },
+			{
+				tab: this.tab, mode: this.modes[this.tab], view: this.distributionOpen ? "dist" : this.tableView,
+				distStyle: this.distStyle, scrollTop: this.viewport.scrollTop, budget: this.viewport.budget,
+			},
 		);
 		this.viewport.reconcile(pane);
 		return pane.lines;
@@ -89,19 +92,25 @@ class UsageTableView implements Component {
 			this.switchTab(-1);
 			return;
 		}
-		if (matchesKey(data, "m") && this.view === "table") {
+		if (matchesKey(data, "m") && !this.distributionOpen) {
 			this.modes[this.tab] = this.modes[this.tab] === "models" ? "aggregates" : "models";
 			this.viewport.reset();
 			this.requestRender();
 			return;
 		}
-		if (matchesKey(data, "v")) {
-			this.view = this.view === "table" ? "dist" : "table";
+		if (matchesKey(data, "b") && !this.distributionOpen) {
+			this.tableView = this.tableView === "table" ? "breakdown" : "table";
 			this.viewport.reset();
 			this.requestRender();
 			return;
 		}
-		if (matchesKey(data, "c") && this.view === "dist") {
+		if (matchesKey(data, "v")) {
+			this.distributionOpen = !this.distributionOpen;
+			this.viewport.reset();
+			this.requestRender();
+			return;
+		}
+		if (matchesKey(data, "c") && this.distributionOpen) {
 			this.distStyle = this.distStyle === "chart" ? "table" : "chart";
 			this.viewport.reset();
 			this.requestRender();

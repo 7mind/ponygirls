@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
@@ -19,7 +22,7 @@ import {
 	type UsageTableMode,
 	type UsageTableRow,
 } from "./ponygirls-usage-state.ts";
-import type { ModelStats, ProviderStats, TimeFilteredStats, TotalStats } from "./ponygirls-usage-data.ts";
+import { collectUsageData, type CollectProgress, type ModelStats, type ProviderStats, type TimeFilteredStats, type TotalStats } from "./ponygirls-usage-data.ts";
 
 /** Wraps styled text in `<token>…</token>` (bold as `<b>`); for checking which style a cell got, not widths. */
 const TAG_THEME: UiTheme = {
@@ -36,10 +39,12 @@ function visibleWidth(line: string): number {
 	return [...line.replace(/\x1b\[[0-9;]*m/g, "")].length;
 }
 
+const UNSPLIT_COST = { known: null, hasMissing: true };
+
 function timeFilteredStats(overrides: Partial<TimeFilteredStats> = {}): TimeFilteredStats {
 	return {
 		providers: new Map(),
-		totals: { messages: 0, cost: 0, tokens: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessions: 0 },
+		totals: { messages: 0, cost: 0, costBreakdown: { known: null, hasMissing: false }, tokens: { total: 0, input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, sessions: 0 },
 		insights: { insights: [] },
 		inputSizes: [],
 		...overrides,
@@ -50,7 +55,8 @@ function modelStats(cost: number, sessions: string[], messages = 1): ModelStats 
 	return {
 		messages,
 		cost,
-		tokens: { total: 1200, input: 1000, output: 200, cacheRead: 100, cacheWrite: 100 },
+		costBreakdown: UNSPLIT_COST,
+		tokens: { total: 1300, input: 1000, output: 200, cacheRead: 100, cacheWrite: 100 },
 		sessions: new Set(sessions),
 	};
 }
@@ -63,7 +69,8 @@ function providerStats(
 	return {
 		messages: entries.reduce((total, [, model]) => total + model.messages, 0),
 		cost: entries.reduce((total, [, model]) => total + model.cost, 0),
-		tokens: { total: 2400, input: 2000, output: 400, cacheRead: 200, cacheWrite: 200 },
+		costBreakdown: UNSPLIT_COST,
+		tokens: { total: 2600, input: 2000, output: 400, cacheRead: 200, cacheWrite: 200 },
 		sessions: new Set(entries.flatMap(([, model]) => [...model.sessions])),
 		models: new Map(entries),
 		...extra,
@@ -73,7 +80,8 @@ function providerStats(
 const totals: TotalStats = {
 	messages: 5,
 	cost: 18,
-	tokens: { total: 3600, input: 3000, output: 600, cacheRead: 300, cacheWrite: 300 },
+	costBreakdown: UNSPLIT_COST,
+	tokens: { total: 3900, input: 3000, output: 600, cacheRead: 300, cacheWrite: 300 },
 	sessions: 3,
 };
 
@@ -113,10 +121,7 @@ test("buildUsageRows groups provider totals before their models, by cost", () =>
 	assert.equal(bTotal.cost, 8);
 	assert.equal(bTotal.sessions, 2);
 	assert.equal(bFirst.cost, 5);
-	// ↑In folds cacheWrite in; Tokens counts it too.
-	assert.equal(aModel.input, 1100);
-	assert.equal(aModel.tokens, 1300);
-	assert.equal(aModel.cache, 200);
+	assert.deepEqual(aModel.tokens, { total: 1300, input: 1000, output: 200, cacheRead: 100, cacheWrite: 100 });
 });
 
 test("buildUsageRows aggregates mode lists provider totals only", () => {
@@ -195,9 +200,9 @@ test("renderUsageTable reports an empty period", () => {
 
 const M = 1_000_000;
 
-/** Stats whose table rows read `sessions`, `messages`, `cost`, `tokens`, `input`, `output`, `cache` (no cacheWrite). */
+/** Usage fixture with no cache writes or component costs. */
 function usage(messages: number, cost: number, tokens: number, input: number, output: number, cache: number) {
-	return { messages, cost, tokens: { total: tokens, input, output, cacheRead: cache, cacheWrite: 0 } };
+	return { messages, cost, costBreakdown: UNSPLIT_COST, tokens: { total: tokens, input, output, cacheRead: cache, cacheWrite: 0 } };
 }
 
 function sessionSet(count: number): Set<string> {
@@ -275,7 +280,7 @@ function firstColumnWidth(line: string): number {
 }
 
 function usageRow(overrides: Partial<UsageTableRow>): UsageTableRow {
-	return { provider: "p", model: null, sessions: 1, messages: 1, cost: 1, tokens: 1, input: 1, output: 1, cache: 1, ...overrides };
+	return { provider: "p", model: null, sessions: 1, ...usage(1, 1, 1, 1, 1, 1), ...overrides };
 }
 
 test("renderUsageTable renders the target screen at 120 columns", () => {
@@ -420,8 +425,8 @@ test("renderUsageTable formats counts, compact tokens and cost", () => {
 	// Sessions and Msgs: thousands separators.
 	assert.deepEqual(cells({ sessions: 1234, messages: 104_250 }).slice(0, 2), ["1,234", "104,250"]);
 	// Token columns: three significant digits with k/M/B.
-	assert.deepEqual(cells({ tokens: 999, input: 1234, output: 96_000, cache: 9_300_000 }).slice(3), ["999", "1.23k", "96k", "9.3M"]);
-	assert.deepEqual(cells({ tokens: 2071 * M, input: 1890 * M, output: 181 * M, cache: 21_400 * M }).slice(3), ["2.07B", "1.89B", "181M", "21.4B"]);
+	assert.deepEqual(cells(usage(1, 1, 999, 1234, 96_000, 9_300_000)).slice(3), ["999", "1.23k", "96k", "9.3M"]);
+	assert.deepEqual(cells(usage(1, 1, 2071 * M, 1890 * M, 181 * M, 21_400 * M)).slice(3), ["2.07B", "1.89B", "181M", "21.4B"]);
 	// Cost: the precision rules below $100 are unchanged; thousands separators from $1,000.
 	const cost = (value: number): string => cells({ cost: value })[2]!;
 	assert.deepEqual(
@@ -429,7 +434,7 @@ test("renderUsageTable formats counts, compact tokens and cost", () => {
 		["$0.0042", "$0.42", "$5.84", "$61.3", "$812", "$2,530", "$12,840", "$1,234,568"],
 	);
 	// Zero keeps its dash in every column.
-	assert.deepEqual(cells({ sessions: 0, messages: 0, cost: 0, tokens: 0, input: 0, output: 0, cache: 0 }), ["-", "-", "-", "-", "-", "-", "-"]);
+	assert.deepEqual(cells({ sessions: 0, ...usage(0, 0, 0, 0, 0, 0) }), ["-", "-", "-", "-", "-", "-", "-"]);
 });
 
 test("the number formats do not follow the process locale", () => {
@@ -437,7 +442,7 @@ test("the number formats do not follow the process locale", () => {
 	const script = `
 		import { PLAIN_THEME } from "@ponygirls/pi-ui";
 		import { buildInputDistribution, renderInputDistChart, renderUsageTable } from "./ponygirls-usage-state.ts";
-		const row = { provider: "p", model: null, sessions: 1234, messages: 104250, cost: 12840.3, tokens: 1, input: 1, output: 1, cache: 1 };
+		const row = { provider: "p", model: null, sessions: 1234, messages: 104250, cost: 12840.3, tokens: { total: 2, input: 1, output: 1, cacheRead: 1, cacheWrite: 0 }, costBreakdown: { known: null, hasMissing: true } };
 		const table = renderUsageTable([row], row, PLAIN_THEME, { width: 170, mode: "aggregates" });
 		const sizes = Array.from({ length: 1234 }, () => ({ input: 5000, cacheRead: 0, cacheWrite: 0 }));
 		const chart = renderInputDistChart(buildInputDistribution(sizes), 120);
@@ -456,7 +461,7 @@ test("the number formats do not follow the process locale", () => {
 });
 
 test("renderUsageTable widens a numeric column for a long value instead of clipping it", () => {
-	const rows = [usageRow({ provider: "big", messages: 12_345_678, cost: 1_234_567.8, cache: 1.23e17 }), usageRow({ provider: "small" })];
+	const rows = [usageRow({ provider: "big", ...usage(12_345_678, 1_234_567.8, 1, 1, 1, 1.23e17) }), usageRow({ provider: "small" })];
 	const table = renderUsageTable(rows, usageRow({ provider: "Total" }), PLAIN_THEME, { width: 170, mode: "aggregates" });
 	assert.deepEqual(cellsOf(table.rows[0]!), ["big", "1", "12,345,678", "$1,234,568", "1", "1", "1", "123000000B"]);
 	for (const line of tableLines(table)) {
@@ -535,7 +540,7 @@ test("renderUsagePane frames the table: tabs, scroll position, rule and hints", 
 	assert.equal(visibleWidth(pane.lines[0]!), 120);
 	assert.deepEqual(pane.lines.slice(1, 11).map((line) => line.trimEnd()), CAPTURE_TABLE_120.slice(0, 10));
 	assert.equal(pane.lines[11], "─".repeat(120));
-	assert.equal(pane.lines[12], "tab period  m hide models  v input sizes  ↑↓ scroll  PgUp/PgDn page  + − height  esc close");
+	assert.equal(pane.lines[12], "tab period  m hide models  b breakdown  v input sizes  ↑↓ scroll  PgUp/PgDn page  + − height  esc close");
 	// Scrolling past the end clamps to the last page.
 	const end = renderUsagePane(PLAIN_THEME, 120, paneStats, paneState({ budget: 10, scrollTop: 99 }));
 	assert.equal(end.scrollTop, 4);
@@ -546,8 +551,9 @@ test("renderUsagePane frames the table: tabs, scroll position, rule and hints", 
 test("renderUsagePane hints name what each key switches to", () => {
 	const hints = (view: Partial<UsagePaneState>): string => renderUsagePane(PLAIN_THEME, 120, paneStats, paneState(view)).lines.at(-1)!;
 	const scroll = "↑↓ scroll  PgUp/PgDn page  + − height  esc close";
-	assert.equal(hints({ view: "table", mode: "models" }), `tab period  m hide models  v input sizes  ${scroll}`);
-	assert.equal(hints({ view: "table", mode: "aggregates" }), `tab period  m show models  v input sizes  ${scroll}`);
+	assert.equal(hints({ view: "table", mode: "models" }), `tab period  m hide models  b breakdown  v input sizes  ${scroll}`);
+	assert.equal(hints({ view: "table", mode: "aggregates" }), `tab period  m show models  b breakdown  v input sizes  ${scroll}`);
+	assert.equal(hints({ view: "breakdown", mode: "models" }), `tab period  m hide models  b summary  v input sizes  ${scroll}`);
 	assert.equal(hints({ view: "dist", distStyle: "chart" }), `tab period  v usage table  c show table  ${scroll}`);
 	assert.equal(hints({ view: "dist", distStyle: "table" }), `tab period  v usage table  c show chart  ${scroll}`);
 });
@@ -570,10 +576,136 @@ test("renderUsagePane keeps the hidden-columns note under the table while it scr
 
 test("renderUsagePane reports an empty period without a table or a note", () => {
 	for (const width of WIDTHS) {
-		const pane = renderUsagePane(PLAIN_THEME, width, timeFilteredStats(), paneState({}));
-		assert.equal(pane.lineCount, 1);
-		assert.equal(pane.lines[1]!.trimEnd(), "(no usage for this period)");
-		assert.equal(pane.lines[2], "─".repeat(width));
+		for (const view of ["table", "breakdown"] as const) {
+			const pane = renderUsagePane(PLAIN_THEME, width, timeFilteredStats(), paneState({ view }));
+			assert.equal(pane.lineCount, 1);
+			assert.equal(pane.lines[1]!.trimEnd(), "(no usage for this period)");
+			assert.equal(pane.lines[2], "─".repeat(width));
+		}
+	}
+});
+
+test("the breakdown shortens long labels, not token or cost values", () => {
+	const costBreakdown = { known: { input: 0.00002, output: 0.0012, cacheRead: 1234, cacheWrite: 0 }, hasMissing: true };
+	const fixture = { ...usage(3, 1250, 1000, 600, 400, 40_000), costBreakdown };
+	const label = "wide-model-name-with-distinct-suffix";
+	const provider = providerEntry("provider", 1, fixture, [modelEntry(label, 1, fixture)]);
+	const period = timeFilteredStats({ providers: new Map([provider]), totals: { ...fixture, sessions: 1 } });
+	const render = (width: number, overrides: Partial<UsagePaneState>) =>
+		renderUsagePane(PLAIN_THEME, width, period, paneState({ view: "breakdown", ...overrides }));
+	const pane = render(60, {});
+	assert.ok(pane.lines.every((line) => visibleWidth(line) <= 60));
+	assert.ok(pane.lines.some((line) => line.trimEnd() === "Breakdown · tokens above est. USD · Input excludes cache"));
+	const modelRow = pane.lines.findIndex((line) => line.startsWith("  wi") && line.includes("…") && cellsOf(line)[0]!.endsWith("ffix"));
+	assert.ok(modelRow > 0);
+	assert.deepEqual(cellsOf(pane.lines[modelRow]!).slice(1), ["600", "400", "40k", "0"]);
+	assert.deepEqual(cellsOf(pane.lines[modelRow + 1]!).slice(1), ["<$0.0001*", "$0.0012*", "$1,234*", "$0.00*"]);
+	const scrolled = render(60, { budget: 5, scrollTop: 99 });
+	assert.ok(scrolled.lines.some((line) => line.trimEnd() === "* Partial cost    — No usable split"));
+	assert.ok(scrolled.lines.some((line) => line.includes("est. USD")), "costs remain qualified at the end of the table");
+	assert.ok(render(45, {}).lines.some((line) => line.trimEnd() === "Widen the terminal to see the breakdown."));
+});
+
+test("the breakdown retains distinguishing suffixes on wide-character model ids", () => {
+	const fixture = usage(1, 0, 40, 30, 10, 0);
+	const provider = providerEntry("provider", 1, fixture, [
+		modelEntry("模型分组通用名称同一前缀-v1", 1, fixture),
+		modelEntry("模型分组通用名称同一前缀-v2", 1, fixture),
+	]);
+	const period = timeFilteredStats({ providers: new Map([provider]), totals: { ...fixture, sessions: 1 } });
+	const pane = renderUsagePane(PLAIN_THEME, 60, period, paneState({ view: "breakdown" }));
+	const modelCells = pane.lines.filter((line) => line.startsWith("  模") && line.includes(" │ ")).map((line) => cellsOf(line)[0]);
+	assert.equal(modelCells.length, 2);
+	assert.match(modelCells[0]!, /….*-v1$/);
+	assert.match(modelCells[1]!, /….*-v2$/);
+});
+
+test("/usage preserves the split from session records through cache rebuild and reuse", async (t) => {
+	const sessionsDir = await mkdtemp(join(tmpdir(), "pi-usage-"));
+	t.after(() => rm(sessionsDir, { recursive: true, force: true }));
+	const now = new Date(2026, 5, 17, 12);
+	const previousWeek = new Date(2026, 5, 10, 12);
+	const tokens = { input: 1000, output: 20, cacheRead: 4000, cacheWrite: 300, reasoning: 7 };
+	const prices = { input: 0.1, output: 0.2, cacheRead: 0.3, cacheWrite: 0.4, total: 1 };
+	const assistant = (id: string, provider: string, model: string, usage: object, offset: number) => ({
+		type: "message", id,
+		message: { role: "assistant", provider, model, usage, timestamp: now.getTime() + offset },
+	});
+	const first = assistant("one", "provider-a", "model-alpha", { ...tokens, cost: prices }, 0);
+	const file = async (id: string, entries: object[]) => {
+		const path = join(sessionsDir, `${id}.jsonl`);
+		await writeFile(path, [{ type: "session", id, cwd: "/synthetic" }, ...entries].map((e) => JSON.stringify(e)).join("\n") + "\n");
+		return path;
+	};
+	const home = await file("original", [
+		first,
+		assistant("two", "provider-a", "model-alpha", { input: 50, output: 8, cacheRead: 100, cacheWrite: 0, cost: { total: 0.23 } }, 1),
+		assistant("three", "provider-a", "model-beta", { input: 120, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } }, 2),
+		assistant("four", "provider-b", "model-gamma", { input: 90, output: 10, cacheRead: 600, cacheWrite: 40, cost: { ...prices, total: 0.95 } }, 3),
+		assistant("five", "provider-c", "billed", { ...tokens, cost: { ...prices, totalFromProvider: true } }, new Date(2026, 3, 7, 12).getTime() - now.getTime()),
+	]);
+	await file("z-fork", [first]);
+	const oldTimestamp = previousWeek.toISOString();
+	await file("old", [
+		{ type: "compaction", id: "compact", timestamp: oldTimestamp, usage: {
+			input: 12, output: 3, cacheRead: 1000, cacheWrite: 0,
+			cost: { input: 0.15, output: 0.05, cacheRead: 0.01, cacheWrite: 0, total: 0.21 },
+		} },
+		{ type: "message", id: "nested", timestamp: oldTimestamp, message: {
+			role: "toolResult", toolName: "subagent", content: [{ type: "text", text: "x".repeat(70_000) }],
+			details: { results: [{ usage: { input: 28, output: 7, cacheRead: 40, cacheWrite: 5, cost: 0.29 } }] },
+			usage: { input: 28, output: 7, cacheRead: 40, cacheWrite: 5,
+				cost: { input: 0.07, output: 0.02, cacheRead: 0.10, cacheWrite: 0.10, total: 0.29, totalFromProvider: false },
+			},
+		} },
+		{ type: "message", id: "legacy", timestamp: oldTimestamp, message: {
+			role: "toolResult", toolName: "subagent_wait", details: { results: [{ usage: { input: 8, cost: 0.31 } }] },
+		} },
+	]);
+
+	// v6 has the total but not the split, even for an otherwise valid cache hit.
+	const { size, mtimeMs } = await stat(home);
+	const cachePath = join(sessionsDir, "usage-cache.json");
+	await writeFile(cachePath, JSON.stringify({ version: 6, names: ["provider-a", "model-alpha", ""], files: { [home]: {
+		size, mtimeMs, sessionId: "original", cwd: "/synthetic", toolUsages: [],
+		messages: [[0, 1, 1, 1000, 20, 4000, 300, now.getTime(), 2, 7, 0, 0, 2]],
+	} } }));
+
+	for (const [mode, filesToParse] of [["first-run", 3], ["rebuild", 3], ["update", 0]] as const) {
+		const progress: CollectProgress[] = [];
+		const data = await collectUsageData({ sessionsDir, cachePath: mode === "first-run" ? null : cachePath, now, onProgress: (p) => progress.push(p) });
+		assert.ok(data);
+		const summary = renderUsagePane(PLAIN_THEME, 120, data.today, paneState({ tab: "today" }));
+		const row = summary.lines.find((line) => cellsOf(line)[0] === "model-alpha");
+		// Fresh tokens: 1,050 uncached input + 28 output + 300 written, no cache reads or extra reasoning.
+		assert.deepEqual(row && cellsOf(row).slice(3), ["$1.23", "1.38k", "1.35k", "28", "4.4k"]);
+		assert.equal(progress[0]?.mode, mode);
+		assert.equal(progress[0]?.filesToParse, filesToParse);
+
+		const cells = (stats: TimeFilteredStats, tab: UsagePaneState["tab"], width: number) => {
+			const pane = renderUsagePane(PLAIN_THEME, width, stats, paneState({ tab, view: "breakdown" }));
+			assert.ok(pane.lines.every((line) => visibleWidth(line) <= width));
+			return pane.lines.filter((line) => line.includes(" │ ")).map(cellsOf);
+		};
+		const today = cells(data.today, "today", 60);
+		assert.deepEqual(today[0]?.slice(1), ["Input", "Output", "Cache read", "Cache write"]);
+		assert.deepEqual(today.slice(1), [
+			["provider-a", "1.17k", "28", "4.1k", "300"], ["", "$0.10*", "$0.20*", "$0.30*", "$0.40*"],
+			["model-alpha", "1.05k", "28", "4.1k", "300"], ["", "$0.10*", "$0.20*", "$0.30*", "$0.40*"],
+			["model-beta", "120", "0", "0", "0"], ["", "$0.00", "$0.00", "$0.00", "$0.00"],
+			["provider-b", "90", "10", "600", "40"], ["", "—", "—", "—", "—"],
+			["model-gamma", "90", "10", "600", "40"], ["", "—", "—", "—", "—"],
+			["Total", "1.26k", "38", "4.7k", "340"], ["", "$0.10*", "$0.20*", "$0.30*", "$0.40*"],
+		]);
+		const older = cells(data.lastWeek, "lastWeek", 120);
+		assert.deepEqual(older.slice(-2), [["Total", "48", "10", "1.04k", "5"], ["", "$0.22*", "$0.07*", "$0.11*", "$0.10*"]]);
+		const all = cells(data.allTime, "allTime", 120);
+		const billed = all.findIndex((row) => row[0] === "billed");
+		assert.ok(billed > 0);
+		assert.deepEqual(all[billed + 1], ["", "—", "—", "—", "—"], "catalog amounts are not a split of a provider bill even when both totals coincide");
+		assert.equal(data.today.totals.cost, 1 + 0.23 + 0.95);
+		assert.equal(data.today.totals.messages, 4);
+		assert.deepEqual(data.lastWeek.inputSizes, []);
 	}
 });
 

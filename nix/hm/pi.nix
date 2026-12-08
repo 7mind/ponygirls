@@ -1164,11 +1164,8 @@ in
             modelPickerExtension
             # Per-model TTFT/total/tok-per-sec distributions (JSONL log) and /perf tables.
             "${piExtensions}/ponygirls-model-stats.ts"
-            # /usage table: period tabs, providers with their models indented
-            # underneath, scrollable, plus a global input-size distribution
-            # view (ascii chart/table, [v]/[c]). Data collection is vendored in ponygirls-usage-data.ts
-            # (same cache file, plus a marked local inputSizes extension);
-            # insights, graphs, and export are out of scope.
+            # /usage: scrollable provider/model tables by period, [b] for the token/cost
+            # breakdown, and [v]/[c] for the input-size distribution (chart/table).
             "${piExtensions}/ponygirls-usage.ts"
             # Codex-style session goals with fully visible transcript
             # instructions (same-session continuation, three model tools,
