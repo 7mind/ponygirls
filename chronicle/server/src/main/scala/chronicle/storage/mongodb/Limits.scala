@@ -29,7 +29,17 @@ object UnitBounds {
 }
 
 /** The bounds that the storage's units keep, as its constructor is given them, so that a suite can make them small:
-  * what any unit may write ([[UnitBounds]]), and each concern's own, which the concern declares in its own file. */
+  * what any unit may write ([[UnitBounds]]), and each concern's own, which the concern declares in its own file.
+  *
+  * '''The storage's count is the one that bounds its units.''' A concern adds up what its unit is about to write, and
+  * `unit` refuses the unit before its first write ([[UnitBounds.admit]]). The store of units keeps a count of its
+  * own for a unit, of what the stores in that unit declare to it (`WriteUnit.admit`, bounded by
+  * `MongoLimits.unitDocuments` and `unitIndexEntries`), and counts nothing by itself. The storage never declares to
+  * it: every refusal of a unit of the storage is decided before the unit's first write, and a declaration inside
+  * the unit would count the same documents a second time and refuse nothing that `unit` had admitted. That is so
+  * only while `unit` admits no more than the store's limits do, so a storage is made with no other limits:
+  * [[MongoStorage]] refuses them at its construction, `IllegalArgumentException`, by the documents or by the index
+  * entries. */
 final case class Limits(unit: UnitBounds, content: ContentLimits, jobs: JobLimits, publications: PublicationLimits, search: SearchLimits)
 object Limits {
   val production: Limits = Limits(UnitBounds.production, ContentLimits.production, JobLimits.production, PublicationLimits.production, SearchLimits.production)

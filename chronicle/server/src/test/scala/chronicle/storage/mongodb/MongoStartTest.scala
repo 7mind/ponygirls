@@ -414,6 +414,22 @@ final class MongoStartTest extends munit.FunSuite {
     assertEquals((head(storage), epochs(storage), enabled(storage)), (before._2 + 1, (before._3._1 + 2, before._3._2), Map("a" -> true, "b" -> false, "c" -> false)))
   }}
 
+  test("a storage whose units may write more than a unit of its store lets them is refused where it is made, by its documents or by its index entries, with both numbers; one at its store's bounds is made, and its start at those bounds is taken") { MongoFixture { fixture =>
+    def store(documents: Int, entries: Int): MongoStore = fixture.db.store(ServerSuite.Limits.copy(unitDocuments = documents, unitIndexEntries = entries))
+    def made(of: MongoStore, unit: UnitBounds): MongoStorage = fixture.storage(of, config, Limits.production.copy(unit = unit), UnitSeam.none)
+    // A store of two documents a unit under the storage's production limits: a start that changes two users would
+    // commit three, the users' and the counter's.
+    assertEquals(intercept[IllegalArgumentException](made(store(2, MongoStore.UnitIndexEntries), UnitBounds.production)).getMessage,
+      "requirement failed: a unit of this storage may write 25000 documents, and a unit of its store 2")
+    assertEquals(intercept[IllegalArgumentException](made(store(MongoStore.UnitDocuments, 99999), UnitBounds.production)).getMessage,
+      "requirement failed: a unit of this storage may write 100000 index entries, and a unit of its store 99999")
+    intercept[IllegalArgumentException](made(store(10, 14), UnitBounds(11, 14)))
+    intercept[IllegalArgumentException](made(store(11, 13), UnitBounds(11, 14)))
+    // The first start of the fixture's declaration writes 11 documents and 14 index entries.
+    assertEquals(started(made(store(11, 14), UnitBounds(11, 14)), base), filled)
+    assertEquals(started(made(store(11, 14), UnitBounds(3, 5)), users(user => if (user.id == "a") user else user.copy(enabled = false))), filled)
+  }}
+
   test("the production bounds of a unit: 25 000 documents and 100 000 index entries") {
     assertEquals((UnitBounds.production, Limits.production.unit), (UnitBounds(25000, 100000), UnitBounds.production))
   }

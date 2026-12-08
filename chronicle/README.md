@@ -1439,7 +1439,11 @@ has a part of its own below):
   (4 MiB). `SearchLimits` has no bound of its own: no unit of the search index writes. A unit that would write more
   than `UnitBounds` admits is refused by the storage itself, `UnitTooLarge` (state `unit-bounds`), before its first
   write (`UnitBounds.admit`); what is beyond a concern's own bound is refused as the concern's part says. One
-  document holds at most `MongoStore.DocumentBytes`.
+  document holds at most `MongoStore.DocumentBytes`. The storage's count is the one that bounds its units: it
+  declares nothing to the count that the runtime keeps of a unit for the stores in it (`WriteUnit.admit`, bounded by
+  `MongoLimits.unitDocuments` and `unitIndexEntries`), which would count the same documents again. So a storage
+  whose `UnitBounds` admit more than its store's limits do is refused where it is made, `IllegalArgumentException`,
+  with both numbers.
 - The catalogue (`Catalogue`): every collection with its indexes, declared by its concern and made by a start: 31
   collections, 9 of them with indexes beside the one of `_id`, 13 in all. Every collection begins with `ch_`. The
   `_id` of a document is its key as text: a key of one component as it is, a key of several as `Keys` writes it (the

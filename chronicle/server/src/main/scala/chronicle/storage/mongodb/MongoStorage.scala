@@ -50,10 +50,15 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * @param store the store of the process on the storage's database; the storage does not close it
   * @param config the limits of a request and the default of an owner's indexing
   * @param catalog the profiles this deployment executes
-  * @param limits the bounds that the storage's units keep; [[Limits.production]] in a process that serves
+  * @param limits the bounds that the storage's units keep; [[Limits.production]] in a process that serves. What a unit
+  *   may write by them is no more than a unit of `store` may write by its own limits: other limits are refused here,
+  *   `IllegalArgumentException` ([[Limits]])
   * @param seam a case's place around the named units ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
 final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam) extends StorageUnits
   with LifecyclePorts with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts {
+  require(limits.unit.documents <= store.limits.unitDocuments, s"a unit of this storage may write ${limits.unit.documents} documents, and a unit of its store ${store.limits.unitDocuments}")
+  require(limits.unit.indexEntries <= store.limits.unitIndexEntries,
+    s"a unit of this storage may write ${limits.unit.indexEntries} index entries, and a unit of its store ${store.limits.unitIndexEntries}")
   private def classified[A](work: => A): A = try work catch { case NonFatal(error) => throw Failures.ofStore(error) }
   private[mongodb] def reading[A](work: ReadUnit => A): A = classified(store.read(work))
   private[mongodb] def writing[A](work: WriteUnit => A): A = classified(store.write(work))
