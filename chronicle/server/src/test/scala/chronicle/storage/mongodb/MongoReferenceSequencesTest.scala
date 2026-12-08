@@ -70,4 +70,18 @@ final class MongoReferenceSequencesTest extends munit.FunSuite {
     val window1 = Map((IndexingStage.Annotation, 1, 0) -> (true, 1, 0))
     assertEquals(reference, (reused("B"), window1, reused("B"), window1))
   }
+
+  test("a run takes another run's decision for a content of which it holds hundreds of decisions itself: its own are no candidates and take no place among them, whatever the order of the jobs' ids (windowWork: the output another run of the claim's source and profile accepted for the key's content hash)") {
+    val (reference, here) = onBoth { store =>
+      val (first, donor) = begun(store)
+      store.archive.checkpoint(donor, shared(donor, 0), value("the donor's"))
+      // The runs of the next revisions, until one whose job's id is before the donor's in the order of the keys.
+      val taking = Iterator.iterate((next(store, first.sessionId, 1), 1))((_, revision) => (next(store, first.sessionId, revision + 1), revision + 1)).map(_._1)
+        .take(40).find(_.jobId.toString < donor.jobId.toString).getOrElse(fail("no job's id sorted before the donor's in forty revisions"))
+      (1 to 256).foreach(window => store.archive.checkpoint(taking, shared(taking, window), value(s"own $window")))
+      (label(store.archive.windowWork(taking, shared(taking, 300))), taken(store, taking.jobId, donor))
+    }
+    assertEquals(here, reference)
+    assertEquals(reference, (reused("the donor's"), Map((IndexingStage.Annotation, 300, 0) -> (true, 0, 0))))
+  }
 }

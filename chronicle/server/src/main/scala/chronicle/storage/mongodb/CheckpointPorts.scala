@@ -158,7 +158,7 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     }
     job -> (Work.accepted(unit, key, Work.get(unit, Coordinates.of(claim, key))) match {
       case Some(value) => Left(Some(WindowWork.Accepted(value)))
-      case None => key.contentHash.flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, bounds.candidates),
+      case None => key.contentHash.flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, key.stage, claim.jobId -> claim.runId, bounds.candidates),
         CheckpointPorts.lineage(unit, claimed.source, key.stage))).toRight(None)
     })
   }
@@ -350,9 +350,10 @@ private[mongodb] object CheckpointPorts {
   * @param windowParts the most parts of one window and stage that `discardCheckpoints` removes; a window with more
   *                    is `internal`. Production: 10 000, as on ClickHouse: an annotation window has one part, and
   *                    an embedding window one for each batch of its pieces
-  * @param candidates the most checkpoints of one content hash that a reuse reads, the first in the order of their
-  *                   keys. Production: 256, as on ClickHouse: a source has one for each run that annotated that
-  *                   content itself, and a run that finds one takes it by reference
+  * @param candidates the most checkpoints of one content hash that a reuse reads: of those that the claim's run
+  *                   may take (of the key's stage, of another run), the first in the order of their keys.
+  *                   Production: 256, as on ClickHouse: a source has one for each run that annotated that content
+  *                   itself, and a run that finds one takes it by reference
   * @param superseded the most documents, windows with the chunks of their kept parts, that one unit removes of
   *                   what ended jobs kept for their windows: the unit that ends the jobs
   *                   ([[CheckpointPorts.superseding]]) and each later step ([[CheckpointPorts.clearEnded]]). At
