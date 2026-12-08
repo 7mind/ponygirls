@@ -122,12 +122,23 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(asked(sentence,operation),List(sentence),"the default mode")
       assertEquals(asked("mode:semantic "+sentence,operation),List(sentence),"mode:semantic")
       assertEquals(asked(sentence+" mode:hybrid project:project",operation),List(sentence),"a directive and a field are not part of the text")
-      assertEquals(asked("alpha AND beta",operation),List("alpha","beta"))
+      // The list embeds each term; a search that is answered by clauses the one text of each clause, and no negated text.
+      assertEquals(asked("alpha AND beta",operation),if(operation) List("alpha beta") else List("alpha","beta"))
+      assertEquals(asked("alpha NOT beta",operation),if(operation) List("alpha") else List("alpha","beta"))
       assertEquals(asked("alpha beta OR gamma delta",operation),List("alpha beta","gamma delta"))
       assertEquals(asked("lenses "+literal("code quality")+" reviews",operation),List("lenses code quality reviews"),"a quoted item without its quotation marks")
       assertEquals(asked("(alpha beta) OR "+literal("alpha beta"),operation),List("alpha beta"),"two terms of one text are embedded once")
       assertEquals(asked("mode:lexical "+sentence,operation),Nil)
     }
+    // A cursor of the other ranking is refused before anything is embedded: the list's by a search that is answered
+    // by clauses, and that search's by the list.
+    val q=query("alpha AND beta",relevance=true,limit=10)
+    def positioned(ranking: ArchiveRanking): ArchiveQuery = q.copy(cursor=Some(ArchivePaging.relevanceCursor(q,"a",ranking,"0.01639344262295081967",None,UUID.randomUUID())))
+    embedder.queries=Nil
+    val refusals=List(
+      intercept[DomainError](app.read(ReadAccess.current(reader),Operation.ArchiveSearch(positioned(PostgresArchiveIndex.ranking))).unsafeRunSync()),
+      intercept[DomainError](app.operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(positioned(ArchiveRanking.named("postgres-clauses-1",ArchiveRanking.unnamed.score))))).unsafeRunSync()))
+    assertEquals((refusals.map(refused => (refused.code,refused.detail)),embedder.queries),(List.fill(2)(("invalid","invalid archive cursor")),Nil))
   }}
 
   test("specified: the statement of a sentence has one window and one rank, and in the default mode one word relation and one metadata relation") { database { s =>
