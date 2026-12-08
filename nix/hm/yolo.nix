@@ -465,6 +465,7 @@ in
         "models.json"
         "keybindings.json"
         "subagents-policy.json"
+        "context-junkie-defaults.json"
         "historian-defaults.json"
         "historian-chronicle-defaults.json"
         "compaction-defaults.json"

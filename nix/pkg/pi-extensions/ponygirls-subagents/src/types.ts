@@ -101,6 +101,8 @@ export interface UsageTotals {
   unknown: boolean;
 }
 
+export interface ChildContextStart { contributorId: string; data: string | null; verifyInstallation: boolean }
+
 export interface AgentRecord {
   id: AgentId;
   /** Canonical task path, e.g. "/root/builder". Immutable; never reused. */
@@ -116,6 +118,7 @@ export interface AgentRecord {
   allocation: WorkspaceAllocation;
   /** Skills and context files snapshotted from the owner at spawn. */
   instructions: InstructionSet;
+  childContext?: ChildContextStart;
   instructionHash: string;
   policyRevision: number;
   model: ResolvedModel | null;
@@ -184,6 +187,7 @@ export interface WorkspaceAllocation {
    * default-layout workspaces (the store hide covers them).
    */
   poolRoot?: string | null;
+  stagingId?: string;
   /** Private scratch directory for sandboxed tool jobs. */
   tmpDir: string;
   /**

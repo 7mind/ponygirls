@@ -135,22 +135,83 @@ directory; if you remove it, the agent's later tasks fail with
 
 ## Skills and context files
 
-A child's pi session discovers nothing from its working directory. It
-lists exactly the skills and context files (`AGENTS.md` and the like) its
-owner passes, snapshotted at spawn and kept across reloads:
+By default the child receives only explicitly selected skills and context
+files, snapshotted at spawn and kept across reloads:
 
 ```text
 spawn_agent(task_name="review", profile="reader", message="...", all_skills=true, context_files=["/home/user/src/myrepo/AGENTS.md"])
 ```
 
-`skills` lists skill names and `context_files` lists paths as shown in the
-owner's project context; `all_skills` / `all_context_files` pass
-everything; omitted passes nothing.
-The governing session offers what pi loaded for its current run; a child
-can pass on only what it holds. Extensions are never loaded in children.
+`skills` lists owner-held skill names. `context_files` lists owner-held paths;
+`all_skills` and `all_context_files` pass everything the direct owner holds in
+that category. By themselves these selectors never enumerate a child
+workspace; omitting a selector passes nothing from that category.
 
-A child therefore holds none of its owner's instructions: no instruction
-file (global, project or its worktree's), no appended system prompt, and
+An optional extension in the governing session can contribute context to
+ordinary children. It can ask Subagents to read bounded files in the child's
+actual filesystem view or attach text after a successful native tool call.
+The contributor runs in the governing session, not in the worker.
+Accepted fragments follow the contributor's replay choice on follow-up,
+reload and compaction, even without that extension. Review bundles keep
+their separate, explicit context. For an example and its settings, see
+[Context junkie](../ponygirls-context-junkie/README.md#subagent-discovery).
+
+The shared [child-context contract](../child-context/contract.ts) ships with
+both extensions even when only one is installed. Register a contributor with
+`registerChildContext(pi.events, { rootSessionId, cwd }, contributor, onRefused)`
+in the governing session; call its returned function when leaving that scope.
+Offers can wait for a host in either load order. Each host accepts one contributor.
+If its slot is occupied, `onRefused(reason)` runs and that offer is withdrawn;
+releasing the slot does not retry it.
+
+Returning no plan from `plan` declines that spawn. An admitted plan's `prepare`
+selects startup files and `validate` rechecks permission before publication.
+A contributor with only `onAccess` needs no startup data, file reads or
+installation receipt. It applies to new children, not existing ones. Optional
+`observes` filters native accesses.
+
+A workspace read receives ordered directory paths: checkout root through cwd
+at startup, or cwd through the verified accessed directory after a native
+call. Return groups `{ directory, names, required }` in any order. Within a
+group the first readable regular file wins; use separate groups for separate
+files. `directory` must be an offered path or `.` for files confined to the
+child's cwd. An unsatisfied required group fails the batch. Reads preserve
+UTF-8 text including its BOM. Set `workspace: null` to request no lookup.
+`onAccess` receives the observed directory identity. Its plan can prefix the
+native output, optionally supplying `failure()` text if decoration fails.
+A contributor fault is reported to the governor; it does not change a native
+tool's outcome. Journal failures are not contributor faults.
+
+`requestChildContextEvidence` returns `undefined` without a compatible host.
+Otherwise the snapshot contains `recipients`, `installations`, and the root's
+`storageFailed` flag. Recipients include ordinary children and managed reviewers
+by agent ID and canonical task path, with separate desired lifecycle and observed
+execution state. Seeing a reviewer does not apply hooks to it. `startupPaths`
+and `expectedHash` describe the intended snapshot. Each history source supplies
+only `{ agentId, installedHash }`; a missing source or null hash is not proof
+of installation. Fragment receipts and pending counts are scoped to the requested
+contributor. Acknowledged keys record delivery; pending offers do not.
+
+A fragment's `offset` is its zero-based UTF-16 position in the tool reply prefix.
+`replay: "tool-result-only"` leaves that text in its original tool result. With
+`replay: { section, separator }`, only fragments missing from their recorded
+positions in the accepted tool results appear in the system prompt. Section
+names use a `subagent` prefix and never replace existing prompt sections. Each
+fragment after the first missing one in its section supplies its own separator.
+The optional `file` snapshot is separate from replay.
+
+Before asynchronous workspace preparation, Subagents journals the temporary
+directory and, for a writer checkout it created, the Git and directory
+identities. It locks that checkout until the spawn is published or rolled
+back. While the claim is unresolved, other sessions cannot reuse the checkout
+or its subdirectories as a working directory, prepared workspace, sandbox read
+root, or source for another writer checkout. After a crash, reopen the owning
+session to recover its unpublished allocations. A prepared checkout is never
+a cleanup target. Finish pending spawns and close the old owner before using
+a different Subagents version on the same workspace.
+
+Unless explicitly selected or contributed, a child receives no instruction
+files. It receives none of its owner's appended system prompt and
 nothing the user told the owner in the conversation. A `spawn_agent` prompt
 guideline (governing session and nesting children alike) says so and asks
 the delegating side to put the parts of its instructions that apply to the
@@ -272,7 +333,13 @@ was not given, and so on); cache warming stays off in a worker either way.
 
 `~/.pi/agent/subagents-policy.json` is optional; it registers repositories
 for `sandbox` children and sets nesting, model, gate, and capacity limits
-(an invalid file is an error, not a fallback to defaults):
+(an invalid file is an error, not a fallback to defaults).
+An absolute `PI_CODING_AGENT_DIR` makes the Subagents policy, journal, and
+worker credential source unambiguous. Subagents treats relative paths
+(including `~`) as literal, and an empty value uses the process working
+directory for policy and journals. An empty value gives workers no approved
+credential store; a literal `~` does not use Pi's resolved store and may leave
+worker models unavailable.
 
 ```json
 {
@@ -472,6 +539,10 @@ and models are never silently substituted. An unattached reload handoff expires
 after 30 seconds, and a changed/invalid policy intentionally replaces the live
 supervisor so new authority and limits take effect. Session switching, quit, and
 process exit remain terminal for live workers (durable recovery still applies).
+A retained supervisor that predates child context does not advertise the hook
+or call contributors. Ordinary listing, spawning and history keep using that
+supervisor, even when it has no children. Start a fresh session or restart Pi
+to use child context.
 Generation-scoped governing external tools reject calls made during the detach
 gap; native child tools and provider requests continue independently.
 

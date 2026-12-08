@@ -27,13 +27,14 @@ import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, 
 import { join, relative, resolve, sep } from "node:path";
 import type { InitializePayload, IpcEnvelope, ProviderAdmissionResponse, WorkerEvent } from "./protocol.ts";
 import { bindChannel, taskHeader, validateEnvelope, validateInitializePayload } from "./protocol.ts";
-import type { Api, AssistantMessage, AssistantMessageEventStream, CredentialStore, Model, Provider, ProviderStreams, SimpleStreamOptions, TranscriptContext, Usage } from "@earendil-works/pi-ai";
+import type { Api, AssistantMessage, AssistantMessageEventStream, CredentialStore, Model, Provider, ProviderStreams, SimpleStreamOptions, ToolResultMessage, TranscriptContext, Usage } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { EventBus, Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
 import { registerStatsCollector } from "../../ponygirls-model-stats-collector.ts";
-import { CHILD_CONTROL_TOOLS, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
-import { MAX_PAYLOAD_BYTES } from "./protocol.ts";
-import { PROTOCOL_VERSION, VERIFIED_SDK_VERSION, type InstructionSet } from "./types.ts";
+import { CHILD_CONTROL_TOOLS, CHILD_TOOL_NAMES, DELEGATION_TOOLS, RESULT_TEXT_MAX, childToolGuidelines, childToolSpec, type TypeBuilder } from "./tools.ts";
+import { instructionHash, parseInstructionSet } from "./instructions.ts";
+import { MAX_PAYLOAD_BYTES, parseRetainedFragments, type RetainedFragment } from "./protocol.ts";
+import { PROTOCOL_VERSION, VERIFIED_SDK_VERSION, type ContextFile, type InstructionSet } from "./types.ts";
 import type { ChannelBinding } from "./protocol.ts";
 import type { DeterministicEntryObserver, InvocationScope } from "./deterministic.ts";
 import { adaptStream, isFacadeLocalCompletion } from "./stream-facade.ts";
@@ -65,6 +66,7 @@ const TERMINAL_ERROR_MAX_BYTES = 8 * 1024;
 const STREAM_PREVIEW_INTERVAL_MS = 300;
 
 interface PendingToolCall {
+  toolCallId: string;
   resolve: (result: {
     content: string | Array<Record<string, unknown>>;
     details?: unknown;
@@ -102,9 +104,11 @@ interface GenerationState {
    * generation (fault transport injected BEFORE ORIGINAL, drained at settle).
    * Owned by this generation object — never a shared registry. */
   observation: Array<InvocationScope>;
+  contextDelivery: { revision: number; toolCallId: string; content: string } | null;
 }
 
 interface SdkModules {
+  getSummaryToolSources: typeof import("@earendil-works/pi-coding-agent").getSummaryToolSources;
   createAgentSession: (options: Record<string, unknown>) => Promise<{ session: unknown }>;
   createEventBus: () => EventBus;
   SessionManager: {
@@ -121,10 +125,10 @@ interface SdkModules {
 /** pi's ResourceLoader contract (opaque results). */
 interface ResourceLoaderLike {
   getExtensions(): unknown;
-  getSkills(): unknown;
+  getSkills(): { skills: unknown[] };
   getPrompts(): unknown;
   getThemes(): unknown;
-  getAgentsFiles(): unknown;
+  getAgentsFiles(): { agentsFiles: ContextFile[] };
   getSystemPrompt(): unknown;
   getSystemPromptSource(): unknown;
   getAppendSystemPrompt(): unknown;
@@ -289,7 +293,7 @@ function setRequestIdentityEnv(taskRunId: string | null, generation: number | nu
 }
 
 function freshGeneration(taskRunId: string | null, generation: number | null): GenerationState {
-  return { taskRunId, generation, interruptRequested: false, settled: false, finalizing: false, lastText: "", stopReason: null, errorMessage: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: null, cost: null, unknown: false, contextTokens: null }, previewAt: 0, pendingUsage: [], observation: [] };
+  return { taskRunId, generation, interruptRequested: false, settled: false, finalizing: false, lastText: "", stopReason: null, errorMessage: null, usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, reasoning: null, cost: null, unknown: false, contextTokens: null }, previewAt: 0, pendingUsage: [], observation: [], contextDelivery: null };
 }
 
 function send(envelope: Partial<IpcEnvelope> & { operation: string }): void {
@@ -1237,6 +1241,45 @@ async function installOriginalFaultWrapper(session: WorkerSession): Promise<void
   };
 }
 
+function contextRevisionOf(message: ToolResultMessage): number | undefined {
+  const { details } = message;
+  if (message.isError || !CHILD_TOOL_NAMES.has(message.toolName) || !details || typeof details !== "object" || !("subagentContextRevision" in details)) return;
+  const revision = details.subagentContextRevision;
+  return typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0 ? revision : undefined;
+}
+
+export function withRetainedFragments(context: TranscriptContext, fragments: RetainedFragment[] | undefined, summarySources: SdkModules["getSummaryToolSources"] | undefined): TranscriptContext {
+  if (!fragments?.length) return context;
+  if (typeof summarySources !== "function") throw new Error("UNSUPPORTED_SDK: child context replay requires getSummaryToolSources");
+  const byOffer = Map.groupBy(fragments, f => f.revision), missing = new Set(fragments);
+  const originals = summarySources(context) ?? context.messages.flatMap(message => message.role === "toolResult" ? [{ message, visibleChars: Infinity }] : []);
+  for (const { message, visibleChars } of originals) {
+    const revision = contextRevisionOf(message), block = message.content[0];
+    if (revision === undefined || block?.type !== "text") continue;
+    for (const f of byOffer.get(revision) ?? []) {
+      if (f.toolCallId === message.toolCallId && f.offset + f.text.length <= visibleChars && block.text.startsWith(f.text, f.offset)) missing.delete(f);
+    }
+  }
+  if (!missing.size) return context;
+  const occupied = new Set(context.messages.flatMap(m => m.role === "system" ? Object.keys(m.sections ?? {}) : []));
+  const grouped = new Map<string, string>();
+  for (const f of missing) {
+    const previous = grouped.get(f.section);
+    grouped.set(f.section, previous === undefined ? f.text : previous + f.separator + f.text);
+  }
+  const sections = Object.fromEntries([...grouped].map(([section, text]) => {
+    const base = `subagent${section}`;
+    let key = base, suffix = 1;
+    while (occupied.has(key)) key = `${base}-${suffix++}`;
+    occupied.add(key);
+    return [key, text];
+  }));
+  const [head, ...rest] = context.messages;
+  return head?.role === "system"
+    ? { ...context, messages: [{ ...head, sections: { ...head.sections, ...sections } }, ...rest] }
+    : { ...context, messages: [{ role: "system", content: "", sections, timestamp: 0 }, ...context.messages] };
+}
+
 export async function decorateProviderGuard(
   session: WorkerSession,
   admitted: { provider: string; id: string; thinkingLevel: string },
@@ -1276,7 +1319,7 @@ export async function decorateProviderGuard(
       let raw: AssistantMessageEventStream;
       try {
         const request = parentProvider === null ? { model, options } : parentProvider.prepareRequest(model, options);
-        const streamOrPromise: ReturnType<StreamFn> = Reflect.apply(original, this, [request.model, context, request.options]) as ReturnType<StreamFn>;
+        const streamOrPromise: ReturnType<StreamFn> = Reflect.apply(original, this, [request.model, withRetainedFragments(context, admission.retainedFragments, state.sdk?.getSummaryToolSources), request.options]) as ReturnType<StreamFn>;
         raw = await streamOrPromise;
       } catch (invokeError: unknown) {
         capturedGen.usage.unknown = true;
@@ -1395,7 +1438,7 @@ function makeProxyExecute(toolName: string): (toolCallId: string, params: unknow
         resolve(r);
       };
       const timer = SUPERVISOR_BOUNDED_TOOLS.has(toolName) ? undefined : setTimeout(() => finish({ content: `tool ${toolName} timed out waiting for the supervisor`, isError: true }), TOOL_REQUEST_TIMEOUT_MS);
-      state.pendingTools.set(requestId, { resolve: finish, timer });
+      state.pendingTools.set(requestId, { toolCallId, resolve: finish, timer });
       // An abort ends the call here; the supervisor cancels the job itself.
       // Child-owned cancellation: the supervisor aborts the governing call;
       // a late supervisor answer after local abort is ignored (finish guards).
@@ -1622,6 +1665,7 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
   setRequestIdentityEnv(init.taskRunId, init.executionGeneration);
 
   let session: WorkerSession;
+  let installedInstructionHash: string | undefined;
   let parentProvider: ParentModelProvider | null = null;
   try {
     const sdk = await loadSdk();
@@ -1668,7 +1712,6 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
         ));
       }
     }
-    const resourceLoader = snapshotResourceLoader(baseLoader, init.instructions, extensions);
     const Type = await loadTypeBox();
     // Preserved parent schemas/descriptions for external proxies (no generic
     // catchall); native tools keep pi-shaped child specs. Unknown names fail
@@ -1722,6 +1765,7 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
       mkdirSync(state.sessionDir, { recursive: true });
       sessionManager = sdk.SessionManager.create(init.workdir, state.sessionDir);
     }
+    const resourceLoader = snapshotResourceLoader(baseLoader, init.instructions, extensions);
     ({ session } = (await sdk.createAgentSession({
       cwd: init.workdir,
       agentDir,
@@ -1736,6 +1780,9 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
       tools: init.tools,
       customTools,
     })) as { session: WorkerSession });
+    if (init.verifyInstalledInstructions === true) {
+      installedInstructionHash = instructionHash(parseInstructionSet({ contextFiles: resourceLoader.getAgentsFiles().agentsFiles, skills: resourceLoader.getSkills().skills }));
+    }
     if (session.model.provider !== model["provider"] || session.model.id !== model["id"]) {
       throw new Error("MODEL_UNAVAILABLE: restored worker did not select the admitted model");
     }
@@ -1774,6 +1821,7 @@ async function handleInitialize(env: IpcEnvelope): Promise<void> {
   await decorateProviderGuard(session, { provider: init.model.provider, id: init.model.id, thinkingLevel: init.model.thinkingLevel }, parentProvider);
   ack(env.requestId, {
     sessionId: session.sessionId,
+    ...(installedInstructionHash !== undefined ? { installedInstructionHash } : {}),
     sessionFile: session.sessionManager.getSessionFile() ?? null,
     thinkingLevel: session.thinkingLevel,
     ...(state.collector !== null ? { collector: { name: state.collector.name, ready: state.collector.ready } } : {}),
@@ -1812,6 +1860,12 @@ function onSessionEvent(event: { type: string } & Record<string, unknown>): void
         stopReason?: string;
         errorMessage?: string;
       } | undefined;
+      if (message?.role === "toolResult" && gen.contextDelivery) {
+        const result = event["message"] as ToolResultMessage, delivery = gen.contextDelivery;
+        gen.contextDelivery = null;
+        if (result.toolCallId === delivery.toolCallId && contextRevisionOf(result) === delivery.revision &&
+            result.content[0]?.type === "text" && result.content[0].text === delivery.content) emitWorkerEvent({ kind: "context_accepted", detail: { revision: delivery.revision } });
+      }
       if (message?.role !== "assistant") break;
       // Per-request deltas summed here unless the guard's stream-result
       // observation already accounted this exact message object (same
@@ -2078,12 +2132,12 @@ function handlePrepareResponse(envelope: IpcEnvelope): void {
 function handleAdmissionResponse(envelope: IpcEnvelope): void {
   const pending = envelope.requestId ? state.pendingAdmission.get(envelope.requestId) : undefined;
   if (!pending) return;
-  const payload = envelope.payload as { ok?: boolean; code?: string; error?: string; auth?: unknown };
+  const payload = envelope.payload as { ok?: boolean; code?: string; error?: string; auth?: unknown; retainedFragments?: unknown };
   if (payload?.ok === true) {
     try {
-      pending.resolve({ ok: true, ...(payload.auth === undefined ? {} : { auth: parseProviderRequestAuth(payload.auth) }) });
+      pending.resolve({ ok: true, ...(payload.auth === undefined ? {} : { auth: parseProviderRequestAuth(payload.auth) }), ...(payload.retainedFragments === undefined ? {} : { retainedFragments: parseRetainedFragments(payload.retainedFragments) }) });
     } catch {
-      pending.resolve({ ok: false, code: "INVALID", error: "invalid parent provider authentication response" });
+      pending.resolve({ ok: false, code: "INVALID", error: "invalid provider admission response" });
     }
   } else {
     // Explicit denials (hold/fence/timeout/unsupported) stay hard and never
@@ -2101,15 +2155,23 @@ function handleToolResponse(envelope: IpcEnvelope): void {
   if (!pending) return;
   const payload = envelope.payload as {
     ok?: boolean;
+    contextRevision?: number;
     content?: string | Array<Record<string, unknown>>;
     details?: unknown;
     structuredContent?: unknown;
     usage?: unknown;
   };
   const content = Array.isArray(payload?.content) ? payload.content : String(payload?.content ?? "");
+  let details = payload?.details;
+  const revision = payload?.contextRevision;
+  if (payload?.ok === true && typeof payload.content === "string" && typeof revision === "number" && Number.isSafeInteger(revision) && revision > 0 &&
+      envelope.taskRunId === state.gen.taskRunId && envelope.executionGeneration === state.gen.generation) {
+    state.gen.contextDelivery = { revision, toolCallId: pending.toolCallId, content: payload.content };
+    details = { subagentContextRevision: revision };
+  }
   pending.resolve({
     content,
-    details: payload?.details,
+    details,
     structuredContent: payload?.structuredContent,
     usage: payload?.usage,
     isError: payload?.ok !== true,

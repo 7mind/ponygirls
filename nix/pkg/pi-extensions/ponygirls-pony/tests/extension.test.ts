@@ -3,8 +3,11 @@
  * how its keys reach their commands, and that neither side needs the other.
  */
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import type { ExtensionContext, ExtensionFactory, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { KeybindingsManager, TUI_KEYBINDINGS } from "@earendil-works/pi-tui";
 import { PLAIN_THEME, PONY_CHANNEL, PONY_ENTER, PONY_ORDER, checkPonySummary, collectPonyEntries, providePonyEntry } from "@ponygirls/pi-ui";
 import { ponyOverview } from "../index.ts";
 import { EMPTY_TEXT, FAILED_STATE } from "../src/overview.ts";
@@ -37,7 +40,7 @@ function terminal(t: TestContext): Terminal {
   let closed = 0;
   t.after(() => { for (const pane of mounted) pane.dispose?.(); });
   const tui = { terminal: { rows: 40 }, requestRender: () => {} };
-  const keys = { matches: (data: string, action: string) => action === "tui.select.cancel" && data === ESC };
+  const keys = new KeybindingsManager(TUI_KEYBINDINGS, {});
   const custom = (factory: (...deps: unknown[]) => Pane | Promise<Pane>): Promise<unknown> => new Promise((resolve, reject) => {
     Promise.resolve(factory(tui, PLAIN_THEME, keys, (value: unknown) => { closed += 1; resolve(value); })).then((pane) => {
       mounted.push(pane);
@@ -291,6 +294,7 @@ const PACKAGED: readonly (readonly [string, string])[] = [
   ["ponygirls-chronicle", "Chronicle"],
   ["ponygirls-compaction", "Compaction"],
   ["ponygirls-context-archive", "Context archive"],
+  ["ponygirls-context-junkie", "Context junkie"],
   ["ponygirls-codegraph", "Code index"],
   ["ponygirls-tokemon", "Quotas"],
   ["ponygirls-usage.ts", "Usage"],
@@ -322,10 +326,10 @@ async function startPackaged(t: TestContext, notified: [string, NotifyLevel][]):
   });
 }
 
-// One session for what follows: loading the overview and eighteen extensions takes several seconds, most of
+// One session for what follows: loading the overview and its extensions takes several seconds, most of
 // this file's time. The deadline bounds a hang; nothing here is a statement about speed.
 //
-// Eighteen listeners on one channel of pi's bus: Node logs its listener-leak warning once here, which pi's
+// More than ten listeners on one channel of pi's bus: Node logs its listener-leak warning once here, which pi's
 // command-line program would silence (see the README's limits).
 test("the packaged overview in pi beside every packaged extension that offers an entry", { timeout: 60_000 }, async (t) => {
   const notified: [string, NotifyLevel][] = [];
@@ -345,6 +349,39 @@ test("the packaged overview in pi beside every packaged extension that offers an
     const lines = answers[0]![0].split("\n");
     assert.deepEqual(lines.map((line) => line.slice(0, line.indexOf(": "))).sort(), [...titles].sort());
     assert.deepEqual(lines.filter((line) => line.endsWith(`: ${FAILED_STATE}`)), [], "every entry reports in a fresh session");
+  });
+
+  await t.test("Context junkie reports the effective switches and the last discovery error without refreshing preferences", async () => {
+    const entry = entries.find(candidate => candidate.id === "context-junkie");
+    assert.ok(entry);
+    assert.equal(entry.glyph, "🗑️");
+    assert.ok(PONY_ORDER.archive < entry.order && entry.order < PONY_ORDER.codegraph);
+    assert.deepEqual(entry.actions, [{ key: PONY_ENTER, label: "settings", command: "context-junkie" }]);
+    const ctx = s.session.extensionRunner.createContext();
+    const read = () => checkPonySummary(entry.summary(ctx));
+    const on = (nested: "on" | "off") => ({ state: { text: "on", state: "ok" }, facts: [[{ label: "Main nested discovery", value: [{ text: nested }] }]] });
+    const off = { state: { text: "off", state: "settled" }, facts: [] };
+    assert.deepEqual(read(), off);
+    await s.session.prompt("/context-junkie on");
+    assert.deepEqual(read(), on("off"));
+    const path = join(ctx.cwd, "context-junkie.json");
+    writeFileSync(path, JSON.stringify({ version: 1, enabled: true, mainNested: true }));
+    await s.session.prompt("/context-junkie off");
+    assert.deepEqual(read(), off);
+    await s.session.prompt("/context-junkie inherit");
+    assert.deepEqual(read(), on("on"));
+    writeFileSync(path, JSON.stringify({ version: 1, enabled: true, mainNested: "invalid" }));
+    assert.deepEqual(read(), on("on"));
+    await s.session.prompt("/context-junkie status");
+    const paused = read();
+    assert.deepEqual(paused.state, { text: "discovery paused", state: "error" });
+    assert.match(paused.facts[0]![0]!.value[0]!.text, /Invalid Context junkie preference: mainNested/);
+    writeFileSync(path, JSON.stringify({ version: 1, enabled: true, mainNested: false }));
+    assert.deepEqual(read(), paused);
+    await s.session.prompt("/context-junkie status");
+    assert.deepEqual(read(), on("off"));
+    assert.equal(s.requests, 0);
+    assert.deepEqual(s.errors, []);
   });
 
   // The overview refuses an action whose command the session does not have: a command renamed in its extension
@@ -384,4 +421,52 @@ test("the packaged overview in pi beside every packaged extension that offers an
     assert.deepEqual(read(), first);
     assert.deepEqual(copies, []);
   });
+});
+
+test("Enter opens Context junkie settings over the overview when Context junkie loads first", { timeout: 15_000 }, async (t) => {
+  const root = process.env.PI_PONY_EXTENSIONS;
+  assert.ok(root, "PI_PONY_EXTENSIONS must name the packaged extension tree");
+  const screen = terminal(t);
+  const notified: [string, NotifyLevel][] = [];
+  const s = await startPiSession(t, {
+    extensions: [], extensionPaths: [`${root}/ponygirls-context-junkie`, `${root}/ponygirls-pony`], promptTemplates: NO_TEMPLATES,
+    ui: { mode: "tui", notify: (message, level) => { notified.push([message, level]); }, custom: screen.custom },
+  });
+  const running = s.session.prompt("/pony");
+  const overview = await screen.next();
+  assert.match(text(overview).join("\n"), /▌ 🗑️ Context junkie\s+off\b/);
+  assert.doesNotMatch(text(overview).join("\n"), /Main nested discovery/);
+  assert.match(text(overview).at(-1)!, /⏎ settings/);
+  overview.handleInput(ENTER);
+  const settings = await screen.next();
+  assert.match(text(settings).join("\n"), /Context junkie enabled\s+inherit\s+off · default/);
+  assert.match(text(settings).join("\n"), /Main — current context files/);
+  settings.handleInput(ESC);
+  assert.equal(screen.closed(), 1);
+  assert.equal(s.requests, 0);
+  const [entry] = collectPonyEntries<ExtensionContext>(s.pi.events);
+  const ctx = s.session.extensionRunner.createContext();
+  const file = join(ctx.cwd, "context-junkie.json");
+  writeFileSync(file, JSON.stringify({ version: 1, enabled: true, mainNested: "invalid" }));
+  await s.session.prompt("Notice the changed preference.");
+  assert.deepEqual(entry!.summary(ctx).state, { text: "discovery paused", state: "error" });
+  const before = notified.length;
+  overview.handleInput(ENTER);
+  await until(() => notified.length > before || s.errors.length !== 0);
+  const refusal = notified[before];
+  assert.ok(refusal, "the settings command must explain why it refused to open");
+  assert.equal(refusal[1], "error");
+  assert.match(refusal[0], /Cannot open Context junkie settings: .*context-junkie\.json.*mainNested/);
+  writeFileSync(file, JSON.stringify({ version: 1, enabled: true, mainNested: false }));
+  overview.handleInput(ENTER);
+  const repaired = await screen.next();
+  assert.match(text(repaired).join("\n"), /Main: auto-discover nested AGENTS\.md\s+inherit\s+off · global/);
+  repaired.handleInput(ESC);
+  overview.handleInput(ESC);
+  await running;
+  assert.equal(screen.closed(), 3);
+  assert.equal(s.requests, 1, "neither settings action made a model request");
+  await s.session.reload();
+  assert.deepEqual(entry!.summary(s.session.extensionRunner.createContext()).state, { text: "off", state: "settled" });
+  assert.deepEqual(s.errors, []);
 });

@@ -1,0 +1,73 @@
+--- a/packages/coding-agent/src/core/trust-manager.ts
++++ b/packages/coding-agent/src/core/trust-manager.ts
+@@ -1,4 +1,4 @@
+-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
++import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+ import { homedir } from "node:os";
+ import { dirname, join } from "node:path";
+ import lockfile from "proper-lockfile";
+@@ -108,9 +108,13 @@
+ 		return {};
+ 	}
+ 
++	return decodeTrustFile(path, () => readFileSync(path, "utf-8"));
++}
++
++function decodeTrustFile(path: string, read: () => string): TrustFile {
+ 	let parsed: unknown;
+ 	try {
+-		parsed = JSON.parse(stripBom(readFileSync(path, "utf-8")));
++		parsed = JSON.parse(stripBom(read()));
+ 	} catch (error) {
+ 		const message = error instanceof Error ? error.message : String(error);
+ 		throw new Error(`Failed to read trust store ${path}: ${message}`);
+@@ -130,6 +134,38 @@
+ 	return data;
+ }
+ 
++function readTrustFileWithoutLock(path: string): TrustFile {
++	const assertUnlocked = () => {
++		if (lstatSync(`${path}.lock`, { throwIfNoEntry: false })) {
++			throw new Error(`Trust store is locked: ${path}`);
++		}
++	};
++	assertUnlocked();
++	let fd: number;
++	try {
++		fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
++	} catch (error) {
++		if ((error as NodeJS.ErrnoException).code === "ENOENT") {
++			assertUnlocked();
++			return {};
++		}
++		throw error;
++	}
++	try {
++		const before = fstatSync(fd, { bigint: true });
++		if (!before.isFile()) throw new Error(`Not a regular trust store file: ${path}`);
++		const data = decodeTrustFile(path, () => readFileSync(fd, "utf-8"));
++		const after = fstatSync(fd, { bigint: true });
++		assertUnlocked();
++		if (before.size !== after.size || before.mtimeNs !== after.mtimeNs || before.ctimeNs !== after.ctimeNs) {
++			throw new Error(`Trust store changed during read: ${path}`);
++		}
++		return data;
++	} finally {
++		closeSync(fd);
++	}
++}
++
+ function writeTrustFile(path: string, data: TrustFile): void {
+ 	const sorted: TrustFile = {};
+ 	for (const key of Object.keys(data).sort()) {
+@@ -225,6 +261,10 @@
+ 		return this.getEntry(cwd)?.decision ?? null;
+ 	}
+ 
++	getReadOnly(cwd: string): ProjectTrustDecision {
++		return findNearestTrustEntry(readTrustFileWithoutLock(this.trustPath), cwd)?.decision ?? null;
++	}
++
+ 	getEntry(cwd: string): ProjectTrustStoreEntry | null {
+ 		return withTrustFileLock(this.trustPath, () => {
+ 			const data = readTrustFile(this.trustPath);

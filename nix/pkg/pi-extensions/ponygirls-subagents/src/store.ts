@@ -50,7 +50,12 @@ export const STORE_VERSION = 1;
 
 export type JournalKind =
   | "root.init"
+  | "workspace.allocating"
+  | "workspace.staged"
+  | "workspace.released"
   | "agent.spawned"
+  | "agent.context_offered"
+  | "agent.context_accepted"
   | "command.accepted"
   | "mailbox.accepted"
   | "mailbox.receipt"

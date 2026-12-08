@@ -12,6 +12,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { defineTool } from "@earendil-works/pi-coding-agent";
 import { BORDER_ORDER, CustomViewToggle, PONY_ENTER, PONY_ORDER, borderBadge, borderBadgeCompact, providePonyEntry } from "@ponygirls/pi-ui";
 import { FileRunStore } from "./src/store.ts";
+import { hostChildContext, type ChildContextContributor } from "../child-context/contract.ts";
 import { HISTORY_CHANNEL, type HistoryRequest } from "./src/history.ts";
 import { CUSTOM_NOTICE, NoticeDelivery, type NoticeSink } from "./src/notice-delivery.ts";
 import { renderNotice, renderSpawnCall, renderSpawnResult } from "./src/render.ts";
@@ -120,6 +121,7 @@ interface SessionBinding {
   /** Binding active until session shutdown (revokes external dispatch). */
   governingActive: boolean;
   historyAbort: AbortController;
+  childContext: () => ChildContextContributor | undefined;
   /** Parent-provider registry remains usable during a bounded reload handoff. */
   providerActive: boolean;
   model: ResolvedModel | null;
@@ -201,6 +203,7 @@ export default function (pi: ExtensionAPI): void {
   const bindings = new Map<string, SessionBinding>();
   const durableBindings = processRuntime().bindings;
   let currentBinding: SessionBinding | null = null;
+  let contextHost: ReturnType<typeof hostChildContext> | undefined;
   pi.events.on(HISTORY_CHANNEL, (value) => {
     const request = value as Partial<HistoryRequest> | null;
     const binding = currentBinding;
@@ -253,6 +256,15 @@ export default function (pi: ExtensionAPI): void {
     currentBinding = binding;
     binding.governingActive = true;
     binding.providerActive = true;
+    const scope = { rootSessionId: binding.sessionId, cwd: ctx.cwd };
+    const active = () => binding === currentBinding && binding.governingActive && binding.currentCtx?.sessionManager.getSessionId() === scope.rootSessionId && binding.currentCtx.cwd === scope.cwd;
+    contextHost?.close();
+    const supervisor = binding.supervisor;
+    const hasSnapshot = typeof supervisor.childContextSnapshot === "function";
+    const hasChildHooks = hasSnapshot || ("childContextEvidence" in supervisor && typeof supervisor.childContextEvidence === "function");
+    contextHost = hasChildHooks ? hostChildContext(pi.events, id => hasSnapshot && active() ? supervisor.childContextSnapshot(id) : undefined) : undefined;
+    binding.childContext = () => active() ? contextHost?.current() : undefined;
+    contextHost?.attach(scope);
     binding.prepareDelegatedCall = (call) => prepareThroughEventBus(pi.events, call);
     finishHandoff?.();
     binding.onSupervisorChange = () => {
@@ -329,7 +341,7 @@ export default function (pi: ExtensionAPI): void {
       ui: ctx.ui, statusTimer: null, currentCtx: ctx, pane: new CustomViewToggle(), governingBaseCtx: null, governingActive: true, providerActive: true,
       prepareDelegatedCall: (call) => prepareThroughEventBus(pi.events, call),
       onSupervisorChange: () => {}, handoffTimer: null, finishHandoff: null,
-      policyFingerprint: "", retiring: null, historyAbort: new AbortController(),
+      childContext: () => undefined, policyFingerprint: "", retiring: null, historyAbort: new AbortController(),
       // Start at the journal end: history from an earlier attachment is not redelivered.
       notices: new NoticeDelivery(
         { noticesSince: (cursor, limit) => binding.supervisor.noticesSince(cursor, limit) },
@@ -393,6 +405,7 @@ export default function (pi: ExtensionAPI): void {
       sdkRoot,
       deterministic: false,
       hostAgentDir: agentBaseDir(),
+      childContext: () => binding.childContext(),
       onChange: () => binding.onSupervisorChange(),
     });
     durableBindings.set(rootDir, binding);
@@ -481,7 +494,7 @@ export default function (pi: ExtensionAPI): void {
             model: p.model ?? null,
             gate: p.gate ?? null,
             review: p.review ?? null,
-          }, `tool:${toolCallId}`);
+          }, `tool:${toolCallId}`, _signal);
           if (p.gate || p.review) declareGateControls();
           return ok(spawned);
         } catch (e) {
@@ -870,6 +883,8 @@ export default function (pi: ExtensionAPI): void {
   });
 
   pi.on("session_shutdown", async (event, ctx) => {
+    contextHost?.close();
+    contextHost = undefined;
     stopBackendHost();
     const sessionId = ctx.sessionManager.getSessionId();
     const binding = bindings.get(sessionId);
@@ -879,6 +894,7 @@ export default function (pi: ExtensionAPI): void {
     binding.historyAbort.abort();
     if (currentBinding === binding) currentBinding = null;
     binding.governingActive = false;
+    binding.childContext = () => undefined;
     binding.governingBaseCtx = null;
     binding.currentCtx = null;
     binding.onSupervisorChange = () => {};

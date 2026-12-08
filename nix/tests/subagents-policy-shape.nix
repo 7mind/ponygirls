@@ -139,6 +139,9 @@ let
   # limits trip the ordering assertion.
   limitsDefault = evalWorktree { };
   latestModelsOptOut = evalWorktree { subagentsAllowAllModels = false; subagentsLatestModelsOnly = false; };
+  contextJunkieDefaults = { enabled = false; mainNested = false; nested = false; worktree = false; parent = false; global = false; };
+  contextJunkieFile = cfg: builtins.fromJSON cfg.home.file."/home/alice/.pi/agent/context-junkie-defaults.json".text;
+  contextJunkieLoads = cfg: nixpkgs.lib.count (path: builtins.baseNameOf path == "ponygirls-context-junkie") cfg.programs.pi.settings.extensions;
   observerExtensions = builtins.filter (name: builtins.elem name [ "ponygirls-subagents" "ponygirls-historian" ])
     (map builtins.baseNameOf limitsDefault.programs.pi.settings.extensions);
   # Compaction: the summary limit of settings.json, and the thresholds the
@@ -230,7 +233,13 @@ assert haystackDisabledOverride == [ ];
 assert haystackOwnOverride == [ "mcp__haystack__get" ];
 assert builtins.all (asset: builtins.elem asset managedPiAssets) [ "AGENTS.md" "skills" "prompts" "models.json" "keybindings.json" ];
 assert nixpkgs.lib.assertMsg (missingPiAssets == [ ]) "Pi Home Manager files missing from yolo shared assets: ${nixpkgs.lib.concatStringsSep ", " missingPiAssets}";
-assert builtins.all (asset: !(builtins.elem asset piSharedAssets)) [ "auth.json" "sessions" "historian.json" "historian-chronicle.json" ];
+assert builtins.all (asset: !(builtins.elem asset piSharedAssets)) [ "auth.json" "sessions" "context-junkie.json" "historian.json" "historian-chronicle.json" ];
+assert limitsDefault.smind.hm.dev.llm.pi.contextJunkie == contextJunkieDefaults;
+assert contextJunkieFile limitsDefault == contextJunkieDefaults // { version = 1; };
+assert contextJunkieLoads limitsDefault == 1;
+assert builtins.all (key: let cfg = evalWorktree { contextJunkie.${key} = true; }; in
+  contextJunkieLoads cfg == 1 && contextJunkieFile cfg == contextJunkieDefaults // { version = 1; ${key} = true; }
+) (builtins.attrNames contextJunkieDefaults);
 assert latestModelsOptOut.home.file ? "/home/alice/.pi/agent/subagents-policy.json";
 # The default tool grant differs from the extension's empty default: with
 # `subagentsAllowAllModels = false`, a hand-maintained file is left alone

@@ -623,13 +623,13 @@ restart, in-process journal reset, or replay of uncertain effects is performed.
   are manual; `docs/progress.md` records which provider/OS combinations
   were exercised.
 - **Children receive their task text plus selected skills and context
-  files.** `skills` / `context_files` (or `all_skills` /
-  `all_context_files`) select from what the owner holds (the
-  governing session: what pi loaded for its current run, observed on
-  `before_agent_start`). The selection is snapshotted at spawn (128 KiB
-  ceiling) and survives reloads; children discover nothing from their
-  working directory (no SYSTEM.md, AGENTS.md, skills, or settings
-  packages) and load no extensions. The governing session's other prompt
+  files.** `skills` / `context_files` (or `all_skills` / `all_context_files`)
+  select from what the direct owner holds. Subagents snapshots the selection
+  at spawn (128 KiB ceiling); it survives reloads. Extensions in the
+  governing session can contribute additional context to ordinary children.
+  The child itself discovers no files or skills and loads no extensions.
+  See [Skills and context files](../README.md#skills-and-context-files).
+  The governing session's other prompt
   additions (appended system prompts, extension prompt sections) are not
   transferred. What applies of the owner's instructions therefore travels
   in the brief; a `spawn_agent` prompt guideline tells the delegating side

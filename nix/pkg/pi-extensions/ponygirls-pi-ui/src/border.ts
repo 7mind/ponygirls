@@ -15,4 +15,5 @@ export const BORDER_ORDER = {
   compaction: 65,
   archive: 70,
   codegraph: 80,
+  contextJunkie: 90,
 } as const;
