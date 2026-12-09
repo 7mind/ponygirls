@@ -734,7 +734,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // The same where the first walk ends after one batch, every row of which is of a session that is not
         // admitted (SemanticLegBudgetTest's device): once more under the second pass's budget, and refused where
         // that one ends as early.
-        val starved=SemanticLegBudget(1,5000,1000000,64,5000)
+        val starved=SemanticLegBudget(1,5000,1000000,64,5000,SemanticLegBudget.gateSessions,5000,5000)
         val exhausted=starved.copy(secondScanTuples=1)
         assertEquals(sent(starved,rare,semantic),(List("count","Index","Index"),full))
         assertEquals(sent(exhausted,rare,semantic),(List("count","Index","Index"),incomplete))
@@ -798,6 +798,74 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           assertEquals(reads.sent(SemanticLegBudget.production,built,text),(List("count","Sessions"),Right(expected.take(window))),s"`$typed`, ${text.mode}")
       }
     }},
+    "unit MF (the medium filter), the gate: the count that precedes a walk under a filter is taken past the product's exact bound where the filter admits at most the gate's sessions, and past the bound of before the unit where it admits more; the count's statement says which limit it applied, and a read decides by the bound of that limit: a set that is counted whole within the gate is ranked exactly, and a count that stopped above the gate is walked, where both are one number; a set within the bound above the gate is ranked exactly, as before; a filter that the gate misjudges is walked, and completed where the walk comes back short; the counts that follow a walk are not gated" -> { (s,f) => reading(s) { reads =>
+      val form=stored(s); val product=SemanticLegBudget.production
+      val space: Sql.Param=EmbeddingSpaceDescriptor.from(s.config.embedding).id
+      val (wide,rare)=(admission(s,"a",ofBranch),admission(s,"a",project("rare")))
+      val full=Right(window)
+      /** What the count before a walk gives of `built` under `budget`: the pieces counted, and whether the admitted
+        * sessions were within the gate. */
+      def count(budget: SemanticLegBudget,built: Admission): (Long,Boolean) = {
+        val statement=retrieval(s,budget=budget).count(built,form)
+        s.db.transaction(c => Sql.one(c,statement.sql,statement.args*)(r => (r.getLong(1),r.getBoolean(2))).get)
+      }
+      def route(budget: SemanticLegBudget,built: Admission): (List[String],Either[(String,String),Int]) = { val (kinds,answer)=reads.sent(budget,built,semantic); (kinds,answer.map(_.size)) }
+      // The product's count: a gate of 1,000 sessions, the limit within it past the exact bound of 125,000 pieces,
+      // the limit above it today's 20,001.
+      assertEquals(retrieval(s).count(wide,form).args.takeRight(4),List[Sql.Param](1000,space,125001,ponygirls.retrieval.CandidatePolicy.exactScanChunks+1))
+      // 28,800 pieces of 96 sessions under the product's two bounds. A gate of 96 sessions: the count is the set,
+      // which is ranked exactly. A gate of 95: the count stops at 20,001, and the set is walked.
+      assertEquals((count(product.copy(gateSessions=96),wide),route(product.copy(gateSessions=96),wide)),((28800L,true),(List("count","Sessions"),full)))
+      assertEquals((count(product.copy(gateSessions=95),wide),route(product.copy(gateSessions=95),wide)),((20001L,false),(List("count","Index"),full)))
+      // One number under two limits: the 9,000 pieces of the 30 sessions of rare, and a bound above the gate of
+      // 8,999 pieces. Within the gate the count is taken past the exact bound, it is the set, and the set is ranked
+      // exactly; above the gate the count stopped at 9,000, and the set is walked.
+      val edge=product.copy(gatedScanChunks=8999)
+      assertEquals((count(edge.copy(gateSessions=30),rare),route(edge.copy(gateSessions=30),rare)),((9000L,true),(List("count","Sessions"),full)))
+      assertEquals((count(edge.copy(gateSessions=29),rare),route(edge.copy(gateSessions=29),rare)),((9000L,false),(List("count","Index"),full)))
+      // More sessions than the gate and a set within the bound above it: counted whole and ranked exactly, as it
+      // was before the gate; at that bound's edge too.
+      assertEquals((count(product.copy(gateSessions=29),rare),route(product.copy(gateSessions=29),rare)),((9000L,false),(List("count","Sessions"),full)))
+      assertEquals(route(product.copy(gateSessions=29,gatedScanChunks=9000),rare),(List("count","Sessions"),full))
+      // A filter that the gate takes for a large one and whose walks end after one batch: counted once more, past
+      // the completion's bound, and ranked exactly.
+      val misjudged=product.copy(firstScanTuples=1,secondScanTuples=1,gateSessions=29,gatedScanChunks=5000)
+      assertEquals(reads.sent(misjudged,rare,semantic),(List("count","Index","Index","count","Sessions"),Right(oracle(s,"a",project("rare")).take(window))))
+      // A count that follows a walk: the same text, both limits the cap, whatever the gate.
+      val ungated=retrieval(s,budget=product.copy(gateSessions=0))
+      val (first,after)=(ungated.count(wide,form),ungated.count(wide,form,25001))
+      assertEquals((after.sql,after.args.takeRight(4),first.args.takeRight(4)),(first.sql,List[Sql.Param](0,space,25001,25001),List[Sql.Param](0,space,125001,20001)))
+      assertEquals(s.db.transaction(c => (Sql.one(c,first.sql,first.args*)(_.getLong(1)),Sql.one(c,after.sql,after.args*)(_.getLong(1)))),(Some(20001L),Some(25001L)))
+    }},
+    "unit MF (the medium filter), the gate's plan: in the count the admitted relation is one sub-plan, executed once; the gate reads it once, and is made once; the limit is computed once a statement and stands above the scan of the search rows, which is asked for by the session's id through the sessions' index, once an admitted session; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      for((filter,sessions,rows) <- List((ofBranch,96L,28800L),(project("rare"),30L,9000L)); (generic,memory) <- kinds) {
+        val label=s"$filter, generic $generic, $memory"
+        val executed=plan(s,module.count(admission(s,"a",filter),form),"",generic,memory)
+        def described: String = s"$label\n$executed"
+        decidedOnce(executed,ofSession,label)
+        val placed=RankedSearches.placed(executed)
+        // The gate: one sub-plan, executed once, whose one scan of admitted is executed once.
+        assertEquals(placed.map(_._2).filter(node => str(node,"Subplan Name")=="CTE gate").map(loops),List(1L),described)
+        assertEquals(of(placed,"gate").filter(node => str(node,"CTE Name")=="admitted").map(loops),List(1L),described)
+        // Beside it one scan of admitted, the count's, executed once; and two reads of the gate's one row, each once.
+        assertEquals(placed.collect { case (relation,node) if relation!="gate" && str(node,"CTE Name")=="admitted" => loops(node) },List(1L),described)
+        assertEquals(placed.map(_._2).filter(node => str(node,"CTE Name")=="gate").map(loops),List(1L,1L),described)
+        // The limit: one node above the one scan of the search rows, executed once.
+        val (scan,kind,index,condition)=sessionScan(executed,label)
+        assertEquals(placed.map(_._2).filter(node => str(node,"Node Type")=="Limit" && path(node,scan).nonEmpty).map(loops),List(1L),described)
+        assert(Set("Index Scan","Bitmap Heap Scan")(kind) && index=="ch_search_session" && condition.contains("session_id = c.id"),s"$kind, $index, $condition\n$described")
+        // Every admitted session's rows: its pieces, and the ten rows of a staged and of a retired generation.
+        assert(loops(scan)==sessions && examined(scan)>=rows && examined(scan)<=rows+2*archive.extraRows,s"${loops(scan)} sessions, ${examined(scan)} rows\n$described")
+      }
+      // The plan as the server prints it, for the unit's record.
+      val counted=module.count(admission(s,"a",ofBranch),form)
+      val printed=IndexedRead.transaction(s.db) { c =>
+        SemanticLeg.configure(c,SemanticLegBudget.production)
+        Sql.rows(c,"EXPLAIN (ANALYZE,COSTS OFF,TIMING OFF,BUFFERS OFF,SUMMARY OFF) "+counted.sql,counted.args*)(_.getString(1))
+      }
+      println(s"UNIT MF, the gate's plan, form $form, 28,800 pieces of 96 sessions under the product's budget:\n${printed.mkString("\n")}")
+    },
     "specified: OR.R12 (round 1): a candidate whose list holds a word of the query and a word the query negates has no credit, and one whose list satisfies the query has it, in each way" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       val (satisfying,both)=(matching(s,"a",project("rare"),"needle -half").toSet,matching(s,"a",project("rare"),"needle half").toSet)

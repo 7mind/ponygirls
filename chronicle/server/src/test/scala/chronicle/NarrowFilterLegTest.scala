@@ -669,7 +669,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     "NF.R2, NF.R6, NF.R11, NF.R12 (the specification's cases c10 and c11, lines p10 to p12): through the port a term's leg that the first pass left short sends the count and then the page once more with the leg exact, behind five settings of the scan and with nothing else of a leg, a search each pass as its three statements and the count in no relation; a set of at most the exact bound is answered by its exact ranking, rows of another space's profile that lie nearer take no place and are not counted, and a restriction that admits nothing sends the count and no second pass; in the form text a piece that is counted and not ranked refuses the read, in the form piece a row of other dimensions is neither and the read answers; the leg of a negated term is completed alike, and decides the rows; for the list and for a search, in the order of a column and by relevance" -> { (s,f) =>
       val form=stored(s)
       val rare=Set(f.rare,f.sharedRare,f.plain)
-      door(s,SemanticLegBudget(1,50,10000,64,5000)) { d =>
+      door(s,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gateSessions,50,50)) { d =>
         /** What a request answered (the sessions of its rows and its total; or its refusal), what it sent of its
           * legs, and the number that its count gives. */
         def asked(request: Request): (Either[(String,String),(Set[UUID],Long)],List[String],Long) = {
@@ -730,7 +730,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         val connections=new Cancelling(armed)
         val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),connections)
         try {
-          val index=new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config,SemanticLegBudget(1,50,10000,64,5000))
+          val index=new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config,SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gateSessions,50,50))
           val request=Request("a","mode:semantic project:rare needle",east,search)
           connections.taken()
           val failed=Try(request.send(index)).failed.getOrElse(fail(s"$label: the read answered"))
@@ -802,7 +802,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       }
       assertEquals((held.map(_._1),held.map(_._2).distinct.size),(expected,1))
       // Through the port, under a budget whose exact bound holds the 1,600: the first pass, the count, the exact leg.
-      door(s,SemanticLegBudget(1,2000,10000,64,5000)) { d =>
+      door(s,SemanticLegBudget(1,2000,10000,64,5000,SemanticLegBudget.gateSessions,2000,2000)) { d =>
         val (found,sent)=d.executed(request.send(d.index))
         assertEquals((found.rows.map(_.head.id).toSet,found.total,sequence(sent)),(heads.take(3).toSet,3L,shortLeg(search=false,again=true)))
       }

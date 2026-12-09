@@ -68,9 +68,24 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     }
     s"admitted c CROSS JOIN LATERAL(SELECT $listed$vector FROM ch_search_chunks ch WHERE ch.session_id=c.id AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","ch")} AND ${profile("ch")}$sized OFFSET 0) ch"
   }
-  /** The admitted pieces, counted to SemanticLeg.visibleCap(budget). */
+  /** The admitted pieces, counted up to a limit that the statement chooses by the number of the admitted sessions,
+    * the rows of `admitted`: up to `within` where they are at most the budget's `gateSessions`, up to `above` where
+    * they are more. One row: the count, and whether the sessions were within the gate, which says which limit
+    * applied: a count that stopped at `above` and a set of as many pieces counted up to `within` are one number.
+    * `admitted` is made once; the gate reads it once, and the limit is computed once a statement, not for a row.
+    * Arguments: the admission's, the gate's sessions, the space, the two limits. */
+  private def counted(admission: Admission,stored: StoredVector,within: Int,above: Int): SearchStatement =
+    SearchStatement(s"WITH ${admission.relation.sql},gate AS MATERIALIZED(SELECT (SELECT count(*) FROM admitted)<=?::bigint AS few) "+
+      s"SELECT (SELECT count(*) FROM (SELECT 1 FROM ${pieces(stored)} LIMIT (SELECT CASE WHEN g.few THEN ?::bigint ELSE ?::bigint END FROM gate g)) visible),(SELECT g.few FROM gate g)",
+      admission.relation.args++List[Sql.Param](budget.gateSessions,space,within,above))
+  /** The count that precedes a walk, which every read under a filter sends: up to [[SemanticLeg.visibleCap]] of
+    * the budget's `exactScanChunks` where the filter admits at most `gateSessions` sessions, and of its
+    * `gatedScanChunks` where it admits more ([[SemanticLegBudget]] has why). */
   def count(admission: Admission,stored: StoredVector): SearchStatement =
-    SearchStatement(s"WITH ${admission.relation.sql} SELECT count(*) FROM (SELECT 1 FROM ${pieces(stored)} LIMIT ?) visible",admission.relation.args++List[Sql.Param](space,SemanticLeg.visibleCap(budget)))
+    counted(admission,stored,SemanticLeg.visibleCap(budget.exactScanChunks),SemanticLeg.visibleCap(budget.gatedScanChunks))
+  /** A count that follows a leg which came back short: up to `cap`, however many sessions are admitted. The same
+    * text, with both limits `cap`. */
+  def count(admission: Admission,stored: StoredVector,cap: Int): SearchStatement = counted(admission,stored,cap,cap)
   /** The vector leg in `way`: its text and its arguments. `lists`: the statement reads the candidates' lists. */
   private def nearest(admission: Admission,stored: StoredVector,way: VectorWay,lists: Boolean,queryVector: String): (String,List[Sql.Param]) = {
     val dimensions=SearchPolicy.dimensions(config)
@@ -175,14 +190,20 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
   }
   /** Chooses the way, sends `select(candidates(…))` and completes the leg or refuses, in the door's transaction
     * after the reads before a leg. Under a scope: the scope's ranking, complete or `unavailable` at the deadline.
-    * Under a filter without a scope: the count first, then the leg as [[SemanticLeg.counted]] decides. Else as
-    * [[SemanticLeg.complete]] decides. `annRows`: the rows of the leg in an execution's rows. */
+    * Under a filter without a scope: the count first, read against the exact bound of the limit that the count's
+    * statement applied, then the leg as [[SemanticLeg.counted]] decides. Else as [[SemanticLeg.complete]] decides.
+    * `annRows`: the rows of the leg in an execution's rows. */
   def run[A](c: Connection,admission: Admission,text: PieceText,stored: StoredVector)(select: SearchStatement => SearchStatement)(read: ResultSet => A)(annRows: List[A] => Long): List[A] = {
     def execute(way: VectorWay): List[A] = { val statement=select(candidates(admission,text,stored,way)); Sql.rows(c,statement.sql,statement.args*)(read) }
     def way(pass: LegPass): VectorWay = pass match { case LegPass.Index => VectorWay.Index; case LegPass.Exact => VectorWay.Sessions }
-    def visible: Long = { val counted=count(admission,stored); Sql.one(c,counted.sql,counted.args*)(_.getLong(1)).get }
+    // A count's row: the pieces counted, and whether the admitted sessions were within the gate.
+    def sized(statement: SearchStatement): (Long,Boolean) = Sql.one(c,statement.sql,statement.args*)(r => (r.getLong(1),r.getBoolean(2))).get
+    def visible(cap: Int): Long = sized(count(admission,stored,cap))._1
     if(admission.scope.isDefined) SemanticLeg.scoped(execute(VectorWay.Scope))
-    else if(admission.filtered) SemanticLeg.counted(c,budget,visible)(pass => execute(way(pass)))(annRows)
-    else SemanticLeg.complete(c,budget,List(()))(passes => execute(way(passes.getOrElse((),LegPass.Index))))(rows => Map(() -> annRows(rows)))(_ => visible)
+    else if(admission.filtered) {
+      val (size,few)=sized(count(admission,stored))
+      SemanticLeg.counted(c,budget,size,if(few) budget.exactScanChunks else budget.gatedScanChunks)(visible)(pass => execute(way(pass)))(annRows)
+    }
+    else SemanticLeg.complete(c,budget,List(()))(passes => execute(way(passes.getOrElse((),LegPass.Index))))(rows => Map(() -> annRows(rows)))((_,cap) => visible(cap))
   }
 }

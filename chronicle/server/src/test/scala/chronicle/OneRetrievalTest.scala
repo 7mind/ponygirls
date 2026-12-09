@@ -882,7 +882,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val q=asked("trio",SearchMode.Hybrid)
       // SemanticLegBudgetTest's device: a first pass of one tuple ends after its first batch, every row of which is
       // hidden here (3,020 hidden rows lie nearest the query).
-      val starved=SemanticLegBudget(1,5000,1000000,64,5000)
+      val starved=SemanticLegBudget(1,5000,1000000,64,5000,SemanticLegBudget.gateSessions,5000,5000)
       /** The relations of the word leg in a statement's text: from the text's query to the candidates. */
       def wordLeg(statement: String): String = {
         val (from,to)=(statement.indexOf("asked AS MATERIALIZED("),statement.indexOf(",candidates AS("))

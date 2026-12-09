@@ -23,7 +23,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=2.minutes
   private val query=List(1.0,0.0,0.0)
   private val exactLimit=50
-  private val budget=SemanticLegBudget(1,exactLimit,10000,64,5000)
+  private val budget=SemanticLegBudget(1,exactLimit,10000,64,5000,SemanticLegBudget.gateSessions,exactLimit,exactLimit)
   /** The chunks of each of the two hidden sessions: one batch of the index scan, so that the two hold twice a batch. */
   private val hiddenChunks=CandidatePolicy.efSearch
   private final case class Shared(config: Config,db: Database,archive: PostgresArchive,hidden: List[UUID],main: List[UUID],rare: List[UUID]) {
@@ -110,7 +110,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
   }
 
   test("Blackbox-GoodCommunication: under a scope a semantic leg depends on no vector scan and no budget: where the unscoped and the filtered search fail unavailable, a scope answers, semantic and hybrid") {
-    val s=shared; val index=s.search(SemanticLegBudget(1,0,1,64,5000))
+    val s=shared; val index=s.search(SemanticLegBudget(1,0,1,64,5000,SemanticLegBudget.gateSessions,0,0))
     // No exact fallback and no wider pass: a leg that the first scan does not fill fails, the narrow filter's too.
     unavailable(index.search("a",semantic(SearchMode.Semantic,None),Some(query)))
     unavailable(index.search("a",semantic(SearchMode.Semantic,Some("rare")),Some(query)))
@@ -168,9 +168,9 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
       SemanticLeg.configure(c,SemanticLegBudget.production)
       Sql.exec(c,"SET LOCAL statement_timeout = '7s'")
       def leg(passes: Map[Unit,LegPass]): Long = if(passes.isEmpty) 0L else Sql.one(c,"SELECT 1 FROM pg_sleep(1)")(_.getLong(1)).get
-      unavailable(SemanticLeg.complete(c,deadline,List(()))(leg)(rows => Map(() -> rows))(_ => SemanticLeg.visibleCap(deadline).toLong))
+      unavailable(SemanticLeg.complete(c,deadline,List(()))(leg)(rows => Map(() -> rows))((_,_) => SemanticLeg.visibleCap(deadline).toLong))
       def completed(passes: Map[Unit,LegPass]): Long = if(passes.isEmpty) 0L else SearchPolicy.candidatesPerLeg.toLong
-      assertEquals(SemanticLeg.complete(c,deadline,List(()))(completed)(rows => Map(() -> rows))(_ => SemanticLeg.visibleCap(deadline).toLong),SearchPolicy.candidatesPerLeg.toLong)
+      assertEquals(SemanticLeg.complete(c,deadline,List(()))(completed)(rows => Map(() -> rows))((_,_) => SemanticLeg.visibleCap(deadline).toLong),SearchPolicy.candidatesPerLeg.toLong)
       assertEquals(Sql.one(c,"SELECT current_setting('statement_timeout'),current_setting('hnsw.max_scan_tuples')")(r => (r.getString(1),r.getString(2))),Some(("7s",CandidatePolicy.maxScanTuples.toString)))
     }
   }
@@ -194,7 +194,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
     s.db.transaction { c =>
       SemanticLeg.configure(c,SemanticLegBudget.production)
       def legs(passes: Map[Int,LegPass]): Map[Int,Long] = if(passes.isEmpty) Map(0 -> full,1 -> 0L) else Map(0 -> 0L,1 -> full)
-      unavailable(SemanticLeg.complete(c,budget,List(0,1))(legs)(identity)(_ => SemanticLeg.visibleCap(budget).toLong))
+      unavailable(SemanticLeg.complete(c,budget,List(0,1))(legs)(identity)((_,_) => SemanticLeg.visibleCap(budget).toLong))
     }
   }
 
@@ -236,7 +236,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
           if(pass==LegPass.Index) Sql.one(c,"SELECT 1 FROM pg_sleep(1)")(_.getLong(1)).get else SearchPolicy.candidatesPerLeg.toLong
       }
       // A visible set above the exact bound and within the completion's.
-      assertEquals(SemanticLeg.complete(c,ended,List(()))(leg)(rows => Map(() -> rows))(_ => SemanticLeg.visibleCap(ended).toLong),SearchPolicy.candidatesPerLeg.toLong)
+      assertEquals(SemanticLeg.complete(c,ended,List(()))(leg)(rows => Map(() -> rows))((_,_) => SemanticLeg.visibleCap(ended).toLong),SearchPolicy.candidatesPerLeg.toLong)
       assertEquals(under,List(LegPass.Index -> ("100ms",ended.secondScanTuples.toString,ended.secondScanMemoryMultiplier.toString),LegPass.Exact -> own))
       assertEquals(settings,own)
     }
@@ -251,14 +251,14 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
       SemanticLeg.configure(c,SemanticLegBudget.production)
       var executions=List.empty[Map[Int,LegPass]]
       def legs(passes: Map[Int,LegPass]): Map[Int,Long] = { executions:+=passes; if(passes.get(1).contains(LegPass.Exact)) Map(0 -> 0L,1 -> full) else Map(0 -> full,1 -> 0L) }
-      unavailable(SemanticLeg.complete(c,starved,List(0,1))(legs)(identity)(_ => SemanticLeg.visibleCap(starved).toLong))
+      unavailable(SemanticLeg.complete(c,starved,List(0,1))(legs)(identity)((_,_) => SemanticLeg.visibleCap(starved).toLong))
       assertEquals(executions,List(Map.empty[Int,LegPass],Map(1 -> LegPass.Index),Map(1 -> LegPass.Exact)))
     }
   }
 
   test("Effectual-GoodCommunication: production semantic leg budgets") {
-    assertEquals(SemanticLegBudget.production,SemanticLegBudget(200000,20000,1000000,64,5000))
-    assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.exactScanChunks),(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks))
+    assertEquals(SemanticLegBudget.production,SemanticLegBudget(200000,125000,1000000,64,5000,1000,20000,500000))
+    assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.gatedScanChunks),(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks))
   }
 }
 class SemanticLegBudgetTest extends SemanticLegBudgetCases(SpaceForm.Text)
