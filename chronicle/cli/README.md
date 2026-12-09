@@ -132,7 +132,7 @@ revocation and cookie lifetime, not a fabricated local TTL.
 | Human retrieval | `search`, `archive`, `session`, `messages`, `chunks`, `passages`, `passage-spans`, `find`, `locate`, `context`, `raw` (and `raw --output` over `/api/raw`), `related`, `facets` |
 | Activity/settings | `activity`, `jobs`, `usage`, `collectors`, `progress`, `settings`, `session-status`, `tokens list` |
 | Deliberate management | `jobs retry`, `retry-failed preview/apply`, `reindex preview/apply/status`, groups/invitations/membership, token mint/revoke, purge, logout |
-| Complete typed application API | `rpc help [Operation]`, `rpc --file PATH\|-` (`call` alias); every current operation has a checked effect policy. Includes expression hints, legacy Archive result, LocateMessage, MCP test catalog/start/read/cancel and durable receipt lookup. Hello/Ping/Pong are transport-owned, not a raw escape hatch. |
+| Complete typed application API | `rpc help [Operation]`, `rpc --file PATH\|-` (`call` alias); every current operation has a checked effect policy. Includes expression hints, legacy Archive result, LocateMessage, MCP test catalog/start/read/cancel, durable receipt lookup, and the mass retry of failed indexing jobs (`PreviewMassRetry`, a read, and `ApplyMassRetry`, a mutation): it has no command of its own, and its two operations go with the human session only, being no job operations for tokens. Hello/Ping/Pong are transport-owned, not a raw escape hatch. |
 
 All RPC input is validated against a checked-in boundary schema derived directly
 from `models/chronicle.baboon`, **then** decoded/encoded with its sole current
@@ -299,8 +299,8 @@ malformed, wrong-family and availability faults after dispatch remain uncertain.
 
 A schema-valid acknowledgement must also bind to the submitted request UUID,
 operation and known entity/target. A mismatched receipt remains uncertain with
-its **original** UUID; it is never printed as success. Retry/reindex apply binds
-both UUID and target profile. Receipt lookup instead validates the historical
+its **original** UUID; it is never printed as success. Retry, mass-retry and reindex
+apply bind both UUID and target profile. Receipt lookup instead validates the historical
 UUID requested by the lookup, not its new transport-envelope UUID. Token results
 contain no request UUID: dispatch checks the requested name/permission set;
 lookup can verify metadata-only/no-secret semantics but cannot independently
