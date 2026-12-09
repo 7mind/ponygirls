@@ -59,7 +59,8 @@ trait RetrievalTransactions {
 /** How a store's semantic leg chooses its candidates. */
 enum SemanticScan {
   /** The exact scan while the published chunks counted for a query are at most `exactScanChunks` (those in the query's
-    * scope for an account-controlled store, the whole namespace otherwise); above it the approximate HNSW scan. */
+    * scope for a reader, for a query with Boolean or range filters, or for an account-controlled store; otherwise the
+    * whole namespace). Above it the approximate HNSW scan. Explicit source IDs always take the exact scan. */
   case Adaptive(exactScanChunks: Int)
   /** Always the exact scan over the chunks the query may see: no count chooses the path and no approximate index is
     * walked, so the candidates depend on authorised rows only. Its cost grows with the chunks in the query's scope. */
@@ -480,8 +481,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val semantic=query.mode!=RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
     val scoped=Option.unless(legacy(query))(ScopeSql.sources(ns,query.scope,false))
-    def scopeCte(plan: RetrievalPlan): String = s"scoped AS MATERIALIZED(${plan.sql})"
-    val withScope=scoped.fold("WITH ")(p => s"WITH ${scopeCte(p)},")
+    val withScope=scoped.fold("WITH ")(p => s"WITH scoped AS MATERIALIZED(${p.sql}),")
     val sourceTable=if(scoped.isEmpty) "pony_retrieval_sources s" else "scoped s"
     val (scope,scopeArgs)=if(scoped.isEmpty) authorization(query) else ("true",Nil)
     def scopedChunks(table: String,predicate: String): String =
@@ -518,34 +518,39 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       // A chunk of the profile has the profile's dimensions (`accept` takes no other vector for a job of the profile,
       // `publish` writes a job's accepted vectors under it): the count is `base` without the test that the partial
       // HNSW index needs, as the exact scan is.
-      val exact=query.among.nonEmpty || (scoped match {
-        case None => exactScan(c,s"ch.namespace=? AND ch.profile=? AND $authorized",baseArgs)
-        case Some(selection) => scan match {
-          case SemanticScan.Exact => true
-          case SemanticScan.Adaptive(threshold) =>
-            // This estimate chooses the scan only. Each page leg and pending re-evaluate scope in the final statement.
-            checkedOne(c,false,s"WITH ${scopeCte(selection)} SELECT count(*) FROM (SELECT 1 FROM $publishedChunks WHERE ch.profile=?$publication LIMIT ?) bounded",
-              (selection.args++List[Value](p.id,threshold.toLong+1))*)(_.getLong(1)).exists(_<=threshold)
-        }
-      })
+      val exact=query.among.nonEmpty || (if(scoped.isEmpty) exactScan(c,s"ch.namespace=? AND ch.profile=? AND $authorized",baseArgs) else scan==SemanticScan.Exact)
+      val choice=(scoped,scan) match {
+        case (Some(_),SemanticScan.Adaptive(threshold)) if query.among.isEmpty =>
+          // The bounded count and both guarded paths share the page's scoped rows and snapshot. A separate count
+          // could use revoked membership to choose the capped ANN window for a now-small corpus.
+          Some(RetrievalPlan(s"scan_choice AS MATERIALIZED(SELECT count(*)<=? AS use_exact FROM (SELECT 1 FROM $publishedChunks WHERE ch.profile=?$publication LIMIT ?) bounded),",
+            List[Value](threshold.toLong,p.id,threshold.toLong+1)))
+        case _ => None
+      }
       if(!exact) CandidateSql.configureStatements.foreach(exec(c,_))
       // The window keeps each authorized source's best chunk. The exact scan orders every chunk by the reranking distance,
       // which no index serves, over the authorization join: the window is the nearest sources. The HNSW scan keeps the
       // distinct sources among its first candidatesPerLeg*annChunksPerCandidate chunks; sources with more near chunks than
       // that can still fill the read.
       val originalQuery="(SELECT v FROM wanted)"
-      val (scanSql,scanArgs)=if(exact) {
+      def exactLeg(when: String): RetrievalPlan = {
         val from=if(scoped.isEmpty) "pony_retrieval_chunks ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation" else publishedChunks
-        (s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding <=> $originalQuery AS distance FROM $from WHERE ch.namespace=? AND ch.profile=? AND $scope$publication""",List[Value](ns,p.id)++scopeArgs)
-      } else {
+        RetrievalPlan(s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding <=> $originalQuery AS distance FROM $from WHERE ch.namespace=? AND ch.profile=? AND $scope$publication$when""",List[Value](ns,p.id)++scopeArgs)
+      }
+      def approximateLeg(when: String): RetrievalPlan = {
         val fetched=candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate
-        (s"""SELECT id,source_id,ordinal,embedding <=> $originalQuery AS distance FROM (
+        RetrievalPlan(s"""SELECT id,source_id,ordinal,embedding <=> $originalQuery AS distance FROM (
           SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS approximate
-          FROM pony_retrieval_chunks ch WHERE $base ORDER BY approximate FETCH FIRST $fetched ROWS WITH TIES) tied
+          FROM pony_retrieval_chunks ch WHERE $base$when ORDER BY approximate FETCH FIRST $fetched ROWS WITH TIES) tied
           ORDER BY approximate,source_id,ordinal LIMIT $fetched""",v::baseArgs)
       }
+      val vectorLeg=if(choice.nonEmpty) {
+        val nearest=exactLeg(" AND (SELECT use_exact FROM scan_choice)")
+        val approximate=approximateLeg(" AND (SELECT NOT use_exact FROM scan_choice)")
+        RetrievalPlan(s"${nearest.sql} UNION ALL (${approximate.sql})",nearest.args++approximate.args)
+      } else if(exact) exactLeg("") else approximateLeg("")
       // Half precision chooses what is fetched, never which fetched chunk represents its source.
-      val ann=s"wanted AS MATERIALIZED(SELECT ?::vector AS v),ann_scan AS MATERIALIZED($scanSql),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,ordinal,distance FROM ann_scan ORDER BY source_id,distance,ordinal),ann AS(SELECT id FROM ann_best ORDER BY distance,source_id,ordinal LIMIT $candidatesPerLeg)"
+      val ann=s"wanted AS MATERIALIZED(SELECT ?::vector AS v),ann_scan AS MATERIALIZED(${vectorLeg.sql}),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,ordinal,distance FROM ann_scan ORDER BY source_id,distance,ordinal),ann AS(SELECT id FROM ann_best ORDER BY distance,source_id,ordinal LIMIT $candidatesPerLeg)"
       val program=Option.when(query.mode==RetrievalMode.Hybrid)(wordProgram(query.text))
       val evaluation=program.fold(RetrievalPlan("0::bigint",Nil))(_.evaluation)
       val (legs,legArgs)=program.filter(_.positive) match {
@@ -566,8 +571,8 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val scoring=if(query.mode==RetrievalMode.Semantic) ",scored AS(SELECT *,1::float8-distance AS score FROM ranked)" else
         s""",numbered AS(SELECT *,row_number() OVER(ORDER BY credit DESC,source_id,ordinal) AS lr,row_number() OVER(ORDER BY distance,source_id,ordinal) AS vr FROM ranked),
           scored AS(SELECT *,CASE WHEN credit>0 THEN 1::float8/($k+lr) ELSE 0::float8 END + 1::float8/($k+vr) AS score FROM numbered)"""
-      (s"$withScope$ann$legs$ranked$scoring,sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,ordinal)",
-        List[Value](v)++scanArgs++legArgs++evaluation.args++List[Value](ns),pending)
+      (s"$withScope${choice.fold("")(_.sql)}$ann$legs$ranked$scoring,sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,ordinal)",
+        choice.toList.flatMap(_.args)++List[Value](v)++vectorLeg.args++legArgs++evaluation.args++List[Value](ns),pending)
     }
     // One statement: the pending count shares the snapshot of the ranked page.
     val payload="chunk_id,body,provenance,segments"

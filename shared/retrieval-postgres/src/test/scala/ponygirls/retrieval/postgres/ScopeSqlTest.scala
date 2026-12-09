@@ -23,22 +23,36 @@ class ScopeSqlTest extends munit.FunSuite {
   private def values(q: RetrievalQuery,key: AttributeKey,budget: ValuesBudget): ValuesQuery =
     ValuesQuery(q.scope,ValueCorpus.Heads,key,ValueOrder.ByValue,None,None,10,budget)
 
-  test("reader search reauthorizes the page and pending after membership changes between statements") {
-    val f=new PgFixture(Some(profile),CandidatePolicy.candidatesPerLeg,100)
-    f.store.unit(shared); f.store.publishAll()
-    f.store.put(visibleSource.copy(id="pending"))
-    val q=readerQuery(RetrievalMode.Hybrid)
+  test("reader search chooses its scan and ranks publications in the same snapshot after a membership revocation") {
+    val threshold=10; val window=2
+    val f=new PgFixture(Some(profile),window,threshold)
+    val nearby=source("nearby","alpha",Set.empty).copy(admissionOwner=Some(reader),
+      chunks=List.tabulate(threshold-1)(i => InputChunk(s"nearby-$i","alpha",provenance)))
+    val farther=source("farther","alpha",Set.empty).copy(admissionOwner=Some(reader))
+    f.store.unit { u =>
+      shared(u); u.putAll(Seq(nearby,farther))
+      var claim=u.claim(30,java.time.Instant.now())
+      while(claim.nonEmpty) {
+        val work=claim.get
+        val embedding=if(work.sourceId==nearby.id) vector else List(0.6,0.8,0.0)
+        u.accept(work,0,List.fill(work.chunks.size)(embedding)); u.publish(work)
+        claim=u.claim(30,java.time.Instant.now())
+      }
+      u.put(visibleSource.copy(id="pending"))
+    }
+    val q=readerQuery(RetrievalMode.Semantic)
     val before=f.store.search(q)
-    assertEquals((before.hits.map(_.id),before.total,before.pending),(List(visibleSource.id),1L,1L))
+    // Eleven admitted chunks take ANN. Its chunk window is eight, all from the nearest source.
+    assertEquals((before.hits.map(_.id),before.total,before.pending),(List(nearby.id),1L,1L))
     f.tx { c =>
       assertEquals(c.getTransactionIsolation,Connection.TRANSACTION_READ_COMMITTED)
-      var estimated=false; var revoked=false
+      var configured=false; var revoked=false
       val interleaved=Proxy.newProxyInstance(classOf[Connection].getClassLoader,Array[Class[?]](classOf[Connection]),(_,method,args) => {
         if(method.getName=="prepareStatement") {
           val sql=args(0).asInstanceOf[String]
-          if(sql.startsWith("WITH gate AS") && sql.contains("SELECT count(*) FROM (SELECT 1 FROM scoped s")) estimated=true
+          if(sql.startsWith("SET LOCAL hnsw.")) configured=true
           if(sql.startsWith("WITH scoped AS")) {
-            assert(estimated && !revoked)
+            assert(configured && !revoked)
             f.store.unit(_.setAdmissionMembership(reader,group,false))
             revoked=true
           }
@@ -48,7 +62,10 @@ class ScopeSqlTest extends munit.FunSuite {
       }).asInstanceOf[Connection]
       val result=f.index.search(interleaved,q,Some(vector))
       assert(revoked)
-      assertEquals((result.hits,result.total,result.pending),(Nil,0L,0L))
+      // Ten remain; a fresh call takes the exact source window, regardless of chunk multiplicity.
+      val after=f.index.search(c,q,Some(vector))
+      assertEquals((after.hits.map(_.id),after.total,after.pending),(List(nearby.id,farther.id),2L,0L))
+      assertEquals(result,after)
     }
   }
 
@@ -155,7 +172,22 @@ class ScopeSqlTest extends munit.FunSuite {
     exec(c,s"DROP SCHEMA $schema CASCADE")
     result
   }
-  private def explain(c: Connection,plan: RetrievalPlan): String = rows(c,"EXPLAIN "+plan.sql,plan.args*)(_.getString(1)).mkString("\n")
+  private def explain(c: Connection,plan: RetrievalPlan): String = one(c,"EXPLAIN (FORMAT JSON) "+plan.sql,plan.args*)(_.getString(1)).get
+
+  private val ruleProbe="pony_retrieval_chunks_namespace_idx" // partial on lex_build IS NULL
+  private def assertChunkProbes(plan: String,keys: Map[String,String]): Unit = {
+    val root=io.circe.parser.parse(plan).toOption.get.hcursor.downArray.get[io.circe.Json]("Plan").toOption.get
+    def chunkNodes(node: io.circe.Json): List[io.circe.HCursor] = {
+      val current=node.hcursor
+      val here=Option.when(current.get[String]("Relation Name").contains("pony_retrieval_chunks"))(current)
+      here.toList++current.get[List[io.circe.Json]]("Plans").getOrElse(Nil).flatMap(chunkNodes)
+    }
+    chunkNodes(root).foreach { scan =>
+      val index=scan.get[String]("Index Name").toOption
+      val condition=scan.get[String]("Index Cond").getOrElse("")
+      assert(index.flatMap(keys.get).exists(key => (s"\\b$key = ").r.findFirstIn(condition).nonEmpty),plan)
+    }
+  }
 
   test("reader search drives the exact vector leg by indexed reader groups, owner bindings and generations") {
     val q=readerQuery(RetrievalMode.Semantic)
@@ -164,7 +196,7 @@ class ScopeSqlTest extends munit.FunSuite {
       assert(plan.contains("pony_retrieval_memberships_group"),plan)
       assert(plan.contains("pony_retrieval_source_admission_owner"),plan)
       assert(plan.contains("pony_retrieval_chunks_generation"),plan)
-      assert(!plan.contains("Seq Scan on pony_retrieval_chunks"),plan)
+      assertChunkProbes(plan,Map(ruleProbe -> "namespace","pony_retrieval_chunks_generation" -> "generation","pony_retrieval_chunks_pkey" -> "id"))
       assertEquals(index.search(c,q,Some(vector)).hits.map(_.id),List(visibleSource.id))
     }
   }
@@ -174,7 +206,7 @@ class ScopeSqlTest extends munit.FunSuite {
     planFixture { (index,c) =>
       val plan=explain(c,index.valuesPlan(q))
       assert(plan.contains("pony_retrieval_attributes_key"),plan)
-      assert(!plan.contains("Seq Scan on pony_retrieval_chunks"),plan)
+      assertChunkProbes(plan,Map(ruleProbe -> "namespace"))
       assertEquals(index.values(c,q),List(ValueCount(AttributeValue("found"),1L)))
     }
   }
