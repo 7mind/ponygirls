@@ -76,6 +76,52 @@ final class ClickHouseSearchSuite extends ServerSuite {
     }
   }
 
+  store.test("a 4,500-byte term and its negation compare the whole posting, including on a termless chunk") { db =>
+    val word = "界" * 1500
+    paired(db, None, CandidatePolicy.candidatesPerLeg) { pair =>
+      val index = pair.clickhouse
+      List("exact" -> word, "other" -> (word + "界"), "wordless" -> "!!!").foreach((id, text) => index.put(source(id, text, Set("reader"))))
+      def hits(text: String) = index.search(query(RetrievalMode.Lexical).copy(text = text)).hits.map(h => h.id -> h.score).toMap
+      assertEquals(hits(word), Map("exact" -> 1.0))
+      assertEquals(hits("-" + word), Map("other" -> 0.0, "wordless" -> 0.0))
+    }
+  }
+
+  store.test("the single-search row bound is inclusive, counts chunks before ranking, and refuses rather than returning a short page") { db =>
+    paired(db, None, CandidatePolicy.candidatesPerLeg) { pair =>
+      val index = pair.clickhouse
+      val chunks = List.tabulate(RetrievalStatements.SearchRows)(i => InputChunk(s"c$i", "!!!", provenance))
+      index.put(source("many", "", Set("reader")).copy(chunks = chunks))
+      val q = query(RetrievalMode.Lexical).copy(text = "-needle", limit = 1)
+      assertEquals(index.search(q).hits.map(_.chunk.id), List("c0"))
+      index.put(source("one", "needle", Set("reader")))
+      assertEquals(intercept[RetrievalError](index.search(q)).code, "unavailable")
+      assertEquals(index.search(q.copy(text = "needle")).hits.map(_.id), List("one"))
+    }
+  }
+
+  store.test("a single oversized search payload is refused, even for one hit") { db =>
+    paired(db, None, CandidatePolicy.candidatesPerLeg) { pair =>
+      val index = pair.clickhouse
+      val chunk = InputChunk.withSegments("large", "!" * RetrievalStatements.SearchBytes.toInt, provenance, Vector("needle"))
+      index.put(source("large", "", Set("reader")).copy(chunks = List(chunk)))
+      assertEquals(intercept[RetrievalError](index.search(query(RetrievalMode.Lexical).copy(text = "needle"))).code, "unavailable")
+      assertEquals(index.search(query(RetrievalMode.Lexical).copy(text = "other")).total, 0L)
+    }
+  }
+
+  store.test("missing lexical identity on existing data refuses reads, writes and migration and names the rebuild") { db =>
+    val index = new ClickHouseRetrieval("legacy", None, CandidatePolicy.candidatesPerLeg, None)
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(index.tables)).use { engine => IO.blocking {
+      val store = new IndexUnderTest(index.units(engine))
+      store.put(source("legacy", "needle", Set("reader")))
+      engine.write(_.delete(Names.Rule, index.namespaceKey)).unsafeRunSync()
+      val refused = List(intercept[RetrievalError](store.search(query(RetrievalMode.Lexical))),
+        intercept[RetrievalError](store.put(source("new", "needle", Set("reader")))), intercept[RetrievalError](index.migrate(engine).unsafeRunSync()))
+      assert(refused.forall(e => e.code == "config" && e.detail.contains("rebuild")))
+    } })
+  }
+
   store.test("a text of more words than the server's text function is documented to take in one call (64) is asked whole: by words and in a hybrid query, up to the longest text the port takes, as the in-memory index answers it") { db =>
     // 409 distinct words of four characters: 2044 characters, four below the port's bound.
     val vocabulary = Vector.tabulate(409)(i => f"w$i%03d")
