@@ -2299,7 +2299,7 @@ is several cases.
 
 | Suite of the MongoDB storage alone | Cases |
 |---|---|
-| `MongoAccountUnitsTest` | 4 |
+| `MongoAccountUnitsTest` | 9 |
 | `MongoActivityTest` | 5 |
 | `MongoAuthorityTest` | 6 |
 | `MongoCheckpointCostsTest` | 2 |
@@ -2329,7 +2329,7 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 65 suites and 664 cases: 36 legs of 34 contracts with 398 cases, and 29 suites of the storage alone with 266.
+The MongoDB lane registers 65 suites and 669 cases: 36 legs of 34 contracts with 398 cases, and 29 suites of the storage alone with 271.
 The MongoDB adapter also registers Uploads and Raw. The raw leg supplies its own account fixtures; the owner-mutation contract still waits for that port. The other parts are Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8.
 
 Contract suites without a leg on MongoDB: those that have none on ClickHouse (the list under its tables), except
