@@ -215,7 +215,7 @@ process: neither `database` nor `clickhouse` is required (each is read if presen
 a restart included. It is a whole Blabber for quick simulations: the chat, the accounts and the search index are in
 memory, and `retrieval.embedding` (declared or reported) works as on every store: the start records the adopted
 manifest in the shared in-memory ledger, and the process's worker embeds through the shared in-memory index. What it is
-not: durable, shared between processes, or bounded (no store limit, no admission, no lock waits); the models' readings
+not: durable, shared between processes, or bounded (no store limit and no admission; every unit of the composition, the worker's and searches included, runs under one lock and waits for the unit that holds it); the models' readings
 are not kept, so there is no Models view (the start says so). A configuration
 without `storage` is a PostgreSQL configuration, as every configuration was before the key existed. Credential files
 are named by absolute paths. A refusal names the member, never its value.

@@ -5,6 +5,7 @@ import cats.effect.IO
 import java.time.{Clock, Instant}
 import ponygirls.auth.{DeclaredInstallation, IndexingPolicy, IndexingService, MemoryAccountStorage, MemoryMonitor}
 import blabber.retrieval.{ProjectionPolicy, SearchIndex}
+import ponygirls.auth.AccountStorage
 import ponygirls.retrieval.{AdoptedManifest, CandidatePolicy, EmbeddingSpace, IndexingAllowance, ManifestLedger, MemoryManifestLedger, MemoryRetrieval, RetrievalProfile,
   RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.storage.StorageFailure
@@ -37,8 +38,8 @@ import ponygirls.storage.StorageFailure
   * index has no profile until [[profile]] gives it one, as a start does once it knows the embedding identity; the
   * rows are the same under every profile. The record of adopted manifests is the shared in-memory ledger.
   *
-  * `clock` stamps what the account storage creates and measures the index's leases. `standing`: the rule by which a chat unit judges its caller. */
-final class MemoryBlabberStorage(clock: Clock, allowance: MemoryAccountStorage => IndexingAllowance, standing: Standing) extends BlabberStorage {
+  * `window`: the candidate window of a leg of a semantic or hybrid query. `clock` stamps what the account storage creates and measures the index's leases. `standing`: the rule by which a chat unit judges its caller. */
+final class MemoryBlabberStorage(clock: Clock, allowance: MemoryAccountStorage => IndexingAllowance, standing: Standing, window: Int) extends BlabberStorage {
   /** The record of declared ids as the installations that ended left it. */
   private var declaredRecord = Map.empty[String, Boolean]
   /** The record as the unit of work that is running leaves it, once that unit wrote it. */
@@ -62,7 +63,7 @@ final class MemoryBlabberStorage(clock: Clock, allowance: MemoryAccountStorage =
     }
     def held: Boolean = Thread.holdsLock(this)
   }
-  private val store = new MemoryChatStore(monitor, () => retrieval, captured => judgement.of(captured))
+  private val store = new MemoryChatStore(monitor, () => unprofiledIndex, captured => judgement.of(captured))
   val accounts: MemoryAccountStorage =
     new MemoryAccountStorage(clock, fingerprints => username => fingerprints.retained(username) || store.owns(username), monitor)
   /** The rule over the account rows as a holder of the lock reads them. */
@@ -73,21 +74,35 @@ final class MemoryBlabberStorage(clock: Clock, allowance: MemoryAccountStorage =
   private val rows = new MemoryRetrieval.Rows
   private[blabber] val ledger = new MemoryManifestLedger(SearchIndex.Namespace, new MemoryManifestLedger.Rows)
   private def indexOf(profile: Option[RetrievalProfile]): MemoryRetrieval =
-    new MemoryRetrieval(SearchIndex.Namespace, profile, CandidatePolicy.candidatesPerLeg, Some(allowance(accounts)), rows, () => clock.instant())
-  @volatile private var retrieval: MemoryRetrieval = indexOf(None)
-  /** Gives the index the profile of the embedding space a start goes on with; its rows are the ones it had. */
-  private[storage] def profile(profile: RetrievalProfile): Unit = retrieval = indexOf(Some(profile))
-  def index: Option[RetrievalStore] = {
-    val current = retrieval
-    Option.when(current.profile.nonEmpty)(new RetrievalStore {
-      def namespace: String = current.namespace
-      def controlsIndexing: Boolean = current.controlsIndexing
-      def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(monitor.unit(current.unit(work)))
-      def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(monitor.unit(current.read(work)))
-      def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds, now))
-      def failureCode(error: Throwable): Option[String] = StorageFailure.code(error)
-    })
+    new MemoryRetrieval(SearchIndex.Namespace, profile, window, Some(allowance(accounts)), rows, () => clock.instant())
+  private val unprofiledIndex = indexOf(None)
+  /** The same storage, its chat store and its index handle bound to `profile`; the rows, the accounts and the ledger
+    * are this storage's. A profile the index refuses fails here and leaves nothing. This storage itself stays the one
+    * without a profile, with no index for a worker. */
+  private[storage] def profiled(profile: RetrievalProfile): BlabberStorage = {
+    val current = indexOf(Some(profile))
+    val bound = store.over(current)
+    val outer = this
+    new BlabberStorage {
+      val chat: ChatStore = bound
+      val background: ChatStore = bound
+      def accounts: AccountStorage = outer.accounts
+      def declared(check: (DeclaredIdRecords, BlabberAuth) => Unit): DeclaredInstallation[BlabberAuth] = outer.declared(check)
+      def declaredIds: IO[Map[String, Boolean]] = outer.declaredIds
+      val index: Option[RetrievalStore] = Some(guarded(current))
+      def models: Option[ModelMeasurements] = outer.models
+      def migrate: IO[Unit] = outer.migrate
+    }
   }
+  private def guarded(current: MemoryRetrieval): RetrievalStore = new RetrievalStore {
+    def namespace: String = current.namespace
+    def controlsIndexing: Boolean = current.controlsIndexing
+    def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(monitor.unit(current.unit(work)))
+    def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(monitor.unit(current.read(work)))
+    def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds, now))
+    def failureCode(error: Throwable): Option[String] = StorageFailure.code(error)
+  }
+  val index: Option[RetrievalStore] = None
   /** Nothing in memory keeps the models' readings. */
   val models: Option[ModelMeasurements] = None
   val migrate: IO[Unit] = IO.unit
@@ -118,22 +133,29 @@ object MemoryBlabberStorage {
     new MemoryBlabberStorage(clock, _ => new IndexingAllowance {
       def allows(owner: String): Boolean = indexed(owner)
       def epoch(owner: String): Long = 0L
-    }, standing)
+    }, standing, CandidatePolicy.candidatesPerLeg)
+
+  /** The composition whose index is controlled by the accounts' indexing preferences under `indexing`. */
+  def preferring(clock: Clock, standing: Standing, indexing: IndexingPolicy): MemoryBlabberStorage = preferring(clock, standing, indexing, CandidatePolicy.candidatesPerLeg)
+  /** The same with the candidate window `window` for a leg of a semantic or hybrid query. */
+  def preferring(clock: Clock, standing: Standing, indexing: IndexingPolicy, window: Int): MemoryBlabberStorage =
+    new MemoryBlabberStorage(clock, accounts => new IndexingAllowance {
+      def allows(owner: String): Boolean = accounts.preference(IndexingService.Blabber, owner).enabled(indexing)
+      def epoch(owner: String): Long = accounts.preference(IndexingService.Blabber, owner).epoch
+    }, standing, window)
 
   /** The composition as a server selects it (`storage: memory`): an account's messages are found while its indexing
     * preference, under the configured `indexing` policy, enables them, as the other stores' account-controlled index
     * has it. `saved` is the in-memory ledger's last adoption, and `profiled` records in it and gives the index its
     * profile. */
   def opening(clock: Clock, standing: Standing, policy: ProjectionPolicy, indexing: IndexingPolicy): StoreOpening = {
-    val built = new MemoryBlabberStorage(clock, accounts => new IndexingAllowance {
-      def allows(owner: String): Boolean = accounts.preference(IndexingService.Blabber, owner).enabled(indexing)
-      def epoch(owner: String): Long = accounts.preference(IndexingService.Blabber, owner).epoch
-    }, standing)
+    val built = preferring(clock, standing, indexing)
     new StoreOpening {
       def unprofiled: IO[BlabberStorage] = IO.pure(built)
       def saved: IO[Option[AdoptedManifest]] = IO.blocking(built.ledger.unit(_.current))
+      // The index under the profile is built, and refuses an invalid one, before the ledger is written.
       def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] =
-        IO.blocking { built.ledger.unit(record); built.profile(RetrievalProfile(space, policy.id)) }.as(built)
+        IO.blocking { val handle = built.profiled(RetrievalProfile(space, policy.id)); built.ledger.unit(record); handle }
     }
   }
 }

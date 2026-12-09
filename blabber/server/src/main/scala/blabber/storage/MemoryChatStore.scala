@@ -23,9 +23,12 @@ import scala.collection.immutable.SortedMap
   * last, and nothing waits for a lock or is refused for another writer. It takes no time and has no bounds: it fails
   * no unit by itself, leaves no outcome unknown and deletes everything `expire` names in one call. A case that needs
   * a store that fails wraps it (the test sources' `FailingChatStore`). */
-final class MemoryChatStore private[storage] (monitor: MemoryMonitor, retrieval: () => MemoryRetrieval, accounts: CallerStanding) extends ChatStore {
+final class MemoryChatStore private[storage] (monitor: MemoryMonitor, retrieval: () => MemoryRetrieval, accounts: CallerStanding, held: MemoryChatStore.Held) extends ChatStore {
   import MemoryChatStore.*
-  private var state = State(Map.empty, SortedMap.empty, Map.empty, 1L)
+  private[storage] def this(monitor: MemoryMonitor, retrieval: () => MemoryRetrieval, accounts: CallerStanding) = this(monitor, retrieval, accounts, new MemoryChatStore.Held)
+  /** The same chat data over another index handle (another profile): the rows are the ones of this store. */
+  private[storage] def over(other: MemoryRetrieval): MemoryChatStore = new MemoryChatStore(monitor, () => other, accounts, held)
+  private def state: State = held.state
 
   def transaction[A](work: ChatTransaction => A): IO[A] = IO.blocking(monitor.unit {
     // The chat unit is one unit of the index: a unit that throws leaves neither chat rows nor index rows.
@@ -33,10 +36,12 @@ final class MemoryChatStore private[storage] (monitor: MemoryMonitor, retrieval:
     val result = retrieval().unit { index =>
       val transaction = new Transaction(state, index, accounts)
       val result = work(transaction)
+      // A write that was refused aborts the unit, also where the work caught the refusal and went on.
+      transaction.refused.foreach(throw _)
       ended = transaction.ended
       result
     }
-    state = ended
+    held.state = ended
     result
   })
   /** Under the lock of the units that write, over the state as it is: every call of the unit answers from that one
@@ -59,8 +64,10 @@ final class MemoryChatStore private[storage] (monitor: MemoryMonitor, retrieval:
 }
 
 object MemoryChatStore {
-  private final case class Stored(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook])
-  private final case class State(
+  private[storage] final case class Stored(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook])
+  /** The chat rows of a store, which its handles over other indexes share. */
+  private[storage] final class Held { var state: State = State(Map.empty, SortedMap.empty, Map.empty, 1L) }
+  private[storage] final case class State(
     rooms: Map[String, Room],
     participants: SortedMap[Long, Participant],
     messages: Map[String, SortedMap[Int, Stored]],
@@ -135,6 +142,11 @@ object MemoryChatStore {
   private final class Transaction(start: State, unit: RetrievalUnit, standing: CallerStanding) extends Reads(start, unit, standing) with ChatTransaction {
     /** The state as the unit leaves it. */
     def ended: State = state
+    private var failed = Option.empty[Throwable]
+    /** The first write this unit had refused, whether or not the work caught it. */
+    def refused: Option[Throwable] = failed
+    private def noting[A](write: => A): A = try write catch { case error: Throwable => failed = failed.orElse(Some(error)); throw error }
+    private def refuse(invariant: String): Nothing = noting(MemoryChatStore.refuse(invariant))
     private def existingParticipant(id: Long): Participant = state.participants.getOrElse(id, refuse("unknown participant"))
     private def update(participant: Participant): Unit = {
       val others = state.participants.values.filter(p => p.room == participant.room && p.id != participant.id)
@@ -213,9 +225,9 @@ object MemoryChatStore {
         rooms = state.rooms.updated(room.id, room.copy(lastSeq = message.seq)),
         messages = state.messages.updated(room.id, stored(room.id).updated(message.seq, Stored(message, requestId, outlooks))))
     }
-    def indexSource(source: SourceProjection): Unit = unit.put(source)
+    def indexSource(source: SourceProjection): Unit = noting(unit.put(source))
     def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
-    def purgeSource(id: String): Unit = unit.purge(id)
+    def purgeSource(id: String): Unit = noting(unit.purge(id))
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {
       val gone = participants(room).filter(p => p.active && p.lastSeenAt.fold(p.activeSince)(seen => if (seen.isAfter(p.activeSince)) seen else p.activeSince).isBefore(seenBefore))
       gone.foreach(p => leave(p.id, at))
@@ -225,7 +237,7 @@ object MemoryChatStore {
       val (old, kept) = stored(room).partition { case (_, s) => s.message.createdAt.isBefore(cutoff) }
       val gone = state.participants.values.filter(p => p.room == room && p.leftAt.exists(_.isBefore(cutoff))).map(_.id).toSet
       state = state.copy(messages = state.messages.updated(room, kept), participants = state.participants.filterNot { case (id, _) => gone(id) })
-      old.keys.foreach(seq => unit.purge(SearchSource.id(room, seq)))
+      old.keys.foreach(seq => noting(unit.purge(SearchSource.id(room, seq))))
       ExpiredPart(old.size, gone.size, more = false)
     }
   }
