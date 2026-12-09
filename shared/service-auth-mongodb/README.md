@@ -30,8 +30,7 @@ The account lane owns its MongoDB replica set and PostgreSQL cluster; PostgreSQL
 It runs the shared contracts unchanged, plus MongoDB row, concurrency and fault suites. The retrieval lane checks
 visibility, due work and claim invalidation on this adapter's own documents.
 
-The ClickHouse races and lost-commit cases have MongoDB counterparts. ClickHouse's block, row-mirror, history
-compaction and ClickHouse HTTP refusal cases have no MongoDB equivalents: this adapter writes BSON documents in
-server transactions, not blocks through HTTP. The ClickHouse declared-refusal suite's block counts do not apply;
-wrong and refused credentials still run through the shared account contracts, and the MongoDB runtime counts only
-units that sent writes. MongoDB moves no data or authority into a second collection when a session is replaced.
+The ClickHouse races, lost-commit cases and declared-refusal suite have MongoDB counterparts. ClickHouse's
+block, row-mirror, history compaction and ClickHouse HTTP refusal cases have no MongoDB equivalents: this adapter
+writes BSON documents in server transactions, not blocks through HTTP. The ClickHouse-to-memory and
+ClickHouse-to-ClickHouse transfer legs likewise have no equivalents because MongoDB is not a transfer source.

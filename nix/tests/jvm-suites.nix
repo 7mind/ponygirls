@@ -155,8 +155,7 @@ in {
     runner = "env MONGODB_BIN=${ownedMongod} bash shared/mongodb-runtime/scripts/test-mongodb.sh";
     reports = [ "shared/mongodb-runtime/target/test-reports" ];
   };
-  # The retrieval index on the MongoDB runtime: the contract suites of the index on MongoDB and what only that store
-  # has, against a MongoDB server the runner owns, started as mongodb-runtime-jvm starts its own.
+  # The account contracts and PostgreSQL-to-MongoDB transfer against fixtures this lane owns.
   service-auth-mongodb-jvm = suite {
     name = "service-auth-mongodb-jvm";
     source = sources.serviceAuthMongodbJvmTests;
@@ -164,6 +163,8 @@ in {
     runner = "env MONGODB_BIN=${ownedMongod} bash shared/service-auth-mongodb/scripts/test-mongodb.sh";
     reports = [ "shared/service-auth-mongodb/target/test-reports" ];
   };
+  # The retrieval index on the MongoDB runtime: the contract suites of the index on MongoDB and what only that store
+  # has, against a MongoDB server the runner owns, started as mongodb-runtime-jvm starts its own.
   retrieval-mongodb-jvm = suite {
     name = "retrieval-mongodb-jvm";
     source = sources.retrievalMongodbJvmTests;

@@ -141,11 +141,34 @@ final class MongoAccountRowsSuite extends ServerSuite {
     store.write(install(_, users))
     val earlier = Instant.parse("2000-01-01T00:00:00.123456Z")
     val clock = Clock.fixed(earlier.minusSeconds(1L), java.time.ZoneOffset.UTC)
-    val row = StoredSession("expired", "alice", Secrets.digest("synthetic-expired"), Secrets.digest(hash), Some(earlier))
+    val secret = Secrets.generate()
+    val row = StoredSession("expired", "alice", Secrets.digest(secret), Secrets.digest(hash), Some(earlier))
     store.write(view => new AccountRows(new UnitRows(view, Some(view))).insertSession(row))
     assertEquals(AccountDocuments.session(Stored(MongoAccounts.Sessions, db.rows(MongoAccounts.Sessions).head)), row)
-    assertEquals(store.read(view => MongoAccounts.reading(view, clock)(_.browser(users, "synthetic-expired"))), None)
+    assertEquals(store.read(view => MongoAccounts.reading(view, clock)(_.browser(users, secret))), None)
   }
+
+  database.test("wrong and refused declared passwords leave the prior session live and send no writes") { db =>
+    val store = db.store()
+    MongoAccounts.initialize(store)
+    store.write(install(_, users))
+    val previous = store.write(signIn(_, "alice")).session.secret
+    val before = store.read(_.head)
+    val wrong = "synthetic-wrong-password"
+    val derive = new PasswordDerivations(PasswordHasher.Pbkdf2)
+    def signInReplacing(password: String, refused: String => Boolean): AccountLogin = derive.blocking { derived =>
+      store.write(view => MongoAccounts.writing(view, clock, identity)(_.loginReplacing(users, "bob", password, derived.refusing(refused), Some(previous))))
+    }
+    assertEquals(intercept[AccountFailure](signInReplacing(wrong, _ => false)).code, "unauthorized")
+    assertEquals(intercept[AccountFailure](signInReplacing(PasswordText, _ == PasswordText)).code, "unauthorized")
+    assertEquals(store.read(_.head), before)
+    assertEquals(store.read(view => MongoAccounts.reading(view, clock)(_.browser(users, previous).map(_.userId))), Some("alice"))
+    val replacement = signInReplacing(PasswordText, _ => false).session.secret
+    assertEquals(store.read(_.head), before + 1L)
+    assertEquals(store.read(view => MongoAccounts.reading(view, clock)(accounts =>
+      (accounts.browser(users, previous), accounts.browser(users, replacement).map(_.userId)))), (None, Some("bob")))
+  }
+
 }
 
 final class MongoAccountFaultSuite extends ServerSuite {
