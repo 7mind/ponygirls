@@ -137,7 +137,8 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
     val index=new PostgresRetrieval("controlled-earlier",Some(profile))
     val readings=new PostgresModelReadings(Adapter,index.namespace)
     val added=List(Adapter.adoptions,Adapter.hours,Adapter.minutes)
-    List[Connection => Unit](PostgresRetrieval.migrate,index.initialize).foreach { next =>
+    val fresh=new PostgresRetrieval("no-legacy-rows",Some(profile))
+    List[Connection => Unit](PostgresRetrieval.migrate,fresh.initialize).foreach { next =>
       inSchema { s =>
         s.tx { c =>
           // What the release before the readings left: its four migrations applied and recorded, and a source.
@@ -146,16 +147,18 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
             Using.resource(c.createStatement())(_.execute(ddl))
             Jdbc.exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,RetrievalChecks.hash(ddl))
           }
-          index.put(c,source("one","alpha",Set("reader")))
+          LegacyLexicalFixture.plant(c,index.namespace)
         }
         assertEquals((s.versions,s.tables.filter(added.contains)),(List(1,2,3,4),Nil))
         s.tx(next)
-        assertEquals((s.versions,s.tables.filter(added.contains)),(List(1,2,3,4,5),added))
+        assertEquals((s.versions,s.tables.filter(added.contains)),(List(1,2,3,4,5,6),added))
         s.tx(c => readings.on(c).record(first,minute,List(count(3))))
-        s.tx(PostgresRetrieval.migrate); s.tx(index.initialize)
-        assertEquals(s.versions,List(1,2,3,4,5))
+        s.tx(PostgresRetrieval.migrate); s.tx(fresh.initialize)
+        assertEquals(s.versions,List(1,2,3,4,5,6))
         assertEquals(s.tx(c => readings.on(c).read(minute,minute+1,1)),List(point(minute,completed,Count(3))))
-        assertEquals(s.tx(c => index.search(c,query(RetrievalMode.Lexical),None)).hits.map(_.id),List("one"))
+        assertEquals(s.tx(c => LegacyLexicalFixture.body(c,index.namespace)),"alpha")
+        assertEquals(intercept[RetrievalError](s.tx(index.initialize)).code,"config")
+        assertEquals(intercept[RetrievalError](s.tx(c => index.search(c,query(RetrievalMode.Lexical),None))).code,"config")
       }
     }
   }
