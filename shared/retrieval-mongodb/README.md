@@ -291,9 +291,10 @@ The port leaves them to the store.
 
 ## Account-controlled indexing: the preference documents
 
-No account library exists on MongoDB. An account-controlled index reads, and never writes, documents that a later
-account adapter writes **in units of the same store**: `PreferenceDocuments(collection, prefix, key, defaultEnabled)`
-is the contract, the equal of the ClickHouse index's `PreferenceRows`.
+An account-controlled index reads, and never writes, documents that `shared/service-auth-mongodb` writes **in units
+of the same store**. Pass `MongoAccounts.preferenceDocuments(service, policy)` to the index. The resulting
+`PreferenceDocuments(collection, prefix, key, defaultEnabled)` is the contract, the equal of the ClickHouse index's
+`PreferenceRows`.
 
 - The account `owner` has at most one document, of the `_id` `prefix + key(owner)`. `key` is injective on account
   ids, the same for the same id for ever, and made of `A-Z a-z 0-9 _ -` (a digest of the id, as
@@ -451,12 +452,12 @@ own.
   - `MongoAccountSuite`: choice, override, default and epoch over the preference documents; preferences read in the
     asking unit; a document that is not as stated, in a call about one source and in a statement over many; an
     attribution whose callback uses its view.
+  - `MongoAccountLayoutSuite`: visibility, due work and claim invalidation using the account adapter's own documents.
   - `MongoIndexProbeSuite`: the probe as a unit that only reads, its deadline on the server, its refusals.
   - `MongoManifestLedgerSuite`: the ledger's documents, units of two stores, a document `adopt` did not write.
 
 ## What is not built
 
 No service is wired to the module, and nothing selects it by configuration. No store of the models' readings
-(`ModelReadings`) on MongoDB. No index of words, no approximate vector index and no use of a query's id prefixes. No
-account adapter on MongoDB: the preference documents are a contract for one. No tool that moves an index between
-stores, and no step for a later layout.
+(`ModelReadings`) on MongoDB. No index of words, no approximate vector index and no use of a query's id prefixes.
+No tool that moves an index between stores, and no step for a later layout.

@@ -32,13 +32,13 @@ object MongoAccounts {
   def initialize(store: MongoStore): Unit = {
     store.direct.prepare()
     LayoutIndexes.toVector.sortBy(_._1).foreach((collection, indexes) => store.direct.ensure(collection, indexes))
-    store.write { view =>
-      view.in(Layout).get(Version) match {
-        case None => new UnitRows(view, Some(view)).insert(Layout, Doc("_id" -> Doc.text(Version), Version -> Doc.int(LayoutVersion)))
-        case Some(document) if Stored(Layout, document).int(Version) == LayoutVersion => ()
-        case Some(_) => throw AccountFailure("config")
-      }
-    }
+    store.write(initializeLayout)
+  }
+
+  private[mongodb] def initializeLayout(view: WriteUnit): Unit = view.in(Layout).get(Version) match {
+    case None => new UnitRows(view, Some(view)).insert(Layout, Doc("_id" -> Doc.text(Version), Version -> Doc.int(LayoutVersion)))
+    case Some(document) if Stored(Layout, document).int(Version) == LayoutVersion => ()
+    case Some(_) => throw AccountFailure("config")
   }
 
   private[mongodb] def store(rows: UnitRows, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules, effects: AccountEffects): RepositoryAccountStore =

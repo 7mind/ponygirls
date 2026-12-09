@@ -4,7 +4,7 @@ import cats.effect.IO
 import com.mongodb.client.model.Filters
 import java.nio.file.{Files, Path}
 import java.sql.{Connection, DriverManager}
-import java.time.Clock
+import java.time.{Clock, Instant}
 import java.util.UUID
 import ponygirls.auth.*
 import ponygirls.mongodb.{MongoStore, Query}
@@ -37,6 +37,18 @@ private final class MongoTransferTarget(store: MongoStore) extends AccountTransf
 final class MongoFromMemoryAccountTransferSuite extends AccountTransferContract {
   protected def withStores(body: (AccountTransferStore, AccountTransferStore) => Unit): Unit =
     TestStores.initialized((_, store) => body(new MemoryTransferStore, new MongoTransferTarget(store)))
+
+  test("an instant outside BSON's microsecond range refuses the piece without keeping its earlier record") {
+    TestStores.initialized { (db, store) =>
+      val identity = Secrets.digest("synthetic password identity")
+      val user = new AccountRecord.Fingerprint(StoredUser("alice", identity, true))
+      val session = new AccountRecord.Session(StoredSession("session-one", "alice", Secrets.digest("synthetic secret"), identity, Some(Instant.MAX)))
+      assertEquals(intercept[AccountImportRefused](store.write(MongoAccounts.imported(_, Vector(user, session)))).refusal, AccountImportRefusal.Invalid)
+      assertEquals(db.rows(MongoAccounts.Fingerprints), Vector.empty)
+      assertEquals(db.rows(MongoAccounts.Sessions), Vector.empty)
+    }
+  }
+
 }
 
 final class MongoFromPostgresAccountTransferSuite extends AccountTransferContract {
