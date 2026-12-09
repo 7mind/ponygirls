@@ -31,18 +31,28 @@ trait RetrievalReads {
     * [[RetrievalUnit.MaxQueryLength]] characters of text and [[RetrievalUnit.MaxFilters]] filters, `now` within
     * [[EpochSeconds]]' bounds, else `invalid`.
     *
-    * Lexical: the heads in scope with a chunk that holds the words of the text (every chunk for an empty text); how
-    * words are told apart and compared, and the score of a match, are the store's. `total` counts every such source
-    * ([[CountScope.ExactMatches]]); `pending` is 0; hits carry the head's version.
+    * Lexical searches the heads in scope. [[lexical.LexicalRule.compileWeb]] compiles the original query text;
+    * [[lexical.LexicalRule.evaluate]] on a chunk's ordered lexical segments decides both its match and its integer
+    * credit (exactly representable as a Double). A phrase fits one stream of one segment. Only zero-length text
+    * lists every chunk at zero; a nonempty query without an effective clause matches nothing. A purely negative
+    * clause may match at zero. No chunk means no match. Return the highest-credit chunk per source, ties by lowest
+    * projection ordinal, sorted by descending score then source key. `total` counts all matching sources before
+    * paging ([[CountScope.ExactMatches]]), `pending` is zero, `rankingLimit` is absent, hits carry the head version.
     *
-    * Semantic and hybrid need the index's profile and `vector`, the query's embedding in the profile's space. They
-    * rank the publications under that profile of the sources in scope: the semantic leg keeps the nearest sources by
-    * the cosine distance of their nearest chunk, as many as the index's candidate window (a store may find them
-    * through an approximate index where it says so, and then miss some); hybrid adds the chunks that match the text
-    * best, as many as the window, and fuses both ranks. `total` counts the sources among these candidates
-    * ([[CountScope.CandidateWindow]], `rankingLimit` the most it can be); `offset` is below `rankingLimit`. `pending`
-    * counts the sources in scope whose head has no publication under the profile yet. Hits carry the version,
-    * publication id, profile and embedding space they were built from, never the head's.
+    * Semantic and hybrid need the profile and `vector`, the embedding of the original text. Search the eligible
+    * publications under that profile. The vector leg admits up to a window of nearest sources, one nearest chunk
+    * per source; an approximate index may miss candidates. Hybrid adds up to a window of highest-credit matching
+    * chunks of the publications using the same plan, strictly positive credit only. A typed minus is never a veto
+    * on the vector leg. Union by chunk, compute exact lexical credit (zero for a nonmatch) and distance on the union,
+    * and number each rank from one: credit descending, distance ascending. Break ties at every leg cut and rank by
+    * (source key, projection ordinal), compared separately. Hybrid scores are binary64: the lexical reciprocal
+    * `1d/(60+lr)` for positive credit or zero otherwise, plus the vector reciprocal `1d/(60+vr)`. Semantic alone
+    * scores `1d-distance`. Keep the best chunk per source (lowest ordinal on ties) and sort by descending score
+    * then source key. `total` counts sources in the candidate union before paging ([[CountScope.CandidateWindow]],
+    * `rankingLimit` its bound); `offset` is below `rankingLimit`. `pending` counts scoped heads still awaiting a
+    * publication of their version under the profile. Hits carry their publication's own chunk, version, id, profile
+    * and embedding space, never a relabeled head. NUL in a search text is refused; malformed surrogate code units
+    * separate lexical words. A semantic mode's profile and vector checks precede the NUL refusal.
     *
     * '''A query that gives id prefixes''' ([[RetrievalQuery.under]]). The prefixes are a hint and never a filter of
     * their own. When they hold every source in the query's scope, the query answers exactly what the same query
@@ -116,10 +126,16 @@ trait RetrievalReads {
   * `search`, both `visible` and `outstanding`. A unit of work that makes no other call only reads; an index offers such units an
   * entry of their own (`RetrievalStore.read`, [[MemoryRetrieval.read]]), whose view is [[RetrievalReads]] alone.
   *
+  * '''Lexical identity.''' The first data of a namespace binds [[lexical.LexicalRule.id]] independently of its
+  * embedding profile. Compare the stored identity on reads and writes, including on an already-open handle. A
+  * different identity, or existing data without its identity, is `config`: do not serve or mix lexical generations.
+  *
   * '''Sources.''' A namespace holds one source per id. A source has a head (the version last projected: its chunks,
   * attributes, audience, eligibility, archive flag, expiry and owners) and at most one publication (the vectors of one
   * version under one profile). A version names one content: projecting a version again with other chunks is a
-  * `conflict`. Ids, versions, chunk ids, chunk text, attribute values and audience labels are opaque: any Unicode
+  * `conflict`. Content includes the ordered raw lexical segments (boundaries included, [[lexical.RuleIdentity.segmentsDigest]]),
+  * independent of the body and provenance. Their combined UTF-16 length per chunk is at most Int.MaxValue.
+  * Ids, versions, chunk ids, chunk text and segments, attribute values and audience labels are opaque: any Unicode
   * text that can be encoded as UTF-8, NUL included, is kept as written; other text is `invalid`.
   *
   * '''The bound of a source id.''' The UTF-8 form of a source's id has at most [[RetrievalChecks.MaxSourceIdBytes]]
@@ -163,7 +179,7 @@ trait RetrievalReads {
   * embedding calls a worker makes between units of work.
   *
   * '''Order.''' Equal scores are ordered by source id, and the due job of the first source by id is claimed first; ids
-  * are compared by the base64url form (without padding) of their UTF-8 bytes.
+  * are compared by unsigned byte order of the unpadded base64url form of their UTF-8 bytes.
   *
   * '''Refusals.''' `invalid`: an argument outside its bounds. `conflict`: a version or an accepted vector reused with
   * other content. `stale-claim`: a claim that is not current. `incomplete-generation`: a publication with chunks that

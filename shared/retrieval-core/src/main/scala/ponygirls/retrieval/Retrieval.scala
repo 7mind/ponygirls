@@ -182,7 +182,8 @@ object IdPrefixes {
   }
   def one(value: String): IdPrefixes = of(Set(value))
 }
-/** One query of an index. `under`: where the query's scope lies, as a hint for a store that can read less with it, and
+/** One query of an index. `text` is the original embedding input; for lexical and hybrid search it is also the
+  * input to [[lexical.LexicalRule.compileWeb]]. The returned chunk body need not be a lexical segment. `under`: where the query's scope lies, as a hint for a store that can read less with it, and
   * never a filter of its own. It changes nothing of what the query may see: a caller gives it only when it knows that
   * every source in the query's scope lies under one of the prefixes (the sources of the rooms a query's principals
   * name, where a service begins a source's id with its room). [[RetrievalReads.search]] states what a query with a
