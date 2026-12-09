@@ -45,11 +45,17 @@ private[postgres] object LegacyCutoverCorpus {
       exec(c,"INSERT INTO pony_retrieval_migrations VALUES(?,?)",version,RetrievalChecks.hash(ddl))
     }
   }
+  def registerProfile(c: Connection, ns: String, profile: RetrievalProfile): Unit = {
+    exec(c,"INSERT INTO pony_retrieval_profiles VALUES(?,?,?,?,?)",ns,profile.id,profile.space.id,profile.space.json.noSpaces,bytes(profile.policy))
+    val d = profile.space.dimensions
+    exec(c,s"CREATE INDEX IF NOT EXISTS pony_retrieval_hnsw_d$d ON pony_retrieval_chunks USING hnsw ((l2_normalize(embedding)::halfvec($d)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$d")
+    ()
+  }
   def plant(c: Connection, namespace: String, profile: RetrievalProfile): Unit = {
     val ns = key(namespace)
     val owners = ponygirls.auth.IndexingPreferenceSql.ownerKey(owner)
     val v = VectorText(vector(profile).mkString("[",",","]"))
-    exec(c,"INSERT INTO pony_retrieval_profiles VALUES(?,?,?,?,?)",ns,profile.id,profile.space.id,profile.space.json.noSpaces,bytes(profile.policy))
+    registerProfile(c,ns,profile)
     for (s <- List(Indexed,Parked,Pending)) {
       val id = key(s.id)
       val parked = s==Parked
