@@ -121,12 +121,15 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val g=guard(true)
     requireRule(one(c,g.sql,g.args*)(r => r.getBoolean("rule_ok") && r.getBoolean("rule_bound")).contains(true))
   }
+  // A correlated LIMIT 0 never requests a row from its input (including an aggregate's input). The outer
+  // left join still returns the failed identity, independent of how expensive the rejected read would be.
+  private val gatedLimit="LIMIT CASE WHEN gate.rule_ok THEN NULL::bigint ELSE 0::bigint END"
   /** Append control fields after the operation's columns, so its JDBC reader is unchanged. Check the marker even
     * when the operation finds no row. Writers use this for their first locking read, before changing any data. */
   private def checkedOne[A](c: Connection,lock: Boolean,sql: String,args: Value*)(read: ResultSet => A): Option[A] = {
     val g=guard(lock)
     one(c,s"""WITH gate AS MATERIALIZED(${g.sql}) SELECT held.*,gate.rule_ok FROM gate LEFT JOIN LATERAL
-      (SELECT q.*,true AS rule_found FROM ($sql) q WHERE gate.rule_ok OFFSET 0) held ON true""",(g.args++args)*) { r =>
+      (SELECT q.*,true AS rule_found FROM ($sql) q $gatedLimit) held ON true""",(g.args++args)*) { r =>
       requireRule(r.getBoolean("rule_ok")); Option.when(r.getBoolean("rule_found"))(read(r))
     }.flatten
   }
@@ -412,7 +415,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     case SemanticScan.Exact => true
     case SemanticScan.Adaptive(exactScanChunks) =>
       val (scope,args)=if(controlsIndexing) (counted,countedArgs) else ("ch.namespace=?",List[Value](ns))
-      one(c,s"SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks ch WHERE $scope LIMIT ?) bounded",(args:+(exactScanChunks.toLong+1))*)(_.getLong(1)).exists(_<=exactScanChunks)
+      checkedOne(c,false,s"SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks ch WHERE $scope LIMIT ?) bounded",(args:+(exactScanChunks.toLong+1))*)(_.getLong(1)).exists(_<=exactScanChunks)
   }
   private def validText(text: String): Unit = RetrievalChecks(!text.contains('\u0000'),"invalid","invalid retrieval query")
   private def wordProgram(text: String): LexicalProgram = {
@@ -502,7 +505,11 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     }
     val fetchArgs=if(!semantic && controlsIndexing) List(ns,ns) else List(ns)
     val g=guard(false)
-    val page=sql+s",result_entities AS MATERIALIZED(SELECT * FROM sessions),pending AS(${pending.sql}),gate AS(${g.sql}) SELECT gate.rule_ok,counted.total,pending.n AS pending,page.*,ch.* FROM gate,pending,(SELECT count(*) AS total FROM result_entities) counted LEFT JOIN LATERAL(SELECT * FROM result_entities ORDER BY score DESC,source_id LIMIT ? OFFSET ?) page ON true LEFT JOIN LATERAL($fetch) ch ON true ORDER BY page.score DESC,page.source_id"
+    val page=sql+s""",result_entities AS MATERIALIZED(SELECT * FROM sessions),pending AS(${pending.sql}),gate AS MATERIALIZED(${g.sql})
+      SELECT gate.rule_ok,answer.* FROM gate LEFT JOIN LATERAL(
+        SELECT counted.total,pending.n AS pending,page.*,ch.* FROM pending CROSS JOIN (SELECT count(*) AS total FROM result_entities) counted
+        LEFT JOIN LATERAL(SELECT * FROM result_entities ORDER BY score DESC,source_id LIMIT ? OFFSET ?) page ON true
+        LEFT JOIN LATERAL($fetch) ch ON true $gatedLimit) answer ON true ORDER BY answer.score DESC,answer.source_id"""
     RetrievalPlan(page,args++pending.args++g.args++List[Value](query.limit,query.offset)++fetchArgs)
   }
   /** A query's id prefixes (`RetrievalQuery.under`) are ignored: its statement is that of the query without them. */

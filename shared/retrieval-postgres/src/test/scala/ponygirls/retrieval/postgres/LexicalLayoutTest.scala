@@ -63,6 +63,31 @@ final class LexicalLayoutTest extends munit.FunSuite {
     assertEquals(intercept[RetrievalError](f.tx(c => controlled.outstanding(c,invalid))).code,"config")
   }
 
+  test("a page planned before a rule change does not execute its corpus ranking or pending count on the new snapshot") {
+    val f=new PgFixture(Some(profile)); f.store.put(source("one","alpha",Set("reader"))); f.store.publishAll()
+    val plans=f.tx(c => List(RetrievalMode.Lexical,RetrievalMode.Hybrid).map(m => f.index.plan(c,query(m).copy(text="-absent"),Some(vector))))
+    def loops(plan: RetrievalPlan): List[Int] = f.tx { c =>
+      val explain=Jdbc.one(c,"EXPLAIN (ANALYZE, FORMAT JSON) "+plan.sql,plan.args*)(_.getString(1)).get
+      def visits(node: io.circe.Json): List[Int] = {
+        val cursor=node.hcursor
+        // The entity count and page read the ranked set. The pending count also reads scoped sources as `s`.
+        val relevant=cursor.get[String]("CTE Name").contains("result_entities") ||
+          (cursor.get[String]("Relation Name").contains("pony_retrieval_sources") && cursor.get[String]("Alias").exists(_.matches("s(_[0-9]+)?")))
+        Option.when(relevant)(cursor.get[Int]("Actual Loops").toOption.get).toList ++ cursor.get[List[io.circe.Json]]("Plans").getOrElse(Nil).flatMap(visits)
+      }
+      visits(io.circe.parser.parse(explain).toOption.get.asArray.get.head.hcursor.downField("Plan").focus.get)
+    }
+    plans.foreach(p => assert(loops(p).exists(_>0)))
+    f.tx(c => Jdbc.exec(c,"UPDATE pony_retrieval_lex_rules SET ready=false WHERE namespace=?",Jdbc.key(f.index.namespace)))
+    plans.foreach { p => val actual=loops(p); assert(actual.nonEmpty && actual.forall(_==0),actual) }
+  }
+
+  test("the adaptive scan refuses an incompatible rule while choosing its window, before the ranked statement") {
+    val f=new PgFixture(Some(profile),1,0); f.store.put(source("one","alpha",Set("reader"))); f.store.publishAll()
+    f.tx(c => Jdbc.exec(c,"UPDATE pony_retrieval_lex_rules SET ready=false WHERE namespace=?",Jdbc.key(f.index.namespace)))
+    assertEquals(intercept[RetrievalError](f.tx(c => f.index.plan(c,query(RetrievalMode.Hybrid),Some(vector)))).code,"config")
+  }
+
   test("the statements and their parameter types do not depend on the words or phrase offsets") {
     val f=new PgFixture(Some(profile))
     f.tx { c =>
