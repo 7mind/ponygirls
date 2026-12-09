@@ -3798,41 +3798,50 @@ modules.
     and was not retried: the sessions that wait to be embedded again as they stand;
   - "found by words only": those of the *waiting* sessions of that section, which are all the others that are
     published under another space. The words are Chronicle's in the shared view (the owner's decision of
-    2026-12-09): the answers call the number `failed`, and the view's other dashboards show theirs as "failed". By
-    the first condition of *pending* that such a session does not meet, it is one of six kinds:
-    1. the job of its head under the deployment's profile failed, with whatever error, also after a retry;
-    2. that job is `Queued` or `Running`, and the head is ahead of what is published: the session got a newer
-       revision since it was published;
-    3. that job is `Queued` or `Running`, the session is published at its head, and its owner retried the job;
-    4. its owner targets another profile than the deployment's, or has no target. A start retargets only the owners
-       whose target is a registered profile of the deployment's annotation identity ("Who is retargeted" above): an
-       owner of another annotation identity, and one whose target is not a registered profile, keeps its target,
-       and no job of the deployment's profile embeds its sessions until that owner rebuilds. The count before a
-       change has the sessions of the owners of another annotation identity as `otherIdentityPublished`;
-    5. its owner targets the deployment's profile and its head has no job under it. A start gives a job only to a
-       head that has one under its owner's earlier target ("The jobs of their sessions" above). After an owner's
-       **Switch without backfill**, which moves the target and queues no job, a head has none there until its
-       session gets a revision: so after a switch and then a change of the model such a session has no job of its
-       head, until its owner rebuilds or it gets a revision. Nor has the head of the third row of that section's
-       table, whose job under the earlier target is `Complete` while the head is not published under the
-       deployment's annotation identity. The count before a change has both as `noJobPublished`;
-    6. the job of its head under the deployment's profile is `Complete`. The statement counts such a session here,
-       and no sequence of the server's writes was found that leaves one: a job becomes `Complete` only in the
-       transaction that publishes its generation, the one other write of a session's publication is a purge, and a
-       start that retargets and a rebuild write the head's row again.
+    2026-12-09): the answers call the number `failed`, and the view's other dashboards show theirs as "failed". A
+    session is counted here where one of the conditions of *pending* does not hold, and the owner's target is asked
+    first:
+    - *Its owner targets another profile than the deployment's, or has no target.* The session is counted here
+      whatever job its head has under the deployment's profile: a job there that failed or completed at an earlier
+      time says nothing of work now. A start retargets only the owners whose target is a registered profile of the
+      deployment's annotation identity on another embedding space ("Who is retargeted" above); an owner of another
+      annotation identity, and one whose target is not a registered profile, keeps its target. The deployment
+      embeds no session of an owner while that owner targets another profile: it runs the jobs of its own profile,
+      for the owners who target it. Two ways that end it, as examples: the owner's **Rebuild archive index**, which
+      makes the deployment's profile the owner's target and queues a job for every head; and, where the owner's
+      target is a profile of the deployment's embedding space, a **Switch without backfill**, after which a new
+      revision of a session is indexed under the new target. The count before a change has the sessions of the
+      owners of another annotation identity as `otherIdentityPublished`.
+    - *Its owner targets the deployment's profile: the usual cases.* The job of its head under that profile
+      failed, with whatever error, also after a retry; or that job is `Queued` or `Running`, and the head is ahead
+      of what is published (the session got a newer revision since it was published) or its owner retried the job.
+    - *Its owner targets the deployment's profile: others that the condition counts, these among them.* A head
+      that has no job under the deployment's profile: a start gives a job only to a head that has one under its
+      owner's earlier target ("The jobs of their sessions" above, whose third row gets none either), and a
+      **Switch without backfill** moves the target and queues no job. The count before a change has the sessions
+      that a start would leave so as `noJobPublished`. A rebuild, and a later revision of the session, give the
+      head a job. And a head whose job under the deployment's profile is `Complete` while what is published is of
+      another space: that job completed with a publication under the deployment's profile, and the session was
+      published under another space after it. No worker claims a `Complete` job, **Retry failed** takes failed jobs
+      alone, and such a head has no failed job for **Activity** to show. What queues that job again is `RetryJob`
+      of it, which takes a job in any state (the dashboard offers **Retry indexing** on a failed job only; the
+      command-line client's `jobs retry` sends it for the job that it is given), and the owner's rebuild; and a
+      later revision of the session has a job of its own.
 
-    While the figure is above 0 the page has one line under the figures: "Found by words only: conversations whose
-    indexing failed or was not started for this model, and conversations that changed or were retried and are being
-    indexed again. No search finds them by meaning until they are published; the refusal after a model change does
-    not wait for them. Activity lists the failed jobs." It names the kinds 1 ("indexing failed"), 4 and 5 ("was not
-    started for this model"), 2 and 3 ("changed or were retried and are being indexed again"), and not kind 6. No
-    reader is refused `embedding-change` for this class. A reader whose view holds a session of an owner whose
-    target is not a registered profile is refused `unavailable`, as before a change, and such a session, where it is
-    published under another space, is counted in this class (kind 4): so the line says that the change's refusal
-    does not wait for these sessions, and not that nobody is refused for them. What a search finds of a session of
-    this class is in that section's table: nothing by its meaning, and by its words what the lexical modes and the
-    archive's Hybrid mode find; the search's hybrid mode finds no such session, which the figure's words do not
-    say. An owner's failed jobs in **Activity** explain only a part of the class;
+    While the figure is above 0 the page has one line under the figures: "Found by words only: these conversations'
+    published pieces are not embedded with this model, and the refusal after a model change does not wait for them,
+    for example because their indexing failed, or because they changed or were retried and are queued or running
+    again. Search here does not find them by meaning until they are published with this model. For your own failed
+    jobs, see Activity." It says what holds of every session of the class and gives the usual cases as examples; it
+    lists no kinds as all of them. It names the model by the words of the first figure: during a hold both say "the
+    model the index was built with". No reader is refused `embedding-change` for this class. A reader whose view
+    holds a session of an owner whose target is not a registered profile is refused `unavailable`, as before a
+    change, and such a session, where it is published under another space, is counted in this class: so the line
+    says that the change's refusal does not wait for these sessions, and not that nobody is refused for them. What a
+    search finds of a session of this class is in that section's table: nothing by its meaning, and by its words
+    what the lexical modes and the archive's Hybrid mode find; the search's hybrid mode finds no such session, which
+    the figure's words do not say. An owner's failed jobs in **Activity** explain only a part of the class, and
+    **Activity** shows an owner its jobs only where the answering process executes that owner's target;
   - "of N pieces": the three together.
 
   A session that was never published is in no number, whatever its job does: new sessions and sessions whose
@@ -3862,15 +3871,16 @@ modules.
   their share, the pieces embedded a minute over the recorded minutes of the last hour, and the time left at that
   pace.
   - The share and the time left are of all N pieces, the pieces counted as "found by words only" among them. A job
-    embeds a session of that class only while the job of its head under the deployment's profile is `Queued` or
-    `Running`: a session with a newer revision than its publication, and one whose job its owner retried (kinds 2
-    and 3 of "What the index's numbers count" above), each once that job has published. The others wait for a
-    person: a session whose head's job failed, also one whose retried job failed again, which is of kind 1 as it
-    was before the retry ("The two job errors of a change" above says what a failed job needs); one whose head has
-    no job under the deployment's profile, which its owner's rebuild gives it; and one whose owner targets another
-    profile, until that owner rebuilds. A newer revision of a session of the first two of these queues the job of
-    its new head under the deployment's profile, and the session is then of kind 2. While a session waits for a
-    person, the share does not reach 100 % and the time left counts work that the change will not do.
+    embeds a session of that class only while its owner targets the deployment's profile and the job of its head
+    under that profile is `Queued` or `Running`: a session with a newer revision than its publication, and one
+    whose job its owner retried, each once that job has published. No job embeds the others as they stand, and
+    "What the index's numbers count" above says for each what changes that: a session whose head's job failed, also
+    one whose retried job failed again ("The two job errors of a change" above says what a failed job needs); one
+    whose head has no job under the deployment's profile, or a `Complete` one; and one whose owner targets another
+    profile. A newer revision of a session whose owner targets the deployment's profile queues the job of its new
+    head under that profile. While such a session stays as it is, its pieces are not among the embedded ones: the
+    percentage that the notice shows is rounded, and can read 100 % while pieces remain, and the time left counts
+    work that the change will not do.
   - The title, and the hold's sentence "A restart takes the reported model into use and embeds all N pieces again",
     say more than the server does: a change embeds again the sessions whose jobs succeed and leaves the others
     counted as "found by words only" (the owner's decision that the change's refusal waits for none of them). The
@@ -3890,11 +3900,9 @@ modules.
     can carry both, and the page then shows both until its next answer.
   - A process that still runs under the earlier manifest after another process's start adopted answers for itself. Its
     index line counts by its own embedding space, and its page says "Another process of this service took another
-    model into use" where the ledger's current adoption is not of its manifest. What the other process has embedded
-    again is published under another space than its own, by owners whose target is no longer its profile: it counts
-    those pieces as "found by words only" (kind 4 of "What the index's numbers count" above), and the pieces that
-    the other process has still to embed as "embedded with this model". The line under its figures is worded for a
-    process of the adopted manifest and does not describe them. Whether it also shows the hold's
+    model into use" where the ledger's current adoption is not of its manifest. It counts as embedded the pieces
+    that are still published under its own embedding space, and in its third figure those that the other process
+    has published under the adopted one, whose owners no longer target its profile. Whether it also shows the hold's
     alert, or a notice of a change, follows as for any process: from what its own embedding service reports, and from
     the sessions that are pending under its own profile. The state is outside the preconditions: every process is
     restarted at a change (precondition 7).

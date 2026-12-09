@@ -113,62 +113,70 @@ Haystack, Manure and Blabber show the answer's `index.failed` as "failed", red a
 is above 0 one muted line stands under the figures (the owner's decision of 2026-12-09; `APP_TEXT.chronicle`:
 `apart`, `apartStatus`, `apartHint`):
 
-> **Found by words only:** conversations whose indexing failed or was not started for this model, and conversations
-> that changed or were retried and are being indexed again. No search finds them by meaning until they are
-> published; the refusal after a model change does not wait for them. Activity lists the failed jobs.
+> **Found by words only:** these conversations' published pieces are not embedded with this model, and the refusal
+> after a model change does not wait for them, for example because their indexing failed, or because they changed or
+> were retried and are queued or running again. Search here does not find them by meaning until they are published
+> with this model. For your own failed jobs, see Activity.
 
-At 0 nothing is rendered for the line. The figure and its line were drawn in Manure artifact
-981e8706030f4165d8c4f95cc84f3a67. The line here is the drawn one with two clauses corrected for what the server
-counts, which the owner confirmed the same day: "or was not started for this model" was added for the kinds 4 and 5
-below, and "the refusal after a model change does not wait for them" stands for the drawn "nobody is refused
-because of them", which is not true of a session whose owner's target is no registered profile.
+At 0 nothing is rendered for the line. The line names the model, at its two places, by the words that the first
+figure has for it, which `indexPart` chooses once for both: "this model", and during a hold, where the page names two
+models, "the model the index was built with". The figure was drawn in Manure artifact
+981e8706030f4165d8c4f95cc84f3a67 with a line that listed the counted kinds and said that nobody is refused because
+of them. The line here lists no kinds as all of them: it says what holds of every conversation that the figure
+counts, and gives the usual cases as examples, because the count holds more than such a list (below).
 
 What the words say is read from Chronicle's server (`chronicle/server`, `IndexProfiles`: `archive` counts the
 classes, `Archive.index` gives them to the answer, `semantic` refuses). The index counts the sessions that are not
 purged, of an enabled owner whose indexing is on, and published under a registered profile. Of those that are
 published under another embedding space than the deployment's:
 
-- **"waiting"** (`index.pending`) is the server's class *pending*: the session is published at its head revision,
-  its owner targets the deployment's profile, and the job of its head under that profile is queued or running and
-  was not retried since a start or a rebuild last queued it. It waits to be embedded again as it stands. A reader's
-  semantic or hybrid search for a text (Chronicle's search in such a mode, and its archive search with a text
-  operand in such a mode; without a text operand an archive search asks for no meaning and is not refused) is
-  refused, with the change's refusal, while a session that the reader can read is of this class. That is the first
-  sentence under the notice of a model change.
-- **"found by words only"** (`index.failed`) is every other one, the server's class *waiting*. By the first
-  condition of pending that such a session does not meet, it is one of six kinds:
-  1. the job of its head under the deployment's profile failed;
-  2. that job is queued or running, and the head is ahead of what is published: the session got a newer revision;
-  3. that job is queued or running, the session is published at its head, and a retry took the job;
-  4. its owner's target is another profile than the deployment's, or none. A start retargets only the owners whose
-     target is a registered profile of the deployment's annotation identity (`EmbeddingSpaceChange.selection`): an
-     owner of another annotation identity, and one whose target is no registered profile, keeps its target, and no
-     job of the deployment's profile embeds its sessions until the owner rebuilds;
-  5. its owner targets the deployment's profile and its head has no job under it. A start queues a job only for a
-     head that has a job under its owner's earlier target (`EmbeddingSpaceChange.heads`; `rowHeads` leaves out a
-     head whose job there is Complete while the head is not published under the destination's annotation
-     identity), and a profile switch moves the target and writes no job (`OwnerProfileSwitch.apply`). So after a
-     switch and then a change of the model a session without a newer revision has none, until its owner rebuilds
-     or it gets a revision;
-  6. the job of its head under the deployment's profile is Complete. The statement counts such a session here, and
-     the line does not word it: no sequence of the server's writes was found that leaves one. A job becomes
-     Complete only in the transaction that publishes its generation (`PostgresArchive.switch`), the one other
-     write of a source's publication is a purge, and a start that retargets and a rebuild write the head's row
-     again.
+- **"waiting"** (`index.pending`) is the server's class *pending*, a session of which all of this holds: its owner
+  targets the deployment's profile; its head has a job under that profile, and that job is queued or running; what
+  is published is its head revision; and no retry took that job since a start or a rebuild last queued it. It waits
+  to be embedded again as it stands. A reader's semantic or hybrid search for a text (Chronicle's search in such a
+  mode, and its archive search with a text operand in such a mode; without a text operand an archive search asks for
+  no meaning and is not refused) is refused, with the change's refusal, while a session that the reader can read is
+  of this class. That is the first sentence under the notice of a model change.
+- **"found by words only"** (`index.failed`) is every other one, the server's class *waiting*: a session of which
+  one of those conditions does not hold. The owner's target is asked first.
+  - *An owner who targets another profile, or none.* A session of such an owner is counted here whatever job its
+    head has under the deployment's profile: a job there that failed or completed at an earlier time says nothing
+    of work now. A start retargets only the owners whose target is a registered profile of the deployment's
+    annotation identity on another embedding space (`EmbeddingSpaceChange.selection`); an owner of another
+    annotation identity, and one whose target is no registered profile, keeps its target. The deployment embeds no
+    session of an owner while that owner targets another profile: it runs the jobs of its own profile, for the
+    owners who target it. That ends, for example, with the owner's rebuild, or, where both profiles are of one
+    embedding space, with a profile switch, after which a new revision of the session is indexed under the new
+    target.
+  - *An owner who targets the deployment's profile: the usual cases.* The job of the head failed; or that job is
+    queued or running, and the head is ahead of what is published (the session got a newer revision) or a retry
+    took the job.
+  - *Others that the condition counts, these among them.* A head that has no job under the deployment's profile: a
+    start queues one only for a head that has a job under its owner's earlier target (`EmbeddingSpaceChange.heads`;
+    `rowHeads` leaves out a head whose job there is Complete while the head is not published under the
+    destination's annotation identity), and a profile switch moves the target and writes no job
+    (`OwnerProfileSwitch.apply`); a rebuild, and a later revision of the session, give the head a job. And a head
+    whose job under the deployment's profile is Complete while what is published is of another space: that job
+    completed with a publication under the deployment's profile (`PostgresArchive.switch` writes both in one
+    transaction), and the session was published under another space after it. That job is queued again by a
+    single retry of it, which takes a job in any state (`Jobs.retry`), and by a rebuild, and a later revision of
+    the session has a job of its own; Retry failed takes failed jobs alone, and such a head has no failed job to
+    show.
 
-  The line names 1 ("indexing failed"), 4 and 5 ("was not started for this model"), 2 and 3 ("changed or were
-  retried and are being indexed again"). No search finds a session of the class by its meaning, and the change's
-  refusal waits for none of them, since it is of pending sessions alone: that is the line's second sentence, and the
-  second sentence under the notice, "A piece counted as found by words only is not waited for: no search finds it
-  by its meaning, and word search finds it, until it is embedded again." The line does not say that nobody is
-  refused for them: a session whose owner's target is no registered profile is of kind 4 where it is published
-  under another space, and the server refuses its readers as it did before a change (`unavailable`). The figure's
-  words hold of Chronicle's search in its lexical mode and of its archive search in the Lexical and the Hybrid
-  mode: neither the line nor the sentence says that the search's hybrid mode finds no such session, by its words
-  either.
+  The line states what holds of every session of this class and gives the usual cases as examples: it does not
+  define the class, and it lists no kinds as all of them. What is published of such a session is of another
+  embedding space, so no search finds it by its meaning; and the change's refusal waits for none of them, since it
+  is of pending sessions alone. The second sentence under the notice says the same: "A piece counted as found by
+  words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded
+  again." The line does not say that nobody is refused for them: a session whose owner's target is no registered
+  profile is counted here where it is published under another space, and the server refuses its readers as it did
+  before a change (`unavailable`). Its last sentence points to Activity, which shows a signed-in user that user's
+  own jobs, where the answering process executes the user's target. The figure's words hold of Chronicle's search
+  in its lexical mode and of its archive search in the Lexical and the Hybrid mode: neither the line nor the
+  sentence says that the search's hybrid mode finds no such session, by its words either.
 
 `chronicle/docs/operations.md`, "The Models view", says for an operator which of these sessions a job embeds and
-which wait for a person, and what the figures of a process that still runs under an earlier manifest count.
+what the others need, and what a process that still runs under an earlier manifest counts.
 
 ## States
 
@@ -384,8 +392,8 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
     refusal waits: for those that wait to be embedded again as they stand, and for no other;
   - Chronicle's third figure on its three pages (8): "3 found by words only" with the amber dot for the mockups' "3
     failed" in red (3), the same words in the text alternative of the index's bar on the two pages that have that
-    bar (2), and the line under the figures, which the mockups' pages do not have (3). The figure and the line are
-    of a later drawing ("Chronicle's index: its words and what they count" above).
+    bar (2), and the line under the figures, which the mockups' pages do not have (3). The figure is of a later
+    drawing, and the line is worded as "Chronicle's index: its words and what they count" above says.
 - Not measured by the comparison, and different: the columns of an open "Data" are as wide as their content, where
   the mockups' one open table (Manure's Latency) has five equal columns. With equal columns the tables of other pages
   cut their headers and, with eight columns, their times.
