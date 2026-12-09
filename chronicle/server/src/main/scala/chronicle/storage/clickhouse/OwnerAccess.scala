@@ -54,8 +54,8 @@ private[clickhouse] object OwnerAccess {
     reader +: peers.grouped(ReadLimits.MaxKeys).flatMap(group => Reads.all(view, group.map(user => User.name -> User.key(user))).rows.flatten
       .map(UserRow.value).filter(_.enabled).map(_.id)).toVector
   }
-  def canRead(view: ReadView, reader: String, owner: String): Boolean = reader == owner || {
-    Users.get(view, owner).exists(_.enabled) && groups(view, reader, view.range(firstGroups(reader)))
+  def canRead(view: ReadView, reader: String, owner: String, first: Vector[Row]): Boolean = reader == owner || {
+    first.nonEmpty && Users.get(view, owner).exists(_.enabled) && groups(view, reader, first)
       .exists(group => view.get(Member.name, Member.key(group, owner)).nonEmpty)
   }
 

@@ -391,8 +391,9 @@ private[clickhouse] trait SearchPorts extends SearchIndex with StorageUnits {
       "revision" -> hit.fold(Json.Null)(of => Json.fromInt(of.revision)), "score" -> hit.fold(Json.Null)(of => Json.fromDoubleOrNull(of.score))))
     budget.admit(if (page.hits.isEmpty) reference(None) else page.hits.iterator.map(hit => reference(Some(hit))).foldLeft(0L)(Math.addExact))
     val sources = if (page.hits.isEmpty) Vector.empty else Reads.all(view, page.hits.map(hit => Src.name -> Src.key(hit.source))).rows.map(_.map(SrcRow.value))
+    val memberships = if (access.shared && page.hits.nonEmpty) view.range(OwnerAccess.firstGroups(access.reader)) else Vector.empty
     val viewed = page.hits.zip(sources).map { (hit, row) =>
-      val source = row.filter(stored => !stored.tombstone && (stored.owner == access.reader || (access.shared && OwnerAccess.canRead(view, access.reader, stored.owner))) && stored.published.exists(of => of.generation == hit.generation && of.revision == hit.revision))
+      val source = row.filter(stored => !stored.tombstone && OwnerAccess.canRead(view, access.reader, stored.owner, memberships) && stored.published.exists(of => of.generation == hit.generation && of.revision == hit.revision))
         .getOrElse(throw DomainError("projection", "search session projection missing"))
       budget.admit(Reads.viewCharge(source, allowed = true))
       Check(!hit.retired, "indexed-view-retired", "indexed content view was retired by an explicit rebuild")
