@@ -28,26 +28,29 @@
 #   uncommitted  N search rows nearer the query than every visible row, inserted by open transactions (a publication in
 #                flight), and
 #   dead         the same rows rolled back (dead until VACUUM, as retired rows),
-# and in each state five requests are made: semantic, hybrid and project-filtered searches through MCP, and Archive
-# search and the Archive's list through the browser protocol. What is asserted of their answers:
+# and in each state six requests are made: semantic, hybrid and project-filtered searches through MCP, and Archive
+# search, the Archive's list and the Archive's list under the project filter through the browser protocol. What is
+# asserted of their answers:
 #   semantic, Archive search, the list   the complete window or `unavailable`, never a short one: a total of at least
 #                nine tenths of the sessions of the exact nearest visible chunks (for semantic also 18 of the first
 #                20 of those sessions among its hits), or the failure `unavailable`;
 #   hybrid       it answers, or fails `unavailable`; its answer is compared with nothing;
-#   the project filter   exactly the sessions of its exact window; it may not fail.
+#   the project filter, and the list under it   exactly the sessions of the filter's exact window; neither may fail.
 # Archive search (the web's Search) is answered by clauses through the retrieval of pieces, as the searches through MCP
-# are; the list is the request that reaches the Archive's own operand statements. The script sends no statement of a
-# vector leg: that the planted entries crowd the product's leg it reads from the server log of its cluster, which has
-# every statement of the service's role (the script is its server's only client, one request at a time). For each
-# request the statements of a vector leg that the service sent, up to the end of the request's transaction in the log,
-# must be what SemanticLeg gives: before the entries each leg once through the index, no count, no second execution;
-# with them the leg through the index, the count of its visible set and the leg again under the second pass's two scan
-# settings (hnsw.max_scan_tuples, hnsw.scan_mem_multiplier; the pass's deadline is not read), whether the request is
-# then answered or fails `unavailable`; under the project filter, in every state, the count and then the leg exactly,
-# with no pass through the index. A statement that reads what a leg reads and that the script cannot name fails the
+# are; the list is the request that reaches the Archive's own operand statements, and the list under the project filter
+# the one that reaches their exact leg. The script sends no statement of a vector leg: that the planted entries crowd
+# the product's leg it reads from the server log of its cluster, which has every statement of the service's role (the
+# script is its server's only client, one request at a time). For each request the statements of a vector leg that the
+# service sent, up to the end of the request's transaction in the log, must be what SemanticLeg gives: before the
+# entries each leg once through the index, no count, no second execution; with them the leg through the index, the
+# count of its visible set and the leg again under the second pass's two scan settings (hnsw.max_scan_tuples,
+# hnsw.scan_mem_multiplier; the pass's deadline is not read), whether the request is then answered or fails
+# `unavailable`; under the project filter, in every state, through MCP the count and then the leg exactly, with no pass
+# through the index, and of the list, whose operand is walked before it is counted, the leg through the index, the
+# count and then the leg exactly. A statement that reads what a leg reads and that the script cannot name fails the
 # request's assertion, as a missing one does and a transaction without its end in the log, so a fixture that does not
-# crowd the leg fails it: with N = 20,000 (form piece, 64MB, 2026-12-08) every first pass came back full and the
-# eight assertions of the two crowded states failed. The budget and the assertions are the same in the four runs.
+# crowd the leg fails it: with N = 20,000 (form piece, 64MB, 2026-12-08) every first pass came back full and the eight
+# assertions of the two crowded states failed. The budget and the assertions are the same in the four runs.
 # An assertion prints `ok - <form>, work_mem <memory>, …` or `not ok - …`; a run that ends normally prints a line of
 # JSON, its summary, at its end, and one that an error ends (a server log that cannot be read) prints none; the script
 # fails if a run fails, and a run that fails does not keep the others from running.
