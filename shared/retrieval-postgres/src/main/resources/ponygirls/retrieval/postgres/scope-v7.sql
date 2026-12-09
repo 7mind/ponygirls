@@ -24,7 +24,7 @@ CREATE INDEX pony_retrieval_memberships_group ON pony_retrieval_memberships(name
 
 -- Dependency order: a zero right reference loads the atom named by left; a signed reference
 -- to an earlier instruction denotes its value or its negation.
-CREATE FUNCTION pony_retrieval_scope_holds(atoms boolean[], lhs int[], rhs int[], is_and int[], roots int[])
+CREATE OR REPLACE FUNCTION pony_retrieval_scope_holds(atoms boolean[], lhs int[], rhs int[], is_and int[], roots int[])
 RETURNS boolean LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
 DECLARE regs boolean[] := '{}'; i int; l int; r int; a boolean; b boolean;
 BEGIN
@@ -45,7 +45,7 @@ END $$;
 
 -- PostgreSQL 18's builtin pg_unicode_fast uses Unicode 16 full case mapping. NUL is not a
 -- PostgreSQL text character, and interrupts final-sigma context; fold each NUL-free run.
-CREATE FUNCTION pony_retrieval_attribute_fold(raw bytea)
+CREATE OR REPLACE FUNCTION pony_retrieval_attribute_fold(raw bytea)
 RETURNS bytea LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
   SELECT CASE WHEN position('\x00'::bytea IN raw)=0
     THEN convert_to(lower(convert_from(raw,'UTF8') COLLATE pg_catalog.pg_unicode_fast),'UTF8')
@@ -57,7 +57,7 @@ RETURNS bytea LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
 $$;
 
 -- Raw UTF-8 bytes plus the additional bytes of JSON escaping, on the selected rows only.
-CREATE FUNCTION pony_retrieval_attribute_json_bytes(raw bytea)
+CREATE OR REPLACE FUNCTION pony_retrieval_attribute_json_bytes(raw bytea)
 RETURNS bigint LANGUAGE sql IMMUTABLE STRICT PARALLEL SAFE AS $$
   -- 'escape' doubles backslashes and makes NUL/high bytes three-digit octal escapes.
   -- Remove those slash pairs before looking for NUL escapes, so a literal \000 is not counted.
