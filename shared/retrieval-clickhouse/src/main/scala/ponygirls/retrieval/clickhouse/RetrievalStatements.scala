@@ -212,7 +212,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val selected = if (plan.isDefined) Fields else "source, ordinal, chunk_id, body, provenance, segments, '' AS rule, emptyArrayString() AS terms, emptyArrayUInt64() AS posting_data"
     val chunks = s"SELECT $selected, has(nearest, (source, ordinal)) AS nearby FROM ${Names.Chunks.name} " +
       s"WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND (nearby OR $holds)"
-    val read = s"SELECT $Fields, transform(source, scoped.1, scoped.4, '') AS named, d, nearby FROM ($chunks) INNER JOIN ($distances) USING (source, ordinal)"
+    val read = s"SELECT $Fields, transform(source, scoped.1, scoped.4, '') AS named, d, nearby FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
     val params = common ++ scoped(scope) ++ parameters ++ List("profile" -> Parameter.Text(profile.get),
       "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong))
     candidates(steps, read, "toUInt64(scoped.5)", sourceTables ++ publicationTables, params, plan,
