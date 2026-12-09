@@ -3,7 +3,7 @@ package ponygirls.retrieval.clickhouse
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
-import java.util.{Base64, Locale}
+import java.util.Base64
 import ponygirls.clickhouse.{Columns, Row, StageNames, StagedColumn, StagedTable, StagedValue}
 import ponygirls.retrieval.lexical.*
 import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, RetrievalChecks}
@@ -51,34 +51,6 @@ private[clickhouse] object Names {
   def digest(text: String): String = Base64.getUrlEncoder.withoutPadding.encodeToString(MessageDigest.getInstance("SHA-256").digest(text.getBytes(UTF_8)))
   /** What travels in an array parameter of a statement: nothing that the text form of an array would have to escape. */
   val Plain = "[A-Za-z0-9_-]+"
-}
-
-/** The words of a text, under the rule `words-v1`, the lexical rule of this store (the port leaves how words are told
-  * apart and compared to the store, owner decision Q254).
-  *
-  * A word is a longest run of letters and digits (Unicode categories L and N) of the text after it was folded by
-  * `toLowerCase(Locale.ROOT)`; everything else separates words and is no part of one, NUL and a lone surrogate
-  * included. Nothing is stemmed, no word is left out as a stop word, and a query has no syntax: quotes, `or` and `-`
-  * are separators or words like any other. A chunk matches a text when each word of the text is one of its words; its
-  * score is the number of its words that are words of the text. A text without a word matches no chunk.
-  *
-  * The server takes no part in the rule: a chunk's words are stored beside its text, joined by single spaces, and the
-  * server's text index over them splits at those spaces only (its tokenizer splits at ASCII characters that are no
-  * letter or digit, and a word here holds none; its preprocessor lowers ASCII letters, of which a folded word holds
-  * no capital).
-  *
-  * A text has as many words as its length allows (`RetrievalUnit.MaxQueryLength`: several hundred). The server's
-  * function that asks the text index, `hasAllTokens`, is documented to take at most 64 words in one call, so the
-  * statements ask it for a longer text in several calls of at most 64 words each, joined by AND
-  * (`RetrievalStatements.WordsPerCall`): every word still has to be held. The score and the scan of parked chunks do
-  * not go through that function and have no such bound.
-  */
-private[clickhouse] object Words {
-  val Rule = "words-v1"
-  private val Separator = "[^\\p{L}\\p{N}]+"
-  def of(text: String): Vector[String] = text.toLowerCase(Locale.ROOT).split(Separator).toVector.filter(_.nonEmpty)
-  /** The words of a chunk as its row keeps them. */
-  def column(text: String): String = of(text).mkString(" ")
 }
 
 /** An expiry or a query's time as text that orders as the number does, byte by byte: a sign, 38 digits before the

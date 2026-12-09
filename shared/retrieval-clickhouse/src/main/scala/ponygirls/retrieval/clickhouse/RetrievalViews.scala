@@ -8,6 +8,7 @@ import java.time.temporal.ChronoUnit
 import java.util.UUID
 import ponygirls.clickhouse.{KeyRange, ReadView, StagedRow, StagedTable, StagedValue, WriteView}
 import ponygirls.retrieval.*
+import ponygirls.retrieval.lexical.{LexicalRule, Predicate}
 import scala.concurrent.duration.FiniteDuration
 
 /** Single-precision vectors, as the index keeps them. */
@@ -353,35 +354,32 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
     val scope = scopeOf(query)
     // As the in-memory index: NUL is no part of a text a query holds, and is met after the checks of the mode.
-    def words: Vector[String] = {
-      RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
-      Words.of(query.text).distinct
-    }
-    def chunk(found: Found): InputChunk = ChunkRows.chunk(found.chunkId, found.text, found.provenance, Vector(found.text))
+    def checkText(): Unit = RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
     if (!semantic) {
-      val needles = words
+      checkText()
+      val plan = LexicalRule.compileWeb(query.text)
       // A text without a word matches no chunk; an empty text matches every chunk, with score 0.
-      if (query.text.nonEmpty && needles.isEmpty) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
+      if (plan.predicate == Predicate.NoChunks) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
       else {
         // The sources' rows are read under the query's id prefixes where it gives some that fit the statement.
-        val (statement, decode) = statements.lexical(scope, Option.when(query.text.nonEmpty)(needles), query.offset, query.limit, statements.beginnings(query.under, kinds = 1))
+        val (statement, decode) = statements.lexical(scope, plan, query.offset, query.limit, statements.beginnings(query.under, kinds = 1))
         val page = statements.answer(view.select(statement)(decode))
-        RetrievalPage(page.hits.toList.map { found =>
+        RetrievalPage(page.hits.map { (found, score) =>
           val head = Bodies.parse(Names.Source, found.named)
-          RetrievalHit(Names.text(found.source), Bodies.string(head, "version"), Bodies.string(head, "generation"), None, None, chunk(found), found.score)
+          RetrievalHit(Names.text(found.source), Bodies.string(head, "version"), Bodies.string(head, "generation"), None, None, found.chunk, score)
         }, page.total, CountScope.ExactMatches, None, 0L)
       }
     } else {
       val configured = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
       val wanted = Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), configured.space.dimensions)
-      val needles = words
+      checkText()
       val hybrid = query.mode == RetrievalMode.Hybrid
       // The sources' rows and the publications, two kinds, are read under the query's id prefixes.
-      val (statement, decode) = statements.ranked(scope, wanted.toList, hybrid, if (hybrid) needles else Vector.empty, query.offset, query.limit, statements.beginnings(query.under, kinds = 2))
+      val (statement, decode) = statements.ranked(scope, wanted.toList, Option.when(hybrid)(LexicalRule.compileWeb(query.text)), query.offset, query.limit, statements.beginnings(query.under, kinds = 2))
       val page = statements.answer(view.select(statement)(decode))
-      RetrievalPage(page.hits.toList.map { found =>
+      RetrievalPage(page.hits.map { (found, score) =>
         val named = PublicationRow.named(found.named)
-        RetrievalHit(Names.text(found.source), named.version, named.id, Some(configured.id), Some(named.space), chunk(found), found.score)
+        RetrievalHit(Names.text(found.source), named.version, named.id, Some(configured.id), Some(named.space), found.chunk, score)
       }, page.total, CountScope.CandidateWindow, Some(index.rankingLimit(query.mode)), page.pending)
     }
   }
