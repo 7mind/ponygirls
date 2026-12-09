@@ -344,7 +344,8 @@ where PostgreSQL and ClickHouse fail with an `IllegalStateException`.
    index entries).
 2. `MongoRetrieval.prepare(store)`: the collections, the indexes and the layout's number. It is blocking and
    repeatable; of two processes that lay one database out for the first time at once, one can fail
-   `conflict-with-writer` and finds the number when it calls again.
+   `conflict-with-writer` and finds the number when it calls again. To commit the marker with service writes,
+   call `MongoRetrieval.prepareCollections(store)` outside the unit and `MongoRetrieval.initialize(unit)` within it.
 3. The ledger: `current` in a unit that only reads, `adopt` in a unit that writes, before the index is made with the
    profile of the adopted manifest.
 4. `new MongoRetrieval(namespace, profile, candidatesPerLeg, preferences, RetrievalLimits.production)`; the service's

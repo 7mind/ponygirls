@@ -31,15 +31,21 @@ object MongoAccounts {
   /** Creates the collections and indexes outside a transaction, then checks or records the layout in a unit. */
   def initialize(store: MongoStore): Unit = {
     store.direct.prepare()
-    LayoutIndexes.toVector.sortBy(_._1).foreach((collection, indexes) => store.direct.ensure(collection, indexes))
+    prepareCollections(store)
     store.write(initializeLayout)
   }
 
-  private[mongodb] def initializeLayout(view: WriteUnit): Unit = view.in(Layout).get(Version) match {
-    case None => new UnitRows(view, Some(view)).insert(Layout, Doc("_id" -> Doc.text(Version), Version -> Doc.int(LayoutVersion)))
-    case Some(document) if Stored(Layout, document).int(Version) == LayoutVersion => ()
-    case Some(_) => throw AccountFailure("config")
-  }
+  /** Ensures the account collections and indexes without writing the layout marker. The runtime has been prepared. */
+  def prepareCollections(store: MongoStore): Unit =
+    LayoutIndexes.toVector.sortBy(_._1).foreach((collection, indexes) => store.direct.ensure(collection, indexes))
+
+  /** Checks or records the layout in the caller's transaction, after collection preparation. */
+  def initializeLayout(view: WriteUnit): Unit =
+    view.in(Layout).get(Version) match {
+      case None => new UnitRows(view, Some(view)).insert(Layout, Doc("_id" -> Doc.text(Version), Version -> Doc.int(LayoutVersion)))
+      case Some(document) if Stored(Layout, document).int(Version) == LayoutVersion => ()
+      case Some(_) => throw AccountFailure("config")
+    }
 
   private[mongodb] def store(rows: UnitRows, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules, effects: AccountEffects): RepositoryAccountStore =
     new RepositoryAccountStore(new AccountRows(rows), new ImperativeRows(rows), (service, policy) => new PreferenceRows(rows, service, policy),

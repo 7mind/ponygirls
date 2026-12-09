@@ -384,7 +384,7 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
     }
   }
 
-  test("the commands refuse while another client of the store is connected and leave the store and the root as they were") {
+  if leg.offers(LegOffer.ClientSample) then test("the commands refuse while another client of the store is connected and leave the store and the root as they were") {
     run { (deployment,config,token) =>
       val authority=provider(originalVolume,originalPod)
       for
@@ -397,6 +397,27 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
         }
         after <- deployment.store.observe
         _ <- IO {assertEquals(after,before);assert(!Files.exists(config.dataDir.resolve(RootMarker.Name.toString)))}
+      yield ()
+    }
+  }
+
+  if leg.offers(LegOffer.Start) && !leg.offers(LegOffer.ClientSample) then test("a pending receipt fences an already-started writer and leaves the artifact readable") {
+    run { (deployment,config,token) =>
+      val authority=provider(originalVolume,originalPod)
+      for
+        id <- initialize(deployment,config,token)
+        plan <- prepare(deployment,config,authority,"owned writer-fence fixture")
+        _ <- deployment.start(config).use { service =>
+          for
+            _ <- deployment.store.migration(config).use(_.exclusive(_.begin(plan)))
+            refused <- service.metadata.transaction(_.delete(id)).attempt
+            artifact <- service.metadata.read(_.artifact(id))
+            _ <- IO {
+              assertEquals(refused.left.toOption.map(_.getMessage),Some("root-binding-changed"))
+              assertEquals(artifact.map(_.state),Some(UploadState.Ready))
+            }
+          yield ()
+        }
       yield ()
     }
   }
