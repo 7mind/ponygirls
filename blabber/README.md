@@ -1071,6 +1071,10 @@ are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `C
 
 So `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
 message="database-wait-timeout"` is this store's `… code=jdbc-08001 error=JdbcFailure message="database-wait-timeout"`.
+
+An earlier index layout or a missing or incompatible lexical rule binding in a nonempty index is refused;
+`migrate` does not convert it. Rebuild the index from authoritative projections.
+
 No line carries the URL, a name, a password or a text of the server. Account rows and an index of another layout are
 refused by the shared adapters with failures of their own (`AccountFailure`, `RetrievalError`), which this start
 names on the ClickHouse branch alone, as Haystack's start names them `code=config`; before, they ended
@@ -1398,12 +1402,11 @@ so a page of messages is 256 rows; an index without a profile and account-contro
 The counts and times of this section were measured before the engine checked the floor of collection in every read
 and recorded a stage floor, and were not measured again. On this engine a start's statement over the messages'
 columns, which its first unit sends, is followed by the engine's statement that reads the recorded floor: one
-statement more a start (9 278 where the table below says 9 277), and a poll of the worker that finds nothing due is
-three statements where it was two (`ClickHouseSearchSuite` holds both lists). A source that is put gains that
-statement after the index's statement over the owners' preferences, and a unit that records the stage of a
-source's chunks, whose age passes, reads the engine's own row, as a post does ("An attach" above): a source
-that the figures
-below count at five statements is six, with one more for its unit
+statement more a start (9 278 where the table below says 9 277, before the rule binding checks). A worker poll
+that finds nothing due now sends four: the opening read, the rule binding, the queue query and the floor check.
+A source that is put gains the floor check after the index's statement over the owners' preferences, and a unit
+that records a stage reads the engine's stage floor, as a post does ("An attach" above). A source the figures
+below count at five statements costs seven with the floor check and the rule binding, with one more for its unit
 (`shared/clickhouse-runtime/README.md`, "Collection").
 
 *The projection at a start.* `SearchService.reproject` gives the store a batch's projections in one call
@@ -1415,8 +1418,9 @@ below count at five statements is six, with one more for its unit
 | that projects every message (the first after a migration; another `maxChunkBytes` or embedding space) | 3 872 s, 38.7 ms a message (load 52 before, 50 after) | 2 266, of which 1 240 commit a block; 100 000 staged `INSERT`s, one a message | 0.6 s at the median (most rooms are small), 6.8 s for nine in ten, 21.7 s at the most (256 messages) |
 | that changes nothing | 149 s (load 50 before, 51 after) | 2 266; 9 277 statements, no block, no staged `INSERT` | 68 ms at the median, 96 for nine in ten, 198 at the most |
 
-- **A batch that changes nothing is five statements and no block**: the unit's opening read, the room with its
-  participants, one range of the batch's 256 messages, and the index's two ranges. Where the limits make a page of
+- **A batch that changes nothing is six statements and no block**: the unit's opening read, the room with its
+  participants, one range of the batch's 256 messages, the rule binding and the index's two ranges. The
+  older counts above predate the rule binding check. Where the limits make a page of
   messages smaller than a batch, the batch is read in several ranges (32 at the largest limits, where a page is 8).
 - **A start costs two units a room, whatever the room holds**: the unit of a room's last batch is followed by one
   that finds no more (three statements). Of the 149 s about 135 are the 1 024 rooms' two units each; the same
@@ -1460,15 +1464,15 @@ queries with the prefixes and the same thirty without them (a test store takes t
 
 *Retention's part.* A call of `expire` deletes at most a part of the room's due messages, each with its request row
 and its `blabber.due` row, purges their sources in one call of the index (`purgeAll`), and then deletes participants
-that left where the part has room. **What a part costs follows what its sources hold.** It is nine statements
+that left where the part has room. **What a part costs follows what its sources hold.** It is ten statements
 where they hold no more rows of a kind than one range of the index reads, a thousand: the unit's opening read, the
-room with its participants, a range of `blabber.due`, the index's four ranges (the sources, their jobs, their
-publications, the rows of accepted vectors), the block and its read-back. With a profile a source keeps a row of
+room with its participants, a range of `blabber.due`, the rule binding, the index's four ranges (the sources,
+their jobs, their publications, the rows of accepted vectors), the block and its read-back. With a profile a source keeps a row of
 accepted vectors for each batch of `retrieval.batchSize` chunks the worker accepted; the part's unit reads those
 rows a thousand a range and deletes each: one statement more for each further thousand, and a row version each in
 the unit's block. A part's size is `StoreShape.expiryPart`, 256 messages in production, chosen by this measurement of
 a part's unit over messages of twenty words (one chunk and one row of accepted vectors each) in rooms of 64, 256 and
-1 024 messages (load 43 to 47; medians of 8, 4 and 4 parts, with the least and the most):
+1 024 messages, before the rule binding check (load 43 to 47; medians of 8, 4 and 4 parts, with the least and the most):
 
 | A part of | Where each message has a job, an accepted vector and a publication (an index with a profile; embedded by the worker through a scripted endpoint) | An index without a profile |
 |---|---|---|

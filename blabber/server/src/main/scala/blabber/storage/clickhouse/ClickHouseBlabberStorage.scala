@@ -9,7 +9,7 @@ import java.time.Clock
 import ponygirls.auth.{DeclaredInstallation, IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.{ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
 import ponygirls.clickhouse.{ClickHouseEngine, KeyRange, ReadView, Row, WriteView}
-import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalError, RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval, PreferenceRows}
 
 /** Blabber's storage in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the chat
@@ -96,12 +96,20 @@ final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickH
   def migrate(record: ManifestLedger => Unit): IO[Unit] = engine.createTables(retrieval.tables) *> engine.write { view =>
     val known = layout.settle(view)
     ClickHouseAccounts.initialize(view)
-    val beyond = retrieval.migrate(view, None)
+    val beyond = try retrieval.migrate(view, None) catch {
+      case RetrievalError("config", _, _) => throw ClickHouseBlabberStorage.indexLayoutRefusal
+    }
     record(ClickHouseBlabberStorage.ledger.on(view))
     (known, beyond)
-  }.flatMap { (known, beyond) => IO(layout.learned(known)) *> (if (beyond.isEmpty) IO.unit else retrieval.migrate(engine)) }
+  }.flatMap { (known, beyond) =>
+    IO(layout.learned(known)) *> (if (beyond.isEmpty) IO.unit else retrieval.migrate(engine).adaptError {
+      case RetrievalError("config", _, _) => ClickHouseBlabberStorage.indexLayoutRefusal
+    })
+  }
 }
 object ClickHouseBlabberStorage {
+  /** Keep the startup layout refusal uniform for both the queue layout and the lexical binding. */
+  private def indexLayoutRefusal: RetrievalError = RetrievalError("config", ClickHouseRetrieval.OtherLayout)
   /** The storage as a server opens it: with the index of [[index]] and the shape of a serving process. */
   def apply(engine: ClickHouseEngine, policy: ProjectionPolicy, space: Option[EmbeddingSpace], indexing: IndexingPolicy, standing: Standing,
     shape: StoreShape, admissions: StoreAdmissions, hook: StepHook): ClickHouseBlabberStorage =

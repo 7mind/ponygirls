@@ -40,6 +40,8 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     * are in the store; this binary writes `2` under each. */
   private val AccountLayout = "account.layout" -> "version"
   private val IndexLayout = "retrieval.layout" -> "YmxhYmJlcg"
+  private val LexicalRuleRow = "retrieval.lex-rule" -> IndexLayout._2
+  private val EarlierIndexLayout = "2"
   /** What a start says of a store whose account rows, and whose index, are of another layout. */
   private val AccountsOfAnotherLayout = "blabber failure stage=migrate code=config error=ConfigFault message=\"the account rows are of another layout\""
   private val IndexOfAnotherLayout = "blabber failure stage=migrate code=config error=ConfigFault message=\"the index is of another layout\""
@@ -381,22 +383,26 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       }
       assertEquals((held(later, Layout), committed(later)), (Vector(complete), 1L))
     } finally later.close()
-    // The account rows and the index have a layout row each. What this binary lays out, on a database of its own:
+    // What this binary lays out: one account layout, and the index layout and its lexical rule binding.
     val laid = new TestDatabase(OwnedServer.required)
     try {
       assertEquals(MainChild.run(dir, ExitBound, "migrate", configuration(Files.createDirectory(dir.resolve("laid")), section(laid), freePort())), (0, Nil, ""))
-      assertEquals((held(laid, AccountLayout._1), held(laid, IndexLayout._1)), (Vector(AccountLayout._2 -> "2"), Vector(IndexLayout._2 -> "2")))
+      assertEquals((held(laid, AccountLayout._1), held(laid, IndexLayout._1), held(laid, LexicalRuleRow._1)),
+        (Vector(AccountLayout._2 -> "2"), Vector(IndexLayout._2 -> "3"), Vector(LexicalRuleRow._2 -> ponygirls.retrieval.lexical.LexicalRule.id.specSha256)))
     } finally laid.close()
-    // And a store that holds one of them under another number, written as the chat row above is.
-    Vector((AccountLayout, "accounts", AccountsOfAnotherLayout), (IndexLayout, "index", IndexOfAnotherLayout)).foreach { case ((kind, key), name, line) =>
+    // A foreign account layout, the previous index layout, or an earlier index whose only rows are jobs.
+    val earlierJob = "retrieval.job" -> (IndexLayout._2 + "/aXRlbQ")
+    Vector((AccountLayout, "3", "accounts", AccountsOfAnotherLayout),
+      (IndexLayout, EarlierIndexLayout, "index", IndexOfAnotherLayout),
+      (earlierJob, "{}", "unmarked-index", IndexOfAnotherLayout)).foreach { case ((kind, key), body, name, line) =>
       val store = new TestDatabase(OwnedServer.required)
       try {
         val path = configuration(Files.createDirectory(dir.resolve(name)), section(store), freePort())
         ClickHouseEngine.resource(EngineConfig.production(store.endpoint)).use { engine =>
-          engine.createTables(Nil) *> engine.write(_.put(Row(kind, key, "3", Columns.empty)))
+          engine.createTables(Nil) *> engine.write(_.put(Row(kind, key, body, Columns.empty)))
         }.unsafeRunSync()
         Vector("migrate", "serve").foreach(command => assertEquals(MainChild.run(dir, ExitBound, command, path), (1, List(line), ""), s"$name $command"))
-        assertEquals((held(store, kind), committed(store)), (Vector(key -> "3"), 1L), name)
+        assertEquals((held(store, kind), committed(store)), (Vector(key -> body), 1L), name)
       } finally store.close()
     }
   }
