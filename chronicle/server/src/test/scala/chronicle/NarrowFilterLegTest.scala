@@ -703,6 +703,25 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(shown.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(place => (place.kind,place.span.messageId))).toMap,rare.map(_ -> List((ArchiveMatchKind.Semantic,"m0"),(ArchiveMatchKind.Semantic,"m1"))).toMap)
       }
     },
+    "unit MF (the medium filter), C1: through the port a term's leg that is still short after its second pass is counted once more and then ranked exactly, where the request was refused: the first pass, the count, the page once more under the second pass's two settings, the count once more and the page with the leg exact, a search each pass as its three statements; the answer is the one of the same request whose first count already sends the exact leg; for the list and for a search in a column's order" -> { (s,f) =>
+      val rare=Set(f.rare,f.sharedRare,f.plain)
+      // Both passes end after one batch of the scan, which holds rows of sessions that are not admitted alone, and the
+      // exact bound is one below the project's pieces; `within` has an exact bound of the project's pieces.
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=rarePieces-1)
+      val within=SemanticLegBudget.production.copy(firstScanTuples=1,exactScanChunks=rarePieces)
+      for(search <- List(false,true)) {
+        val route=if(search) "a search in a column's order" else "the list"
+        val request=Request("a","mode:semantic project:rare needle",east,search)
+        val expected=door(s,within)(d => request.send(d.index))
+        assertEquals((expected.rows.map(_.head.id).toSet,expected.total),(rare,3L),route)
+        door(s,starved) { d =>
+          val (answer,sent)=d.executed(Try(request.send(d.index)).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other })
+          val counts=sentBy(sent)._1.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get))
+          val passes=if(search) List("drop","kept index","rows","count","set","set","drop","kept index","rows","count","drop","kept exact","rows") else List("index","count","set","set","index","count","exact")
+          assertEquals((answer,sequence(sent),counts),(Right(expected),List.fill(5)("set")++passes,List.fill(2)(rarePieces.toLong)),route)
+        }
+      }
+    },
     "NF.R13 (the specification's case c14, lines 4 and 5): a count, and an exact pass, that is cancelled fails the read once: the statement is executed once, nothing of the read is prepared or executed after it, and the list fails with the store's failure of a deadline, SQLSTATE 57014, a search with its own deadline" -> { (s,f) =>
       val isCount=(sql: String) => sql.startsWith(corpus) && sql.contains(counted)
       val isExact=(sql: String) => sql.stripPrefix(kept).startsWith(corpus) && sql.contains(leg(0)) && !throughIndex(sql)

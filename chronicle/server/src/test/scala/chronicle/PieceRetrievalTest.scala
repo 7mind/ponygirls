@@ -32,6 +32,9 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def at(theta: Double,turn: Double): List[Double] = List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
   private val none=SearchFilter(None,None,None,None,Nil)
   private def project(name: String): SearchFilter = none.copy(project=Some(name))
+  /** The branch of every session of the fixtures (Fixtures.snapshot): a filter that admits every session the reader
+    * is admitted to. */
+  private val ofBranch=none.copy(gitBranch=Some("main"))
   private val window=SearchPolicy.candidatesPerLeg
   private val roomy="64MB"
   private val tight="4MB"
@@ -64,6 +67,29 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def scored(s: PostgresStore,statement: SearchStatement,memory: String=roomy): List[Near] =
     read(s,statement,"SELECT id,session_id,distance FROM scored ORDER BY vr",memory)(r => Near(uuid(r,1),uuid(r,2),r.getDouble(3)))
   private def counted(s: PostgresStore,statement: SearchStatement): Long = s.db.transaction(c => Sql.one(c,statement.sql,statement.args*)(_.getLong(1)).get)
+  /** The reads of a case, on a pool of the store's database that keeps the text of every statement sent on it. */
+  private final class Reads(s: PostgresStore) extends AutoCloseable {
+    private val recorded=new RecordedStatements(Some(s"-c work_mem=$roomy"))
+    private val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),recorded)
+    private val form=stored(s)
+    /** The rows of the vector leg among the candidates, nearest first: the final select of a read of this class. */
+    private def leg(plan: SearchStatement): SearchStatement = SearchStatement(plan.sql+" SELECT c.id,c.session_id,c.distance FROM scored c WHERE c.id IN (SELECT a.id FROM ann a) ORDER BY c.vr",plan.args,plan.ann)
+    /** What a read of `text` under `built` sends of statements that read search rows, each by its kind (the count,
+      * or the way of its leg), and its answer: the rows of its vector leg, nearest first, or its refusal. */
+    def sent(budget: SemanticLegBudget,built: Admission,text: PieceText): (List[String],Either[(String,String),List[Near]]) = {
+      val module=retrieval(s,budget=budget)
+      val ways=VectorWay.values.toList.filter(way => way!=VectorWay.Scope || built.scope.isDefined)
+      val kinds=Map(module.count(built,form).sql -> "count")++ways.map(way => leg(module.candidates(built,text,form,way)).sql -> way.toString)
+      recorded.taken()
+      val answer=Try(IndexedRead.transaction(db) { c =>
+        SemanticLeg.configure(c,budget)
+        module.run(c,built,text,form)(leg)(r => Near(uuid(r,1),uuid(r,2),r.getDouble(3)))(_.size.toLong)
+      }).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other }
+      (recorded.taken().filter(_.contains("ch_search_chunks")).map(statement => kinds.getOrElse(statement,fail(s"a statement of no way:\n$statement"))),answer)
+    }
+    def close(): Unit = db.close()
+  }
+  private def reading[A](s: PostgresStore)(run: Reads => A): A = { val opened=new Reads(s); try run(opened) finally opened.close() }
 
   // ---- The oracle ----
 
@@ -737,6 +763,41 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         }
       } finally db.close()
     },
+    "unit MF (the medium filter), A1, the bound: under a filter that leaves more than 20,000 pieces and at most the product's exact bound, here the 28,800 pieces of the reader's 96 sessions by their branch, a read sends the count and then the statement of way Sessions, and no walk of a vector index, by meaning and in hybrid mode; its leg is the 1,000 nearest admitted pieces in the order of distance, session, place and id" -> { (s,f) => reading(s) { reads =>
+      val every=oracle(s,"a",ofBranch)
+      assertEquals((every.size,every.map(_.session).toSet,every),(28800,f.admitted,oracle(s,"a")),"the fixture: every admitted session is of the branch")
+      for(text <- List(semantic,hybrid("half")))
+        assertEquals(reads.sent(SemanticLegBudget.production,admission(s,"a",ofBranch),text),(List("count","Sessions"),Right(every.take(window))),text.mode.toString)
+    }},
+    "unit MF (the medium filter), A3, the cap follows the bound: under the same filter and an exact bound of 25,000 pieces a read sends the count and the walk: the count is taken past the bound that it is read against, and a count that stopped is no set within the bound" -> { (s,f) => reading(s) { reads =>
+      val (kinds,answer)=reads.sent(SemanticLegBudget.production.copy(exactScanChunks=25000),admission(s,"a",ofBranch),semantic)
+      assertEquals((kinds,answer.map(_.size)),(List("count","Index"),Right(window)))
+    }},
+    "unit MF (the medium filter), A2, the completion: a leg that is still short after its second pass is counted once more and then ranked exactly, where it was refused: under a filter the count, the walk, the walk under the second pass's budget, the count and the statement of way Sessions, and without a filter the walk before the first count; by meaning and in hybrid mode; the leg is the 1,000 nearest admitted pieces, those at one distance across the window's end in the order of session, place and id" -> { (s,f) => reading(s) { reads =>
+      // Both walks end after one batch, every row of which is of a session that is not admitted (the device of
+      // "OR.R4, OR.R5" above); the exact bound is below the 9,000 pieces of `rare`.
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=5000)
+      val (rare,all)=(oracle(s,"a",project("rare")),oracle(s,"a"))
+      assertEquals((rare.size,rare(window-1).distance==rare(window).distance,all.size),(9000,true,28800),"the fixture: the window of rare ends among pieces at one distance")
+      for(text <- List(semantic,hybrid("half"))) {
+        assertEquals(reads.sent(starved,admission(s,"a",project("rare")),text),(List("count","Index","Index","count","Sessions"),Right(rare.take(window))),s"a filter, ${text.mode}")
+        assertEquals(reads.sent(starved,admission(s,"a"),text),(List("Index","count","Index","count","Sessions"),Right(all.take(window))),s"no filter, ${text.mode}")
+      }
+    }},
+    "unit MF (the medium filter), B2, the web's clause: the admission of a clause of the web's Search under a field, and of the one clause of two fields joined by OR, each leaving more than 20,000 pieces, is counted and then ranked exactly under the product's budget, with no walk of a vector index, by meaning and in hybrid mode under the web's reach of the word leg" -> { (s,f) => reading(s) { reads =>
+      val all=oracle(s,"a")
+      val ofTwo=all.filter(piece => (f.main++f.rare).contains(piece.session))
+      assertEquals((all.size,ofTwo.size),(28800,27000))
+      for((typed,expected) <- List("branch:main needle" -> all,"(project:main AND needle) OR (project:rare AND needle)" -> ofTwo)) {
+        val query=ArchiveQuery(typed,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+        val clause=ArchiveClauses.route(query,ArchiveExpression.parse(typed)) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"`$typed`: not one clause: $other") }
+        val built=s.archiveIndex.admitted("a",clause.filter)
+        val asked=OperandWords.query(TextTerm(clause.items)).getOrElse(fail(s"`$typed`: a clause without a word"))
+        assertEquals((clause.text,built.filtered),("needle",true),typed)
+        for(text <- List(semantic,PieceText(SearchMode.Hybrid,east,Some(WordQuery(asked.text,asked.args)),WordReach.Every,Nil)))
+          assertEquals(reads.sent(SemanticLegBudget.production,built,text),(List("count","Sessions"),Right(expected.take(window))),s"`$typed`, ${text.mode}")
+      }
+    }},
     "specified: OR.R12 (round 1): a candidate whose list holds a word of the query and a word the query negates has no credit, and one whose list satisfies the query has it, in each way" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       val (satisfying,both)=(matching(s,"a",project("rare"),"needle -half").toSet,matching(s,"a",project("rare"),"needle half").toSet)

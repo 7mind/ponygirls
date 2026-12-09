@@ -99,6 +99,36 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     }
   }}
 
+  test("unit MF (the medium filter), B2, through the web's door: two fields joined by OR over one text are one clause, which is counted first and then ranked exactly through its sessions, once; so is a clause under a branch; no statement of either request is ordered through a vector index, and the rows are the sessions that the fields admit, nearest first, without the nearer session that neither field admits; by meaning and in the default mode, under the product's budget") { database { s =>
+    val aside=publish(s,"a",head("aside",List.tabulate(5)(i => s"aside passage $i"),project="aside"),i => at(0.05+0.01*i))
+    val one=List.tabulate(2)(n => publish(s,"a",head(s"one $n",List.tabulate(5)(i => s"one session $n passage $i"),project="one"),i => at(0.3+0.01*(5*n+i))))
+    val two=List.tabulate(2)(n => publish(s,"a",head(s"two $n",List.tabulate(5)(i => s"two session $n passage $i"),project="two"),i => at(0.5+0.01*(5*n+i))))
+    door(s) { d =>
+      for(mode <- List("","mode:semantic ")) {
+        val (found,sent)=d.sent(searched(d.index,card(s"$mode(project:one OR project:two) needle")))
+        assertEquals((ids(found),clauseStatements(sent),sent.filter(throughIndex)),(one++two,List("count","sessions"),Nil),s"${mode}two fields")
+        val (every,under)=d.sent(searched(d.index,card(s"${mode}branch:main needle")))
+        assertEquals((ids(every),clauseStatements(under),under.filter(throughIndex)),(aside::one++two,List("count","sessions"),Nil),s"${mode}a branch")
+      }
+    }
+  }}
+
+  test("unit MF (the medium filter), B3, through the web's door: a clause under a field whose walk comes back short, and short again under the second pass's budget, is counted once more and then ranked exactly, where the request was refused: the count, the walk, the walk again, the count and the pieces of the admitted sessions; the rows are the field's sessions, nearest first, and none of another owner's pieces, which lie nearest the query in the same project; by meaning and in the default mode") { database { s =>
+    // Twice a batch of the vector index's scan of pieces that the reader may not read, each of a text of its own,
+    // nearest the query (SemanticLegBudgetTest's device): a walk that ends after one batch reaches none of the
+    // reader's pieces. The budget's exact bound is below the 30 pieces of the reader's three sessions.
+    val batch=ponygirls.retrieval.CandidatePolicy.efSearch
+    (0 until 2).foreach(n => publish(s,"c",head(s"hidden $n",List.tabulate(batch)(i => s"hidden session $n passage $i"),project="rare"),i => at(0.002+0.1*(n*batch+i)/(2*batch))))
+    val rare=List.tabulate(3)(n => publish(s,"a",head(s"rare $n",List.tabulate(10)(i => s"rare session $n passage $i"),project="rare"),i => at(0.3+0.01*(10*n+i))))
+    s.db.transaction(c => Sql.exec(c,"ANALYZE"))
+    door(s,budget=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=20)) { d =>
+      for(mode <- List("","mode:semantic ")) {
+        val (found,sent)=d.sent(answer(searched(d.index,card(s"${mode}project:rare needle"))))
+        assertEquals((found,clauseStatements(sent)),(Right((rare,3L,false)),List("count","index","index","count","sessions")),mode)
+      }
+    }
+  }}
+
   test("F5, F9, H1 (OR.R48), PostgreSQL's scores: a session's score in a cursor is its best piece's of its best clause, the fused score as a decimal text: a piece that holds the word, third by the vector, 1/61 and 1/63; a piece that two clauses find, at the better of its two scores, 2/61") { database { s =>
     val long=publish(s,"a",head("long notes",List("the nearest passage","a second passage","a copper kettle","a fourth passage","a fifth passage")),List(at(0.05),at(0.5),at(0.3),at(0.6),at(0.7)))
     publish(s,"a",head("short notes",List("a passage between")),_ => at(0.2))

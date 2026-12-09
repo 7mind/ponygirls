@@ -826,6 +826,20 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
       }
     }},
+    "unit MF (the medium filter), B1, through the agents' door: under a filter that leaves more than 20,000 pieces and at most the product's exact bound, here the 28,800 pieces of the reader's 96 sessions by their branch, a search sends the lock statement, the count and the admitted sessions' pieces ranked exactly, and no statement that walks a vector index; the page is the model's, by meaning and in hybrid mode, for a text under the bound of the word leg and for one above it; nothing of it is hidden, where 3,020 hidden rows lie nearest the query and hold every word" -> { (s,f) => door(s) { d =>
+      val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
+      val (ranking,budget)=(LexicalRanking.production,SemanticLegBudget.production)
+      val ofBranch=none.copy(gitBranch=Some("main"))
+      for(q <- asked("",SearchMode.Semantic,ofBranch) :: List("tenth","trio","needle -half").map(asked(_,SearchMode.Hybrid,ofBranch))) {
+        val clue=s"${q.mode} `${q.query}`"
+        val (result,sent)=d.sent(d.product.search("a",q,Some(east)))
+        assertEquals(sequence(s,d.product,ranking,budget,"a",q,None,sent),List("lock","count","Sessions"),clue)
+        val admitted=pieces(s,"a",q.filter,q.query)
+        assertEquals((admitted.size,admitted.map(_.session).toSet),(28800,f.admitted),clue)
+        assertPage(shown(result),model(admitted,q,SearchPolicy.hybridPieces),clue)
+        assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
+      }
+    }},
     "specified: OR.R19, 5.1: without a filter, on an archive of 31,800 pieces of which the 3,020 nearest the query are hidden: a text that at most 10,000 of the reader's pieces match has the page of the statement of before, also negated terms alone; a text that more match has the vector leg's sessions alone, where the statement of before added sessions by the words; under a scope the page is the model's and that of the statement of before" -> { (s,f) => door(s) { d =>
       val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
       val (ranking,budget)=(LexicalRanking.production,SemanticLegBudget.production)

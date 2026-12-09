@@ -198,6 +198,64 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
     }
   }
 
+  test("unit MF (the medium filter): a leg that the second pass cannot complete is counted once more and ranked exactly where its visible set is within the completion's bound, where it failed unavailable: Search by meaning and hybrid, without a filter and under one, the Archive's search and its list; the sessions are the exact search's") {
+    // Both passes end after one batch, which holds the other owner's rows alone; the exact bound (50) is below the
+    // reader's 230 chunks and below the 200 of the project `main`.
+    val s=shared; val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=exactLimit)
+    val search=s.search(starved); val oracle=s.search(SemanticLegBudget.production)
+    for(project <- List(None,Some("main"))) {
+      val expected=oracle.searchLegacy("a",semantic(SearchMode.Semantic,project),Some(query))
+      assertEquals(expected.hits.map(_.session.id).toSet,if(project.isEmpty) (s.main++s.rare).toSet else s.main.toSet,project.toString)
+      val found=search.search("a",semantic(SearchMode.Semantic,project),Some(query))
+      assertEquals((found.total,found.hits.map(_.session.id)),(expected.total,expected.hits.map(_.session.id)),project.toString)
+      assertEquals(search.search("a",semantic(SearchMode.Hybrid,project),Some(query)).hits.map(_.session.id).toSet,expected.hits.map(_.session.id).toSet,project.toString)
+    }
+    val archive=s.archiveIndex(starved)
+    val page=archiveSearch(archive,"mode:semantic needle")
+    assertEquals((page.page.total,page.page.rows.size),(13L,10))
+    assertEquals(archiveBrowse(archive,"mode:semantic needle").rows.map(_.head.id).toSet,(s.main++s.rare).toSet)
+    assertEquals(archiveSearch(archive,"project:main mode:semantic needle").page.rows.map(_.head.id).toSet,s.main.toSet)
+    assertEquals(archiveBrowse(archive,"project:main needle").rows.map(_.head.id).toSet,s.main.toSet)
+  }
+
+  test("unit MF (the medium filter): a second pass that its deadline ends is followed by the exact ranking, which runs under the transaction's own statement timeout and scan settings; they are the transaction's afterwards") {
+    val s=shared; val ended=SemanticLegBudget.production.copy(firstScanTuples=1,exactScanChunks=exactLimit,secondPassMillis=100)
+    s.db.transaction { c =>
+      SemanticLeg.configure(c,SemanticLegBudget.production)
+      Sql.exec(c,"SET LOCAL statement_timeout = '7s'")
+      def settings: (String,String,String) = Sql.one(c,"SELECT current_setting('statement_timeout'),current_setting('hnsw.max_scan_tuples'),current_setting('hnsw.scan_mem_multiplier')")(r => (r.getString(1),r.getString(2),r.getString(3))).get
+      val own=settings
+      assertEquals(own,("7s",CandidatePolicy.maxScanTuples.toString,CandidatePolicy.scanMemoryMultiplier.toString))
+      var under=List.empty[(LegPass,(String,String,String))]
+      // The first pass returns nothing; the pass through the index under the second pass's budget outlasts its
+      // deadline; the exact pass fills the window.
+      def leg(passes: Map[Unit,LegPass]): Long = passes.get(()) match {
+        case None => 0L
+        case Some(pass) =>
+          under:+=(pass -> settings)
+          if(pass==LegPass.Index) Sql.one(c,"SELECT 1 FROM pg_sleep(1)")(_.getLong(1)).get else SearchPolicy.candidatesPerLeg.toLong
+      }
+      // A visible set above the exact bound and within the completion's.
+      assertEquals(SemanticLeg.complete(c,ended,List(()))(leg)(rows => Map(() -> rows))(_ => SemanticLeg.visibleCap(ended).toLong),SearchPolicy.candidatesPerLeg.toLong)
+      assertEquals(under,List(LegPass.Index -> ("100ms",ended.secondScanTuples.toString,ended.secondScanMemoryMultiplier.toString),LegPass.Exact -> own))
+      assertEquals(settings,own)
+    }
+  }
+
+  test("unit MF (the medium filter): every leg of the third execution is checked, also one that was full in the two before") {
+    // Two Archive operands: the second is short after the first pass and after the second; the third execution ranks
+    // it exactly and repeats every operand, and the first, full before, comes back short: the request fails.
+    val s=shared; val full=SearchPolicy.candidatesPerLeg.toLong
+    val starved=SemanticLegBudget.production.copy(firstScanTuples=1,exactScanChunks=exactLimit)
+    s.db.transaction { c =>
+      SemanticLeg.configure(c,SemanticLegBudget.production)
+      var executions=List.empty[Map[Int,LegPass]]
+      def legs(passes: Map[Int,LegPass]): Map[Int,Long] = { executions:+=passes; if(passes.get(1).contains(LegPass.Exact)) Map(0 -> 0L,1 -> full) else Map(0 -> full,1 -> 0L) }
+      unavailable(SemanticLeg.complete(c,starved,List(0,1))(legs)(identity)(_ => SemanticLeg.visibleCap(starved).toLong))
+      assertEquals(executions,List(Map.empty[Int,LegPass],Map(1 -> LegPass.Index),Map(1 -> LegPass.Exact)))
+    }
+  }
+
   test("Effectual-GoodCommunication: production semantic leg budgets") {
     assertEquals(SemanticLegBudget.production,SemanticLegBudget(200000,20000,1000000,64,5000))
     assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.exactScanChunks),(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks))
