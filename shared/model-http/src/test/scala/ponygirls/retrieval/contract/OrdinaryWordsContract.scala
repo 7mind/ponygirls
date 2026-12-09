@@ -2,7 +2,6 @@ package ponygirls.retrieval.contract
 
 import ponygirls.auth.{IndexingChoice, IndexingPolicy}
 import ponygirls.retrieval.*
-import java.sql.SQLException
 import java.time.Instant
 
 /** Word and fusion examples of the ordinary retrieval port. No reference interpreter or adapter's ranking is used
@@ -73,19 +72,22 @@ private[retrieval] trait OrdinaryWordsContract extends BackendSuite {
     lex(index, "OR red or red OR OR")(("A", "z", 1), ("B", "x", 1), ("C", "x", 1))
   }
 
-  test("Ordinary lexical: NUL separates document terms but a query containing it is refused") {
+  test("Ordinary lexical: NUL separates document terms") {
     val index = corpus(doc("A", chunk("z", "CAFÉ42\u0000橋")), doc("B", chunk("x", "cafe42 橋")))
     lex(index, "café42 橋")(("A", "z", 2))
-    // PostgreSQL may meet the NUL as a refused text parameter (invalid UTF-8 byte sequence) in the statement.
-    val nul = "café42\u0000橋"
-    val refused = intercept[Exception](index.search(query(Lexical).copy(text = nul)))
-    refused match {
-      case e: RetrievalError => assertEquals(e.code, "invalid")
-      case e: SQLException => assertEquals(e.getSQLState, "22021")
-      case other => throw other
+  }
+
+  List(Lexical, Semantic, Hybrid).foreach { mode =>
+    test(s"Ordinary query admission: NUL is invalid in $mode after profile and vector checks") {
+      val index = fixture().index
+      index.put(doc("A", chunk("z", "red fox"))); index.publishAll()
+      val q = query(mode).copy(text = "red\u0000fox")
+      assertEquals(intercept[RetrievalError](index.search(q)).code, "invalid")
     }
-    val q = query(Hybrid).copy(text = nul)
-    assertEquals(intercept[RetrievalError](index.search(q)).reason, Some(UnavailableReason.NotConfigured))
+  }
+  test("Ordinary query admission: unavailable precedes a hybrid NUL refusal") {
+    val q = query(Hybrid).copy(text = "red\u0000fox")
+    assertEquals(intercept[RetrievalError](fixture(None).index.search(q)).reason, Some(UnavailableReason.NotConfigured))
     assertEquals(intercept[RetrievalError](fixture().index.read(_.search(q, None))).reason, Some(UnavailableReason.EmbeddingFailed))
   }
 
