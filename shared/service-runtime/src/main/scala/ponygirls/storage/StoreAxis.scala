@@ -13,9 +13,7 @@ object Store extends Axis {
 
   /** The words of the configuration member `storage`; the one mapping between them and the choices. A method, not a
     * value: the choices are objects nested in this one, so a strict value built while this object initialises holds
-    * null for the first; and a lazy value makes Scala's runtime of lazy values call `sun.misc.Unsafe`, for which the
-    * JDK prints a warning on the standard error of a native executable at the first such call, here at the start of
-    * every service that reads `storage`. */
+    * null for the first. */
   def words: Map[String, Store.AxisChoiceDef] = Map("memory" -> Memory, "postgresql" -> Postgres, "mongodb" -> Mongo, "clickhouse" -> ClickHouse)
   /** The word that selects `choice`. */
   def word(choice: Store.AxisChoiceDef): String = words.collectFirst { case (word, selected) if selected == choice => word }.getOrElse(
