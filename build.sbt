@@ -156,6 +156,7 @@ lazy val mongodbRuntime = project.in(file("shared/mongodb-runtime")).dependsOn(s
 // The account storage of shared/service-auth on the ClickHouse engine. Its suites are the account contracts of
 // shared/service-auth (test->test) on an owned server, with the engine's fixtures (test->test).
 lazy val serviceAuthClickhouse = project.in(file("shared/service-auth-clickhouse")).dependsOn(serviceAuth % "compile->compile;test->test", clickhouseRuntime % "compile->compile;test->test").settings(serviceSettings).settings(name := "service-auth-clickhouse")
+lazy val serviceAuthMongodb = project.in(file("shared/service-auth-mongodb")).dependsOn(serviceAuth % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", retrievalMongodb).settings(serviceSettings).settings(name := "service-auth-mongodb")
 lazy val retrievalPostgres = project.in(file("shared/retrieval-postgres")).dependsOn(serviceRuntime, serviceAuth, retrievalCore, modelHttp % "compile->compile;test->test").settings(serviceSettings).settings(name := "retrieval-postgres")
 // The retrieval index on the ClickHouse engine. Its suites take the engine's owned-server fixtures and the contract suites by test-to-test dependencies,
 // and the account adapter for one suite (ClickHouseAccountLayoutSuite: the index over that adapter's own preference rows); its main code depends on neither.
@@ -164,6 +165,8 @@ lazy val retrievalClickhouse = project.in(file("shared/retrieval-clickhouse")).d
 // account library for the indexing policy the contract's cases name; its main code names no account library. They need a MongoDB server the runner owns
 // (shared/retrieval-mongodb/scripts/test-mongodb.sh).
 lazy val retrievalMongodb = project.in(file("shared/retrieval-mongodb")).dependsOn(serviceRuntime, retrievalCore, modelHttp % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", serviceAuth % "test->compile").settings(serviceSettings).settings(name := "retrieval-mongodb")
+  // Its integration suite needs the account adapter, whose Compile already depends on the index layout type.
+  .settings(Test / unmanagedClasspath ++= (LocalProject("serviceAuthMongodb") / Compile / exportedProducts).value)
 // Haystack's suites on its third store. The suites of the ClickHouse storage (haystack.storage.clickhouse) are the classes of the server's test sources whose
 // names hold "ClickHouse": the ClickHouse legs of the contract suites, beside their Memory and Postgres legs, and what only that store has. They need a
 // ClickHouse server the runner owns and run in this configuration (haystack/scripts/test-clickhouse.sh: haystackServer/ClickHouseSuites/testFull); every other
@@ -267,7 +270,7 @@ lazy val ontologyServer = project.in(file("ontology/server")).dependsOn(ontology
   assembly / mainClass := Some("ontology.Main"),
   assembly / assemblyJarName := "ontology-server.jar"
 )
-lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
+lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, serviceAuthMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
   name := "backend-foundation",
   publish / skip := true,
   cleanFiles += baseDirectory.value / "target" / "contracts-coassembly.jar",
