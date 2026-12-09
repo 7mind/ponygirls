@@ -193,13 +193,14 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     assertEquals(index.search(old).pending,0L)
     val before=index.search(old).hits.head
     val rollback=new IllegalStateException("rollback group edge")
-    assert(intercept[IllegalStateException] {
+    val failure=intercept[IllegalStateException] {
       index.unit { u =>
         u.setAdmissionMembership("reader","g\u0000roup",true)
         assertEquals(u.search(old,Some(vector)).hits.map(_.id),List("shared"))
         throw rollback
       }
-    } eq rollback)
+    }
+    assert(failure eq rollback)
     assert(!index.visible(q,"shared"))
     val sharedHit=index.unit { u =>
       u.setAdmissionMembership("reader","g\u0000roup",true)
@@ -285,14 +286,15 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     val q=query(RetrievalMode.Lexical).copy(admission=SourceAdmission.Reader("reader"),filters=Vector(eqProject("new")))
     val newHead=head.copy(attributes=Vector(pair("new"),pair("extra")),audience=Set("changed"),archived=true)
     val abort=new IllegalStateException("rollback description")
-    assert(intercept[IllegalStateException] {
+    val failure=intercept[IllegalStateException] {
       index.unit { u =>
         describe(u,newHead)
         assert(u.visible(q.copy(includeArchived=true),before.head))
         assert(!u.visible(query(RetrievalMode.Lexical),before.head))
         throw abort
       }
-    } eq abort)
+    }
+    assert(failure eq abort)
     assert(!index.visible(q.copy(includeArchived=true),"head"))
     index.unit { u =>
       describe(u,newHead)
@@ -370,9 +372,10 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     assertEquals(index.read(_.values(selected.copy(contains=Some("not found")))),Nil)
     assertEquals(charges,List(39L,0L))
     val rejected=new IllegalStateException("read budget exhausted")
-    assert(intercept[IllegalStateException] {
+    val failure=intercept[IllegalStateException] {
       index.read(_.values(selected.copy(budget=ValuesBudget.Admitted(5.seconds,bytes => { assertEquals(bytes,39L); throw rejected }))))
-    } eq rejected)
+    }
+    assert(failure eq rejected)
     assertEquals(index.read(_.values(selected.copy(budget=ValuesBudget.Unrestricted))),List(row("İ\u0000\n\"\\🚀",1L)))
   }
 
