@@ -2,7 +2,6 @@ package manure
 
 import cats.effect.{IO,Resource}
 import java.sql.Connection
-import ponygirls.retrieval.postgres.PostgresRetrieval
 import ponygirls.runtime.{JdbcDatabase,Migration}
 import scala.util.Using
 
@@ -14,7 +13,7 @@ import scala.util.Using
   * every other migration run in the database by the ledger's advisory lock. None sets an isolation level: each runs
   * at the session's default, READ COMMITTED unless the deployment changed it, so `observe`'s reads are separate
   * snapshots, and an `adopt` beside another waits for it at the primary key and then reads what it committed.
-  * `initialize` first completes any offline lexical rebuild, then runs `work`, the record of the start's embedding manifest and the bootstrap of the retrieval
+  * `initialize` runs `work`, then the record of the start's embedding manifest and the bootstrap of the retrieval
   * index under it ([[PostgresSearch.initialize]]), of `manure.search_versions` and of the account tables, in that one
   * transaction; the ledger's migrations are not part of it.
   */
@@ -25,18 +24,12 @@ final class PostgresRootBinding(database: JdbcDatabase,transactions: JdbcTransac
     Using.resource(scala.io.Source.fromInputStream(input,"UTF-8"))(_.mkString)
   def observe(): IO[RootOwnershipState] = transactions.transaction(PostgresRootSql.observe)
   def migrate(): IO[Unit] = database.migrate("manure",List(Migration(1,"metadata-byte-exact",schema),Migration(2,"physical-root-binding","CREATE TABLE IF NOT EXISTS manure.root_owner(singleton boolean PRIMARY KEY CHECK(singleton),identity bytea NOT NULL)"),CatalogueProjection.migration,ExternalPasswords.migration,ArtifactMetadataProjection.migration,ArtifactValuesSchema.migration))
-  def initialize(work: RootBindingUnit => Unit): IO[Unit] =
-    val migrated = transactions.transaction { c =>
-      // A call before the binding schema exists must still refuse without installing anything.
-      Jdbc.exec(c,"SELECT 1 FROM manure.root_owner WHERE false")
-      PostgresRetrieval.migrate(c)
-    }
-    migrated *> search.rebuild(transactions) *> transactions.transaction { c =>
-      work(new PostgresRootBindingUnit(c))
-      search.initialize(c)
-      ponygirls.auth.AccountSql.initialize(c)
-      ponygirls.auth.ImperativeAccountSql.initialize(c)
-    }
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = transactions.transaction { c =>
+    work(new PostgresRootBindingUnit(c))
+    search.initialize(c)
+    ponygirls.auth.AccountSql.initialize(c)
+    ponygirls.auth.ImperativeAccountSql.initialize(c)
+  }
 
 private final class PostgresRootBindingUnit(c: Connection) extends RootBindingUnit:
   def adopt(binding: RootBinding): Unit = PostgresRootSql.adopt(c,binding.bytes)

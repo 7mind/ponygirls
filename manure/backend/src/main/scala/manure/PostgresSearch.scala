@@ -48,11 +48,6 @@ final class PostgresSearch(ledger: PostgresManifestLedger,policy: IndexingPolicy
     IndexingPreferenceSql.initialize(c)
     PostgresRetrieval.migrate(c)
     ledger.on(c).current
-  /** Offline lexical maintenance after schema migration and before the root binding and profile are opened. */
-  private[manure] def rebuild(transactions: JdbcTransactions): IO[Unit] =
-    val owner = new RetrievalTransactions:
-      def transaction[A](run: Connection => A): IO[A] = transactions.transaction(run)
-    PostgresLexicalRebuild.atStartup(PostgresSearch.Namespace,owner,reportEmpty=true)(line => IO(System.err.println(line)))
   /** What the next [[initialize]] opens the index under ([[SearchStore.opening]]). */
   def opening(opening: Option[IndexOpening]): Unit = told.set(Some(opening))
   /** The index's part of the start's unit of the payload root, after that unit's own work. For an opening a start
@@ -147,6 +142,11 @@ final class PostgresSearchStore(database: JdbcTransactions,root: RootLease,searc
   val adoptions: AdoptionHistory = new AdoptionHistory:
     def last(limit: Int): IO[List[AdoptedManifest]] = unleased.transaction(c => PostgresSearch.ledger.on(c).history(limit))
   def probe(clock: IO[Instant]): IndexProbe = search.probe(unleasedBackground,clock)
+  override def prepareIndex(): IO[Unit] =
+    val owner = new RetrievalTransactions:
+      def transaction[A](run: Connection => A): IO[A] = database.transaction(run)
+    owner.transaction(PostgresRetrieval.migrate) *>
+      PostgresLexicalRebuild.atStartup(PostgresSearch.Namespace,owner,reportEmpty=true)(line => IO(System.err.println(line)))
   def adopted(): IO[Option[AdoptedManifest]] = database.transaction(search.adopted)
   def opening(opening: Option[IndexOpening]): IO[Unit] = IO(search.opening(opening))
   def reproject(): IO[Unit] =

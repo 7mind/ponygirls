@@ -49,6 +49,10 @@ trait SearchStore:
     * more of the worker than its units in progress: one step of its job and one renewal of its lease. No artifact,
     * account or snapshot changes in such a unit. */
   def indexing: RetrievalStore
+  /** Offline index maintenance after schema migration and before opening. Stores without offline maintenance
+    * do nothing. Work here cannot adopt a root, record a manifest or open a profile. It is separate from the
+    * work-first transaction of [[RootBindingStore.initialize]] and may commit in bounded units. */
+  def prepareIndex(): IO[Unit] = IO.unit
   /** Start-up of a service whose embedding service says what it serves, after the schema and before [[opening]]:
     * the adoption made last ([[ponygirls.retrieval.ManifestLedger.current]]), in one unit of work that first brings
     * what the store keeps of the index up to date as far as that needs no profile, the ledger of the adopted manifests

@@ -152,6 +152,38 @@ final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSear
     }
   }}
 
+  test("a throwing binding callback on a v5 database commits no index preparation") { fixture { (config,_,_,_,_) =>
+    import ponygirls.retrieval.postgres.ManureLegacyCutoverCorpus
+    JdbcDatabase.resource(config.database).use { db =>
+      val search = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
+      val binding = new PostgresRootBinding(db,new plugins.UnleasedTransactions(db),search)
+      val refused = new IllegalStateException("binding refused")
+      def oldLayout = db.transaction { c =>
+        val ledger = Jdbc.rows(c,"SELECT version FROM pony_retrieval_migrations ORDER BY version")(_.getInt(1))
+        val markerAbsent = Jdbc.rows(c,"SELECT to_regclass('pony_retrieval_lex_rules') IS NULL")(_.getBoolean(1)).head
+        (ledger,markerAbsent,ManureLegacyCutoverCorpus.snapshot(c,PostgresSearch.Namespace))
+      }
+      for
+        _ <- binding.migrate()
+        _ <- db.transaction { c =>
+          ManureLegacyCutoverCorpus.layout(c)
+          ManureLegacyCutoverCorpus.plant(c,PostgresSearch.Namespace,BackendFixture.profile(config).get)
+        }
+        before <- oldLayout
+        _ = assertEquals((before._1,before._2),(Vector(1,2,3,4,5),true))
+        result <- binding.initialize { unit =>
+          unit.adopt(PhysicalRootBinding(1L,1L))
+          throw refused
+        }.attempt
+        _ = assertEquals(result,Left(refused))
+        after <- oldLayout
+        _ = assertEquals(after,before)
+        state <- binding.observe()
+        _ = assertEquals(state.binding,None)
+      yield ()
+    }
+  }}
+
   // PostgreSQL only: the rows of a deployment from before attribution existed are written with SQL (legacy data).
   test("startup restores exact creator attribution to a historical semantic publication without replacing it") { fixture { (config,start,producer,reader,_) =>
     val disabled = config.copy(indexingPolicy=config.indexingPolicy.copy(defaultEnabled=false))
