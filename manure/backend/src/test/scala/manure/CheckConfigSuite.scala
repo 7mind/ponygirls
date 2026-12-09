@@ -2,9 +2,12 @@ package manure
 
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
+import java.net.URI
 import java.nio.file.{Files,Path}
 import java.util.concurrent.TimeUnit
 import ponygirls.auth.IndexingPolicy
+import ponygirls.clickhouse.Endpoint
+import ponygirls.mongodb.{MongoEndpoint, MongoLogin}
 import scala.concurrent.duration.{Duration,DurationInt,FiniteDuration}
 import scala.util.Using
 import munit.FunSuite
@@ -29,12 +32,9 @@ final class CheckConfigSuite extends FunSuite:
     * with a `check-config` that opens the token's `hashFile`). [[childrenCaseBound]] is what lets it. */
   private val maximumChildSeconds = 30L
   /** The bound of the first case, and of that case alone: 5 minutes, where munit's default is 30 s (decided by the
-    * owner, decision Q324). The case holds 17 children and must outlast a child's [[maximumChildSeconds]], so that the
-    * assertion with its message reports a hung child: under the default, whose 30 s begin before any child's, munit
-    * reported one instead, as "test timed out after 30 seconds". Children of 1.76 s each would also exceed the
-    * default, and at a load of 120 to 130 they are slower than that. This bound covers children of up to 17 s each;
-    * the slowest observed took 2.4 s, at a load of 130. Measured: the case takes about 20 s (22.0 s at a load of 94
-    * falling to 72). The suite's other cases load a configuration in process and keep munit's default. */
+    * owner, decision Q324). The case must outlast a child's [[maximumChildSeconds]], so that the assertion with its
+    * message reports a hung child: under the default, whose 30 s begin before any child's, munit reported one
+    * instead, as "test timed out after 30 seconds". The suite's other cases keep munit's default. */
   private val childrenCaseBound: FiniteDuration = 5.minutes
   /** Marks the case whose bound is [[childrenCaseBound]]. An object, so that it is there when a case is registered,
     * wherever the cases stand in this class. */
@@ -92,6 +92,15 @@ final class CheckConfigSuite extends FunSuite:
         finally
           child.destroyForcibly();child.waitFor(5,TimeUnit.SECONDS)
       assert(run(config,0).contains("MANURE_CONFIG_OK"))
+      def select(storage: String): Json = config.mapObject(_.remove("database").add("storage",Json.fromString(storage)))
+      val clickhouse=select("clickhouse").mapObject(_.add("clickhouse",Json.obj("url" -> Json.fromString("http://127.0.0.1:1"),
+        "database" -> Json.fromString("manure"),"user" -> Json.fromString("manure"),"passwordFile" -> Json.fromString(fifo.toString))))
+      assert(run(clickhouse,0).contains("MANURE_CONFIG_OK"))
+      val mongo=select("mongodb").mapObject(_.add("mongodb",Json.obj("uri" -> Json.fromString("mongodb://127.0.0.1:1/?replicaSet=manure"),
+        "database" -> Json.fromString("manure"),"login" -> Json.obj("user" -> Json.fromString("manure"),
+          "passwordFile" -> Json.fromString(fifo.toString),"source" -> Json.fromString("admin")))))
+      assert(run(mongo,0).contains("MANURE_CONFIG_OK"))
+      assert(run(select("memory"),0).contains("MANURE_CONFIG_OK"))
       val passwordOnly = Json.obj("id" -> Json.fromString("browser"),"type" -> Json.fromString("human"),
         "login" -> Json.fromString("browser"),"passwordHashFile" -> Json.fromString(fifo.toString))
       val human = config.mapObject(_.add("users",Json.arr(passwordOnly)))
@@ -140,6 +149,75 @@ final class CheckConfigSuite extends FunSuite:
       assertEquals(load(base.mapObject(_.add("indexing",flags))).indexingPolicy,IndexingPolicy(false,true,true))
       for invalid <- List(Json.Null,Json.obj("defaultEnabled" -> Json.fromInt(0))) do
         assertEquals(intercept[DomainError](load(base.mapObject(_.add("indexing",invalid)))).code,"bad-envelope")
+    finally Files.deleteIfExists(path)
+  }
+
+  test("storage selects one backend and preserves the legacy PostgreSQL configuration") {
+    val path=Files.createTempFile("manure-storage-config-",".json")
+    val base=CurrentWire.parse("""{
+      "data_dir": "/var/lib/manure", "api_origin": "https://artifacts.example.test", "content_mode": "path",
+      "users": [{"id": "operator", "type": "human", "login": "operator", "passwordHashFile": "/run/secrets/operator"}]
+    }""")
+    val pg=CurrentWire.parse("""{
+      "jdbcUrl": "jdbc:postgresql://127.0.0.1:1/x", "user": "manure", "passwordFile": "/run/secrets/db", "extra": true,
+      "limits": {"maxConnections": 8, "maxQueued": 1, "queueTimeoutMs": 5000, "connectTimeoutMs": 5000,
+        "statementTimeoutMs": 5000, "lockTimeoutMs": 5000, "idleTransactionTimeoutMs": 5000, "socketTimeoutMs": 5000,
+        "startWaitMs": 5678, "requestConnections": null, "backgroundConnections": null, "extra": true}
+    }""")
+    val clickhouse=CurrentWire.parse("""{"url":"http://127.0.0.1:1/","database":"manure","user":"writer"}""")
+    val mongo=CurrentWire.parse("""{"uri":"mongodb://127.0.0.1:1/?replicaSet=manure","database":"manure"}""")
+    val mongoLogin=CurrentWire.parse("""{"user":"writer","passwordFile":"/run/secrets/db","source":"admin"}""")
+    def load(json: Json): Config =
+      Files.writeString(path,json.noSpaces)
+      Config.load(path)
+    def select(word: String): Json = base.mapObject(_.add("storage",Json.fromString(word)))
+    def clickhouseConfig(section: Json): Json = select("clickhouse").mapObject(_.add("clickhouse",section))
+    def mongoConfig(section: Json): Json = select("mongodb").mapObject(_.add("mongodb",section))
+    try
+      val implicitPg=load(base.mapObject(_.add("database",pg)))
+      val explicitPg=load(select("postgresql").mapObject(_.add("database",pg)))
+      assertEquals(implicitPg.store,StoreConfig.Postgresql)
+      assertEquals(explicitPg,implicitPg)
+      assertEquals(implicitPg.database.jdbcUrl,"jdbc:postgresql://127.0.0.1:1/x")
+      assertEquals(implicitPg.databaseStartWait,5678.millis)
+      assertEquals((implicitPg.databasePool.request,implicitPg.databasePool.background,implicitPg.databasePool.fixed),(3,3,true))
+      assertEquals(load(select("memory")).store,StoreConfig.Memory)
+
+      val clickhouseEndpoint=Endpoint(URI.create("http://127.0.0.1:1/"),"manure","writer",None)
+      assertEquals(load(clickhouseConfig(clickhouse)).store,StoreConfig.ClickHouse(clickhouseEndpoint,120.seconds))
+      val explicitClickhouse=clickhouse.mapObject(_.add("passwordFile",Json.fromString("/run/secrets/db")).add("startWaitMs",Json.fromInt(1000)))
+      assertEquals(load(clickhouseConfig(explicitClickhouse)).store,
+        StoreConfig.ClickHouse(clickhouseEndpoint.copy(passwordFile=Some(Path.of("/run/secrets/db"))),1.second))
+      val mongoEndpoint=MongoEndpoint("mongodb://127.0.0.1:1/?replicaSet=manure","manure",None)
+      assertEquals(load(mongoConfig(mongo)).store,StoreConfig.Mongo(mongoEndpoint,120.seconds))
+      val explicitMongo=mongo.mapObject(_.add("login",mongoLogin).add("startWaitMs",Json.fromInt(3600000)))
+      assertEquals(load(mongoConfig(explicitMongo)).store,
+        StoreConfig.Mongo(mongoEndpoint.copy(login=Some(MongoLogin("writer",Path.of("/run/secrets/db"),"admin"))),1.hour))
+      val all=select("memory").mapObject(_.add("database",pg).add("clickhouse",clickhouse).add("mongodb",mongo))
+      assertEquals(load(all).store,StoreConfig.Memory)
+
+      val badClickhouse=Vector(Json.Null,Json.arr(),clickhouse.mapObject(_.remove("user"))) ++ Vector(
+        "url" -> Json.fromString("http://user:password@127.0.0.1:1"),"url" -> Json.fromString("http://127.0.0.1:0"),
+        "database" -> Json.fromString("invalid/name"),"passwordFile" -> Json.fromString("relative"),
+        "startWaitMs" -> Json.fromInt(999),"startWaitMs" -> Json.Null,"extra" -> Json.True
+      ).map((key,value) => clickhouse.mapObject(_.add(key,value)))
+      val badMongo=Vector(Json.Null,Json.arr(),mongo.mapObject(_.remove("uri"))) ++ Vector(
+        "uri" -> Json.fromString("mongodb://user:password@127.0.0.1:1/?replicaSet=manure"),
+        "uri" -> Json.fromString("mongodb://127.0.0.1:1/other?replicaSet=manure"),
+        "uri" -> Json.fromString("mongodb://127.0.0.1:1/"),"uri" -> Json.fromString("mongodb+srv://example.invalid/"),
+        "database" -> Json.fromString("invalid/name"),"login" -> Json.Null,"login" -> mongoLogin.mapObject(_.remove("source")),
+        "login" -> mongoLogin.mapObject(_.add("passwordFile",Json.fromString("relative"))),
+        "login" -> mongoLogin.mapObject(_.add("password",Json.fromString("not-a-file"))),
+        "startWaitMs" -> Json.fromInt(3600001),"extra" -> Json.True
+      ).map((key,value) => mongo.mapObject(_.add(key,value)))
+      val invalid=Vector(base,select("postgresql"),select("clickhouse"),select("mongodb"),select("postgres"),
+        select("memory").mapObject(_.add("database",Json.Null)),
+        select("memory").mapObject(_.add("clickhouse",clickhouse.mapObject(_.add("passwordFile",Json.fromString("relative"))))),
+        select("memory").mapObject(_.add("mongodb",mongo.mapObject(_.add("database",Json.fromString("invalid/name"))))),
+        base.mapObject(_.add("storage",Json.Null).add("database",pg)),base.mapObject(_.add("storage",Json.True).add("database",pg)))
+      (invalid ++ badClickhouse.map(clickhouseConfig) ++ badMongo.map(mongoConfig)).foreach { json =>
+        assertEquals(intercept[DomainError](load(json)).code,"bad-envelope",clue(json.noSpaces))
+      }
     finally Files.deleteIfExists(path)
   }
 
