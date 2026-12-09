@@ -158,7 +158,7 @@ final class MessageWeightSuite extends munit.FunSuite {
     intercept[IllegalArgumentException](StoreShape.production(Production, 0))
   }
 
-  test("a page of participants is far within an answer by the same count: with every text at the longest the service admits, the row of a session that left weighs 2 853 bytes in an answer, a person's 2 066 and the row of an acknowledged state 372 at the most, so 256 of each are 0.8 MiB") {
+  test("a page of participants is far within an answer by the same count: with every text at the longest the service admits, the row of a session that left weighs 2 853 bytes in an answer, a person's 2 066 and the row of an acknowledged state 375 at the most, so 256 of each are 0.8 MiB") {
     val (agent, latest, heaviest) = (MessageWeight.Agent, MessageWeight.Latest, MessageWeight.TopicCharacter.toString)
     assert(Syntax.plainText(heaviest * Syntax.MaxAboutChars, Syntax.MaxAboutChars) && Syntax.plainText(heaviest * BlabberAuth.MaxDisplayNameChars, BlabberAuth.MaxDisplayNameChars))
     val session = Participant(Long.MaxValue, MessageWeight.Room, MessageWeight.Account, MessageWeight.Nick, ParticipantKind.Agent, "", Some(agent), Some(agent.sessionKey),
@@ -167,9 +167,9 @@ final class MessageWeightSuite extends munit.FunSuite {
       reportedAt = Some(latest))
     val descriptions = Vector(session, person).map(participant => MessageWeight.line(BlabberRows.participant(participant, Long.MaxValue)))
     val seen = (for (participant <- Vector(session, person); activity <- Activity.values.toVector) yield MessageWeight.line(BlabberRows.seen(participant.copy(activity = activity)))).max
-    assertEquals((descriptions, seen), (Vector(2853L, 2066L), 372L))
+    assertEquals((descriptions, seen), (Vector(2853L, 2066L), 375L))
     // The two ranges of a page, each answered by itself where their rows measure more than one call may hold.
-    assertEquals((StoreShape.PageRows * descriptions.max, StoreShape.PageRows * seen), (730368L, 95232L))
+    assertEquals((StoreShape.PageRows * descriptions.max, StoreShape.PageRows * seen), (730368L, 96000L))
     assert(StoreShape.PageRows * (descriptions.max + seen) < MiB)
   }
 }

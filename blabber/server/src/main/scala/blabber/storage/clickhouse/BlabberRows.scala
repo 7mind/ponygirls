@@ -97,9 +97,22 @@ private[clickhouse] object BlabberRows {
     Columns.empty.copy(s1 = participant.nick, s2 = States(participant.state), n1 = participant.id, n2 = writes))
   /** The acknowledged state of `participant`: the acknowledged sequence (`n1`), the last sight (`t1`, and `a1` holds a
     * word exactly when there is one), the activity (`s1`) and the time of a person's report in milliseconds (`n2`, -1
-    * for none). */
+    * for none). `s2` preserves any microseconds below that millisecond. Rows written before the transfer command
+    * have no remainder, and retain their original meaning. */
+  private val MicrosPerMillis = 1000L
+  private val NanosPerMicro = 1000L
+  private def reportRemainder(at: Instant): Long = (at.getNano / NanosPerMicro) % MicrosPerMillis
+  private def report(seen: Row): Option[Instant] = {
+    val remainder = seen.columns.s2 match {
+      case "" => 0L
+      case text => text.toLongOption.filter(n => n > 0L && n < MicrosPerMillis).getOrElse(unreadable(Seen))
+    }
+    if (remainder != 0L && seen.columns.n2 < 0L) unreadable(Seen)
+    Option.when(seen.columns.n2 >= 0L)(Instant.ofEpochMilli(seen.columns.n2).plusNanos(remainder * NanosPerMicro))
+  }
   def seen(participant: Participant): Row = Row(Seen, Keys.participant(participant.room, participant.owner, participant.sessionKey), "",
-    Columns.empty.copy(s1 = Activities(participant.activity), n1 = participant.ackedSeq.toLong, n2 = participant.reportedAt.fold(-1L)(_.toEpochMilli),
+    Columns.empty.copy(s1 = Activities(participant.activity), s2 = participant.reportedAt.map(reportRemainder).filter(_ != 0L).fold("")(_.toString),
+      n1 = participant.ackedSeq.toLong, n2 = participant.reportedAt.fold(-1L)(_.toEpochMilli),
       t1 = participant.lastSeenAt.fold(0L)(micros), a1 = participant.lastSeenAt.fold(Vector.empty[String])(_ => Vector("seen"))))
   def participant(description: Row, seen: Row): Participant = {
     if (description.key != seen.key) unreadable(Seen)
@@ -108,7 +121,7 @@ private[clickhouse] object BlabberRows {
     blabber.domain.Participant(read.whole("id"), room, owner, read.text("nick"), Kinds.read(read.text("kind")), read.text("displayName"),
       read.optional("agent")(json => agent(read.nested(json))), sessionKey, read.text("about"), States.read(read.text("state")), Accepts.read(read.text("accept")),
       sequence(Seen, seen.columns.n1), Option.when(seen.columns.a1.nonEmpty)(ofMicros(seen.columns.t1)), read.instant("activeSince"),
-      Activities.read(seen.columns.s1), read.optional("leftAt")(instant(Participant, _)), Option.when(seen.columns.n2 >= 0)(Instant.ofEpochMilli(seen.columns.n2)))
+      Activities.read(seen.columns.s1), read.optional("leftAt")(instant(Participant, _)), report(seen))
   }
   /** How many writes that are no acknowledgement the description records. */
   def writes(description: Row): Long = description.columns.n2
