@@ -13,8 +13,9 @@ import io.circe.Json
 trait OpenedPayload extends AutoCloseable:
   /** The size in bytes of this opened file. */
   def size(): Long
-  /** Reads up to `maxBytes` from the byte offset, without a shared cursor. A read past or at the end
-    * returns an empty array, as does a zero-length read. The nonnegative range must fit in a Long.
+  /** Reads `maxBytes` from the byte offset, or the remaining bytes if fewer, without a shared cursor.
+    * A read past or at the end returns an empty array, as does a zero-length read. The nonnegative
+    * range must fit in a Long.
     */
   def read(offset: Long, maxBytes: Int): Array[Byte]
   /** Releases the opened version. Closing again is harmless; a closed handle refuses size and read. */

@@ -5,7 +5,7 @@ import cats.effect.unsafe.implicits.global
 import io.circe.parser.parse
 import java.io.IOException
 import java.nio.file.{Files,Path}
-import scala.util.Using
+import scala.util.{Try,Using}
 
 object PayloadsContract:
   val limits = Limits()
@@ -29,7 +29,7 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
   private val first = Exact.utf8("start")
   private val last = Exact.utf8("end")
   private val bytes = first ++ last
-  private val middle = 1L
+  private val middle = 2L
   private val block = 3
   private val replace = Exact.utf8("ar")
   private val badBytes = Exact.utf8("bad")
@@ -56,7 +56,9 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
   private def contents(p: Payloads, a: Artifact): Vector[Byte] =
     Using.resource(p.open(a,filePath))(_.read(0,bytes.length).toVector)
   private def refusesOpen(p: Payloads, a: Artifact, path: String): Unit =
-    intercept[Exception](Using.resource(p.open(a,path))(_ => ()))
+    val result = Try(p.open(a,path))
+    result.foreach(_.close())
+    assert(result.isFailure,s"opened $path")
 
   test("initialize prepares namespaces and preserves staged and live content when repeated") { run { p =>
     val staged = specimen()
@@ -296,13 +298,14 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     for (window,renamed) <- Vector("after_tree_fsync" -> false,"after_rename" -> true,
       "fsync_live_dir" -> true,"fsync_data_dir" -> true) do
       test(s"file system: reopen and recover after interruption at $window") {
-        val a = specimen().copy(state=UploadState.Publishing)
+        val a = specimen()
+        val publishing = a.copy(state=UploadState.Publishing)
         // Stop at the production fault seam, then close and reacquire the root; this does not simulate power loss.
         fs.directory.use { path =>
           fs.at(path).use { p => IO.blocking {
             p.initialize(); stageFull(p,a)
             val interrupted = new IOException(window)
-            val caught = intercept[IOException](p.publish(a,point => if point == window then throw interrupted))
+            val caught = intercept[IOException](p.publish(publishing,point => if point == window then throw interrupted))
             assert(caught eq interrupted)
           }} *> fs.at(path).use { p => IO.blocking {
             p.initialize()
@@ -326,6 +329,9 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
       Files.write(liveFile,first)
       assert(!p.structureComplete(a,true))
       assertEquals(intercept[DomainError](Using.resource(p.open(ready,filePath))(_ => ())).code,"unavailable")
+      stageFull(p,a)
+      assertEquals(contents(p,publish(p,a)),bytes.toVector)
+      assert(!p.complete(a,false))
     }}
     test("file system: payload open never follows a link to another artifact") { onDisk { (p,root) =>
       val a = specimen()
