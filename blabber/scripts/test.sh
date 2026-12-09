@@ -13,7 +13,13 @@ done
 status=0
 for part in "$@"; do
   case "$part" in
-    jvm) python3 nix/tests/with-owned-postgres.py bash blabber/scripts/test-postgres.sh || status=1 ;;
+    jvm)
+      if fixture=$(nix build --no-link --print-out-paths .#service-test-fixture-tools); then
+        "$fixture/bin/with-service-postgres" bash blabber/scripts/test-postgres.sh || status=1
+      else
+        status=1
+      fi
+      ;;
     clickhouse) bash blabber/scripts/test-clickhouse.sh || status=1 ;;
     mongodb) bash blabber/scripts/test-mongodb.sh || status=1 ;;
   esac
