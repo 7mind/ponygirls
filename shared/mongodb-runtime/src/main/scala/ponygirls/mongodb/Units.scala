@@ -103,8 +103,11 @@ sealed trait WriteUnit extends ReadUnit {
   /** Runs a step in this transaction. Reads see its writes and a successful step keeps them. For a failure named
     * by `refusal`, first undo every write through this unit since entry, newest first, then return `refusal`'s
     * answer. Documents (including ids and fields) and unique keys are as at entry. Earlier and later writes stay.
-    * Attempts nest; a failure not named by this or an enclosing attempt propagates and precludes commit. Store, driver and
-    * runtime failures are never refusals. A failed undo precludes commit. Even undone writes set [[wrote]] and
+    * An unnamed failure propagates out of this attempt. Its writes stay in the unit and join the journal of any
+    * enclosing attempt, which may undo them. As usual, the unit can commit only if its work returns. A batch
+    * update or delete selects its candidate documents at entry. Its one write rechecks the caller's filter only
+    * among those ids: even a filter on the statement clock or randomness cannot add a new candidate.
+    * Store, driver and runtime failures are never refusals. A failed undo precludes commit. Even undone writes set [[wrote]] and
     * move the head at commit. Both directions count against the unit's limits: declared room is used once across nested
     * steps; each document and its indexed values (including multikey entries) count even without a declaration,
     * and undo is charged for its writes as well. The journal holds at most
@@ -269,93 +272,46 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     def update(filter: Bson, update: Bson): Boolean = sent(collection.updateOne(session, filter, update).getMatchedCount > 0) {
       changed(filter, update, new FindOneAndUpdateOptions()).isDefined
     }
-    def updateAll(filter: Bson, update: Bson): Long = sent(collection.updateMany(session, filter, update).getMatchedCount) {
+    private def batch(filter: Bson)(write: (Bson, Vector[(BsonDocument, Long)]) => Long): Long = {
       val predicate = filter.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry)
-      val changes = update.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry)
-      val repeatable = repeatableFilter(predicate)
-      if (!repeatable && positional(changes)) {
-        // Both the target and its positional array binding must come from the same evaluation. Traverse the
-        // repeatable conjuncts in query order, not an imposed _id order. An index-key change may revisit a row.
-        val candidates = new BsonDocument()
-        predicate.entrySet().asScala.foreach { e => if (repeatableFilter(new BsonDocument(e.getKey, e.getValue))) candidates.append(e.getKey, e.getValue) }
-        val changedIds = mutable.HashSet.empty[AnyRef]
-        var scanned = false
-        foreach(Query(candidates)) { doc =>
-          scanned = true
-          val id = IndexEntries.key(doc.get("_id"))
-          if (!changedIds(id) && changed(Filters.and(key(doc), predicate), changes, new FindOneAndUpdateOptions()).nonEmpty) changedIds += id
-        }
-        if (scanned) changedIds.size.toLong else collection.updateMany(session, predicate, changes).getMatchedCount
-      } else {
-        // Capture without prescribing the update's plan or its visitation order: an earlier row of the native
-        // updateMany can free a unique key a later row takes. Charge each preimage before retaining it.
-        val images = mutable.ArrayBuffer.empty[(BsonDocument, Long)]
-        foreach(Query(predicate)) { before =>
-          val cost = layout.cost(Some(before), None)
-          attempts.observe(1, cost); images += ((before, cost))
-        }
-        writes()
-        val matched = if (repeatable) collection.updateMany(session, predicate, changes).getMatchedCount
-        else if (images.isEmpty) collection.updateMany(session, Filters.and(predicate, Filters.in("_id", java.util.List.of[BsonValue]())), changes).getMatchedCount
-        else {
-          // Freeze a volatile selection once, in the original matching cursor's order. No positional binding is
-          // needed here, so the writes can address those exact ids without a second evaluation of the selector.
-          images.iterator.map { (doc, _) => writes(); collection.updateOne(session, key(doc), changes).getMatchedCount }.sum
-        }
-        require(matched == images.size, "batch update and its preimages disagree in one snapshot")
-        val clearFirst = repeatable && images.size > 1 && layout.hasUniqueSecondary
-        var extraEntries = 0L
-        if (images.nonEmpty && layout.hasSecondary) images.foreach { (before, oldCost) =>
-          val next = after(before.get("_id"))
-          val cost = layout.cost(Some(before), Some(next))
-          attempts.observe(0, cost - oldCost)
-          if (clearFirst) extraEntries += oldCost + layout.cost(None, Some(next)) - cost
-        }
-        if (images.nonEmpty) attempts.inverse {
-          if (clearFirst) {
-            // A find need not visit these rows in the plan order of updateMany. Release all their unique keys
-            // before restoring any; charge the actual delete + insert rather than one replacement per row.
-            charge(images.size.toLong, extraEntries)
-            images.reverseIterator.foreach { (doc, _) => writes(); require(collection.deleteOne(session, key(doc)).getDeletedCount == 1, "batch document missing at undo") }
-            images.iterator.foreach { (doc, _) => writes(); collection.insertOne(session, doc) }
-          } else images.reverseIterator.foreach((doc, _) => replace(doc))
+      val images = Vector.newBuilder[(BsonDocument, Long)]
+      foreach(Query(predicate)) { before =>
+        val cost = layout.cost(Some(before), None)
+        attempts.observe(1, cost); images += ((before, cost))
+      }
+      val selected = images.result()
+      val ids = Doc("$literal" -> Doc.array(selected.map(_._1.get("_id"))))
+      val member = Doc("$in" -> Doc.array(List(Doc.text("$_id"), ids)))
+      // A residual boolean test, not an _id index scan: preserve the caller's traversal order (a unique key may
+      // be freed before it is taken). Only the caller's matcher supplies the positional array binding.
+      val guard = Filters.expr(Doc("$eq" -> Doc.array(List(member, Doc.flag(true)))))
+      writes()
+      write(Filters.and(predicate, guard), selected)
+    }
+    def updateAll(filter: Bson, update: Bson): Long = sent(collection.updateMany(session, filter, update).getMatchedCount) {
+      batch(filter) { (restricted, images) =>
+        val matched = collection.updateMany(session, restricted, update).getMatchedCount
+        if (matched > 0) {
+          val clearFirst = images.size > 1 && layout.hasUniqueSecondary
+          var extraEntries = 0L
+          if (layout.hasSecondary) images.foreach { (before, oldCost) =>
+            val next = after(before.get("_id"))
+            val cost = layout.cost(Some(before), Some(next))
+            attempts.observe(0, cost - oldCost)
+            if (clearFirst) extraEntries += oldCost + layout.cost(None, Some(next)) - cost
+          }
+          attempts.inverse {
+            if (clearFirst) {
+              // The preimage read need not visit these rows in the batch update's order. Release all their
+              // unique keys before restoring any and count the extra writes.
+              charge(images.size.toLong, extraEntries)
+              images.reverseIterator.foreach { (doc, _) => writes(); require(collection.deleteOne(session, key(doc)).getDeletedCount == 1, "batch document missing at undo") }
+              images.iterator.foreach { (doc, _) => writes(); collection.insertOne(session, doc) }
+            } else images.reverseIterator.foreach((doc, _) => replace(doc))
+          }
         }
         matched
       }
-    }
-    private def positional(changes: BsonDocument): Boolean = changes.values().asScala.exists { args =>
-      args.isDocument && args.asDocument.keySet.asScala.exists(_.split("\\.", -1).contains("$"))
-    }
-    // A native bulk command is safe to journal by a separate read only for a selector whose answer cannot
-    // change between statements in this snapshot. Unknown operators take the single-evaluation path too.
-    private def repeatableFilter(value: BsonValue): Boolean = value match {
-      case doc: BsonDocument => doc.entrySet().asScala.forall { field =>
-        val k = field.getKey
-        if (k == "$expr") repeatableExpression(field.getValue)
-        else if (!k.startsWith("$") || OpenUnit.NestedMatchers(k)) repeatableFilter(field.getValue)
-        else OpenUnit.LiteralMatchers(k)
-      }
-      case array: BsonArray => array.iterator().asScala.forall(repeatableFilter)
-      case _ => true
-    }
-    private def repeatableExpression(value: BsonValue): Boolean = value match {
-      case doc: BsonDocument => doc.entrySet().asScala.forall { field =>
-        val k = field.getKey
-        k == "$literal" || k == "$const" || ((!k.startsWith("$") || OpenUnit.RowExpressions(k)) && repeatableExpression(field.getValue))
-      }
-      case array: BsonArray => array.iterator().asScala.forall(repeatableExpression)
-      case text: BsonString => !text.getValue.startsWith("$$") || Set("$$ROOT", "$$CURRENT")(text.getValue.takeWhile(_ != '.'))
-      case _ => true
-    }
-    private def eachMatch(filter: Bson)(change: Bson => Option[BsonDocument]): Long = {
-      var matched = 0L
-      var before = change(filter)
-      while (before.nonEmpty) {
-        matched += 1
-        val afterId = Doc("$gt" -> Doc.array(List(Doc.text("$_id"), Doc("$literal" -> before.get.get("_id")))))
-        before = change(Filters.and(filter, Doc("$expr" -> afterId)))
-      }
-      matched
     }
     def upsert(filter: Bson, update: Bson): Unit = sent { collection.updateOne(session, filter, update, new UpdateOptions().upsert(true)); () } {
       // The driver's findOneAndUpdate returns only `value`; an upsert also needs the server-generated id when
@@ -379,16 +335,19 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     }
     def delete(id: String): Boolean = sent(collection.deleteOne(session, Filters.eq("_id", id)).getDeletedCount > 0)(remove(Filters.eq("_id", id), new FindOneAndDeleteOptions()).isDefined)
     def deleteAll(filter: Bson): Long = sent(collection.deleteMany(session, filter).getDeletedCount) {
-      val options = new FindOneAndDeleteOptions().sort(Doc("_id" -> Doc.int(1)))
-      eachMatch(filter)(selected => remove(selected, options))
+      batch(filter) { (restricted, images) =>
+        val deleted = collection.deleteMany(session, restricted).getDeletedCount
+        // The second evaluation need not delete every candidate. Insert missing preimages and leave existing
+        // ones as at entry, without assuming that a count identifies the deleted ids.
+        if (deleted > 0) attempts.inverse { images.reverseIterator.foreach { (doc, _) =>
+          writes(); collection.replaceOne(session, key(doc), doc, new ReplaceOptions().upsert(true))
+        } }
+        deleted
+      }
     }
   }
 }
 
 private object OpenUnit {
-  val NestedMatchers = Set("$and", "$or", "$nor", "$not", "$elemMatch", "$all")
-  val LiteralMatchers = Set("$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$type", "$mod", "$size", "$regex", "$options",
-    "$bitsAllSet", "$bitsAnySet", "$bitsAllClear", "$bitsAnyClear", "$geoWithin", "$geoIntersects", "$near", "$nearSphere", "$minDistance", "$maxDistance", "$text", "$jsonSchema", "$comment")
-  val RowExpressions = Set("$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$cmp", "$and", "$or", "$not", "$in", "$add", "$subtract", "$multiply", "$divide", "$ifNull", "$cond")
   val NamespaceNotFound = 26
 }

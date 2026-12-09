@@ -20,8 +20,10 @@ was measured.
     Writing units of one process run one at a time, in the order they arrive.
   - `direct`: calls outside any unit, for the layout alone. `prepare()` lays a database out as a store (its head,
     where it has none) and `ensure(collection, indexes)` makes collections and indexes where they are missing, and
-    refuses a collection that exists with a collation of its own: a store's keys compare as their bytes. No other
-    document is written outside a unit.
+    refuses a collection that exists with a collation of its own: a store's keys compare as their bytes. Supported
+    indexes are ascending and descending field indexes, including compound, unique and multikey indexes. Other
+    kinds (including text, wildcard, hashed and geospatial) are refused by name. No other document is written
+    outside a unit.
 - `ReadUnit`, `WriteUnit`: `in(collection)` gives the collection as the unit sees it (`Reads`: `get`, `all`, `first`,
   `foreach`, `count`, `aggregate`; `Writes` adds `insert`, `insertAll`, `put`, `update`, `updateAll`, `upsert`,
   `updated`, `delete`, `deleteAll`); `now` is the server's clock, read once a unit; `head` counts the writing units
@@ -30,10 +32,10 @@ was measured.
 - `WriteUnit.attempt(step)(refusal)` is a logical savepoint within the same transaction. Reads see the step's
   writes; a successful step keeps them. For a failure the caller names, the unit undoes every write since entry,
   newest first, before invoking `refusal`. This restores document ids and fields and frees unique keys, including
-  for writes made by another adapter through the same unit. Earlier writes stay. Attempts nest. A failure that neither the step nor an
-  enclosing attempt names prevents commit even if the unit's work catches it. Driver and runtime failures are not
-  refusals. If undo fails, the unit cannot commit. An undone write still counts for `wrote` and for the head at
-  commit.
+  for writes made by another adapter through the same unit. Earlier writes stay. A failure not named by `refusal`
+  propagates out of `attempt`; its writes stay in the unit and join the journal of any enclosing attempt, which
+  may undo them. As usual, the unit can commit only if its work returns. Driver and runtime failures are never
+  refusals, and a failed undo prevents commit. An undone write still counts for `wrote` and for the head at commit.
 - `Doc` and `Stored`: the values of a stored document with explicit BSON types, and their reads, which fail
   `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds. A vector of
   single-precision numbers is BSON's binary vector (`Doc.vector`), which the server's `$similarityCosine` reads.
@@ -139,12 +141,13 @@ against the remaining unit budget; it does not refund the forward charges. A ref
 undone is not replayed or charged again by the outer step.
 
 The journal holds at most `min(unitDocuments, unitIndexEntries)` preimages or inserted ids across all active steps,
-each at most one BSON document (16 MiB). For a selector known to be repeatable, a batch update captures preimages and runs the
-original `updateMany`, leaving index choice and update order to the server. When several rows may exchange unique
-keys, undo deletes those rows before reinserting their preimages, and counts both writes. Other selectors (including randomness, the statement clock and user code) are evaluated once: the unit writes
-the ids selected by the original cursor in its order, or, for a positional update, tests the selector on each
-candidate in the write that binds the array position and returns the preimage. Undo can exceed a bound even when the step fit; the transaction
-then aborts.
+each at most one BSON document (16 MiB). In an attempt, `updateAll` and `deleteAll` first read the documents the
+caller’s filter selects. One batch write then applies that same filter restricted to the captured ids; the filter
+still binds positional updates. A filter that reads the statement clock or randomness selects candidates when the
+write begins; the batch statement can change only documents among them. Indexed replacements can also require
+reads by id for accounting, not for selection. When several rows may exchange unique keys, undo deletes those rows
+before reinserting their preimages, and counts both writes. Undo can exceed a bound even when the step fit; the
+transaction then aborts.
 
 ## What was measured
 

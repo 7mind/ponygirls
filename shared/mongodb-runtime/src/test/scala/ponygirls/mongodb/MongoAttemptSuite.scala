@@ -150,14 +150,26 @@ class MongoAttemptSuite extends ServerSuite {
     assertEquals(failure.failureClass, StorageFailureClass.UnitTooLarge); assertEquals(store.read(_.head), 0L); assertEquals(db.rows("u") ++ db.rows("t"), Vector.empty)
   }
 
-  database.test("catching an unnamed failure in work cannot commit the attempted row or the head") { db =>
+  database.test("work that catches an unnamed failure keeps its writes") { db =>
     val store = db.store()
-    val problem = new IllegalArgumentException("unnamed")
-    val error = intercept[IllegalArgumentException] { store.write { unit =>
+    store.write { unit =>
+      val problem = new IllegalArgumentException("unnamed")
       val caught = intercept[IllegalArgumentException] { unit.attempt[Unit] { unit.in("t").insert(row("a", 1)); throw problem }(PartialFunction.empty) }
       assert(caught eq problem)
-    } }
-    assert(error eq problem); assertEquals(store.read(unit => (unit.head, rows(unit))), (0L, Vector.empty[BsonDocument]))
+    }
+    assertEquals(store.read(unit => (unit.head, rows(unit))), (1L, Vector(row("a", 1))))
+  }
+
+  database.test("an enclosing step that catches an unnamed failure and raises its own refusal undoes the inner write") { db =>
+    val store = db.store()
+    store.write { unit =>
+      unit.in("t").insert(row("before", 1))
+      unit.attempt[Unit] {
+        try unit.attempt[Unit] { unit.in("t").insert(row("inner", 2)); throw new IllegalArgumentException("inner") }(PartialFunction.empty)
+        catch { case _: IllegalArgumentException => throw Refused }
+      } { case Refused => () }
+    }
+    assertEquals(store.read(rows), Vector(row("before", 1)))
   }
 
   database.test("reentering the store is a runtime failure, not a catch-all refusal") { db =>
@@ -214,7 +226,7 @@ class MongoAttemptSuite extends ServerSuite {
     assertEquals(store.read(rows), Vector(original))
   }
 
-  database.test("a volatile batch predicate is tested in the write that captures the positional update's preimage") { db =>
+  database.test("a positional batch keeps its array binding alongside the captured-id restriction") { db =>
     val store = db.store(); val before = original.map(_.clone().append("items", Doc.texts(List("x", "y"))))
     store.write { unit =>
       val view = unit.in("t"); view.insertAll(before)
@@ -226,6 +238,28 @@ class MongoAttemptSuite extends ServerSuite {
     }
     assertEquals(store.read(rows), before)
   }
+  database.test("a clock-dependent batch changes all selected rows or none with one server write") { db =>
+    val store = db.store(); val before = (1 to 12).map(n => row(n.toString, n)).toVector
+    // Millisecond parity may change between selection and update, but $$NOW is identical for every row of
+    // one statement. Either result is valid; neither a partial update nor many update statements is valid.
+    val millis = Doc("$toLong" -> Doc.text("$$NOW"))
+    val parity = Doc("$mod" -> Doc.array(List(millis, Doc.long(2))))
+    val selected = Filters.expr(Doc("$eq" -> Doc.array(List(parity, Doc.long(0)))))
+    val allByClock = Filters.expr(Doc("$gte" -> Doc.array(List(millis, Doc.long(Long.MinValue)))))
+    store.write { unit =>
+      val view = unit.in("t"); view.insertAll(before)
+      val commands = db.ran("update")
+      assertEquals(unit.attempt(view.updateAll(allByClock, Updates.set("eligible", true)))(PartialFunction.empty), before.size.toLong)
+      assertEquals(db.ran("update") - commands, 1L)
+      val n = unit.attempt(view.updateAll(selected, Updates.set("changed", true)))(PartialFunction.empty)
+      assertEquals(db.ran("update") - commands, 2L)
+      assert(n == 0 || n == before.size); assertEquals(view.count(Filters.eq("changed", true), None), n)
+      val deletes = db.ran("delete")
+      assertEquals(unit.attempt(view.deleteAll(allByClock))(PartialFunction.empty), before.size.toLong)
+      assertEquals(db.ran("delete") - deletes, 1L)
+    }
+  }
+
   database.test("a native batch can report a modification even when the fields it leaves are unchanged") { db =>
     val store = db.store(); val before = Doc("_id" -> Doc.text("a"), "values" -> Doc.texts(List("a", "b")))
     store.write { unit =>

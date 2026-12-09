@@ -10,7 +10,6 @@ private[mongodb] final class Attempts(charge: (Long, Long) => Unit) {
   private var undo = List.empty[() => Unit]
   private final class Frame {
     val mark = undo
-    var unnamed = Option.empty[Throwable]
     var documents = 0L
     var entries = 0L
     var documentCredit = 0L
@@ -68,23 +67,19 @@ private[mongodb] final class Attempts(charge: (Long, Long) => Unit) {
     val frame = new Frame
     frames = frame :: enclosing
     var reverted = false
-    def escaping(error: Throwable): Nothing = {
-      if (enclosing.isEmpty) failed = Some(error) else enclosing.head.unnamed = Some(error)
-      throw error
-    }
     val answer = try {
-      try { val result = step; check(); frame.unnamed.foreach(throw _); Right(result) } catch {
-        case _: Throwable if failed.nonEmpty => throw failed.get
-        case error: Throwable if domain(error) && refusal.isDefinedAt(error) =>
-          call {
-            if (undo ne frame.mark) charge(frame.documents + frame.documentCredit, frame.entries + frame.entryCredit)
-            while (undo ne frame.mark) { undo.head(); undo = undo.tail }
-            reverted = true
-          }
-          Left(error)
-        case error: Throwable if !domain(error) => failed = Some(error); throw error
-      }
-    } catch { case error: Throwable => escaping(error) } finally {
+      val result = step; check(); Right(result)
+    } catch {
+      case _: Throwable if failed.nonEmpty => throw failed.get
+      case error: Throwable if domain(error) && refusal.isDefinedAt(error) =>
+        call {
+          if (undo ne frame.mark) charge(frame.documents + frame.documentCredit, frame.entries + frame.entryCredit)
+          while (undo ne frame.mark) { undo.head(); undo = undo.tail }
+          reverted = true
+        }
+        Left(error)
+      case error: Throwable if !domain(error) => failed = Some(error); throw error
+    } finally {
       frames = enclosing
       // An unnamed failure may pass to an enclosing attempt that *does* name it.
       if (enclosing.isEmpty) undo = Nil
@@ -94,6 +89,6 @@ private[mongodb] final class Attempts(charge: (Long, Long) => Unit) {
         parent.documentCredit += frame.documentCredit; parent.entryCredit += frame.entryCredit
       }
     }
-    try answer.fold(refusal, identity) catch { case error: Throwable => escaping(error) }
+    answer.fold(refusal, identity)
   }
 }

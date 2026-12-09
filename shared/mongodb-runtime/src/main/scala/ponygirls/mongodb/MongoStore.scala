@@ -264,7 +264,9 @@ final class Direct private[mongodb] (store: MongoStore, database: MongoDatabase)
   /** Whether [[prepare]] has laid the database out. */
   def prepared: Boolean = call(collection(MongoStore.StoreCollection).find(Filters.eq("_id", MongoStore.HeadId)).first() != null)
   /** The collection `name` with `indexes`, made where they are missing. An index of one of the names that exists
-    * with other keys or another uniqueness is refused by the server (`store-fault`), never replaced.
+    * with other keys or another uniqueness is refused by the server (`store-fault`), never replaced. Only ascending
+    * and descending field indexes, including compound and multikey ones, are supported. Other kinds are refused
+    * before any part of the layout is installed.
     *
     * A collection that exists with a collation of its own is refused, `store-layout`, and no index of it is made:
     * every store on this runtime compares its keys as their bytes, which is the server's simple collation, and under
@@ -273,10 +275,15 @@ final class Direct private[mongodb] (store: MongoStore, database: MongoDatabase)
     * exists with other options than these statements give one, and not of one that a store made: such a collection
     * costs no statement more. */
   def ensure(name: String, indexes: Seq[Index]): Unit = call {
+    val models = indexes.iterator.map { index =>
+      val keys = index.keys.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry)
+      IndexEntries.requireSupported(keys)
+      new IndexModel(keys, new com.mongodb.client.model.IndexOptions().name(index.name).unique(index.unique))
+    }.toVector
     try database.createCollection(name) catch { case exists: MongoCommandException if exists.getErrorCode == Direct.NamespaceExists =>
       if (collated(name)) throw MongoFailure(MongoFailure.Kind.Layout, None, Some(new IllegalStateException(s"the collection $name was made with a collation of its own")))
     }
-    if (indexes.nonEmpty) collection(name).createIndexes(indexes.map(index => new IndexModel(index.keys, new com.mongodb.client.model.IndexOptions().name(index.name).unique(index.unique))).asJava)
+    if (models.nonEmpty) collection(name).createIndexes(models.asJava)
     ()
   }
   /** Whether the collection `name` exists with a collation of its own, as the server lists its options. */

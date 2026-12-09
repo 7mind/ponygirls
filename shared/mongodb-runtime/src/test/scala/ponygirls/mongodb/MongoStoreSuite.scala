@@ -249,6 +249,15 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(kind(store.direct.ensure("t", List(Index("t_n", Indexes.ascending("n"), unique = false)))), Some(MongoFailure.Kind.Fault))
   }
 
+  database.test("ensure refuses index kinds the unit cannot count and names the kind before installing indexes") { db =>
+    val store = db.store(); store.direct.ensure("t", Nil)
+    for ((kind, key) <- Seq("text" -> Indexes.text("body"), "wildcard" -> Indexes.ascending("part.$**"), "hashed" -> Indexes.hashed("hash"),
+      "2dsphere" -> Indexes.geo2dsphere("point"), "2d" -> Indexes.geo2d("point"))) {
+      val error = intercept[IllegalArgumentException] { store.direct.ensure("t", Seq(Index("ordinary", Indexes.descending("n"), false), Index("unsupported", key, false))) }
+      assert(error.getMessage.contains(kind)); assertEquals(db.indexes("t"), Set("_id_"))
+    }
+  }
+
   database.test("a collection that was made with a collation of its own is refused store-layout where it is ensured, and no index of it is made: the keys of a store compare as their bytes; a collection that a store made costs no listing") { db =>
     val store = db.store()
     def listings(work: => Any): Long = { val before = db.ran("listCollections"); work; db.ran("listCollections") - before }
