@@ -11,6 +11,9 @@ private[clickhouse] object MetadataRows:
   given Codec[UploadState] = Codec.from(Decoder.decodeString.map(UploadState.parse),Encoder.encodeString.contramap(_.wire))
   given Codec[Visibility] = Codec.from(Decoder.decodeString.map(Visibility.parse),Encoder.encodeString.contramap(_.wire))
   given Codec[ArtifactKind] = Codec.from(Decoder.decodeString.map(ArtifactKind.parse),Encoder.encodeString.contramap(_.wire))
+  // Persist the original binary64 bits, including signed zero and adjacent instants.
+  private given Codec[Double] = Codec.from(Decoder.decodeLong.map(java.lang.Double.longBitsToDouble),
+    Encoder.encodeLong.contramap(java.lang.Double.doubleToRawLongBits))
   private def codec[A](read: Decoder[A],write: A => Json): Codec[A] = Codec.from(read,Encoder.instance(write))
   given Codec[Artifact] = codec(Decoder.instance { c =>
     for
@@ -141,7 +144,9 @@ private[clickhouse] object MetadataRows:
 
   def header(a: Artifact): Row = encode(ManureKinds.Artifact,a.id,a.copy(manifestJson = ""))
   def listed(a: Artifact): Row =
-    encode(ManureKinds.Listed,a.id,a.copy(manifestJson = "",externalPasswordHash = None)).copy(columns = Columns.empty.copy(
+    // CataloguePolicy only needs the searchable header. A receipt's activity update must not rewrite the listing.
+    val summary = a.copy(createdByToken = "",lastActivityAt = a.createdAtSeconds,manifestJson = "",externalPasswordHash = None)
+    encode(ManureKinds.Listed,a.id,summary).copy(columns = Columns.empty.copy(
       s1 = a.state.wire,s2 = a.createdByUser,n1 = a.reservedBytes,
       a1 = Vector(a.name,a.visibility.wire,a.state.wire,a.kind.wire,a.createdByUser,a.hostname.getOrElse(""),
         a.projectPath.getOrElse(""),a.reservedBytes.toString) ++ a.tags))
