@@ -141,6 +141,31 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((refusals.map(refused => (refused.code,refused.detail)),embedder.queries),(List.fill(2)(("invalid","invalid archive cursor")),Nil))
   }}
 
+  /** An embedding service that fails: every request of a query's vector is counted and refused. */
+  private final class FailingEmbedder extends Embedder {
+    var queries=List.empty[String]
+    def query(owner: String,text: String): IO[List[Double]] = IO { queries=queries:+text }.flatMap(_ => IO.raiseError(new RuntimeException("the embedding service is down")))
+    def documents(owner: String,texts: List[String]): IO[List[List[Double]]] = IO.raiseError(new AssertionError("an archive read must not embed documents"))
+  }
+  test("ruling 6 of unit D of the one retrieval (6.2, OR.R40): a search whose every clause is dropped asks for no embedding: `alpha AND NOT alpha` is answered through the application with no row and a total of zero and sends the embedding service no request, and with an embedding service that fails the answer is the same and not `unavailable`; the list of the same expression embeds its term, and the search of `alpha` is refused `unavailable` by that service") { database { s =>
+    val db=s.db; val archive=s.postgres; val config=s.config
+    def application(embedder: Embedder): Application = new Application(archive,archive,new PostgresSearch(db,archive,config),embedder,new Auth(db,config),new PostgresEpochs(db),new CollectorProgress(new PostgresCollectorProgressStore(db),Clock.systemUTC()),s.archiveIndex,new PostgresActivity(db,Clock.systemUTC()),new PostgresExpressionHintIndex(db,archive,Clock.systemUTC()),ModelFixtures.usage(config))
+    stored(s,"alpha and beta")
+    val reader=Identity(UserInfo("a","a",List(Scope.Read)),false,"synthetic")
+    val q=query("alpha AND NOT alpha",relevance=true,limit=10)
+    assertEquals(ArchiveClauses.route(q,ArchiveExpression.parse(q.expression)),ClauseRoute.Clauses(Nil))
+    val empty=Result.ArchiveSearch(ArchiveSearchResult(ArchiveResult(Nil,0L,None,ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg),true),Nil))
+    def searched(app: Application,asked: ArchiveQuery): Either[(String,String),Result] =
+      try Right(app.read(ReadAccess.current(reader),Operation.ArchiveSearch(asked)).unsafeRunSync()) catch { case refused: DomainError => Left((refused.code,refused.detail)) }
+    val counting=new CountingEmbedder; val failing=new FailingEmbedder
+    assertEquals((searched(application(counting),q),counting.queries,searched(application(failing),q),failing.queries),(Right(empty),Nil,Right(empty),Nil))
+    // The controls: the list of the same expression is not answered by clauses and embeds its term; a search with a
+    // clause asks the failing service for the clause's text and is refused.
+    application(counting).operation(reader,ClientEnvelope(UUID.randomUUID(),Operation.Archive(q))).unsafeRunSync()
+    assertEquals(counting.queries,List("alpha"))
+    assertEquals((searched(application(failing),query("alpha",relevance=true,limit=10)),failing.queries),(Left(("unavailable","query embedding unavailable")),List("alpha")))
+  }}
+
   test("specified: the statement of a sentence has one window and one rank, and in the default mode one word relation and one metadata relation") { database { s =>
     assertEquals(relations(statement(s,sentence,true)),Map('q'->1,'w'->1,'v'->1,'a'->1,'r'->1),"hybrid, ordered by relevance")
     assertEquals(relations(statement(s,sentence,false)),Map('q'->1,'w'->1,'v'->1,'a'->1),"hybrid")
