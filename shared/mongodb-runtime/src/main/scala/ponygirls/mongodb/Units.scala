@@ -85,6 +85,8 @@ sealed trait Writes extends Reads {
 /** One state of the store: everything a unit reads, in any collection and by any call, is of the state of one instant,
   * whatever commits meanwhile. A unit that only reads waits for no unit that writes, of this process or another. */
 sealed trait ReadUnit {
+  /** The store's configured bound for a statement, before limiting it by the remaining unit time. */
+  def statementLimit: FiniteDuration
   /** The collection `name` of the store's database. A collection that does not exist reads as an empty one. */
   def in(name: String): Reads
   /** The store's clock, the primary's, read by the unit's first call of this and the same for every later one: the one
@@ -149,6 +151,7 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     this.documents = counted._1
     this.indexEntries = counted._2
   }
+  def statementLimit: FiniteDuration = limits.statement
   private[mongodb] def aged: Boolean = System.nanoTime() - opened >= limits.unit.toNanos
   /** The time a statement sent now may take on the server: `asked`, or the store's bound of a statement, and no more
     * than the unit has left. A unit with nothing left sends nothing more. */
