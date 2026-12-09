@@ -45,7 +45,7 @@ final class ClickHousePurgedTogetherSuite extends ServerSuite with SentStatement
         // sources at 32, 36, 40, 44 and 48, and the last key is asked again.
         assertEquals(apart, List("opening read", key(Names.Rule)) ++ List(5, 4, 3, 2, 1).map(range(Names.Source, _)) ++ List(5, 4, 3, 2, 1).map(range(Names.Job, _)) ++
           List(range(Names.Publication, 5), range(Names.Publication, 1), accepted, "block", "read-back"))
-        assertEquals(each, List("opening read", key(Names.Rule)) ++ List.fill(3)(List(key(Names.Source), key(Names.Job), key(Names.Publication), accepted)).flatten ++ List("block", "read-back"))
+        assertEquals(each, List("opening read") ++ List.fill(3)(List(key(Names.Rule), key(Names.Source), key(Names.Job), key(Names.Publication), accepted)).flatten ++ List("block", "read-back"))
         assertEquals(nothing, List("opening read"))
         assertEquals(left.hits.map(_.id).toSet, ordered.toSet -- neighbours -- scattered -- singly)
       }

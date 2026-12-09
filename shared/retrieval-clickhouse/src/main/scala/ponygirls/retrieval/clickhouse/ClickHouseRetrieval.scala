@@ -181,34 +181,12 @@ final class ClickHouseRetrieval(val namespace: String, val profile: Option[Retri
     * for its own units; a caller with units of its own maps it the same way). */
   def on(view: WriteView): RetrievalUnit = new RetrievalWrites(this, view)
 
-  /** One unit's part of laying the namespace out, inside a unit of the caller: for a service that records a layout
-    * of its own in the same unit. Nothing where the namespace's layout row has this binary's number
-    * ([[ClickHouseRetrieval.Layout]]), `config` where it has another. Else it reads a page of the namespace's jobs
-    * from the key `beyond` on (1 000 jobs, with their sources' rows by ranges of keys) and gives each unfinished job
-    * of layout 1 its row of the queue; the unit of the last page writes the layout's row. Returns the key the
-    * caller's next unit goes on beyond, None once the namespace is laid out. A unit writes two rows for a job at the
-    * most: 2 000 row versions, far within the engine's bound of a unit. */
+  /** Startup in a caller's unit: validate the lexical layout or bind an empty namespace. Old or unmarked
+    * retrieval data is `config` and requires rebuilding, never converted. Within a compatible namespace,
+    * lay out at most 1,000 queue jobs; return the continuation key, or None when complete. */
   def migrate(view: WriteView, beyond: Option[String]): Option[String] = new RetrievalWrites(this, view).layOut(beyond)
-  /** Brings the namespace's rows to the layout this binary writes, in units of `engine`, one for each 1 000 jobs:
-    * what a service calls at its start, after `createTables`. Layout 2 has, for each job that can be claimed, a row
-    * of the queue; a namespace written by an earlier binary (layout 1) holds jobs without one, which no claim would
-    * ever find. Each such job, queued, claimed or returned with a back-off, gets its row here from its own row and
-    * its source's; a finished or superseded job needs none. The last unit records the number.
-    *
-    * Repeatable. A namespace that has the number costs one read. After an interruption the step begins again and
-    * passes over the jobs it has given their rows. It may run beside units of this binary that write the namespace:
-    * every unit is isolated, and one that loses its slot fails `conflict-with-writer` and may be made again.
-    *
-    * '''Never beside an earlier binary.''' Every process of the earlier binary is stopped before this call is first
-    * made, and none is started afterwards: a service's managed units do that, and by hand it is the operator's
-    * rule. A service's own layout number keeps an earlier binary from starting (Haystack's); nothing stops one
-    * that already runs. Such a process leaves jobs without a row of the queue, which no claim finds and no call
-    * reports (they stay `pending` in the queries that have them in scope), and rows of the queue that no job
-    * names, on which every claim fails with the invariant's message. Nothing in this adapter repairs such a store:
-    * this call finds the layout's row and reads no job, and neither a purge nor a new head removes a row that no
-    * job names.
-    *
-    * `config` for a namespace whose layout row has another number than this binary's: a later binary wrote it. */
+  /** Runs the startup check and queue pages after `createTables`. Repeatable on a compatible namespace;
+    * stop earlier binaries and rebuild an incompatible namespace from authoritative projections. */
   def migrate(engine: ClickHouseEngine): IO[Unit] = {
     def from(beyond: Option[String]): IO[Unit] = engine.write(migrate(_, beyond)).flatMap(next => if (next.isEmpty) IO.unit else from(next))
     from(None)

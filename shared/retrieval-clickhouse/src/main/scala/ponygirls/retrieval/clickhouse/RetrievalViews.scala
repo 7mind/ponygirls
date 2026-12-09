@@ -52,33 +52,23 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   protected val statements: RetrievalStatements = index.statements
   protected val controls: Boolean = index.controlsIndexing
 
-  // The lexical marker is independent of the job queue and of the embedding profile. Never reuse its verdict
-  // across units: another committed head may have changed the rule even on a handle that is already open.
-  private var needsBinding = false
-  private var checkedRule = false
-  protected def checkRule(): Unit = if (!checkedRule) {
-    val digest = LexicalRule.id.specSha256
-    view.get(Names.Rule, index.namespaceKey) match {
-      case Some(row) =>
-        RetrievalChecks(row.body == digest && row.columns.n1 == ClickHouseRetrieval.Layout, "config",
-          s"incompatible lexical rule or chunk layout in ${index.namespace}: rebuild the retrieval namespace")
-      case None =>
-        needsBinding = true
-        RetrievalChecks(view.get(Names.Layout, index.namespaceKey).isEmpty, "config", ClickHouseRetrieval.OtherLayout)
-        val data = List(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due)
-        RetrievalChecks(!data.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty),
-          "config", s"missing lexical rule in ${index.namespace}: rebuild the retrieval namespace")
-    }
-    checkedRule = true
+  // Check once per operation, not per view: even another view's marker at this snapshot can be an
+  // uncommitted write which the caller of WriteView.attempt is about to drop.
+  protected def checkRule(): Boolean = view.get(Names.Rule, index.namespaceKey) match {
+    case Some(row) =>
+      RetrievalChecks(row.body == LexicalRule.id.specSha256 && row.columns.n1 == ClickHouseRetrieval.Layout, "config",
+        s"incompatible lexical rule or chunk layout in ${index.namespace}: rebuild the retrieval namespace")
+      true
+    case None =>
+      RetrievalChecks(view.get(Names.Layout, index.namespaceKey).isEmpty, "config", ClickHouseRetrieval.OtherLayout)
+      val data = List(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due)
+      RetrievalChecks(!data.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty),
+        "config", s"missing lexical rule in ${index.namespace}: rebuild the retrieval namespace")
+      false
   }
-  protected def bindRule(write: WriteView): Unit = {
-    checkRule()
-    // A caller may drop the attempt that held our first put. Until the binding is observed in the store,
-    // include the same marker in each write; the engine retains one row per key in the unit.
-    if (needsBinding) {
-      write.put(ponygirls.clickhouse.Row(Names.Rule, index.namespaceKey, LexicalRule.id.specSha256,
-        ponygirls.clickhouse.Columns.empty.copy(n1 = ClickHouseRetrieval.Layout)))
-    }
+  protected def bindRule(write: WriteView): Unit = if (!checkRule()) {
+    write.put(ponygirls.clickhouse.Row(Names.Rule, index.namespaceKey, LexicalRule.id.specSha256,
+      ponygirls.clickhouse.Columns.empty.copy(n1 = ClickHouseRetrieval.Layout)))
   }
 
   protected def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value), "invalid", "invalid Unicode retrieval value")
@@ -312,7 +302,6 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     val target = index.profile.fold("")(_.id)
     val key = keyOf(source.id)
     val digest = ChunkRows.digest(source.chunks)
-    checkRule()
     val old = held(key)
     old.foreach { row =>
       RetrievalChecks(row.version != source.version || row.digest == digest, "conflict", "source version reused with different retrieval content")
@@ -539,7 +528,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   /** The job's row is deleted or gives way to another job's: its row of the queue goes with it. */
   private def unqueue(key: String, job: JobRow): Unit = { settled = true; job.queue.foreach { at => unqueued = true; view.delete(Names.Due, queueKey(job, at, key)) } }
 
-  def put(source: SourceProjection): Unit = write(projecting(source, this.source), allowed, job)
+  def put(source: SourceProjection): Unit = write(projecting(source, key => { bindRule(view); this.source(key) }), allowed, job)
 
   /** `put` of each, with what the projections read of the store read together: the sources' rows by ranges of keys
     * ([[held]]), then, for the new heads, the owners' preferences in one statement and the jobs they replace by ranges
@@ -551,6 +540,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     else {
       // The rows of the sources whose ids can name one: `put`'s checks refuse the others below, in the order of `sources`.
       val rows = held(Names.Source, sources.collect { case source if names(source.id) => keyOf(source.id) })
+      bindRule(view)
       val asked = sources.map(projecting(_, key => rows.get(key).map(SourceRow.of)))
       val allows = allowing(asked.filter(one => one.changed || one.projected.parked).map(_.owners))
       // Without a profile a new head supersedes the unfinished job of any earlier head; with one it replaces the job of the head before it.
@@ -561,7 +551,6 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   /** What `put` writes for a projection that passed its checks. `allowed`: whether the owners under these keys each
     * allow indexing; `job`: the job under a source's key. */
   private def write(asked: Projecting, allowed: Vector[String] => Boolean, job: String => Option[JobRow]): Unit = {
-    bindRule(view)
     val (source, key, projected, old) = (asked.source, asked.key, asked.projected, asked.old)
     if (asked.changed) {
       // A head whose owners do not all allow indexing is parked: its chunks go where no index holds them, and what was
