@@ -14,7 +14,7 @@ import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
 /** A database dedicated to Haystack. The account, retrieval and service layouts are prepared before serving;
   * requests and the worker share the same MongoStore, and all their units see the same commit history. */
 final class MongoStorage(store: MongoStore, policy: ProjectionPolicy, retrieval: MongoRetrieval, indexing: Option[IndexingPolicy], clock: Clock)
-    extends HaystackStorage with IndexManifests {
+    extends HaystackStorage with IndexManifests with StoreImport {
   import Documents.*
   import MongoStorage.*
 
@@ -28,6 +28,9 @@ final class MongoStorage(store: MongoStore, policy: ProjectionPolicy, retrieval:
   val index: RetrievalStore = retrieval.units(store)
   val background: RetrievalStore = index
   private val ledger = new MongoManifestLedger(HaystackStorage.IndexNamespace)
+  private val transfer = new MongoImport(store, items)
+  export transfer.{importState, beginImport, importRevisions, importWrites, importAccounts, completeImport, retireImport}
+
 
   def migrate(activityProjectId: String): IO[Unit] = IO.blocking {
     QualifiedId.encodeComponent(activityProjectId)
