@@ -1,11 +1,18 @@
 package ponygirls.auth.mongodb
 
-import org.bson.BsonDocument
+import java.time.Instant
+import org.bson.{BsonDocument, BsonValue}
 import ponygirls.auth.*
 import ponygirls.mongodb.{Doc, MongoFailure, Stored}
 
 private[mongodb] object AccountDocuments {
-  import Doc.*
+  import Doc.{instant as _, *}
+
+  final class InstantOutsideRange(cause: ArithmeticException) extends ArithmeticException(cause.getMessage) {
+    initCause(cause)
+  }
+  private def instant(value: Instant): BsonValue =
+    try Doc.instant(value) catch { case cause: ArithmeticException => throw new InstantOutsideRange(cause) }
 
   val Owner = "owner"
   val Digest = "digest"
