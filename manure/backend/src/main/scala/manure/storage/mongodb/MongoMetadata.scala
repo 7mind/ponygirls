@@ -5,9 +5,15 @@ import com.mongodb.client.model.{Filters,Projections,Sorts}
 import manure.*
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Query,ReadUnit,Stored}
+import scala.util.control.NonFatal
 
 private[mongodb] final class MongoMetadata(units: MongoUnits,search: WritingUnit => SearchTxn,projection: SearchProjection) extends Metadata:
-  def transaction[A](body: MetadataTxn => A): IO[A] = units.transaction(unit => body(new MongoMetadataTxn(unit,search(unit),projection)))
+  def transaction[A](body: MetadataTxn => A): IO[A] = units.transaction { unit =>
+    val tx = new MongoMetadataTxn(unit,search(unit),projection)
+    val result = body(tx)
+    tx.verify()
+    result
+  }
   def read[A](body: MetadataReads => A): IO[A] = units.read(unit => body(new MongoMetadataReads(unit.view,unit.accounts)))
 
 private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extends MetadataReads:
@@ -20,10 +26,11 @@ private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extend
     view.in(docs.collection).all(query).map(row => decode(docs.stored(row)))
   def artifact(id: String): Option[Artifact] = find(Artifacts,id)(MetadataDocuments.artifact)
   private def following(after: Option[String],limit: Int): Query =
-    Require(limit > 0 && limit <= 10000,"bad-envelope")
     after.fold(Query.all)(id => Query(Filters.gt("_id",exact(id)))).sorted(Sorts.ascending("_id")).limited(limit)
-  def artifacts(after: Option[String],limit: Int): Vector[Artifact] = all(Artifacts,following(after,limit))(MetadataDocuments.artifact)
-  def ids(after: Option[String],limit: Int): Vector[String] = all(Artifacts,following(after,limit).projected(Projections.include("_id")))(_.id)
+  def artifacts(after: Option[String],limit: Int): Vector[Artifact] =
+    if limit <= 0 then Vector.empty else all(Artifacts,following(after,limit))(MetadataDocuments.artifact)
+  def ids(after: Option[String],limit: Int): Vector[String] =
+    if limit <= 0 then Vector.empty else all(Artifacts,following(after,limit).projected(Projections.include("_id")))(_.id)
   def due(after: Option[String],limit: Int,now: Double): Vector[String] = ids(after,limit)
   def catalogue(selection: CataloguePolicy.Selection): Vector[Artifact] =
     // The full manifests travel only for the chosen page. Keep one bounded batch plus the current top page.
@@ -60,30 +67,46 @@ private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extend
     val filter = before.fold(forArtifact(id))(revision => Filters.and(forArtifact(id),Filters.lt(Revision,revision)))
     all(Edits,Query(filter).sorted(Sorts.descending(Revision)).limited(limit))(edit)
 
-private final class MongoMetadataTxn(unit: WritingUnit,search: SearchTxn,projection: SearchProjection)
+private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,projection: SearchProjection)
     extends MongoMetadataReads(unit.view,unit.accounts),MetadataTxn:
   import MetadataDocuments.*
   override val accounts: AuthTxn = unit.accounts
   private val writer = unit.view
   private val Part = 256
-  private def requireArtifact(id: String): Unit =
-    Require(writer.in(Artifacts.collection).first(Query.id(exact(id)).projected(Projections.include("_id"))).nonEmpty,"not-found")
-  def put(a: Artifact): Unit =
+  private lazy val searchTxn = search
+  private var failed = Option.empty[Throwable]
+  def verify(): Unit = failed.foreach(throw _)
+  // Admission can refuse a later write locally without aborting at the server. Keep that refusal even if
+  // the callback catches it, so no successful prefix of a compound change can commit.
+  private def compound[A](work: => A): A =
+    verify()
+    try work
+    catch case NonFatal(error) =>
+      failed = Some(error)
+      throw error
+  private def hasArtifact(id: String): Boolean =
+    writer.in(Artifacts.collection).first(Query.id(exact(id)).projected(Projections.include("_id"))).nonEmpty
+  private def requireArtifact(id: String): Unit = Require(hasArtifact(id),"not-found")
+  def put(a: Artifact): Unit = compound {
     Artifacts.put(writer,MetadataDocuments.artifact(a))
-    projection.put(search,a)
+    projection.put(searchTxn,a)
+  }
   def delete(id: String): Boolean =
-    if revokeArtifact(id) then true
-    else
-      projection.remove(search,id)
-      if Snapshots.removePart(writer,Query(forArtifact(id)),Part) then true
+    if !hasArtifact(id) then false
+    else compound {
+      if revoke(forArtifact(id)) then true
       else
-        clearReceipts(id)
-        Passwords.delete(writer,exact(id))
-        EditingRows.delete(writer,exact(id))
-        Values.clear(writer,forArtifact(id))
-        Edits.clear(writer,forArtifact(id))
-        Artifacts.delete(writer,exact(id))
-        false
+        projection.remove(searchTxn,id)
+        if Snapshots.removePart(writer,Query(forArtifact(id)),Part) then true
+        else
+          clearReceipts(id)
+          Passwords.delete(writer,exact(id))
+          EditingRows.delete(writer,exact(id))
+          Values.clear(writer,forArtifact(id))
+          Edits.clear(writer,forArtifact(id))
+          Artifacts.delete(writer,exact(id))
+          false
+    }
   def putExternalPassword(id: String,secret: Option[ExternalPasswordSecret]): Unit = secret match
     case Some(found) => requireArtifact(id); Passwords.put(writer,password(id,found))
     case None => Passwords.delete(writer,exact(id))
@@ -93,12 +116,13 @@ private final class MongoMetadataTxn(unit: WritingUnit,search: SearchTxn,project
   def putEdit(e: Edit): Unit =
     requireArtifact(e.artifactId)
     Require(writer.in(Edits.collection).get(key(e.artifactId,e.revision.toString)).isEmpty,"unavailable")
-    Edits.insert(writer,edit(e))
-    e.change.remove.foreach(k => Values.delete(writer,key(e.artifactId,k)))
-    e.change.set.foreach(entry => Values.put(writer,value(e.artifactId,entry)))
+    compound {
+      Edits.insert(writer,edit(e))
+      e.change.remove.foreach(k => Values.delete(writer,key(e.artifactId,k)))
+      e.change.set.foreach(entry => Values.put(writer,value(e.artifactId,entry)))
+    }
   def putReceipt(r: Receipt): Unit =
-    Require(writer.in(Artifacts.collection).first(Query.id(exact(r.artifactId)).projected(Projections.include("_id"))).nonEmpty &&
-      writer.in(Receipts.collection).get(receiptKey(r.artifactId,r.path,r.offset)).isEmpty,"chunk-conflict")
+    Require(hasArtifact(r.artifactId) && writer.in(Receipts.collection).get(receiptKey(r.artifactId,r.path,r.offset)).isEmpty,"chunk-conflict")
     Receipts.insert(writer,receipt(r))
   def deleteReceipt(id: String,path: String,offset: Long): Unit = Receipts.delete(writer,receiptKey(id,path,offset))
   def clearReceipts(id: String): Unit = Receipts.clear(writer,forArtifact(id))
@@ -106,8 +130,7 @@ private final class MongoMetadataTxn(unit: WritingUnit,search: SearchTxn,project
     requireArtifact(g.artifactId)
     OneTime.put(writer,MetadataDocuments.oneTime(g))
   def putContent(g: ContentGrant): Unit =
-    requireArtifact(g.artifactId)
-    Require(writer.in(Content.collection).get(exact(g.hash)).isEmpty,"grant-invalid")
+    Require(hasArtifact(g.artifactId) && writer.in(Content.collection).get(exact(g.hash)).isEmpty,"grant-invalid")
     Content.insert(writer,MetadataDocuments.content(g))
   def deleteContent(hash: String): Unit = Content.delete(writer,exact(hash))
   def trimContent(id: String,max: Int,newestHash: String): Unit =
@@ -123,6 +146,6 @@ private final class MongoMetadataTxn(unit: WritingUnit,search: SearchTxn,project
   private def revoke(filter: Bson): Boolean =
     val query = Query(filter)
     OneTime.removePart(writer,query,Part) || Content.removePart(writer,query,Part)
-  def revokeArtifact(id: String): Boolean = revoke(forArtifact(id))
-  def revokeCredential(user: String,token: String): Boolean = revoke(Filters.and(Filters.eq(User,exact(user)),Filters.eq(Token,exact(token))))
-  def sweepGrants(now: Double): Boolean = revoke(Filters.lte(Expires,now))
+  def revokeArtifact(id: String): Boolean = compound(revoke(forArtifact(id)))
+  def revokeCredential(user: String,token: String): Boolean = compound(revoke(Filters.and(Filters.eq(User,exact(user)),Filters.eq(Token,exact(token)))))
+  def sweepGrants(now: Double): Boolean = compound(revoke(Filters.lte(Expires,now)))
