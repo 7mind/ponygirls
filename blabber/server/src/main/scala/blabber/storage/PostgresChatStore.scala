@@ -122,17 +122,17 @@ object PostgresChatStore {
     case None => Seq.fill(6)(None)
   }
 
-  private val RoomColumns = "id,topic,retention_days,last_seq,created_by,created_at,archived_at,archived_by"
+  private[storage] val RoomColumns = "id,topic,retention_days,last_seq,created_by,created_at,archived_at,archived_by"
   /** The room of a row whose room columns carry `prefix`. */
   private def room(r: ResultSet, prefix: String): Room = Room(r.getString(prefix + "id"), r.getString(prefix + "topic"), r.getInt(prefix + "retention_days"),
     r.getInt(prefix + "last_seq"), r.getString(prefix + "created_by"), r.getTimestamp(prefix + "created_at").toInstant,
     Option(r.getTimestamp(prefix + "archived_at")).map(at => Archive(at.toInstant, r.getString(prefix + "archived_by"))))
-  private def room(r: ResultSet): Room = room(r, "")
+  private[storage] def room(r: ResultSet): Room = room(r, "")
   /** The room columns of `alias` renamed with the prefix `r_`, for a statement that also selects participant columns. */
   private def prefixedRoom(alias: String): String = RoomColumns.split(',').map(column => s"$alias.$column AS r_$column").mkString(",")
 
-  private val ParticipantColumns = s"id,room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at,reported_at"
-  private def participant(r: ResultSet): Participant = Participant(
+  private[storage] val ParticipantColumns = s"id,room_id,owner,nick,kind,display_name,$AgentColumns,session_key,about,state,accept,acked_seq,last_seen_at,active_since,activity,left_at,reported_at"
+  private[storage] def participant(r: ResultSet): Participant = Participant(
     r.getLong("id"), r.getString("room_id"), r.getString("owner"), r.getString("nick"), decode(Kinds, r.getString("kind")), r.getString("display_name"),
     agent(r), Option(r.getString("session_key")), r.getString("about"), decode(States, r.getString("state")), decode(Accepts, r.getString("accept")),
     r.getInt("acked_seq"), Option(r.getTimestamp("last_seen_at")).map(_.toInstant), r.getTimestamp("active_since").toInstant, decode(Activities, r.getString("activity")),
@@ -152,13 +152,13 @@ object PostgresChatStore {
     Outlook.Away -> "away", Outlook.NotAccepting -> "not-accepting", Outlook.Present -> "present", Outlook.Unknown -> "unknown")
 
   /** A message with its recipients, read by the statement that selects the message. */
-  private val MessageColumns = "m.room_id,m.seq,m.kind,m.event,m.sender_owner,m.sender_id,m.sender_handle,m.sender_kind,m.body,m.reply_to,m.created_at," +
+  private[storage] val MessageColumns = "m.room_id,m.seq,m.kind,m.event,m.sender_owner,m.sender_id,m.sender_handle,m.sender_kind,m.body,m.reply_to,m.created_at," +
     "m.agent_username,m.agent_hostname,m.agent_harness,m.agent_session_id,m.agent_model,m.agent_effort," +
     Vector("participant_id" -> "recipient_ids", "owner" -> "recipient_owners", "handle" -> "recipient_handles").map { case (column, name) =>
       s"ARRAY(SELECT r.$column FROM message_recipients r WHERE r.room_id=m.room_id AND r.seq=m.seq ORDER BY r.position) AS $name"
     }.mkString(",")
   private def texts(r: ResultSet, column: String): Vector[String] = r.getArray(column).getArray.asInstanceOf[Array[String]].toVector
-  private def message(r: ResultSet): Message = {
+  private[storage] def message(r: ResultSet): Message = {
     val replyTo = Option(r.getObject("reply_to", classOf[Integer])).map(_.intValue)
     val ids = r.getArray("recipient_ids").getArray.asInstanceOf[Array[java.lang.Long]].toVector.map(_.longValue)
     val recipients = ids.lazyZip(texts(r, "recipient_owners")).lazyZip(texts(r, "recipient_handles")).map(Recipient(_, _, _))
@@ -166,6 +166,9 @@ object PostgresChatStore {
     Message(r.getString("room_id"), r.getInt("seq"), decode(MessageKinds, r.getString("kind")), r.getString("sender_owner"), sender, agent(r),
       Option(r.getString("event")).map(decode(Events, _)), recipients, r.getString("body"), replyTo, r.getTimestamp("created_at").toInstant)
   }
+
+  private[storage] def recordedPost(r: ResultSet): StoredPost =
+    StoredPost(message(r), texts(r, "outlook_handles").zip(texts(r, "outlooks").map(decode(Outlooks, _))).map(RecipientOutlook(_, _)))
 
   /** The reads on a connection: a view with no statement that writes or locks. `standing`: the rule over the account
     * reads of this connection, which reads them when a judgement is asked. */
@@ -209,9 +212,7 @@ object PostgresChatStore {
     def message(room: String, seq: Int): Option[Message] =
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.room_id=? AND m.seq=?", room, seq)(PostgresChatStore.message).headOption
     def postByRequest(senderId: Long, requestId: String): Option[StoredPost] =
-      rows(c, s"SELECT $MessageColumns,m.outlook_handles,m.outlooks FROM messages m WHERE m.sender_id=? AND m.request_id=?", senderId, requestId) { r =>
-        StoredPost(PostgresChatStore.message(r), texts(r, "outlook_handles").zip(texts(r, "outlooks")).map((handle, outlook) => RecipientOutlook(handle, decode(Outlooks, outlook))))
-      }.headOption
+      rows(c, s"SELECT $MessageColumns,m.outlook_handles,m.outlooks FROM messages m WHERE m.sender_id=? AND m.request_id=?", senderId, requestId)(recordedPost).headOption
     def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = {
       // One statement: the messages up to the given head (Message.deliverableTo, evaluated by the database), their
       // recipients and the count are one snapshot. A room without a deliverable message is one row without a message.

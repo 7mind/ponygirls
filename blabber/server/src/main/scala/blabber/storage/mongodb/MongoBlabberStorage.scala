@@ -26,12 +26,9 @@ final class MongoBlabberStorage(store: MongoStore, retrieval: MongoRetrieval, st
 
   def migrate: IO[Unit] = migrate(_ => ())
   def migrate(record: ManifestLedger => Unit): IO[Unit] = IO.blocking {
-    store.direct.prepare()
-    MongoChatStore.Collections.foreach((name, indexes) => store.direct.ensure(name, indexes))
-    store.direct.ensure(Declared, Nil)
-    MongoAccounts.prepareCollections(store)
-    MongoRetrieval.prepareCollections(store)
+    prepare(store)
     store.write { view =>
+      MongoTransfer.requireServable(view)
       initialize(view)
       MongoAccounts.initializeLayout(view)
       MongoRetrieval.initialize(view)
@@ -41,11 +38,11 @@ final class MongoBlabberStorage(store: MongoStore, retrieval: MongoRetrieval, st
 }
 object MongoBlabberStorage {
   import ChatDocuments.{Layouts, Messages, ParticipantCounter, Participants, Rooms}
-  private val Declared = "blabber_declared_ids"
+  private[mongodb] val Declared = "blabber_declared_ids"
   private val LayoutId = "layout"
   private val LayoutVersion = 1
-  private val FirstParticipant = 1L
-  private val ledger = new MongoManifestLedger(SearchIndex.Namespace)
+  private[mongodb] val FirstParticipant = 1L
+  private[mongodb] val ledger = new MongoManifestLedger(SearchIndex.Namespace)
 
   def apply(store: MongoStore, policy: ProjectionPolicy, space: Option[EmbeddingSpace], indexing: IndexingPolicy, standing: Standing): MongoBlabberStorage =
     new MongoBlabberStorage(store, index(policy, space, indexing), standing, Clock.systemUTC())
@@ -66,14 +63,27 @@ object MongoBlabberStorage {
     }
   }
 
+  private[mongodb] def prepare(store: MongoStore): Unit = {
+    store.direct.prepare()
+    MongoChatStore.Collections.foreach((name, indexes) => store.direct.ensure(name, indexes))
+    store.direct.ensure(Declared, Nil)
+    MongoAccounts.prepareCollections(store)
+    MongoRetrieval.prepareCollections(store)
+  }
+
+  private[mongodb] def writeLayout(view: WriteUnit): Unit = {
+    view.admit(1, 1)
+    view.in(Layouts).insert(Doc("_id" -> Doc.text(LayoutId), "version" -> Doc.int(LayoutVersion)))
+  }
+
   private def initialize(view: WriteUnit): Unit = {
     val layouts = view.in(Layouts)
     layouts.get(LayoutId) match {
       case None =>
         if (layouts.get(ParticipantCounter).nonEmpty || List(Rooms, Participants, Messages).exists(name => view.in(name).first(Query.all).nonEmpty))
           throw ConfigFault("the chat layout is missing for existing chat data")
-        view.admit(2, 2)
-        layouts.insert(Doc("_id" -> Doc.text(LayoutId), "version" -> Doc.int(LayoutVersion)))
+        writeLayout(view)
+        view.admit(1, 1)
         layouts.insert(Doc("_id" -> Doc.text(ParticipantCounter), "next" -> Doc.long(FirstParticipant)))
       case Some(doc) =>
         if (Stored(Layouts, doc).int("version") != LayoutVersion) throw ConfigFault("the chat rows are of another layout")

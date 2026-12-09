@@ -66,6 +66,7 @@ final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRe
     * transaction has taken the library's lock (the library's lock before the ledger's). The profile's row, its vector
     * index and what `record` writes are committed together or not at all. */
   def migrate(record: ManifestLedger => Unit): IO[Unit] = PostgresBlabberStorage.schema(database) *> database.transaction { c =>
+    PostgresTransfer.requireActive(c)
     retrieval.initialize(c)
     record(PostgresBlabberStorage.ledger.on(c))
   }
@@ -105,6 +106,7 @@ object PostgresBlabberStorage {
   def opening(database: JdbcDatabase, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing): StoreOpening = new StoreOpening {
     def unprofiled: IO[BlabberStorage] = { val built = PostgresBlabberStorage(database, policy, None, indexing, standing); built.migrate.as(built) }
     def saved: IO[Option[AdoptedManifest]] = database.transaction { c =>
+      PostgresTransfer.requireActive(c)
       IndexingPreferenceSql.initialize(c)
       PostgresRetrieval.migrate(c)
       ledger.on(c).current
@@ -152,9 +154,13 @@ object PostgresBlabberStorage {
     * in one transaction, the shared account tables (sessions, issued tokens, the declared directory, imperative
     * accounts, the indexing preferences) by their own versioned initialisers, as Haystack carries them. Nothing of it
     * needs a superuser. */
+  private[storage] def migrations: List[Migration] =
+    versions.zipWithIndex.map { case (name, index) => Migration(index + 1, name, load(name)) }.toList
+
   private[storage] def schema(database: JdbcDatabase): IO[Unit] =
-    IO.blocking(versions.zipWithIndex.map { case (name, index) => Migration(index + 1, name, load(name)) }.toList)
+    database.transaction(PostgresTransfer.requireActive) *> IO.blocking(migrations)
       .flatMap(database.migrate(Namespace, _)) *> database.transaction { c =>
+        PostgresTransfer.requireActive(c)
         AccountSql.initialize(c)
         ImperativeAccountSql.initialize(c)
         IndexingPreferenceSql.initialize(c)

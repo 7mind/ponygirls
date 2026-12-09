@@ -5,6 +5,7 @@ import blabber.auth.{AccountLayer, BlabberAuth, DeclaredIds, PublishedAuth, Stan
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{MessageIndexer, PartBounds}
+import blabber.storage.TransferRefused
 import cats.effect.{ExitCode, IO, IOApp}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
@@ -26,13 +27,14 @@ final class Services(val http: Http, val sweeper: Sweeper, val search: SearchSer
 
 object Main extends IOApp {
   private[blabber] val Service = "blabber"
-  private val Commands = Set("serve", "migrate", "check-config")
+  private val Commands = Set("serve", "migrate", "migrate-store", "check-config")
 
   def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
     case List(command, path) if Commands.contains(command) =>
       stage("config", IO.blocking { val config = Config.load(Path.of(path)); (config, BlabberAuth.load(config.auth), Option.when(command == "serve")(listener(config))) }).flatMap { (config, auth, address) =>
         // The page's files are read once, here: check-config refuses what serve would refuse; migrate serves no page.
-        (if (command == "migrate") IO.pure(None) else stage("web-root", WebRoot.load(config.webRoot))).flatMap { pages =>
+        if (command == "migrate-store") StoreCommands.migrate(config, new Standing(() => auth))
+        else (if (command == "migrate") IO.pure(None) else stage("web-root", WebRoot.load(config.webRoot))).flatMap { pages =>
         if (command == "check-config") IO.unit
         else {
           // What every caller is judged against, from the start on: the storage's chat units judge under it, and the
@@ -47,7 +49,7 @@ object Main extends IOApp {
         }
         }
       }.as(ExitCode.Success)
-    case _ => IO.println("usage: blabber-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
+    case _ => IO.println("usage: blabber-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | check-config CONFIG.json").as(ExitCode.Error)
   })(failure)
 
   private final case class StageFailure(stage: String, port: Option[Int], error: Throwable) extends RuntimeException(stage, error)
@@ -58,9 +60,11 @@ object Main extends IOApp {
     * modules ([[StoreModules]]) under the activation of the store the configuration selects. The only thing `Main`
     * knows of a store is that activation. */
   private def opened(config: Config, standing: Standing, serving: Boolean): Lifecycle[IO, Opened] =
-    CatsIOInjector().produceGet[Opened](storeGraph(config, standing, serving), StoreModules.activation(config))
+    openedPort[Opened](config, standing, serving)
+  private[blabber] def openedPort[A: Tag](config: Config, standing: Standing, serving: Boolean): Lifecycle[IO, A] =
+    CatsIOInjector().produceGet[A](storeGraph(config, standing, serving), StoreModules.activation(config))
   /** The wait for the selected store to answer, run before anything of the store is acquired and cancelable. */
-  private def awaited(config: Config, standing: Standing, serving: Boolean): IO[Unit] =
+  private[blabber] def awaited(config: Config, standing: Standing, serving: Boolean): IO[Unit] =
     CatsIOInjector().produceGet[StoreReadiness](storeGraph(config, standing, serving), StoreModules.activation(config)).use(_.await)
   private def storeGraph(config: Config, standing: Standing, serving: Boolean): ModuleDef = new ModuleDef {
     include(StoreModules.stores)
@@ -68,7 +72,7 @@ object Main extends IOApp {
   }
   /** The injector reports the failure of a binding as its own exception around the binding's: a start reports the
     * binding's failure, as it did before the stores were bindings. */
-  private def unprovisioned(error: Throwable): Throwable = error match {
+  private[blabber] def unprovisioned(error: Throwable): Throwable = error match {
     case provisioning: ProvisioningException =>
       (Option(provisioning.getCause).toList ++ provisioning.getSuppressed.toList).map(unprovisioned).headOption.getOrElse(provisioning)
     case other => other
@@ -77,6 +81,7 @@ object Main extends IOApp {
     * wait's are named by the engine's module, by their codes. */
   private val known: StartFailure.Known = ClickHouseStart.known.orElse {
     case fault: ConfigFault => ("config", fault.message)
+    case refusal: TransferRefused => (refusal.code, refusal.text)
     case failure: MongoFailure => (failure.code, failure.code)
   }
   /** What a failure of the stage `stage` is named by. In the stage of the embedding identity the shared layer's two
