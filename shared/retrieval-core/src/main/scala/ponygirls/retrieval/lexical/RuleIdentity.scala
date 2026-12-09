@@ -20,7 +20,10 @@ object RuleIdentity {
     "policy=all-positive|bounded-200000-8-10000-inclusive/v1;exclusions=after-union-before-ranks/v1",
     "ties=source-base64url|source-uuid,ordinal,piece/v1;codecs=uint,plain-binary64,archive-decimal20-half-up/v1"
   ).mkString("","\n","\n")
-  val id=RuleId("ponygirls-lexical",1,RetrievalChecks.hash(descriptor))
+  lazy val id: RuleId = {
+    Words.requireUnicode16()
+    RuleId("ponygirls-lexical",1,RetrievalChecks.hash(descriptor))
+  }
 
   /** Count, then length-prefixed UTF-16 code units, all big endian. Lossless even for unpaired surrogates. */
   def segmentsDigest(segments: IndexedSeq[String]): String = {

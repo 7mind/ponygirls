@@ -28,6 +28,12 @@ class AnalysisTest extends munit.FunSuite {
       assertEquals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)),sha)
     }
   }
+  test("word boundaries use Unicode 16 assignments, neither earlier nor later") {
+    val red=LexicalRule.compileWeb("red")
+    // Sidetic U+10940 is unassigned in 16, alphabetic in 17. Cyrillic U+1C8A became a letter in 16.
+    assertEquals(LexicalRule.evaluate(red,LexicalRule.analyze(Vector("red\ud802\udd40"))),Some(1L))
+    assertEquals(LexicalRule.evaluate(red,LexicalRule.analyze(Vector("red\u1c8a"))),None)
+  }
   test("whole-stream fold precedes cuts, no normalization, no general-number or letter/digit cut") {
     val text="İstanbul αΣ E\u0301cole É x²y½z sha256Sum HTTPServer कि Ⓐ"
     def cut(stream: Stream)=Words.tokens(text,stream).map(_.text)

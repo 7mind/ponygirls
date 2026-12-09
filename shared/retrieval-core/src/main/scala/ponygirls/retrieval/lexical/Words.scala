@@ -1,5 +1,10 @@
 package ponygirls.retrieval.lexical
 
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.util.HexFormat
+import ponygirls.retrieval.RetrievalChecks
+
 final case class ByteSpan(start: Long, end: Long) {
   require(start>=0 && end>=start)
 }
@@ -18,6 +23,24 @@ private[lexical] object Words {
     case _ => ignorablePunctuation(cp)
   }
   private def cased(cp: Int): Boolean = upper(cp) || lower(cp) || Character.isTitleCase(cp)
+  private def simpleLower(cp: Int): Int = Character.toLowerCase(cp)
+
+  // UCD 16 UnicodeData (simple lowercase, Nd) + DerivedCoreProperties. One big-endian int then six
+  // 0/1 bytes per code point, including unassigned points. Check the actual tables, not a JVM version number.
+  private val unicode16Tables="8c5c73d0e98ba285663651b98cadc3eeafee6f3d7e16094981553306c5eb6288"
+  private lazy val compatible: Boolean = {
+    val digest=MessageDigest.getInstance("SHA-256")
+    val row=ByteBuffer.allocate(Integer.BYTES+6)
+    def flag(value: Boolean): Unit = row.put(if(value) 1.toByte else 0.toByte)
+    var cp=0
+    while(cp<=Character.MAX_CODE_POINT) {
+      row.clear(); row.putInt(simpleLower(cp))
+      flag(alphabetic(cp)); flag(digit(cp)); flag(upper(cp)); flag(lower(cp)); flag(cased(cp)); flag(ignored(cp))
+      digest.update(row.array()); cp+=1
+    }
+    HexFormat.of().formatHex(digest.digest())==unicode16Tables
+  }
+  def requireUnicode16(): Unit = RetrievalChecks(compatible,"config","lexical rule requires Unicode 16.0 fold and class tables")
   private def split(text: String, i: Int, stream: Stream): Boolean = {
     if(stream==Stream.Plain || i==0 || i==text.length) false else {
       val cp=text.codePointAt(i)
@@ -36,6 +59,7 @@ private[lexical] object Words {
     false
   }
   private def walk(text: String, stream: Stream)(emit: (Int,Long,Long) => Unit): Unit = {
+    requireUnicode16()
     var beforeCased=false; var i=0; var bytes=0L
     while(i<text.length) {
       if(split(text,i,stream)) { emit(' ',bytes,bytes); beforeCased=false }
@@ -43,7 +67,7 @@ private[lexical] object Words {
       val end=bytes+(if(cp<=0x7f) 1 else if(cp<=0x7ff) 2 else if(cp<=0xffff) 3 else 4)
       if(cp==0x130) { emit('i',bytes,end); emit(0x307,bytes,end) }
       else if(cp==0x3a3 && beforeCased && !followingCased(text,next,stream)) emit(0x3c2,bytes,end)
-      else emit(Character.toLowerCase(cp),bytes,end)
+      else emit(simpleLower(cp),bytes,end)
       if(!ignored(cp)) beforeCased=cased(cp)
       bytes=end; i=next
     }
