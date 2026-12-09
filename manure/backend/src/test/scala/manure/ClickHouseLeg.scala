@@ -123,4 +123,3 @@ final class ClickHouseDeployment(val database: TestDatabase,val own: ClickHouseE
   def unbind: IO[Unit] = own.write(_.delete("manure.root","binding"))
   def imported(record: ImportedDestination): IO[Unit] = own.write(_.put(Row("manure.root","destination",Json.obj("id" -> Json.fromString(record.id),
     "root" -> Json.fromString(record.root),"source" -> Json.fromString(record.source),"writesStarted" -> Json.fromBoolean(record.writesStarted)).noSpaces,Columns.empty)))
-
