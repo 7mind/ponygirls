@@ -94,6 +94,7 @@ final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickH
     * row of that unit's one block or does not exist. The staged tables are made before the unit, by statements of
     * their own that no unit holds: a unit that fails leaves them, empty, and no row. */
   def migrate(record: ManifestLedger => Unit): IO[Unit] = engine.createTables(retrieval.tables) *> engine.write { view =>
+    ClickHouseTransfer.requireServable(view)
     val known = layout.settle(view)
     ClickHouseAccounts.initialize(view)
     val beyond = retrieval.migrate(view, None)

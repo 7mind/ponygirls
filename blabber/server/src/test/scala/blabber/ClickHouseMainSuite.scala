@@ -1,6 +1,8 @@
 package blabber
 
 import blabber.http.Wire
+import blabber.storage.TransferPostgres
+import cats.effect.IO
 import blabber.support.{MainChild, ManifestServer}
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
@@ -239,6 +241,62 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       assertEquals((server.exited(ExitBound), server.errors(Serving)), (Some(0), Nil))
       result
     } finally server.close()
+  }
+
+  store.test("migrate-store selects ClickHouse, retires PostgreSQL, and serves the transferred chat") { case (dir, db) =>
+    TransferPostgres.source.use { _ => IO.blocking {
+      val port = freePort()
+      val path = configuration(dir, section(db), port, change = _.mapObject(_.add("database", TransferPostgres.section)))
+      val config = io.circe.parser.parse(Files.readString(Path.of(path))).fold(throw _, identity)
+      val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
+      val text = "moved from PostgreSQL to ClickHouse"
+      serving(dir, source) {
+        assertEquals(attach(port), 200)
+        assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson,
+          api.PostRequest(Room, Session, Nil, text, None, "transfer-main")))._1, 200)
+      }
+      val migrated = MainChild.run(dir, ExitBound, "migrate-store", path)
+      assertEquals(migrated._1, 0, migrated._2.mkString(" | "))
+      val old = MainChild.run(dir, ExitBound, "serve", source)
+      assertEquals(old._1, 1)
+      assert(old._2.exists(_.contains("PostgreSQL store is retired")))
+      serving(dir, path) {
+        val (status, found) = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+        assertEquals(status, 200)
+        assertEquals(Wire.decode(api.HistoryResult.codecJson, found).messages.map(_.body), List(text))
+      }
+    }}.unsafeToFuture()
+  }
+
+  store.test("a live PostgreSQL pull reports retirement after its first read") { case (dir, db) =>
+    TransferPostgres.source.use { (_, storage) => IO.blocking {
+      val port = freePort()
+      val path = configuration(dir, section(db), port, change = _.mapObject(_.add("database", TransferPostgres.section)))
+      val config = io.circe.parser.parse(Files.readString(Path.of(path))).fold(throw _, identity)
+      val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
+      val running = MainChild.start(dir, "serve", source)
+      try {
+        ready(running)
+        assertEquals(attach(port), 200)
+        val waitMs = blabber.support.Fixtures.limits.pullMaxWait.toMillis.toInt
+        val body = Wire.encode(api.PullRequest.codecJson, api.PullRequest(Room, Session, 0, 1, waitMs, api.Activity.Busy)).noSpaces
+        val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/pull")).timeout(JavaDuration.ofSeconds(60))
+          .header("Content-Type", "application/json").header("Authorization", "Bearer " + token)
+          .POST(HttpRequest.BodyPublishers.ofString(body)).build()
+        val pull = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        eventually("the first acknowledgement of the pull") {
+          val reported = storage.chat.read(_.participantBySession(Room, "ci", Session).exists(_.activity == blabber.domain.Activity.Busy)).unsafeRunSync()
+          Option.when(reported)(())
+        }
+        val migrated = MainChild.run(dir, ExitBound, "migrate-store", path)
+        assertEquals(migrated._1, 0, migrated._2.mkString(" | "))
+        val answer = pull.get(ExitBound.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals(answer.statusCode(), 503)
+        val failure = Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body()).fold(throw _, identity))
+        assertEquals(failure.message, "the PostgreSQL store is retired; use the destination")
+        assert(running.output.linesIterator.contains("blabber failure route=pull error=store-retired"))
+      } finally running.close()
+    }}.unsafeToFuture()
   }
 
   // Ten bodies of a megabyte travel through HTTP, in and out twice: the case's time is theirs.
