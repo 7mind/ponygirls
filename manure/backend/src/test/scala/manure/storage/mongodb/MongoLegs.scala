@@ -226,6 +226,7 @@ final class UploadRestartMongoSuite extends UploadRestartContract(MongoLeg):
     deployment.use { d =>
       val GridChunks = 7
       val StoredBeforeRestart = 3
+      val Revisions = 8
       val capacity = DocumentLimit - FinishReserve
       val whole = Array.fill(GridChunks * ChunkBytes)(1.toByte)
       val identity = new Auth(d.config.users).authenticate(d.ownerToken).get
@@ -242,6 +243,15 @@ final class UploadRestartMongoSuite extends UploadRestartContract(MongoLeg):
         a <- d.start(original).use { server => for
           a <- server.artifacts.init(identity,upload).map(_.artifact)
           _ <- (0 until StoredBeforeRestart).toList.traverse_(put(server,a,ChunkBytes,_))
+          // Values writes require Ready at the API; arrange a stored history beside this upload.
+          _ <- server.artifacts.setEditable(identity,a.id,true)
+          _ <- (1 to Revisions).toList.traverse_ { revision => server.metadata.transaction { tx =>
+            val head = tx.editing(a.id).get
+            val change = ValueChange(Vector(ValueEntry("key",(revision % 2).toString)),Vector.empty)
+            tx.putEdit(Edit(a.id,revision.toLong,a.createdAtSeconds,Some(identity.userId),change))
+            tx.putEditing(head.copy(revision=revision.toLong,updatedAt=Some(a.createdAtSeconds),
+              historyBytes=head.historyBytes+Exact.utf8(EditRules.encode(change)).length))
+          }}
         yield a }
         _ <- d.start(resumed).use { server =>
           val staged = resumed.dataDir.resolve(s"staging/${a.id}/tree/$path")
@@ -262,10 +272,12 @@ final class UploadRestartMongoSuite extends UploadRestartContract(MongoLeg):
               assertEquals(after,before)
               assert(java.util.Arrays.equals(Files.readAllBytes(staged),payload))
             }
+            history <- server.metadata.read(tx => (tx.editing(a.id).map(_.revision),tx.values(a.id).size,tx.edits(a.id,None,Revisions).size))
+            _ <- IO(assertEquals(history,(Some(Revisions.toLong),1,Revisions)))
             _ <- server.artifacts.delete(identity,a.id)
-            deleted <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path)))
+            deleted <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path),tx.editing(a.id),tx.values(a.id),tx.edits(a.id,None,Revisions)))
             _ <- IO.blocking {
-              assertEquals(deleted,(None,Vector.empty[Receipt]))
+              assertEquals(deleted,(None,Vector.empty[Receipt],None,Vector.empty[ValueEntry],Vector.empty[Edit]))
               assert(!Files.exists(staged))
             }
             fresh <- server.artifacts.init(identity,upload).map(_.artifact)
