@@ -147,9 +147,17 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       if(changed) {
         // A head whose owners do not all allow indexing is parked: what was indexed before stays beside it.
         val parked= !allowed(owners)
-        val analyzed=if(sameInput) projected.input else source.chunks.map { chunk =>
-          (List(chunk.id,chunk.text,chunk.provenance.field)++chunk.provenance.pointer++chunk.segments).foreach(encodable)
-          Analyzed(chunk,LexicalRule.analyze(chunk.segments))
+        val analyzed=if(sameInput) projected.input else {
+          // A new body, chunk order or provenance need not change the lexical input.
+          val docs=scala.collection.mutable.Map.from(projected.input.iterator.map(a => a.chunk.segments -> a.doc))
+          source.chunks.map { chunk =>
+            (List(chunk.id,chunk.text,chunk.provenance.field)++chunk.provenance.pointer).foreach(encodable)
+            val doc=docs.getOrElseUpdate(chunk.segments,{
+              chunk.segments.foreach(encodable)
+              LexicalRule.analyze(chunk.segments)
+            })
+            Analyzed(chunk,doc)
+          }
         }
         val head=projected.copy(version=source.version,input=analyzed,targetProfile=target,epoch=projected.epoch+1,headGeneration=newId(),headParked=parked,indexed=if(parked) projected.indexed else analyzed)
         val superseded=rows.jobs.map((id,job) => id -> (if(job.source==source.id && job.state!=JobState.Complete) job.copy(state=JobState.Superseded,fence=job.fence+1) else job))
