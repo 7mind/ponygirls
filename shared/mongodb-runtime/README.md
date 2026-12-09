@@ -6,9 +6,33 @@ adapters of the services. The one library it adds to the services' is the offici
 was measured.
 
 - `MongoEndpoint(uri, database, login)`: the members of one replica set, the store's database and who asks. The URI
-  names no user, password or database (a URI that does is refused); the password is read from `MongoLogin.passwordFile`
-  when a store is opened. A replica set is required, one member is enough: MongoDB has multi-document transactions
-  on replica sets only.
+  names no user, password or database. It accepts the driver's options except for the following credential-bearing
+  keys (matched without regard to case):
+  - `proxyUsername` and `proxyPassword` are the SOCKS5 authentication pair documented by the pinned driver's
+    [`ConnectionString`](https://github.com/mongodb/mongo-java-driver/blob/r5.16.0/driver-core/src/main/com/mongodb/ConnectionString.java#L158-L166).
+    `proxyHost` and `proxyPort` are not credentials and remain accepted.
+  - `authMechanismProperties` sets properties on the driver's
+    [credential](https://github.com/mongodb/mongo-java-driver/blob/r5.16.0/driver-core/src/main/com/mongodb/ConnectionString.java#L1005-L1023),
+    including secrets such as the [AWS session token](https://github.com/mongodb/mongo-java-driver/blob/r5.16.0/driver-core/src/main/com/mongodb/MongoCredential.java#L166-L171).
+
+  For an explicit login, the runtime supplies SCRAM-SHA-256 credentials from `MongoLogin`: user and authentication
+  database, with the password read from `MongoLogin.passwordFile` at open. There is no separate runtime configuration
+  for proxy authentication or mechanism properties. A replica set is required, one member is enough: MongoDB has
+  multi-document transactions on replica sets only. A `mongodb+srv` URI may discover its set through DNS.
+  Use the fields of `endpoint.identity` for records or display: they give the seed hosts and configured ports (or SRV
+  name), replica set if specified or supplied by DNS, and store database, but no other options or login.
+
+  The runtime rejects the credential-bearing keys before constructing a `ConnectionString` or client. Its refusal names
+  the key, not the value. The runtime's own diagnostics, including endpoint and identity `toString`, omit the URI,
+  option values and raw driver failures.
+
+  Driver diagnostics for admitted endpoints are separate. In 5.16.0, `MongoClientImpl` logs metadata and
+  `MongoClientSettings` at INFO on client creation. Settings include `ClusterSettings`, which prints hosts, the replica
+  set name and other topology settings. `MongoCredential.toString` prints the mechanism and authentication database
+  but hides the user, password and mechanism properties. `DefaultConnectionPool` logs server addresses and pool
+  settings at DEBUG. `BaseCluster` logs topology and server selection, including failure descriptions, and
+  `DefaultServerMonitor` can attach driver exceptions to its connection messages. The services' logging configuration
+  decides the level of the driver's loggers under `org.mongodb.driver`.
 - `MongoLimits`: the bounds of a store, all required; `MongoLimits.production` is 5 s to connect and to find the
   primary, 20 s a statement on the server and 25 s on the client, 45 s a unit, 10 s a commit on the server, 64 waiting
   writers and 8 readers at once.

@@ -1,7 +1,7 @@
 package ponygirls.mongodb
 
 import cats.effect.{IO, Resource}
-import com.mongodb.{ClientSessionOptions, ConnectionString, MongoClientSettings, MongoCommandException, MongoCredential, MongoException, ReadConcern, ReadPreference, TransactionOptions, WriteConcern}
+import com.mongodb.{ClientSessionOptions, MongoClientSettings, MongoCommandException, MongoCredential, MongoException, ReadConcern, ReadPreference, TransactionOptions, WriteConcern}
 import com.mongodb.client.{ClientSession, MongoClient, MongoClients, MongoCollection, MongoDatabase}
 import com.mongodb.client.model.{Filters, IndexModel, UpdateOptions}
 import java.util.concurrent.{Semaphore, TimeUnit}
@@ -126,13 +126,14 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
   }
 
   private def unit[A](writing: Boolean)(work: OpenUnit => A): A = {
-    val session = try client.startSession(ClientSessionOptions.builder().causallyConsistent(true).build())
-      catch { case NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.Work, aged = false) }
+    val session = MongoFailure.driverCall(client.startSession(ClientSessionOptions.builder().causallyConsistent(true).build()))
     try {
-      committed.get.foreach { case (operation, cluster) => session.advanceOperationTime(operation); session.advanceClusterTime(cluster) }
+      committed.get.foreach { case (operation, cluster) =>
+        MongoFailure.driverCall { session.advanceOperationTime(operation); session.advanceClusterTime(cluster) }
+      }
       val open = new OpenUnit(session, database, limits, writing)
       val answer = try {
-        session.startTransaction(options)
+        MongoFailure.driverCall(session.startTransaction(options))
         val answer = work(open)
         open.check()
         if (open.wrote) { open.expire(); open.fence() }
@@ -146,7 +147,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
       // A unit that wrote nothing has nothing to commit: its transaction is ended, and no head moves.
       if (open.wrote) commit(session, open) else abort(session)
       answer
-    } finally if (!unsettled.contains(session)) session.close()
+    } finally if (!unsettled.contains(session)) MongoFailure.driverCall(session.close())
   }
 
   /** Ends the unit's transaction without a commit, as far as the server can be told: the driver answers nothing where
@@ -191,7 +192,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     writers.drain(patience)
     readers.drain(patience)
     settle()
-    client.close()
+    MongoFailure.driverCall(client.close())
   }
 }
 
@@ -221,20 +222,28 @@ object MongoStore {
     * `IllegalArgumentException` for an endpoint or limits that no store can have, `credential-file` for a password
     * file that cannot be read. */
   def open(endpoint: MongoEndpoint, limits: MongoLimits, application: String): MongoStore = {
-    endpoint.validate()
+    val connection = endpoint.checkedConnectionString()
     limits.validate()
-    val settings = MongoClientSettings.builder().applyConnectionString(new ConnectionString(endpoint.uri)).applicationName(application)
-      .applyToSocketSettings { socket => socket.connectTimeout(limits.connect.toMillis, TimeUnit.MILLISECONDS).readTimeout((limits.statement + limits.answerMargin).toMillis, TimeUnit.MILLISECONDS); () }
-      .applyToClusterSettings { cluster => cluster.serverSelectionTimeout(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
-      // A connection for the writer, each reader and each direct call, and none that waits for one beyond the selection bound.
-      .applyToConnectionPoolSettings { pool => pool.maxSize(limits.readers.maxActive + 2).maxWaitTime(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
-      .readPreference(ReadPreference.primary()).readConcern(ReadConcern.MAJORITY).writeConcern(Durable).retryWrites(true).retryReads(true)
-    endpoint.login.foreach { who =>
-      val password = endpoint.password(who)
-      try settings.credential(MongoCredential.createScramSha256Credential(who.user, who.source, password)) finally java.util.Arrays.fill(password, '\u0000')
+    val settings = try {
+      val builder = MongoClientSettings.builder().applyConnectionString(connection).applicationName(application)
+        .applyToSocketSettings { socket => socket.connectTimeout(limits.connect.toMillis, TimeUnit.MILLISECONDS).readTimeout((limits.statement + limits.answerMargin).toMillis, TimeUnit.MILLISECONDS); () }
+        .applyToClusterSettings { cluster => cluster.serverSelectionTimeout(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
+        // A connection for the writer, each reader and each direct call, and none that waits for one beyond the selection bound.
+        .applyToConnectionPoolSettings { pool => pool.maxSize(limits.readers.maxActive + 2).maxWaitTime(limits.selection.toMillis, TimeUnit.MILLISECONDS); () }
+        .readPreference(ReadPreference.primary()).readConcern(ReadConcern.MAJORITY).writeConcern(Durable).retryWrites(true).retryReads(true)
+      endpoint.login.foreach { who =>
+        val password = endpoint.password(who)
+        try builder.credential(MongoCredential.createScramSha256Credential(who.user, who.source, password)) finally java.util.Arrays.fill(password, '\u0000')
+      }
+      builder.build()
+    } catch {
+      case failure: RuntimeFailure => throw failure
+      case NonFatal(_) => throw new IllegalArgumentException("invalid MongoDB client settings")
     }
-    val client = MongoClients.create(settings.build())
-    new MongoStore(client, client.getDatabase(endpoint.database), limits)
+    MongoFailure.driverCall {
+      val client = MongoClients.create(settings)
+      new MongoStore(client, client.getDatabase(endpoint.database), limits)
+    }
   }
   def resource(endpoint: MongoEndpoint, limits: MongoLimits, application: String): Resource[IO, MongoStore] =
     Resource.make(IO.blocking(open(endpoint, limits, application)))(store => IO.blocking(store.close()))
