@@ -127,7 +127,7 @@ try {
     assert.equal(await mark.getAttribute('tabindex'), '0', 'the explanation is reachable from the keyboard');
     const notes = region(page, 'Jobs').getByRole('region', { name: 'Claim-order notes', exact: true });
     assert.match(await text(notes), /“N ahead” counts the jobs, of all owners, that will be claimed before this one in its order — an order, not a time estimate; .* Other owners' jobs are counted, never named\./);
-    assert.match(await text(notes), /fresh uploads and individual retries bulk retry-all, mass retry and rebuild unclassified queued before the claim order was installed; the next server start classifies it while it is unfinished Large-job lane the one lane that runs jobs indexing more than 100 windows Waiting since when the job joined its order/);
+    assert.match(await text(notes), /fresh uploads and individual retries bulk retry-all, mass retry and rebuild unclassified queued before the claim order was installed; the next server start classifies it while it is unfinished Large-job lane the one lane that runs jobs indexing more than 100 windows Waiting since when the job joined its order \(upload, retry, retry-all apply, mass retry apply, rebuild\); kept through claim, sizing, back-off and reclaim/);
     // The footnote mark shows the note in place: the route stays the job list (B5), from a row and from the strip.
     for (const mark of [why(page, 'fresh').getByRole('button', { name: 'About ahead counts', exact: true }), main(page).getByRole('region', { name: 'Your jobs in the claim order', exact: true }).getByRole('button', { name: 'About ahead counts', exact: true })]) {
       await page.evaluate(() => { document.activeElement?.blur(); window.scrollTo(0, 0); });

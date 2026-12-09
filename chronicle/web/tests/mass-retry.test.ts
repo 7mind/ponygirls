@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { MassRetryCounts, MassRetryResult, ReindexStatusResult, RetryFailedCounts } from '../src/api.ts';
-import { massRetryCohort, massRetryConclusion, massRetryQueued, massRetryWarning } from '../src/mass-retry.ts';
+import { massRetryCohort, massRetryConclusion, massRetryQueued, massRetryWarning, massRetryWindows } from '../src/mass-retry.ts';
 import { validateReindexStatus } from '../src/reindex-status.ts';
 
 // Unit MR, MR.R19: the sentences of the mass retry that hold a count, each as the confirmed mockup (version 2) has it, with the
@@ -29,9 +29,17 @@ test('MR.R19: every count of the result keeps all its i64 digits', () => {
 });
 
 test('MR.R19: the confirmation warns of what is annotated again and says how the conversations are found meanwhile', () => {
-  const annotated = '1,348 conversations (6,919 windows) are annotated again by the annotation model, at least one request for each window, and embedded again; this uses model capacity until each replacement completes.';
-  assert.equal(massRetryWarning(counts), `${annotated} ${FOUND_AS_NOW}`);
-  assert.equal(massRetryWarning(counts.with({ renewedWithoutWindowCount: 2n })), `${annotated} ${FOUND_AS_NOW} 2 of them have no recorded window count.`);
+  const annotated = 'are annotated again by the annotation model, at least one request for each window, and embedded again; this uses model capacity until each replacement completes.';
+  assert.equal(massRetryWarning(counts), `1,348 conversations (6,919 windows) ${annotated} ${FOUND_AS_NOW}`);
+  // Group 2's ruling 1, 2.2: where conversations recorded no window count the windows are a known part, said by the result's own clause.
+  assert.equal(massRetryWarning(counts.with({ renewedWithoutWindowCount: 2n })), `1,348 conversations (6,919 windows; 2 conversations have no recorded window count) ${annotated} ${FOUND_AS_NOW}`);
+});
+
+test('MR.R19: the windows of the renewed conversations are stated as a known part where some recorded no count', () => {
+  assert.equal(massRetryWindows(counts), '6,919 windows');
+  assert.equal(massRetryWindows(counts.with({ renewedWithoutWindowCount: 2n })), '6,919 windows; 2 conversations have no recorded window count');
+  assert.equal(massRetryWindows(counts.with({ renewedWindows: 0n, renewedWithoutWindowCount: 1348n })), '0 windows; 1,348 conversations have no recorded window count');
+  assert.equal(massRetryWindows(new MassRetryCounts(49n, 0n, 0n, 0n, retry.with({ eligibleCurrentFailed: 49n }))), '0 windows');
 });
 
 test('MR.R15, MR.R19: the cohort of a mass retry is its renewed conversations under its request and target; one that renewed none has no cohort', () => {
