@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # Blabber's MongoDB contract legs on a replica set this run owns. Run inside nix develop .#chronicle.
-# The transfer contracts also require the dedicated owned PostgreSQL fixture (test.sh or the Nix check).
+# The transfer cases use a PostgreSQL source owned by the same run.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 if (( $# != 0 )); then echo 'Usage: blabber/scripts/test-mongodb.sh' >&2; exit 2; fi
 : "${MONGODB_BIN:?use the pinned shell (nix develop .#chronicle)}"
+if [[ -z "${PONYGIRLS_OWNED_FIXTURE_ROOT:-}" ]]; then
+  fixture=$(nix build --no-link --print-out-paths .#service-test-fixture-tools)
+  exec "$fixture/bin/with-service-postgres" bash blabber/scripts/test-mongodb.sh "$@"
+fi
 mkdir -p blabber/target/validation-runs
 report=$(mktemp -d "$PWD/blabber/target/validation-runs/$(date -u +%Y%m%dT%H%M%SZ).XXXXXX")
 xml=blabber/server/target/test-reports
