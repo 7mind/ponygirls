@@ -946,9 +946,9 @@ section is not required. For example:
 }
 ```
 
-Use a replica set (one member is enough) and a database dedicated to Blabber. The URI names neither credentials nor
-a database. Only replica set, topology, TLS, compression, monitoring and non-secret pool options are accepted in the
-URI; credentials and proxy options are refused. The runtime controls connection timeouts and the maximum pool size.
+Use a replica set (one member is enough) and a database dedicated to Blabber. The MongoDB runtime validates the URI:
+name the database separately and supply the username and password file in `login`, not as URI user info. The runtime
+controls connection timeouts and the maximum pool size.
 `login` is optional for deployments without access control; its password must be in a regular file (not a symlink) at an absolute path.
 `startWaitMs` is optional (1 000–3 600 000, default 120 000). `check-config` checks the same configuration as `serve`
 without connecting. `migrate` and `serve` lay out the selected database and refuse an unknown layout.

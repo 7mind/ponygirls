@@ -4,7 +4,6 @@ import blabber.auth.AuthConfig
 import blabber.domain.{ConfigFault, Limits, LiveLimits}
 import blabber.application.SearchService
 import blabber.retrieval.{MessageProjection, ProjectionPolicy}
-import blabber.storage.mongodb.MongoStart
 import io.circe.{Decoder, HCursor, Json}
 import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
 import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
@@ -285,9 +284,7 @@ object Config {
       val sound = MongoEndpoint("mongodb://127.0.0.1/?replicaSet=blabber", "blabber", None)
       def validate(member: String, probe: MongoEndpoint): Unit =
         try probe.validate() catch { case _: IllegalArgumentException => fail(member) }
-      try MongoStart.validateUri(sound.copy(uri = endpoint.uri)) catch {
-        case _: IllegalArgumentException | _: IllegalStateException | _: com.mongodb.MongoConfigurationException => fail("mongodb.uri")
-      }
+      validate("mongodb.uri", sound.copy(uri = endpoint.uri))
       validate("mongodb.database", sound.copy(database = endpoint.database))
       validate("mongodb.login", sound.copy(login = login))
       MongodbConfig(endpoint, m.optionalInt("startWaitMs", 1, hour).fold(DatabaseWait.defaultBound)(ms =>

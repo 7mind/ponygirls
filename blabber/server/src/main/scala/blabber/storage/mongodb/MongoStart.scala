@@ -1,9 +1,7 @@
 package blabber.storage.mongodb
 
 import cats.effect.{IO, Resource}
-import com.mongodb.{ConnectionString, MongoClientSettings}
 import java.nio.file.{Files, LinkOption}
-import java.util.Locale
 import java.util.concurrent.{CompletableFuture, TimeUnit, TimeoutException}
 import ponygirls.mongodb.{MongoEndpoint, MongoFailure, MongoLimits, MongoStore}
 import ponygirls.runtime.RuntimeFailure
@@ -14,19 +12,6 @@ private[blabber] object MongoStart {
   private val Interval = 1.second
   private val WaitTimeout = "database-wait-timeout"
   private val Limits = MongoLimits.production
-  // Only options that carry neither credentials nor a connection to a proxy. The runtime owns the timeout and maximum pool settings.
-  private val UriOptions = Set("replicaset", "directconnection", "srvservicename", "srvmaxhosts", "tls", "ssl", "tlsallowinvalidhostnames",
-    "tlsinsecure", "minpoolsize", "maxidletimems", "maxlifetimems", "maxconnecting", "heartbeatfrequencyms", "localthresholdms", "compressors", "zlibcompressionlevel")
-
-  /** Validate before a URI can be stored in a printable configuration. Building settings creates no Mongo client. */
-  def validateUri(endpoint: MongoEndpoint): Unit = {
-    val options = endpoint.uri.dropWhile(_ != '?').drop(1).split("[&;]", -1).filterNot(_.isEmpty)
-    require(options.forall(option => UriOptions(option.takeWhile(_ != '=').toLowerCase(Locale.ROOT))), "unsupported MongoDB URI option")
-    endpoint.validate()
-    MongoClientSettings.builder().applyConnectionString(new ConnectionString(endpoint.uri))
-      .applyToConnectionPoolSettings(pool => { pool.maxSize(Limits.readers.maxActive + 2); () }).build()
-    ()
-  }
 
   /** Opening the runtime may block in the file system, where interrupting the caller is not sufficient. Give the
     * acquisition its own deadline and close a client that arrives after its caller has stopped waiting. */

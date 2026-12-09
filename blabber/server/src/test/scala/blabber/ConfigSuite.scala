@@ -439,18 +439,18 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(refused(onMongo("startWaitMs" -> Json.fromInt(999))), "invalid configuration: mongodb.startWaitMs")
   }
 
-  test("MongoDB URI options fit the production pool") {
-    val tooLarge = onMongo("uri" -> Json.fromString(MongoUri + "&minPoolSize=11"))
-    assertEquals(refused(tooLarge), "invalid configuration: mongodb.uri")
-    val fits = MongoUri + "&minPoolSize=10"
-    val admitted = Config.load(write(onMongo("uri" -> Json.fromString(fits))))
-    assertEquals(admitted.mongodb.map(_.endpoint.uri), Some(fits))
-    assert(!admitted.toString.contains(fits))
+  test("MongoDB accepts a runtime-valid replica set URI with maxPoolSize") {
+    val uri = MongoUri + "&maxPoolSize=10"
+    val admitted = Config.load(write(onMongo("uri" -> Json.fromString(uri))))
+    assertEquals(admitted.mongodb.map(_.endpoint.uri), Some(uri))
+    assert(!admitted.toString.contains(uri))
   }
 
-  test("MongoDB URI options cannot carry credentials even without URI user info") {
-    val uri = MongoUri + "&proxyHost=127.0.0.1&proxyUsername=user&proxyPassword=secret"
-    assertEquals(refused(onMongo("uri" -> Json.fromString(uri))), "invalid configuration: mongodb.uri")
+  test("a runtime-refused MongoDB URI names mongodb.uri without exposing an option value") {
+    val uri = MongoUri + "&maxPoolSize=synthetic-option-marker"
+    val failure = intercept[ConfigFault](Config.load(write(onMongo("uri" -> Json.fromString(uri)))))
+    assertEquals(failure.message, "invalid configuration: mongodb.uri")
+    assertEquals(Option(failure.getCause), None)
   }
 
   test("the clickhouse section admits what the engine's endpoint admits, and a start wait of a second to an hour") {
