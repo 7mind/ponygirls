@@ -19,10 +19,20 @@ was measured.
   database, with the password read from `MongoLogin.passwordFile` at open. There is no separate runtime configuration
   for proxy authentication or mechanism properties. A replica set is required, one member is enough: MongoDB has
   multi-document transactions on replica sets only. A `mongodb+srv` URI may discover its set through DNS.
-  Use `endpoint.identity` for records or display: it gives the seed hosts and configured ports (or SRV name), replica
-  set if specified or supplied by DNS, and store database, but no other options or login. The runtime's diagnostics
-  do not include the URI, option values or raw driver failures. Keep the driver's separate SLF4J logging disabled
-  if connection settings must not be logged.
+  Use the fields of `endpoint.identity` for records or display: they give the seed hosts and configured ports (or SRV
+  name), replica set if specified or supplied by DNS, and store database, but no other options or login.
+
+  The runtime rejects the credential-bearing keys before constructing a `ConnectionString` or client. Its refusal names
+  the key, not the value. The runtime's own diagnostics, including endpoint and identity `toString`, omit the URI,
+  option values and raw driver failures.
+
+  Driver diagnostics for admitted endpoints are separate. In 5.16.0, `MongoClientImpl` logs metadata and
+  `MongoClientSettings` at INFO on client creation. Settings include `ClusterSettings`, which prints hosts, the replica
+  set name and other topology settings. `MongoCredential.toString` prints the mechanism and authentication database
+  but hides the user, password and mechanism properties. `DefaultConnectionPool` logs server addresses and pool
+  settings at DEBUG. `BaseCluster` logs topology and server selection, including failure descriptions, and
+  `DefaultServerMonitor` can attach driver exceptions to its connection messages. The services' logging configuration
+  decides the level of the driver's loggers under `org.mongodb.driver`.
 - `MongoLimits`: the bounds of a store, all required; `MongoLimits.production` is 5 s to connect and to find the
   primary, 20 s a statement on the server and 25 s on the client, 45 s a unit, 10 s a commit on the server, 64 waiting
   writers and 8 readers at once.

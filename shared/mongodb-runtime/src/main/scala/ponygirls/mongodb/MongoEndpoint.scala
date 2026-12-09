@@ -57,8 +57,11 @@ final case class MongoEndpoint(uri: String, database: String, login: Option[Mong
   }
 }
 object MongoEndpoint {
-  /** The seed hosts with their configured ports (or the SRV name), replica set, and database. */
-  final case class Identity(hosts: Vector[String], replicaSet: Option[String], database: String, srv: Boolean)
+  /** The seed hosts with their configured ports (or the SRV name), replica set, and database. Callers recording
+    * a location use these fields explicitly; diagnostic rendering does not include option values. */
+  final case class Identity(hosts: Vector[String], replicaSet: Option[String], database: String, srv: Boolean) {
+    override def toString: String = "MongoEndpoint.Identity(<redacted>)"
+  }
 
   // Driver 5.16.0 ConnectionString: SOCKS5 authentication uses proxyUsername and proxyPassword;
   // createCredentials copies authMechanismProperties into the credential (e.g. AWS_SESSION_TOKEN).

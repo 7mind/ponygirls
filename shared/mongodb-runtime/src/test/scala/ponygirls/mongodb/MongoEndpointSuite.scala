@@ -16,10 +16,15 @@ final class MongoEndpointSuite extends FunSuite {
   )) test(s"refuse $key without its value") {
     val uri = base + query
     val error = intercept[IllegalArgumentException](MongoEndpoint(uri, "store", None).validate())
-    assert(error.getMessage.contains(key))
-    assert(!error.getMessage.contains(marker))
-    assert(!error.toString.contains(uri))
+    val refused = s"a MongoDB URI must not contain the credential option $key"
+    assertEquals(error.getMessage, refused)
     assertEquals(error.getCause, null)
+
+    // The driver would reject the missing host; the credential refusal must happen before it parses the URI.
+    val malformed = MongoEndpoint("mongodb:///?replicaSet=set" + query, "store", None)
+    val opening = intercept[IllegalArgumentException](MongoStore.open(malformed, MongoLimits.production, "test"))
+    assertEquals(opening.getMessage, refused)
+    assertEquals(opening.getCause, null)
   }
 
   test("non-credential driver options remain accepted") {
@@ -32,6 +37,7 @@ final class MongoEndpointSuite extends FunSuite {
     val identity = MongoEndpoint(uri, "store", Some(login)).identity
     assertEquals(identity, MongoEndpoint.Identity(Vector("one:27018", "two:27019"), Some("my+set"), "store", false))
     assert(!identity.toString.contains(marker))
+    assert(!identity.toString.contains("my+set"))
   }
 
   test("an invalid option value is not included in the parsing failure") {
