@@ -135,6 +135,14 @@ in {
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash blabber/scripts/test-clickhouse.sh";
     reports = [ "blabber/server/target/test-reports" ];
   };
+  # Blabber's MongoDB contract legs against a replica set owned by the runner.
+  blabber-mongodb-jvm = suite {
+    name = "blabber-mongodb-jvm";
+    source = sources.blabberMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash blabber/scripts/test-mongodb.sh";
+    reports = [ "blabber/server/target/test-reports" ];
+  };
   # Manure's storage on ClickHouse: the ClickHouse legs of the backend's contract suites and what only that store has
   # (the configuration ClickHouseSuites of manureServer), against a ClickHouse server the runner owns, as
   # clickhouse-runtime-jvm owns one. The in-memory and PostgreSQL legs of the same suites are manure-backend.

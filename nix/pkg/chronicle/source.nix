@@ -140,13 +140,16 @@ in {
   # ConfigSuite reads the example configuration; the runner takes its database from the owned fixture only. The server's
   # test sources hold the ClickHouse legs of its suites too, which name the engine's owned-server fixtures (sbt
   # test->test): they compile here and run in blabber-clickhouse-jvm.
-  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ accountGuardTestFixtures ++ [ "blabber/generated/scala"
+  blabberJvmTests = backendSource "blabber-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ accountGuardTestFixtures ++ [ "blabber/generated/scala"
     "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json" "blabber/scripts/test-postgres.sh"
     "scripts/junit-gate.py" ]);
   # The suites of Blabber's ClickHouse storage: the same test sources, their runner and the fixture it starts.
-  blabberClickhouseJvmTests = backendSource "blabber-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ accountGuardTestFixtures ++ [
+  blabberClickhouseJvmTests = backendSource "blabber-clickhouse-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ accountGuardTestFixtures ++ [
     "blabber/generated/scala" "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json"
     "blabber/scripts/test-clickhouse.sh" "nix/tests/with-owned-clickhouse.py" "scripts/junit-gate.py" ]);
+  blabberMongodbJvmTests = backendSource "blabber-mongodb-jvm-tests-source" (common ++ shared ++ clickhouseRuntimeTests ++ mongodbRuntimeTests ++ accountGuardTestFixtures ++ [
+    "blabber/generated/scala" "blabber/server/src" "blabber/migrations" "blabber/docs/config.example.json"
+    "blabber/scripts/test-mongodb.sh" "nix/tests/with-owned-mongodb.py" "scripts/junit-gate.py" ]);
   # The native executable: the server's main sources, its generated contract code and the migrations it embeds.
   blabberServer = backendSource "blabber-native-source" (common ++ shared ++ [ "blabber/generated/scala" "blabber/server/src/main" "blabber/migrations" ]);
   # The native check's runner and its HTTP driver; the executable comes from the package.

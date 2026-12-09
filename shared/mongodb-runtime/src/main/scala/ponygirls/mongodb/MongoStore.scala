@@ -14,6 +14,8 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
+private[mongodb] final class ReentrantUnit extends IllegalStateException("a unit of work inside a unit of work of the same thread")
+
 /** Finite admission of blocking callers: `maxActive` run at once, `maxQueued` wait in arrival order, a waiter gives up
   * after `queueTimeout` (`admission-timeout`), a caller beyond both is refused (`admission-full`), and a closed gate
   * refuses every caller (`runtime-closed`). */
@@ -118,7 +120,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     alone(readers.run(try work catch { case NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.Work, aged = false) }))
 
   private def alone[A](work: => A): A = {
-    if (inside.get != null) throw new IllegalStateException("a unit of work inside a unit of work of the same thread")
+    if (inside.get != null) throw new ReentrantUnit
     inside.set(java.lang.Boolean.TRUE)
     try work finally inside.remove()
   }
@@ -132,6 +134,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
       val answer = try {
         session.startTransaction(options)
         val answer = work(open)
+        open.check()
         if (open.wrote) { open.expire(); open.fence() }
         answer
       } catch { case NonFatal(error) =>
@@ -261,7 +264,9 @@ final class Direct private[mongodb] (store: MongoStore, database: MongoDatabase)
   /** Whether [[prepare]] has laid the database out. */
   def prepared: Boolean = call(collection(MongoStore.StoreCollection).find(Filters.eq("_id", MongoStore.HeadId)).first() != null)
   /** The collection `name` with `indexes`, made where they are missing. An index of one of the names that exists
-    * with other keys or another uniqueness is refused by the server (`store-fault`), never replaced.
+    * with other keys or another uniqueness is refused by the server (`store-fault`), never replaced. Only ascending
+    * and descending field indexes on non-positional paths, including compound and multikey indexes, are supported.
+    * Other kinds and paths with a numeric component are refused before any part of the layout is installed.
     *
     * A collection that exists with a collation of its own is refused, `store-layout`, and no index of it is made:
     * every store on this runtime compares its keys as their bytes, which is the server's simple collation, and under
@@ -270,10 +275,15 @@ final class Direct private[mongodb] (store: MongoStore, database: MongoDatabase)
     * exists with other options than these statements give one, and not of one that a store made: such a collection
     * costs no statement more. */
   def ensure(name: String, indexes: Seq[Index]): Unit = call {
+    val models = indexes.iterator.map { index =>
+      val keys = index.keys.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry)
+      IndexEntries.requireSupported(keys)
+      new IndexModel(keys, new com.mongodb.client.model.IndexOptions().name(index.name).unique(index.unique))
+    }.toVector
     try database.createCollection(name) catch { case exists: MongoCommandException if exists.getErrorCode == Direct.NamespaceExists =>
       if (collated(name)) throw MongoFailure(MongoFailure.Kind.Layout, None, Some(new IllegalStateException(s"the collection $name was made with a collation of its own")))
     }
-    if (indexes.nonEmpty) collection(name).createIndexes(indexes.map(index => new IndexModel(index.keys, new com.mongodb.client.model.IndexOptions().name(index.name).unique(index.unique))).asJava)
+    if (models.nonEmpty) collection(name).createIndexes(models.asJava)
     ()
   }
   /** Whether the collection `name` exists with a collation of its own, as the server lists its options. */

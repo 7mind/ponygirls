@@ -17,7 +17,8 @@ import scala.jdk.CollectionConverters.*
   *  - a [[MongoFailure]], the store's own: `store-unavailable`, `store-fault`, `store-layout`, `stored-row` ([[Kind]]).
   *    After each of them nothing of the unit exists;
   *  - the runtime's `RuntimeFailure`, from the writers' queue and the readers' admission: `admission-full`,
-  *    `admission-timeout`, `runtime-closed`. The unit did not start. */
+  *    `admission-timeout`, `runtime-closed` (the unit did not start); or `batch-write-not-supported-in-attempt`
+  *    (the unit cannot commit). */
 final case class MongoFailure(kind: MongoFailure.Kind, server: Option[Int], origin: Option[Throwable]) extends RuntimeException(kind.code, origin.orNull) {
   def code: String = kind.code
 }
