@@ -909,8 +909,6 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     // One count for all the terms at each cap: their visible set is the same.
     val counts=scala.collection.mutable.Map.empty[Int,Long]
     def visible(cap: Int): Long = counts.getOrElseUpdate(cap,visibleCount(c,reader,query,parsed,PostgresSearch.compared(stored),cap))
-    // The list does not yet complete a leg that is short after its second pass.
-    val uncompleted=budget.copy(completedScanChunks=budget.exactScanChunks)
     def pageSql(passes: Map[Int,LegPass]): ArchiveSql = compile(reader,query,parsed,vectors,position,materialization.nonEmpty,stored,passes)
     def legRows(r: ResultSet): Map[Int,Long] = legs.map(index => index -> r.getLong(annRows(index))).toMap
     val literal=if(materialization.isEmpty) Nil else literalCandidates(parsed)
@@ -926,10 +924,10 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     }
     val rows=materialization match {
       case None =>
-        SemanticLeg.complete(c,uncompleted,legs) { passes => val sql=pageSql(passes); Sql.rows(c,sql.text,sql.args*)(r => (decode(r),legRows(r))) }(_.head._2)((_,cap) => visible(cap)).map(_._1)
+        SemanticLeg.complete(c,budget,legs) { passes => val sql=pageSql(passes); Sql.rows(c,sql.text,sql.args*)(r => (decode(r),legRows(r))) }(_.head._2)((_,cap) => visible(cap)).map(_._1)
       case Some(admission) =>
         // Keep the page in a transaction-local relation so witnesses and the count come from the same ANN execution.
-        SemanticLeg.complete(c,uncompleted,legs) { passes =>
+        SemanticLeg.complete(c,budget,legs) { passes =>
           val sql=pageSql(passes)
           Sql.exec(c,"DROP TABLE IF EXISTS pg_temp.ch_archive_search_page")
           Sql.exec(c,"CREATE TEMP TABLE ch_archive_search_page ON COMMIT DROP AS "+sql.text,sql.args*)
