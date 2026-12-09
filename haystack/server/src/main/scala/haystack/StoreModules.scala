@@ -6,7 +6,7 @@ import distage.*
 import haystack.storage.{HaystackStorage,IndexManifests,ModelMeasurements}
 import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.PostgresStorage
-import haystack.storage.mongodb.{MongoReadiness,MongoStorage}
+import haystack.storage.mongodb.{MongoOrigin,MongoReadiness,MongoStorage}
 import haystack.storage.memory.{MemoryState,MemoryStorage}
 import ponygirls.mongodb.{MongoLimits,MongoStore}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseWait,EngineConfig}
@@ -59,7 +59,7 @@ private[haystack] object StoreModules {
       val section=config.mongodb.getOrElse(throw new IllegalStateException("missing selected MongoDB section"))
       val await=stage("database-wait",MongoReadiness.await(section,waitLine))
       val opened=MongoStore.resource(section.endpoint,MongoLimits.production,"haystack").adaptError(staged("database")).map { store=>
-        new Opened(MongoStorage(store,config.retrieval.policy,_,config.indexingPolicy),_=>None,IO.never)
+        new Opened(MongoStorage(store,config.retrieval.policy,_,config.indexingPolicy,MongoOrigin.of(section.endpoint)),_=>None,IO.never)
       }
       new StoreBackend(await,opened)
     }

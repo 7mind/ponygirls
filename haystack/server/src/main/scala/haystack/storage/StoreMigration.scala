@@ -29,6 +29,8 @@ enum StoreMigrationRefusal(val code: String, val text: String) {
   /** What going back says of a source that was left for another store than the one it was given. */
   case RetiredForAnother(successor: String) extends StoreMigrationRefusal("source-retired",
     s"the source was retired by a migration to $successor, which is not the store of this file's section clickhouse: nothing was done; give the command the file that names that store")
+  case RetiredForAnotherMongo(successor: String) extends StoreMigrationRefusal("source-retired",
+    s"the source was retired by a migration to $successor, which is not the store of this file's section mongodb: nothing was done; give the command the file that names that store")
   /** A target that going back left: it holds an import and takes no other, whatever became of that run. */
   case TargetRetired extends StoreMigrationRefusal("target-retired",
     "the target was left for the store it was migrated from and takes no migration: if that store is still retired, finish going back with revert-store; empty the target store before a new migration")
@@ -281,13 +283,16 @@ object StoreMigration {
   *  3. `restore`. The source's retirement is removed ([[StoreRetirement.restore]]): a server starts on it again.
   * A run that dies between steps 2 and 3 leaves both stores refused; the next run finds the target left and
   * completes. `report` gets one line for each step; `after` runs when a step has ended, with which one. */
-final class StoreReturn(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit]) {
+final class StoreReturn(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit],
+    wrongTarget: String => StoreMigrationRefusal) {
+  def this(source: StoreRetirement, target: Resource[IO, Option[StoreImport]], successor: String, report: String => IO[Unit], after: StoreReturn.Step => IO[Unit]) =
+    this(source, target, successor, report, after, StoreMigrationRefusal.RetiredForAnother.apply)
   private def refuse[A](refusal: StoreMigrationRefusal): IO[A] = IO.raiseError(StoreMigrationRefused(refusal))
 
   def run: IO[Unit] = for {
     found <- stage("source", source.standing.flatMap {
       case StoreStanding(_, None) => refuse[(String, Retirement)](StoreMigrationRefusal.SourceNotRetired)
-      case StoreStanding(_, Some(held)) if held.successor != successor => refuse[(String, Retirement)](StoreMigrationRefusal.RetiredForAnother(held.successor))
+      case StoreStanding(_, Some(held)) if held.successor != successor => refuse[(String, Retirement)](wrongTarget(held.successor))
       case StoreStanding(origin, Some(held)) => report("source retired").as(origin -> held)
     })
     (origin, retirement) = found

@@ -17,7 +17,7 @@ final class MongoImportSafetyTest extends ContractSuite {
 
   private def checkLaterSharedLayout(install: MongoStore => Unit)(isConfig: Throwable => Boolean): Unit =
     run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       for {
         _ <- IO.blocking(install(store))
         head <- IO.blocking(store.read(_.head))
@@ -50,7 +50,7 @@ final class MongoImportSafetyTest extends ContractSuite {
 
   test("compatible shared layouts alone still permit import") {
     run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       for {
         _ <- IO.blocking { MongoAccounts.initialize(store); MongoRetrieval.prepare(store) }
         _ <- target.beginImport(Activity, source, "start")
@@ -62,7 +62,7 @@ final class MongoImportSafetyTest extends ContractSuite {
   for (layout <- Vector("retired", "unknown", "missing")) {
     test(s"read-back refuses the $layout layout before invoking its consumer, even with an activity binding") {
       run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-        val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+        val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
         for {
           _ <- target.beginImport(Activity, source, "start")
           _ <- layout match {
@@ -73,7 +73,7 @@ final class MongoImportSafetyTest extends ContractSuite {
             })
             case other => IO.blocking(store.write(unit => MongoStorage.set(unit, MongoStorage.LayoutKey, other)))
           }
-          result <- MongoImportObservation.open(store, PieceBounds.production, "test-target")(_ => IO(fail("read-back invoked its consumer"))).attempt
+          result <- target.exporting(PieceBounds.production)(_ => IO(fail("read-back invoked its consumer"))).attempt
         } yield assertEquals(result, Left(TransferRefused(TransferRefusal.SourceNotCurrent)))
       })
     }
@@ -81,12 +81,12 @@ final class MongoImportSafetyTest extends ContractSuite {
 
   test("read-back rejects an imported recorded write stored at the wrong key") {
     run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       val operation = op()
       val key = Documents.writeKey(Alice.userId, Alice.tokenId, operation.requestId)
       val metadata = ItemMetadata(Now, Alice.userId, Now, Alice.userId)
       val record = RecordedWrite(Alice.userId, Alice.tokenId, operation.requestId, operation.digest, Right(CommitSuccess(1L, metadata, false)), Now)
-      def readBack = MongoImportObservation.open(store, PieceBounds.production, "test-target")(_.writes(None))
+      def readBack = target.exporting(PieceBounds.production)(_.writes(None))
       for {
         _ <- target.beginImport(Activity, source, "start")
         _ <- target.importRevisions(1L, Vector(RevisionSnapshot(operation.key, 1L, operation.documentCanonical, metadata, Alice.tokenId, true)), "one")
@@ -104,4 +104,24 @@ final class MongoImportSafetyTest extends ContractSuite {
       } yield assertEquals(after, Left(TransferRefused(TransferRefusal.SourceInconsistent)))
     })
   }
+
+  test("read-back rejects an item whose first imported revision is missing") {
+    run(MongoStorageAdapter.fixture.use { (store, _, _) =>
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
+      val operation = op()
+      val key = operation.key.qualified
+      val metadata = ItemMetadata(Now, Alice.userId, Now, Alice.userId)
+      val first = RevisionSnapshot(operation.key, 1L, operation.documentCanonical, metadata, Alice.tokenId, false)
+      for {
+        _ <- target.beginImport(Activity, source, "start")
+        _ <- target.importRevisions(1L, Vector(first, first.copy(revision = 2L, current = true)), "one")
+        _ <- IO.blocking(store.write { unit =>
+          unit.admit(1, 1)
+          assert(unit.in(Documents.Revisions).delete(Documents.revisionKey(key, 1L)))
+        })
+        after <- target.exporting(PieceBounds.production)(_.revisions(None)).attempt
+      } yield assertEquals(after, Left(TransferRefused(TransferRefusal.SourceInconsistent)))
+    })
+  }
+
 }

@@ -3,7 +3,7 @@ package haystack.storage.mongodb
 import cats.effect.IO
 import haystack.domain.{Fault, QualifiedId}
 import haystack.retrieval.ProjectionPolicy
-import haystack.storage.{HaystackStorage, IndexManifests, StoreImport}
+import haystack.storage.{ExportView, HaystackStorage, IndexManifests, PieceBounds, StoreExport, StoreImport}
 import java.time.Clock
 import ponygirls.auth.{IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.mongodb.{MongoAccountStorage, MongoAccounts}
@@ -13,8 +13,8 @@ import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval, Retriev
 
 /** A database dedicated to Haystack. The account, retrieval and service layouts are prepared before serving;
   * requests and the worker share the same MongoStore, and all their units see the same commit history. */
-final class MongoStorage(store: MongoStore, policy: ProjectionPolicy, retrieval: MongoRetrieval, indexing: Option[IndexingPolicy], clock: Clock)
-    extends HaystackStorage with IndexManifests with StoreImport {
+final class MongoStorage(store: MongoStore, policy: ProjectionPolicy, retrieval: MongoRetrieval, indexing: Option[IndexingPolicy], clock: Clock, origin: String)
+    extends HaystackStorage with IndexManifests with StoreImport with StoreExport {
   import Documents.*
   import MongoStorage.*
 
@@ -57,6 +57,7 @@ final class MongoStorage(store: MongoStore, policy: ProjectionPolicy, retrieval:
     record(ledger.on(unit))
   }
   def initializeProjection: IO[Unit] = openIndex(_ => ()).flatten
+  def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = MongoReadBack.open(store, bounds, origin)(work)
 }
 
 object MongoStorage {
@@ -69,8 +70,8 @@ object MongoStorage {
   private[mongodb] val Numbered = "([0-9]{1,9})(/importing|/retired)?".r
   private val SafeOrigin = "[A-Za-z0-9._:/-]{1,200}"
 
-  def apply(store: MongoStore, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MongoStorage =
-    new MongoStorage(store, policy, index(profile, indexing), Some(indexing), Clock.systemUTC())
+  def apply(store: MongoStore, policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy, origin: String): MongoStorage =
+    new MongoStorage(store, policy, index(profile, indexing), Some(indexing), Clock.systemUTC(), origin)
   def index(profile: Option[RetrievalProfile], indexing: IndexingPolicy): MongoRetrieval =
     new MongoRetrieval(HaystackStorage.IndexNamespace, profile, MongoRetrieval.CandidatesPerLeg,
       Some(MongoAccounts.preferenceDocuments(IndexingService.Haystack, indexing)), RetrievalLimits.production)

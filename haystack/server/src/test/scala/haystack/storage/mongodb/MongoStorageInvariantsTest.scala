@@ -16,18 +16,19 @@ final class MongoStorageInvariantsTest extends ContractSuite {
 
   test("a refused first account piece does not advance the head or change what the import holds") {
     run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       val record = HaystackMongoAccountObserver.fingerprint
       for {
         _ <- target.beginImport(Activity, source, "start")
         head <- IO.blocking(store.read(_.head))
-        _ <- MongoImportObservation.open(store, PieceBounds.production, "test-target") { view => for {
+        _ <- target.exporting(PieceBounds.production) { view => for {
           refused <- target.importAccounts(1L, Vector(record, record), "one").attempt
           _ = assertEquals(refused, Left(TransferRefused(TransferRefusal.Duplicate)))
           state <- target.importState
           _ = assertEquals(state, ImportState.Unfinished(source, ImportProgress(0L, "start")))
           after <- IO.blocking(store.read(_.head))
           _ = assertEquals(after, head)
+          _ <- IO.blocking(assert(!store.read(MongoAccounts.hasData)))
           accounts <- view.accounts(None)
         } yield assertEquals(accounts.records, Vector.empty) }
       } yield ()
@@ -36,11 +37,11 @@ final class MongoStorageInvariantsTest extends ContractSuite {
 
   test("a migrate refused after shared preparation leaves an empty import target") {
     run(MongoStorageAdapter.fixture.use { (store, db, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       for {
         limited <- IO.blocking(db.store(ServerSuite.Limits.copy(unitDocuments = 1)))
         before <- IO.blocking(store.read(_.head))
-        failure <- MongoStorage(limited, policy, None, IndexingPolicy.defaults).migrate(Activity).attempt
+        failure <- MongoStorage(limited, policy, None, IndexingPolicy.defaults, "test-target").migrate(Activity).attempt
         _ = assertEquals(failure.left.toOption.flatMap(StorageFailure.classOf), Some(StorageFailureClass.UnitTooLarge))
         binding <- IO.blocking(store.read(MongoStorage.value(_, MongoStorage.ActivityKey)))
         _ = assertEquals(binding, None)
@@ -56,7 +57,7 @@ final class MongoStorageInvariantsTest extends ContractSuite {
 
   test("shared layout markers are not data, but an account row makes the target occupied") {
     run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       for {
         _ <- IO.blocking { MongoAccounts.initialize(store); MongoRetrieval.prepare(store) }
         layoutsOnly <- target.importState
@@ -71,7 +72,7 @@ final class MongoStorageInvariantsTest extends ContractSuite {
 
   test("startup reports a malformed stored item as unavailable, not an incoming invalid document") {
     run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       val operation = op()
       for {
         _ <- target.migrate(Activity)

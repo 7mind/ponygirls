@@ -39,8 +39,8 @@ object Main extends IOApp {
         }
       }.as(ExitCode.Success)
     case List("migrate-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.migrateStore).as(ExitCode.Success)
-    case List("revert-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.revertStore(_,_,_,_,withoutTarget=false)).as(ExitCode.Success)
-    case List("revert-store",path,RevertStoreWithoutTarget)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.revertStore(_,_,_,_,withoutTarget=true)).as(ExitCode.Success)
+    case List("revert-store",path)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=false)).as(ExitCode.Success)
+    case List("revert-store",path,RevertStoreWithoutTarget)=>stage("config",IO.blocking(StoreCommands.bothStores(path))).flatMap(StoreCommands.revertStore(_,_,_,withoutTarget=true)).as(ExitCode.Success)
     case _=>IO.println("usage: haystack-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json | migrate-store CONFIG.json | revert-store CONFIG.json ["+RevertStoreWithoutTarget+"]").as(ExitCode.Error)
   })(failure)
 

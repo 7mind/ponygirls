@@ -44,7 +44,7 @@ final class MongoRefusedProjectionStartTest extends RefusedProjectionStart("mong
   protected def held:Resource[IO,Held]=MongoStorageAdapter.fixture.map { (store,db,_)=>
     new Held {
       def selected(json:Json):Json=MongoMainConfig.selected(json,db)
-      def storage(policy:ProjectionPolicy):Resource[IO,HaystackStorage]=Resource.pure(MongoStorage(store,policy,None,IndexingPolicy.defaults))
+      def storage(policy:ProjectionPolicy):Resource[IO,HaystackStorage]=Resource.pure(MongoStorage(store,policy,None,IndexingPolicy.defaults, "test-target"))
     }
   }
 }
