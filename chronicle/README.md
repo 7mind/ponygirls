@@ -1250,7 +1250,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ReadBudgetClickHouseTest` | 3 |
 
 The ClickHouse lane: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
-The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
@@ -1363,7 +1363,7 @@ generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseA
 set, on the shared store of units of work (`shared/mongodb-runtime`; owner decision Q519). Its design is
 `docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It has archive startup, epochs, content, Find, the context
 of a message, jobs, publications, the search index, Activity, expression hints, collectors, publication upkeep,
-account units and run authorization. Not yet built on MongoDB: owner mutations and rebuild, uploads, the raw files' port, the archive
+account units, run authorization, part uploads and raw files. Not yet built on MongoDB: owner mutations and rebuild, the archive
 index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the embedding
 parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
@@ -1378,6 +1378,7 @@ val store = MongoStore.open(MongoEndpoint(uri, database, login), MongoLimits.pro
 val storage = new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
 // The ports that are objects of their own.
 storage.maintenance; storage.collectors; storage.activity(order, clock); storage.hints(order, clock)
+storage.uploads(config, UploadPolicy.production); storage.raws(windowBytes)
 ```
 
 **What every concern stands on** (unit S0 of the storage's build; the units after it built one concern each, and each
@@ -1523,6 +1524,16 @@ its revision (`Content.claimed`).
   ingest that meets that document, of an attempt in flight or of an abandoned one, takes the ownership over in its
   first unit, deletes in bounded units what no revision holds, writes its own content and names it; the attempt it
   took over fails at its next unit, `ConflictWithWriter` (state `ingest-owner`), and is made again by its caller.
+- **Uploads and raw files.** Layout 1 adds `ch_uploads` (attempts, indexed by intent, live owner lease and source phase),
+  `ch_upload_parts` (accepted part markers), `ch_upload_bytes` (private parts), and `ch_upload_message_ids`
+  (duplicate checks across accepted parts). Both private parts and revision
+  files use binary pieces of at most 1 MiB. A part larger than a unit is copied under its next ordinal and accepted
+  by one marker/lease transaction; an interrupted copy is hidden and the next writer clears it. A commit checks the
+  declaration, reserves the ingest's unnamed tail and copies the accepted parts to it in bounded units. Only its last
+  transaction switches the head, queues work and records the receipt and Committed phase. Repeating an interrupted
+  commit clears the unnamed tail and copies again; the upload sweep clears abandoned contents and forgets old
+  noncommitted attempts. A raw window seeks the piece covering its start and reads the following pieces up to its
+  end, clipping both edges. Each window judges the session and visibility again in one snapshot.
 - **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
   of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
@@ -2240,7 +2251,8 @@ under both orders, its lane, its large jobs, its queue and its rerun, the claim 
 the windows' reuse), `MongoPublicationLegs.scala` (ten: the publication, the storage's maintenance, the transient and
 the provider's records with the back-off and the cool-down, the replay of the claim order, the annotation
 continuations under both claim orders and at the large size), `MongoSearchLegs.scala` (two: the search index and the
-expression hints) and `MongoActivityLegs.scala` (three: the collectors, Activity and its claim-order reads).
+expression hints), `MongoActivityLegs.scala` (three: collectors, Activity and its claim-order reads), and
+`MongoFileLegs.scala` (part uploads and raw files).
 
 The legs by contract, beside those on ClickHouse (the column ClickHouse of the first table under "Storage on
 ClickHouse", whose columns In memory and PostgreSQL are of the same contract suites). A number written as a sum is of
@@ -2274,17 +2286,20 @@ is several cases.
 | `ProviderCoolDownContract` | 9 | 9 | none |
 | `ProviderHoldContract` | 46 | 46 | 5: Accounts 5 |
 | `PublicationContract` | 5 | 5 | 5: Accounts 5 |
+| `RawStoreContract` | — | 14 | none |
 | `SearchIndexContract` | 26 | 26 | 16: Accounts 13, Archive 1, StoredForm 4 |
 | `SessionMessageSearchContract` | 12 | 12 | 3: Accounts 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | none |
 | `SessionReadsContract` | 22 | 22 | 11: Accounts 11 |
-| `StorageMaintenanceContract` | 3 | 3 | 15: Accounts 8, Archive 1, PartRetirement 2, StoredForm 4, Uploads 4 |
+| `StorageMaintenanceContract` | 3 | 7 | 11: Accounts 8, Archive 1, PartRetirement 2, StoredForm 4 |
 | `StoreFailureContract` | 21 | 21 | 11: Accounts 5, PartRetirement 6 |
 | `TransientRecordContract` | 24 | 24 | 1: Accounts 1 |
+| `UploadStoreContract` | — | 30 | none |
 | `WindowReuseContract` | 2 | 2 | 3: Accounts 3 |
 
 | Suite of the MongoDB storage alone | Cases |
 |---|---|
+| `MongoAccountUnitsTest` | 4 |
 | `MongoActivityTest` | 5 |
 | `MongoAuthorityTest` | 6 |
 | `MongoCheckpointCostsTest` | 2 |
@@ -2292,6 +2307,7 @@ is several cases.
 | `MongoCollectorsTest` | 5 |
 | `MongoContentRowsTest` | 10 |
 | `MongoDecisionsTest` | 8 |
+| `MongoFileCommitTest` | 2 |
 | `MongoFindTest` | 9 |
 | `MongoIngestTest` | 19 |
 | `MongoJobCostsTest` | 4 |
@@ -2307,19 +2323,18 @@ is several cases.
 | `MongoSearchCostsTest` | 3 |
 | `MongoSearchTest` | 14 |
 | `MongoSessionReadsTest` | 14 |
+| `MongoSharedSearchTest` | 2 |
 | `MongoStartTest` | 20 |
 | `MongoValuesTest` | 6 |
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane: 60 suites, 608 cases: 34 legs of 32 contracts with 350 cases, and 26 suites of the storage alone with 258.
-The MongoDB storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
+The MongoDB lane registers 65 suites and 664 cases: 36 legs of 34 contracts with 398 cases, and 29 suites of the storage alone with 266.
+The MongoDB adapter also registers Uploads and Raw. The raw leg supplies its own account fixtures; the owner-mutation contract still waits for that port. The other parts are Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8.
 
-Contract suites without a leg on MongoDB: the seventeen that have none on ClickHouse (the list under its tables). The
-numbers of the two tables and of the lines under them were counted from the JUnit XML of this lane
-(`chronicle/target/test-reports`, the `tests` of each suite's report) in a run of 2026-12-08 that the gate passed;
-`chronicle/scripts/clickhouse-legs.py` counts the ClickHouse legs alone, so a change that adds a leg, a case or a
-part to this store counts them again from a run of the lane.
+Contract suites without a leg on MongoDB: those that have none on ClickHouse (the list under its tables), except
+`RawStoreContract` and `UploadStoreContract`. Counts come from the JUnit XML for the MongoDB lane;
+`chronicle/scripts/clickhouse-legs.py` only counts the ClickHouse legs.
 
 What only this store has is said with each concern above, suite by suite. The skeleton's two suites:
 `MongoStartTest`, the layout written and refused; that a start whose declaration the store holds writes nothing, and

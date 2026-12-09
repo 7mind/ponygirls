@@ -1,10 +1,9 @@
 package chronicle.storage.mongodb
 
-import chronicle.{ArchiveIndex, Config, EmbeddingProgress, OwnerMutations, OwnerReindex, RawStore, SearchIndex, UploadPolicy, UploadStore}
+import chronicle.{ArchiveIndex, EmbeddingProgress, OwnerMutations, OwnerReindex, SearchIndex}
 
 /** Ports and members not yet implemented on MongoDB. Each member here answers [[NotBuilt]]:
   *  - the owner's mutations and rebuild: [[mutations]], [[reindex]];
-  *  - part uploads and the raw files' port: [[uploads]], [[raws]];
   *  - the archive index: [[archiveIndex]];
   *  - how far the reader's sessions are embedded again after a change of the embedding model
   *    (`SearchIndex.embeddingProgress`).
@@ -19,7 +18,5 @@ private[mongodb] trait UnbuiltPorts extends SearchIndex {
   // The ports that this storage has no object of.
   def mutations: OwnerMutations = unbuilt("OwnerMutations")
   def reindex: OwnerReindex = unbuilt("OwnerReindex")
-  def uploads(config: Config, policy: UploadPolicy): UploadStore = unbuilt("UploadStore")
-  def raws(windowBytes: Int): RawStore = unbuilt("RawStore")
   def archiveIndex: ArchiveIndex = unbuilt("ArchiveIndex")
 }

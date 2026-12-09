@@ -22,7 +22,7 @@ private[mongodb] final case class Collection(name: String, indexes: Vector[Index
   * built ([[Layout]]). */
 private[mongodb] object Catalogue {
   val all: Vector[Collection] = LifecyclePorts.collections ++ ContentPorts.collections ++ FindPorts.collections ++ JobPorts.collections ++
-    PublicationPorts.collections ++ SearchPorts.collections ++ ActivityPorts.collections ++ Vector(MongoAccountUnits.exclusion, Sharing.members)
+    PublicationPorts.collections ++ SearchPorts.collections ++ ActivityPorts.collections ++ UploadRows.collections ++ Vector(MongoAccountUnits.exclusion, Sharing.members)
   require(all.map(_.name).distinct.size == all.size, "two concerns declare a collection of one name")
   /** Makes the collections and the indexes that are missing. Several statements, not atomic: what a failed call made
     * stays, and the next call uses it. */

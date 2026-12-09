@@ -236,7 +236,7 @@ private[mongodb] object Revisions {
     if (!scala.util.Try(java.time.Instant.parse(text)).toOption.exists(_.toString == text)) ContentRows.broken(collection, Last)
     text
   }
-  private def files(stored: Stored): List[StoredFile] = stored.array("files").toList.map {
+  def files(stored: Stored): List[StoredFile] = stored.array("files").toList.map {
     case file: BsonDocument => val of = Stored(collection.name, file); StoredFile(of.text("path"), of.text("sha256"), of.long("bytes"))
     case _ => ContentRows.broken(collection, "files")
   }

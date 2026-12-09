@@ -31,15 +31,16 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
     def decide(unit: ReadUnit): Ingested = Ingest.decide(unit, executable, ownerIndexing(unit, owner, None), owner, key, request, digest)
-    val admitted = reading { unit =>
+    def admission(unit: ReadUnit): Either[IngestReceipt, (UUID, Option[HeadLayout])] =
       decide(unit) match {
         case Ingested.Replayed(receipt) => Left(receipt)
         // The id of a source that does not exist yet is the one that its unnamed content is kept under, where it has any.
-        case Ingested.Admitted(_, None) => Right(Ingests.get(unit, owner, key).fold(UUID.randomUUID())(_.source) -> None)
-        case Ingested.Admitted(_, Some(source)) =>
+        case Ingested.Admitted(_, None, _) => Right(Ingests.get(unit, owner, key).fold(UUID.randomUUID())(_.source) -> None)
+        case Ingested.Admitted(_, Some(source), _) =>
           Right(source.id -> Some(Content.layout(unit, source.id, source.head).getOrElse(throw DomainError("internal", "head revision of a live source is missing"))))
       }
-    }
+    // If an upload is still Open, pass through the writer queue so an in-flight naming unit decides first.
+    val admitted = try reading(admission) catch { case error: DomainError if error.code == "upload-busy" => writing(admission) }
     admitted match {
       case Left(receipt) => receipt
       case Right((source, head)) =>

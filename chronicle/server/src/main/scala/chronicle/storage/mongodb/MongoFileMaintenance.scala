@@ -1,0 +1,67 @@
+package chronicle.storage.mongodb
+
+import chronicle.{Check, Uploads}
+import chronicle.api.UploadPhase
+import java.util.UUID
+import org.bson.conversions.Bson
+import ponygirls.mongodb.WriteUnit
+
+/** Purge joins the owner's transaction, then its bounded physical deletion. Receipts and ended attempt states stay. */
+private[mongodb] object MongoFilePurge {
+  /** Invoke in the unit that tombstones the source, counting one attempt document and its index entries if present. */
+  def abortUploads(unit: WriteUnit, source: StoredSource, bounds: UnitBounds): Unit =
+    UploadRows.open(unit, source.owner, source.key).foreach { a =>
+      Check(a.source == source.id, "internal", "upload source identity does not match the source being purged")
+      bounds.admit(1, UploadRows.attempts.entries)
+      UploadRows.put(unit, a.end(unit.now, UploadPhase.Aborted, Some(Uploads.purged)))
+    }
+
+  /** A deletion step after the tombstone: raw files (including any unnamed raw tail). True if more pages remain.
+    * The upload sweep removes the attempt's private copies; it cannot remove another attempt's or a revision's bytes. */
+  def deleteRaw(unit: WriteUnit, source: UUID, documents: Long, entries: Long): Boolean = {
+    Check(Sources.get(unit, source).exists(_.tombstone), "internal", "raw purge requires a tombstoned source")
+    Ingest.clear(unit, Vector(RawStrides.collection -> MongoFileBytes.source(source)), math.min(documents, UploadSweep.MaxDeletes), entries).nonEmpty
+  }
+}
+
+private[mongodb] final class UploadSweep(storage: StorageUnits) {
+  import UploadRows.*
+  private val bounds = storage.limits.unit
+  private val docs = math.min(bounds.documents.toLong - 2, UploadSweep.MaxDeletes)
+  private val entries = bounds.indexEntries.toLong - attempts.entries - Ingests.collection.entries
+
+  private def step(id: UUID): Boolean = storage.writing { unit =>
+    get(unit, id).map(expire(unit, _)).filter(_.phase != UploadPhase.Open).exists { a =>
+      bounds.admit(3, attempts.entries + Ingests.collection.entries + Heads.collection.entries)
+      val owned = Ingests.get(unit, a.owner, a.key).contains(IngestOwner(a.id, a.source))
+      if (owned) {
+        val known = Sources.keyed(unit, a.owner, a.key)
+        // A purged source may already have lost its revisions: its full content is the purge's to remove.
+        val head = known.filterNot(_.tombstone).map(source => Content.layout(unit, source.id, source.head).getOrElse(Reads.noView))
+        val clearing = if (known.exists(_.tombstone)) Vector.empty else Ingest.unnamed(a.source, head)
+        if (Ingest.clear(unit, clearing, docs, entries).isEmpty) Ingests.delete(unit, a.owner, a.key)
+        true
+      } else if (!a.cleaned && UploadSweep.cleanParts(unit, id, docs, entries).nonEmpty) true
+      else {
+        if (a.phase != UploadPhase.Committed && a.ended.exists(_.isBefore(unit.now.minusMillis(Uploads.retention.toMillis)))) attempts.in(unit).delete(id.toString)
+        else if (!a.cleaned) put(unit, a.copy(cleaned = true, writer = None))
+        false
+      }
+    }
+  }
+  def run(): Unit = {
+    var after = Option.empty[String]
+    var page = storage.reading(sweepPage(_, after))
+    while (page.nonEmpty) {
+      page.foreach { id => while (step(id)) {} }
+      after = page.lastOption.map(_.toString)
+      page = storage.reading(sweepPage(_, after))
+    }
+  }
+}
+private[mongodb] object UploadSweep {
+  /** At most this many 1 MiB raw documents are deleted in a unit. */
+  val MaxDeletes = 32L
+  def cleanParts(unit: WriteUnit, id: UUID, documents: Long, entries: Long): Vector[(Collection, Bson)] =
+    Ingest.clear(unit, UploadRows.staged(id), math.min(documents, MaxDeletes), entries)
+}

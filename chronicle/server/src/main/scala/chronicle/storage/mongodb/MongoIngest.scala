@@ -14,7 +14,7 @@ private[mongodb] enum Ingested {
   case Replayed(receipt: IngestReceipt)
   /** The request may become the next revision of its source: the owner's target, and the source as the state holds it
     * (None: the request is the source's first revision). */
-  case Admitted(target: OwnerTarget, source: Option[StoredSource])
+  case Admitted(target: OwnerTarget, source: Option[StoredSource], expiring: Option[MongoUpload])
 }
 
 /** What naming a revision writes, decided of its unit's state before the unit's first write: the receipt it answers,
@@ -108,6 +108,8 @@ private[mongodb] object Ingest {
         Check(bound.digest == digest, "conflict", "request ID bound to different payload")
         Ingested.Replayed(bound.receipt)
       case None =>
+        val expiring = UploadRows.open(unit, owner, key)
+        if (expiring.exists(_.live(unit.now))) throw chronicle.Uploads.ingestBusy
         // The owner's target, admitted as `Database.ingestTarget` admits it: a profile that this deployment does not
         // execute refuses the ingest while the owner's indexing is on.
         val target = Targets.get(unit, owner).getOrElse(throw DomainError("internal", "missing owner target profile"))
@@ -116,7 +118,7 @@ private[mongodb] object Ingest {
         val head = source.fold(0)(_.head)
         Check(head == request.expectedRevision, "conflict", s"expected revision mismatch; current=$head")
         Check(head < MaxRevision, "too-large", RevisionLimit)
-        Ingested.Admitted(target, source)
+        Ingested.Admitted(target, source, expiring)
     }
   }
 
@@ -240,8 +242,15 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
   /** The next documents of the content that one unit inserts. A unit of content holds one document and one index
     * entry fewer than a unit may: the first one of an attempt holds the ownership document beside them. */
   private def batch(): Vector[Written] = Ingest.batch(content, math.max(bounds.documents - 1L, 1L), math.max(bounds.indexEntries - Ingests.collection.entries.toLong, 1L), limits.unitBytes)
-  private def named(unit: ReadUnit, target: OwnerTarget, source: Option[StoredSource]): Naming =
-    Ingest.naming(unit, storage.ownerIndexing(unit, owner, None), storage.limits.jobs.checkpoints, owner, key, request, digest, target, source, cut)
+  private def named(unit: ReadUnit, target: OwnerTarget, source: Option[StoredSource], expiring: Option[MongoUpload]): Naming = {
+    val naming = Ingest.naming(unit, storage.ownerIndexing(unit, owner, None), storage.limits.jobs.checkpoints, owner, key, request, digest, target, source, cut)
+    expiring.fold(naming) { upload =>
+      Naming(naming.receipt, naming.documents + 1, naming.indexEntries + UploadRows.attempts.entries, naming.bytes, { writing =>
+        UploadRows.expire(writing, upload)
+        naming.write(writing)
+      })
+    }
+  }
 
   /** What an attempt's first unit left to do. */
   private enum Begun {
@@ -262,9 +271,9 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
     val begun = storage.unit(Ingest.FirstUnit) { unit =>
       decide(unit) match {
         case Ingested.Replayed(receipt) => Begun.Answered(receipt)
-        case Ingested.Admitted(target, source) =>
+        case Ingested.Admitted(target, source, expiring) =>
           val earlier = Ingests.get(unit, owner, key)
-          val naming = named(unit, target, source)
+          val naming = named(unit, target, source, expiring)
           earlier match {
             case None =>
               // The whole ingest is this unit where the content and what names it fit one unit together.
@@ -297,29 +306,29 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
         var answer = Option.empty[IngestReceipt]
         /** A unit of the attempt after its first: the decision again, and that the attempt is still the owner. None
           * once the ingest has its answer, which is then the receipt that a repeat of the request left. */
-        def owning[A](name: String)(work: (WriteUnit, OwnerTarget, Option[StoredSource]) => A): Option[A] = if (answer.nonEmpty) None else storage.unit(name) { unit =>
+        def owning[A](name: String)(work: (WriteUnit, OwnerTarget, Option[StoredSource], Option[MongoUpload]) => A): Option[A] = if (answer.nonEmpty) None else storage.unit(name) { unit =>
           decide(unit) match {
             case Ingested.Replayed(receipt) => Left(receipt)
-            case Ingested.Admitted(target, source) =>
+            case Ingested.Admitted(target, source, expiring) =>
               if (!Ingests.get(unit, owner, key).contains(owned)) throw Ingest.overtaken
-              Right(work(unit, target, source))
+              Right(work(unit, target, source, expiring))
           }
         } match {
           case Left(receipt) => answer = Some(receipt); None
           case Right(value) => Some(value)
         }
         var left = clearing
-        while (left.nonEmpty && answer.isEmpty) owning(Ingest.ClearingUnit)((unit, _, _) => Ingest.clear(unit, left, bounds.documents.toLong, bounds.indexEntries.toLong)).foreach(left = _)
+        while (left.nonEmpty && answer.isEmpty) owning(Ingest.ClearingUnit)((unit, _, _, _) => Ingest.clear(unit, left, bounds.documents.toLong, bounds.indexEntries.toLong)).foreach(left = _)
         var documents = if (written) batch() else first
         while (documents.nonEmpty && answer.isEmpty) {
-          owning(Ingest.ContentUnit) { (unit, _, _) =>
+          owning(Ingest.ContentUnit) { (unit, _, _, _) =>
             bounds.admit(documents.size.toLong, Ingest.entries(documents))
             Ingest.insert(unit, documents, limits)
           }
           documents = batch()
         }
-        owning(Ingest.NamingUnit) { (unit, target, source) =>
-          val naming = admitted(named(unit, target, source))
+        owning(Ingest.NamingUnit) { (unit, target, source, expiring) =>
+          val naming = admitted(named(unit, target, source, expiring))
           naming.write(unit)
           Ingests.delete(unit, owner, key)
           naming.receipt
