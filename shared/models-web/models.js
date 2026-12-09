@@ -170,7 +170,7 @@ export function installModelsUI(environment) {
       if (item.kind === 'change') for (const paragraph of item.after) body.push(h('p', {}, ...inline(paragraph, ages, true)));
       return fill(notice(item.variant, item.role, item.icon, ...body), { 'data-notice': item.kind }, []);
     }
-    const STATUS_CLASS = { ok: 'status status-ok', neutral: 'status', idle: 'status status-idle', danger: 'status status-danger' };
+    const STATUS_CLASS = { ok: 'status status-ok', neutral: 'status', idle: 'status status-idle', warn: 'status status-warn', danger: 'status status-danger' };
     function indexNodes(index, ages) {
       const body = [];
       if (index.notice !== null) body.push(describedNotice(index.notice, ages));

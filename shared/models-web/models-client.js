@@ -59,6 +59,10 @@ const FAILURE_NAMES = FAILURE_KINDS.flatMap(kind => kind.names);
 // which `indexPart` chooses once for both: "this model", and during a hold, where the page names two models, "the
 // model the index was built with". Chronicle's index counts the pieces of its published sessions, and the page's word
 // for one is "piece", not the mockups' "passage", which is that dashboard's word for another thing.
+// The third figure's status above 0 is what its dot is drawn with (models.js, STATUS_CLASS): `danger` is the red dot
+// of the class `status-danger`, and Chronicle's `warn` is the amber dot of the class `status-warn`, as the owner
+// confirmed that figure drawn (2026-12-09). The second figure above 0 has the status `neutral`, the plain class
+// `status`, in every dashboard.
 //
 // Chronicle's words for the second and the third figure, its line and its sentence of a change say what its server
 // does (chronicle/server, IndexProfiles: `archive` counts the classes, `Archive.index` gives them to the answer,
@@ -107,7 +111,7 @@ export const APP_TEXT = Object.freeze({
   chronicle: Object.freeze({ unit: 'pieces', one: 'piece', scope: 'The figures cover the whole service, not only your conversations.',
     change: 'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. '
       + 'A piece counted as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.',
-    apart: 'found by words only', apartStatus: 'neutral',
+    apart: 'found by words only', apartStatus: 'warn',
     apartHint: model => `these conversations' published pieces are not embedded with ${model}, and the refusal after a model change does not wait for them, `
       + `for example because their indexing failed, or because they changed or were retried and are queued or running again. Search here does not find them by meaning until they are published with ${model}. For your own failed jobs, see Activity.` }),
   haystack: Object.freeze({ unit: 'records', one: 'record', scope: null, change: null, apart: 'failed', apartStatus: 'danger', apartHint: null }),
