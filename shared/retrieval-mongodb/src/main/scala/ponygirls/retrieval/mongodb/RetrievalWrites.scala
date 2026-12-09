@@ -87,6 +87,10 @@ private[mongodb] object UnitCounts {
   * exist (a job names the pages of the vectors it may yet be given): it counts against the bound as a deleted
   * document all the same, since the count is taken before anything is read of it. */
 private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteUnit) extends RetrievalViews(index, unit) with RetrievalUnit {
+  def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit =
+    throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
   import MongoRetrieval.{Chunks, Layouts, Sources, Vectors}
   private val limits = index.limits
   private def newId(): String = UUID.randomUUID().toString

@@ -186,7 +186,7 @@ final class ClickHouseSearchSuite extends ServerSuite {
         text <- List("alpha", "beta gamma", "!!!")
         (filters, archived) <- List((Vector.empty[AttributeFilter], false), (Vector(AttributeFilter.Equal(field, AttributeValue("controlled"))), true))
         (offset, limit) <- List((0, 100), (3, 4))
-      } yield query(mode).copy(principals = Principals.of(principals), text = text, filters = filters, includeArchived = archived, offset = offset, limit = limit)
+      } yield query(mode).copy(admission = Principals.of(principals), text = text, filters = filters, includeArchived = archived, offset = offset, limit = limit)
       val wanted = embedding()
       var compared = 0
       asked.foreach { q =>

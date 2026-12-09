@@ -186,7 +186,9 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   def put(c: Connection,source: SourceProjection): Unit = {
     transaction(c)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
-    RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
+    RetrievalChecks(source.attributes.distinct.size == source.attributes.size, "invalid", "duplicate projection attribute pair")
+    if (source.admissionOwner.nonEmpty || source.attributes.distinctBy(_.key).size != source.attributes.size)
+      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     source.expiresAt.foreach(EpochSeconds.check)
     val id=sourceKey(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
     bindRule(c)
@@ -244,6 +246,9 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   def outstanding(c: Connection,sources: Seq[SourceProjection]): Outstanding = {
     transaction(c)
     RetrievalChecks(sources.map(_.id).distinct.size==sources.size,"invalid","a source is asked for once")
+    if (sources.exists(source => source.admissionOwner.nonEmpty ||
+      (source.attributes.distinct.size == source.attributes.size && source.attributes.distinctBy(_.key).size != source.attributes.size)))
+      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     val projection=sources.filterNot(settled(c,_))
     val attribution=if(!controlsIndexing) Nil else sources.filter { source =>
       // No statement for an id that is none of the port's: beyond its bound, or not encodable.
@@ -402,11 +407,12 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   /** The audience matches when it holds any of the query's principals. The query's `now` is within its bounds. */
   private def authorization(query: RetrievalQuery): (String,List[Value]) = {
     EpochSeconds.check(query.now)
-    val attributes=query.filters.map {
+    val (principals,filters)=query.legacyScope
+    val attributes=filters.map {
       case AttributeFilter.Equal(_,_) => " AND EXISTS(SELECT 1 FROM pony_retrieval_attributes f WHERE f.namespace=s.namespace AND f.source_id=s.id AND f.key=? AND f.value=?)"
     }.mkString
-    val arguments=query.filters.toList.flatMap { case AttributeFilter.Equal(k,v) => List[Value](k.value,bytes(v.value)) }
-    ("s.namespace=? AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?) AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=ANY(string_to_array(?,',')))"+attributes,List[Value](ns,query.includeArchived,query.now.value,principalKeys(query.principals))++arguments)
+    val arguments=filters.toList.flatMap { case AttributeFilter.Equal(k,v) => List[Value](k.value,bytes(v.value)) }
+    ("s.namespace=? AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?) AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=ANY(string_to_array(?,',')))"+attributes,List[Value](ns,query.includeArchived,query.now.value,principalKeys(principals))++arguments)
   }
   /** Decided per query, from a count bounded at threshold + 1. In controlled stores hidden data cannot force ANN:
     * `counted` is the query's scope there. The count reads no vector (a vector is stored out of line, and a test of
@@ -424,7 +430,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan = {
     transaction(c)
-    Principals.check(query.principals)
+    Principals.check(query.legacyScope._1)
     RetrievalChecks(query.text.length<=RetrievalUnit.MaxQueryLength && query.offset>=0 && query.limit>=1 && query.filters.size<=RetrievalUnit.MaxFilters,"invalid","invalid retrieval query")
     val semantic=query.mode!=RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
@@ -528,7 +534,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   /** Delivery-time reauthorization on a fresh snapshot, including the pinned indexed version's own policy. */
   def visible(c: Connection,query: RetrievalQuery,hit: RetrievalHit): Boolean = visibleSource(c,query,hit.id,Some(hit))
   private def visibleSource(c: Connection,query: RetrievalQuery,id: String,hit: Option[RetrievalHit]): Boolean = {
-    transaction(c); Principals.check(query.principals); val (scope,args)=authorization(query)
+    transaction(c); val (scope,args)=authorization(query)
     def scoped(extra: String,extraArgs: List[Value]): Boolean =
       checkedOne(c,false,s"SELECT 1 FROM pony_retrieval_sources s WHERE $scope AND s.id=?$extra",(args++List[Value](sourceKey(id))++extraArgs)*)(_ => true).contains(true)
     if(!controlsIndexing) scoped("",Nil)
@@ -654,10 +660,15 @@ private class ReadView(index: PostgresRetrieval,c: Connection) extends Retrieval
   def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = index.search(c,query,vector)
   def visible(query: RetrievalQuery,id: String): Boolean = index.visible(c,query,id)
   def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = index.visible(c,query,hit)
+  def values(query: ValuesQuery): List[ValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
   def outstanding(sources: Seq[SourceProjection]): Outstanding = index.outstanding(c,sources)
 }
 /** The whole index on `c`: the reads and the calls that write. */
 private final class UnitView(index: PostgresRetrieval,c: Connection) extends ReadView(index,c) with RetrievalUnit {
+  def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit =
+    throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
   def put(source: SourceProjection): Unit = index.put(c,source)
   def putAll(sources: Seq[SourceProjection]): Unit = index.putAll(c,sources)
   def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = index.backfillPublishedOwners(c,id)(ownersForVersion)

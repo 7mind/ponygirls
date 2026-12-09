@@ -140,7 +140,7 @@ trait SearchContract { self: ContractBase =>
     run(around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
       val other = "other-room"
       // An index that answers for the other room too, whatever the query's principals and prefixes say.
-      index.widen.set(query => query.copy(principals = ponygirls.retrieval.Principals.of(query.principals.values + blabber.retrieval.Labels.room(other)), under = None))
+      index.widen.set(query => query.copy(admission = ponygirls.retrieval.Principals.of(query.admission.asInstanceOf[ponygirls.retrieval.Principals].values + blabber.retrieval.Labels.room(other)), under = None))
       for {
         _ <- world.attach(Alice, "pi:a1", "api") *> world.post(Alice, "pi:a1", "harbour kestrel")
         _ <- world.attach(Bob, "pi:b1", "reviewer", room = other) *> world.post(Bob, "pi:b1", "harbour osprey", room = other)
@@ -167,7 +167,7 @@ trait SearchContract { self: ContractBase =>
   test(s"a hit under the id prefixes of its query is shown only when its reader may see it, and never because of where its id lies: a direct message between others that the index returns for the caller's room makes every read of the page be discarded [${label}]") {
     run(around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>
       // An index that answers the room's direct messages between others to a caller who may not read them.
-      index.widen.set(query => query.copy(principals = ponygirls.retrieval.Principals.of(query.principals.values + blabber.retrieval.Labels.othersDirect(MainRoom))))
+      index.widen.set(query => query.copy(admission = ponygirls.retrieval.Principals.of(query.admission.asInstanceOf[ponygirls.retrieval.Principals].values + blabber.retrieval.Labels.othersDirect(MainRoom))))
       for {
         _ <- world.attach(Alice, "pi:a1", "api") *> world.attach(Bob, "pi:b1", "reviewer") *> world.attach(Carol, "pi:c1", "worker")
         _ <- world.post(Bob, "pi:b1", "harbour kestrel") *> world.post(Bob, "pi:b1", "harbour egret", to = Vector("carol/worker"))

@@ -10,7 +10,7 @@ import java.time.Instant
 import scala.concurrent.duration.*
 
 /** What every index guarantees a caller, stated against the port and run on every implementation. */
-abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsContract {
+abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsContract with ScopeContract {
   import ControlledFixtures.*
   protected def fresh(): IndexUnderTest = fixture().index
   test("lexical rule identity binds the first data, including without a profile; incompatible reads and writes fail closed") {
@@ -59,14 +59,14 @@ abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsCont
       Set("absent") -> Set.empty[String])
     List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
       cases.foreach { (labels,expected) =>
-        val q=query(mode).copy(principals=Principals.of(labels))
+        val q=query(mode).copy(admission=Principals.of(labels))
         val page=store.search(q)
         assertEquals((page.hits.map(_.id).toSet,page.total),(expected,expected.size.toLong),s"$mode $labels")
         audiences.keys.foreach(id => assertEquals(store.visible(q,id),expected.contains(id),s"$mode $labels $id"))
       }
       if(mode!=RetrievalMode.Lexical) {
-        assertEquals(store.search(query(mode).copy(principals=Principals.of(Set("r:1","r:2")))).pending,1L)
-        assertEquals(store.search(query(mode).copy(principals=Principals.of(Set("r:1","r:3")))).pending,2L)
+        assertEquals(store.search(query(mode).copy(admission=Principals.of(Set("r:1","r:2")))).pending,1L)
+        assertEquals(store.search(query(mode).copy(admission=Principals.of(Set("r:1","r:3")))).pending,2L)
       }
     }
   }
@@ -146,7 +146,7 @@ abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsCont
     store.publishAll()
     store.put(source("pending","alpha",Set("label-0")))
     List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
-      val q=query(mode).copy(principals=Principals.of(labels))
+      val q=query(mode).copy(admission=Principals.of(labels))
       val page=store.search(q)
       val expected=if(mode==RetrievalMode.Lexical) Set("matching","pending") else Set("matching")
       assertEquals((page.hits.map(_.id).toSet,page.total,page.pending),(expected,expected.size.toLong,if(mode==RetrievalMode.Lexical) 0L else 1L))
@@ -164,7 +164,7 @@ abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsCont
     val hit=store.search(query(RetrievalMode.Semantic)).hits.head
     List(Set.empty[String],(0 to Principals.Max).map(i => s"label-$i").toSet,Set("reader","")).foreach { values =>
       List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
-        val q=query(mode).copy(principals=unchecked(values))
+        val q=query(mode).copy(admission=unchecked(values))
         assertEquals(intercept[RetrievalError](store.search(q)).code,"invalid",s"$mode ${values.size}")
         assertEquals(intercept[RetrievalError](store.unit(_.visible(q,"one"))).code,"invalid")
         assertEquals(intercept[RetrievalError](store.unit(_.visible(q,hit))).code,"invalid")
@@ -386,7 +386,7 @@ abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsCont
     }
     index.unit(_.putAll(List(message(1,4,"r:1"),message(2,4,"r:2"))))
     /** The query of a member of the rooms. */
-    def member(mode: RetrievalMode,rooms: Int*): RetrievalQuery = query(mode).copy(principals=Principals.of(rooms.map(room => s"r:$room").toSet))
+    def member(mode: RetrievalMode,rooms: Int*): RetrievalQuery = query(mode).copy(admission=Principals.of(rooms.map(room => s"r:$room").toSet))
     /** The beginnings of the ids of the rooms' sources: six bytes each. */
     def prefixes(rooms: Int*): IdPrefixes = IdPrefixes.of(rooms.map(room => s"room$room:").toSet)
   }
@@ -489,7 +489,7 @@ abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsCont
       assertEquals(store.read(view => (longestIds.map(view.visible(query(mode),_)),page.hits.map(view.visible(query(mode),_)))),(List.fill(4)(true),List.fill(4)(true)),mode)
       // A prefix of as many bytes as an id has begins the one id that is equal to it: it holds the scope of the query of that source's own label.
       longestIds.zipWithIndex.foreach { (id,i) =>
-        val own=query(mode).copy(principals=Principals.one(s"only-$i"))
+        val own=query(mode).copy(admission=Principals.one(s"only-$i"))
         val alone=store.search(own)
         assertEquals((alone.hits.map(_.id),alone.total),(List(id),1L),s"$mode $i")
         assertEquals(store.search(own.copy(under=Some(IdPrefixes.one(id)))),alone,s"$mode $i")

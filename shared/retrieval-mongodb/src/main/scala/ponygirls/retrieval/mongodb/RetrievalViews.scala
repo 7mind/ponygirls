@@ -235,7 +235,9 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   protected def projecting(source: SourceProjection, held: String => Option[SourceDoc]): Projecting = {
     RetrievalChecks.sourceId(source.id)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
-    RetrievalChecks(source.attributes.map(_.key).distinct.size == source.attributes.size, "invalid", "duplicate projection attribute")
+    RetrievalChecks(source.attributes.distinct.size == source.attributes.size, "invalid", "duplicate projection attribute pair")
+    if (source.admissionOwner.nonEmpty || source.attributes.distinctBy(_.key).size != source.attributes.size)
+      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     val expires = source.expiresAt.map(Moment.code)
     val owners = if (controls) source.owners else Set.empty[String]
     (List(source.id, source.version) ++ owners).foreach(encodable)
@@ -260,9 +262,13 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   /** The sources' documents read together ([[held]]) and `put`'s own checks over them ([[projecting]]). The owners'
     * preferences are read only where a head that is kept is parked, together for all of them. A publication is in
     * its source's document: what is to be attributed costs no further read. */
+  def values(query: ValuesQuery): List[ValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
   def outstanding(sources: Seq[SourceProjection]): Outstanding = {
     checkRule()
     RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
+    if (sources.exists(source => source.admissionOwner.nonEmpty ||
+      (source.attributes.distinct.size == source.attributes.size && source.attributes.distinctBy(_.key).size != source.attributes.size)))
+      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     // A text that can name no source (beyond the bound of an id, or not encodable) has no key: `put` would refuse it,
     // so it is outstanding, and nothing is read for it.
     val keys = sources.map(source => Option.when(names(source.id))(keyOf(source.id)))
@@ -334,16 +340,17 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   /** The checks of a query's principals, time and filters that precede every read, and its scope as the statements
     * take it. */
   private def scopeOf(query: RetrievalQuery): Scope = {
-    Principals.check(query.principals)
+    val (principals,filters)=query.legacyScope
+    Principals.check(principals)
     val now = Moment.code(query.now)
-    query.principals.values.foreach(encodable)
-    query.filters.foreach { case AttributeFilter.Equal(_, value) => encodable(value.value) }
-    Scope(query.principals.values.toVector.sorted, query.filters.map { case AttributeFilter.Equal(key, value) => SourceDoc.attribute(key.value, value.value) }.distinct.sorted, query.includeArchived, now)
+    principals.values.foreach(encodable)
+    filters.foreach { case AttributeFilter.Equal(_, value) => encodable(value.value) }
+    Scope(principals.values.toVector.sorted, filters.map { case AttributeFilter.Equal(key, value) => SourceDoc.attribute(key.value, value.value) }.distinct.sorted, query.includeArchived, now)
   }
 
   def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
     checkRule()
-    Principals.check(query.principals)
+    Principals.check(query.legacyScope._1)
     RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1 && query.filters.size <= RetrievalUnit.MaxFilters, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
