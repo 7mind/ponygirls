@@ -73,6 +73,54 @@ final class MongoSearchSuite extends ServerSuite {
     }
   }
 
+  database.test("a 4,500-byte term is found and negated exactly, including in an all-negative query") { db =>
+    val prefix = "界" * 1499
+    val term = prefix + "界"
+    paired(db, None, CandidatePolicy.candidatesPerLeg) { pair =>
+      pair.each { index =>
+        index.put(source("exact", s"$term $term", Set("reader")))
+        index.put(source("different", prefix + "海", Set("reader")))
+        index.put(source("termless", "...", Set("reader")))
+        def found(text: String): List[(String, Double)] = index.search(query(RetrievalMode.Lexical).copy(text = text)).hits.map(hit => hit.id -> hit.score)
+        assertEquals(found(term), List("exact" -> 2.0))
+        assertEquals(found(prefix), Nil)
+        assertEquals(found(s"-$term"), List("different" -> 0.0, "termless" -> 0.0))
+      }
+    }
+  }
+
+  test("the production lexical search limits are 32,768 inspected candidates and 64 MiB of returned BSON") {
+    assertEquals(SearchLimits.production, SearchLimits(32768, 64L * 1024 * 1024))
+  }
+
+  database.test("search refuses beyond the candidate or read-byte limit instead of paging a partial answer") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "search-bounds"
+    val normal = backend.adapter(namespace, Some(ControlledFixtures.profile), 1, None)
+    val index = new IndexUnderTest(normal.units(backend.store))
+    def bounded(limits: SearchLimits): IndexUnderTest = new IndexUnderTest(
+      new MongoRetrieval(namespace, normal.profile, 1, None, RetrievalLimits.production, limits).units(backend.store))
+    val capped = bounded(SearchLimits.production.copy(candidates = 2))
+    def lexical(text: String): RetrievalQuery = query(RetrievalMode.Lexical).copy(text = text, limit = 1)
+    List("red", "blue").foreach(id => index.put(source(id, id, Set("reader"))))
+    index.put(source("hidden", "red blue", Set("other")))
+    assertEquals(capped.search(lexical("-fox")).total, 2L)
+    index.put(source("third", "green", Set("reader")))
+    assertEquals(capped.search(lexical("red")).total, 1L)
+    def refused(work: => RetrievalPage): Unit = assertEquals(intercept[RetrievalError](work).code, "unavailable")
+    refused(capped.search(lexical("-fox")))
+    refused(capped.search(lexical("")))
+    index.publishAll()
+    val hybrid = query(RetrievalMode.Hybrid).copy(text = "red or blue or green", limit = 1)
+    refused(capped.search(hybrid))
+    assertEquals(capped.search(hybrid.copy(mode = RetrievalMode.Semantic)).hits.size, 1)
+    val body = "alpha " + "!" * 4000
+    index.put(source("body", body, Set("reader")))
+    val byteCapped = bounded(SearchLimits.production.copy(bytes = 2048L))
+    assertEquals(byteCapped.search(lexical("red")).total, 1L)
+    refused(byteCapped.search(lexical("alpha")))
+  }
+
   database.test("a text of as many words as the port's longest text holds is asked whole: by words and in a hybrid query, every word decides, as the in-memory index answers it") { db =>
     // 409 distinct words of four characters: 2044 characters, four below the port's bound.
     val vocabulary = Vector.tabulate(409)(i => f"w$i%03d")

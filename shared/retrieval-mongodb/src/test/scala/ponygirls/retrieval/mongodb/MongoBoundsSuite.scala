@@ -75,6 +75,10 @@ final class MongoBoundsSuite extends ServerSuite {
     val opened = new Opened(db, production)
     val sources = (1 to 12501).map(n => small(f"source-$n%05d"))
     opened.refused(_.putAll(sources))
+    // A first projection also admits the namespace's rule document. It cannot fit beside this exact-full batch.
+    opened.refused(_.putAll(sources.init))
+    opened.unit(_.put(labelled("bind-rule", 1)))
+    opened.unit(_.purge("bind-rule"))
     // A source's document and the page of its one chunk; three index entries of the document and the page's one.
     opened.counts(25000, 50000)(_.putAll(sources.init))
     assertEquals(opened.stored, (12500, 12500, 0))
@@ -91,7 +95,7 @@ final class MongoBoundsSuite extends ServerSuite {
     def most(version: Int, audience: Set[String]): SourceProjection = labelled("most", audience).copy(version = s"version-$version")
     opened.refused(_.put(most(1, labels(1 to 49999))))
     // Its document has 50 000 index entries. The room it needs is that of a replacement: such a document, and the 49 998 labels and the place in the queue that go.
-    opened.counts(1, 99999)(_.put(most(1, labels(1 to 49998))))
+    opened.counts(2, 99999)(_.put(most(1, labels(1 to 49998))))
     // The same head with one label more.
     opened.refused(_.put(most(1, labels(1 to 49999))))
     opened.counts(1, 99999)(_.put(most(2, labels(50001 to 99998))))
@@ -213,6 +217,10 @@ final class MongoBoundsSuite extends ServerSuite {
         unit(parking)(_.put(large()))
         assertEquals((named, backend.sources(namespace).map(_._2.parked)), (3 * p + 2 * q, Vector(true)), s"shape $shape")
       }
+      // Bind the rule before measuring the room for one source (which is one document for a chunkless source).
+      val setup = db.store()
+      setup.write(embedding.on(_).put(labelled("bind-rule", 1)))
+      setup.write(embedding.on(_).purge("bind-rule"))
       assertEquals(intercept[StorageFailure](unit(embedding)(_.put(large(audience + 1)))).failureClass, StorageFailureClass.UnitTooLarge, s"shape $shape")
       // The two largest calls are a unit each: the purge by its documents; and by its index entries the replacement over a parked head
       // whose job an index without a profile superseded, which writes the place in the queue beside the labels it writes and takes away.
@@ -389,7 +397,8 @@ final class MongoBoundsSuite extends ServerSuite {
   database.test("an index entry that a call deletes counts as one that it writes: three sources of 40 000 labels each are not removed in one unit, two of them are, and the third in another; a projection that puts fewer other labels in the place of labels counts both, and one that only takes labels away counts each once") { db =>
     val opened = new Opened(db, production)
     // A new source declares the room it needs, which is more than it writes: the 40 002 entries of its document, and the 40 000 labels and the place in the queue that go when it is replaced.
-    List("first", "second", "third").foreach(id => opened.counts(1, 80003)(_.put(labelled(id, 40000))))
+    opened.counts(2, 80003)(_.put(labelled("first", 40000))) // The first write also binds the namespace's rule.
+    List("second", "third").foreach(id => opened.counts(1, 80003)(_.put(labelled(id, 40000))))
     opened.refused(unit => List("first", "second", "third").foreach(unit.remove))
     // The document a removal leaves has no label and no place in the queue: its three entries, the 40 000 that go, and the place it had in the queue.
     opened.counts(2, 80008) { unit => unit.remove("first"); unit.remove("second") }
@@ -408,6 +417,9 @@ final class MongoBoundsSuite extends ServerSuite {
     val six = new Opened(new MongoBackend(db, bounded(db, 6, 100000)), production, None)
     six.refusedUnit { unit => List("a", "b", "c", "d").foreach(id => six.adapter.on(unit).put(small(id))) }
     six.refused(_.putAll(List("a", "b", "c", "d").map(small)))
+    six.refused(_.putAll(List("a", "b", "c").map(small)))
+    six.unit(_.put(labelled("bind-rule", 1)))
+    six.unit(_.purge("bind-rule"))
     six.backend.store.write { unit => List("a", "b", "c").foreach(id => six.adapter.on(unit).put(small(id))) }
     assertEquals(six.stored, (3, 3, 0))
     // A store whose units write ten documents, on the same database: five small sources.
@@ -427,6 +439,7 @@ final class MongoBoundsSuite extends ServerSuite {
     // What the caller declares for writes of its own is counted with the library's.
     def own(unit: WriteUnit, ids: String*): Unit = { unit.admit(ids.size.toLong, ids.size.toLong); ids.foreach(id => unit.in("callers").insert(Doc("_id" -> Doc.text(id)))) }
     few.refusedUnit { unit => own(unit, "refused"); (1 to 5).foreach(n => few.adapter.on(unit).put(small(s"after-$n"))) }
+    few.backend.store.write { unit => beside.on(unit).put(labelled("bind-rule", 1)); beside.on(unit).purge("bind-rule") }
     few.backend.store.write { unit => own(unit, "one", "two"); (1 to 3).foreach(n => few.adapter.on(unit).put(small(s"kept-$n"))); beside.on(unit).put(small("kept-4")) }
     assertEquals((few.stored, db.rows("callers").size), ((7, 7, 0), 2))
     // Each of the sources has three documents by name: itself, a page of chunks, a page of vectors. Four of them are twelve.
@@ -477,7 +490,7 @@ final class MongoBoundsSuite extends ServerSuite {
     val backend = new MongoBackend(db, bounded(db, 6, 10))
     val (tight, wide) = (backend.adapter("bytes", Some(profile), Window, None, production.copy(unitBytes = 8000)), backend.adapter("bytes", Some(profile), Window, None, production))
     def unit[A](through: MongoRetrieval)(work: RetrievalUnit => A): A = backend.store.write(opened => work(through.on(opened)))
-    def version(letter: Char): SourceProjection = source("one", s"$letter$letter$letter " * 1000, Set("reader")).copy(version = letter.toString * 2000)
+    def version(letter: Char): SourceProjection = source("one", letter.toString * 3 + "!" * 3997, Set("reader")).copy(version = letter.toString * 2000)
     def published(): Unit = {
       val claim = unit(tight)(_.claim(600, Instant.now())).getOrElse(fail("no job is due"))
       unit(tight)(_.accept(claim, 0, List(vector)))
@@ -511,7 +524,7 @@ final class MongoBoundsSuite extends ServerSuite {
     // A source without chunks needs three index entries and twice its labels.
     val entries = under(production)
     entries.refused(_.put(labelled("nineteen", 19)))
-    entries.counts(1, 39)(_.put(labelled("eighteen", 18)))
+    entries.counts(2, 39)(_.put(labelled("eighteen", 18)))
     // A chunk a page: a source of two labels and ten chunks needs 33 documents and 38 index entries, one of eleven chunks 41 entries.
     val pages = under(production.copy(pageChunks = 1))
     pages.refused(_.put(paged("eleven", 11)))
