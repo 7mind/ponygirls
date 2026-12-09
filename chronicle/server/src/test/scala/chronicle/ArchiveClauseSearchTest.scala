@@ -421,6 +421,31 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
     assertEquals(ids(search(s,card("copper"))),List(found),"the same request on the store's own connections")
   }}
 
+  // ---- Who may be found: a deleted session (ruling 6 of the unit) ----
+
+  /** What a request answered, or how it was refused: the page's sessions, its total and whether a page follows; or
+    * the refusal's code and detail. A case that expects an answer without a hidden session compares this, so that
+    * its failure says which of the two the hidden session came to: a row or a count, or a refusal. */
+  private def answer(read: => ArchiveSearchResult): Either[(String,String),(List[UUID],Long,Boolean)] =
+    try { val result=read; Right((ids(result),result.page.total,result.page.nextCursor.nonEmpty)) } catch { case refused: DomainError => Left((refused.code,refused.detail)) }
+
+  test("ruling 6 of the unit (who may be found): a deleted session is not found by a word of its head's metadata: a session whose title alone holds a word is found by it and counted; once it is a tombstone, with its head's row and its publication as they were, its owner's search of the word has no row and a total of zero, a page of another session that the same title word selects does not count it, and by meaning it is no row") { database { s =>
+    // `gone`: published, its one piece without the words, the word `quarry` in its title alone. `kept`: a head that
+    // is not published, the newer of the two, which shares the title word `harbour` with it. No other piece exists,
+    // so nothing is a row of these requests but by `gone`'s piece or by a title.
+    val gone=publish(s,"a",head("harbour quarry notes",List("an unrelated passage"),time=Some("2026-01-01T00:00:00Z")),_ => far)
+    val kept=s.postgres.ingest("a",head("harbour pier notes",List("never indexed"),time=Some("2026-02-01T00:00:00Z"))).sessionId
+    def asked(): (Either[(String,String),(List[UUID],Long,Boolean)],Either[(String,String),(List[UUID],Long,Boolean)],Either[(String,String),(List[UUID],Long,Boolean)]) =
+      (answer(search(s,card("harbour",limit=1))),answer(search(s,card("quarry"))),answer(search(s,card("mode:semantic quarry"))))
+    // While it lives it is found: counted behind the newer session of the shared word, the one row of its own word,
+    // and by meaning the row of its piece.
+    assertEquals(asked(),(Right((List(kept),2L,true)),Right((List(gone),1L,false)),Right((List(gone),1L,false))))
+    s.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",gone),1))
+    // What the case rests on: the head's row and the publication are still there, so the tombstone alone hides it.
+    assertEquals(s.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_sources s JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=s.revision WHERE s.id=? AND s.tombstone AND s.published IS NOT NULL AND cardinality(i.words)>0",gone)(_.getLong(1)).get),1L)
+    assertEquals(asked(),(Right((List(kept),1L,false)),Right((Nil,0L,false)),Right((Nil,0L,false))))
+  }}
+
   // ---- The plans of the statement of the heads and of the statement of rows (OR.R30, OR.R47) ----
 
   private def str(node: io.circe.Json,field: String): String = node.hcursor.get[String](field).getOrElse("")
