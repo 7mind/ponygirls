@@ -424,6 +424,8 @@ enum StorePart {
   * for each case, whatever ran before it. The two seeded entries plant rows that no port writes (jobs in a given state,
   * revisions without content, collector reports) for the suites of the indexes that read them. */
 trait StoreAdapter {
+  /** The scaled write capacities used by the bounded owner-operation contract. Unbounded stores have no such leg. */
+  def ownerOperationBound: Option[OwnerOperationBound] = None
   /** The parts of the archive this backend has: all of them, unless the backend says otherwise. */
   def parts: Set[StorePart] = StorePart.values.toSet
   /** Whether a case that needs `needed` is a case of this backend. */
