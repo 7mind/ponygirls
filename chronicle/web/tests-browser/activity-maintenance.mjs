@@ -1,9 +1,10 @@
-// Activity Maintenance (redesign spec §3.1, unit UX-C5): owner-wide retry of failed indexing jobs and the archive rebuild, each
-// previewed in the shared confirmation dialog; one scenario script, runnable alone. Cases moved here from activity-tables.mjs,
-// rebuild.mjs, goal50.mjs and theme-retry.mjs; the mutation-hook cases (mutations.html) moved from activity-tables.mjs.
+// Activity Maintenance (redesign spec §3.1, unit UX-C5): owner-wide retry of failed indexing jobs, the mass retry (unit MR) and
+// the archive rebuild, each previewed in the shared confirmation dialog; one scenario script, runnable alone. Cases moved here
+// from activity-tables.mjs, rebuild.mjs, goal50.mjs and theme-retry.mjs; the mutation-hook cases (mutations.html) moved from
+// activity-tables.mjs.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis } from './fixture.mjs';
+import { UNMATCHED_DECISION, advanceClock, advanceClockUntil, connectionConfig, retryBudgetMillis } from './fixture.mjs';
 import { Goal50Fixture, NOW } from './goal50-fixture.mjs';
 import { REINDEX_STATUS_POLL_MS } from '../src/reindex-status.ts';
 import { DESKTOP, PHONE, api, startRig, scene, main, region, navLink, row, detail, button, open, filter, idle, quiesce, largeFixture, scriptJobs, signIn } from './activity-scenes.mjs';
@@ -21,7 +22,9 @@ class RebuildFixture extends Goal50Fixture {
     }
     if (operation instanceof api.Operation_GetReindexStatus) {
       const accepted = this.receipts.get(operation.requestId);
-      const result = accepted instanceof api.Result_OwnerReindexed ? this.statusTransform(new api.ReindexStatusResult(operation.requestId, accepted.result.targetProfile, accepted.result.heads, ...this.statusCounts)) : null;
+      // The cohort under a request: a rebuild's captured HEADs, or the conversations that a mass retry renewed; a mass retry that renewed none has no cohort.
+      const cohort = accepted instanceof api.Result_OwnerReindexed ? { targetProfile: accepted.result.targetProfile, total: accepted.result.heads } : accepted instanceof api.Result_MassRetried && accepted.result.counts.renewed > 0n ? { targetProfile: accepted.result.targetProfile, total: accepted.result.counts.renewed } : null;
+      const result = cohort === null ? null : this.statusTransform(new api.ReindexStatusResult(operation.requestId, cohort.targetProfile, cohort.total, ...this.statusCounts));
       const reply = () => send(this.statusError !== null || result === null ? new api.Result_Error(new api.Failure(this.statusError ?? 'not-found', 'Rebuild status unavailable')) : new api.Result_ReindexStatus(result));
       if (this.holdStatus) this.statusReplies.push(reply); else reply(); return true;
     }
@@ -52,6 +55,44 @@ async function rebuildScene(configure, viewport = DESKTOP, scheme = 'light') { r
 /** A Running observation: the progress line of the captured cohort. */
 const observed = (page, text) => progress(page).getByText(text, { exact: true });
 const PENDING = '0 complete · 0 superseded · 0 failed · 3 pending';
+
+// ── The mass retry (unit MR). Every sentence below is one of the confirmed mockup's, version 2, with the numbers' places filled.
+const massCard = page => maintenance(page).locator('[data-maintenance="mass-retry"]');
+const massTrigger = page => button(maintenance(page), 'Mass retry failed indexing jobs');
+const massDialog = page => page.getByRole('dialog', { name: /^Mass retry ([\d,]+ )?failed indexing jobs\?$/ });
+const confirmMass = dialog => dialog.getByRole('button', { name: /^Mass retry ([\d,]+ )?jobs$/ });
+const massResult = page => page.getByRole('region', { name: 'Mass retry result', exact: true });
+const massProgress = page => page.getByRole('region', { name: 'Mass retry progress', exact: true });
+/** A count as the page shows it: all digits, grouped (the pinned Chromium's locale is en-US). */
+const n = value => value.toLocaleString('en-US');
+const CARD_TEXT = 'Re-queues every current failed job under the target profile, as “Retry all current failed indexing jobs” does. In addition, the conversations whose job failed annotation-decision-unmatched are annotated and embedded again from their first window: their stored annotation decisions cannot be verified, so a plain retry fails again.';
+const RETRY_CARD_TEXT = 'Re-queues every current failed job under the target profile, regardless of list filters. Historical failures are excluded. The preview is read-only; Queued is not complete or published. A job that failed annotation-decision-unmatched fails again at the same window; Mass retry takes those.';
+const POPULATION_TERMS = ['Will be re-queued', 'Will be annotated again', 'Excluded', 'Unchanged', 'Current pipeline target', 'Earlier index views', 'Search meanwhile'];
+const CONFLICT_TEXT = 'The selection or target profile changed. Review a fresh preview and confirm again; the previous selection has not been resubmitted.';
+const RESULT_NOTES = ['These counts describe the apply-time pre-action population, not current live job totals.', 'A job that fails again with annotation-decision-unmatched is taken by the next mass retry.'];
+const WAITING = 'Waiting for publications; acceptance is not completion.', AS_OF_READ = 'Counts are as of this read. A conversation that failed can be retried and count as pending again.';
+const SETTLED = 'Settled with failed or superseded conversations. Failed ones are listed under Jobs (status: failed); a superseded one has a newer revision or another target, or was removed.';
+const lead = counts => `Queues Failed jobs at the current source HEAD and target profile. ${n(counts.renewed)} of these conversations are annotated and embedded again; other jobs and the index profile stay unchanged.`;
+const warning = counts => `${n(counts.renewed)} conversations (${n(counts.renewedWindows)} windows) are annotated again by the annotation model, at least one request for each window, and embedded again; this uses model capacity until each replacement completes. Until each is published again, these conversations are found as they are now: by words only where their index is of an earlier embedding space.${counts.renewedWithoutWindowCount > 0n ? ` ${n(counts.renewedWithoutWindowCount)} of them have no recorded window count.` : ''}`;
+const massPopulations = plan => [`${n(plan.counts.requeued)} failed jobs · accepted work is kept, as in a plain retry`, `${n(plan.counts.renewed)} conversations · ${n(plan.counts.renewedWindows)} windows`, `historical failed: ${n(plan.counts.retry.supersededRevisionFailed)} superseded revision · ${n(plan.counts.retry.obsoleteProfileFailed)} obsolete profile · ${n(plan.counts.retry.supersededRevisionAndProfileFailed)} superseded revision and profile`, `current: ${n(plan.counts.retry.unchangedQueued)} Queued · ${n(plan.counts.retry.unchangedRunning)} Running · ${n(plan.counts.retry.unchangedComplete)} Complete`, plan.targetProfile, `of the ${n(plan.counts.renewed)} conversations: unavailable after each replacement; the original source stays readable`, 'published generations stay; word search finds them'];
+const confirmation = counts => `I confirm retrying all ${n(counts.retry.eligibleCurrentFailed)} eligible current failed indexing jobs under this target profile and annotating ${n(counts.renewed)} of these conversations again. Their existing publications remain until atomic replacement; old derived generation pins then become unavailable.`;
+const queued = counts => `Server queued ${n(counts.retry.eligibleCurrentFailed)} indexing jobs: ${n(counts.requeued)} as a plain retry, ${n(counts.renewed)} to be annotated and embedded again (${n(counts.renewedWindows)} windows${counts.renewedWithoutWindowCount > 0n ? `; ${n(counts.renewedWithoutWindowCount)} conversations have no recorded window count` : ''}). This does not establish Complete job state or index publication.`;
+const statusLine = counts => `${n(counts[0])} complete · ${n(counts[1])} superseded · ${n(counts[2])} failed · ${n(counts[3])} pending`;
+// The mockup's own figures (production on 9 December 2026), and a cohort of three conversations.
+const MOCKUP = new api.MassRetryCounts(49n, 1348n, 6919n, 0n, new api.RetryFailedCounts(1397n, 2263n, 0n, 0n, 21n, 8n, 21480n));
+const THREE = MOCKUP.with({ requeued: 1394n, renewed: 3n, renewedWindows: 12n });
+/** Gives the current failed jobs that `chosen` selects the failure of a decision that does not verify: a mass retry renews them. */
+function unmatched(fixture, chosen) {
+  fixture.activityJobs = fixture.jobRows.map(row => row.retryable && chosen(row) ? row.with({ job: row.job.with({ error: UNMATCHED_DECISION, failureStage: api.IndexingFailureStage.Annotation }) }) : row);
+  fixture.jobs = fixture.activityJobs.map(row => row.job);
+}
+/** 41 current failed jobs, some renewed and some re-queued, of the renewed some without a recorded window count; the cohort's status is all pending. */
+function mixedFixture(fixture) { largeFixture(fixture); unmatched(fixture, row => row.job.attempts % 2 === 0); fixture.statusCounts = [0n, 0n, 0n, fixture.massRetryPlan().counts.renewed]; }
+/** A Maintenance scene whose scripted server answers the mass retry (fixture.mjs) and the status of its cohort (RebuildFixture). */
+async function massScene(configure, viewport = DESKTOP, scheme = 'light') { return maintenanceScene({ fixture: new RebuildFixture(), configure, viewport, scheme }); }
+async function previewMass(page) { await massTrigger(page).click(); const dialog = massDialog(page); await dialog.getByRole('checkbox').waitFor(); return dialog; }
+async function applyMass(page) { const dialog = await previewMass(page); await dialog.getByRole('checkbox').check(); await confirmMass(dialog).click(); return dialog; }
+const live = page => advanceClockUntil(page, async () => await page.locator('.connection-widget[data-state="live"]').count() > 0, retryBudgetMillis(connectionConfig), 'no reconnect');
 
 try {
   await rig.run('profile switch previews zero backfill and submits only after owner confirmation', async () => {
@@ -436,6 +477,246 @@ try {
     const box = await dialog.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= PHONE.width, `dialog inside the viewport: ${JSON.stringify(box)}`);
     await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'detached' }); assert.equal(await rebuildTrigger(page).evaluate(element => element === document.activeElement), true);
     assert.equal(calls(fixture, api.Operation_ApplyOwnerReindex).length, 0);
+    await context.close();
+  });
+
+  // ── Mass retry of failed indexing jobs (unit MR) ────────────────────────
+  await rig.run('the mass retry card stands between the retry and the rebuild with the mockup\'s texts, and opening the page previews and applies nothing', async () => {
+    const { context, page, fixture } = await massScene(largeFixture);
+    const card = massCard(page), retryCard = maintenance(page).locator('[data-maintenance="retry"]'); await card.getByText('41 eligible', { exact: true }).waitFor();
+    assert.deepEqual(await maintenance(page).locator('[data-maintenance]').evaluateAll(cards => cards.map(item => item.dataset.maintenance)), ['switch-profile', 'retry', 'mass-retry', 'rebuild']);
+    assert.equal(await card.getByRole('heading', { name: 'Mass retry of failed indexing jobs', exact: true }).count(), 1);
+    assert.match(await card.getByText('41 eligible', { exact: true }).getAttribute('class'), /\bchip-danger\b/);
+    assert.deepEqual(await card.locator('p').allInnerTexts(), [CARD_TEXT]);
+    assert.deepEqual([await card.getByRole('term').allTextContents(), await card.getByRole('definition').allTextContents()], [['Eligible now', 'Annotated again'], ['41 current failed', 'counted in the preview']]);
+    assert.equal(await massTrigger(page).isEnabled(), true);
+    assert.equal(await card.getByRole('link', { name: 'View the 41 jobs', exact: true }).getAttribute('href'), await retryCard.getByRole('link', { name: 'View the 41 jobs', exact: true }).getAttribute('href'), 'the link lists the current failed jobs, as the retry card\'s does');
+    assert.deepEqual(await retryCard.locator('p').allInnerTexts(), [RETRY_CARD_TEXT], 'the retry card says which jobs it cannot repair');
+    assert.equal(calls(fixture, api.Operation_PreviewMassRetry).length + calls(fixture, api.Operation_ApplyMassRetry).length, 0, 'opening the page asks for no plan and applies nothing');
+    await context.close();
+  });
+
+  await rig.run('with no current failed job the mass retry is disabled with its reason, offers no link and asks nothing', async () => {
+    const { context, page, fixture } = await massScene(fixture => { fixture.jobs = fixture.jobs.map(job => job.with({ state: api.JobState.Complete, error: undefined })); });
+    const card = massCard(page), chip = card.getByText('0 eligible', { exact: true }); await chip.waitFor();
+    assert.doesNotMatch(await chip.getAttribute('class'), /chip-danger/); assert.equal(await massTrigger(page).isDisabled(), true);
+    assert.deepEqual(await card.locator('p').allInnerTexts(), [`No current failed indexing jobs are eligible. ${CARD_TEXT}`]);
+    assert.deepEqual(await card.getByRole('definition').allTextContents(), ['0 current failed', 'counted in the preview']); assert.equal(await card.getByRole('link').count(), 0);
+    assert.equal(calls(fixture, api.Operation_PreviewMassRetry).length + calls(fixture, api.Operation_ApplyMassRetry).length, 0);
+    await context.close();
+  });
+
+  await rig.run('the mass retry preview states the plan in the mockup\'s sentences with the mockup\'s figures, unconfirmed, and Cancel sends nothing', async () => {
+    const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = MOCKUP; });
+    await massTrigger(page).click();
+    const dialog = page.getByRole('dialog', { name: 'Mass retry 1,397 failed indexing jobs?', exact: true }); await dialog.getByRole('checkbox').waitFor();
+    assert.deepEqual(await dialog.locator('.dialog-body p').allInnerTexts(), ['Queues Failed jobs at the current source HEAD and target profile. 1,348 of these conversations are annotated and embedded again; other jobs and the index profile stay unchanged.']);
+    assert.equal((await dialog.locator('.notice-warn').innerText()).trim(), '1,348 conversations (6,919 windows) are annotated again by the annotation model, at least one request for each window, and embedded again; this uses model capacity until each replacement completes. Until each is published again, these conversations are found as they are now: by words only where their index is of an earlier embedding space.');
+    assert.equal(await dialog.locator('dl[aria-label="Mass retry preview populations"]').count(), 1); assert.deepEqual(await dialog.getByRole('term').allTextContents(), POPULATION_TERMS);
+    assert.deepEqual(await dialog.getByRole('definition').allTextContents(), ['49 failed jobs · accepted work is kept, as in a plain retry', '1,348 conversations · 6,919 windows', 'historical failed: 2,263 superseded revision · 0 obsolete profile · 0 superseded revision and profile', 'current: 21 Queued · 8 Running · 21,480 Complete', 'target-profile', 'of the 1,348 conversations: unavailable after each replacement; the original source stays readable', 'published generations stay; word search finds them']);
+    const checkbox = dialog.getByRole('checkbox', { name: 'I confirm retrying all 1,397 eligible current failed indexing jobs under this target profile and annotating 1,348 of these conversations again. Their existing publications remain until atomic replacement; old derived generation pins then become unavailable.', exact: true });
+    assert.equal(await checkbox.count(), 1); assert.equal(await checkbox.isChecked(), false); assert.equal(await button(dialog, 'Mass retry 1,397 jobs').isDisabled(), true);
+    assert.equal(await button(dialog, 'Cancel').evaluate(element => element === document.activeElement), true, 'Cancel is focused by default');
+    await button(dialog, 'Cancel').click(); await dialog.waitFor({ state: 'detached' });
+    assert.equal(await massTrigger(page).evaluate(element => element === document.activeElement), true, 'focus returns to the trigger');
+    assert.equal(calls(fixture, api.Operation_PreviewMassRetry).length, 1); assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 0); assert.equal(fixture.receipts.size, 0); assert.equal(fixture.massRetryExecutions, 0);
+    await context.close();
+  });
+
+  await rig.run('the mass retry preview warns only where a conversation is annotated again, names those without a recorded window count, and keeps every i64 digit', async () => {
+    // The default owner has one failed job, of another failure: it is re-queued and nothing is annotated again.
+    const plain = await massScene(() => {}), plainPlan = plain.fixture.massRetryPlan(), plainDialog = await previewMass(plain.page);
+    assert.deepEqual([plainPlan.counts.requeued, plainPlan.counts.renewed, plainPlan.counts.renewedWindows, plainPlan.counts.renewedWithoutWindowCount], [1n, 0n, 0n, 0n]);
+    assert.equal(await plainDialog.locator('.notice-warn').count(), 0, 'no warning where nothing is annotated again');
+    assert.deepEqual(await plainDialog.locator('.dialog-body p').allInnerTexts(), [lead(plainPlan.counts)]); assert.deepEqual(await plainDialog.getByRole('definition').allTextContents(), massPopulations(plainPlan));
+    assert.equal(await plainDialog.getByRole('checkbox', { name: confirmation(plainPlan.counts), exact: true }).count(), 1);
+    await button(plainDialog, 'Cancel').click(); await plain.context.close();
+    const mixed = await massScene(mixedFixture), plan = mixed.fixture.massRetryPlan(), counts = plan.counts, dialog = await previewMass(mixed.page);
+    assert.ok(counts.requeued > 0n && counts.renewed > 0n && counts.renewedWindows > 0n && counts.renewedWithoutWindowCount > 0n && counts.requeued + counts.renewed === 41n, 'the scripted selection is mixed, with unrecorded window counts');
+    assert.equal((await dialog.locator('.notice-warn').innerText()).trim(), warning(counts)); assert.match(warning(counts), / \d+ of them have no recorded window count\.$/);
+    assert.deepEqual(await dialog.locator('.dialog-body p').allInnerTexts(), [lead(counts)]); assert.deepEqual(await dialog.getByRole('definition').allTextContents(), massPopulations(plan));
+    assert.equal(await dialog.getByRole('checkbox', { name: confirmation(counts), exact: true }).count(), 1); assert.equal(await button(dialog, `Mass retry ${n(41n)} jobs`).count(), 1);
+    await button(dialog, 'Cancel').click(); assert.equal(mixed.fixture.massRetryExecutions, 0); await mixed.context.close();
+    const huge = 9007199254740993n, exact = await massScene(fixture => { fixture.massCountsOverride = new api.MassRetryCounts(huge, huge + 1n, huge + 2n, huge + 3n, new api.RetryFailedCounts(2n * huge + 1n, huge + 4n, huge + 5n, huge + 6n, huge + 7n, huge + 8n, huge + 9n)); });
+    const exactPlan = exact.fixture.massRetryPlan(), exactDialog = await previewMass(exact.page);
+    assert.equal(await exact.page.getByRole('dialog', { name: 'Mass retry 18,014,398,509,481,987 failed indexing jobs?', exact: true }).count(), 1);
+    assert.deepEqual(await exactDialog.getByRole('definition').allTextContents(), massPopulations(exactPlan), 'i64 counts keep every digit');
+    assert.equal((await exactDialog.getByRole('definition').allTextContents())[1], '9,007,199,254,740,994 conversations · 9,007,199,254,740,995 windows');
+    assert.equal((await exactDialog.locator('.notice-warn').innerText()).trim(), warning(exactPlan.counts));
+    await button(exactDialog, 'Cancel').click(); assert.equal(exact.fixture.massRetryExecutions, 0); await exact.context.close();
+  });
+
+  await rig.run('a confirmed mass retry applies once, reports its apply-time counts in the mockup\'s sentences and reads the progress of its renewed conversations', async () => {
+    const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = MOCKUP; fixture.statusCounts = [412n, 0n, 3n, 933n]; });
+    const plan = fixture.massRetryPlan();
+    await applyMass(page); await massResult(page).waitFor(); await massDialog(page).waitFor({ state: 'detached' });
+    const applies = calls(fixture, api.Operation_ApplyMassRetry); assert.equal(applies.length, 1); assert.equal(fixture.massRetryExecutions, 1);
+    assert.deepEqual({ hash: applies[0].operation.selectionHash, profile: applies[0].operation.targetProfile, confirm: applies[0].operation.confirm }, { hash: plan.selectionHash, profile: plan.targetProfile, confirm: true });
+    const id = applies[0].requestId;
+    assert.deepEqual(await massResult(page).locator('h3, p').allInnerTexts(), ['Mass retry applied', 'Server queued 1,397 indexing jobs: 49 as a plain retry, 1,348 to be annotated and embedded again (6,919 windows). This does not establish Complete job state or index publication.', `Target profile target-profile · request ${id}`, ...RESULT_NOTES]);
+    await massProgress(page).getByText('412 complete · 0 superseded · 3 failed · 933 pending', { exact: true }).waitFor();
+    assert.deepEqual(await massProgress(page).locator('h3, p').allInnerTexts(), ['Mass retry progress', `Accepted mass retry ${id} · current pipeline target target-profile`, 'Conversations to annotate again: 1,348. Acceptance is not completion; conversations that fail later are not added.', '412 complete · 0 superseded · 3 failed · 933 pending', WAITING, AS_OF_READ]);
+    const statuses = calls(fixture, api.Operation_GetReindexStatus); assert.equal(statuses.length, 1); assert.equal(statuses[0].operation.requestId, id);
+    assert.equal(await progress(page).count(), 0, 'no rebuild was accepted: its progress region is absent');
+    assert.equal(calls(fixture, api.Operation_ApplyRetryFailed).length + calls(fixture, api.Operation_ApplyOwnerReindex).length, 0);
+    await context.close();
+  });
+
+  await rig.run('a mass retry that renews no conversation shows its result, no progress region, and reads no status', async () => {
+    const { context, page, fixture } = await massScene(() => {});
+    await applyMass(page); await massResult(page).waitFor();
+    const id = calls(fixture, api.Operation_ApplyMassRetry)[0].requestId; assert.equal(fixture.massRetryExecutions, 1);
+    assert.deepEqual(await massResult(page).locator('h3, p').allInnerTexts(), ['Mass retry applied', 'Server queued 1 indexing jobs: 1 as a plain retry, 0 to be annotated and embedded again (0 windows). This does not establish Complete job state or index publication.', `Target profile target-profile · request ${id}`, ...RESULT_NOTES]);
+    await advanceClock(page, REINDEX_STATUS_POLL_MS * 3);
+    assert.equal(await massProgress(page).count(), 0, 'no progress region without a renewed conversation'); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 0, 'the request has no cohort: its status is never asked');
+    await context.close();
+  });
+
+  await rig.run('the result and the progress of a mixed mass retry carry the server\'s counts: the windows are a known part where conversations recorded none, and the result stays the apply-time one', async () => {
+    const { context, page, fixture } = await massScene(mixedFixture);
+    const counts = fixture.massRetryPlan().counts;
+    await applyMass(page); await massResult(page).waitFor();
+    assert.equal(await massResult(page).getByRole('status').innerText(), queued(counts)); assert.match(queued(counts), /windows; \d+ conversations have no recorded window count\)\. /);
+    await massProgress(page).getByText(statusLine([0n, 0n, 0n, counts.renewed]), { exact: true }).waitFor();
+    assert.equal(await massProgress(page).getByText(`Conversations to annotate again: ${n(counts.renewed)}. Acceptance is not completion; conversations that fail later are not added.`, { exact: true }).count(), 1);
+    await massCard(page).getByText('0 eligible', { exact: true }).waitFor(); assert.equal(await massTrigger(page).isDisabled(), true);
+    assert.equal(await massResult(page).getByRole('status').innerText(), queued(counts), 'the result keeps the apply-time counts after the live count became zero');
+    assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 1); assert.equal(fixture.massRetryExecutions, 1);
+    await context.close();
+  });
+
+  await rig.run('the mass retry progress concludes from what the request published, and a settled cohort is not read again', async () => {
+    for (const [name, counts, text] of [['all published', [3n, 0n, 0n, 0n], 'All 3 conversations were published by this mass retry.'], ['failed', [1n, 0n, 2n, 0n], SETTLED], ['superseded', [0n, 3n, 0n, 0n], SETTLED]]) {
+      const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = THREE; fixture.statusCounts = counts; });
+      await applyMass(page); await massProgress(page).getByText(text, { exact: true }).waitFor();
+      assert.deepEqual((await massProgress(page).locator('p').allInnerTexts()).slice(2), [statusLine(counts), text, AS_OF_READ], name);
+      await advanceClock(page, REINDEX_STATUS_POLL_MS * 2); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 1, `${name}: a settled cohort is not read again`);
+      assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 1);
+      await context.close();
+    }
+  });
+
+  await rig.run('the mass retry progress is read again only after a settled read while conversations are pending, and stops at the last publication', async () => {
+    const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = THREE; fixture.statusCounts = [1n, 0n, 0n, 2n]; });
+    await applyMass(page); await massProgress(page).getByText('1 complete · 0 superseded · 0 failed · 2 pending', { exact: true }).waitFor();
+    assert.equal(await massProgress(page).getByText(WAITING, { exact: true }).count(), 1);
+    fixture.statusCounts = [3n, 0n, 0n, 0n]; await advanceClock(page, REINDEX_STATUS_POLL_MS - 1); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 1);
+    await advanceClock(page, 1); await massProgress(page).getByText('All 3 conversations were published by this mass retry.', { exact: true }).waitFor();
+    assert.equal(await massProgress(page).getByText(WAITING, { exact: true }).count(), 0);
+    await advanceClock(page, REINDEX_STATUS_POLL_MS * 5); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 2, 'the last publication stops the reads'); assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 1);
+    await context.close();
+  });
+
+  await rig.run('a status that is not of the mass retry\'s cohort stops the reads until an explicit check, and no mass retry is repeated', async () => {
+    for (const malformed of ['request', 'target', 'total', 'partition', 'negative']) {
+      const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = THREE; fixture.statusTransform = result => malformed === 'request' ? result.with({ requestId: 'wrong' }) : malformed === 'target' ? result.with({ targetProfile: 'wrong' }) : malformed === 'total' ? result.with({ total: 4n, pending: 4n }) : malformed === 'partition' ? result.with({ pending: 2n }) : result.with({ failed: -1n, pending: 4n }); });
+      await applyMass(page); await massProgress(page).getByRole('alert').waitFor();
+      assert.equal(await massProgress(page).getByRole('alert').innerText(), 'Unverified mass retry status identity, captured total or count partition. Status polling stopped. No mass retry was repeated.', malformed);
+      assert.equal(await massProgress(page).getByRole('status').innerText(), 'Awaiting verified status; no completion is inferred.', `${malformed}: no count of an unverified status is shown`);
+      await advanceClock(page, REINDEX_STATUS_POLL_MS * 3); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 1, `${malformed}: the reads stopped`);
+      fixture.statusTransform = result => result; await button(massProgress(page), 'Check mass retry status').click(); await massProgress(page).getByText(PENDING, { exact: true }).waitFor();
+      assert.equal(await massProgress(page).getByRole('alert').count(), 0); assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 1); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 2);
+      await context.close();
+    }
+  });
+
+  await rig.run('a status authority denial clears the mass retry\'s progress without a later automatic restoration', async () => {
+    const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = THREE; fixture.statusError = 'forbidden'; });
+    await applyMass(page); await fixture.waitCall(api.Operation_GetReindexStatus, 1); await massProgress(page).waitFor({ state: 'detached' });
+    await advanceClock(page, REINDEX_STATUS_POLL_MS * 2); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 1); assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 1);
+    await context.close();
+  });
+
+  await rig.run('a rebuild accepted after a mass retry has its own progress beside the mass retry\'s, each read under its own request', async () => {
+    const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = THREE; });
+    await applyMass(page); await massProgress(page).getByText(PENDING, { exact: true }).waitFor(); await massDialog(page).waitFor({ state: 'detached' });
+    const massId = calls(fixture, api.Operation_ApplyMassRetry)[0].requestId;
+    await applyRebuild(page); await observed(page, PENDING).waitFor();
+    const rebuildId = calls(fixture, api.Operation_ApplyOwnerReindex)[0].requestId; assert.notEqual(rebuildId, massId);
+    assert.match(await progress(page).innerText(), new RegExp(rebuildId)); assert.doesNotMatch(await progress(page).innerText(), new RegExp(massId));
+    assert.match(await massProgress(page).innerText(), new RegExp(massId), 'another mutation does not replace the mass retry\'s cohort'); assert.doesNotMatch(await massProgress(page).innerText(), new RegExp(rebuildId));
+    assert.equal(await massResult(page).count(), 0, 'the result of the earlier request goes with the next mutation; its progress stays');
+    assert.deepEqual(calls(fixture, api.Operation_GetReindexStatus).map(call => call.operation.requestId).sort(), [massId, rebuildId].sort());
+    // The rebuild superseded every member of the mass retry: the next read of each cohort says so, and only the settled one stops.
+    fixture.statusTransform = result => result.requestId === massId ? result.with({ superseded: 3n, pending: 0n }) : result;
+    const reads = id => calls(fixture, api.Operation_GetReindexStatus).filter(call => call.operation.requestId === id).length;
+    await advanceClock(page, REINDEX_STATUS_POLL_MS); await massProgress(page).getByText(SETTLED, { exact: true }).waitFor(); await fixture.waitUntil(() => reads(rebuildId) === 2, 'the rebuild\'s cohort was not read again');
+    await observed(page, PENDING).waitFor(); await advanceClock(page, REINDEX_STATUS_POLL_MS * 2);
+    assert.equal(reads(massId), 2, 'the settled cohort is not read again'); assert.ok(reads(rebuildId) >= 2);
+    assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 1); assert.equal(calls(fixture, api.Operation_ApplyOwnerReindex).length, 1);
+    await context.close();
+  });
+
+  await rig.run('a direct mass retry conflict reads a new plan and needs a renewed explicit confirmation; the refused plan is never resubmitted', async () => {
+    const { context, page, fixture } = await massScene(fixture => { mixedFixture(fixture); fixture.bulkConflictOnce = true; });
+    const dialog = await applyMass(page);
+    await fixture.waitUntil(() => calls(fixture, api.Operation_PreviewMassRetry).length === 2, 'the conflict did not request a fresh read-only plan');
+    await dialog.getByText(CONFLICT_TEXT, { exact: true }).waitFor();
+    await dialog.getByRole('checkbox').waitFor(); assert.equal(await dialog.getByRole('checkbox').isChecked(), false); assert.equal(await confirmMass(dialog).isDisabled(), true);
+    assert.equal(fixture.massRetryExecutions, 0); assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 1, 'a conflict never resubmits the refused plan');
+    assert.equal(await massResult(page).count(), 0); assert.equal(await massProgress(page).count(), 0); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 0, 'a refused request has no progress');
+    await dialog.getByRole('checkbox').check(); await confirmMass(dialog).click(); await massResult(page).waitFor(); await fixture.waitCall(api.Operation_GetReindexStatus, 1);
+    const requests = calls(fixture, api.Operation_ApplyMassRetry); assert.equal(requests.length, 2); assert.notEqual(requests[0].requestId, requests[1].requestId); assert.notEqual(requests[0].operation.selectionHash, requests[1].operation.selectionHash); assert.equal(fixture.massRetryExecutions, 1);
+    assert.equal(calls(fixture, api.Operation_GetReindexStatus)[0].operation.requestId, requests[1].requestId, 'the progress is of the accepted request');
+    await context.close();
+  });
+
+  await rig.run('a lost mass retry reply is uncertain at the request deadline, blocks another preview, and is reconciled by its receipt without replay; the receipt starts the progress of its own request', async () => {
+    const { context, page, fixture } = await massScene(fixture => { unmatched(fixture, () => true); fixture.statusCounts = [0n, 0n, 0n, 1n]; fixture.bulkDropReply = true; });
+    await applyMass(page); await fixture.waitUntil(() => calls(fixture, api.Operation_ApplyMassRetry).length === 1, 'the mass retry apply was not sent');
+    await advanceClock(page, connectionConfig.requestTimeout - 1); assert.equal(await uncertain(page).count(), 0, 'a lost reply is not uncertain before the request deadline');
+    await advanceClock(page, 1); await uncertain(page).waitFor(); await live(page);
+    assert.equal(await massDialog(page).count(), 0, 'the reconnect closed the preview; nothing is resubmitted');
+    const apply = calls(fixture, api.Operation_ApplyMassRetry)[0];
+    assert.equal(await uncertain(page).getByText(`Mass retry failed indexing jobs · request ${apply.requestId}`, { exact: true }).count(), 1);
+    assert.equal(await massTrigger(page).isDisabled(), true); assert.match((await massCard(page).locator('p').allInnerTexts())[0], /^Resolve the uncertain operation before requesting another mass retry preview\. /);
+    assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 0, 'an uncertain request is never polled'); assert.equal(await massProgress(page).count(), 0); assert.equal(await massResult(page).count(), 0);
+    await button(uncertain(page), 'Look up receipt').click(); await massResult(page).waitFor(); assert.equal(await uncertain(page).count(), 0);
+    assert.equal(calls(fixture, api.Operation_Receipt)[0].operation.mutationId, apply.requestId); assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 1); assert.equal(fixture.massRetryExecutions, 1);
+    assert.equal(await massResult(page).getByRole('status').innerText(), 'Server queued 1 indexing jobs: 0 as a plain retry, 1 to be annotated and embedded again (0 windows; 1 conversations have no recorded window count). This does not establish Complete job state or index publication.');
+    await massProgress(page).getByText('0 complete · 0 superseded · 0 failed · 1 pending', { exact: true }).waitFor();
+    assert.equal(calls(fixture, api.Operation_GetReindexStatus)[0].operation.requestId, apply.requestId);
+    await context.close();
+  });
+
+  await rig.run('a confirmed-absent mass retry whose plan is no longer the selection stays uncertain until its stored refusal is read by receipt, which names the mass retry', async () => {
+    const { context, page, fixture } = await massScene(fixture => { fixture.bulkDropBeforeCommit = true; });
+    await applyMass(page); await fixture.waitUntil(() => calls(fixture, api.Operation_ApplyMassRetry).length === 1, 'the mass retry apply was not sent');
+    await advanceClock(page, connectionConfig.requestTimeout); await uncertain(page).waitFor(); await live(page);
+    await massDialog(page).waitFor({ state: 'detached' });
+    await button(uncertain(page), 'Look up receipt').click(); await button(uncertain(page), 'Retry confirmed-absent request').waitFor();
+    fixture.bulkDropBeforeCommit = false; fixture.jobFences.set(fixture.jobs[0].id, 42);
+    await button(uncertain(page), 'Retry confirmed-absent request').click();
+    await page.getByRole('alert').filter({ hasText: 'mass retry selection changed; preview again' }).waitFor();
+    assert.equal(await button(uncertain(page), 'Retry confirmed-absent request').count(), 1, 'one direct conflict cannot prove that every delivered copy under the id is refused');
+    const applies = calls(fixture, api.Operation_ApplyMassRetry); assert.equal(applies.length, 2); assert.equal(applies[0].requestId, applies[1].requestId); assert.equal(applies[0].operation.selectionHash, applies[1].operation.selectionHash);
+    assert.equal(calls(fixture, api.Operation_PreviewMassRetry).length, 1, 'a conflict during recovery reads no plan by itself'); assert.equal(await massTrigger(page).isDisabled(), true);
+    await button(uncertain(page), 'Look up receipt').click();
+    await page.getByText(`Receipt ${applies[0].requestId} confirms that this mass retry was rejected. Request a fresh preview and explicitly confirm again before retrying.`, { exact: true }).waitFor();
+    await uncertain(page).waitFor({ state: 'detached' }); assert.equal(await massTrigger(page).isEnabled(), true);
+    assert.equal(fixture.massRetryExecutions, 0); assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 2); assert.equal(await massResult(page).count(), 0); assert.equal(await massProgress(page).count(), 0);
+    await context.close();
+  });
+
+  await rig.run('a refused mass retry preview or apply clears the confirmation and changes nothing', async () => {
+    for (const stage of ['preview', 'apply']) {
+      const { context, page, fixture } = await massScene(fixture => { fixture.bulkPreviewDenied = stage === 'preview'; fixture.bulkApplyDenied = stage === 'apply'; });
+      await massTrigger(page).click(); const dialog = massDialog(page);
+      if (stage === 'apply') { await dialog.getByRole('checkbox').check(); await confirmMass(dialog).click(); }
+      await page.getByRole('alert').filter({ hasText: 'scope required' }).first().waitFor();
+      assert.equal(await dialog.getByRole('checkbox').count(), 0, stage); assert.equal(fixture.massRetryExecutions, 0); assert.equal(fixture.receipts.size, 0);
+      assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, stage === 'apply' ? 1 : 0); assert.equal(await massResult(page).count(), 0); assert.equal(await massProgress(page).count(), 0);
+      await context.close();
+    }
+  });
+
+  await rig.run('the mass retry dialog opens from the keyboard with Cancel focused, fits the phone viewport, and Escape returns focus to the trigger', async () => {
+    const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = MOCKUP; }, PHONE, 'dark');
+    await massTrigger(page).focus(); await page.keyboard.press('Enter'); const dialog = massDialog(page); await dialog.getByRole('checkbox').waitFor();
+    assert.equal(await button(dialog, 'Cancel').evaluate(element => element === document.activeElement), true);
+    const box = await dialog.boundingBox(); assert.ok(box.x >= 0 && box.x + box.width <= PHONE.width, `dialog inside the viewport: ${JSON.stringify(box)}`);
+    await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'detached' }); assert.equal(await massTrigger(page).evaluate(element => element === document.activeElement), true);
+    assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 0); assert.equal(fixture.massRetryExecutions, 0);
     await context.close();
   });
 

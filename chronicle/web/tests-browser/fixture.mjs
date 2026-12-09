@@ -36,6 +36,8 @@ export async function advanceClockUntil(page, condition, limitMillis, message) {
 }
 /** Upper bound of page time from a lost connection to 'stopped' under `config`: every attempt waits its longest back-off and both connect deadlines, each up to one clock step late. */
 export function retryBudgetMillis(config) { return config.maxAttempts * (config.retryCap + 2 * config.connectTimeout + 3 * CLOCK_STEP_MS); }
+/** The code of a job's failure for a stored annotation decision that does not verify (the server's UnmatchedDecision.code): the jobs that a mass retry renews. */
+export const UNMATCHED_DECISION = 'annotation-decision-unmatched';
 const ID = { session: '00000000-0000-4000-8000-000000000001', chunk: '00000000-0000-4000-8000-000000000002', token: '00000000-0000-4000-8000-000000000003', group: '00000000-0000-4000-8000-000000000004', invitation: '00000000-0000-4000-8000-000000000005', job: '00000000-0000-4000-8000-000000000006', otherGroup: '00000000-0000-4000-8000-000000000007' };
 function ordered(rows, value, id, direction) {
   return [...rows].sort((left, right) => {
@@ -82,7 +84,7 @@ export class ChronicleFixture {
   claimEntry(item) { return this.claimEntries.get(item.job.id) ?? new api.ActivityJobClaimOrder(item.job.id, undefined, false, undefined, undefined); }
   holdSessions = false; sessionHeadSnapshot = undefined; pendingSessions = [];
   holdCollectorCursor = false; holdJobCursor = false; pendingCollectors = []; pendingJobs = [];
-  targetProfile = 'target-profile'; jobFences = new Map(); bulkPayloads = new Map(); bulkApplyExecutions = 0; bulkDropBeforeCommit = false; bulkDropReply = false; bulkConflictOnce = false; bulkPreviewDenied = false; bulkApplyDenied = false; retryCountsOverride = undefined; messageCount = 87; lateMessageId = 'm65'; holdLocators = false; pendingLocators = [];
+  targetProfile = 'target-profile'; jobFences = new Map(); bulkPayloads = new Map(); bulkApplyExecutions = 0; bulkDropBeforeCommit = false; bulkDropReply = false; bulkConflictOnce = false; bulkPreviewDenied = false; bulkApplyDenied = false; retryCountsOverride = undefined; massRetryExecutions = 0; massCountsOverride = undefined; messageCount = 87; lateMessageId = 'm65'; holdLocators = false; pendingLocators = [];
   annotationCount = 2; winnerBeyondFirstPage = false; resumedSource = false; headRevision = 2; publishedRevision = 1; messageViewOverride = undefined; chunksViewOverride = undefined; rawRevisionOverride = undefined;
   holdMessages = false; pendingMessages = [];
   mode = 'normal'; signedIn = true; mintUncertain = false; dropLogout = false; rawDenied = true; searchCount = 0;
@@ -249,6 +251,19 @@ export class ChronicleFixture {
     const selection = [this.user.id, this.targetProfile, ...eligible.map(row => [row.job.id, row.job.revision, this.jobFences.get(row.job.id) ?? 0]).sort((left, right) => left[0].localeCompare(right[0]))];
     return new api.RetryFailedPlan(this.targetProfile, createHash('sha256').update(JSON.stringify(selection)).digest('hex'), counts);
   }
+  // The mass retry (PreviewMassRetry, ApplyMassRetry; unit MR): the selection of the retry of failed jobs, each selected job
+  // renewed where its recorded failure is the code of a decision that does not verify (UNMATCHED_DECISION) and re-queued
+  // otherwise. `renewedWindows` adds up the window counts that the renewed jobs recorded; a job without one is counted
+  // apart. The hash binds each job's fence and treatment. `massCountsOverride` replaces the counts alone (the selection
+  // and its hash stay the fixture's); the bulk* switches above act on this pair as on the retry of failed jobs.
+  massRetrySelection() { return this.jobRows.filter(row => row.session.ownerId === this.user.id && row.classification === api.ActivityJobClass.Current && row.job.revision === row.session.revision && row.profile === this.targetProfile && row.job.state === api.JobState.Failed); }
+  massRetryPlan() {
+    const selected = this.massRetrySelection(), renewed = selected.filter(row => row.job.error === UNMATCHED_DECISION);
+    const windows = renewed.reduce((sum, row) => sum + BigInt(row.job.totalWindows ?? 0), 0n), unknown = renewed.filter(row => row.job.totalWindows === undefined).length;
+    const counts = this.massCountsOverride ?? new api.MassRetryCounts(BigInt(selected.length - renewed.length), BigInt(renewed.length), windows, BigInt(unknown), this.retryPlan().counts);
+    const selection = ['mass-retry', this.user.id, this.targetProfile, ...selected.map(row => [row.job.id, this.jobFences.get(row.job.id) ?? 0, row.job.error === UNMATCHED_DECISION]).sort((left, right) => left[0].localeCompare(right[0]))];
+    return new api.MassRetryPlan(this.targetProfile, createHash('sha256').update(JSON.stringify(selection)).digest('hex'), counts);
+  }
   whoamiFailure = null;
   refreshStatus = 200; refreshTtl = '2592000'; refreshRequests = [];
   goal50Operation = undefined;
@@ -386,6 +401,26 @@ export class ChronicleFixture {
           this.bulkApplyExecutions++; const receipt = new api.Result_RetryFailed(new api.RetryFailedResult(envelope.requestId, plan.targetProfile, BigInt(ids.size), plan.counts));
           this.receipts.set(envelope.requestId, receipt); this.bulkPayloads.set(envelope.requestId, payload); if (!this.bulkDropReply) send(receipt); return;
         }
+        if (operation instanceof api.Operation_PreviewMassRetry) { send(this.bulkPreviewDenied ? new api.Result_Error(new api.Failure('forbidden', 'scope required')) : new api.Result_MassRetryPreview(this.massRetryPlan())); return; }
+        if (operation instanceof api.Operation_ApplyMassRetry) {
+          if (this.bulkApplyDenied) { send(new api.Result_Error(new api.Failure('forbidden', 'scope required'))); return; }
+          if (this.bulkDropBeforeCommit) return;
+          const payload = JSON.stringify(api.Operation_JsonCodec.instance.encode(context, operation)), stored = this.receipts.get(envelope.requestId);
+          if (stored !== undefined) { send(this.bulkPayloads.get(envelope.requestId) === payload ? stored : new api.Result_Error(new api.Failure('conflict', 'request ID bound to different payload'))); return; }
+          if (this.bulkConflictOnce) { this.bulkConflictOnce = false; for (const row of this.jobRows) this.jobFences.set(row.job.id, (this.jobFences.get(row.job.id) ?? 0) + 1); }
+          const plan = this.massRetryPlan();
+          if (!operation.confirm || !/^[0-9a-f]{64}$/.test(operation.selectionHash)) { send(new api.Result_Error(new api.Failure('invalid', 'valid retry hash and explicit confirmation required'))); return; }
+          // A plan that is no longer the selection is refused, and the refusal is the request's stored result.
+          if (operation.targetProfile !== plan.targetProfile || operation.selectionHash !== plan.selectionHash) { const rejection = new api.Result_Error(new api.Failure('conflict', 'mass retry selection changed; preview again')); this.receipts.set(envelope.requestId, rejection); this.bulkPayloads.set(envelope.requestId, payload); send(rejection); return; }
+          // Every selected job is queued; a renewed one loses its recorded failure, a re-queued one keeps it.
+          const ids = new Set(this.massRetrySelection().map(row => row.job.id));
+          const queued = job => ids.has(job.id) ? job.with({ state: api.JobState.Queued, attempts: 0, error: job.error === UNMATCHED_DECISION ? undefined : job.error, failureStage: job.error === UNMATCHED_DECISION ? undefined : job.failureStage, completedWindows: 0, totalWindows: undefined }) : job;
+          this.jobs = this.jobs.map(queued); if (this.activityJobs !== undefined) this.activityJobs = this.activityJobs.map(row => ids.has(row.job.id) ? row.with({ job: queued(row.job), retryable: false, leaseActive: false, leaseExpiresAt: undefined }) : row);
+          this.refreshActivityCounts();
+          if (this.archiveRows !== undefined) this.archiveRows = this.archiveRows.map(row => row.headJob !== undefined && ids.has(row.headJob.id) ? row.with({ headJob: queued(row.headJob) }) : row);
+          this.massRetryExecutions++; const receipt = new api.Result_MassRetried(new api.MassRetryResult(envelope.requestId, plan.targetProfile, plan.counts));
+          this.receipts.set(envelope.requestId, receipt); this.bulkPayloads.set(envelope.requestId, payload); if (!this.bulkDropReply) send(receipt); return;
+        }
         if (operation instanceof api.Operation_LocateMessage) {
           const view = operation.view, messages = this.messagesAt(view.revision), position = messages.findIndex(message => message.id === operation.messageId);
           const reply = () => send(position < 0 ? new api.Result_Error(new api.Failure('not-found', 'Source message not found')) : new api.Result_LocatedMessage(new api.MessageLocation(view, position, messages.length)));
@@ -406,7 +441,7 @@ export class ChronicleFixture {
         if (operation instanceof api.Operation_ListGroups) { send(new api.Result_Groups(new api.GroupsResult(this.groups, this.invitations))); return; }
         if (operation instanceof api.Operation_CollectionStatus) { send(this.collectionDenied ? new api.Result_Error(new api.Failure('forbidden', 'Collection status denied')) : new api.Result_CollectionStatus(new api.CollectorStatusResult(this.collectors))); return; }
         if (operation instanceof api.Operation_IngestStatus) { send(new api.Result_Status(new api.StatusResult(this.jobs, this.jobs.length))); return; }
-        if (operation instanceof api.Operation_Receipt) { const receipt = this.receipts.get(operation.mutationId); send(receipt ? receipt instanceof api.Result_Token || receipt instanceof api.Result_RetryFailed || receipt instanceof api.Result_Error ? receipt : new api.Result_Mutation(receipt) : new api.Result_Error(new api.Failure('not-found', 'Receipt not found'))); return; }
+        if (operation instanceof api.Operation_Receipt) { const receipt = this.receipts.get(operation.mutationId); send(receipt ? receipt instanceof api.Result_Token || receipt instanceof api.Result_RetryFailed || receipt instanceof api.Result_MassRetried || receipt instanceof api.Result_Error ? receipt : new api.Result_Mutation(receipt) : new api.Result_Error(new api.Failure('not-found', 'Receipt not found'))); return; }
         let entityId;
         if (operation instanceof api.Operation_MintToken) {
           entityId = ID.token; const token = new api.TokenInfo(entityId, operation.name, operation.scopes, '2026-10-24T00:00:00Z', false); this.tokens = [token];
