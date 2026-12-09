@@ -3,7 +3,7 @@ package chronicle
 import chronicle.api.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.retrieval.{CandidatePolicy,CandidateSql}
+import ponygirls.retrieval.postgres.{CandidateSql,PostgresCandidatePolicy}
 import scala.concurrent.duration.*
 import ProblemPassages.{Decision,Part,Point}
 import GenerationRows.Kind
@@ -392,7 +392,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     * rows of a generation other than their source's published one.
     *
     * Whether a first index pass meets a visible row depends on `pieces`. Whatever its scan budget, a pass through the
-    * vector index reads the index's first batch whole: `hnsw.ef_search` elements, 1,000 (`CandidatePolicy.efSearch`
+    * vector index reads the index's first batch whole: `hnsw.ef_search` elements, 1,000 (`PostgresCandidatePolicy.efSearch`
     * says how). With 400 extra pieces the fixture has 633 search rows, 419 of them hidden: that batch is the whole
     * index, a first pass returns each of the 214 visible rows, and no second pass runs. A case that is to reach a
     * second pass asks for twice the constant, so that its number follows the constant: 2,019 hidden rows of 2,233
@@ -535,7 +535,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     // Measured 2026-12-07 by rebuilding the index: the scan returned every row with 400 and with 2,000 extra pieces
     // in every build (2,000: 30 builds in the unit and 72 in its review), at every size the review tried up to 3,000
     // and with 4,000 in 30 builds of 30; with 6,000 it did not, in 2 builds of 2 (6,213 of 6,233 rows returned). A
-    // case that asks for more pieces, as the visibility case does when `CandidatePolicy.efSearch` is raised, may
+    // case that asks for more pieces, as the visibility case does when `PostgresCandidatePolicy.efSearch` is raised, may
     // fail here for that reason, before any search of it runs.
     //
     // Of the form `text` the rebuilt index is the space's, over its vector table, and what a scan of it returns are
@@ -570,7 +570,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
   }
 
   test("visibility: no search path finds a staged, retired, superseded or unreadable row, through the index, its wider second pass or the exact one; Archive search's semantic and literal matches neither") { database { f => recording(f) { (r,statements) =>
-    val h=hidden(f,2*CandidatePolicy.efSearch)
+    val h=hidden(f,2*PostgresCandidatePolicy.efSearch)
     def chunks(result: SearchResult): Set[UUID] = result.hits.flatMap(_.chunks.map(_.id)).toSet
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter,10,0),None).hits,Nil)
     assertEquals(f.search.search("a",SearchQuery(hiddenWord,SearchMode.Lexical,emptyFilter.copy(tags=List("t-secret")),10,0),None).hits,Nil)
@@ -589,7 +589,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     // (2026-12-07: the search's index pass, semantic and hybrid, over 12 rebuilt graphs, and every first and control
     // execution of the case over 2 more in the unit's review): the index gave the pass 1,358 rows, the pass tested
     // and rejected each, and it returned no visible row. That is what was measured, not a number the extension
-    // documents; it is more than the first batch of `hnsw.ef_search` elements (1,000, `CandidatePolicy.efSearch`),
+    // documents; it is more than the first batch of `hnsw.ef_search` elements (1,000, `PostgresCandidatePolicy.efSearch`),
     // which the scan reads whole before the budget is asked. The fixture has twice the constant of hidden rows nearer
     // the query than every visible one (2,019 at 1,000), and follows it: the margin is then about 660 hidden rows.
     // Of the form `text` the index gives a pass entries of the space's vector table, and the pass tests each entry's
@@ -612,7 +612,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     /** What the search of a label sends under its budget: the policy's scan budget and the first pass's, the index
       * pass, and then nothing more ("index"), the exact pass ("exact"), or the second pass's scan budget and the
       * index pass again ("wider"). */
-    def executions(pass: String,budget: SemanticLegBudget): List[String] = List(scanBudget(CandidatePolicy.maxScanTuples),scanBudget(budget.firstScanTuples),"index pass")++
+    def executions(pass: String,budget: SemanticLegBudget): List[String] = List(scanBudget(PostgresCandidatePolicy.maxScanTuples),scanBudget(budget.firstScanTuples),"index pass")++
       (pass match { case "index" => Nil; case "exact" => List("exact pass"); case "wider" => List(scanBudget(budget.secondScanTuples),"index pass") })
     /** `read`'s answer, and of what it sent, in order, every scan budget and every page statement as `page` names
       * it, each with its text. A refusal fails the case under `label`. */
@@ -646,7 +646,7 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     // under the control's, with which the search without a scope is refused.
     for(mode <- List(SearchMode.Semantic,SearchMode.Hybrid)) {
       val (result,sent)=searched(s"scope $mode",control,mode,SessionScope(List(h.s1,h.s2,h.secret),Nil))
-      assertEquals(sent,List(scanBudget(CandidatePolicy.maxScanTuples),scanBudget(control.firstScanTuples),"exact pass"),s"scope $mode")
+      assertEquals(sent,List(scanBudget(PostgresCandidatePolicy.maxScanTuples),scanBudget(control.firstScanTuples),"exact pass"),s"scope $mode")
       assertEquals(chunks(result).intersect(h.invisible),Set.empty[UUID],s"scope $mode")
       assertEquals(result.hits.map(_.session.id).toSet,Set(h.s1,h.s2),s"scope $mode")
     }

@@ -7,10 +7,11 @@ import java.time.Instant
 /** Scope before every candidate window, count and `pending`, stated against the port and run on every implementation. */
 abstract class AuthorizedCandidateTest extends BackendSuite {
   import ControlledFixtures.*
+  protected def chunksPerCandidate: Int
   protected val Window = 25
   // More than an approximate scan's chunk window (and so more than the lexical leg's window).
-  private val ForbiddenSources = Window*CandidatePolicy.annChunksPerCandidate+5
-  private val FilteredSources = Window*CandidatePolicy.annChunksPerCandidate+5
+  private val ForbiddenSources = Window*chunksPerCandidate+5
+  private val FilteredSources = Window*chunksPerCandidate+5
   private val NearAuthorizedSources = Window
   // Authorized, lexically strongest of the authorized, but vector-farther than the semantic window.
   private val LexicalOnlyAuthorizedSources = 5

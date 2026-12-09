@@ -401,11 +401,11 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
     }
   }
 
-  else test("the pending receipt fences an earlier start's metadata and search writes without sampling connected clients") {
+  else test("a pending receipt fences an already-started writer and leaves the artifact readable") {
     run { (deployment,config,token) =>
       val authority = provider(originalVolume,originalPod)
       val search = new java.util.concurrent.atomic.AtomicReference(Option.empty[SearchStore])
-      def fenced(work: IO[Unit]): IO[Unit] = work.attempt.map { result =>
+      def fenced[A](work: IO[A]): IO[Unit] = work.attempt.map { result =>
         assertEquals(result.left.toOption.map(_.getMessage),Some("root-binding-changed"))
       }
       for
@@ -415,12 +415,15 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
           for
             before <- deployment.store.contents
             _ <- deployment.store.migration(config).use(_.exclusive(_.begin(plan)))
+            _ <- fenced(running.metadata.transaction(_.delete(id)))
             _ <- fenced(running.metadata.transaction(_.putExternalPassword(id,Some(ExternalPasswordSecret("fenced")))))
             index <- IO(search.get.getOrElse(fail("the start did not install its search port")))
             _ <- fenced(index.transaction(_.keepSnapshot(id,"fence-probe","{}")))
+            artifact <- running.metadata.read(_.artifact(id))
             after <- deployment.store.contents
             state <- deployment.store.observe
           yield
+            assertEquals(artifact.map(_.state),Some(UploadState.Ready))
             assertEquals(after,before)
             assertEquals(state.migration,Some(StoredRootMigration(plan,StoredRootMigration.Pending)))
         }

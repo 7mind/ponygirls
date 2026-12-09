@@ -17,7 +17,7 @@ private[chronicle] final class PieceArchive(form: SpaceForm) {
     * to `main`, `narrow` and `rare`, and to `twin` of owner `b`, who shares a group with `a`: 96 of the archive's
     * 106 published sessions, 28,800 of its 31,800 pieces. Why these sizes:
     *
-    *  - `hidden`, owner `c`, 3,000 pieces: three batches of the vector scan (`CandidatePolicy.efSearch`) of rows of
+    *  - `hidden`, owner `c`, 3,000 pieces: three batches of the vector scan (`PostgresCandidatePolicy.efSearch`) of rows of
     *    sessions that are not admitted stand nearest the query, so that a walk of the vector index rejects before
     *    it keeps, and every one of them holds every word a case asks for.
     *  - `narrow`, 900 pieces in 3 sessions: fewer than a window, and one thirty-second of the reader's rows, so that

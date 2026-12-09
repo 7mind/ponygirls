@@ -587,7 +587,7 @@ What the figures show:
   vector so that the server's parameter is a `vector`: the server still takes the generic plan, and it no longer
   costs more ("Measured again after two corrections" below).
 - **Above the exact scan's bound the index answers approximately, and what it then returns depends on the vectors.**
-  A query whose scope holds more than 20 000 published chunks (`CandidatePolicy.exactScanChunks`) is answered by a
+  A query whose scope holds more than 20 000 published chunks (`PostgresCandidatePolicy.exactScanChunks`) is answered by a
   scan of the index's HNSW graph, which is asked for 4 000 rows. Established on 2026-12-05 (nothing of the index was
   changed; `shared/retrieval-postgres/README.md`, "Worker and queries", names the mechanism):
   - *The 45 hits of the first measurement, a short page where 20 000 records were published, were a property of its
@@ -795,6 +795,30 @@ embeddings; concurrent requests; a store above 20 000 records.
 
 Raw output with the load beside each figure, and the harnesses (not part of the suites):
 `.local/search-followups-20261205/evidence/S7/` of the main checkout (`tables.md`), outside git.
+
+## Storage on MongoDB
+
+`haystack.storage.mongodb.MongoStorage` composes the item repository, shared accounts, retrieval and
+manifest ledger in a dedicated database on a MongoDB replica set. It stores current items and immutable
+revisions (with canonical JSON text), recorded write outcomes, retained identity names, and the activity
+project binding. Item, revision, replay outcome and retrieval projection commit in one transaction.
+Reads use a snapshot; concurrent processes are fenced at the store head so a lost writer cannot apply its
+revision or record its outcome out of order. Accounts and indexing jobs share this same store capacity.
+
+Search, find, completion and observed values read and decode every current item in one snapshot, then
+use the query kernel in the server process. Their transfer and memory costs grow with the size of the
+current corpus. Find also reads the retrieval index in that snapshot. Startup projects one item per unit;
+this bounds combined projection work without changing the item or its history. The runtime defaults are
+25,000 documents and 100,000 index entries per writing unit, with the server's 16 MiB BSON document limit
+and the configured time limits. A projection or import piece beyond a bound leaves no partial writes.
+
+The import port takes the PostgreSQL store's revisions, recorded writes and accounts, with the progress
+marker committed together with each piece. Only a database without service data or a service binding is an import
+target. Shared layout markers are not data. An unfinished or retired target refuses startup. There is no MongoDB transfer source or models readings store.
+
+Run `nix develop .#chronicle --command bash haystack/scripts/test-mongodb.sh` for the MongoDB contract
+legs, including imports from memory and PostgreSQL. The runner owns both the MongoDB replica set and
+the PostgreSQL cluster and requires a nonempty JUnit run with no failures or skips.
 
 ## Storage on ClickHouse
 
