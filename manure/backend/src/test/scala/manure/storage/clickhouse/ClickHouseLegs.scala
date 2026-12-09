@@ -42,4 +42,4 @@ final class SearchClickHouseSuite extends SearchContract(ClickHouseLeg)
 final class ValuesClickHouseSuite extends ValuesContract(ClickHouseLeg)
 final class ValuesHttpClickHouseSuite extends ValuesHttpContract(ClickHouseLeg)
 
-final class UploadRestartClickHouseSuite extends UploadRestartContract(ClickHouseLeg)
+final class UploadRestartClickHouseSuite extends UploadRestartContract(ClickHouseLeg,false)

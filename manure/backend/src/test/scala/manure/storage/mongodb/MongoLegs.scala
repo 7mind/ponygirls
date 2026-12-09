@@ -57,12 +57,12 @@ object MongoLeg extends StoreLeg:
   yield BackendFixture(config,config.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(other).get,now,faults,
     stores.metadata,artifacts,payloads,token,None,None,stores.search,backend)
 
-  def deployment: Resource[IO,Deployment] = deployment(ServerSuite.Limits)
+  def deployment: Resource[IO,Deployment] = deployment(ServerSuite.Limits,MongoStorage.FinishDocumentReserve)
 
-  private[mongodb] def deployment(limits: MongoLimits): Resource[IO,Deployment] = for
+  private[mongodb] def deployment(limits: MongoLimits,finishDocumentReserve: Int): Resource[IO,Deployment] = for
     (config,token,other,db) <- base
     own <- MongoStore.resource(db.endpoint,limits,"manure-test")
-  yield Deployment(config,token,other,new MongoDeployment(db,own))
+  yield Deployment(config,token,other,new MongoDeployment(db,own,finishDocumentReserve))
 
   private final class MongoBackend(store: MongoStore,lease: RootLease) extends StoreBackend:
     private val opened = new java.util.concurrent.ConcurrentHashMap[Config,Stores]()
@@ -81,7 +81,7 @@ object MongoLeg extends StoreLeg:
     def bootstrap(config: Config): IO[Unit] = IO.blocking(stores(config)).void
     def binding(config: Config): RootBindingStore = new MongoStorage(store,lease,config,clock).binding
 
-  private[mongodb] final class MongoDeployment(db: TestDatabase,own: MongoStore) extends DeploymentStore:
+  private[mongodb] final class MongoDeployment(db: TestDatabase,own: MongoStore,finishDocumentReserve: Int) extends DeploymentStore:
     private val ledger = new MongoManifestLedger(MongoStorage.Namespace)
     private def open(db: TestDatabase): Resource[IO,MongoStore] = MongoStore.resource(db.endpoint,own.limits,"manure-test")
     private def service(config: Config,recover: Boolean,authority: Option[RootAuthorityProvider],around: StartStores => StartStores,
@@ -94,7 +94,7 @@ object MongoLeg extends StoreLeg:
         case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_)).adaptError(staged("embedding"))
       embedding = new SearchEmbedding(models,config.embedding)
       gate <- Resource.eval(process.gate)
-      storage = new MongoStorage(store,files.lease,config,clock)
+      storage = new MongoStorage(store,files.lease,config,clock,finishDocumentReserve)
       ports = around(StartStores(storage.metadata,storage.search,storage.binding))
       auth = new Auth(config.users,config.accounts)
       artifacts = new Artifacts(ports.metadata,new FilesystemPayloads(files.payload,config.limits),config.limits,SystemDomainClock,auth,files.lease,gate,NoFaults,laterParts)
@@ -112,7 +112,7 @@ object MongoLeg extends StoreLeg:
       service(config,true,None,around,lines,SearchEmbedding.Watch.production)
     def migrate(config: Config,authority: Option[RootAuthorityProvider]): IO[Unit] =
       service(config,false,authority,identity,stderr,SearchEmbedding.Watch.production).use(_ => IO.unit)
-    def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] = open(db).map(store => new MongoStorage(store,files.lease,config,clock).binding)
+    def binding(config: Config,files: RootDirectories): Resource[IO,RootBindingStore] = open(db).map(store => new MongoStorage(store,files.lease,config,clock,finishDocumentReserve).binding)
     def migration(config: Config): Resource[IO,RootMigrationStore] = open(db).map(store => new MongoRootMigration(store,db.endpoint))
     def observe: IO[RootOwnershipState] = IO.blocking(own.read(view => RootDocuments.observe(view,view.in(Collections.Root).get(Collections.Receipt))))
     def pristine: IO[Boolean] = IO.blocking(!own.direct.prepared)
@@ -174,5 +174,50 @@ final class RootBindingMongoSuite extends RootBindingContract(MongoLeg)
 final class RootBindingPolicyMongoSuite extends RootBindingPolicyContract(MongoLeg)
 final class RootMigrationMongoSuite extends RootMigrationContract(MongoLeg)
 
-final class UploadRestartMongoSuite extends UploadRestartContract(MongoLeg):
-  override protected def deployment: Resource[IO,Deployment] = MongoLeg.deployment(ServerSuite.Limits.copy(unitDocuments=16))
+final class UploadRestartMongoSuite extends UploadRestartContract(MongoLeg,true):
+  private val DocumentLimit = 16
+  private val FinishReserve = 8
+  override protected def deployment: Resource[IO,Deployment] =
+    MongoLeg.deployment(ServerSuite.Limits.copy(unitDocuments=DocumentLimit),FinishReserve)
+
+  test("an already oversized upload is left unchanged by finish and startup recovery and can be deleted") {
+    deployment.use { d =>
+      val whole = new Array[Byte](ChunkCount * ChunkBytes)
+      val identity = new Auth(d.config.users).authenticate(d.ownerToken).get
+      val path = "payload"
+      val config = d.config.copy(limits=d.config.limits.copy(chunkBytes=4*ChunkBytes,
+        maxArtifactBytes=whole.length,maxFileBytes=whole.length,maxFilesPerArtifact=1))
+      val upload = InitUpload("legacy",ArtifactKind.File,Visibility.Internal,Vector(ManifestEntry(path,false,whole.length,SecretCodec.sha256(whole))),None,Vector.empty,None,None)
+      def verifyRefusal(server: Started,a: Artifact): IO[Unit] = for
+        refused <- server.artifacts.finish(identity,a.id).attempt
+        _ <- IO(assertEquals(refused.left.toOption,Some(DomainError(Artifacts.RestartUploadRequired))))
+        held <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path).size))
+        _ <- IO(assertEquals(held,(Some(a),ChunkCount)))
+      yield ()
+      for
+        publishing <- d.start(config).use { server => for
+          a <- server.artifacts.init(identity,upload).map(_.artifact)
+          _ <- IO.blocking(Files.write(config.dataDir.resolve(s"staging/${a.id}/$path"),whole))
+          sha = SecretCodec.sha256(whole.take(ChunkBytes))
+          _ <- (0 until ChunkCount).toList.traverse_(i => server.metadata.transaction(
+            _.putReceipt(Receipt(a.id,path,i.toLong*ChunkBytes,ChunkBytes,sha))))
+          _ <- verifyRefusal(server,a)
+          publishing = a.copy(state=UploadState.Publishing)
+          _ <- server.metadata.transaction(_.put(publishing))
+        yield publishing }
+        _ <- d.start(config).use { server => for
+          _ <- verifyRefusal(server,publishing)
+          _ <- IO.blocking {
+            assert(Files.exists(config.dataDir.resolve(s"staging/${publishing.id}/$path")))
+            assert(!Files.exists(config.dataDir.resolve(s"live/${publishing.id}")))
+          }
+          _ <- server.artifacts.delete(identity,publishing.id)
+          held <- server.metadata.read(tx => (tx.artifact(publishing.id),tx.receipts(publishing.id,path)))
+          _ <- IO {
+            assertEquals(held,(None,Vector.empty[Receipt]))
+            assert(!Files.exists(config.dataDir.resolve(s"staging/${publishing.id}")))
+          }
+        yield () }
+      yield ()
+    }.unsafeRunSync()
+  }

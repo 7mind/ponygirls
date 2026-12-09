@@ -1,15 +1,15 @@
 package manure
 
-import cats.effect.IO
+import cats.effect.{IO,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
 import ponygirls.storage.StorageFailure
 
-abstract class UploadRestartContract(leg: StoreLeg) extends munit.FunSuite:
+abstract class UploadRestartContract(leg: StoreLeg,refusesResume: Boolean) extends munit.FunSuite:
   protected val ChunkBytes = 262144
   protected val ChunkCount = 24
-  protected def deployment: cats.effect.Resource[IO,Deployment] = leg.deployment
+  protected def deployment: Resource[IO,Deployment] = leg.deployment
 
   test("changing the chunk size on restart does not admit an unfinishable upload") {
     deployment.use { d =>
@@ -27,10 +27,12 @@ abstract class UploadRestartContract(leg: StoreLeg) extends munit.FunSuite:
         _ <- d.start(resumed).use { server =>
           val service = server.artifacts
           service.putChunk(identity,a.id,path,0L,chunk,sha).attempt.flatMap {
-            case Left(DomainError("restart-upload-required",_)) if leg.name == "mongodb" =>
+            case Left(DomainError(Artifacts.RestartUploadRequired,_)) if refusesResume =>
               for
+                status <- service.status(identity,a.id).attempt
                 unchanged <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path)))
                 _ <- IO {
+                  assertEquals(status.left.toOption,Some(DomainError(Artifacts.RestartUploadRequired)))
                   assertEquals(unchanged,(Some(a),Vector.empty[Receipt]))
                   assert(!Files.exists(resumed.dataDir.resolve(s"staging/${a.id}/$path")))
                 }
@@ -39,7 +41,7 @@ abstract class UploadRestartContract(leg: StoreLeg) extends munit.FunSuite:
               (1 until ChunkCount).toList.traverse_(i => service.putChunk(identity,a.id,path,i.toLong*ChunkBytes,chunk,sha)) *>
                 service.finish(identity,a.id).attempt.flatMap {
                   case Right(ready) => IO {
-                    assertNotEquals(leg.name,"mongodb")
+                    assert(!refusesResume,"store admitted an upload beyond its receipt capacity")
                     assertEquals(ready.state,UploadState.Ready)
                   }
                   case Left(error) => IO(fail(s"resume accepted chunks but could not finish: ${StorageFailure.classOf(error)}",error))
@@ -51,5 +53,5 @@ abstract class UploadRestartContract(leg: StoreLeg) extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-final class UploadRestartMemorySuite extends UploadRestartContract(MemoryLeg)
-final class UploadRestartPostgresSuite extends UploadRestartContract(PostgresLeg)
+final class UploadRestartMemorySuite extends UploadRestartContract(MemoryLeg,false)
+final class UploadRestartPostgresSuite extends UploadRestartContract(PostgresLeg,false)

@@ -7,9 +7,11 @@ import org.bson.conversions.Bson
 import ponygirls.mongodb.{Query,ReadUnit,Stored}
 import scala.util.control.NonFatal
 
-private[mongodb] final class MongoMetadata(units: MongoUnits,search: WritingUnit => SearchTxn,projection: SearchProjection) extends Metadata:
+private[mongodb] final class MongoMetadata(units: MongoUnits,search: WritingUnit => SearchTxn,projection: SearchProjection,
+    capacity: Long) extends Metadata:
+  override val uploadReceiptCapacity: Option[Long] = Some(capacity)
   def transaction[A](body: MetadataTxn => A): IO[A] = units.transaction { unit =>
-    val tx = new MongoMetadataTxn(unit,search(unit),projection)
+    val tx = new MongoMetadataTxn(unit,search(unit),projection,capacity)
     val result = body(tx)
     tx.verify()
     result
@@ -58,6 +60,8 @@ private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extend
     view.in(Artifacts.collection).count(filter,None)
   def receipts(id: String,path: String): Vector[Receipt] =
     all(Receipts,Query(Filters.and(forArtifact(id),Filters.eq(Path,exact(path)))).sorted(Sorts.ascending(Offset)))(receipt)
+  override def receiptCount(a: Artifact): Long = countReceipts(a.id)
+  protected def countReceipts(id: String): Long = view.in(Receipts.collection).count(forArtifact(id),None)
   def oneTime(hash: String): Option[OneTimeGrant] = find(OneTime,hash)(MetadataDocuments.oneTime)
   def content(hash: String): Option[ContentGrant] = find(Content,hash)(MetadataDocuments.content)
   def editing(id: String): Option[Editing] = find(EditingRows,id)(MetadataDocuments.editing)
@@ -67,7 +71,7 @@ private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extend
     val filter = before.fold(forArtifact(id))(revision => Filters.and(forArtifact(id),Filters.lt(Revision,revision)))
     all(Edits,Query(filter).sorted(Sorts.descending(Revision)).limited(limit))(edit)
 
-private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,projection: SearchProjection)
+private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,projection: SearchProjection,capacity: Long)
     extends MongoMetadataReads(unit.view,unit.accounts),MetadataTxn:
   import MetadataDocuments.*
   override val accounts: AuthTxn = unit.accounts
@@ -98,6 +102,8 @@ private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,proj
       else
         projection.remove(searchTxn,id)
         if Snapshots.removePart(writer,Query(forArtifact(id)),Part) then true
+        else if countReceipts(id) > capacity &&
+          Receipts.removePart(writer,Query(forArtifact(id)),math.min(Part.toLong,math.max(1L,capacity)).toInt) then true
         else
           clearReceipts(id)
           Passwords.delete(writer,exact(id))

@@ -25,7 +25,9 @@ summary, not a second contract. Where they disagree, `CONTRACT.md` wins.
 - Upload a **file** or a **directory** (regular files plus **empty
   directories**, preserved in the manifest and recreated on fetch;
   symlinks rejected). **Chunked** (server-dictated, default 1 MiB),
-  resumable, atomically published: readers never see partial artifacts.
+  resumable, atomically published: readers never see partial artifacts. On MongoDB and ClickHouse, a restart with a
+  different chunk size can make a saved upload exceed the store's receipt limit. If the server reports
+  `restart-upload-required`, delete that artifact and start the upload again with the current settings.
 - Dirs with `index.html` (preferred) or `index.htm` serve as static
   sites unchanged; without an index, browse immediate files/subdirectories
   (including empty directories), with a local Markdown preview of `README.md`.
