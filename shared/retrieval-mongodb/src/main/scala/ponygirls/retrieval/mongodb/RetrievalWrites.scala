@@ -261,11 +261,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   /** The claim's read finds the first source by id whose job is due ([[due]]); then the head's chunks are read, and
     * the claim is the job with a greater fence and a lease from the unit's instant, written with its source's
     * document. A claim that finds nothing due writes nothing. */
-  def claim(leaseSeconds: Int, now: Instant): Option[WorkClaim] = {
-    checkRule()
-    claimDue(leaseSeconds, now)
-  }
-  private def claimDue(leaseSeconds: Int, now: Instant): Option[WorkClaim] = due(leaseSeconds, now).map { found =>
+  def claim(leaseSeconds: Int, now: Instant): Option[WorkClaim] = due(leaseSeconds, now).map { found =>
     val chunks = chunksOf(found.source.head.getOrElse(throw MongoFailure.stored(Sources, "head")))
     val running = found.job.copy(state = JobState.Running, attempts = found.job.attempts + 1, fence = found.job.fence + 1, preference = Some(found.policy), retry = None,
       lease = Some(at + leaseSeconds * RetrievalViews.MicrosPerSecond))

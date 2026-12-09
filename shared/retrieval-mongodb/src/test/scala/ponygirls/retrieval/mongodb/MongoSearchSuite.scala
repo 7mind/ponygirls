@@ -3,6 +3,7 @@ package ponygirls.retrieval.mongodb
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.Base64
+import ponygirls.auth.{IndexingChoice, IndexingPolicy}
 import ponygirls.mongodb.{ServerSuite, TestDatabase}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{Claiming, ControlledFixtures, IndexUnderTest}
@@ -119,6 +120,57 @@ final class MongoSearchSuite extends ServerSuite {
     val byteCapped = bounded(SearchLimits.production.copy(bytes = 2048L))
     assertEquals(byteCapped.search(lexical("red")).total, 1L)
     refused(byteCapped.search(lexical("alpha")))
+  }
+
+  database.test("a listing of many chunks of a long-id source budgets compact references and refuses oversized hit payloads") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "long-id"
+    val normal = backend.adapter(namespace, None, CandidatePolicy.candidatesPerLeg, None)
+    val index = new IndexUnderTest(normal.units(backend.store))
+    val byteLimit = 256 * 1024
+    val capped = new IndexUnderTest(new MongoRetrieval(namespace, None, CandidatePolicy.candidatesPerLeg, None,
+      RetrievalLimits.production, SearchLimits.production.copy(bytes = byteLimit.toLong)).units(backend.store))
+    val id = "x" * RetrievalChecks.MaxSourceIdBytes
+    val chunks = List.tabulate(1000)(n => InputChunk(s"c$n", "alpha", provenance))
+    val projection = source(id, "", Set("reader")).copy(chunks = chunks)
+    val listing = query(RetrievalMode.Lexical).copy(text = "", limit = 1)
+    index.put(projection)
+    assertEquals(capped.search(listing).hits.map(hit => hit.id -> hit.chunk), List(id -> chunks.head))
+    index.put(projection.copy(version = "v" * byteLimit))
+    assertEquals(intercept[RetrievalError](capped.search(listing)).code, "unavailable")
+    index.put(projection.copy(version = "large-body", chunks = InputChunk("c0", "alpha " + "!" * byteLimit, provenance) :: chunks.tail))
+    assertEquals(capped.search(listing.copy(text = "missing")).hits, Nil)
+    assertEquals(intercept[RetrievalError](capped.search(listing)).code, "unavailable")
+  }
+
+  database.test("delivery reads just the requested ordinal on each page, not another page's requested ordinal") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "hit-pages"
+    val window = CandidatePolicy.candidatesPerLeg
+    backend.adapter(namespace, None, window, None)
+    val capped = new IndexUnderTest(new MongoRetrieval(namespace, None, window, None, RetrievalLimits.production,
+      SearchLimits.production.copy(bytes = 4096L)).units(backend.store))
+    val hit = InputChunk("hit", "needle", provenance)
+    val other = InputChunk("other", "!" * 8192, provenance)
+    val a = source("a", "", Set("reader")).copy(chunks = List(hit, other))
+    val b = source("b", "", Set("reader")).copy(chunks = List(other, hit))
+    capped.put(a); capped.put(b)
+    val found = capped.search(query(RetrievalMode.Lexical).copy(text = "needle"))
+    assertEquals((found.total, found.hits.map(result => result.id -> result.chunk)), (2L, List("a" -> hit, "b" -> hit)))
+  }
+
+  database.test("search charges preferences agreeing with the default even when no source is in scope") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val policy = IndexingPolicy(defaultEnabled = true, allowOptIn = true, allowOptOut = true)
+    val namespace = "preference-budget"
+    backend.adapter(namespace, Some(ControlledFixtures.profile), CandidatePolicy.candidatesPerLeg, Some(policy))
+    val capped = new IndexUnderTest(new MongoRetrieval(namespace, Some(ControlledFixtures.profile), CandidatePolicy.candidatesPerLeg,
+      Some(TestPreferences.documents(policy)), RetrievalLimits.production, SearchLimits.production.copy(bytes = 512L)).units(backend.store))
+    List(RetrievalMode.Lexical, RetrievalMode.Hybrid, RetrievalMode.Semantic).foreach(mode => assertEquals(capped.search(query(mode)).total, 0L))
+    (0 until 8).foreach(n => backend.choose(policy, s"owner-$n", IndexingChoice.Enable))
+    List(RetrievalMode.Lexical, RetrievalMode.Hybrid, RetrievalMode.Semantic).foreach { mode =>
+      assertEquals(intercept[RetrievalError](capped.search(query(mode))).code, "unavailable")
+    }
   }
 
   database.test("a text of as many words as the port's longest text holds is asked whole: by words and in a hybrid query, every word decides, as the in-memory index answers it") { db =>

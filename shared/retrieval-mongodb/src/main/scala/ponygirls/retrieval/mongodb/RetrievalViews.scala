@@ -105,13 +105,20 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     * preference document, by the range of their keys, each read as a call about one source reads it
     * ([[Preference.of]]). So a document that is not what [[PreferenceDocuments]] states fails the statement
     * `stored-row`, whoever's it is: none is passed over, and none decides by a value it does not hold. */
-  protected def allowance(): Allowance = index.preferences match {
+  protected def allowance(): Allowance = allowance(None)
+  private def allowance(budget: Option[SearchBudget]): Allowance = index.preferences match {
     case None => Allowance.Everyone
     case Some(documents) =>
       val range = Doc("_id" -> Doc("$gte" -> Doc.text(documents.prefix), "$lt" -> Doc.text(documents.prefix + RetrievalViews.AfterKeys)))
-      val marked = unit.in(documents.collection).all(Query(range).projected(RetrievalViews.PreferenceFields)).map(Stored(documents.collection, _))
-        .collect { case found if Preference.of(found).allows(documents.defaultEnabled) != documents.defaultEnabled => found.id }
-      if (documents.defaultEnabled) Allowance.Unless(marked) else Allowance.Only(marked)
+      val rows = unit.in(documents.collection)
+      val fields = RetrievalViews.PreferenceFields
+      budget.foreach(_.admit(rows, Seq(Doc("$match" -> range), Doc("$project" -> fields)), None))
+      val marked = Vector.newBuilder[String]
+      rows.foreach(Query(range).projected(fields)) { raw =>
+        val found = Stored(documents.collection, raw)
+        if (Preference.of(found).allows(documents.defaultEnabled) != documents.defaultEnabled) marked += found.id
+      }
+      if (documents.defaultEnabled) Allowance.Unless(marked.result()) else Allowance.Only(marked.result())
   }
   /** The keys of the owners' preference documents, as a source's document keeps them: sorted, each once. */
   protected def ownerKeys(owners: Set[String]): Vector[String] = index.preferences.fold(Vector.empty[String]) { documents =>
@@ -174,6 +181,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     * running lease are as many as workers hold. */
   private[mongodb] def due(leaseSeconds: Int, now: Instant): Option[Due] = {
     lease(leaseSeconds)
+    checkRule()
     index.profile.flatMap { configured =>
       // Back-off is kept to the microsecond and `now` read to the nearest one; the source's expiry is compared exactly.
       val retry = micros(now, if (now.getNano % RetrievalViews.NanosPerMicro >= RetrievalViews.NanosPerMicro / 2) 1L else 0L)
@@ -299,7 +307,8 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   }
 
   private final case class Ref(source: String, n: Int) {
-    def key: (String, Int) = (source.substring(index.ns.length + 1), n)
+    // The common namespace prefix preserves the encoded source order and avoids copying long ids per chunk.
+    def key: (String, Int) = (source, n)
   }
 
   /** A batch's references are resolved in the same snapshot as its candidate selection. Do not fetch a body's
@@ -309,11 +318,9 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
       if (ref.n < 0 || ref.n >= head.count) throw MongoFailure.stored(Chunks, "n")
       (ref, head.pagesOf(ref.n))
     }
-    val pages = wanted.flatMap(_._2).distinct.grouped(RetrievalViews.SearchPagesPerRead)
-    val ordinals = asked.map(_._1.n).distinct
-    val found = pages.flatMap { run =>
-      unit.in(Chunks).aggregate(queries.piecesOf(run, ordinals, analysis), None).map { raw =>
-        budget.charge(raw)
+    val pages = wanted.flatMap((ref, keys) => keys.map(_ -> ref.n)).groupMap(_._1)(_._2).toVector
+    val found = pages.grouped(RetrievalViews.SearchPagesPerRead).flatMap { run =>
+      budget.fetch(unit.in(Chunks), queries.piecesOf(run, analysis), None).map { raw =>
         val stored = Stored(Chunks, raw)
         stored.id -> Fields.documents(stored, "pieces").groupBy(_.int("n"))
       }
@@ -370,21 +377,21 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     case _ => Vector.empty
   }
   private def references(filter: BsonDocument, path: String, clauses: Vector[Vector[BsonBinary]], budget: SearchBudget): Vector[Ref] = {
-    val rows = sources.aggregate(queries.wordCandidates(filter, path, clauses, budget.probe), None)
-    budget.check(rows.size)
-    rows.map { raw =>
-      budget.charge(raw)
+    val rows = queries.wordCandidates(filter, path, clauses, budget.probe)
+    budget.fetch(sources, rows, Some(Doc("$size" -> Doc.text("$ordinals")))).flatMap { raw =>
       val stored = Stored(Sources, raw)
-      Ref(stored.id, stored.int("n"))
+      val id = stored.id
+      Fields.ints(stored, "ordinals").map(Ref(id, _))
     }.sortBy(_.key)
   }
   private def metadata(refs: Vector[Ref], path: String, budget: SearchBudget): Map[String, Stored] = {
-    val projection = if (path == "pub.chunks") Doc("pub" -> Doc.int(1))
+    val projection = if (path == "pub.chunks") Doc("pub.chunks" -> Doc.int(1), "pub.id" -> Doc.int(1), "pub.job" -> Doc.int(1),
+      "pub.version" -> Doc.int(1), "pub.space" -> Doc.int(1))
       else if (path == "head") Doc("head" -> Doc.int(1), "version" -> Doc.int(1))
       else Doc("indexed" -> Doc.int(1), "head.id" -> Doc.int(1), "version" -> Doc.int(1))
     runs(refs.map(_.source).distinct).flatMap { keys =>
-      sources.all(Query(queries.keyed(keys)).projected(projection)).map { raw =>
-        budget.charge(raw)
+      val rows = Seq(Doc("$match" -> queries.keyed(keys)), Doc("$project" -> projection))
+      budget.fetch(sources, rows, None).map { raw =>
         val stored = Stored(Sources, raw)
         stored.id -> stored
       }
@@ -421,7 +428,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
 
   private def lexical(scope: Scope, plan: LexPlan, query: RetrievalQuery, budget: SearchBudget): RetrievalPage = {
     val head = if (controls) "head" else "indexed"
-    val filter = queries.all(queries.scope(scope) ++ queries.allowed("owners", allowance()) :+ Doc(s"$head.count" -> Doc("$gt" -> Doc.int(0))))
+    val filter = queries.all(queries.scope(scope) ++ queries.allowed("owners", allowance(Some(budget))) :+ Doc(s"$head.count" -> Doc("$gt" -> Doc.int(0))))
     val found = plan.predicate match {
       case Predicate.NoChunks => Vector.empty
       case _ =>
@@ -439,8 +446,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
       val found = metadata(batch, "pub.chunks", budget)
       val pages = batch.map(ref => ref -> Keys.vectorPage(found(ref.source).nested("pub").text("job"), Keys.firstOf(ref.n)))
       val ordinals = batch.map(_.n).distinct
-      val distances = unit.in(Vectors).aggregate(queries.distances(pages.map(_._2).distinct, ordinals, wanted), None).map { raw =>
-        budget.charge(raw)
+      val distances = budget.fetch(unit.in(Vectors), queries.distances(pages.map(_._2).distinct, ordinals, wanted), None).map { raw =>
         val stored = Stored(Vectors, raw)
         (stored.id, stored.int("n")) -> Fields.number(stored, "d").doubleValue
       }.toMap
@@ -448,16 +454,15 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     }.toMap
 
   private def ranked(scope: Scope, configured: RetrievalProfile, wanted: Array[Float], plan: Option[LexPlan], query: RetrievalQuery, budget: SearchBudget): RetrievalPage = {
-    val allowance = this.allowance()
+    val allowance = this.allowance(Some(budget))
     val pending = sources.count(queries.pending(scope, configured.id, allowance), None)
     val served = queries.all(queries.scope(scope) ++ queries.served(configured.id, allowance))
-    val nearest = sources.aggregate(queries.nearest(served, wanted, index.candidatesPerLeg.min(budget.probe)), None).map { raw =>
-      budget.charge(raw)
+    val nearestRows = queries.nearest(served, wanted, index.candidatesPerLeg.min(budget.probe))
+    val nearest = budget.fetch(sources, nearestRows, Some(Doc.int(1))).map { raw =>
       val stored = Stored(Sources, raw)
       val best = stored.nested("best")
       Ref(stored.id, best.int("n")) -> Fields.number(best, "d").doubleValue
     }.toMap
-    budget.check(nearest.size)
     val (matching, credits) = plan.fold((Vector.empty[Ref], Map.empty[Ref, Long])) { compiled =>
       val clauses = requiredKeys(compiled, positiveOnly = true)
       val words = if (clauses.isEmpty) Vector.empty else references(served, "pub.chunks", clauses, budget)

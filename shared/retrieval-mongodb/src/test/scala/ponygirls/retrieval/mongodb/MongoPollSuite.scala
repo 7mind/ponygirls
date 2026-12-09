@@ -71,6 +71,30 @@ final class MongoPollSuite extends ServerSuite {
     assertEquals(events.asScala.toList, Nil)
   }
 
+  database.test("an already-open poll refuses a changed or missing rule even when the last job is published") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "poll-rule"
+    val store = backend.adapter(namespace, Some(profile), Window, None).units(backend.store)
+    run(store.unit { unit =>
+      unit.put(one("finished").copy(chunks = Nil))
+      unit.publish(unit.claim(30, t0).get)
+    })
+    assertEquals(run(store.claim(30, t0)), None)
+    val digest = lexical.LexicalRule.id.specSha256
+    val wrong = RetrievalChecks.hash("poll-rule fixture")
+    assert(backend.replaceRuleDigest(namespace, digest, wrong))
+    def refused(): Unit = {
+      assertEquals(run(store.claim(30, t0).attempt).left.map(ControlledFixtures.refusal), Left("config"))
+      assertEquals(run(store.unit(_.claim(30, t0)).attempt).left.map(ControlledFixtures.refusal), Left("config"))
+    }
+    refused()
+    backend.store.write { unit =>
+      unit.admit(1L, 1L)
+      assert(unit.in(MongoRetrieval.Layouts).delete("rule/" + Keys.base64(namespace)))
+    }
+    refused()
+  }
+
   database.test("a job that the look found due and another unit took before the unit that writes began is not claimed twice: the claim is decided again at that unit's state and answers the next due job, or none when the other unit took, finished or purged every job; no fence and no attempt is counted for the job it did not get") { db =>
     val backend = new MongoBackend(db, db.store())
     val adapter = backend.adapter("between", Some(profile), Window, None)

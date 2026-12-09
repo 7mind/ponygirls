@@ -289,8 +289,10 @@ vector leg. Ties at leg cuts, in the union ranks and on delivery use the port's 
 `RetrievalQuery.under` is ignored; the audience index serves scope.
 
 A search admits up to **32,768 chunk candidates** and charges **64 MiB of returned BSON** for candidate references,
-source metadata, analyses, distances and selected bodies. Work is fetched in batches; a batch that takes the
-charge over the bound is refused. The candidate probe checks one past the bound, and neither bound gives a
+source metadata, analyses, distances, selected bodies and every projected account preference row (even rows that
+agree with the default). MongoDB measures each projected response with a fixed-size summary in the same snapshot
+before the adapter fetches it; a batch that would exceed the remaining budget is not fetched. Candidate ordinals
+travel together under one source key. The probe checks one past the candidate bound, and neither bound gives a
 partial page or count: the adapter returns `unavailable`. These are process-read limits, not limits on the pages
 MongoDB may visit internally. Server scans still have the runtime's statement and unit deadlines (`unit-too-long`).
 

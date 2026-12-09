@@ -128,12 +128,14 @@ private[mongodb] final class RetrievalQueries(ns: String) {
         Doc("$group" -> Doc("_id" -> Doc.text("$n"), "keys" -> Doc("$addToSet" -> Doc.text("$key")))),
         Doc("$match" -> required), Doc("$project" -> Doc("_id" -> Doc.int(0), "n" -> Doc.text("$_id"))))
     }
+    val pageCandidates = List(keep(Seq(ordinal, if (clauses.isEmpty || clauses.exists(_.isEmpty)) "pieces.id" else keyField)), unwind("$pieces")) ++
+      selected :+ limit(maximum)
     Seq(
       Doc("$match" -> filter),
       set("pages", chunkPages(head)),
-      lookup(MongoRetrieval.Chunks, "pages", "found", None,
-        keep(Seq(ordinal, if (clauses.isEmpty || clauses.exists(_.isEmpty)) "pieces.id" else keyField)) :: unwind("$pieces") :: selected),
-      unwind("$found"), limit(maximum), Doc("$project" -> Doc("n" -> Doc.text("$found.n"))))
+      keep(Seq("pages")),
+      lookup(MongoRetrieval.Chunks, "pages", "found", None, pageCandidates),
+      Doc("$match" -> Doc("found.0" -> Exists)), limit(maximum), Doc("$project" -> Doc("ordinals" -> Doc.text("$found.n"))))
   }
 
   /** The nearest sources, each by its nearest chunk, with ties by source key and ordinal. */
@@ -154,11 +156,14 @@ private[mongodb] final class RetrievalQueries(ns: String) {
     Doc("$project" -> Doc("n" -> Doc.text("$held.n"), "d" -> distance(vector))))
 
   /** The pieces of the pages whose ordinals are asked for, without the keys and the payload not needed here. */
-  def piecesOf(pages: Iterable[String], ordinals: Iterable[Int], analysis: Boolean): Seq[BsonDocument] = {
+  def piecesOf(pages: Vector[(String, Vector[Int])], analysis: Boolean): Seq[BsonDocument] = {
     val fields = if (analysis) Seq("n", LexicalPages.Analysis)
       else Seq("n", "id", "text", "field", "pointer", "start", "end", "explicit", LexicalPages.Segments)
-    Seq(Doc("$match" -> keyed(pages)), keep(fields.map("pieces." + _)),
-      Doc("$project" -> Doc("pieces" -> Doc("$filter" -> Doc("input" -> Doc.text("$pieces"), "cond" -> op("$in", Doc.text("$$this.n"), Doc.array(ordinals.map(Doc.int))))))))
+    val wanted = Doc("$switch" -> Doc("branches" -> Doc.array(pages.map { (id, ordinals) =>
+      Doc("case" -> op("$eq", Doc.text("$_id"), Doc.text(id)), "then" -> Doc.array(ordinals.map(Doc.int)))
+    }), "default" -> Doc.array(Vector.empty)))
+    Seq(Doc("$match" -> keyed(pages.map(_._1))), keep(fields.map("pieces." + _)),
+      Doc("$project" -> Doc("pieces" -> Doc("$filter" -> Doc("input" -> Doc.text("$pieces"), "cond" -> op("$in", Doc.text("$$this.n"), wanted))))))
   }
   /** How many vectors the pages `pages` hold together. */
   def heldIn(pages: Iterable[String]): Seq[BsonDocument] = Seq(
