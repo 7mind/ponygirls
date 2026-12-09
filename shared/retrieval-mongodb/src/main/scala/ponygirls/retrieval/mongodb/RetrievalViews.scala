@@ -344,12 +344,13 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   private def scopeOf(scope: RetrievalScope): RetrievalScopePlan = new RetrievalScopePlan(queries, index.ns, scope, unit, () => None)
 
   /** Seek pages of identities, not payload. The continuation is independent of whether the local predicates match. */
-  private[mongodb] def keysIn(scope: RetrievalScopePlan, clauses: Seq[BsonDocument], within: () => Option[FiniteDuration]): Iterator[Vector[String]] = {
+  private def keysIn(scope: RetrievalScopePlan, clauses: Seq[BsonDocument], budget: SearchBudget): Iterator[Vector[String]] = {
     import RetrievalScopePlan.keep
     Iterator.unfold(Option.empty[String]) { after =>
       val seek = after.map(key => Doc("_id" -> Doc("$gt" -> Doc.text(key))))
-      val page = sources.aggregate(scope.pipeline(clauses ++ seek) ++ Vector(keep("_id"), Doc("$sort" -> queries.byKey),
-        Doc("$limit" -> Doc.int(RetrievalViews.ScopeKeysPerRead))), within()).map(Stored(Sources, _).id)
+      val rows = scope.pipeline(clauses ++ seek) ++ Vector(keep("_id"), Doc("$sort" -> queries.byKey),
+        Doc("$limit" -> Doc.int(RetrievalViews.ScopeKeysPerRead)))
+      val page = budget.fetch(sources, rows, None).map(Stored(Sources, _).id)
       page.lastOption.map(key => (page, Some(key)))
     }
   }
@@ -360,7 +361,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     val scans: Boolean = scope.local || local.nonEmpty
     def batches: Iterator[Seq[BsonDocument]] = {
       if (!scans) Iterator.single(scope.pipeline(clauses))
-      else keysIn(scope, clauses, () => None).flatMap { keys =>
+      else keysIn(scope, clauses, budget).flatMap { keys =>
         val admitted = Vector.newBuilder[String]
         val fields = (scope.localFields ++ local.toVector.flatMap(_.fields)).distinct
         val selected = queries.keyed(keys)

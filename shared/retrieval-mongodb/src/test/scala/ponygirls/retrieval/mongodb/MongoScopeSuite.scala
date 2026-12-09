@@ -1,8 +1,9 @@
 package ponygirls.retrieval.mongodb
 
+import com.mongodb.ConnectionString
 import com.mongodb.client.MongoClients
 import org.bson.{BsonDocument, BsonNull}
-import ponygirls.mongodb.{Doc, ServerSuite, TestDatabase}
+import ponygirls.mongodb.{Doc, MongoEndpoint, MongoStore, ServerSuite, TestDatabase}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{ControlledFixtures, IndexUnderTest}
 import scala.concurrent.duration.*
@@ -240,6 +241,52 @@ final class MongoScopeSuite extends ServerSuite {
     }.map(_.getDocument("command").getNumber("maxTimeMS").longValue())
     assert(sent.nonEmpty && sent.forall(ms => ms > 0L && ms <= caller.toMillis), s"in-flight bounds: $sent")
     assert(sent.contains(configured.toMillis), s"the shorter store bound was not used: $sent")
+  }
+
+
+  database.test("wide search charges identity and metadata responses together") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val adapter = backend.adapter("identity-budget", None, 1, None)
+    val capped = new MongoRetrieval(adapter.namespace, None, 1, None, RetrievalLimits.production,
+      SearchLimits.production.copy(bytes = 16 * 1024L))
+    val index = new IndexUnderTest(capped.units(backend.store))
+    val id = "x" * RetrievalChecks.MaxSourceIdBytes
+    index.put(source(id, "alpha", Set("reader")))
+    // The local scan reads the long id twice, but no chunk is a candidate for the absent word.
+    val wide = AttributeFilter.Not(AttributeFilter.Equal(field, AttributeValue("z" * (3 * 1024 * 1024))))
+    val lexical = query(RetrievalMode.Lexical).copy(text = "absent", filters = Vector(wide))
+    assertEquals(intercept[RetrievalError](index.search(lexical)).getMessage, "MongoDB retrieval search exceeds its read byte bound")
+  }
+
+  database.test("an admitted multi-batch read refuses after a slow continuation crosses the caller deadline") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val adapter = backend.adapter("batch-deadline", None, 1, None)
+    // More rows in the wide scan than the server's default first aggregation batch (101 documents).
+    backend.store.write(unit => adapter.on(unit).putAll((1 to RetrievalViews.ScopeKeysPerRead).map(n =>
+      source(s"head-$n", "alpha", Set("reader")))))
+    val configured = 1500.millis
+    val caller = 2.seconds
+    val wireDelay = caller + 250.millis
+    val addresses = new ConnectionString(db.server.uri)
+    val port = addresses.getHosts.get(0).split(":")(1).toInt
+    val scope = query(RetrievalMode.Lexical).copy(filters = Vector(AttributeFilter.Not(
+      AttributeFilter.Equal(field, AttributeValue("z" * (3 * 1024 * 1024)))))).scope
+    val page = ValuesQuery(scope, ValueCorpus.Heads, field, ValueOrder.ByValue, None, None, 1,
+      ValuesBudget.Admitted(caller, _ => fail("the expired read reached its charge")))
+    Using.resource(new SlowGetMore(port, wireDelay)) { proxy =>
+      val endpoint = MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${addresses.getRequiredReplicaSetName}&directConnection=true", db.name, None)
+      Using.resource(MongoStore.open(endpoint, ServerSuite.Limits.copy(statement = configured), "retrieval-batch-deadline")) { store =>
+        assert(store.direct.prepared)
+        val reads = profile(db) {
+          val result = intercept[RetrievalError](store.read(unit => adapter.reads(unit).values(page)))
+          assertEquals(result.reason, Some(UnavailableReason.DeadlineExceeded))
+        }
+        val aggregate = reads.find(_.getDocument("command").containsKey("aggregate")).get
+        assertEquals(aggregate.getDocument("command").getNumber("maxTimeMS").longValue(), configured.toMillis)
+        val continued = reads.find(_.getDocument("command").containsKey("getMore")).get
+        assert(continued.getNumber("nreturned").longValue() > 0L, "the server must have answered the continuation")
+      }
+    }
   }
 
 }

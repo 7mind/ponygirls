@@ -316,8 +316,9 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
   witness for a source. No owner or group list is expanded in the request or assembled in a result document.
   Scope tests exact expiry and the optional set of source ids. Range tests use one raw value and simple collation;
   the Boolean program evaluates shared steps once per source. Very wide predicates or preference lists use
-  bounded internal reads of source ids and one cursor over projected metadata per batch. Search measures that
-  projected response against its 64 MiB limit before fetching it, after reader admission. Only scoped ids enter
+  bounded internal reads of source ids and one cursor over projected metadata per batch. Search holds one such
+  identity page at a time (up to 128 keys) and measures both that page and its projected metadata against the
+  same 64 MiB limit before fetching either response, after reader admission. Only scoped ids enter
   ranking or counting; the scan has one global vector window and one global word window, not per-batch windows.
   Point visibility first matches the scoped id, then checks indexing consent and any required generation pin.
 - **`values` and `facets`.** The same scope, with a choice of all heads or installed publications whose indexing
@@ -337,9 +338,13 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
   selection. Rejection fetches no page. Hydration uses the selected revision and ordinal in the same unit: an
   accepting callback may write unrelated data, but if an adapter write replaces a selected revision, the page
   refuses `invalid`. A missing revision without such a write is corruption. Unrestricted reads skip measurement.
-  Every admitted read asks for the smaller of the remaining caller time and `ReadUnit.statementLimit`; the runtime
-  also applies its remaining unit time. A stalled socket ends at the store's socket bound, not at the caller's
-  time. A read failure arriving after the caller deadline is reported as `unavailable/deadline-exceeded`.
+  A single-batch read asks for the smaller of the caller's remaining time and `ReadUnit.statementLimit` for
+  server execution; the runtime also clips this allowance to the remaining unit time. For a multi-batch read,
+  MongoDB applies the first command's allowance cumulatively across continuations, excluding time the batches
+  spend on the wire. The read can finish after the caller's deadline, with at most that first allowance of
+  server execution past it. A stalled socket ends at the store's socket bound, not at the caller's time.
+  The caller's time is checked after every read: a read that arrives late, successful or not, refuses
+  `unavailable/deadline-exceeded` and returns no page.
 
 ## Account-controlled indexing: the preference documents
 

@@ -17,6 +17,11 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
   private val sources = unit.in(MongoRetrieval.Sources)
   private val queries = index.queries
 
+  /** For one batch, server execution is bounded by the smaller of caller time remaining and `statementLimit`,
+    * also clipped by the unit's remaining time. For several batches MongoDB spends that first command's allowance
+    * cumulatively across continuations, excluding wire time. A multi-batch read can finish after the caller's
+    * deadline, with at most the initial allowance of server execution past it. A stalled socket is bounded by the
+    * store's socket timeout. Check the caller's time after each read and refuse `deadline-exceeded` if it is over. */
   private final class Deadline(budget: ValuesBudget) {
     private val started = System.nanoTime()
     private val admitted = budget match {
@@ -115,7 +120,7 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
         matching(Doc("$expr" -> call("$eq", count, expected))))
     }
 
-    private def pairs(key: AttributeKey): Vector[BsonDocument] = plan.pipeline(if (publications) publication else Vector.empty) ++
+    private def pairs(key: AttributeKey): Vector[BsonDocument] = deadline.read(plan.pipeline(if (publications) publication else Vector.empty)) ++
       preferences.toVector.flatMap(preferenceStages) ++ Vector(keep("attributes", "attributeRevision"),
         Doc("$unwind" -> Doc("path" -> Doc.text("$attributes"), "includeArrayIndex" -> Doc.text("ordinal"))),
         matching(Doc("attributes.k" -> Doc.text(key.value))))

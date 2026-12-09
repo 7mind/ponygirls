@@ -73,8 +73,11 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
   def acceptKeys(sources: Reads, keys: Vector[String], check: () => Unit): Set[String] = {
     val keyed = queries.keyed(keys)
     val position = keys.iterator.zipWithIndex.toMap
-    def matchingKeys(filter: BsonDocument): Iterator[Int] = sources.aggregate(
-      Vector(matching(queries.all(Vector(keyed, filter))), keep("_id")), within()).iterator.map(raw => position(Stored(sources.name, raw).id))
+    def matchingKeys(filter: BsonDocument): Iterator[Int] = {
+      val matched = sources.aggregate(Vector(matching(queries.all(Vector(keyed, filter))), keep("_id")), within())
+      check()
+      matched.iterator.map(raw => position(Stored(sources.name, raw).id))
+    }
     val audienceKeys = mutable.BitSet.empty
     if (embeddedPrincipals) audienceKeys ++= keys.indices
     else {
@@ -89,6 +92,7 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
           val row = Stored(sources.name, raw)
           if (row.texts("audience").exists(principals)) audienceKeys += position(row.id)
         }
+        check()
       }
     }
     if (embeddedProgram || audienceKeys.isEmpty) audienceKeys.iterator.map(keys).toSet
@@ -117,6 +121,7 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
             if (known != null) known(index) else leafHolds(leaf, byKey)
           }) result += row.id
         }
+        check()
         result.result()
       }
     }
