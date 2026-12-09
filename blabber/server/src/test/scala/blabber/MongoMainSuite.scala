@@ -1,6 +1,9 @@
 package blabber
 
 import blabber.http.Wire
+import blabber.storage.TransferPostgres
+import cats.effect.IO
+import cats.effect.unsafe.implicits.global
 import blabber.support.{Credentials, MainChild}
 import io.circe.Json
 import java.net.URI
@@ -77,6 +80,35 @@ final class MongoMainSuite extends munit.FunSuite {
       val json = io.circe.parser.parse(found.body()).fold(throw _, identity)
       assertEquals(Wire.decode(api.HistoryResult.codecJson, json).messages.map(_.body), List(text))
     }
+  }
+
+  fixture.test("migrate-store selects MongoDB, retires PostgreSQL, and serves the transferred chat") { case (dir, db) =>
+    TransferPostgres.source.use { _ => IO.blocking {
+      val token = Credentials.token()
+      val listen = port()
+      val path = configuration(dir, db, listen, token, db.endpoint.uri)
+      val config = io.circe.parser.parse(Files.readString(Path.of(path))).fold(throw _, identity).mapObject(_.add("database", TransferPostgres.section))
+      Files.writeString(Path.of(path), config.noSpaces)
+      val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
+      val text = "moved from PostgreSQL to MongoDB"
+      serving(dir, source) { _ =>
+        assertEquals(post(listen, token, "attach", Wire.encode(api.AttachRequest.codecJson,
+          api.AttachRequest(Room, Session, api.AgentInfo("tester", "localhost", "pi", "m1", "", ""), "main", "", api.Accept.Room, None))).statusCode(), 200)
+        assertEquals(post(listen, token, "post", Wire.encode(api.PostRequest.codecJson,
+          api.PostRequest(Room, Session, Nil, text, None, "transfer-main"))).statusCode(), 200)
+      }
+      val migrated = MainChild.run(dir, ExitBound, "migrate-store", path)
+      assertEquals(migrated._1, 0, migrated._2.mkString(" | "))
+      val old = MainChild.run(dir, ExitBound, "serve", source)
+      assertEquals(old._1, 1)
+      assert(old._2.exists(_.contains("PostgreSQL store is retired")))
+      serving(dir, path) { _ =>
+        val found = post(listen, token, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+        assertEquals(found.statusCode(), 200)
+        val json = io.circe.parser.parse(found.body()).fold(throw _, identity)
+        assertEquals(Wire.decode(api.HistoryResult.codecJson, json).messages.map(_.body), List(text))
+      }
+    }}.unsafeToFuture()
   }
 
   fixture.test("check-config and serve both refuse a standalone MongoDB URI before writing a layout") { case (dir, db) =>

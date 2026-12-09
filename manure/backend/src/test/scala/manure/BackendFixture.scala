@@ -33,6 +33,7 @@ object Stores:
     * work of one. Nothing else of a unit changes: its work, its result and its failure are the store's. */
   def counted(stores: Stores): Stores = Stores(new CountedMetadata(stores.metadata),new CountedSearch(stores.search))
   private final class CountedMetadata(underlying: Metadata) extends Metadata:
+    override def uploadReceiptCapacity: Option[Long] = underlying.uploadReceiptCapacity
     def transaction[A](body: MetadataTxn => A): IO[A] = underlying.transaction(ponygirls.auth.UnitsOpen.unit(body))
     override def read[A](body: MetadataReads => A): IO[A] = underlying.read(ponygirls.auth.UnitsOpen.unit(body))
     override lazy val background: Metadata = new CountedMetadata(underlying.background)

@@ -20,7 +20,8 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * file of its own, mixed in here: the start and the epochs ([[LifecyclePorts]]), content ([[ContentPorts]]), Find and
   * the context of a message ([[FindPorts]]), jobs ([[JobPorts]]), publications ([[PublicationPorts]]), the search
   * index and the expression hints ([[SearchPorts]]), Activity and the collectors ([[ActivityPorts]]), and what this
-  * storage does not have ([[UnbuiltPorts]]). Account units are [[MongoAccountUnits]], and run authorization judges
+  * storage does not have ([[UnbuiltPorts]]). Account units and owner mutations are [[MongoAccountUnits]] and
+  * [[MongoOwnerMutations]], and run authorization judges
   * the credential and reads the security epoch in one snapshot. [[MongoUploads]] and [[MongoRawStore]] serve the
   * file ports. What answers [[NotBuilt]]: the members of [[UnbuiltPorts]]
   * (`UnbuiltPorts.scala`), and `IndexCheckpoints.windowDecision` where a second embedding space of the claim's
@@ -95,6 +96,10 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
   private[mongodb] val accountClock: Clock = Clock.systemUTC()
   private[mongodb] val accountUnits = new MongoAccountUnits(this, accountClock, () => catalog.preferred.profile)
   def accounts: AccountUnits = accountUnits
+  private[mongodb] val purgedSources = new PurgedSources(this)
+  private val ownerReindex = new MongoOwnerReindex(this, catalog)
+  def reindex: chronicle.OwnerReindex = ownerReindex
+  val mutations: chronicle.OwnerMutations = new MongoOwnerMutations(this, accountUnits, new OwnerRetry(this, catalog), purgedSources, ownerReindex)
   private lazy val credentials = new Credentials(accountUnits, config, accountClock)
 
   private val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)

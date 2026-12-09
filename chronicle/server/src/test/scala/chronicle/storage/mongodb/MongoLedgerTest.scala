@@ -41,11 +41,11 @@ final class MongoLedgerTest extends MongoCheckpointCases {
 
   test("the collections of the ledger and of accepted work are the catalogue's: the ledger, the windows, the values and the lists of what ended jobs left with no index beside the key's, and the accepted work with the index of content hashes, by content hash, source and key") { MongoFixture { fixture =>
     started(fixture)
-    assertEquals(CheckpointPorts.collections.map(_.name), Vector("ch_ledger", "ch_windows", "ch_work", "ch_values", "ch_window_leftovers"))
+    assertEquals(CheckpointPorts.collections.map(_.name), Vector("ch_ledger", "ch_windows", "ch_work", "ch_values", "ch_window_leftovers", "ch_ended_windows"))
     assert(CheckpointPorts.collections.forall(collection => Catalogue.all.contains(collection) && JobPorts.collections.contains(collection)))
-    assertEquals(List("ch_ledger", "ch_windows", "ch_values", "ch_window_leftovers").map(fixture.indexes), List.fill(4)(Set.empty[(String, BsonDocument, Boolean)]))
+    assertEquals(List("ch_ledger", "ch_windows", "ch_values", "ch_window_leftovers", "ch_ended_windows").map(fixture.indexes), List.fill(5)(Set.empty[(String, BsonDocument, Boolean)]))
     assertEquals(fixture.indexes("ch_work"), Set(("content", Doc("content" -> Doc.int(1), "source" -> Doc.int(1), "_id" -> Doc.int(1)), false)))
-    assertEquals(CheckpointPorts.collections.map(_.entries), Vector(1, 1, 2, 1, 1))
+    assertEquals(CheckpointPorts.collections.map(_.entries), Vector(1, 1, 2, 1, 1, 1))
   }}
 
   test("a ledger's document holds one authorization under <job>/<run>/<budget epoch>/<window>/<attempt>, each value with the type the layout names and what it lacks as null: as it was reserved, with a rejection's reason, with a kept answer's hash and chain, and with the kept answers before its acceptance; read back it is the authorization") { MongoFixture { fixture =>

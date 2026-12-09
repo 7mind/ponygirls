@@ -59,12 +59,13 @@ trait MongoHintSeed {
       seed.reports.foreach(report => reported(unit, report.owner, report.collector, report.received))
     }
     seed.disabled.foreach(user => storage.writing(Users.enable(_, user, false)))
+    seed.shared.foreach((reader, owner) => MongoAccountHooks.sharing(storage, owner, reader, enabled = true))
     var heads = seed.heads.map(head => head.id -> head).toMap
     run(new HintFixture {
       val index: ExpressionHintIndex = storage.hints(ActivityClaimOrderView.of(config), Clock.fixed(HintTestData.now, ZoneOffset.UTC))
-      def sharing(reader: String, owner: String, enabled: Boolean): Unit = throw new NotBuilt("groups and their members", None)
+      def sharing(reader: String, owner: String, enabled: Boolean): Unit = MongoAccountHooks.sharing(storage, owner, reader, enabled)
       def enabled(user: String, value: Boolean): Unit = storage.writing(Users.enable(_, user, value))
-      def purge(id: UUID): Unit = throw new NotBuilt("OwnerMutations.purge", None)
+      def purge(id: UUID): Unit = MongoAccountHooks.purge(storage, id)
       def append(id: UUID, project: String): Unit = {
         val head = heads(id)
         val next = head.current.copy(number = head.current.number + 1, metadata = head.current.metadata.copy(project = Some(project)))

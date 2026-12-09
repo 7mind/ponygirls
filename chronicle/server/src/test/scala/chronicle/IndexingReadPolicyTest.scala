@@ -47,7 +47,7 @@ abstract class IndexingReadPolicyContract(adapter: StoreAdapter) extends munit.F
     receipt
   }
 
-  test("Blackbox GoodCommunication: invalidated Running work reads as pending across Archive, Activity and status") { withStore { s =>
+  if (adapter.has(StorePart.Archive)) test("Blackbox GoodCommunication: invalidated Running work reads as pending across Archive, Activity and status") { withStore { s =>
     val a=s.archive
     val receipt=a.ingest("b",snapshot("in flight"))
     s.share("b","a")

@@ -327,15 +327,17 @@ private[mongodb] final case class SizedMessage(position: Int, cost: Long, size: 
   * measures of it (the bytes of its value as `jsonb` writes it), which is its stored cost less the eleven bytes of
   * the row around it.
   *
-  * The revision is immutable, so nothing of it is read again: a read is the revision's documents in the state of its
-  * own unit. A read that finds fewer messages than it asked for fails `stale-claim`, "indexing claim is no longer
-  * current", as PostgreSQL's does: nothing of this storage removes a revision's content, and that is where a
-  * source's removal would show. */
+  * The revision is immutable. Every fetch first checks the source in the same snapshot, including after a wait
+  * for large-decode admission. A purged source or a fetch missing its revision's messages fails `stale-claim`. */
 private[mongodb] final class ClaimedContent(storage: StorageUnits, extent: RevisionExtent) extends ClaimedMessages {
   val count: Int = extent.messages
   /** What the row `{"value"}` of a message costs beyond the value: its braces, the key, the colon and the space. */
   private val RowBytes = 11L
   private def current[A](read: => A): A = try read catch { case error: DomainError if error.code == "projection" => throw DomainError("stale-claim", "indexing claim is no longer current") }
+  private def live[A](read: ReadUnit => A): A = storage.reading { unit =>
+    if (!Sources.get(unit, extent.source).exists(source => !source.tombstone && source.head >= extent.revision)) Authority.stale
+    read(unit)
+  }
   def reader(fetch: MessageFetch): ProblemPassages.SourceMessages = new ProblemPassages.SourceMessages {
     private var sized = Vector.empty[SizedMessage]
     def count: Int = ClaimedContent.this.count
@@ -353,10 +355,10 @@ private[mongodb] final class ClaimedContent(storage: StorageUnits, extent: Revis
     def read(from: Int): Vector[Message] = {
       Check(from >= 0 && from < count, "internal", "stored message read outside the revision")
       // A large message waits for its admission with no unit open, and is read in a unit of its own once admitted.
-      def admitted(message: SizedMessage): Vector[Message] = fetch.large(storage.reading(unit => decoded(unit, Vector(message))))
+      def admitted(message: SizedMessage): Vector[Message] = fetch.large(live(unit => decoded(unit, Vector(message))))
       at(from) match {
-        case Some(message) => if (large(message)) admitted(message) else storage.reading(unit => run(unit, message))
-        case None => storage.reading { unit =>
+        case Some(message) => if (large(message)) admitted(message) else live(unit => run(unit, message))
+        case None => live { unit =>
           val batch = current(Content.sizes(unit, extent, from, math.min(count.toLong, from.toLong + StoredMessages.sizeBatch).toInt, None))
           batch.foreach { message =>
             Check(BigInt(bytes(message)) * IndexingBudget.messageDecodeFactor <= BigInt(fetch.budgetBytes), IndexingBudget.exceededCode,

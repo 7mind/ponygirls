@@ -10,18 +10,15 @@ for part in "$@"; do
     *) echo 'Usage: blabber/scripts/test.sh [jvm|clickhouse|mongodb]...' >&2; exit 2 ;;
   esac
 done
+fixture=$(nix build --no-link --print-out-paths .#service-test-fixture-tools)
 status=0
 for part in "$@"; do
   case "$part" in
-    jvm)
-      if fixture=$(nix build --no-link --print-out-paths .#service-test-fixture-tools); then
-        "$fixture/bin/with-service-postgres" bash blabber/scripts/test-postgres.sh || status=1
-      else
-        status=1
-      fi
-      ;;
-    clickhouse) bash blabber/scripts/test-clickhouse.sh || status=1 ;;
-    mongodb) bash blabber/scripts/test-mongodb.sh || status=1 ;;
+    jvm) runner=test-postgres.sh ;;
+    clickhouse) runner=test-clickhouse.sh ;;
+    mongodb) runner=test-mongodb.sh ;;
   esac
+  # Each lane owns its own PostgreSQL database, including the transfer sources of the two target lanes.
+  "$fixture/bin/with-service-postgres" bash "blabber/scripts/$runner" || status=1
 done
 exit "$status"

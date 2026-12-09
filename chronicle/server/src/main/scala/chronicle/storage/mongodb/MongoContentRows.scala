@@ -76,8 +76,8 @@ private[mongodb] final case class PublishedGeneration(generation: UUID, revision
 /** A source as the store keeps it: its owner, the digest of its source key, its head revision, whether it was removed,
   * the producer's session id and the subagent id of its identity, and its published generation (none before a
   * publication's switch). Written with its first revision; afterwards a head switch sets `head` and a publication's
-  * switch sets `published`, and nothing replaces the document. Nothing of this storage removes a source: `tombstone`
-  * is false from every ingest, and is where a purge would attach. */
+  * switch sets `published`. A purge keeps the source's tombstone and hashed key to refuse a later ingest of it, but
+  * clears its publication and producer details; the purge's maintenance removes its dependent documents. */
 private[mongodb] final case class StoredSource(id: UUID, owner: String, key: String, head: Int, tombstone: Boolean, producer: String, subagent: Option[String],
   published: Option[PublishedGeneration])
 

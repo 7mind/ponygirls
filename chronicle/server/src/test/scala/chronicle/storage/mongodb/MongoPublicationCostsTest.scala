@@ -23,7 +23,7 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
   private val (staged, generations, passages, spans, pieces, words, vectors, deltas, counts, published, leftovers) =
     ("ch_staged", "ch_generations", "ch_passages", "ch_spans", "ch_pieces", "ch_words", "ch_vectors", "ch_tag_deltas", "ch_tag_counts", "ch_published", "ch_leftovers")
   /** The authority of a claim: its job, its source, its owner's user, target and preference, each by its id. */
-  private val authority = "ponygirls_indexing_preferences query" :: List(read("ch_jobs"), read("ch_sources"), read("ch_users"), read("ch_targets"))
+  private val authority = "ponygirls_indexing_preferences query" :: List("ch_jobs aggregate", read("ch_sources"), read("ch_users"), read("ch_targets"))
   private val head = "ponygirls_store findAndModify"
   /** What every unit of a call reads first: the claim's authority and the run's staged generation. */
   private val held = authority :+ read(staged)
@@ -69,7 +69,7 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
             remove(deltas), put(leftovers), remove(staged), put("ch_jobs"), head))(
         assert(storage.publishProblems(next, written)))
       cost("retire, the pieces that a version wrote again", List(read(leftovers), read(leftovers), s"$words aggregate", remove(words), remove(vectors), read(vectors), remove(leftovers), head))(storage.retire(next))
-      cost("StorageMaintenance.retire and sweepStaged, a store without work", List(read(leftovers), read("ch_window_leftovers"), read(staged), read(leftovers))) {
+      cost("StorageMaintenance.retire and sweepStaged, a store without work", List(read(leftovers), read("ch_window_leftovers"), read("ch_ended_windows"), s"$staged aggregate", read(leftovers))) {
         import cats.effect.unsafe.implicits.global
         storage.maintenance.retire.unsafeRunSync(); storage.maintenance.sweepStaged.unsafeRunSync()
       }

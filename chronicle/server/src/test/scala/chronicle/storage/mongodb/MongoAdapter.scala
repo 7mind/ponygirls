@@ -113,8 +113,9 @@ final class StoreFaults extends UnitSeam {
 object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSeed {
   /** Beside the start, the users and the epochs, which every store has: what the concerns state, each in the file of
     * its hooks: Content, Find and Context ([[MongoContentHooks]]), Jobs ([[MongoJobHooks]]), Publications
-    * ([[MongoPublicationHooks]]), Search ([[MongoSearchHooks]]), Uploads and Raw ([[MongoFileHooks]]). Activity, hints
-    * and collectors are not separate parts. The owner's mutations are still unregistered ([[UnbuiltPorts]]). */
+    * ([[MongoPublicationHooks]]), Search ([[MongoSearchHooks]]), Uploads and Raw ([[MongoFileHooks]]); Activity, the
+    * hints and the collectors are no part. Accounts remains disabled: large rebuilds, profile switches and rebuild
+    * publication retirements have no bounded resumption path. */
   override val parts: Set[StorePart] = MongoContentHooks.parts ++ MongoJobHooks.parts ++ MongoPublicationHooks.parts ++ MongoSearchHooks.parts ++ MongoFileHooks.parts
   /** A piece is to be found by a search when a published generation holds it, as on ClickHouse: a publication has no
     * last phase here, and the cases of that phase are no cases of this leg. */
@@ -132,7 +133,7 @@ object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSe
   * [[MongoActivityHooks]]; [[MongoUnbuiltHooks]] for what this storage does not have), and not in the suites. Here:
   * the ports, the store's clock, the users and their targets, the owners of the queue, and the faults. */
 final class MongoContractStore(val config: Config, fixture: MongoFixture) extends ContractStore with MongoContentHooks with MongoJobHooks with MongoPublicationHooks
-  with MongoSearchHooks with MongoActivityHooks with MongoUnbuiltHooks with MongoFileHooks {
+  with MongoSearchHooks with MongoActivityHooks with MongoAccountHooks with MongoUnbuiltHooks with MongoFileHooks {
   /** The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them. */
   private val faults = new StoreFaults
   protected def fileGate: FileGate = faults.files
@@ -140,21 +141,16 @@ final class MongoContractStore(val config: Config, fixture: MongoFixture) extend
   protected def deployment(executed: IndexProfileCatalog): MongoStorage = new MongoStorage(fixture.store(), config, executed, Limits.production, faults)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   protected val storage: MongoStorage = deployment(catalog)
+  protected lazy val besideRead: MongoStorage = deployment(catalog)
   val epochs: AccessEpochs = storage
   val lifecycle: ArchiveLifecycle = storage
   def declaration(declared: Config): ArchiveDeclaration = ArchiveDeclaration.of(declared, IndexProfileCatalog.current(declared))
+  def authorization: RunAuthorization = storage
   def archive: SessionArchive & SessionReads = storage
   /** A storage over a store of its own on the same database, as a process started beside the first has one. */
   def opened(): SessionArchive = deployment(catalog)
   def search: SearchIndex = storage
-  def maintenance: StorageMaintenance = new StorageMaintenance {
-    def pruneCandidates = storage.maintenance.pruneCandidates
-    def deletePurged = deleteFixturePurges
-    def sweepUploads = storage.maintenance.sweepUploads
-    def tune = storage.maintenance.tune
-    def sweepStaged = storage.maintenance.sweepStaged
-    def retire = storage.maintenance.retire
-  }
+  def maintenance: StorageMaintenance = storage.maintenance
   /** The store's clock: the server's, as a unit reads it. */
   def now: Instant = storage.reading(_.now)
   def disable(user: String): Unit = storage.writing(Users.enable(_, user, false))

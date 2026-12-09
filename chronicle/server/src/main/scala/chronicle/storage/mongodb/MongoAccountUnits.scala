@@ -17,11 +17,13 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
   def joinReading[A](view: ReadUnit)(work: AccountReading => A): A =
     MongoAccounts.reading(view, clock, ChronicleAccounts.rules)(rows => work(new Projection(view) { val accounts = rows }))
 
-  def joinWriting[A](view: WriteUnit)(work: AccountUnit => A): A = {
+  def joinWriting[A](view: WriteUnit)(work: AccountUnit => A): A = joinChanges(view)((joined, _) => work(joined))
+
+  def joinChanges[A](view: WriteUnit)(work: (AccountUnit, AccountWrites) => A): A = {
     val changes = new AccountWrites(view, storage.limits.unit)
     MongoAccounts.writing(view, clock, identity, ChronicleAccounts.rules, changes.effects(() => ())) { rows =>
       val joined = new Joined(view, rows, changes)
-      val answer = work(joined)
+      val answer = work(joined, changes)
       joined.finish()
       answer
     }

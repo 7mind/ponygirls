@@ -21,11 +21,20 @@ const ReadyMs=30000;
 const CommandMs=120000;
 const required=name=>{const value=process.env[name];assert.ok(value,`${name} required: run haystack/scripts/test-migrate-store-native.sh`);return value;};
 
-/** What the executable's logging facade says on standard error when the PostgreSQL pool first asks it for a logger: no
-  * line of the service's. */
-const notice=line=>line.startsWith('SLF4J: ');
+/** The JDK's warning, four lines, when a lazy value of a library compiled by an earlier Scala 3 first reaches
+  * `sun.misc.Unsafe` through `scala.runtime.LazyVals$`: here distage, which builds the module of the selected store at
+  * every command that opens one. The lines of `KnownJvmNotices` (server/src/test/scala/haystack/auth/MainFixtures.scala),
+  * matched whole. */
+const JdkLazyValsWarning=[
+  /^WARNING: A terminally deprecated method in sun\.misc\.Unsafe has been called$/,
+  /^WARNING: sun\.misc\.Unsafe::objectFieldOffset has been called by scala\.runtime\.LazyVals\$ \(file:[^)]+\)$/,
+  /^WARNING: Please consider reporting this to the maintainers of class scala\.runtime\.LazyVals\$$/,
+  /^WARNING: sun\.misc\.Unsafe::objectFieldOffset will be removed in a future release$/];
+/** What is no line of the service's on the executable's standard error: what its logging facade says when the
+  * PostgreSQL pool first asks it for a logger, and that warning of the JDK. */
+const notice=line=>line.startsWith('SLF4J: ')||JdkLazyValsWarning.some(pattern=>pattern.test(line));
 /** The executable with these arguments, to its end: the exit code and what it wrote, standard error line by line
-  * without the facade's notices. */
+  * without those notices. */
 function run(...args){
   return new Promise((resolve,reject)=>{
     const child=spawn(command[0],[...command.slice(1),...args],{stdio:['ignore','pipe','pipe']});
