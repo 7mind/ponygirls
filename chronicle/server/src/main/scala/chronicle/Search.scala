@@ -459,17 +459,19 @@ object PostgresSearch {
   /** The sessions that a search of `reader` admits where neither a filter nor a scope restricts, as the relation
     * `admitted` with the columns id and published alone ([[Admission.ids]]): the sources that are no tombstone and
     * have a published generation, of the owners that the index shows the reader (PostgresArchive.indexedOwners).
-    * The owners are selected once a statement, as an array, and no generation's row is read: a statement that asks
-    * of `admitted` only whether a session is one of it pays for one pass over the sources, where the relation with
-    * the generations' columns asks the owner's conditions and reads a generation once a session.
+    * The owners are selected once a statement, as an array, and no generation's row is read: a statement that
+    * walks the vector index pays for one pass over the sources, where the relation with the generations' columns
+    * asks the owner's conditions and reads a generation once a session.
     *
     * Its sessions are those of the relation that a door renders without a filter and a scope, in every state the
     * server leaves. The two would differ by a source whose `published` names no generation's row, a row here and
     * none there: the column references nothing, and the server clears it where it deletes a source's generations,
     * in a purge. No search row of such a session is a piece of its published generation
-    * ([[GenerationRows.publishedPiece]]: a search row's generation references a generation's row), so a statement
-    * that tests each search row so finds with this relation what it finds with the other. Arguments: the reader,
-    * three times. */
+    * ([[GenerationRows.publishedPiece]]: a search row's generation references a generation's row), and no list
+    * row, which carries its search row's generation (the trigger that writes the lists and the two fills of them
+    * copy it; no constraint says so). So a statement that tests each row so finds with this relation what it
+    * finds with the other; and what reads a session's lineage joins the generations' rows to this relation
+    * itself ([[PieceRetrieval]], `lineages`). Arguments: the reader, three times. */
   private[chronicle] def admittedIds(archive: PostgresArchive,reader: String): SearchStatement =
     SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published FROM ch_sources s WHERE s.published IS NOT NULL AND s.owner=ANY(ARRAY(${archive.indexedOwners})) AND NOT s.tombstone)",List(reader,reader,reader))
   /** The query, in SQL, that matches every word list holding together the words of the query whose tree is `tree`
