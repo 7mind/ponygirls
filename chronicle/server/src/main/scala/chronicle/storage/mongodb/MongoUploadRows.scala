@@ -68,6 +68,10 @@ private[mongodb] object UploadRows {
   def open(unit: ReadUnit, owner: String, key: String): Option[MongoUpload] =
     attempts.in(unit).first(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("key", key), Filters.eq("phase", Open))).hinted(BySource.keys))
       .map(decode(_, unit.now))
+  /** An attempt of the source's key whose staging may remain: one that is not cleaned. */
+  def uncleaned(unit: ReadUnit, owner: String, key: String): Option[MongoUpload] =
+    attempts.in(unit).first(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("key", key), Filters.eq("cleaned", false))).hinted(BySource.keys))
+      .map(decode(_, unit.now))
   def latest(unit: ReadUnit, owner: String, key: String, request: UUID): Option[MongoUpload] =
     attempts.in(unit).first(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("key", key), Filters.eq("request", request.toString)))
       .hinted(ByIntent.keys).sorted(Doc("attempt" -> Doc.int(-1)))).map(decode(_, unit.now))

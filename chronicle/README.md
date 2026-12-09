@@ -1603,9 +1603,10 @@ its revision (`Content.claimed`).
   (a document beyond the bound goes alone, as the unit's first), and the unit also writes at most the ownership
   document and the attempt's. A piece counts as its maximum (production: 320 KiB), so a clean-up deletes about a
   hundred pieces a unit, whatever they hold. Nothing of this storage is deployed, so a head without `bytes` is no
-  document of it and no path reads one. The unit that names a committed upload deletes nothing: the attempt's private
-  parts are removed in the units of the sweep's clearing that follow at once, and a storage failure of those leaves
-  the rest to the sweep. The document of `ch_ingests` also names the upload whose
+  document of it and no path reads one. The unit that names a committed upload deletes no piece, stride, head or name: it removes the ingest's
+  ownership document and the job checkpoints that the naming supersedes, documents of bounded size; the attempt's
+  private parts are removed in the units of the sweep's clearing that follow at once, and a storage failure of those
+  leaves the rest to the sweep. The document of `ch_ingests` also names the upload whose
   copied tail the source holds (`uploadTail`) until the clearing that removes it has ended, so that the sweep
   keeps that upload's maintenance, also when another writer took the ownership over and stopped. A part that is
   refused after some of its units committed (a lease that ended, a lost race) answers the refusal that ended it,
@@ -1618,6 +1619,17 @@ its revision (`Content.claimed`).
   bytes of the raw. A delta's parents that name base messages are looked up in batches of 512 ids a read unit; an id
   longer than a message's is looked up in the base's raw records only. A raw window seeks the piece covering its start and reads the following pieces up to its
   end, clipping both edges. Each window judges the session and visibility again in one snapshot.
+  **A purge and the files.** The unit of the purge tombstones the source and ends its open attempt `Aborted` with the
+  failure `purged`. From that commit no raw byte is read (every raw read goes through `Sources.readable`, which
+  refuses a tombstoned source), and no staged byte is read (only a commit reads them, and it reads its attempt, which
+  has ended, and its source, which is `gone`, in the unit that writes). A commit that began before the purge fails at
+  its next unit: writing units are serial across processes through the store's head, so such a unit conflicts with
+  the purge or meets its tombstone, and no unit of an upload writes after it. `deletePurged` removes the rest in
+  units of its own: the raw strides by the byte-capped clean-up of the uploads (about a hundred pieces a unit at
+  most, as above), then the staged parts, bytes and names of each attempt of the source's key that is not cleaned,
+  one attempt document written a unit to mark it cleaned, then the rows the purge removed before. Each unit that
+  answers that it did something removed a document or marked an attempt, so a stopped pass is resumed by the next
+  with nothing repeated. What stays is the attempt's document, its receipt and digests (see above). `MongoFilePurgeTest` holds each sentence.
 - **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
   of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
@@ -2389,7 +2401,7 @@ is several cases.
 
 | `CredentialsContract` | — | — | Accounts |
 | `IndexingReadPolicyContract` | — | 1 | Archive 1 |
-| `OwnerMutationsContract` | — | — | Accounts; one case also needs Uploads |
+| `OwnerMutationsContract` | — | — | Accounts |
 | `OwnerProfileContract` | — | 6 | none (includes one MongoDB profile-switch case) |
 | `RebuildRetirementContract` | — | 1 | none |
 | `RunAuthorizationContract` | — | 9 | none |
@@ -2405,6 +2417,7 @@ is several cases.
 | `MongoContentRowsTest` | 10 |
 | `MongoDecisionsTest` | 8 |
 | `MongoFileCommitTest` | 13 |
+| `MongoFilePurgeTest` | 2 |
 | `MongoFindTest` | 9 |
 | `MongoIngestTest` | 19 |
 | `MongoJobCostsTest` | 4 |
@@ -2429,8 +2442,9 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 69 suites and 651 cases with Accounts-gated registrations off. Besides Accounts,
-these cases depend on other parts:
+The MongoDB lane registers 73 suites and 714 cases: 36 legs of contracts with 398 cases, and 37 suites of the storage
+alone with 316, with Accounts-gated registrations off (counted from the JUnit XML of a run that the gate passed).
+Besides Accounts, these cases depend on other parts:
 
 - Archive: the Running-work case of `IndexingReadPolicyContract`, the 1,000-session scope case of
   `SearchIndexContract`, and the four Accounts cases of `SearchMaintenanceContract` (two also use a publication's

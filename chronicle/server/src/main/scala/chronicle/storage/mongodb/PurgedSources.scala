@@ -18,8 +18,10 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
       if (!source.tombstone) {
         val ingest = Ingests.get(view, owner, source.key)
         val scope = Published.get(view, id)
-        changes.admit(3L + ingest.size + scope.size, Sources.collection.entries + Epochs.collection.entries + queue.entries +
-          ingest.size * Ingests.collection.entries + scope.size * Published.collection.entries)
+        val upload = UploadRows.open(view, owner, source.key).size
+        changes.admit(3L + ingest.size + scope.size + upload, Sources.collection.entries + Epochs.collection.entries + queue.entries +
+          ingest.size * Ingests.collection.entries + scope.size * Published.collection.entries + upload * UploadRows.attempts.entries)
+        MongoFilePurge.abortUploads(view, source, storage.limits.unit)
         Sources.collection.in(view).put(Sources.document(source.copy(tombstone = true, published = None, producer = "", subagent = None)))
         if (scope.nonEmpty) Published.collection.in(view).delete(id.toString)
         if (ingest.nonEmpty) Ingests.delete(view, owner, source.key)
@@ -36,7 +38,8 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
   private def step(view: WriteUnit): Boolean = first(view, queue, Query.all).exists { marker =>
     val source = ContentRows.uuid(queue, "_id", marker.id)
     val range = Keys.under(Keys.id(source))
-    val erased = sourceRows.exists(remove(view, _, range)) || Rebuilds.eraseSource(view, source, storage.limits.unit) ||
+    val erased = sourceRows.filterNot(_ == RawStrides.collection).exists(remove(view, _, range)) || rawFiles(view, source) || uploadStaging(view, source) ||
+      Rebuilds.eraseSource(view, source, storage.limits.unit) ||
       first(view, GenerationDocs.collection, Query(Filters.eq("source", source.toString))).exists { generation =>
         val id = ContentRows.uuid(GenerationDocs.collection, "_id", generation.id)
         eraseGeneration(view, id) || remove(view, GenerationDocs.collection, Filters.eq("_id", generation.id))
@@ -59,6 +62,13 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
     if (!erased) remove(view, queue, Filters.eq("_id", marker.id))
     true
   }
+
+  /** The raw files' bytes by the byte-capped clean-up of the files' unit, not by the row count of [[remove]]. */
+  private def rawFiles(view: WriteUnit, source: UUID): Boolean =
+    MongoFilePurge.deleteRaw(view, source, storage.limits.unit.documents.toLong, storage.limits.unit.indexEntries.toLong, storage.limits.content)
+
+  private def uploadStaging(view: WriteUnit, source: UUID): Boolean =
+    Sources.get(view, source).exists(MongoFilePurge.deleteStaging(view, _, storage.limits.unit, storage.limits.content))
 
   private def eraseGeneration(view: WriteUnit, id: UUID): Boolean = {
     val range = Keys.under(Keys.id(id))
@@ -100,7 +110,8 @@ private[mongodb] object PurgedSources {
     Aggregates.lookup(queue.name, sourceField, "_id", Marker), Aggregates.`match`(Filters.exists(s"$Marker.0", false)), Aggregates.unset(Marker))
   private val Step = "deletePurged"
   private val SharingStep = "deletePurgedGroups"
-  // Ingest receipts retain only IDs and the digest and still decide replay after cleanup.
+  // Ingest receipts retain only IDs and the digest and still decide replay after cleanup. The raw files' strides are
+  // removed by `MongoFilePurge.deleteRaw` and the uploads' staging by `MongoFilePurge.deleteStaging`.
   val sourceRows = Vector(Revisions.collection, Heads.collection, Pieces.collection, RawStrides.collection)
   private val jobRows = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, EndedWindows.collection)
   private val generationRows = Vector(SearchDocs.vectors, PieceDocs.collection, PassageDocs.collection, SpanDocs.collection,

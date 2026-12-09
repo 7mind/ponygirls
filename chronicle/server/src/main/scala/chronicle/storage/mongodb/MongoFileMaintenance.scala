@@ -6,7 +6,15 @@ import java.util.UUID
 import org.bson.conversions.Bson
 import ponygirls.mongodb.WriteUnit
 
-/** Purge joins the owner's transaction, then its bounded physical deletion. Receipts and ended attempt states stay. */
+/** Purge joins the owner's transaction, then its bounded physical deletion. Receipts and ended attempt states stay.
+  *
+  * '''From the purge's commit nothing is readable.''' The unit of the purge tombstones the source and ends its open
+  * attempt `Aborted` ([[abortUploads]]). A raw byte is read through `Sources.readable`, which refuses a tombstoned
+  * source, and an upload's staged byte only by a commit, which reads the attempt (an ended one is not writable) and
+  * its source (a tombstoned one is `gone`) in the same unit as it writes. Writing units are serial across processes
+  * ([[PurgedSources]], the store's head), so a unit of an upload that was open before the purge committed fails
+  * `conflict-with-writer` and one that begins after it meets the tombstone and the ended attempt: no unit brings
+  * bytes back. The maintenance of the purge removes them afterwards, in units of [[deleteRaw]] and [[deleteStaging]]. */
 private[mongodb] object MongoFilePurge {
   /** Invoke in the unit that tombstones the source, counting one attempt document and its index entries if present. */
   def abortUploads(unit: WriteUnit, source: StoredSource, bounds: UnitBounds): Unit =
@@ -21,6 +29,22 @@ private[mongodb] object MongoFilePurge {
   def deleteRaw(unit: WriteUnit, source: UUID, documents: Long, entries: Long, limits: ContentLimits): Boolean = {
     Check(Sources.get(unit, source).exists(_.tombstone), "internal", "raw purge requires a tombstoned source")
     Ingest.clear(unit, Vector(RawStrides.collection -> MongoFileBytes.source(source)), documents, entries, limits).nonEmpty
+  }
+
+  /** A deletion step after the tombstone: the staged parts, bytes and names of the first attempt of the purged source
+    * that is not cleaned, then the attempt's mark `cleaned`. One attempt document is written by a step, which the
+    * deletions leave room for. True while a step may find more to do; each step that answers true removed a document
+    * or marked an attempt, so the steps end. */
+  def deleteStaging(unit: WriteUnit, source: StoredSource, bounds: UnitBounds, limits: ContentLimits): Boolean = {
+    Check(source.tombstone, "internal", "upload staging purge requires a tombstoned source")
+    UploadRows.uncleaned(unit, source.owner, source.key).exists { a =>
+      val left = UploadSweep.cleanParts(unit, a.id, bounds.documents.toLong - 1, bounds.indexEntries.toLong - UploadRows.attempts.entries, limits)
+      if (left.isEmpty) {
+        bounds.admit(1, UploadRows.attempts.entries)
+        UploadRows.put(unit, a.copy(cleaned = true, writer = None))
+      }
+      true
+    }
   }
 }
 

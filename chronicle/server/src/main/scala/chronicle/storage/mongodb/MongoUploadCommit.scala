@@ -148,7 +148,9 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, placement: File
       }.left.foreach(found => replay = Some(found))
     }
     replay.getOrElse {
-      // This unit names the revision and deletes nothing: the attempt's private parts are removed afterwards, by the clearing that the sweep makes.
+      // This unit names the revision. It deletes no piece, stride, head or name: it removes the ingest's ownership
+      // document and the job checkpoints that the naming supersedes, documents of bounded size. The attempt's private
+      // parts are removed afterwards, by the clearing that the sweep makes.
       val receipt = writing(MongoUploads.CommitUnit) { (unit, a, found) =>
         val named = plan(unit, selected, found)
         bounds.admit(named.documents + 2L, named.indexEntries + attempts.entries + Ingests.collection.entries)
