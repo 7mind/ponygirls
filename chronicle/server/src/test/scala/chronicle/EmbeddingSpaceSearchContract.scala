@@ -396,6 +396,67 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     asked(changed,"a",Seen(Set(own),Set(plain),Set(once),Set.empty),"the member's job retried")
   }}
 
+  test("WR ruling 4, a retried job of an earlier revision: a session that is published at its head under another space, and whose head's job under the deployment's profile no retry took, is pending and its reader refused while that job is queued and while it runs, also where a retry had taken the job of an earlier revision of the session under that same profile, as a return to an earlier space leaves it; it is embedded once its head's job has published") { store { s =>
+    val first=s.config; val second=space(first,"space-2")
+    val own=published(s,"a","own",far)
+    // Owner b, under the first space: the job of the session's first revision fails for good, its owner retries it,
+    // and the retried job publishes.
+    val receipt=ingested(s,"b","grown"); val grown=receipt.sessionId
+    failed(s,"b",receipt.jobId,"model-http"); s.retry(receipt.jobId)
+    publish(s,claim(s,"b"),near)
+    s.share("b","a")
+    // Under the later space the session gets a newer revision, which is published there.
+    val middle=s.under(second)
+    publish(middle,claim(middle,"a"),far)
+    val newer=appended(middle,"b",grown)
+    val later=claim(middle,"b")
+    assertEquals(later.jobId,newer.jobId); publish(middle,later,far)
+    asked(middle,"a",Seen(Set(own,grown),Set.empty,Set.empty,Set.empty),"under the later space, published at its head")
+    // The return: the head's job under the first profile is a new row, and the retried job of the first revision,
+    // a row of that same profile, stays as it ended.
+    val back=s.under(first)
+    val head=headId(back,grown)
+    assertEquals(EmbeddingSpaceCases.jobs(back,grown).filter((key,_) => key._2==first.profile),Map((1,first.profile) -> receipt.jobId,(2,first.profile) -> head))
+    assertEquals((back.job(receipt.jobId).state,back.job(head).state),(JobState.Complete,JobState.Queued))
+    publish(back,claim(back,"a"),far)
+    val pending=Seen(Set(own),Set(grown),Set.empty,Set.empty)
+    asked(back,"a",pending,"after the return's start, the head's job queued")
+    val running=claim(back,"b")
+    assertEquals((running.jobId,back.job(head).state),(head,JobState.Running))
+    asked(back,"a",pending,"the head's job running")
+    publish(back,running,far)
+    asked(back,"a",Seen(Set(own,grown),Set.empty,Set.empty,Set.empty),"the head published")
+  }}
+
+  test("WR ruling 4, a second start under the same configuration: a session whose job its owner retried waits and its reader is answered, before that start and after it; the start, which retargets nobody, leaves the job its count of retries: the job's next annotation call is the second of the retry's budget, whose first was reserved before the start") { store { s =>
+    val next=space(s.config,"space-2")
+    val own=published(s,"a","own",far); val retried=published(s,"b","retried",near)
+    s.share("b","a")
+    val changed=s.under(next)
+    publish(changed,claim(changed,"a"),far)
+    val job=headId(changed,retried)
+    asked(changed,"a",Seen(Set(own),Set(retried),Set.empty,Set.empty),"published at its head, its job queued and never retried")
+    changed.retry(job)
+    val waiting=Seen(Set(own),Set.empty,Set(retried),Set.empty)
+    asked(changed,"a",waiting,"the job retried")
+    // A job's annotation calls are counted by its run and its count of retries (AnnotationAttempts), and nothing was
+    // reserved before the retry: the next call of the job's first window is the second one exactly where the count
+    // is the one under which the first was reserved.
+    def reserved(process: ContractStore): AnnotationReservation = {
+      val taken=claim(process,"b")
+      assertEquals(taken.jobId,job)
+      process.archive.reserveAnnotation(taken,IndexCheckpoints.annotation(taken,0,io.circe.Json.obj()),false)
+    }
+    assertEquals(reserved(changed),AnnotationReservation.Reserved(1),"the first call of the retry's budget")
+    val again=s.under(next)
+    assertEquals(again.spaceChanges.size,1,"the second start retargets nobody")
+    asked(again,"a",waiting,"after a second start under the same configuration")
+    // The earlier claim's lease ends, and the job is claimed again.
+    again.advance(301.seconds)
+    assertEquals(reserved(again),AnnotationReservation.Reserved(2),"the job's count of retries is the one it had before the start")
+    asked(again,"a",waiting,"the retried job claimed again")
+  }}
+
   test("N18: a reader is refused as before a change, and not with a change's two numbers, while a visible owner's target is a profile that is not registered, also while another session is pending; word search answers, and so do the three counts") { store { s =>
     val own=published(s,"a","own",near); val pending=published(s,"b","pending",near); val theirs=published(s,"c","theirs",near)
     s.share("b","a"); s.share("c","a")

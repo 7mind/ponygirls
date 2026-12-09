@@ -17,7 +17,7 @@ import scala.util.Using
 final class ModelMeasurementsTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
   import ArchiveStateFixtures.claim
-  import EmbeddingSpaceCases.{failed,headJob,space}
+  import EmbeddingSpaceCases.{annotated,failed,headJob,space,target}
   import EmbeddingSpaceSearchCases.{near,unmatched}
   import WindowReuseFixtures.{message,request}
   private def store(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
@@ -114,6 +114,26 @@ final class ModelMeasurementsTest extends munit.FunSuite {
     held(changed,"a retried session with a newer revision")((1,4),(0,0),(3,6))
     assertEquals(List(claim(changed,"b").jobId,claim(changed,"c").jobId),List(later.jobId,head(every)))
     held(changed,"their jobs running")((1,4),(0,0),(3,6))
+  }}
+
+  test("WR ruling 4, an owner whose target is another profile than the deployment's: its session that is published at its head under another embedding space, and whose head's job under the owner's own target no retry took, is of the class waiting, in sessions and in pieces, while that job is queued and while it runs; the archive is not being embedded again for it") { store { s =>
+    val first=s.config; val other=annotated(first,"another-annotation-model")
+    published(s,"a",1); val theirs=published(s,"b",3)
+    s.share("b",everyone)
+    // Owner b is rebuilt under another annotation identity, on the first embedding space: its target is that
+    // identity's profile, and the job of its session's head under that profile is a new row, queued.
+    val foreign=s.under(other)
+    foreign.rebuild("b")
+    val job=headJob(foreign,theirs,other.profile).getOrElse(fail("the rebuild queued no job under the other annotation identity's profile"))
+    val changed=s.under(space(first,"space-2"))
+    def retries: Long = changed.db.transaction(c => Sql.one(c,"SELECT annotation_retry_epoch FROM ch_jobs WHERE id=?",job)(_.getLong(1)).get)
+    assertEquals((target(changed,"b")._1,headJob(changed,theirs,changed.config.profile),changed.job(job).state,retries),(other.profile,None,JobState.Queued,0L),
+      "the owner of another annotation identity keeps its target and its queued job, which no retry took")
+    held(changed,"the job under the owner's own target queued")((0,0),(1,1),(1,3))
+    assertEquals((claim(foreign,"b").jobId,changed.job(job).state),(job,JobState.Running))
+    held(changed,"that job running")((0,0),(1,1),(1,3))
+    publish(changed,claim(changed,"a"))
+    held(changed,"the one pending session published")((1,1),(0,0),(1,3))
   }}
 
   test("a generation's pieces are the count that its publication recorded, and its own chunks where it recorded none") { store { s =>
