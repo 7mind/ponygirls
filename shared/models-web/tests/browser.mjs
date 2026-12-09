@@ -104,6 +104,15 @@ const parts = page => texts(view(page).locator('h2'));
 // Of the index card: its blocks in the page's order, by their classes, and each figure's class with its text.
 const indexBlocks = page => view(page).locator('.models-index > .card-body > *').evaluateAll(nodes => nodes.map(node => node.getAttribute('class')));
 const indexFigures = page => view(page).locator('.index-figures > span').evaluateAll(nodes => nodes.map(node => [node.getAttribute('class'), node.textContent]));
+// Of each figure of the index, the colour that its dot is drawn with: the computed background colour of the `::before`
+// of the element that carries the status classes (shared/ui-web/components.css, `.status::before`), beside what the
+// tokens `--warn-fg` and `--neutral-fg` compute to as a background colour at that element. A token is read from a probe
+// that is in the page for the reading alone, its property set through the CSSOM: no colour is written into a case,
+// whichever theme the page has, and a class name is not taken for a colour.
+const indexDots = page => view(page).locator('.index-figures > span').evaluateAll(figures => figures.map(figure => {
+  const computed = token => { const probe = document.createElement('span'); probe.style.backgroundColor = `var(${token})`; figure.append(probe); const colour = getComputedStyle(probe).backgroundColor; probe.remove(); return colour; };
+  return { dot: getComputedStyle(figure, '::before').backgroundColor, warn: computed('--warn-fg'), neutral: computed('--neutral-fg') };
+}));
 // What the fake has been asked, with what became of each request.
 const asked = page => page.evaluate(() => window.__modelsFake.calls.map(call => ({ resource: call.resource, aborted: call.aborted, answered: call.answered })));
 const made = async (page, resource) => (await asked(page)).filter(call => call.resource === resource).length;
@@ -283,6 +292,10 @@ try {
     // Under the notice the figures, and under them the line of the third figure, which is above 0 in the example.
     assert.deepEqual(await indexBlocks(page), ['notice', 'index-figures', 'index-hint']);
     assert.deepEqual([(await indexFigures(page))[2], await texts(view(page).locator('.models-index .index-hint'))], [['status status-warn', '3 found by words only'], [WORDS_ONLY_LINE]]);
+    // Both counts are above 0 here. What the classes draw: the second figure's dot has the colour of the plain status (`--neutral-fg`), the third's is amber (`--warn-fg`), and the two differ.
+    const [, waiting, apart] = await indexDots(page);
+    assert.deepEqual([(await indexFigures(page))[1], waiting.dot, apart.dot], [['status', '4,010,583 waiting'], waiting.neutral, apart.warn]);
+    assert.notEqual(apart.dot, waiting.dot, 'the dot of "found by words only" is not drawn as the dot of "waiting"');
     assert.deepEqual([await pressed(page, 'Range'), await made(page, 'history/24h'), await made(page, 'history/1h')], [['24 h'], 1, 1]);
   });
   await run('Chronicle\'s third figure is "found by words only" with the amber dot, and a line under the figures says what it counts while it is above 0; at 0 the figure is idle and the line is not in the page; another dashboard\'s figure is "failed" in red, without a line', async ({ page, open }) => {
@@ -291,6 +304,11 @@ try {
     const line = view(page).locator('.models-index .index-hint');
     assert.deepEqual([(await indexFigures(page))[2], await texts(line), await texts(line.locator('strong'))], [['status status-warn', '3 found by words only'], [WORDS_ONLY_LINE], ['Found by words only:']]);
     assert.deepEqual(await indexBlocks(page), ['index-figures', 'index-hint', 'models-bar'], 'the line stands under the figures, above their bar');
+    // What the classes draw: the dot has the colour of the token `--warn-fg` (amber), not that of the plain status (`--neutral-fg`), and is not the empty dot of the second figure, which is idle here.
+    const [, idle, apart] = await indexDots(page);
+    assert.equal(apart.dot, apart.warn, 'the dot of "found by words only" is drawn with --warn-fg');
+    assert.notEqual(apart.dot, apart.neutral, 'and not with --neutral-fg, the plain status\'s');
+    assert.notEqual(apart.dot, idle.dot, 'nor as the dot of an idle figure');
     // The next answer counts nothing there.
     const summary = mock('chronicle-models').summary;
     await answer(page, 'summary', { answer: { ...summary, index: { ...summary.index, embedded: summary.index.sources, failed: 0 } } });
