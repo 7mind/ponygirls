@@ -32,6 +32,11 @@ final class ModelMeasurementsTest extends munit.FunSuite {
     assertEquals(taken.jobId,receipt.jobId,"the owner's one claimable job")
     publish(s,taken); receipt.sessionId
   }
+  /** The session's next revision, one message more, ingested by the process of `s`. */
+  private def appended(s: ContractStore,owner: String,session: UUID): IngestReceipt = {
+    val head=s.headSnapshot(owner,session)
+    s.archive.ingest(owner,request(head.messages:+message(s"m${head.messages.size}",head.messages.size,"one message more about the topic"),Some(head.source),s.archive.session(owner,session).revision))
+  }
   /** The reader of every session of a case: the owner `a`, with whom the other owners share. */
   private val everyone="a"
   /** What the process of `s` counts of the archive at one moment, each class as its sessions and their pieces: the
@@ -67,17 +72,48 @@ final class ModelMeasurementsTest extends munit.FunSuite {
     held(changed,"a job failed for good")((2,3),(1,4),(1,3))
     publish(changed,claim(changed,"c"))
     held(changed,"the last pending session published")((3,7),(0,0),(1,3))
-    // The owner retries the failed job: its session is pending again.
+    // The owner retries the failed job: its session waits as before, and nothing is pending (the owner's decision of
+    // 2026-12-09).
     changed.retry(job)
-    held(changed,"the failed job retried")((3,7),(1,3),(0,0))
+    held(changed,"the failed job retried")((3,7),(0,0),(1,3))
     // A session that was never published is in no class.
     changed.archive.ingest("a",request(List(message("m0",0,"a new session about the topic"))))
-    held(changed,"a session that was never published")((3,7),(1,3),(0,0))
+    held(changed,"a session that was never published")((3,7),(0,0),(1,3))
     // Neither is a session of an owner whose indexing is off, nor one of a disabled owner.
     changed.chooseIndexing("b",false)
     held(changed,"an owner whose indexing is off")((3,7),(0,0),(0,0))
     changed.disable("c")
     held(changed,"a disabled owner")((2,3),(0,0),(0,0))
+  }}
+
+  test("WR (h), (i): a session whose failed job was retried, by the single retry or by Retry failed, one with a newer revision than its publication, and a retried one with a newer revision are of the class waiting, in sessions and in pieces, while their jobs are queued and while they run; the archive is not being embedded again for them, and is while a session that is published at its head has a job that no retry took") { store { s =>
+    val own=published(s,"a",1); val plain=published(s,"a",4); val single=published(s,"b",2); val every=published(s,"c",3)
+    s.share("b",everyone); s.share("c",everyone)
+    val changed=s.under(space(s.config,"space-2")); val profile=changed.config.profile
+    def head(session: UUID): UUID = headJob(changed,session,profile).getOrElse(fail(s"no job of the head of $session under the deployment's profile"))
+    held(changed,"published at their head, their jobs queued and never retried")((0,0),(4,10),(0,0))
+    // (c) Failed and retried by the single retry; (d) failed and retried by Retry failed.
+    failed(changed,"b",head(single),"model-http"); changed.retry(head(single))
+    held(changed,"a failed job retried by the single retry")((0,0),(3,8),(1,2))
+    failed(changed,"c",head(every),"model-http")
+    assertEquals(changed.retryFailed("c"),1L)
+    held(changed,"a failed job retried by Retry failed")((0,0),(2,5),(2,5))
+    // (b) A newer revision than the published one.
+    val newer=appended(changed,"a",own)
+    held(changed,"a newer revision than the published one")((0,0),(1,4),(3,6))
+    // The one session that waits to be embedded again as it stands is published; the job of the newer revision runs.
+    val taken=Iterator.continually(changed.archive.claim(Set(profile),ClaimScope.Owner("a"),300)).takeWhile(_.nonEmpty).flatten.toList
+    assertEquals(taken.map(_.jobId).toSet,Set(head(plain),newer.jobId))
+    taken.filter(_.sessionId==plain).foreach(publish(changed,_))
+    assertEquals(List(newer.jobId,head(single),head(every)).map(changed.job(_).state),List(JobState.Running,JobState.Queued,JobState.Queued))
+    held(changed,"every unfinished job is of a retried session or of one with a newer revision")((1,4),(0,0),(3,6))
+    // (f) A retried session gets a newer revision: the head's job is another row.
+    val retried=head(single)
+    val later=appended(changed,"b",single)
+    assertEquals((changed.job(retried).state,changed.job(later.jobId).state),(JobState.Failed,JobState.Queued),"the retried job ends superseded, and the head's job waits")
+    held(changed,"a retried session with a newer revision")((1,4),(0,0),(3,6))
+    assertEquals(List(claim(changed,"b").jobId,claim(changed,"c").jobId),List(later.jobId,head(every)))
+    held(changed,"their jobs running")((1,4),(0,0),(3,6))
   }}
 
   test("a generation's pieces are the count that its publication recorded, and its own chunks where it recorded none") { store { s =>

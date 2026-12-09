@@ -49,8 +49,9 @@ object EmbeddingSpaceSearchCases extends munit.Assertions {
   /** What a read answered: the sessions, or its refusal's code and detail. */
   def answered(read: => Set[UUID]): Either[(String,String),Set[UUID]] = try Right(read) catch { case refused: DomainError => Left((refused.code,refused.detail)) }
   /** A reader's sessions at one moment, each holding the word in its text: those published under the deployment's
-    * embedding space, those published under another one whose job under the deployment's profile is under way, the
-    * other ones published under another space, and those never published. */
+    * embedding space; those published under another one that are pending (published at their head, the head's job
+    * under the deployment's profile under way, and no retry took that job); the other ones published under another
+    * space; and those never published. */
   final case class Seen(embedded: Set[UUID],pending: Set[UUID],waiting: Set[UUID],unpublished: Set[UUID])
 }
 
@@ -113,6 +114,8 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
   protected def claimed(s: ContractStore,owner: String): Iterator[Claim] = Iterator.continually(s.archive.claim(Set(s.config.profile),ClaimScope.Owner(owner),300)).takeWhile(_.nonEmpty).flatten
   /** The job of the session's head under the profile of the process of `s`, as the store keeps it. */
   protected def job(s: ContractStore,session: UUID): JobRecord = s.job(headJob(s,session,s.config.profile).getOrElse(fail(s"no job of the head of $session under the deployment's profile")))
+  /** The id of that job. */
+  protected def headId(s: ContractStore,session: UUID): UUID = headJob(s,session,s.config.profile).getOrElse(fail(s"no job of the head of $session under the deployment's profile"))
 
   test("N13, N15, N19, U7.R22: one pending session of another owner, seen through a group, refuses a reader among any number of embedded ones, with the two numbers of the moment from the beginning to the last pending session; a reader who cannot see that session is not refused; an embedded session whose newer revision waits to be indexed refuses nobody; word search answers from every session throughout") { store { s =>
     val own=List("first","second","third").map(published(s,"a",_,near)).toSet
@@ -143,7 +146,7 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     asked(changed,"a",Seen(own+shared,Set.empty,Set.empty,Set.empty),"an embedded session's newer revision waits")
   }}
 
-  test("N14: a reader is refused while the job of a pending session is queued, running, deferred to the large lane, held with a back-off, and waiting behind a running job of an older revision; and by nothing once that job has published") { store { s =>
+  test("N14: a reader is refused while the job of a pending session is queued, running, deferred to the large lane and held with a back-off; once the session has a newer revision, whose job waits behind the running job of the older one, the session waits and the reader is answered; and it is embedded once the head's job has published") { store { s =>
     val own=published(s,"a","own",near); val theirs=published(s,"b","theirs",near)
     s.share("b","a")
     val changed=s.under(space(s.config,"space-2")); val profile=changed.config.profile
@@ -169,7 +172,9 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     val newer=appended(changed,"b",theirs)
     assertEquals(changed.job(newer.jobId).state,JobState.Queued)
     assertEquals(changed.archive.claim(Set(profile),ClaimScope.Owner("b"),300),None,"the head's job waits behind the running job of the older revision")
-    refused("waiting behind a running job of an older revision",JobState.Running)
+    // The owner's decision of 2026-12-09: a session that got new text since it was published refuses nobody.
+    assertEquals(changed.job(pending).state,JobState.Running)
+    asked(changed,"a",Seen(Set(own),Set.empty,Set(theirs),Set.empty),"a newer revision waits behind a running job of the older one")
     // The older job's lease ends; the head's job is claimed and publishes.
     changed.advance(301.seconds)
     val head=claim(changed,"b")
@@ -263,6 +268,132 @@ abstract class EmbeddingSpaceSearchContract(adapter: StoreAdapter) extends munit
     assertEquals(lane.drained(),(Nil,4),"no annotation request, and the 4 embedding parts of the 64 pieces")
     assertEquals(job(changed,atHead.sessionId).state,JobState.Complete)
     asked(changed,"a",Seen(Set(atHead.sessionId),Set.empty,Set(ahead.sessionId),Set.empty),"the queued job has published")
+  }}
+
+  // The waiting rule (the owner's decision of 2026-12-09): a session refuses its readers only while it waits to be
+  // embedded again as it stands. One that got a newer revision since it was published, and one whose job a retry
+  // took, waits. Each case asks by `asked`, which holds a waiting session to what the cases above hold one to.
+  test("WR (a), (b), (g): a session that got a newer revision since it was published waits, while the job of its head is queued and while it runs: beside a pending session its reader is refused with the embedded and the pending sessions alone in the two numbers, and without one is answered; no route by meaning holds the session, whose piece is nearer to the query than every embedded one, and the lexical modes find it; it is embedded once its head is published") { store { s =>
+    val own=published(s,"a","own",far); val theirs=published(s,"b","theirs",near); val grown=published(s,"c","grown",near)
+    s.share("b","a"); s.share("c","a")
+    val changed=s.under(space(s.config,"space-2"))
+    publish(changed,claim(changed,"a"),far)
+    asked(changed,"a",Seen(Set(own),Set(theirs,grown),Set.empty,Set.empty),"published at their head, their jobs queued and never retried")
+    val newer=appended(changed,"c",grown)
+    assertEquals((changed.job(newer.jobId).state,changed.archive.session("c",grown).indexedRevision),(JobState.Queued,Some(1)))
+    asked(changed,"a",Seen(Set(own),Set(theirs),Set(grown),Set.empty),"a newer revision, its job queued, beside a pending session")
+    publish(changed,claim(changed,"b"),far)
+    asked(changed,"a",Seen(Set(own,theirs),Set.empty,Set(grown),Set.empty),"a newer revision, its job queued")
+    val running=claim(changed,"c")
+    assertEquals((running.jobId,changed.job(newer.jobId).state),(newer.jobId,JobState.Running))
+    asked(changed,"a",Seen(Set(own,theirs),Set.empty,Set(grown),Set.empty),"a newer revision, its job running")
+    publish(changed,running,far)
+    asked(changed,"a",Seen(Set(own,theirs,grown),Set.empty,Set.empty,Set.empty),"the head published")
+  }}
+
+  test("WR (c), (d), (e), (f): a session whose failed job its owner retries, by the single retry or by Retry failed, waits while the retried job is queued and while it runs, and refuses nobody; it waits when that job fails again, and is embedded and found once it has published; retried again and then given a newer revision, whose job is another row that no retry took, it waits until its head is published") { store { s =>
+    val own=published(s,"a","own",far); val single=published(s,"b","single",near); val every=published(s,"c","every",near)
+    s.share("b","a"); s.share("c","a")
+    val changed=s.under(space(s.config,"space-2"))
+    publish(changed,claim(changed,"a"),far)
+    val (singleJob,everyJob)=(headId(changed,single),headId(changed,every))
+    asked(changed,"a",Seen(Set(own),Set(single,every),Set.empty,Set.empty),"published at their head, their jobs queued and never retried")
+    failed(changed,"b",singleJob,"model-http"); failed(changed,"c",everyJob,"model-http")
+    val both=Seen(Set(own),Set.empty,Set(single,every),Set.empty)
+    asked(changed,"a",both,"both jobs failed for good")
+    changed.retry(singleJob)
+    assertEquals(changed.job(singleJob).state,JobState.Queued)
+    asked(changed,"a",both,"one retried by the single retry, queued")
+    assertEquals(changed.retryFailed("c"),1L)
+    assertEquals(changed.job(everyJob).state,JobState.Queued)
+    asked(changed,"a",both,"the other retried by Retry failed, queued")
+    val (first,second)=(claim(changed,"b"),claim(changed,"c"))
+    assertEquals(List(first.jobId,second.jobId).map(taken => taken -> changed.job(taken).state),List(singleJob -> JobState.Running,everyJob -> JobState.Running))
+    asked(changed,"a",both,"both retried jobs running")
+    // (e) The one fails again, at once; the other publishes.
+    changed.archive.fail(first,unmatched,IndexingStage.Annotation)
+    assertEquals(changed.job(singleJob).state,JobState.Failed)
+    publish(changed,second,far)
+    val one=Seen(Set(own,every),Set.empty,Set(single),Set.empty)
+    asked(changed,"a",one,"a retried job failed again, the other published")
+    // (f) Retried again, and then a newer revision: the head's job is another row.
+    changed.retry(singleJob)
+    asked(changed,"a",one,"retried again")
+    val newer=appended(changed,"b",single)
+    assertEquals((changed.job(singleJob).state,changed.job(newer.jobId).state),(JobState.Failed,JobState.Queued),"the retried job ends superseded, and the head's job waits")
+    asked(changed,"a",one,"a newer revision after the retry, its job queued")
+    val head=claim(changed,"b")
+    assertEquals(head.jobId,newer.jobId)
+    asked(changed,"a",one,"a newer revision after the retry, its job running")
+    publish(changed,head,far)
+    asked(changed,"a",Seen(Set(own,every,single),Set.empty,Set.empty,Set.empty),"the head published")
+  }}
+
+  test("WR, the single retry of a job that had not failed: a session whose queued job, or whose running job, its owner retries waits from then on, and its reader is refused for the other pending sessions alone") { store { s =>
+    val own=published(s,"a","own",far); val waited=published(s,"b","waited",near); val ran=published(s,"c","ran",near)
+    s.share("b","a"); s.share("c","a")
+    val changed=s.under(space(s.config,"space-2"))
+    publish(changed,claim(changed,"a"),far)
+    val taken=claim(changed,"c")
+    assertEquals((changed.job(headId(changed,waited)).state,changed.job(taken.jobId).state),(JobState.Queued,JobState.Running))
+    asked(changed,"a",Seen(Set(own),Set(waited,ran),Set.empty,Set.empty),"one job queued and one running, neither retried")
+    changed.retry(headId(changed,waited))
+    asked(changed,"a",Seen(Set(own),Set(ran),Set(waited),Set.empty),"the queued job retried")
+    changed.retry(taken.jobId)
+    assertEquals(changed.job(taken.jobId).state,JobState.Queued)
+    asked(changed,"a",Seen(Set(own),Set.empty,Set(waited,ran),Set.empty),"the running job retried")
+  }}
+
+  test("WR (j), a third space while such jobs are queued: the start that adopts another model ends them, and the jobs that it queues under its profile are the change's own: a session that is published at its head is pending and refuses its reader, the one whose job under the second profile a retry had taken among them; the one whose head is ahead of its publication waits") { store { s =>
+    val first=s.config; val second=space(first,"space-2"); val third=space(first,"space-3")
+    val own=published(s,"a","own",near); val retried=published(s,"b","retried",near); val grown=published(s,"c","grown",near)
+    s.share("b","a"); s.share("c","a")
+    val middle=s.under(second)
+    publish(middle,claim(middle,"a"),near)
+    val earlier=headId(middle,retried)
+    failed(middle,"b",earlier,"model-http"); middle.retry(earlier)
+    appended(middle,"c",grown)
+    asked(middle,"a",Seen(Set(own),Set.empty,Set(retried,grown),Set.empty),"under the second space: a retried job and a newer revision, both queued")
+    val last=s.under(third)
+    assertEquals(last.job(earlier).state,JobState.Failed,"the retried job of the second profile is ended")
+    assertEquals(List(own,retried,grown).map(session => job(last,session).state),List.fill(3)(JobState.Queued))
+    asked(last,"a",Seen(Set.empty,Set(own,retried),Set(grown),Set.empty),"after the start under the third space")
+    List("a","b","c").foreach(owner => publish(last,claim(last,owner),near))
+    asked(last,"a",Seen(Set(own,retried,grown),Set.empty,Set.empty,Set.empty),"every job of the third profile published")
+  }}
+
+  test("WR ruling 2, a return to the earlier space over a job that a retry took in that profile's earlier life: the start writes the job's row again as the change's own, so its session, published at its head under the space that is left, is pending and its reader refused; once its owner retries the job the session waits and the reader is answered") { store { s =>
+    val first=s.config; val second=space(first,"space-2")
+    val own=published(s,"a","own",far)
+    // Owner b: the job fails for good, its owner retries it, and the retried job publishes.
+    val receipt=ingested(s,"b","replaced"); val replaced=receipt.sessionId
+    failed(s,"b",receipt.jobId,"model-http"); s.retry(receipt.jobId)
+    publish(s,claim(s,"b"),near)
+    s.share("b","a")
+    val middle=s.under(second)
+    List("a","b").foreach(owner => publish(middle,claim(middle,owner),far))
+    asked(middle,"a",Seen(Set(own,replaced),Set.empty,Set.empty,Set.empty),"embedded again under the later space")
+    val back=s.under(first)
+    assertEquals((headJob(back,replaced,first.profile),back.job(receipt.jobId).state),(Some(receipt.jobId),JobState.Queued),"the job of the earlier profile is written again")
+    publish(back,claim(back,"a"),far)
+    asked(back,"a",Seen(Set(own),Set(replaced),Set.empty,Set.empty),"after the return's start")
+    back.retry(receipt.jobId)
+    asked(back,"a",Seen(Set(own),Set.empty,Set(replaced),Set.empty),"the job retried after the return")
+  }}
+
+  test("WR ruling 2, an owner's rebuild over a job that a retry took: the rebuild writes the job's row again as its own, so its session is of the class of a member whose job no retry took, pending while it is published at its head under another space, and its reader is refused; once its owner retries the member's job the session waits") { store { s =>
+    val own=published(s,"a","own",far); val plain=published(s,"b","plain",near); val once=published(s,"c","once",near)
+    s.share("b","a"); s.share("c","a")
+    val changed=s.under(space(s.config,"space-2")); val profile=changed.config.profile
+    publish(changed,claim(changed,"a"),far)
+    val retried=headId(changed,once)
+    failed(changed,"c",retried,"model-http"); changed.retry(retried)
+    asked(changed,"a",Seen(Set(own),Set(plain),Set(once),Set.empty),"before the rebuilds")
+    List("b","c").foreach(owner => changed.rebuild(owner))
+    assertEquals((headJob(changed,once,profile),changed.job(retried).state,job(changed,plain).state),(Some(retried),JobState.Queued,JobState.Queued),"the rebuild writes the retried job's row again")
+    asked(changed,"a",Seen(Set(own),Set(plain,once),Set.empty,Set.empty),"the members of both rebuilds queued")
+    changed.retry(retried)
+    asked(changed,"a",Seen(Set(own),Set(plain),Set(once),Set.empty),"the member's job retried")
   }}
 
   test("N18: a reader is refused as before a change, and not with a change's two numbers, while a visible owner's target is a profile that is not registered, also while another session is pending; word search answers, and so do the three counts") { store { s =>
