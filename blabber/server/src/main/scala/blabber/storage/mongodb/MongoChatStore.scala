@@ -25,7 +25,7 @@ final class MongoChatStore(store: MongoStore, retrieval: MongoRetrieval, standin
 
 object MongoChatStore {
   import ChatDocuments.{Messages, Participants, Rooms, Layouts, ParticipantCounter, messageId, post}
-  import Filters.{and, eq as equal, gt, gte, lt, lte, ne, or, size}
+  import Filters.{and, eq as equal, gt, gte, lt, lte, ne as notEqual, or, size}
 
   private val MessageIndexes = List(index("sequence", "room", "seq"), index("due", "room", "createdAt"), index("request", "sender.id", "requestId"))
   private val ParticipantIndexes = List(index("room", "room", "id"), index("owner", "owner", "room"))
@@ -71,7 +71,7 @@ object MongoChatStore {
       val last = messages.first(Query(scope).sorted(Newest).projected(Projections.include("createdAt"))).map(Stored(Messages, _).instant("createdAt"))
       def capped(filter: Bson): Int = if (unreadCap <= 0) 0 else messages.all(Query(filter).projected(IdOnly).limited(unreadCap)).size
       val reading = active.find(p => p.kind == ParticipantKind.Human && p.owner == reader.account).map { person =>
-        val unread = and(scope, Chat, gt("seq", person.ackedSeq), ne("sender.id", person.id))
+        val unread = and(scope, Chat, gt("seq", person.ackedSeq), notEqual("sender.id", person.id))
         Reading(person.ackedSeq, capped(unread), capped(and(unread, equal("to.id", person.id))))
       }
       RoomSummary(found, present.exists(_.owner == reader.account), count(ParticipantKind.Human, online = false), count(ParticipantKind.Agent, online = false),
@@ -92,7 +92,7 @@ object MongoChatStore {
       if (limit <= 0) Vector.empty else view.in(Messages).all(Query(filter).sorted(sort).limited(limit)).map(post(_).message)
     def pending(participant: Participant, after: Int, head: Int, limit: Int): Option[Pending] = room(participant.room).map { found =>
       val admission = if (participant.accept == Accept.Room) Query.all.filter else equal("actor", participant.owner)
-      val filter = and(inRoom(found.id), gt("seq", after), lte("seq", head), ne("sender.id", participant.id),
+      val filter = and(inRoom(found.id), gt("seq", after), lte("seq", head), notEqual("sender.id", participant.id),
         or(Public, equal("to.id", participant.id)), admission)
       val kept = select(filter, Newest, limit).reverse
       val missed = if (kept.size < limit) 0 else Math.toIntExact(view.in(Messages).count(filter, None)) - kept.size
@@ -133,7 +133,7 @@ object MongoChatStore {
     private def putRoom(room: Room): Unit = put(Rooms, RoomEntries, ChatDocuments.room(room))
     private def update(p: Participant): Unit = {
       RowChecks.participant(p).foreach(refuse)
-      val others = and(forAccount(p.room, p.owner), ne("id", p.id))
+      val others = and(forAccount(p.room, p.owner), notEqual("id", p.id))
       def taken(filter: Bson): Boolean = view.in(Participants).first(Query(and(others, filter)).projected(IdOnly)).nonEmpty
       if (p.active && taken(and(equal("state", ParticipantState.Active.toString), equal("nick", p.nick)))) refuse("active handle taken")
       if (p.kind == ParticipantKind.Human && taken(equal("kind", ParticipantKind.Human.toString))) refuse("second person")
