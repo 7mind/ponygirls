@@ -232,7 +232,7 @@ final class MongoJobDocsTest extends munit.FunSuite {
       (owned.size.toLong, all.count(_.owner == "b").toLong, 0L))
     // The costs of a page, by a projection: a Running job that its owner's indexing no longer admits costs what it
     // costs parked.
-    def costs(indexing: Indexing): Vector[Long] = storage.reading(JobDocs.costs(_, JobDocs.owned(List("a")), indexing))
+    def costs(indexing: Indexing): Vector[Long] = storage.reading(JobDocs.costs(_, JobDocs.owned(List("a")), _ => indexing))
     assertEquals(costs(Indexing(true, 0L)), owned.map(row).toVector)
     val parked = owned.map(job => row(if (job.id == older.id) job.copy(state = JobState.Queued, attempts = 0, completed = 0, total = None) else job)).toVector
     assertEquals((costs(Indexing(false, 0L)), costs(Indexing(true, 3L))), (parked, parked))

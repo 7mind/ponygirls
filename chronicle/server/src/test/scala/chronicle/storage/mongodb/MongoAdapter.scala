@@ -153,9 +153,10 @@ final class MongoContractStore(val config: Config, fixture: MongoFixture) extend
     * order of owners' ids is the server's order of text ([[Keys.textOrder]]). */
   def queue: QueueSnapshot = storage.reading { unit =>
     val targets = Targets.all(unit)
-    val indexing = storage.ownersIndexing
-    val owners = Users.all(unit).flatMap(user => targets.get(user.id).map(target =>
-      user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, indexing.allowed, indexing.epoch)))
+    val owners = Users.all(unit).flatMap(user => targets.get(user.id).map { target =>
+      val indexing = storage.ownerIndexing(unit, user.id, None)
+      user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, indexing.allowed, indexing.epoch)
+    })
     QueueSnapshot(unit.now, queued(unit), owners.toMap, Keys.textOrder)
   }
   private def target(unit: WriteUnit, owner: String): OwnerTarget = Targets.get(unit, owner).getOrElse(throw new NoSuchElementException(s"no target of $owner"))

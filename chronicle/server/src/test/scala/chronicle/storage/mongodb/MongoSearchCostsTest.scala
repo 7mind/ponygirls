@@ -30,6 +30,8 @@ final class MongoSearchCostsTest extends munit.FunSuite {
   // The statements of a read, as the server names them ([[Statement.named]]).
   private val Epoch = "ch_epochs query"
   private val User = "ch_users query"
+  private val Acl = List(User, "ch_members query")
+  private val IndexedAcl = Acl :+ "ponygirls_indexing_preferences query"
   private val Target = "ch_targets query"
   private val Words = "ch_words aggregate"
   private val Scopes = "ch_published aggregate"
@@ -52,7 +54,7 @@ final class MongoSearchCostsTest extends munit.FunSuite {
     id
   }
 
-  test("the statements of each read and their plans: a lexical search of two words is ten statements under a budget, two of them the counts that choose the word the index is read by, and it reads the words' index by the rarer word and fetches the entries that hold it; a semantic search reads the scope documents of the owner and of each run a range of the vectors' keys, as many as the corpus holds; a hybrid search adds the lexical leg and the scores of the window; facets, a tag page and the hints' tags are one statement over the owner's scope documents; no statement reads a collection without an index") { started(Fixtures.config()) { (fixture, storage) =>
+  test("the statements of each read and their plans: a lexical search of two words is twelve statements under a budget, two of them the counts that choose the word the index is read by, and it reads the words' index by the rarer word and fetches the entries that hold it; a semantic search reads the scope documents of the owner and of each run a range of the vectors' keys, as many as the corpus holds; a hybrid search adds the lexical leg and the scores of the window; facets, a tag page and the hints' tags are one statement over the owner's scope documents; no statement reads a collection without an index") { started(Fixtures.config()) { (fixture, storage) =>
     def published(owner: String, pieces: List[String]): UUID = this.published(storage, owner, pieces)
     // 30 sessions of ten pieces: every piece holds `copper`, four of ten `bridge`, and seven pieces in all `quarry`.
     val sessions = List.tabulate(30)(source => published("a", List.tabulate(10)(piece => s"copper${if (piece % 3 == 0) " bridge" else ""}${if (source < 7 && piece == 4) " quarry" else ""}")))
@@ -78,43 +80,43 @@ final class MongoSearchCostsTest extends munit.FunSuite {
       def one(statements: Vector[Statement], named: String, index: Int = 0): Statement = statements.filter(_.named == named)(index)
       // A lexical search. The counts read the index alone; the search reads it by the rarer word: the entries that
       // hold it, each fetched, and the scope document of each that holds the other word too.
-      val two = cost("a lexical search of two words, under a budget", List(User, Words, Words, Words, Sessions, Rows, Described, Rows) ++ frame)(assertEquals(lexical("copper quarry", SessionScope.none, admitted), 7))
+      val two = cost("a lexical search of two words, under a budget", IndexedAcl ++ List(Words, Words, Words, Sessions, Rows, Described, Rows) ++ frame)(assertEquals(lexical("copper quarry", SessionScope.none, admitted), 7))
       assertEquals(Vector(one(two, Words, 0), one(two, Words, 1)).map(count => (count.plan, count.keys, count.documents)), Vector((Some(ByWords), entries, 0L), (Some(ByWords), rare, 0L)))
       val search = one(two, Words, 2)
       assertEquals(search.plan, Some(ByWords))
       assert(search.keys >= rare && search.keys <= 2 * rare + 2 && search.documents <= 2 * rare + 2, s"the index's keys of the rarer word, and a scope document for each entry that holds both: $search")
-      val single = one(cost("a lexical search of one word", List(User, Words) ++ hits ++ frame)(assertEquals(lexical("bridge", SessionScope.none, ReadBudget.unrestricted), 30)), Words)
+      val single = one(cost("a lexical search of one word", IndexedAcl ++ List(Words) ++ hits ++ frame)(assertEquals(lexical("bridge", SessionScope.none, ReadBudget.unrestricted), 30)), Words)
       assert(single.keys >= 130 && single.keys <= 2 * 130 + 2, s"the index's keys of the word, and a scope document for each entry: $single")
-      cost("a lexical search without a hit", List(User, Words) ++ frame)(assertEquals(lexical("absent", SessionScope.none, ReadBudget.unrestricted), 0))
-      cost("a lexical search of a text without a word", User :: frame)(assertEquals(lexical("!!!", SessionScope.none, ReadBudget.unrestricted), 0))
-      val empty = cost("a lexical search of the empty text", List(User, Scopes, Words) ++ hits ++ frame)(assertEquals(lexical("", SessionScope.none, ReadBudget.unrestricted), 30))
+      cost("a lexical search without a hit", IndexedAcl ++ List(Words) ++ frame)(assertEquals(lexical("absent", SessionScope.none, ReadBudget.unrestricted), 0))
+      cost("a lexical search of a text without a word", IndexedAcl ++ frame)(assertEquals(lexical("!!!", SessionScope.none, ReadBudget.unrestricted), 0))
+      val empty = cost("a lexical search of the empty text", IndexedAcl ++ List(Scopes, Words) ++ hits ++ frame)(assertEquals(lexical("", SessionScope.none, ReadBudget.unrestricted), 30))
       assertEquals((one(empty, Scopes).plan, one(empty, Scopes).documents, one(empty, Words).plan), (Some(ByOwner), 30L, Some(ByKey)))
-      cost("a lexical search under a scope of ids and of a producer's id", List(User, Sessions, Carrying, Words) ++ hits ++ frame)(
+      cost("a lexical search under a scope of ids and of a producer's id", IndexedAcl ++ List(Sessions, Carrying, Words) ++ hits ++ frame)(
         assertEquals(lexical("copper", SessionScope(sessions.take(3), List("session")), ReadBudget.unrestricted), 30))
       // A semantic search: the corpus as a whole, then the window, whose answer comes in two parts.
-      val semantic = cost("a semantic search, under a budget", List(User, Target, Scopes, Scopes, More, Words, Scopes, Sessions, Rows, Described, Rows) ++ frame)(assertEquals(ranked(SearchMode.Semantic, "", SessionScope.none, admitted), 30))
+      val semantic = cost("a semantic search, under a budget", IndexedAcl ++ List(Target, Scopes, Scopes, More, Words, Scopes, Sessions, Rows, Described, Rows) ++ frame)(assertEquals(ranked(SearchMode.Semantic, "", SessionScope.none, admitted), 30))
       val window = one(semantic, Scopes, 1)
       assertEquals((window.plan, window.documents), (Some(ByOwner), 30L + pieces), "the scope documents and the vectors that their runs hold, and no other vector")
       assert(window.keys >= 30L + pieces && window.keys <= 2 * 30L + pieces, s"each run a range of keys: $window")
-      val scoped = one(cost("a semantic search under a scope", List(User, Target, Scopes, Sessions, Scopes, Words, Scopes) ++ hits ++ frame)(
+      val scoped = one(cost("a semantic search under a scope", IndexedAcl ++ List(Target, Scopes, Sessions, Scopes, Words, Scopes) ++ hits ++ frame)(
         assertEquals(ranked(SearchMode.Semantic, "", SessionScope(sessions.take(3), Nil), ReadBudget.unrestricted), 3)), Scopes, 1)
       assertEquals((scoped.plan, scoped.documents), (Some(ByKey), 3L + 30L), "the scope's documents and their vectors")
-      cost("a hybrid search of two words", List(User, Target, Scopes, Scopes, More, Words, Words, Words, Words, "ch_words getmore", Words, Scopes) ++ hits ++ frame)(
+      cost("a hybrid search of two words", IndexedAcl ++ List(Target, Scopes, Scopes, More, Words, Words, Words, Words, "ch_words getmore", Words, Scopes) ++ hits ++ frame)(
         assertEquals(ranked(SearchMode.Hybrid, "copper quarry", SessionScope.none, ReadBudget.unrestricted), 30))
-      cost("a hybrid search of the empty text", List(User, Target, Scopes, Scopes, More, Words, Scopes) ++ hits ++ frame)(assertEquals(ranked(SearchMode.Hybrid, "", SessionScope.none, ReadBudget.unrestricted), 30))
+      cost("a hybrid search of the empty text", IndexedAcl ++ List(Target, Scopes, Scopes, More, Words, Scopes) ++ hits ++ frame)(assertEquals(ranked(SearchMode.Hybrid, "", SessionScope.none, ReadBudget.unrestricted), 30))
       // Facets and the tag catalog. Under a scope, and with a malformed filter, the corpus as a whole is asked first.
-      val counted = one(cost("facets", List(User, Scopes) ++ frame)(assertEquals(storage.facets("a", none, SessionScope.none, ReadBudget.unrestricted).tags.map(_.value), List("made", "synthetic"))), Scopes)
+      val counted = one(cost("facets", IndexedAcl ++ List(Scopes) ++ frame)(assertEquals(storage.facets("a", none, SessionScope.none, ReadBudget.unrestricted).tags.map(_.value), List("made", "synthetic"))), Scopes)
       assertEquals((counted.plan, counted.keys, counted.documents), (Some(ByOwner), 30L, 30L))
-      cost("facets under a scope", List(User, Scopes, Sessions, Scopes) ++ frame)(assertEquals(storage.facets("a", none, SessionScope(sessions.take(3), Nil), ReadBudget.unrestricted).tags.map(_.count), List(3, 3)))
-      cost("facets with a malformed filter", List(User, Scopes))(assertEquals(intercept[DomainError](storage.facets("a", none.copy(after = Some("0000-01-01T00:00:00Z")), SessionScope.none, ReadBudget.unrestricted)).code, "invalid"))
-      cost("a tag page", List(User, Scopes) ++ frame)(assertEquals(storage.tags("a", TagSearchQuery("ma", none, None, 10, SessionScope.none), ReadBudget.unrestricted), List(Facet("made", 30))))
+      cost("facets under a scope", IndexedAcl ++ List(Scopes, Sessions, Scopes) ++ frame)(assertEquals(storage.facets("a", none, SessionScope(sessions.take(3), Nil), ReadBudget.unrestricted).tags.map(_.count), List(3, 3)))
+      cost("facets with a malformed filter", IndexedAcl ++ List(Scopes))(assertEquals(intercept[DomainError](storage.facets("a", none.copy(after = Some("0000-01-01T00:00:00Z")), SessionScope.none, ReadBudget.unrestricted)).code, "invalid"))
+      cost("a tag page", IndexedAcl ++ List(Scopes) ++ frame)(assertEquals(storage.tags("a", TagSearchQuery("ma", none, None, 10, SessionScope.none), ReadBudget.unrestricted), List(Facet("made", 30))))
       // The hints: the reader's sources by the index of an owner's source keys, the descriptions of their heads, and
       // for a tag field the published tags, in the frame of a read of indexed content.
       val clock = java.time.Clock.systemUTC()
       val hints = new MongoExpressionHints(storage, storage.activity(ActivityClaimOrderView.default, clock), clock)
-      val tagged = cost("the hints of the archive's tags", List(User, Sessions, Described, Scopes) ++ frame)(assertEquals(hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("made", "synthetic")))
+      val tagged = cost("the hints of the archive's tags", Acl ++ List(Sessions, Described, "ponygirls_indexing_preferences query", Scopes) ++ frame)(assertEquals(hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 20).values, List("made", "synthetic")))
       assertEquals(one(tagged, Sessions).plan, Some(BySourceKey))
-      cost("the hints of the archive's projects", List(User, Sessions, Described))(assertEquals(hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Project), "", 20).values, List("project")))
+      cost("the hints of the archive's projects", Acl ++ List(Sessions, Described))(assertEquals(hints.read("a", ExpressionHintTarget.Archive(), Some(HintField.Project), "", 20).values, List("project")))
     } finally log.close()
   }}
 

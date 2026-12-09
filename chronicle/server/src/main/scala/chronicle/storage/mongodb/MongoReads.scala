@@ -71,17 +71,18 @@ private[mongodb] object Reads {
     * order: whether the reader may read the source ([[Sources.readable]]), `not-found`, "session not found",
     * otherwise and before anything is charged; the session's view charged; the view refused ([[Views.selected]]).
     * What the read then needs of the view's revision it asks afterwards: its extent ([[paged]]) or its document. */
-  def viewed(unit: ReadUnit, indexing: Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration]) = {
+  def viewed(unit: ReadUnit, ownerIndexing: String => Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration], Indexing) = {
     val source = Sources.readable(unit, reader, id, within).getOrElse(noSession)
+    val indexing = ownerIndexing(source.owner)
     budget.admit(viewCharge(source, indexing))
     val (selected, generation) = Views.selected(unit, source, selector, indexing, within)
-    (source, selected, generation)
+    (source, selected, generation, indexing)
   }
   /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by a statement that
     * answers nothing of the revision's envelope. `not-found`, "content view not found", a revision that the source
     * does not have. */
-  def paged(unit: ReadUnit, indexing: Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration], RevisionExtent) = {
-    val (source, selected, generation) = viewed(unit, indexing, reader, id, selector, budget, within)
+  def paged(unit: ReadUnit, ownerIndexing: String => Indexing, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, within: Option[FiniteDuration]): (StoredSource, ContentView, Option[ViewedGeneration], RevisionExtent) = {
+    val (source, selected, generation, _) = viewed(unit, ownerIndexing, reader, id, selector, budget, within)
     (source, selected, generation, Content.extent(unit, id, selected.revision, within).getOrElse(noView))
   }
 }

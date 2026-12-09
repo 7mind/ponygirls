@@ -221,7 +221,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     Check.contentPage(offset, limit)
     val within = PublicationPorts.unbudgeted(this)
     Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
-      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, within)
+      val (_, selected, generation, _) = Reads.paged(unit, ownerIndexing(unit, _, within), reader, id, selector, ReadBudget.unrestricted, within)
       generation.fold(PassagesResult(selected, PassageFormat.Unindexed, Nil, 0L, offset)) { held =>
         PassagesResult(selected, PassageFormat.ContextAwareProblems, Generations.passages(unit, held, offset, limit, within).toList, held.passages.toLong, offset)
       }
@@ -234,7 +234,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     Check.contentPage(offset, limit)
     val within = PublicationPorts.unbudgeted(this)
     Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
-      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, ReadBudget.unrestricted, within)
+      val (_, selected, generation, _) = Reads.paged(unit, ownerIndexing(unit, _, within), reader, id, selector, ReadBudget.unrestricted, within)
       val held = generation.getOrElse(throw DomainError("invalid", "passage spans require an indexed content view"))
       val passage = Generations.passage(unit, held, passageId, within).getOrElse(throw DomainError("not-found", "passage not found"))
       PassageSpansResult(selected, passageId, Generations.spans(unit, held, passage, offset, limit, within).toList, passage.spanCount, offset)

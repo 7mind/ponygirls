@@ -1,12 +1,14 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, DeclaredDirectoryRule, OwnerTarget, StorageFailure, StorageFailureClass}
+import chronicle.{AccessEpochs, ArchiveDeclaration, ArchiveLifecycle, ChronicleAccounts, DeclaredDirectoryRule, DeclaredUsers, DomainError, OwnerTarget,
+  PostgresLifecycle, StorageFailure, StorageFailureClass}
+import java.time.Clock
+import ponygirls.auth.{AccountFailure, ManagedToken}
+import ponygirls.auth.mongodb.{MongoAccountLifecycle, MongoAccounts}
 import ponygirls.mongodb.WriteUnit
 import scala.collection.mutable
 
-/** The start of the archive and its epochs: [[AccessEpochs]] whole, and of [[ArchiveLifecycle]] the start. The
-  * renewal of the claim order is the jobs' ([[JobPorts]]), and the two counts of imperative accounts are the account
-  * plane's, which this storage does not have ([[UnbuiltPorts]]).
+/** Archive startup, the imperative account counts, and the archive epochs. Claim order renewal belongs to [[JobPorts]].
   *
   * A start has one phase here, as on ClickHouse: no earlier release wrote this store, so there is nothing for a later
   * phase to complete. */
@@ -14,6 +16,9 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
   // AccessEpochs. Each reading is a unit that only reads: it waits for no unit that writes.
   def security(): Long = reading(Epochs.security)
   def indexing(): Long = reading(Epochs.indexing)
+
+  def activeImperativeAccounts(): Int = reading(view => MongoAccounts.reading(view, Clock.systemUTC(), ChronicleAccounts.rules)(_.activeImperativeUsers()))
+  def imperativeAccountsSealedByAnotherKey(keyId: String): Int = reading(MongoAccountLifecycle.imperativeAccountsSealedByAnotherKey(_, keyId))
 
   /** The database is laid out as a store of units, a store of another layout is refused before anything of it is
     * made, the collections and their indexes are made where they are missing (several statements, not atomic: what a
@@ -25,6 +30,7 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
     direct(_.prepare())
     reading(unit => Layout.held(unit).foreach(Layout.admit))
     direct(Catalogue.ensure)
+    prepareAccounts()
     val filled = writing(firstPhase(_, declaration))
     report(ArchiveLifecycle.startFillLine(filled))
   }
@@ -32,10 +38,9 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
   /** The first phase of a start, as far as this storage keeps what the phase works on; it returns the number of jobs
     * whose claim-order values it filled.
     *
-    * Everything that can refuse the phase is read and decided before its first write, the declaration's parts among
-    * it, each read once, inside the unit, and the jobs' step ([[JobPorts.startJobs]]); then the phase writes, the
-    * jobs' step first, and of its own only the documents that differ from the state it read. So a refused start has
-    * written nothing, and a second start with the same declaration writes nothing and moves no head.
+    * The shared account installation calls the archive projection after its checks, before changing fingerprints,
+    * sessions or tokens. The projection writes only documents that differ. A refusal rolls back the entire phase,
+    * including any layout it made; an unchanged declaration with no sessions to sweep moves no head.
     *
     *  1. The layout. A store without the layout's document is laid out: the document with [[Layout.Number]] and both
     *     counters at 0. A store of another number is refused, `migration-required`. A laid-out store that holds no
@@ -48,9 +53,8 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
     *     (state [[LifecyclePorts.LoginHeld]]). Each user whose login, credential or `enabled` differs in the end from
     *     what the store held advances the security epoch by one; a new user and a user written as it was advance
     *     nothing.
-    *  1. The switch of the imperative accounts and the configured tokens are read, so that a declaration that cannot
-    *     give them refuses the start. Neither is kept, no session is deleted and no imperative account is enabled:
-    *     they are the account plane's, which is not built on MongoDB.
+    *  1. Active imperative accounts are projected as enabled only while the master switch is on. The shared store
+    *     installs configured credentials and sweeps sessions; each session removed advances the security epoch.
     *  1. Every user without a target gets the declaration's preferred profile at epoch 0. No owner is retargeted: a
     *     start under another embedding space is the rule of a second registered space, which is not built on MongoDB.
     *  1. The unit's bound ([[UnitBounds]]). The phase is one unit, which grows with the users of the store and with
@@ -58,8 +62,7 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
     *     held by its id and by its login, and the target), one document and two entries for a user that differs, the
     *     counter where a user changed, a document for each profile and each space it registers, three where it lays
     *     the store out, and what the jobs' step writes. A phase beyond a bound is refused here, a storage failure of
-    *     the class `UnitTooLarge`, and the start fails so until its unit fits: production's bounds admit a first
-    *     start of some 12 000 declared users. */
+    *     the class `UnitTooLarge`. The runtime also counts the account adapter's writes in the same unit. */
   private def firstPhase(unit: WriteUnit, declaration: ArchiveDeclaration): Int = {
     // 1. The layout, before anything else of the store is read.
     val held = Layout.held(unit)
@@ -83,15 +86,20 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
       holders(user.login) = user.id
       StoredUser(user.id, user.login, user.enabled, user.admin, user.credential)
     }
-    val named = stated.map(_.id).toSet
+    val accountsEnabled = declaration.accountsEnabled
+    val active = if (accountsEnabled) MongoAccountLifecycle.activeProjections(unit).map { projection =>
+      val previous = known.getOrElse(projection.id, throw DomainError("internal", "active imperative account without a user row"))
+      previous.copy(enabled = true, credential = projection.passwordHash)
+    } else Vector.empty
+    val named = (stated.iterator ++ active.iterator).map(_.id).toSet
     // The declared users first and in their order: the order in which each login was found free.
-    val users = stated ++ known.valuesIterator.filterNot(user => named(user.id)).map(_.copy(enabled = false))
+    val users = stated ++ active ++ known.valuesIterator.filterNot(user => named(user.id)).map(_.copy(enabled = false))
     val differing = users.filterNot(user => known.get(user.id).contains(user))
     val changes = differing.count(user => known.get(user.id).exists(user.changes))
 
-    // 4. Read for their refusals.
-    declaration.accountsEnabled
-    declaration.tokens
+    val directory = DeclaredUsers.directoryOf(declared)
+    val managed = declaration.tokens.map(token => ManagedToken(token.id.toString, token.owner, token.hash, token.name,
+      ChronicleAccounts.stored(token.scopes, token.operateJobs))).toVector
 
     // 5. The targets.
     val targets = Targets.all(unit)
@@ -104,15 +112,23 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
       (if (changes > 0) Vector(Epochs.collection) else Vector.empty) ++ untargeted.map(_ => Targets.collection)
     limits.unit.admit(jobs.documents + written.size, jobs.indexEntries + written.map(_.entries.toLong).sum)
 
-    jobs.write(unit)
-    if (!laidOut) {
-      Layout.write(unit)
-      Epochs.lay(unit)
+    unit.admit(jobs.documents + written.size, jobs.indexEntries + written.map(_.entries.toLong).sum)
+    def project(): Unit = {
+      jobs.write(unit)
+      if (!laidOut) {
+        Layout.write(unit)
+        Epochs.lay(unit)
+      }
+      registered.foreach((collection, document) => collection.in(unit).insert(document))
+      differing.foreach(user => Users.put(unit, known.get(user.id), user))
+      Epochs.secure(unit, changes)
+      untargeted.foreach(owner => Targets.put(unit, owner, preferred))
     }
-    registered.foreach((collection, document) => collection.in(unit).insert(document))
-    differing.foreach(user => Users.put(unit, known.get(user.id), user))
-    Epochs.secure(unit, changes)
-    untargeted.foreach(owner => Targets.put(unit, owner, preferred))
+    try {
+      MongoAccounts.initializeLayout(unit)
+      MongoAccounts.writing(unit, Clock.systemUTC(), identity, ChronicleAccounts.rules, MongoAccountUnits.effects(unit, () => project()))(
+        _.install(accountsEnabled, directory, directory.users, Some(managed)))
+    } catch { case failure: AccountFailure => throw DomainError(failure.code, PostgresLifecycle.installationRefused) }
     jobs.filled
   }
 }

@@ -38,18 +38,14 @@ import scala.concurrent.duration.FiniteDuration
   * job list and the summary, which are `unavailable` otherwise, and not by the claim-order reads, which show such an
   * owner's jobs as `ProfileNotRun` without a rank.
   *
-  * A source's published revision is shown while its owner's indexing is on ([[StorageUnits.ownersIndexing]]). A
+  * A source's published revision is shown while its owner's indexing is on ([[StorageUnits.ownerIndexing]]). A
   * source that was removed is not shown, nor are its jobs; a job or a head whose revision the store does not hold is
   * left out, as on the other stores.
   *
   * `clock`: a read is judged at its instant (a lease, a hold, a report's age), not at the store's clock, as
   * PostgreSQL's index judges its reads by the clock it is given; a read never asks the store's clock. `catalog`: the
   * profiles the deployment executes; `order`: its claim order. The ranks of today's order are counted owner by owner
-  * in the order in which this store's claim asks the owners ([[JobDocs.textOrder]]).
-  *
-  * Where the account plane would attach: an owner's indexing choice is one value for every owner
-  * ([[StorageUnits.ownersIndexing]]); with a choice of each owner's own, a read would compare the indexing epoch of
-  * its unit with the one after it and refuse `unavailable` where it moved, as PostgreSQL's reads do. */
+  * in the order in which this store's claim asks the owners ([[JobDocs.textOrder]]). */
 final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: IndexProfileCatalog, order: ActivityClaimOrderView, clock: Clock) extends ActivityEvaluation(clock) {
   /** The viewing owner: `unauthorized` unless it is an enabled user with a target; where `registered`, `unavailable`
     * when its target is no profile that the store has registered. Two reads by the owner's id and one by the
@@ -57,7 +53,7 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
   private def viewer(unit: ReadUnit, owner: String, registered: Boolean, within: Option[FiniteDuration]): QueueSnapshot.Owner = {
     val target = Users.get(unit, owner, within).filter(_.enabled).flatMap(_ => Targets.get(unit, owner, within)).getOrElse(throw DomainError("unauthorized", "owner disabled"))
     Check(!registered || Registry.get(unit, target.profile, within).nonEmpty, "unavailable", "index profile has no verified descriptor")
-    val indexing = storage.ownersIndexing
+    val indexing = storage.ownerIndexing(unit, owner, within)
     QueueSnapshot.Owner(owner, true, target.profile, target.epoch, indexing.allowed, indexing.epoch)
   }
   /** What a read found of the viewer: its collectors' reports, its sources that were not removed, the jobs of those
@@ -83,7 +79,7 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
     * messages' where they have one, before the end and the start of its description. */
   private def corpus(read: Found, now: Instant): ActivityRows = {
     val collectors = read.heads.values.flatMap(source => read.revisions.get((source.id, source.head)).map(revision => source.id -> collector(revision.request.source.collectorNamespace, read.reports))).toMap
-    val indexing = storage.ownersIndexing
+    val indexing = Indexing(read.viewer.allowed, read.viewer.indexingEpoch)
     val jobs = read.jobs.toList.flatMap { job =>
       for (collectorId <- collectors.get(job.source); described <- read.revisions.get((job.source, job.revision))) yield {
         val request = described.request
@@ -116,9 +112,11 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
     * ([[JobDocs.textOrder]]), in which its claim asks them, so the ranks of today's order (`ahead`, `largeAhead`),
     * which are counted owner by owner, are the ranks of this store's claims. */
   private def queue(unit: ReadUnit, read: Found, at: Instant): QueueSnapshot = {
-    val indexing = storage.ownersIndexing
     val targets = Targets.all(unit)
-    val owners = Users.all(unit).flatMap(user => targets.get(user.id).map(target => user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, indexing.allowed, indexing.epoch))).toMap
+    val owners = Users.all(unit).flatMap(user => targets.get(user.id).map { target =>
+      val indexing = storage.ownerIndexing(unit, user.id, None)
+      user.id -> QueueSnapshot.Owner(user.id, user.enabled, target.profile, target.epoch, indexing.allowed, indexing.epoch)
+    }).toMap
     val own = read.jobs.map(_.id).toSet
     val others = JobDocs.read(unit, JobDocs.Unfinished).filterNot(job => own(job.id))
     val sources = others.map(_.source).distinct.grouped(MongoActivity.IdsAStatement).flatMap(Sources.all(unit, _)).toMap

@@ -24,6 +24,7 @@ private[mongodb] object Users {
     val stored = Stored(collection.name, document)
     StoredUser(stored.id, stored.text("login"), stored.flag("enabled"), stored.flag("admin"), stored.text("credential"))
   }
+  def insert(unit: WriteUnit, value: StoredUser): Unit = collection.in(unit).insert(document(value))
   def get(unit: ReadUnit, id: String): Option[StoredUser] = collection.in(unit).get(id).map(user)
   /** The same under the statement's own time bound (`within`; None: the store's bound of a statement): for a read
     * whose port bounds every statement of it. */
@@ -44,12 +45,15 @@ private[mongodb] object Users {
   def enable(unit: WriteUnit, id: String, enabled: Boolean): Unit = get(unit, id).foreach { known =>
     Epochs.secure(unit, if (put(unit, Some(known), known.copy(enabled = enabled))) 1 else 0)
   }
-  /** Who may read a source, in one place: the owners whose sessions `reader` may read in the unit's state. A reader
-    * reads its own while it is an enabled user, and nobody's otherwise. Sharing (the members of one group read each
-    * other's sessions) is the account plane's, which is not built on MongoDB, and would be decided here. */
-  def readable(unit: ReadUnit, reader: String): Vector[String] = get(unit, reader).filter(_.enabled).map(_.id).toVector
-  /** The same under the statement's own time bound. */
-  def readable(unit: ReadUnit, reader: String, within: Option[FiniteDuration]): Vector[String] = get(unit, reader, within).filter(_.enabled).map(_.id).toVector
+  /** The source owner and the reader must both be enabled. An owner needs no membership to read its own source. */
+  def canRead(unit: ReadUnit, reader: String, owner: String, within: Option[FiniteDuration]): Boolean =
+    get(unit, reader, within).exists(_.enabled) &&
+      (reader == owner || (Sharing.peers(unit, reader, within).contains(owner) && get(unit, owner, within).exists(_.enabled)))
+
+  def readable(unit: ReadUnit, reader: String): Vector[String] = readable(unit, reader, None)
+  def readable(unit: ReadUnit, reader: String, within: Option[FiniteDuration]): Vector[String] =
+    if (!get(unit, reader, within).exists(_.enabled)) Vector.empty
+    else reader +: Sharing.peers(unit, reader, within).filter(id => id != reader && get(unit, id, within).exists(_.enabled))
 }
 
 /** The owners' targets, a document each under the owner's id: the profile an owner's sources are indexed under, and
@@ -65,6 +69,8 @@ private[mongodb] object Targets {
   def get(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Option[OwnerTarget] =
     collection.in(unit).first(within.fold(Query.id(owner))(Query.id(owner).within)).map(target(_)._2)
   def all(unit: ReadUnit): Map[String, OwnerTarget] = collection.in(unit).all(Query.all).map(target).toMap
-  def put(unit: WriteUnit, owner: String, target: OwnerTarget): Unit =
-    collection.in(unit).put(Doc("_id" -> Doc.text(owner), "profile" -> Doc.text(target.profile), "epoch" -> Doc.long(target.epoch)))
+  private def document(owner: String, target: OwnerTarget): BsonDocument =
+    Doc("_id" -> Doc.text(owner), "profile" -> Doc.text(target.profile), "epoch" -> Doc.long(target.epoch))
+  def put(unit: WriteUnit, owner: String, target: OwnerTarget): Unit = collection.in(unit).put(document(owner, target))
+  def insert(unit: WriteUnit, owner: String, target: OwnerTarget): Unit = collection.in(unit).insert(document(owner, target))
 }

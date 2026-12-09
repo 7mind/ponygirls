@@ -1361,15 +1361,14 @@ generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseA
 
 `chronicle.storage.mongodb` (main sources of the server) is Chronicle's storage in one database of a MongoDB replica
 set, on the shared store of units of work (`shared/mongodb-runtime`; owner decision Q519). Its design is
-`docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It has what the storage on ClickHouse has and no more: the
-start's first phase and the epochs, content, Find, the context of a message, jobs, publications, the search index,
-Activity, the expression hints, the collectors and the upkeep of what publications leave. Not built on MongoDB, and
-no unit is to build them: the account plane and the owner's mutations, uploads, the raw files' port, the archive
+`docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It has archive startup, epochs, content, Find, the context
+of a message, jobs, publications, the search index, Activity, expression hints, collectors, publication upkeep,
+account units and run authorization. Not yet built on MongoDB: owner mutations and rebuild, uploads, the raw files' port, the archive
 index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the embedding
 parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
 **No configuration selects it and `Main` does not name it**:
-PostgreSQL is the only store a deployment can run on. Its code names no PostgreSQL class, `java.sql` type or SQL.
+PostgreSQL is the only store a deployment can run on.
 
 ```scala
 // One store for a process and a database.
@@ -1395,11 +1394,7 @@ has a part of its own below):
   A concern's building blocks are in further files of its own, and another concern reads and writes its documents
   through them (a job through `JobDocs`, a source through `Sources`, the generation of a view through
   `PublicationPorts.forView`).
-- **What answers `NotBuilt`** (an `UnsupportedOperationException` that says what is not built on MongoDB). No member
-  of a concern's trait does any more. The nine members of `UnbuiltPorts` do, and name no unit that would build them,
-  because they are outside what the storage on ClickHouse has: of the account plane and the owner's mutations
-  `ArchiveLifecycle.activeImperativeAccounts` and `imperativeAccountsSealedByAnotherKey` and the objects `accounts`,
-  `mutations` and `reindex`; of part uploads and the raw files' port `uploads` and `raws`; `archiveIndex`; and
+- **What answers `NotBuilt`.** `mutations`, `reindex`, `uploads`, `raws`, `archiveIndex`, and
   `SearchIndex.embeddingProgress`. And `IndexCheckpoints.windowDecision` does where a second embedding space of the
   claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
   rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
@@ -1442,13 +1437,12 @@ has a part of its own below):
   than `UnitBounds` admits is refused by the storage itself, `UnitTooLarge` (state `unit-bounds`), before its first
   write (`UnitBounds.admit`); what is beyond a concern's own bound is refused as the concern's part says. One
   document holds at most `MongoStore.DocumentBytes`. The storage's count is the one that bounds its units: it
-  declares nothing to the count that the runtime keeps of a unit for the stores in it (`WriteUnit.admit`, bounded by
-  `MongoLimits.unitDocuments` and `unitIndexEntries`), which would count the same documents again. So a storage
+  uses its own bounds for archive operations. Startup declares its projection and job writes to the runtime as well
+  so the runtime can bound them together with the shared account writes. A storage
   whose `UnitBounds` admit more than its store's limits do is refused where it is made, `IllegalArgumentException`,
   with both numbers.
-- The catalogue (`Catalogue`): every collection with its indexes, declared by its concern and made by a start: 31
-  collections, 9 of them with indexes beside the one of `_id`, 13 in all. Every collection begins with `ch_`. The
-  `_id` of a document is its key as text: a key of one component as it is, a key of several as `Keys` writes it (the
+- The catalogue (`Catalogue`) declares the Chronicle collections and indexes made by startup; these begin with
+  `ch_`. The shared account adapter declares its own collections. The `_id` of a document is its key as text: a key of one component as it is, a key of several as `Keys` writes it (the
   components joined by `/`, a text with `%` as `%25` and `/` as `%2F`, a number zero-padded so that keys order as the
   numbers do, in the digits `0` to `9` whatever the locale of the process).
   The start's own collections: `ch_layout` (one document, `chronicle`: the layout's number,
@@ -1459,38 +1453,39 @@ has a part of its own below):
   read is a `StorageFailure` of the class `Fault` (state `stored-row`), never a default.
 - **`AccessEpochs`.** `security()` and `indexing()` are each a unit that only reads; it waits for no unit that
   writes, of this process or another. The security counter advances in the unit of the change it counts
-  (`Epochs.secure`): there is no trigger. A start advances it for each user that changed, and a publication's start
-  and the sweep of the staged generations for each staged generation that they delete. Nothing advances the indexing
-  epoch on this store: it counts the switches of an owner's indexing, which is the account plane's. On a database
+  (`Epochs.secure`): changed projection rows, removed browser sessions, and deleted staged generations. The indexing
+  counter is not yet advanced by owner preference writes. On a database
   that no start laid out a reading is a `StorageFailure` of the class `Fault` (state `store-layout`), and
   `security-state` on a laid-out store without the counter.
 - **`ArchiveLifecycle.start`, its first phase.** The database is laid out as a store of units; a store of another
   layout number is refused, `migration-required`, before anything of it is made; the catalogue's collections and
-  indexes are made where they are missing; then one unit. Everything that can refuse the unit is read and decided
-  before its first write. A store without the layout's document is laid out (the document, both counters at 0); the
+  indexes and the shared accounts' collections are made where missing; then one transaction. A store without the layout's document is laid out (the document, both counters at 0); the
   declaration's profiles and spaces are registered or compared (`config` when one is described otherwise); every user
   the store knows is disabled and each declared user written, in the declaration's order (a login another user holds
-  at that point is the store's own refusal, a `StorageFailure` of the class `Fault`, state `login-held`); the switch
-  of the imperative accounts and the configured tokens are read, so that a declaration that cannot give them refuses
-  the start; every user without a target gets the preferred profile at epoch 0. What a start does with jobs is a step
+  at that point is the store's own refusal, a `StorageFailure` of the class `Fault`, state `login-held`). Active
+  imperative users are enabled exactly while the master switch is on. The shared store installs the fingerprints
+  and configured tokens and sweeps sessions under Chronicle's account rules. Both imperative-account counts read
+  the shared adapter in a snapshot. Every user without a target gets the preferred profile at epoch 0. What a start does with jobs is a step
   of the same unit (`JobPorts.startJobs`: the jobs' part below). The unit writes only the documents that differ from
   what it read, and the security epoch advances by one for each user whose login, credential or `enabled` differs in
   the end; a new user advances nothing. A start whose declaration the store already holds writes nothing and moves no
-  head; a refused start writes nothing. There is no later phase: no earlier release wrote this store. A start keeps
-  no token, deletes no session, enables no imperative account and retargets no owner: those are the account plane's
-  and the rule of a second embedding space. **What the phase's unit admits** (the port leaves it to the backend to
+  head if it has no sessions to sweep; a refused start commits nothing. There is no later phase. A start does not
+  retarget owners. **What the phase's unit admits** (the port leaves it to the backend to
   state): it writes two documents and three index entries for a user the store did not know, one document and two
   entries for a user that differs, the counter where a user changed, a document for each profile and space it
   registers, three where it lays the store out, and what the jobs' step writes; beyond the unit's bounds it is
-  refused `UnitTooLarge` before it writes, and the start fails so until its unit fits. Production's bounds admit a
-  first start of some 12 000 declared users. **A collection that exists with a collation of its own** is refused
+  refused `UnitTooLarge`. The runtime also counts the account adapter's writes in the same unit. **A collection that exists with a collation of its own** is refused
   where the start makes the catalogue's collections, a `StorageFailure` of the class `Fault` (state `store-layout`),
   and the unit does not run: the keys of this storage compare as their bytes, and under another collation two ids
   that differ can be one key (the runtime's `Direct.ensure`).
-- Where the account plane would attach: who may read a source is one function (`Users.readable`: a reader its own
-  sessions while it is an enabled user), every owner's indexing is one value (`StorageUnits.ownersIndexing`, an
-  `Indexing`: the configuration's default, in epoch 0), and a source's removal is one flag of its document
-  (`tombstone`, which the reads, the ingest, the claims, the publications and the searches ask and nothing sets).
+- **Accounts.** `MongoAccountUnits` joins the shared account adapter and Chronicle's user projection in the same
+  unit. `RunAuthorization` checks a browser credential and reads the security epoch from one snapshot. An enabled
+  reader can read its own sources and those of enabled users in a shared group; indexed reads and claims consult
+  the source owner's preference in that same unit. The owner mutation port that writes sharing and purge is not
+  yet built.
+
+Statement counts and timings below that predate account integration are baseline measurements: authorization and
+owner preferences add indexed lookups. The profiler suites check the actual statement sequences.
 
 **Content, Find and the context of a message** (unit C1 of the build; `MongoContentRows.scala`, `MongoContent.scala`,
 `MongoIngest.scala`, `MongoReads.scala`, `MongoFind.scala`). Built: `SessionArchive.ingest`; of `SessionReads`
@@ -2066,8 +2061,8 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   for a piece without a word, to the unit that writes it (`SearchEntry.entries`, which the server's own count of the
   keys confirms): 1 708 for a piece of the largest size that the profile admits (695 words of a fragment of 2 048
   bytes, 500 of a summary, 512 of 16 tags), so a unit of the largest pieces holds 58 of them.
-- **The corpus** is the published sources of the owners whose sessions the reader may read (`Users.readable`: an
-  enabled user its own) while the owners' indexing is on. It stands inside every statement that ranks, counts or
+- **The corpus** is the published sources of the owners whose sessions the reader may read (`Users.readable`), while
+  the owners' indexing is on. It stands inside every statement that ranks, counts or
   lists: `owner` among those owners, the filter (project and branch exactly, the start between the bounds'
   microseconds, each tag among the session's tags) and the scope. **A piece is of the corpus exactly when a run of
   its source's scope document holds its generation and its ordinal**: an entry of a staged generation, of a replaced
@@ -2227,7 +2222,7 @@ are those that the concerns state, each in the file of its hooks: Content, Find 
 (`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
 (`MongoSearchHooks.parts`), which are the six parts of the storage on ClickHouse. So the contracts that have a leg
 there have one here, which runs their cases of those parts with the assertions of the other legs. A registration that
-waits names a part that is not built on MongoDB: the account plane (`StorePart.Accounts`), uploads, the archive
+waits names an incomplete part: owner mutations still gate `StorePart.Accounts`; other missing parts are uploads, the archive
 index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
 (`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
 last phase is no case of this store, which has none

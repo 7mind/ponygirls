@@ -169,7 +169,7 @@ final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with 
     val giant = "x" * half + " é Needle in the middle é " + "y" * half
     val escaped = "m\"2\\"
     val id = storage.ingest("a", revision(identity(), 0, List("m0" -> "alpha needle", "big" -> giant, escaped -> "needle\twith an id to escape", "m3" -> "omega needle"))).sessionId
-    val frame = Vector("ch_sources query", "ch_users query", "ch_revisions query")
+    val frame = Vector("ch_sources query", "ch_users query", "ponygirls_indexing_preferences query", "ch_revisions query")
     // Find: the frame and the statement over the folds; the locators' charge; the ids.
     val taken = new Charged
     var result = Option.empty[SessionMessageSearchResult]
@@ -268,7 +268,7 @@ final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with 
     val megabytes = 3 * 1024 * 1024
     val large = storage.ingest("a", revision(identity(), 0, all).copy(metadata = plain.metadata.copy(title = "t" * megabytes))).sessionId
     val own = Some(5000L)
-    val frame = Vector("ch_sources query" -> own, "ch_users query" -> own, "ch_revisions query" -> own)
+    val frame = Vector("ch_sources query" -> own, "ch_users query" -> own, "ponygirls_indexing_preferences query" -> own, "ch_revisions query" -> own)
     def cost(what: String, expected: Vector[String])(read: UUID => Any): Unit = {
       val (of, ofLarge) = (sent(fixture) { read(id); () }, sent(fixture) { read(large); () })
       println(s"chronicle-mongodb cost: $what: ${of.size} statements, bytes answered: ${of.map(statement => s"${statement.named} ${statement.bytes}").mkString(", ")}")
@@ -328,7 +328,7 @@ final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with 
         val statements = sent(fixture) { val error = intercept[DomainError](read(charged.budget)); assertEquals((error.code, error.detail), ("not-found", "session not found")) }
         assertEquals((charged.taken, statements.map(_.named)), (Nil, asked), s"reader $reader, session $session")
       }
-    nobody("b", id, Vector("ch_sources query", "ch_users query"))
+    nobody("b", id, Vector("ch_sources query", "ch_users query", "ch_members query"))
     nobody("a", UUID.randomUUID(), Vector("ch_sources query"))
     storage.writing(Users.enable(_, "a", false))
     nobody("a", id, Vector("ch_sources query", "ch_users query"))
