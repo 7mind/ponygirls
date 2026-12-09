@@ -7,7 +7,7 @@ import blabber.support.{ChatSuite, NoAccounts}
 import blabber.support.Fixtures.*
 import cats.effect.IO
 import ponygirls.auth.IndexingPolicy
-import ponygirls.mongodb.{Doc, ServerSuite, Stored, TestDatabase}
+import ponygirls.mongodb.{Doc, MongoFailure, ServerSuite, Stored, TestDatabase}
 import ponygirls.retrieval.mongodb.MongoRetrieval
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.util.Try
@@ -63,6 +63,28 @@ final class MongoChatInvariantsSuite extends ChatSuite {
         } yield ()
       }
     })
+  }
+
+  test("a caught refusal to read a malformed room also aborts a writing unit") {
+    run(MongoAdapter.database.use { db => MongoAdapter.open(db).use { store =>
+      val built = MongoBlabberStorage(store, Projection, None, Policy, NoAccounts)
+      val malformed = "malformed"
+      def storedRow(error: Throwable): Boolean = error match {
+        case failure: MongoFailure => failure.kind == MongoFailure.Kind.StoredRow
+        case _ => false
+      }
+      for {
+        _ <- built.migrate
+        (room, _) <- attach(built.chat)
+        _ <- IO.blocking(store.write { view => view.admit(1, 1); view.in(Rooms).insert(Doc("_id" -> Doc.text(malformed))) })
+        outcome <- built.chat.transaction { tx =>
+          tx.setTopic(room.id, "not committed")
+          assert(Try(tx.room(malformed)).failed.toOption.exists(storedRow))
+        }.attempt
+        kept <- built.chat.read(_.room(room.id))
+        _ = assertEquals((outcome.left.toOption.exists(storedRow), kept), (true, Some(room)))
+      } yield ()
+    } })
   }
 
   test("migrate refuses a lost chat layout and an occupied counter cannot replace an existing participant") {
