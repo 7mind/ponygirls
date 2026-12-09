@@ -10,7 +10,7 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{Claiming, ControlledFixtures, IndexUnderTest}
 import scala.util.Random
 
-/** The search rules of this store, against the owned server: its words (`words-v1`), its ranking held against the
+/** The search rules of this store, against the owned server: the shared word rule, its ranking held against the
   * in-memory index, which fuses by `Fusion.rank`, and the accounts' preference rows in both shapes an account adapter
   * may keep them in. Each case has a database of its own. */
 final class ClickHouseSearchSuite extends ServerSuite {
@@ -41,7 +41,7 @@ final class ClickHouseSearchSuite extends ServerSuite {
   private def told(page: RetrievalPage): (List[(String, String, InputChunk, Option[String], Option[String])], Long, CountScope, Option[Int], Long) =
     (page.hits.map(hit => (hit.id, hit.version, hit.chunk, hit.profile, hit.embeddingSpace)), page.total, page.countScope, page.rankingLimit, page.pending)
 
-  store.test("words-v1: every word of the text, folded as letters of any script, no stemming, no syntax; the score is the number of a chunk's words that are words of the text; all of it as the in-memory index has it") { db =>
+  store.test("shared lexical rule: whole words, English stems, phrases, disjunction and negation; exact occurrence credit") { db =>
     val texts = List(
       "plain" -> List("Alpha beta gamma"), "repeated" -> List("alpha ALPHA Alpha beta", "alpha"), "cyrillic" -> List("Привет, МИР! Ёж"), "accented" -> List("ÄRGER über Öl"),
       "running" -> List("running runs runner"), "joined" -> List("alpha-beta_gamma/delta"), "digits" -> List("x1y2 2024 v2"), "quoted" -> List("\"alpha beta\" or -gamma"),
@@ -56,18 +56,23 @@ final class ClickHouseSearchSuite extends ServerSuite {
         val page = index.search(query(RetrievalMode.Lexical).copy(text = text))
         (page.hits.map(hit => (hit.id, hit.chunk, hit.score)), page.total)
       }
+      pair.each { index =>
+        def ids(text: String): List[(String, Double)] = found(index, text)._1.map(hit => (hit._1, hit._3))
+        assertEquals(ids("ALPHA"), List("repeated" -> 3.0, "best" -> 2.0, "joined" -> 1.0, "nul" -> 1.0, "plain" -> 1.0, "quoted" -> 1.0))
+        assertEquals(found(index, "alpha")._1.collectFirst { case ("best", chunk, _) => chunk.id }, Some("c1"), "of equal chunks the first of the source")
+        assertEquals(ids("привет МИР"), List("cyrillic" -> 2.0))
+        assertEquals(ids("run"), List("running" -> 2.0))
+        assertEquals(ids("\"alpha beta\""), List("repeated" -> 4.0, "best" -> 3.0, "joined" -> 2.0, "nul" -> 2.0, "plain" -> 2.0, "quoted" -> 2.0))
+        assertEquals(ids("alpha or gamma"), List("repeated" -> 3.0, "best" -> 2.0, "joined" -> 1.0, "nul" -> 1.0, "plain" -> 1.0, "quoted" -> 1.0))
+        assertEquals(ids("-gamma"), List("cyrillic", "accented", "best", "greek", "digits", "nul", "repeated", "running", "wordless").map(_ -> 0.0))
+        assertEquals(ids("or"), Nil)
+        assertEquals(ids("alphabeta"), Nil)
+        assertEquals(ids("!!!"), Nil)
+        assertEquals(ids("").map(_._2).distinct, List(0.0))
+        assertEquals(ids("").size, texts.size)
+        assertEquals(intercept[RetrievalError](index.search(query(RetrievalMode.Lexical).copy(text = "alpha\u0000beta"))).code, "invalid")
+      }
       asked.foreach(text => assertEquals(found(pair.clickhouse, text), found(pair.memory, text), text))
-      // The rule itself, stated once beside the comparison.
-      def ids(text: String): List[(String, Double)] = found(pair.clickhouse, text)._1.map(hit => (hit._1, hit._3))
-      assertEquals(ids("ALPHA"), List("repeated" -> 3.0, "best" -> 2.0, "joined" -> 1.0, "nul" -> 1.0, "plain" -> 1.0, "quoted" -> 1.0))
-      assertEquals(found(pair.clickhouse, "alpha")._1.collectFirst { case ("best", chunk, _) => chunk.id }, Some("c1"), "of equal chunks the first of the source")
-      assertEquals(ids("привет МИР"), List("cyrillic" -> 2.0))
-      assertEquals(ids("run"), Nil)
-      assertEquals(ids("alphabeta"), Nil)
-      assertEquals(ids("!!!"), Nil)
-      assertEquals(ids("").map(_._2).distinct, List(0.0))
-      assertEquals(ids("").size, texts.size)
-      assertEquals(intercept[RetrievalError](pair.clickhouse.search(query(RetrievalMode.Lexical).copy(text = "alpha\u0000beta"))).code, "invalid")
     }
   }
 
