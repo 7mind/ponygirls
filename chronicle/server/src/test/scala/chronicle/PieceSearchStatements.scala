@@ -18,7 +18,11 @@ package chronicle
   * [[archiveRanks]], [[archiveRows]]). And since unit C of the one retrieval
   * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 5 and 10.2) the eleven statements of Search's semantic
   * and hybrid searches, places 8 to 18, are the statements of the retrieval of pieces ([[PieceRetrieval]]) and no
-  * build's before it: the thirteen of that build that stood there are in the unit's record with each difference. */
+  * build's before it: the thirteen of that build that stood there are in the unit's record with each difference.
+  * And since unit AL of the campaign of the embedding models (the admitted list) two of those, the walks of the
+  * vector index without a filter, a scope and a word leg, places 8 and 16, have the admitted sessions as a list of
+  * ids ([[admittedIds]]) where they had the relation with the generations' columns ([[admitted]]): each is its text
+  * of before once that relation is put back, and nothing else of it differs. */
 private[chronicle] object PieceSearchStatements {
   /** GenerationRows.publishedInfo of a search row `ch` of the source `s`. */
   private val publishedInfo = "SELECT own.metadata FROM ch_revision_info own WHERE s.published=ch.generation AND own.session_id=s.id AND own.revision=ch.revision UNION ALL SELECT held.metadata FROM ch_generations p JOIN ch_revision_info held ON held.session_id=s.id AND held.revision=p.revision WHERE p.id=s.published AND s.published<>ch.generation AND (s.published=ch.generation OR (SELECT true FROM ch_lineage_segments held_m WHERE held_m.lineage=p.lineage AND held_m.origin=ch.generation AND held_m.since<=p.lineage_version AND (held_m.until IS NULL OR held_m.until>p.lineage_version) AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1))"
@@ -50,6 +54,12 @@ private[chronicle] object PieceSearchStatements {
   private val admitted = s"""${admittedOf} WHERE ${indexVisible})"""
   private val admittedFiltered = s"""${admittedOf} JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${indexVisible}${filtered})"""
   private val admittedScoped = s"""${admittedOf} WHERE ${indexVisible} AND s.id=ANY(?::uuid[]))"""
+  /** PostgresArchive.indexedOwners: the owners whose sessions the index shows a reader, with [[indexVisible]]'s
+    * conditions on an owner asked of the user's own row. */
+  private val indexedOwners = "SELECT ou.id FROM ch_users ou WHERE ou.enabled AND EXISTS(SELECT 1 FROM ch_users ru WHERE ru.id=? AND ru.enabled) AND (ou.id=? OR EXISTS(SELECT 1 FROM ch_members a JOIN ch_members b ON a.group_id=b.group_id WHERE a.user_id=? AND b.user_id=ou.id)) AND (cardinality((ARRAY[encode(sha256(convert_to((ou.id),'UTF8')),'hex')]))>0 AND NOT EXISTS( SELECT 1 FROM unnest((ARRAY[encode(sha256(convert_to((ou.id),'UTF8')),'hex')])) AS indexing_owner(owner_key) LEFT JOIN ponygirls_indexing_preferences AS indexing_pref ON indexing_pref.service='chronicle' AND indexing_pref.owner_key=indexing_owner.owner_key WHERE indexing_owner.owner_key IS NULL OR NOT COALESCE(indexing_pref.admin_override,indexing_pref.user_choice,true)))"
+  /** PostgresSearch.admittedIds: the relation without a filter and a scope as a list of ids, in the statements that
+    * ask of it only whether a session is one of it. */
+  private val admittedIds = s"""admitted AS MATERIALIZED(SELECT s.id,s.published FROM ch_sources s WHERE s.published IS NOT NULL AND s.owner=ANY(ARRAY(${indexedOwners})) AND NOT s.tombstone)"""
   /** The admitted sessions' pieces of a compatible profile: the count's rows and the exact leg's. */
   private val admittedPieces = s"""admitted c CROSS JOIN LATERAL(SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.embedding FROM ch_search_chunks ch WHERE ch.session_id=c.id AND (c.published=ch.generation OR ${held("c","ch")}) AND ${compatible} AND vector_dims(ch.embedding)=3 OFFSET 0) ch"""
   /** The vector leg's three ways (VectorWay): through the index, exactly over the admitted sessions, exactly in a scope. */
@@ -120,7 +130,7 @@ private[chronicle] object PieceSearchStatements {
     "SET LOCAL hnsw.max_scan_tuples = 200000",
     "SET LOCAL hnsw.scan_mem_multiplier = 4",
     "SET LOCAL hnsw.max_scan_tuples = 1",
-    s"""WITH ${admitted},${annPlain(walk)},${candidatesPlain}${byMeaning}""",
+    s"""WITH ${admittedIds},${annPlain(walk)},${candidatesPlain}${byMeaning}""",
     counted(admitted),
     s"""WITH ${admitted},${annPlain(exact)},${candidatesPlain}${byMeaning}""",
     // Semantic under a filter: the count, then the exact pass, and no pass through the index.
@@ -132,7 +142,7 @@ private[chronicle] object PieceSearchStatements {
     s"""WITH ${admitted},${asked},${annListed(walk)},${wordLeg},${candidatesWorded}${byBoth}""",
     s"""WITH ${admitted},${asked},${annListed(exact)},${wordLeg},${candidatesWorded}${byBoth}""",
     // Hybrid without a text.
-    s"""WITH ${admitted},${annListed(walk)},${candidatesPlain}${byBoth}""",
+    s"""WITH ${admittedIds},${annListed(walk)},${candidatesPlain}${byBoth}""",
     s"""WITH ${admitted},${annListed(exact)},${candidatesPlain}${byBoth}""",
     // Hybrid under a scope.
     s"""WITH ${admittedScoped},${asked},${annListed(scoped)},${wordLeg},${candidatesWorded}${byBoth}""",

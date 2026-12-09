@@ -12,8 +12,12 @@ private[chronicle] final case class WordQuery(sql: String,args: List[Sql.Param])
   * the door's filter), with its arguments. */
 private[chronicle] final case class ScopedSessions(ids: String,visible: SearchStatement)
 /** What a door renders: `relation` is `admitted AS MATERIALIZED(…)`, one row a session that is admitted, with the
-  * columns id, published, lineage, lineage_version. `filtered`: the door's filter leaves sessions out. */
-private[chronicle] final case class Admission(relation: SearchStatement,filtered: Boolean,scope: Option[ScopedSessions])
+  * columns id, published, lineage, lineage_version. `filtered`: the door's filter leaves sessions out. `ids`: where
+  * neither a filter nor a scope restricts, the same sessions as a relation of the same name with the columns id and
+  * published alone ([[PostgresSearch.admittedIds]]), which a statement takes that asks of `admitted` only whether a
+  * session is one of it ([[PieceRetrieval.candidates]]); none where a filter or a scope restricts. A door names it
+  * for every admission; there is no default. */
+private[chronicle] final case class Admission(relation: SearchStatement,filtered: Boolean,scope: Option[ScopedSessions],ids: Option[SearchStatement])
 /** Which pieces the word leg of a text takes (unit W of the campaign of 2026-12-08; the owner's answer Q142).
   * `Embedded`: the admitted pieces of a profile of the deployed embedding space. `Every`: every admitted piece of a
   * published generation, whatever its profile. A door names one for every text it builds; there is no default. */
@@ -138,7 +142,10 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
   }
   /** "WITH admitted[, asked][, excluded], ann[, form, reached, matched, worded, lexical], candidates, ranked,
     * ranked2, scored, sessions": the relations of a search, without a final select. ann = true. In way `Scope`
-    * `admitted` stands in the statement only where a word leg reads it. Under [[WordReach.Every]] a row of
+    * `admitted` stands in the statement only where a word leg reads it. In way `Index` without a word leg
+    * `admitted` is the admission's list of ids where it has one ([[Admission.ids]]): its one reader there is the
+    * test of a row that the walk returns ([[admittedPiece]]), which asks for the ids alone; in every other
+    * statement it is the admission's relation. Under [[WordReach.Every]] a row of
     * `candidates`, `scored` and `sessions` may have no `embedding` and no `distance`, and its `vr` is not a rank
     * to read; that reach is refused, `internal`, for a text without a word query. */
   def candidates(admission: Admission,text: PieceText,stored: StoredVector,way: VectorWay): SearchStatement = {
@@ -154,7 +161,8 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     val (nearer,nearerArgs)=nearest(admission,stored,way,lists,queryVector)
     val relations=List.newBuilder[String]; val args=List.newBuilder[Sql.Param]
     def relation(sql: String,of: List[Sql.Param]): Unit = { relations+=sql; args++=of }
-    if(way!=VectorWay.Scope || text.words.isDefined) relation(admission.relation.sql,admission.relation.args)
+    val sessions=admission.ids.filter(_ => way==VectorWay.Index && text.words.isEmpty).getOrElse(admission.relation)
+    if(way!=VectorWay.Scope || text.words.isDefined) relation(sessions.sql,sessions.args)
     text.words.foreach { words =>
       relation(s"asked AS MATERIALIZED(SELECT t.query,t.together,t.query::text=t.together::text AS plain,numnode(t.query)>0 AS worded FROM (SELECT w.query,CASE WHEN ${PostgresSearch.phrased("w.query")} AND querytree(w.query)<>'${PostgresSearch.unindexable}' THEN ${PostgresSearch.together("querytree(w.query)")} ELSE w.query END AS together FROM (SELECT ${words.sql} AS query) w) t)",words.args)
     }
