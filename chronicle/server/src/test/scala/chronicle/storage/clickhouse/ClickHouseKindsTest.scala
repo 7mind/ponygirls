@@ -28,7 +28,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
   private def bytes(one: String, other: String): Int = java.util.Arrays.compareUnsigned(one.getBytes(UTF_8), other.getBytes(UTF_8))
 
   test("every kind of the design is declared once, under a name of its own that begins with ch. and is no kind of the engine, the accounts or the index") {
-    assertEquals(All.size, 51)
+    assertEquals(All.size, 52)
     assertEquals(All.map(_.name).distinct.size, All.size, s"two kinds under one name: ${All.groupBy(_.name).collect { case (name, kinds) if kinds.size > 1 => name }}")
     All.foreach { kind =>
       assert(kind.name.startsWith(Prefix) && kind.name.length > Prefix.length && kind.name != "commit", kind.name)

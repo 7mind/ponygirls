@@ -58,7 +58,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
   private val floor = ClickHouseFixture.Floor
   private def tried[A](body: => A): Either[StorageFailureClass, A] = try Right(body) catch { case error: Throwable if StorageFailure.classOf(error).nonEmpty => Left(StorageFailure.classOf(error).get) }
 
-  test("an Activity read reads all of an owner's rows in statements that each answer within a bound, however many the owner has: with 300 jobs of 150 sources and pages of at most 20,000 bytes, the heads and the jobs come page after page by key and the revisions' rows by key in two statements; the page, the total, the cursor and the counts are those of all of them") { ClickHouseFixture { fixture =>
+  test("an Activity read reads all of an owner's rows in statements that each answer within a bound, however many the owner has: with 300 jobs of 150 sources and pages of at most 20,000 bytes, the heads and the jobs come page after page by key and the revisions' and sources' rows by key in two statements; the page, the total, the cursor and the counts are those of all of them") { ClickHouseFixture { fixture =>
     val limits = fixture.limits.copy(answerBytes = 120000)
     assert(limits.rowBytes > 15000 && limits.rowBytes <= 20000, s"a page's bytes: ${limits.rowBytes}")
     val (storage, wire) = measured(fixture, limits)
@@ -71,7 +71,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     assert(pages.size >= 10 && pages.forall(_.answered <= 2 * limits.rowBytes), s"the pages of rows: ${pages.map(_.answered)}")
     // The engine's statement follows each page: as many as there are pages.
     assertEquals(sent.map(_.name).filterNot(_ == "statement: a page of rows"),
-      List("opening read", "several reads", "key of ch.profile", "range of ch.collector") ++ List.fill(pages.size)(floor) ++ List("several reads", "several reads"))
+      List("opening read", "several reads", "key of ch.profile", "range of ch.collector") ++ List.fill(pages.size)(floor) ++ List("several reads", "several reads", "opening read"))
     // An engine that answers 600 KiB at the most: the 256 revisions' rows of one statement measure more than a sixth
     // of that, so they are read one by one, and no statement of the read is beyond what the engine answers.
     val (small, bounds) = fixture.configured(_.copy(maxAnswerBytes = 600L * 1024))
@@ -184,8 +184,8 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       assertEquals(sent.map(_.name), expected, what)
     }
     val page = "statement: a page of rows"
-    cost("ExpressionHintStore.read, the archive's projects", List("opening read", "key of ch.user", page, floor, "several reads"))(values("a", archive, HintField.Project))
-    cost("ExpressionHintStore.read, the job list's reasons", List("opening read", "several reads", "range of ch.collector", page, floor, page, floor, "several reads"))(values("a", jobs(ActivityJobScope.All), HintField.Reason))
+    cost("ExpressionHintStore.read, the archive's projects", List("opening read", "several reads", page, floor, "several reads"))(values("a", archive, HintField.Project))
+    cost("ExpressionHintStore.read, the job list's reasons", List("opening read", "several reads", "range of ch.collector", page, floor, page, floor, "several reads", "opening read"))(values("a", jobs(ActivityJobScope.All), HintField.Reason))
     cost("ExpressionHintStore.read, no field", List("opening read", "key of ch.user"))(assertEquals(hints.read("a", archive, None, "", 20), HintValues(at, Nil, false)))
     // A value too long to be offered is left out, and the read tells that it left one out.
     val long = of("gamma", "host/two")
@@ -216,12 +216,12 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     val reported: () => Any = () => hints.read("a", ExpressionHintTarget.ActivityCollectors(), Some(HintField.Collector), "", 20)
     val list: () => Any = () => index.jobs("a", jobs(10))
     // The engine's statement after each page travels under the engine's bound, whatever the page's own.
-    bounds("ExpressionHintStore.read, a field of the archive", List("opening read" -> engines, "key of ch.user" -> engines, page -> own, floor -> engines, "several reads" -> engines))(archive())
-    val ofActivity = List("opening read" -> engines, "several reads" -> engines, "range of ch.collector" -> engines, page -> own, floor -> engines, page -> own, floor -> engines, "several reads" -> engines)
+    bounds("ExpressionHintStore.read, a field of the archive", List("opening read" -> engines, "several reads" -> engines, page -> own, floor -> engines, "several reads" -> engines))(archive())
+    val ofActivity = List("opening read" -> engines, "several reads" -> engines, "range of ch.collector" -> engines, page -> own, floor -> engines, page -> own, floor -> engines, "several reads" -> engines, "opening read" -> engines)
     bounds("ExpressionHintStore.read, a field of the job list", ofActivity)(listed())
     bounds("ExpressionHintStore.read, the collectors", ofActivity)(reported())
     // The same pages in an Activity read have the engine's bound, as every statement that states none.
-    bounds("ActivityIndex.jobs", List("opening read" -> engines, "several reads" -> engines, "key of ch.profile" -> engines, "range of ch.collector" -> engines, page -> engines, floor -> engines, page -> engines, floor -> engines, "several reads" -> engines))(list())
+    bounds("ActivityIndex.jobs", List("opening read" -> engines, "several reads" -> engines, "key of ch.profile" -> engines, "range of ch.collector" -> engines, page -> engines, floor -> engines, page -> engines, floor -> engines, "several reads" -> engines, "opening read" -> engines))(list())
     // A page that the server ended: at a hint's own bound the read has run too long; at the engine's the store is unavailable.
     List("a field of the archive" -> archive, "a field of the job list" -> listed, "the collectors" -> reported).foreach { (what, read) =>
       wire.ending = Some(page)
@@ -281,7 +281,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     assertEquals(large, sized.map((owner, job) => owner -> Option(claimed.indexOf(Some(job)).toLong)), "an owner's largeAhead is the place of its sized job among the claims")
     // The suites' own reading of this store's queue (the fixture's snapshot, over which ClickHouseClaimRuleTest asks the
     // rule what a claim will do) has the owners as the store's claim asks them.
-    assertEquals(store(storage).queue.pairs(profiles, ClaimScope.AllOwners), storage.reading(Claims.pairs(_, profiles, ClaimScope.AllOwners, storage.ownersIndexing)), "the owners of the fixture's snapshot, in the claim's order")
+    assertEquals(store(storage).queue.pairs(profiles, ClaimScope.AllOwners), storage.reading(Claims.pairs(_, profiles, ClaimScope.AllOwners, storage.indexingPolicy)), "the owners of the fixture's snapshot, in the claim's order")
   }}
 
   test("what Activity's reads cost: the viewer and its target, the row of the target's profile, its collectors, a page of its heads and one of its jobs, and the revisions' rows by key; a claim-order read adds the owners, the queue's index and the rows of the other owners' unfinished jobs and of their sources") { ClickHouseFixture { fixture =>
@@ -297,9 +297,9 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
       println(s"chronicle-clickhouse cost: $what: ${sent.size}: ${sent.map(_.name).mkString(", ")}; answered ${sent.map(_.answered).sum} bytes; $millis ms (one run; load ${java.nio.file.Files.readString(java.nio.file.Path.of("/proc/loadavg")).takeWhile(_ != ' ')})")
       assertEquals(sent.map(_.name), expected, what)
     }
-    cost("ActivityIndex.jobs, a page of an owner's 5 jobs", ordinary)(assertEquals(index.jobs("a", jobs(50)).total, 5L))
-    cost("ActivityIndex.summary, an owner's collectors", ordinary)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
-    val queue = ordinary ++ List("range of ch.target", "range of ch.user", page, floor, "several reads", "several reads")
+    cost("ActivityIndex.jobs, a page of an owner's 5 jobs", ordinary :+ "opening read")(assertEquals(index.jobs("a", jobs(50)).total, 5L))
+    cost("ActivityIndex.summary, an owner's collectors", ordinary :+ "opening read")(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
+    val queue = ordinary ++ List("several reads", page, floor, "several reads", "several reads", "opening read")
     cost("ActivityIndex.claimOrderSummary", queue)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
     cost("ActivityIndex.claimOrderJobs", queue)(assertEquals(index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(jobs(50), None)).jobs.size, 5))
   }}

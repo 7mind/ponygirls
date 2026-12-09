@@ -53,20 +53,20 @@ final class ClickHouseStartTest extends munit.FunSuite {
     assertEquals(fixture.db.rows("SELECT name FROM system.tables WHERE database = currentDatabase()").map(_.text("name")).toSet, (vectors :: tables).toSet)
     val rows = state(fixture)
     val users = List("a", "b", "c")
-    assertEquals(rows.keySet, Set("ch.layout" -> "chronicle", "ch.epoch" -> "security", "ch.epoch" -> "indexing", "ch.space" -> profile.embedding.id, "ch.profile" -> profile.profile) ++
-      users.flatMap(user => List("ch.user" -> user, "ch.login" -> user, "ch.target" -> user)))
+    assertEquals(rows.keySet, Set("ch.layout" -> "chronicle", "ch.epoch" -> "security", "ch.epoch" -> "indexing", "ch.space" -> profile.embedding.id, "ch.profile" -> profile.profile, "account.layout" -> "version") ++
+      users.flatMap(user => List("ch.user" -> user, "ch.login" -> user, "ch.target" -> user, "account.user" -> user)))
     assertEquals(rows("ch.layout" -> "chronicle"), (ChronicleKinds.LayoutVersion.toString, ChronicleKinds.LayoutVersion.toLong, 1L))
     assertEquals(List("security", "indexing").map(key => rows("ch.epoch" -> key)), List(("", 0L, 1L), ("", 0L, 1L)))
     assertEquals(users.map(user => rows("ch.login" -> user)._1), users)
     assertEquals(users.map(user => rows("ch.target" -> user)._2), List(0L, 0L, 0L))
     assertEquals(fixture.db.rows("SELECT seq, count() AS rows, uniqExact(_block_number) AS blocks FROM control GROUP BY seq").map(row => (row.whole("seq"), row.whole("rows"), row.whole("blocks"))),
-      Vector((1L, 15L, 1L)), "the header and fourteen rows, one block")
+      Vector((1L, 19L, 1L)), "the header and eighteen rows, one block")
     assertEquals(epochs(storage), (0L, 0L))
     assertEquals(enabled(storage), users.map(_ -> true).toMap)
     assertEquals(storage.reading(view => view.range(TargetRow.kind.page()(None, 10)).map(TargetRow.value)).toMap, users.map(_ -> OwnerTarget(profile.profile, 0L)).toMap)
   }}
 
-  test("what the operations cost: a reading of an epoch two statements; a start the tables' statements and a unit of one statement of reads, with a block and its read-back only when it changes a row") { ClickHouseFixture { fixture =>
+  test("what the operations cost: a reading of an epoch two statements; a start the tables' statements and one unit for reconciliation of the archive and shared accounts, with a block and its read-back only when it changes a row") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.recorded()
     val storage = fixture.storage(engine)
     val creates = (tables :+ s"ch_vectors_${base.profiles.preferred.embedding.dimensions}").map("create " + _)
@@ -79,10 +79,13 @@ final class ClickHouseStartTest extends munit.FunSuite {
       "a user enabled" -> sent(wire)(storage.writing(Users.enable(_, "b", true))),
       "a user enabled that is enabled" -> sent(wire)(storage.writing(Users.enable(_, "b", true))),
       // Another process on the store: its first unit that may write registers its writer and checks the log's chain.
-      "start, laid out, same declaration, another engine" -> { val (other, sending) = fixture.recorded(); sent(sending)(fixture.storage(other).start(base, _ => ())) })
+      "start, reconcile fingerprints on another engine" -> { val (other, sending) = fixture.recorded(); sent(sending)(fixture.storage(other).start(base, _ => ())) })
     costs.foreach((operation, statements) => println(s"chronicle-clickhouse cost: $operation: ${statements.size}: ${statements.mkString(", ")}"))
     val unit = List("opening read", "several reads")
     val block = List("block", "read-back")
+    val accountReads = List("key of ch.layout", "key of account.layout", "range of account.imperative-user", "range of account.user", "range of account.session", "range of account.token")
+    val unchanged = accountReads :+ "several reads"
+    val changed = accountReads ++ List("range of account.token", "several reads", "range of account.session") ++ List.fill(3)("range of account.token-owner") ++ block
     // Two reads of the engine after the tables' statements, each named here by the head of its text. The tables'
     // definitions, once for an engine: it verifies the tables it starts on. And what collection recorded in the
     // store (the recorded floor), the last statement of every `createTables`.
@@ -90,14 +93,14 @@ final class ClickHouseStartTest extends munit.FunSuite {
     val recorded = List("SELECT groupArray(n1) AS floors, groupArray(n2) AS horizons,")
     assertEquals(costs.toMap, Map(
       // The first unit of an engine registers its writer before it opens.
-      "start, empty store" -> (creates ++ definitions ++ recorded ++ List("registration") ++ unit ++ block),
-      "start, laid out, same declaration" -> (creates ++ recorded ++ unit),
-      "start, laid out, one user changed" -> (creates ++ recorded ++ unit ++ block),
+      "start, empty store" -> (creates ++ definitions ++ recorded ++ List("registration", "opening read") ++ changed),
+      "start, laid out, same declaration" -> (creates ++ recorded ++ List("opening read") ++ unchanged),
+      "start, laid out, one user changed" -> (creates ++ recorded ++ List("opening read") ++ changed),
       "security" -> List("opening read", "key of ch.epoch"),
       "indexing" -> List("opening read", "key of ch.epoch"),
       "a user enabled" -> (unit ++ block),
       "a user enabled that is enabled" -> unit,
-      "start, laid out, same declaration, another engine" -> (creates ++ definitions ++ recorded ++ List("registration", "opening read", "chain page", "several reads"))))
+      "start, reconcile fingerprints on another engine" -> (creates ++ definitions ++ recorded ++ List("registration", "opening read", "chain page") ++ changed)))
   }}
 
   test("a store of another layout is refused migration-required before any other row of it is read, and nothing is written: one that holds the layout's row alone and one this release laid out") { ClickHouseFixture { fixture =>
@@ -280,9 +283,10 @@ final class ClickHouseStartTest extends munit.FunSuite {
     assertEquals(storage.reading(view => view.range(LoginRow.kind.page()(None, 100)).map(LoginRow.value)).toMap, passed.map(_.swap).toMap)
   }}
 
-  test("what the lifecycle does not have yet says so: the two counts of imperative accounts") { ClickHouseFixture { fixture =>
+  test("the imperative account counts are zero on a started archive with no imperative accounts") { ClickHouseFixture { fixture =>
     val storage = fixture.storage()
-    List[() => Any](() => storage.activeImperativeAccounts(), () => storage.imperativeAccountsSealedByAnotherKey("key")).foreach(member => intercept[NotBuilt](member()))
+    started(storage, base)
+    assertEquals((storage.activeImperativeAccounts(), storage.imperativeAccountsSealedByAnotherKey("key")), (0, 0))
   }}
   // Until the declared directory's rule (DeclaredDirectoryRule: an id and a login of at most 128 characters) this case
   // declared an id and a login of Keys.MaxText+1 characters and an id of that many once each character is written as

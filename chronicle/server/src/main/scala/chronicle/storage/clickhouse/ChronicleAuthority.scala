@@ -50,15 +50,15 @@ private[clickhouse] object Authority {
   def stale: Nothing = throw DomainError("stale-claim", "indexing claim is no longer current")
   /** The keys of the rows a claim's standing is judged by; none of an owner whose id no key of this store holds. */
   def keys(claim: Claim): Vector[(String, String)] = Vector(Job.name -> Job.key(claim.jobId), Src.name -> Src.key(claim.sessionId)) ++
-    (if (Keys.fits(claim.owner)) Vector(User.name -> User.key(claim.owner), Target.name -> Target.key(claim.owner)) else Vector.empty)
+    (if (Keys.fits(claim.owner)) Vector(User.name -> User.key(claim.owner), Target.name -> Target.key(claim.owner), OwnerAccess.preference(claim.owner)) else Vector.empty)
   /** The claim's standing at the unit's head, with the rows under `more` and `ranges`, all read in one statement. */
-  def read(view: ReadView, claim: Claim, indexing: Ingest.Indexing, executed: Set[String], more: Vector[(String, String)] = Vector.empty,
+  def read(view: ReadView, claim: Claim, policy: ponygirls.auth.IndexingPolicy, executed: Set[String], more: Vector[(String, String)] = Vector.empty,
     ranges: Vector[KeyRange] = Vector.empty): (Standing, Vector[Option[Row]], Vector[Vector[Row]]) = {
     val own = keys(claim)
     val found = Reads.all(view, own ++ more, ranges)
     def row(kind: Kind): Option[Row] = own.indexWhere(_._1 == kind.name) match { case -1 => None; case index => found.rows(index) }
     (Standing(claim, row(Job).map(stored => JobRows.value(Job, stored.body)), row(Src).map(SrcRow.value), row(User).map(UserRow.value), row(Target).map(TargetRow.value(_)._2),
-      indexing, executed(claim.profile), view.stamp), found.rows.drop(own.size), found.ranges)
+      OwnerAccess.indexing(Option.when(own.size > 2)(found.rows(4)).flatten, policy), executed(claim.profile), view.stamp), found.rows.drop(own.size), found.ranges)
   }
   /** The unit relies on the lease of `job`, a job whose lease the unit found valid. */
   def rely(view: WriteView, job: StoredJob): Unit = view.relyOnLease(job.until.getOrElse(throw DomainError("internal", "a leased job has a lease")))
@@ -68,7 +68,7 @@ private[clickhouse] object Authority {
   * what a unit that relied on the claim's lease answers when the lease ended at its commit. */
 private[clickhouse] trait ClaimUnits extends StorageUnits {
   protected def standing(view: ReadView, claim: Claim, more: Vector[(String, String)] = Vector.empty, ranges: Vector[KeyRange] = Vector.empty): (Standing, Vector[Option[Row]], Vector[Vector[Row]]) =
-    Authority.read(view, claim, ownersIndexing, knownProfiles, more, ranges)
+    Authority.read(view, claim, indexingPolicy, knownProfiles, more, ranges)
   /** A unit that relied on a claim's lease and whose block the server refused because that lease had ended: nothing of
     * it exists, and its operation answers `ended`, what it answers a claim that is no longer current. */
   protected def leased[A](ended: => A)(operation: => A): A =

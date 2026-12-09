@@ -543,7 +543,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     row and the owner's target, and judges them by the unit's stamp: the claim is *current* while the owner is
     enabled and has the claim's target, the source lives with a head not older than the claim's revision, and the job
     is Running under the claim's fence and run with a lease that has not ended; the owner's indexing admits it while
-    it is on, in the claim's indexing epoch (until an owner can choose, A5: the configuration's default, epoch 0).
+    it is on, in the claim's indexing epoch, from the owner's preference in that unit.
     A revision's own row is not read: it never changes and goes only with its source's tombstone, so the source's
     row stands for it, and megabytes of envelope do not travel with a renewal. A unit that writes for a current claim
     also *relies on the lease*: the server refuses its block once the lease has ended (the engine's `lease-ended`),
@@ -697,15 +697,20 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 
   Of `SessionArchive` and `SessionReads` no member is left in `UnbuiltPorts`, which holds
   `SearchIndex.embeddingProgress` alone (slice A4b-3). `windowDecision` raises `NotBuilt` where a second embedding
-  space of the claim's annotation identity is registered (slice A3-4), and the two counts of imperative accounts of
-  `ArchiveLifecycle` do, until slice A5.
+  space of the claim's annotation identity is registered (slice A3-4).
+
+  - **Accounts and run authorization.** `ClickHouseAccountUnits` joins the shared account store to the archive
+    projection in one engine unit. Start reconciles the projection, fingerprints, sessions and managed tokens
+    together, checking imperative login collisions before retained projection logins. The imperative account counts
+    read the shared rows in their own snapshot. A successful pin participates in the commit fence even without other
+    writes. Capture and verification judge the credential and read the security epoch from one snapshot.
 
   - **`SearchIndex`** (`SearchPorts`, `SearchStatements`; slice A4b-1): `search` in its three modes, `facets` and
     `tags`, each under a `SessionScope`. A read is one unit that only reads, and the port's last step, a second
     unit that reads the indexing epoch again.
-    - *The corpus* is the reader's own published sources while the reader is an enabled user and its indexing is on
-      (sharing and an owner's choice come with A5). It is read from the scope rows, `ch.pub` under the owner's
-      prefix, **inside the statement that ranks, counts or lists**, once, into arrays of the statement (a common
+    - *The corpus* is the eligible published sources the enabled reader owns or shares directly with an enabled
+      owner. The source owner's indexing choice decides eligibility. The scope rows (`ch.pub`) are read **inside
+      the statement that ranks, counts or lists**, once, into arrays of the statement (a common
       table expression would be read again by each reference): the sources that pass the filter and the scope,
       each with its view and its runs of pieces. So the filter (project and branch exactly, the bounds of the
       start as the microseconds of `SearchPolicy.microsecond`, every tag among the session's tags in `ch.pubtag`)

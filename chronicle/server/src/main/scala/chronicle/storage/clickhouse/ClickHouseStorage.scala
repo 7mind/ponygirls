@@ -9,7 +9,10 @@ import chronicle.{AccessEpochs, AnnotationPartial, AnnotationReservation, Archiv
   ReadBudget, SessionArchive, SessionReads, SnapshotProjection, SnapshotValidation, StorageFailure, StorageFailureClass, TransientOutcome, WindowWork, Wire}
 import chronicle.api.{ChunksResult, ContentView, IngestReceipt, IngestRequest, MessageLocation, MessagesResult, SessionInfo, SessionResult, SourceIdentity, StatusResult}
 import io.circe.Json
+import java.time.Clock
 import java.util.UUID
+import ponygirls.auth.{AccountFailure, ManagedToken}
+import ponygirls.auth.clickhouse.{ClickHouseAccountLifecycle, ClickHouseAccounts}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, StatementLimits, WriteView}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
@@ -132,10 +135,14 @@ private[clickhouse] object Epochs {
     * made that the epoch counts. Without one nothing is put. */
   def secure(view: WriteView, current: Long, changes: Int): Unit =
     if (changes > 0) view.put(EpochRow.row(ChronicleKinds.SecurityKey, Math.addExact(current, changes.toLong)))
+  def indexingChanged(view: WriteView): Unit = {
+    val next = Math.incrementExact(indexing(view))
+    secure(view, security(view), 1)
+    view.put(EpochRow.row(ChronicleKinds.IndexingKey, next))
+  }
 }
 
-/** The users of the store ([[ChronicleKinds.User]]) with the row of each one's login ([[ChronicleKinds.Login]]): what a
-  * start reconciles, and what a later slice's credential store builds on. */
+/** Chronicle's projection of the account directory, with a unique row for each retained login. */
 private[clickhouse] object Users {
   /** Rows of a page: a user's row is a few hundred bytes, so a page stays far below an answer's bound. */
   val PageRows = 1000
@@ -149,6 +156,7 @@ private[clickhouse] object Users {
     }
     rows.result()
   }
+  def get(view: ReadView, id: String): Option[StoredUser] = Option.when(Keys.fits(id))(view.get(UserRow.kind.name, UserRow.kind.key(id))).flatten.map(UserRow.value)
   def all(view: ReadView): Vector[StoredUser] = rest(view, UserRow.kind, view.range(UserRow.kind.page()(None, PageRows))).map(UserRow.value)
   /** Writes `user` in place of `known`, the user's row in the unit's state (None: the store does not know the user):
     * its row, when it differs. Returns whether that is a change the security epoch counts: another login, credential
@@ -226,8 +234,7 @@ object UnitSeam {
   * deployment. */
 private[clickhouse] trait StorageUnits {
   def knownProfiles: Set[String]
-  /** Every owner's indexing as a unit finds it: until an owner can choose (slice A5), the configuration's, in epoch 0. */
-  private[clickhouse] def ownersIndexing: Ingest.Indexing
+  private[clickhouse] def indexingPolicy: ponygirls.auth.IndexingPolicy
   /** A unit that only reads. */
   private[clickhouse] def reading[A](work: ReadView => A): A
   /** The unit of an operation of a claimed job, under the operation's name ([[Units]]): a unit that may write, which
@@ -260,8 +267,9 @@ private[clickhouse] trait StorageUnits {
   * under another embedding space retargets nobody here yet, so after such a start a job of that annotation identity
   * that reaches an annotation window ends at the read of its first window's decision, until that slice; a job
   * without windows (an empty source) reads no decision and does not meet the refusal. Beside it one member of
-  * those ports raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3), and so do the
-  * two counts of imperative accounts of [[ArchiveLifecycle]], until slice A5. No configuration selects it.
+  * those ports raises [[NotBuilt]], `SearchIndex.embeddingProgress` ([[UnbuiltPorts]], slice A4b-3). The account
+  * units and run authority share the archive snapshot and writes with the shared account store. No configuration
+  * selects it.
   *
   * '''One state.''' Every operation of a port is one unit of `engine`: its reads are of the state at the head it
   * opened at, and what it writes is one block of the log or nothing. An operation that only reads is a unit that only
@@ -332,9 +340,10 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
 
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
-  /** Every owner's indexing until an owner can choose (slice A5). */
-  private val owners = Ingest.Indexing(config.indexingPolicy.defaultEnabled, 0L)
-  private[clickhouse] def ownersIndexing: Ingest.Indexing = owners
+  private[clickhouse] def indexingPolicy: ponygirls.auth.IndexingPolicy = config.indexingPolicy
+  private[clickhouse] val accountUnits = new ClickHouseAccountUnits(this, Clock.systemUTC(), () => catalog.preferred.profile)
+  def accounts: chronicle.AccountUnits = accountUnits
+  def authorization(auth: chronicle.Auth): chronicle.RunAuthorization = new ClickHouseRunAuthorization(this, (unit, identity) => auth.currentBrowser(unit, identity))
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
   /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
     * but for a case's ingest of a start that only an earlier release admitted (`ContractStore.ingestLegacy`). */
@@ -350,12 +359,12 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
     val snapshot = SnapshotProjection(request)
-    reading(Ingest.read(_, catalog, owners, limits, owner, key, request, snapshot, digest, None, revision = true, jobs = false)) match {
+    reading(Ingest.read(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, None, revision = true, jobs = false)) match {
       case Ingested.Replayed(receipt) => receipt
-      case Ingested.Admitted(_, source, head, described, _) =>
+      case Ingested.Admitted(_, source, head, described, _, _) =>
         val rows = run(engine.staging(Content.stage(_, owner, source.fold(UUID.randomUUID())(_.id), head, described, snapshot, limits.stagedRowBytes)))
         staged(rows)
-        writing(Ingest.commit(_, catalog, owners, limits, owner, key, request, snapshot, digest, rows))
+        writing(Ingest.commit(_, catalog, indexingPolicy, limits, owner, key, request, snapshot, digest, rows))
     }
   }
 
@@ -379,11 +388,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * the indexing epoch of the unit's state, in the port's order: whether the reader may read the source, by one
     * statement that answers nothing of a revision; the session's view charged; the view refused. What the read then
     * needs of the view's revision it asks afterwards: its extent ([[paged]]) or, for a description alone, its row. */
-  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Option[StoredGeneration], Long) = {
-    val (source, epoch) = Reads.source(view, reader, id)
-    budget.admit(Reads.viewCharge(source, owners.allowed))
-    val (selected, generation) = Reads.selected(view, source, selector, owners.allowed)
-    (source, selected, generation, epoch)
+  private def viewed(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): (StoredSource, ContentView, Option[StoredGeneration], Long, Boolean) = {
+    val (source, epoch, allowed) = Reads.source(view, reader, id, indexingPolicy)
+    budget.admit(Reads.viewCharge(source, allowed))
+    val (selected, generation) = Reads.selected(view, source, selector, allowed)
+    (source, selected, generation, epoch, allowed)
   }
   /** [[viewed]], with the extent of the view's revision: what a page of its content needs of it, by one statement over
     * the typed columns of the revision's row. The row itself, whose body holds the envelope, is megabytes that no
@@ -393,7 +402,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   /** [[paged]] with `statement` for the time bound of the extent's statement: a read that bounds its statements
     * whatever its budget (Find) bounds this one too. */
   private def paged(view: ReadView, reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget, statement: Option[FiniteDuration]): (StoredSource, ContentView, Option[StoredGeneration], RevisionExtent, Long) = {
-    val (source, selected, generation, epoch) = viewed(view, reader, id, selector, budget)
+    val (source, selected, generation, epoch, _) = viewed(view, reader, id, selector, budget)
     (source, selected, generation, Reads.extent(view, id, selected.revision, statement), epoch)
   }
   /** A page of the chunks of `generation`, at the ordinals from `offset`, at most `limit` and no further than its
@@ -409,18 +418,18 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
         (charge, stored.pieces, () => Generations.chunks(view, held, offset.toLong, until, bound(budget)).toList)
     }
   def session(reader: String, id: UUID): SessionInfo = answered(indexed = true) { view =>
-    val (source, selected, _, epoch) = viewed(view, reader, id, None, ReadBudget.unrestricted)
-    Reads.info(source, selected, Reads.revision(view, id, selected.revision), owners.allowed) -> epoch
+    val (source, selected, _, epoch, allowed) = viewed(view, reader, id, None, ReadBudget.unrestricted)
+    Reads.info(source, selected, Reads.revision(view, id, selected.revision), allowed) -> epoch
   }
   /** The description of the view and the first page of its chunks. The revision's row, with the envelope, and the
     * chunks are fetched last: once the reader may read the source and, in an admitted read, once the description,
     * by its stored cost, and the chunks, by theirs, are charged in one charge (statements that answer no body). */
   def readSession(reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): SessionResult = answered(indexed = true) { view =>
-    val (source, selected, generation, epoch) = viewed(view, reader, id, selector, budget)
+    val (source, selected, generation, epoch, allowed) = viewed(view, reader, id, selector, budget)
     val (charge, _, chunks) = chunkPage(view, source, generation, 0, 100, budget)
     if (budget != ReadBudget.Unrestricted) budget.admit(Math.addExact(charge,
-      RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, Reads.published(source, owners.allowed).map(_.revision))))
-    SessionResult(Reads.info(source, selected, Reads.revision(view, id, selected.revision), owners.allowed), chunks()) -> epoch
+      RevRow.description(Reads.described(view, id, selected.revision, bound(budget)), source.owner, source.head, Reads.published(source, allowed).map(_.revision))))
+    SessionResult(Reads.info(source, selected, Reads.revision(view, id, selected.revision), allowed), chunks()) -> epoch
   }
   def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): MessagesResult =
     messages(reader, id, offset, limit, selector, budget, SessionReads.messagePageBytes)
@@ -523,23 +532,26 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       Find.context(view, Content.Held(source.owner, revision), id, selected, anchor, beforeBytes, afterBytes, bounded, Some(limits.admittedStatement)) -> epoch
     })
   }
-  /** The jobs of the reader's own sources, while the reader is an enabled user (the sources of the owners that share a
-    * group with the reader come with groups, slice A5), each as the store keeps it, but a Running job that its
+  /** The jobs of the enabled reader's own and directly shared sources, each as the store keeps it, but a Running job that its
     * owner's indexing no longer admits, which is shown parked ([[Statuses]]). One statement gives the count and the
     * page; an admitted read takes the page's costs first, each of the job as the page shows it, charges, and fetches
     * the jobs by a second statement. */
   def statuses(reader: String, offset: Int, limit: Int, budget: ReadBudget): StatusResult = {
     Check.page(offset, limit)
     answered(indexed = true) { view =>
-      val found = if (Keys.fits(reader)) Reads.all(view, Vector(ChronicleKinds.User.name -> ChronicleKinds.User.key(reader), ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey)).rows
-        else Vector(None, view.get(ChronicleKinds.Epoch.name, ChronicleKinds.IndexingKey))
-      val epoch = found(1).map(EpochRow.value).getOrElse(Epochs.indexing(view))
-      val readable = if (found(0).map(UserRow.value).exists(_.enabled)) List(reader) else Nil
+      val found = if (Keys.fits(reader)) Some(Reads.all(view, Vector(ChronicleKinds.User.name -> ChronicleKinds.User.key(reader),
+        ChronicleKinds.Epoch.name -> ChronicleKinds.IndexingKey, OwnerAccess.preference(reader)), Vector(OwnerAccess.firstGroups(reader)))) else None
+      val epoch = found.flatMap(_.rows(1)).map(EpochRow.value).getOrElse(Epochs.indexing(view))
+      val relation = found.filter(_.rows(0).map(UserRow.value).exists(_.enabled)).map { rows =>
+        OwnerAccess.Relation(reader, rows.ranges(0).nonEmpty, OwnerAccess.indexing(rows.rows(2), indexingPolicy), indexingPolicy)
+      }
       val unrestricted = budget == ReadBudget.Unrestricted
-      val (total, page) = if (readable.isEmpty) (0, Vector.empty) else Statuses.page(view, readable, owners, offset, limit, fetched = unrestricted, bound(budget))
+      val (total, page) = relation.fold((0, Vector.empty[ListedJob]))(access => Statuses.page(view, access, offset, limit, fetched = unrestricted, bound(budget)))
       budget.admit(Math.addExact(count("count", total), page.iterator.map(_.cost).foldLeft(0L)(Math.addExact)))
-      val jobs = if (unrestricted || page.isEmpty) page else Statuses.page(view, readable, owners, offset, limit, fetched = true, bound(budget))._2
-      StatusResult(jobs.map(listed => Statuses.shown(listed.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)), owners)).toList, total) -> epoch
+      val jobs = if (unrestricted || page.isEmpty) page else Statuses.page(view, relation.get, offset, limit, fetched = true, bound(budget))._2
+      val visible = jobs.map(_.job.getOrElse(Stored.broken(ChronicleKinds.JobBy)))
+      val preferences = if (relation.exists(_.shared)) OwnerAccess.preferences(view, visible.map(_.owner).distinct, indexingPolicy) else Map.empty
+      StatusResult(visible.map(job => Statuses.shown(job, preferences.getOrElse(job.owner, relation.get.own))).toList, total) -> epoch
     }
   }
   /** What a claim of `revision` reads of its messages (`ClaimedMessages`), for `owner`'s source. */
@@ -558,7 +570,25 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * reads what the other wrote. `report` gets the fill's line once the unit has committed. */
   def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
     run(engine.createTables(ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions))))
-    val filled = writing(firstPhase(_, declaration))
+    val filled = writing { view =>
+      view.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey).foreach(checkLayout)
+      val writes = new AccountWrites(view)
+      var filled = 0
+      val declared = declaration.users
+      DeclaredDirectoryRule(declared.map(user => user.id -> user.login))
+      val directory = chronicle.DeclaredUsers.directoryOf(declared)
+      val enabled = declaration.accountsEnabled
+      val managed = declaration.tokens.map(token => ManagedToken(token.id.toString, token.owner, token.hash, token.name,
+        chronicle.ChronicleAccounts.stored(token.scopes, token.operateJobs))).toVector
+      try {
+        ClickHouseAccounts.initialize(view)
+        ClickHouseAccounts.writing(writes, Clock.systemUTC(), identity, chronicle.ChronicleAccounts.rules,
+          writes.effects(() => filled = firstPhase(view, declaration.profiles, declared, enabled)))(
+          _.install(enabled, directory, directory.users, Some(managed)))
+        writes.usable()
+      } catch { case failure: AccountFailure => throw DomainError(failure.code, chronicle.PostgresLifecycle.installationRefused) }
+      filled
+    }
     report(ArchiveLifecycle.startFillLine(filled))
   }
 
@@ -570,8 +600,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     * every [[Users.PageRows]] rows beyond it). The declaration is read inside the unit, each part where its step needs it:
     * one that cannot be read refuses the unit, which then sends no block.
     *
-    * Writes, all in the unit's one block, and only the rows that differ from the state read: a second start with the
-    * same declaration puts nothing and sends no block.
+    * Writes are all in the unit's one block. The archive projection writes only differing rows; the shared installer
+    * can also update fingerprints, tokens or sessions. An unchanged state and declaration send no block.
     *
     *  1. The layout. A store without the layout's row is laid out: the row with [[ChronicleKinds.LayoutVersion]] and
     *     both counters at 0. A store of another number is refused, `migration-required`, before any other row is read.
@@ -587,13 +617,13 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     *     or not, is refused by the store: a storage failure of the class `Fault`. Each user whose login, credential or
     *     `enabled` differs in the end from what the store held advances the security epoch by one; a new user and a
     *     user written as it was advance nothing.
-    *  1. The switch of the imperative accounts and the configured tokens are read, so that a declaration that cannot
-    *     give them refuses the start here; neither is kept yet (the credential store, slice A5), and no session is
-    *     deleted.
+    *  1. An active imperative account is projected enabled only while the imperative plane is on. The shared
+    *     installer checks imperative name collisions before this projection step, and reconciles fingerprints,
+    *     configured tokens and sessions in the same unit. Each session removed advances the security epoch.
     *  1. Every user without a target gets the declaration's preferred profile at epoch 0. */
-  private def firstPhase(view: WriteView, declaration: ArchiveDeclaration): Int = {
+  private def firstPhase(view: WriteView, catalog: IndexProfileCatalog, declaredUsers: List[DeclaredUser], accountsEnabled: Boolean): Int = {
     import ChronicleKinds.*
-    val profiles = declaration.profiles.profiles
+    val profiles = catalog.profiles
     val registry = (profiles.map(profile => Space.name -> SpaceRow.kind.key(profile.embedding.id)) ++ profiles.map(profile => Profile.name -> ProfileRow.kind.key(profile.profile))).distinct
     val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey)
     val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), JobQ.page()(None, Users.PageRows))
@@ -606,8 +636,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       case None =>
         view.put(LayoutRow.row(LayoutVersion))
         List(SecurityKey, IndexingKey).foreach(key => if (!stored.contains(Epoch.name -> key)) view.put(EpochRow.row(key, 0L)))
-      case Some(row) => if (!LayoutRow.version(row).contains(LayoutVersion)) throw DomainError("migration-required",
-        s"this ClickHouse store is of layout ${row.body}, and this release reads and writes layout $LayoutVersion: start the release that wrote it")
+      case Some(row) => checkLayout(row)
     }
     // The security epoch as the unit holds it: 0 in a store this unit lays out. A laid-out store without it is
     // inconsistent, and no counter is ever started again.
@@ -633,14 +662,15 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     // 4. The users: all disabled, then the declared ones written, over the users as the unit read them.
     val known = Users.rest(view, User, found.ranges(0)).map(UserRow.value).map(user => user.id -> user).toMap
     val users = mutable.Map.from(known.view.mapValues(_.copy(enabled = false)))
-    val declaredUsers = declaration.users
-    // The declaration's rule, of every store's start: refused `config` before a user is written (DeclaredDirectoryRule).
-    DeclaredDirectoryRule(declaredUsers.map(user => user.id -> user.login))
     declaredUsers.foreach { (declared: DeclaredUser) =>
       Check(Keys.fits(declared.id) && Keys.fits(declared.login), "config", "a user's id or login is too long for a key of this store")
       if (users.exists((id, user) => id != declared.id && user.login == declared.login))
         throw StorageFailure(StorageFailureClass.Fault, Some("login-held"), new IllegalStateException("a login is held by one user of the store"))
       users(declared.id) = StoredUser(declared.id, declared.login, declared.enabled, declared.admin, declared.credential)
+    }
+    if (accountsEnabled) ClickHouseAccountLifecycle.activeProjections(view).foreach { active =>
+      val knownUser = known.getOrElse(active.id, throw DomainError("internal", "active imperative account without a user row"))
+      users(active.id) = knownUser.copy(enabled = true, credential = active.passwordHash)
     }
     val changed = users.valuesIterator.count(user => Users.put(view, known.get(user.id), user))
     // The logins' rows, as the users hold them in the end: a row for each, none for a login nobody holds any more.
@@ -650,15 +680,17 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     held.foreach((login, id) => if (!logins.get(login).contains(id)) view.put(LoginRow.row(login -> id)))
     Epochs.secure(view, security, changed)
 
-    // 5. Read for their refusals; kept by the credential store, which is not built.
-    declaration.accountsEnabled
-    declaration.tokens
-
     // 6. The targets.
     val targets = Users.rest(view, Target, found.ranges(2)).map(TargetRow.value).toMap
-    val preferred = OwnerTarget(declaration.profiles.preferred.profile, 0L)
+    val preferred = OwnerTarget(catalog.preferred.profile, 0L)
     users.keysIterator.filterNot(targets.contains).foreach(owner => view.put(TargetRow.row(owner -> preferred)))
     filled
+  }
+
+  private def checkLayout(row: Row): Unit = {
+    val version = ChronicleKinds.LayoutVersion
+    if (!LayoutRow.version(row).contains(version)) throw DomainError("migration-required",
+      s"this ClickHouse store is of layout ${row.body}, and this release reads and writes layout $version: start the release that wrote it")
   }
 
   /** One unit over the unfinished jobs: the queue's index, then each job's row. On a store that no start has laid out
@@ -668,6 +700,6 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       throw DomainError("migration-required", "this ClickHouse store is not laid out for this release; start this release first")
     QueueStart.reseed(view)
   }
-  def activeImperativeAccounts(): Int = throw new NotBuilt("ArchiveLifecycle.activeImperativeAccounts", "A5")
-  def imperativeAccountsSealedByAnotherKey(keyId: String): Int = throw new NotBuilt("ArchiveLifecycle.imperativeAccountsSealedByAnotherKey", "A5")
+  def activeImperativeAccounts(): Int = accountUnits.read(_.accounts.activeImperativeUsers())
+  def imperativeAccountsSealedByAnotherKey(keyId: String): Int = reading(ClickHouseAccountLifecycle.imperativeAccountsSealedByAnotherKey(_, keyId))
 }
