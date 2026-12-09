@@ -152,21 +152,27 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     * the server omits the entire payload if it would not fit. There is still one answer for an empty scope. */
   private def candidates(steps: List[String], from: String, pending: String, tables: List[SnapshotTable], params: List[(String, Parameter)],
     plan: Option[LexPlan], mode: RetrievalMode, offset: Int, limit: Int): (SnapshotQuery, Record => FoundPage) = {
-    val text = s"""SELECT * FROM (WITH ${steps.mkString(",\n")}
-      |SELECT $pending AS pending, count() AS n, max(carried) AS bytes,
-      |  if(n <= ${RetrievalStatements.SearchRows} AND bytes <= ${RetrievalStatements.SearchBytes}, groupArrayIf(payload, carried <= ${RetrievalStatements.SearchBytes}), []) AS candidates
-      |FROM (SELECT payload, sum(length(toJSONString(payload)) + 1) OVER (ROWS UNBOUNDED PRECEDING) AS carried FROM
-      |  (SELECT toJSONString(tuple($Fields, named, d, nearby)) AS payload FROM ($from) LIMIT ${RetrievalStatements.SearchRows + 1})))
-      |SETTINGS join_use_nulls = 0, output_format_json_named_tuples_as_objects = 0""".stripMargin
+    // Two passes at the same snapshot. The first projects only persisted byte counts and the dynamic names;
+    // the second cannot contribute even one tuple to serialization unless the entire set fits. The two String
+    // length prefixes need at most five bytes each, the ordinal, distance and nearby flag thirteen together.
+    val binary = "(packed_width + length(source) + length(named) + 2 * 5 + 13)"
+    val charge = s"(intDiv(4 * $binary + 2, 3) + 3)" // unpadded base64, quotes and separator
+    val guard = s"(SELECT (count(), sum($charge)) FROM (SELECT source, named, packed_width FROM ($from) LIMIT ${RetrievalStatements.SearchRows + 1})) AS measured"
+    val text = s"""SELECT * FROM (WITH ${(steps :+ guard).mkString(",\n")}
+      |SELECT $pending AS pending, measured.1 AS n, measured.2 AS bytes,
+      |  (SELECT arrayMap(t -> base64URLEncode(formatRow('RowBinary', t)), groupArray(tuple($Fields, named, d, nearby))) FROM ($from)
+      |   WHERE measured.1 <= ${RetrievalStatements.SearchRows} AND measured.2 <= ${RetrievalStatements.SearchBytes}) AS candidates)
+      |SETTINGS join_use_nulls = 0""".stripMargin
     (SnapshotQuery(text, tables ++ preferenceTable.toList, params), record => {
       RetrievalChecks(record.whole("n") <= RetrievalStatements.SearchRows && record.whole("bytes") <= RetrievalStatements.SearchBytes,
         "unavailable", "scoped retrieval candidates exceed the single-search read bound")
-      type Payload = (String, Int, String, String, String, Vector[String], String, Vector[String], Vector[Long], String, Double, Int)
       val rows = record.texts("candidates").map { payload =>
-        val (source, ordinal, id, body, prov, segments, rule, terms, data, named, distance, near) =
-          io.circe.parser.decode[Payload](payload).fold(throw _, identity)
+        val in = new ChunkWire.Reader(ChunkWire.bytes(payload))
+        val (source, ordinal, id, body, prov, segments) = (in.text(), in.ordinal(), in.text(), in.text(), in.text(), in.texts())
+        val (rule, terms, data, named, distance, near) = (in.text(), in.texts(), in.wholes(), in.text(), in.distance(), in.nearest())
+        in.end()
         val credit = plan.flatMap(LexicalRule.evaluate(_, ChunkRows.document(rule, terms, data)))
-        Found(source, ordinal, named, ChunkRows.chunk(id, body, prov, segments), distance, near != 0, credit)
+        Found(source, ordinal, named, ChunkRows.chunk(id, body, prov, segments), distance, near, credit)
       }
       val union = if (mode == RetrievalMode.Lexical) rows.filter(_.credit.nonEmpty) else {
         val words = rows.filter(_.credit.exists(_ > 0L)).sortBy(r => (-r.credit.get, r.source, r.ordinal)).take(window)
@@ -184,7 +190,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val origin = if (controlled) s"toUInt8($IsParked)" else "toUInt8(0)"
     val (holds, parameters) = filter(plan, positiveOnly = false)
     def matching(table: StagedTable, parked: Int): String =
-      s"SELECT $Fields, transform(source, scoped.1, scoped.3, '') AS named, toFloat64(0) AS d, toUInt8(0) AS nearby FROM ${table.name} " +
+      s"SELECT $Fields, read_sizes[2] AS packed_width, transform(source, scoped.1, scoped.3, '') AS named, toFloat64(0) AS d, toUInt8(0) AS nearby FROM ${table.name} " +
         s"WHERE namespace = {namespace:String} AND (source, stage) IN (SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.2, scoped.4)) AS z) WHERE z.3 = $parked) AND $holds"
     val read = matching(Names.Chunks, 0) :: Option.when(controlled)(matching(Names.Parked, 1)).toList
     val steps = marked :+ s"""(SELECT (groupArray(id), groupArray(stage), groupArray(head), groupArray(origin)) FROM (
@@ -210,9 +216,9 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
          | GROUP BY source ORDER BY best ASC, source ASC LIMIT {window:UInt64})) AS nearest""".stripMargin)
     val (holds, parameters) = plan.fold(("0", List.empty[(String, Parameter)]))(filter(_, positiveOnly = true))
     val selected = if (plan.isDefined) Fields else "source, ordinal, chunk_id, body, provenance, segments, '' AS rule, emptyArrayString() AS terms, emptyArrayUInt64() AS posting_data"
-    val chunks = s"SELECT $selected, has(nearest, (source, ordinal)) AS nearby FROM ${Names.Chunks.name} " +
+    val chunks = s"SELECT $selected, read_sizes[${if (plan.isDefined) 2 else 1}] AS packed_width, has(nearest, (source, ordinal)) AS nearby FROM ${Names.Chunks.name} " +
       s"WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND (nearby OR $holds)"
-    val read = s"SELECT $Fields, transform(source, scoped.1, scoped.4, '') AS named, d, nearby FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
+    val read = s"SELECT $Fields, packed_width, transform(source, scoped.1, scoped.4, '') AS named, d, nearby FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
     val params = common ++ scoped(scope) ++ parameters ++ List("profile" -> Parameter.Text(profile.get),
       "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong))
     candidates(steps, read, "toUInt64(scoped.5)", sourceTables ++ publicationTables, params, plan,

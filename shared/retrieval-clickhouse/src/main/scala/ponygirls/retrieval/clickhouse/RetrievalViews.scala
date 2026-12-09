@@ -495,7 +495,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     rows
   }
   private def chunksOf(rows: Vector[StagedRow]): List[InputChunk] = rows.toList.map {
-    case StagedRow(_, List(StagedValue.Text(id), StagedValue.Text(text), StagedValue.Text(provenance), StagedValue.Texts(segments), _, _, _, _)) => ChunkRows.chunk(id, text, provenance, segments)
+    case StagedRow(_, List(StagedValue.Text(id), StagedValue.Text(text), StagedValue.Text(provenance), StagedValue.Texts(segments), _, _, _, _, _)) => ChunkRows.chunk(id, text, provenance, segments)
     case _ => throw Bodies.unreadable(Names.Chunks.name)
   }
   private def inputTable(held: SourceRow): StagedTable = if (held.parked) Names.Parked else Names.Chunks

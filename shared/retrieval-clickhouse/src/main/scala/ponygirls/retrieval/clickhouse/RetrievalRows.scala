@@ -36,7 +36,7 @@ private[clickhouse] object Names {
 
   private def chunkColumns(indexed: Boolean): List[StagedColumn] = List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"),
     StagedColumn.Text("provenance"), StagedColumn.Texts("segments", false), StagedColumn.Text("rule"), StagedColumn.Texts("terms", false),
-    StagedColumn.Wholes("posting_data"), StagedColumn.Texts("term_keys", indexed))
+    StagedColumn.Wholes("posting_data"), StagedColumn.Texts("term_keys", indexed), StagedColumn.Wholes("read_sizes"))
   val Chunks: StagedTable = StagedTable("retrieval_chunks_v3", chunkColumns(true),
     List(StageNames.s1(Source), StageNames.bodyField(Source, "indexed"), StageNames.s1(Publication)))
   val Parked: StagedTable = StagedTable("retrieval_parked_v3", chunkColumns(false), List(StageNames.s1(Source)))
@@ -273,8 +273,10 @@ private[clickhouse] object ChunkRows {
     val doc = LexicalRule.analyze(chunk.segments)
     def positions(ps: Vector[Position]): Iterator[Long] = Iterator.single(ps.size.toLong) ++ ps.iterator.map(p => (p.segment.toLong << 32) | p.ordinal.toLong)
     val data = doc.postings.flatMap(p => Iterator.single(p.frequency) ++ positions(p.plain) ++ positions(p.parts))
-    List(StagedValue.Text(chunk.id), StagedValue.Text(chunk.text), StagedValue.Text(provenance(chunk.provenance)), StagedValue.Texts(chunk.segments),
-      StagedValue.Text(doc.rule.specSha256), StagedValue.Texts(doc.postings.map(_.term.text)), StagedValue.Wholes(data), StagedValue.Texts(doc.postings.map(p => key(p.term))))
+    val raw = List(StagedValue.Text(chunk.id), StagedValue.Text(chunk.text), StagedValue.Text(provenance(chunk.provenance)), StagedValue.Texts(chunk.segments))
+    val analysis = List(StagedValue.Text(doc.rule.specSha256), StagedValue.Texts(doc.postings.map(_.term.text)), StagedValue.Wholes(data))
+    val keys = StagedValue.Texts(doc.postings.map(p => key(p.term)))
+    raw ++ analysis ++ List(keys, ChunkWire.widths(raw, analysis, keys))
   }
   def key(term: Term): String = Base64.getUrlEncoder.withoutPadding.encodeToString(term.prefilterKey)
   def document(rule: String, terms: Vector[String], data: Vector[Long]): LexDoc = {
