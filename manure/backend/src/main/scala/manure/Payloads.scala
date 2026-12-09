@@ -37,8 +37,9 @@ trait OpenedPayload extends AutoCloseable:
   * unit. Finish checks `complete` and `structureComplete` inside its writer unit, and the ready
   * transition can also call `complete` there. `cleanupOrphans` uses the caller's open writer unit
   * to exclude an init that could claim a payload. These calls must return without waiting to enter
-  * another unit on that same serialized metadata writer. `open` runs inside the authorization read
-  * unit, but its handle must remain usable after the unit and the gate have been released.
+  * another unit on that same serialized metadata writer. `open` runs inside the authorization unit
+  * with the same restriction: normally a read, but a writer unit if the declared directory must be
+  * reconciled. The handle must remain usable after the unit and the gate have been released.
   *
   * `initialize` runs at startup outside any metadata unit. Recovery also calls `complete` between
   * units; `publish`, `forceLive`, `cleanupStage` and `cleanup` run outside metadata units. Usable
