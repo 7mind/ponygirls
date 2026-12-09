@@ -414,9 +414,29 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(refused(storage(withEmbedding(file)(identity), Json.fromString("memory"))), "invalid configuration: retrieval.embedding")
   }
 
-  test("storage mongodb is a word of the store axis and no store of this server: the configuration is refused naming storage") {
-    val refused = intercept[ConfigFault](Config.load(write(storage(exampleJson, Json.fromString("mongodb")))))
-    assertEquals(refused.message, "invalid configuration: storage")
+  private val MongoUri = "mongodb://127.0.0.1:1/?replicaSet=blabber"
+  private def onMongo(members: (String, Json)*): Json = {
+    val section = Json.fromFields(Vector("uri" -> Json.fromString(MongoUri), "database" -> Json.fromString("blabber_synthetic")) ++ members)
+    without(storage(exampleJson, Json.fromString("mongodb")), "database").mapObject(_.add("mongodb", section))
+  }
+
+  test("storage mongodb selects one replica set database and accepts a bounded start wait and a password file login") {
+    val selected = Config.load(write(onMongo()))
+    val endpoint = ponygirls.mongodb.MongoEndpoint(MongoUri, "blabber_synthetic", None)
+    assertEquals(selected.store, StoreConfig.Mongodb(MongodbConfig(endpoint, 120.seconds)))
+    assertEquals(selected.postgresql, None)
+    val login = Json.obj("user" -> Json.fromString("blabber"), "source" -> Json.fromString("admin"), "passwordFile" -> Json.fromString("/test/password"))
+    val configured = Config.load(write(onMongo("login" -> login, "startWaitMs" -> Json.fromInt(1000))))
+    assertEquals(configured.store, StoreConfig.Mongodb(MongodbConfig(endpoint.copy(login =
+      Some(ponygirls.mongodb.MongoLogin("blabber", Path.of("/test/password"), "admin"))), 1.second)))
+  }
+
+  test("MongoDB configuration refuses a missing section, standalone URI, inline login, and an invalid wait") {
+    assertEquals(refused(storage(exampleJson, Json.fromString("mongodb"))), "invalid configuration: mongodb")
+    Vector("mongodb://127.0.0.1/", "mongodb://user:password@127.0.0.1/?replicaSet=blabber", "mongodb://127.0.0.1/blabber?replicaSet=blabber").foreach { uri =>
+      assertEquals(refused(onMongo("uri" -> Json.fromString(uri))), "invalid configuration: mongodb.uri")
+    }
+    assertEquals(refused(onMongo("startWaitMs" -> Json.fromInt(999))), "invalid configuration: mongodb.startWaitMs")
   }
 
   test("the clickhouse section admits what the engine's endpoint admits, and a start wait of a second to an hour") {

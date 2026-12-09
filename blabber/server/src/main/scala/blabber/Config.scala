@@ -10,6 +10,7 @@ import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
 import ponygirls.auth.boundary.{DeclaredTokenConfig, DeclaredUserConfig, ImperativeAccountsConfig}
 import ponygirls.clickhouse.{ClickHouseWait, Endpoint}
 import ponygirls.losslessjson.LosslessJson
+import ponygirls.mongodb.{MongoEndpoint, MongoLogin}
 import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, EmbeddingManifest, EmbeddingTransport, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
 import ponygirls.storage.Store
@@ -40,14 +41,17 @@ final case class PostgresqlConfig(database: JdbcConfig, startWait: FiniteDuratio
 /** The section `clickhouse`: the HTTP interface of a ClickHouse server, the database on it, which must exist, who asks,
   * and how long a start waits for it. The engine's bounds are not configured: they are its production values. */
 final case class ClickHouseConfig(endpoint: Endpoint, startWait: FiniteDuration)
+/** The section `mongodb`: one database of a replica set, and the bound of its start wait. */
+final case class MongodbConfig(endpoint: MongoEndpoint, startWait: FiniteDuration)
 /** The store a server keeps its state in, by the key `storage`, with that store's section. */
 enum StoreConfig {
   case Postgresql(section: PostgresqlConfig)
   case ClickHouse(section: ClickHouseConfig)
+  case Mongodb(section: MongodbConfig)
   /** No section: the state lives in the process. */
   case Memory
 }
-/** `store`: the selected store. `postgresql` and `clickhouse`: the sections `database` and `clickhouse` as the file has
+/** `store`: the selected store. `postgresql`, `clickhouse` and `mongodb`: the sections `database`, `clickhouse` and `mongodb` as the file has
   * them, each validated when it is present whichever store is selected (a tool that reads both stores takes them from
   * one file); the selected store's section is always present. */
 final case class Config(
@@ -59,6 +63,7 @@ final case class Config(
   store: StoreConfig,
   postgresql: Option[PostgresqlConfig],
   clickhouse: Option[ClickHouseConfig],
+  mongodb: Option[MongodbConfig],
   auth: AuthConfig,
   authReload: FiniteDuration,
   limits: Limits,
@@ -72,15 +77,15 @@ final case class Config(
 
 /** Every member is required and no other member is accepted. The optional ones: those the shared database runtime
   * defines (`database.limits.startWaitMs`, `requestConnections`, `backgroundConnections`); `storage`, without which
-  * the store is PostgreSQL; the section of the store that is not selected (`clickhouse` beside PostgreSQL, `database`
-  * beside ClickHouse), validated when it is present; and in `clickhouse`, `passwordFile` and `startWaitMs`. An object
+  * the store is PostgreSQL; the sections of the stores that are not selected, validated when present; `passwordFile` and `startWaitMs` in
+  * `clickhouse`; `login` and `startWaitMs` in `mongodb`. An object
   * `retrieval.embedding` has the members of one of its two kinds ([[EmbeddingConfig]]): those that state the identity,
   * or `manifestUrl`, never both and never neither. Credential files are named by absolute paths. A failure names the
   * member, never a value. */
 object Config {
   /** The values of the key `storage` are the words of [[Store]]'s axis that name a store this service has; without the
-    * key a server keeps its state in PostgreSQL. `mongodb` is a word of the axis and no store of this service. */
-  private val Stores: Set[Store.AxisChoiceDef] = Set(Store.Memory, Store.Postgres, Store.ClickHouse)
+    * key a server keeps its state in PostgreSQL. */
+  private val Stores: Set[Store.AxisChoiceDef] = Set(Store.Memory, Store.Postgres, Store.ClickHouse, Store.Mongo)
   private val MaxConfigBytes = 1024 * 1024
   /** A pull must end before Ember's idle timeout (60 s by default) closes its connection. */
   val MaxPullWait: FiniteDuration = 50.seconds
@@ -224,8 +229,8 @@ object Config {
     // the members required are those of a configuration that has never named a store.
     val storage = json.hcursor.downField("storage").focus.fold(Store.Postgres)(_.asString.flatMap(Store.choice).filter(Stores.contains).getOrElse(fail("storage")))
     // The sections of the stores that are not selected are optional; a memory store has none of its own.
-    val selected = Map[Store.AxisChoiceDef, Set[String]](Store.Postgres -> Set("database"), Store.ClickHouse -> Set("clickhouse"), Store.Memory -> Set.empty)(storage)
-    val other = Set("database", "clickhouse") -- selected
+    val selected = Map[Store.AxisChoiceDef, Set[String]](Store.Postgres -> Set("database"), Store.ClickHouse -> Set("clickhouse"), Store.Mongo -> Set("mongodb"), Store.Memory -> Set.empty)(storage)
+    val other = Set("database", "clickhouse", "mongodb") -- selected
     val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "webRoot", "auth", "authReloadMs", "limits", "live",
       "presenceWindowMs", "retention", "administrators", "indexing", "retrieval") ++ selected, Set("storage") ++ other)
 
@@ -267,8 +272,25 @@ object Config {
       ClickHouseConfig(endpoint, h.optionalInt("startWaitMs", 1, hour).fold(ClickHouseWait.defaultBound)(ms =>
         ClickHouseWait.startWait(ms.toLong).getOrElse(fail("clickhouse.startWaitMs"))))
     }
+    val mongodb = Option.when(root.has("mongodb")) {
+      val m = root.section("mongodb", Set("uri", "database"), Set("login", "startWaitMs"))
+      val login = Option.when(m.has("login")) {
+        val l = m.section("login", Set("user", "passwordFile", "source"), Set.empty)
+        MongoLogin(l.string("user"), Path.of(l.absolutePath("passwordFile")), l.string("source"))
+      }
+      val endpoint = MongoEndpoint(m.string("uri"), m.string("database"), login)
+      val sound = MongoEndpoint("mongodb://127.0.0.1/?replicaSet=blabber", "blabber", None)
+      def validate(member: String, probe: MongoEndpoint): Unit =
+        try probe.validate() catch { case _: IllegalArgumentException => fail(member) }
+      validate("mongodb.uri", sound.copy(uri = endpoint.uri))
+      validate("mongodb.database", sound.copy(database = endpoint.database))
+      validate("mongodb.login", sound.copy(login = login))
+      MongodbConfig(endpoint, m.optionalInt("startWaitMs", 1, hour).fold(DatabaseWait.defaultBound)(ms =>
+        DatabaseWait.startWait(ms.toLong).getOrElse(fail("mongodb.startWaitMs"))))
+    }
     // The root's members hold the selected store's section.
     val store = storage match {
+      case Store.Mongo => StoreConfig.Mongodb(mongodb.getOrElse(fail("mongodb")))
       case Store.ClickHouse => StoreConfig.ClickHouse(clickhouse.getOrElse(fail("clickhouse")))
       case Store.Memory => StoreConfig.Memory
       case _ => StoreConfig.Postgresql(postgresql.getOrElse(fail("database")))
@@ -346,7 +368,7 @@ object Config {
     if (store == StoreConfig.Memory && embedding.nonEmpty) fail("retrieval.embedding")
     val retrieval = RetrievalConfig(policy, embedding, q.int("maxConcurrent", 1, MaxEmbeddingConcurrent), q.int("maxQueued", 0, MaxEmbeddingQueued), batchSize,
       q.int("leaseSeconds", MinLeaseSeconds, MaxLeaseSeconds), q.millis("pollIntervalMs", 1, hour))
-    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), webRoot, store, postgresql, clickhouse, auth,
+    Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), webRoot, store, postgresql, clickhouse, mongodb, auth,
       root.millis("authReloadMs", MinAuthReloadMs, MaxAuthReloadMs), limits, live,
       root.millis("presenceWindowMs", 1000, hour), RetentionConfig(r.int("defaultDays", 1, 3650), r.millis("sweepIntervalMs", 1000, 24 * hour)),
       AdministratorsConfig(a.boolean("othersDirect")), indexing, retrieval)

@@ -17,6 +17,7 @@ import java.time.{Clock, Duration}
 import org.http4s.ember.server.EmberServerBuilder
 import ponygirls.auth.{ImperativeRuntime, PasswordHasher}
 import ponygirls.clickhouse.ClickHouseStart
+import ponygirls.mongodb.MongoFailure
 import ponygirls.retrieval.{CandidatePolicy, RetrievalError}
 import ponygirls.runtime.{CatsIOInjector, StartFailure}
 import scala.concurrent.duration.*
@@ -74,7 +75,10 @@ object Main extends IOApp {
   }
   /** A configuration fault's text is fixed text and member names. The ClickHouse engine's own failures and its start
     * wait's are named by the engine's module, by their codes. */
-  private val known: StartFailure.Known = ClickHouseStart.known.orElse { case fault: ConfigFault => ("config", fault.message) }
+  private val known: StartFailure.Known = ClickHouseStart.known.orElse {
+    case fault: ConfigFault => ("config", fault.message)
+    case failure: MongoFailure => (failure.code, failure.code)
+  }
   /** What a failure of the stage `stage` is named by. In the stage of the embedding identity the shared layer's two
     * refusals of a start are named too, each by its code and its text, which is fixed (in one of them but for the
     * fixed code of why the service could not be asked): no manifest saved and none reported, and a record of
