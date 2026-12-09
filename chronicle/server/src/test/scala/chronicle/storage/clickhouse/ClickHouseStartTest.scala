@@ -83,9 +83,9 @@ final class ClickHouseStartTest extends munit.FunSuite {
     costs.foreach((operation, statements) => println(s"chronicle-clickhouse cost: $operation: ${statements.size}: ${statements.mkString(", ")}"))
     val unit = List("opening read", "several reads")
     val block = List("block", "read-back")
-    val accountReads = List("key of ch.layout", "key of account.layout", "range of account.imperative-user", "range of account.user", "range of account.session", "range of account.token")
-    val unchanged = accountReads :+ "several reads"
-    val changed = accountReads ++ List("range of account.token", "several reads", "range of account.session") ++ List.fill(3)("range of account.token-owner") ++ block
+    val accountReads = List("several reads", "key of account.layout", "range of account.imperative-user", "range of account.user", "range of account.session", "range of account.token")
+    val unchanged = accountReads
+    val changed = accountReads ++ List("range of account.token", "range of account.session") ++ List.fill(3)("range of account.token-owner") ++ block
     // Two reads of the engine after the tables' statements, each named here by the head of its text. The tables'
     // definitions, once for an engine: it verifies the tables it starts on. And what collection recorded in the
     // store (the recorded floor), the last statement of every `createTables`.

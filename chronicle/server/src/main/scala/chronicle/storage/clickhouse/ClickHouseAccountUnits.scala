@@ -17,10 +17,12 @@ private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorag
   def joinReading[A](view: ReadView)(work: AccountReading => A): A =
     ClickHouseAccounts.reading(view, clock, ChronicleAccounts.rules)(rows => work(new Projection(view) { val accounts = rows }))
 
-  def joinWriting[A](view: WriteView)(work: AccountUnit => A): A = {
+  def joinWriting[A](view: WriteView)(work: AccountUnit => A): A = joining(view)((_, joined) => work(joined))
+
+  def joining[A](view: WriteView)(work: (AccountWrites, AccountUnit) => A): A = {
     val guarded = new AccountWrites(view)
     ClickHouseAccounts.writing(guarded, clock, identity, ChronicleAccounts.rules, guarded.effects(() => ())) { rows =>
-      val answer = work(new Joined(guarded, rows))
+      val answer = work(guarded, new Joined(guarded, rows))
       guarded.usable()
       answer
     }

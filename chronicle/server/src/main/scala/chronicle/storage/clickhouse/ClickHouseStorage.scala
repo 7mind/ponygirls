@@ -343,6 +343,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   private[clickhouse] def indexingPolicy: ponygirls.auth.IndexingPolicy = config.indexingPolicy
   private[clickhouse] val accountUnits = new ClickHouseAccountUnits(this, Clock.systemUTC(), () => catalog.preferred.profile)
   def accounts: chronicle.AccountUnits = accountUnits
+  val mutations: chronicle.OwnerMutations = new ClickHouseOwnerMutations(this, catalog)
   def authorization(auth: chronicle.Auth): chronicle.RunAuthorization = new ClickHouseRunAuthorization(this, (unit, identity) => auth.currentBrowser(unit, identity))
   def ingest(owner: String, request: IngestRequest): IngestReceipt = ingest(owner, request, request)
   /** `request` stored as its source's next revision, once `judged` passes the rules of a request: the same request,
@@ -564,16 +565,16 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
 
   // ArchiveLifecycle.
   /** The tables, by repeatable statements that leave an existing table as it is (several statements, not atomic: what
-    * a failed call created stays and the next call uses it); then the first phase, one unit ([[firstPhase]]). This
+    * a failed call created stays and the next call uses it); then the first phase, one unit ([[prepare]], [[project]]). This
     * store has no later phase: no earlier release wrote one. A second process that commits between this unit's opening
     * read and its block makes it fail `conflict-with-writer`; nothing of it exists then, and the start made again
     * reads what the other wrote. `report` gets the fill's line once the unit has committed. */
   def start(declaration: ArchiveDeclaration, report: String => Unit): Unit = {
     run(engine.createTables(ChronicleTables.all(declaration.profiles.profiles.map(_.embedding.dimensions))))
     val filled = writing { view =>
-      view.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey).foreach(checkLayout)
+      val profiles = declaration.profiles
+      val prepared = prepare(view, profiles)
       val writes = new AccountWrites(view)
-      var filled = 0
       val declared = declaration.users
       DeclaredDirectoryRule(declared.map(user => user.id -> user.login))
       val directory = chronicle.DeclaredUsers.directoryOf(declared)
@@ -583,17 +584,18 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       try {
         ClickHouseAccounts.initialize(view)
         ClickHouseAccounts.writing(writes, Clock.systemUTC(), identity, chronicle.ChronicleAccounts.rules,
-          writes.effects(() => filled = firstPhase(view, declaration.profiles, declared, enabled)))(
+          writes.effects(() => project(view, prepared, profiles.preferred.profile, declared, enabled)))(
           _.install(enabled, directory, directory.users, Some(managed)))
         writes.usable()
       } catch { case failure: AccountFailure => throw DomainError(failure.code, chronicle.PostgresLifecycle.installationRefused) }
-      filled
+      prepared.filled
     }
     report(ArchiveLifecycle.startFillLine(filled))
   }
 
-  /** The first phase of a start, in the port's order, as far as this storage keeps what the phase works on; it returns
-    * the number of jobs whose claim-order values it filled.
+  private final case class Prepared(users: Vector[Row], logins: Vector[Row], targets: Vector[Row], security: Long, filled: Int)
+
+  /** The start's layout, queue and profile steps, before the account declaration is read.
     *
     * Reads: one statement gives the layout's row, the two counters, the rows of the declaration's profiles and spaces
     * and the first page of the users, of the logins, of the targets and of the queue's index (a page of each more for
@@ -621,7 +623,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     *     installer checks imperative name collisions before this projection step, and reconciles fingerprints,
     *     configured tokens and sessions in the same unit. Each session removed advances the security epoch.
     *  1. Every user without a target gets the declaration's preferred profile at epoch 0. */
-  private def firstPhase(view: WriteView, catalog: IndexProfileCatalog, declaredUsers: List[DeclaredUser], accountsEnabled: Boolean): Int = {
+  private def prepare(view: WriteView, catalog: IndexProfileCatalog): Prepared = {
     import ChronicleKinds.*
     val profiles = catalog.profiles
     val registry = (profiles.map(profile => Space.name -> SpaceRow.kind.key(profile.embedding.id)) ++ profiles.map(profile => Profile.name -> ProfileRow.kind.key(profile.profile))).distinct
@@ -659,8 +661,15 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       }
     }
 
+    Prepared(found.ranges(0), found.ranges(1), found.ranges(2), security, filled)
+  }
+
+  /** The projection after the shared installer has ruled out imperative login collisions, and before it changes
+    * any fingerprint, session or token. */
+  private def project(view: WriteView, prepared: Prepared, profile: String, declaredUsers: List[DeclaredUser], accountsEnabled: Boolean): Unit = {
+    import ChronicleKinds.*
     // 4. The users: all disabled, then the declared ones written, over the users as the unit read them.
-    val known = Users.rest(view, User, found.ranges(0)).map(UserRow.value).map(user => user.id -> user).toMap
+    val known = Users.rest(view, User, prepared.users).map(UserRow.value).map(user => user.id -> user).toMap
     val users = mutable.Map.from(known.view.mapValues(_.copy(enabled = false)))
     declaredUsers.foreach { (declared: DeclaredUser) =>
       Check(Keys.fits(declared.id) && Keys.fits(declared.login), "config", "a user's id or login is too long for a key of this store")
@@ -674,17 +683,16 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     }
     val changed = users.valuesIterator.count(user => Users.put(view, known.get(user.id), user))
     // The logins' rows, as the users hold them in the end: a row for each, none for a login nobody holds any more.
-    val logins = Users.rest(view, Login, found.ranges(1)).map(LoginRow.value).toMap
+    val logins = Users.rest(view, Login, prepared.logins).map(LoginRow.value).toMap
     val held = users.valuesIterator.map(user => user.login -> user.id).toMap
     logins.keysIterator.filterNot(held.contains).foreach(login => view.delete(Login.name, Login.key(login)))
     held.foreach((login, id) => if (!logins.get(login).contains(id)) view.put(LoginRow.row(login -> id)))
-    Epochs.secure(view, security, changed)
+    Epochs.secure(view, prepared.security, changed)
 
     // 6. The targets.
-    val targets = Users.rest(view, Target, found.ranges(2)).map(TargetRow.value).toMap
-    val preferred = OwnerTarget(catalog.preferred.profile, 0L)
+    val targets = Users.rest(view, Target, prepared.targets).map(TargetRow.value).toMap
+    val preferred = OwnerTarget(profile, 0L)
     users.keysIterator.filterNot(targets.contains).foreach(owner => view.put(TargetRow.row(owner -> preferred)))
-    filled
   }
 
   private def checkLayout(row: Row): Unit = {

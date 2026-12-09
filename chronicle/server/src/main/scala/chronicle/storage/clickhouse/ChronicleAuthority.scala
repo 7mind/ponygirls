@@ -13,8 +13,7 @@ import ponygirls.clickhouse.{ClickHouseFailure, KeyRange, ReadView, Row, WriteVi
   * stands for the revision's, which can measure megabytes (`StorageLimits.rowBytes`) and would travel with every
   * renewal. That the claim itself is of that revision is its binding's own comparison.
   *
-  * @param indexing the owner's indexing as the unit finds it: until an owner can choose (slice A5) the
-  *                 configuration's, in epoch 0
+  * @param indexing the owner's effective indexing choice and epoch as the unit finds them
   * @param executed whether this deployment executes the claim's profile */
 private[clickhouse] final case class Standing(claim: Claim, job: Option[StoredJob], source: Option[StoredSource], user: Option[StoredUser], target: Option[OwnerTarget],
   indexing: Ingest.Indexing, executed: Boolean, stamp: Long) {

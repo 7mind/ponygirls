@@ -29,6 +29,31 @@ final class ClickHouseAccountUnitsTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](auth.verify(stamp).unsafeRunSync()).code, "unauthorized")
   }}
 
+  test("run verification refuses an expired session even when the security epoch is unchanged") { ClickHouseFixture { fixture =>
+    import io.circe.Json
+    import java.time.{Duration, Instant}
+    import ponygirls.auth.Secrets
+    import ponygirls.auth.clickhouse.AccountKinds
+    val storage = fixture.storage(fixture.engine(), config)
+    start(storage)
+    val session = signedIn(storage)
+    val digest = session.credential.digest
+    def expires(at: Instant): Unit = storage.writing { view =>
+      val body = view.get(AccountKinds.Session, digest).get
+      val owner = view.get(AccountKinds.SessionOwner, s"${Secrets.digest("a")}/$digest").get
+      val updated = Wire.parse(body.body).mapObject(_.add("expires", Json.fromString(at.toString))).noSpaces
+      view.put(body.copy(body = updated))
+      view.put(owner.copy(body = updated))
+    }
+    expires(Instant.ofEpochMilli(storage.reading(_.stamp)).plus(Duration.ofDays(1)))
+    val credentials = new Credentials(storage.accounts, config, Clock.systemUTC())
+    val auth = new ClickHouseRunAuthorization(storage, credentials.current)
+    val stamp = auth.capture(credentials.browser(session.secret)).unsafeRunSync()
+    expires(Instant.EPOCH)
+    assertEquals(storage.security(), stamp.revision)
+    assertEquals(intercept[DomainError](auth.verify(stamp).unsafeRunSync()).code, "unauthorized")
+  }}
+
   test("an activation refused on a retained login rolls back earlier effects and poisons a borrowed account view") { ClickHouseFixture { fixture =>
     val storage = fixture.storage(fixture.engine(), config)
     start(storage)
