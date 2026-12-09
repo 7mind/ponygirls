@@ -4,16 +4,16 @@ import blabber.domain.*
 import cats.effect.IO
 import java.time.Instant
 import ponygirls.auth.MemoryMonitor
-import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, SourceProjection}
+import ponygirls.retrieval.{MemoryRetrieval, RetrievalHit, RetrievalPage, RetrievalQuery, RetrievalReads, RetrievalUnit, SourceProjection}
 import scala.collection.immutable.SortedMap
 
 /** The hand-written in-memory store: one transaction at a time over an immutable state that a failing transaction
   * leaves untouched. It refuses the writes the PostgreSQL schema refuses: what a row breaks by itself through the
   * checks it shares with every store without a schema ([[RowChecks]]), what takes other rows to decide (uniqueness, a
-  * room or a participant that exists, the head) by itself. Tests and local experiments only: nothing
-  * survives the process. `indexed`: whether an account's messages are found now, the in-memory form of the shared
-  * library's account-controlled policy (a source is found while it has owners and each of them is indexed), read by
-  * every query. `accounts`: the caller's standing, asked by a unit that judges a caller ([[ChatReads.standing]]).
+  * room or a participant that exists, the head) by itself. Nothing survives the process. `retrieval`: the shared
+  * library's in-memory index (`ponygirls.retrieval.MemoryRetrieval`), the one of the composition at the time of the
+  * call: every unit of this store is one unit of it, so a unit that throws leaves neither chat rows nor index rows.
+  * `accounts`: the caller's standing, asked by a unit that judges a caller ([[ChatReads.standing]]).
   * `monitor`: the lock of the composition this store is a part of ([[MemoryBlabberStorage]]), under which its units
   * of work run and the account storage's too: units run one at a time, so the judgement, which reads the account rows
   * as they are, and the operation are one step in which nothing else changes the chat state or the accounts.
@@ -23,19 +23,25 @@ import scala.collection.immutable.SortedMap
   * last, and nothing waits for a lock or is refused for another writer. It takes no time and has no bounds: it fails
   * no unit by itself, leaves no outcome unknown and deletes everything `expire` names in one call. A case that needs
   * a store that fails wraps it (the test sources' `FailingChatStore`). */
-final class MemoryChatStore private[storage] (monitor: MemoryMonitor, indexed: String => Boolean, accounts: CallerStanding) extends ChatStore {
+final class MemoryChatStore private[storage] (monitor: MemoryMonitor, retrieval: () => MemoryRetrieval, accounts: CallerStanding) extends ChatStore {
   import MemoryChatStore.*
-  private var state = State(Map.empty, SortedMap.empty, Map.empty, 1L, Map.empty)
+  private var state = State(Map.empty, SortedMap.empty, Map.empty, 1L)
 
   def transaction[A](work: ChatTransaction => A): IO[A] = IO.blocking(monitor.unit {
-    val transaction = new Transaction(state, indexed, accounts)
-    val result = work(transaction)
-    state = transaction.ended
+    // The chat unit is one unit of the index: a unit that throws leaves neither chat rows nor index rows.
+    var ended = state
+    val result = retrieval().unit { index =>
+      val transaction = new Transaction(state, index, accounts)
+      val result = work(transaction)
+      ended = transaction.ended
+      result
+    }
+    state = ended
     result
   })
   /** Under the lock of the units that write, over the state as it is: every call of the unit answers from that one
     * state. */
-  def read[A](work: ChatReads => A): IO[A] = IO.blocking(monitor.unit(work(new Reads(state, indexed, accounts))))
+  def read[A](work: ChatReads => A): IO[A] = IO.blocking(monitor.unit(retrieval().read(index => work(new Reads(state, index, accounts)))))
   /** Whether chat data names the account id, for a caller that holds the composition's lock, in a unit of work of the
     * composition that is none of this store's (an account unit that asks which identities chat data retains): the
     * chat state as the units that ended left it, read without a unit of this store. True exactly while a room (its
@@ -58,9 +64,7 @@ object MemoryChatStore {
     rooms: Map[String, Room],
     participants: SortedMap[Long, Participant],
     messages: Map[String, SortedMap[Int, Stored]],
-    nextParticipant: Long,
-    /** The search index: the projection of each source, by its id. */
-    index: Map[String, SourceProjection]
+    nextParticipant: Long
   )
 
   /** A write that breaks an invariant: of a row by itself ([[RowChecks]], which names it), or one that takes the
@@ -68,7 +72,7 @@ object MemoryChatStore {
   private def refuse(invariant: String): Nothing = throw new IllegalStateException("memory store invariant: " + invariant)
 
   /** The reads over one state: a view with nothing that writes. */
-  private class Reads(protected var state: State, indexed: String => Boolean, val standing: CallerStanding) extends ChatReads {
+  private class Reads(protected var state: State, protected val index: RetrievalReads, val standing: CallerStanding) extends ChatReads {
     protected def existingRoom(id: String): Room = state.rooms.getOrElse(id, refuse("unknown room"))
     protected def stored(room: String): SortedMap[Int, Stored] = state.messages.getOrElse(room, SortedMap.empty)
     protected def member(room: String, account: String): Boolean = state.participants.values.exists(p => p.room == room && p.owner == account)
@@ -124,11 +128,11 @@ object MemoryChatStore {
 
     def chatMessagesOf(bytes: Int): Vector[Message] = state.messages.valuesIterator.flatMap(_.valuesIterator).map(_.message)
       .filter(m => m.kind == MessageKind.Chat && m.body.getBytes(java.nio.charset.StandardCharsets.UTF_8).length >= bytes).toVector
-    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = MemorySearchIndex.search(state.index.values.filter(source => source.owners.nonEmpty && source.owners.forall(indexed)), query, vector)
-    def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = state.index.get(hit.id).exists(source => source.owners.nonEmpty && source.owners.forall(indexed))
+    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = index.search(query, vector)
+    def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = index.visible(query, hit)
   }
 
-  private final class Transaction(start: State, indexed: String => Boolean, standing: CallerStanding) extends Reads(start, indexed, standing) with ChatTransaction {
+  private final class Transaction(start: State, unit: RetrievalUnit, standing: CallerStanding) extends Reads(start, unit, standing) with ChatTransaction {
     /** The state as the unit leaves it. */
     def ended: State = state
     private def existingParticipant(id: Long): Participant = state.participants.getOrElse(id, refuse("unknown participant"))
@@ -209,9 +213,9 @@ object MemoryChatStore {
         rooms = state.rooms.updated(room.id, room.copy(lastSeq = message.seq)),
         messages = state.messages.updated(room.id, stored(room.id).updated(message.seq, Stored(message, requestId, outlooks))))
     }
-    def indexSource(source: SourceProjection): Unit = state = state.copy(index = state.index.updated(source.id, source))
+    def indexSource(source: SourceProjection): Unit = unit.put(source)
     def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
-    def purgeSource(id: String): Unit = state = state.copy(index = state.index - id)
+    def purgeSource(id: String): Unit = unit.purge(id)
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {
       val gone = participants(room).filter(p => p.active && p.lastSeenAt.fold(p.activeSince)(seen => if (seen.isAfter(p.activeSince)) seen else p.activeSince).isBefore(seenBefore))
       gone.foreach(p => leave(p.id, at))
@@ -220,8 +224,8 @@ object MemoryChatStore {
     def expire(room: String, cutoff: Instant): ExpiredPart = {
       val (old, kept) = stored(room).partition { case (_, s) => s.message.createdAt.isBefore(cutoff) }
       val gone = state.participants.values.filter(p => p.room == room && p.leftAt.exists(_.isBefore(cutoff))).map(_.id).toSet
-      state = state.copy(messages = state.messages.updated(room, kept), participants = state.participants.filterNot { case (id, _) => gone(id) },
-        index = state.index -- old.keys.map(SearchSource.id(room, _)))
+      state = state.copy(messages = state.messages.updated(room, kept), participants = state.participants.filterNot { case (id, _) => gone(id) })
+      old.keys.foreach(seq => unit.purge(SearchSource.id(room, seq)))
       ExpiredPart(old.size, gone.size, more = false)
     }
   }

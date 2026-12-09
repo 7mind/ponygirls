@@ -409,9 +409,9 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(alone.copy(store = Config.load(example).store, postgresql = Config.load(example).postgresql), Config.load(example))
   }
 
-  test("storage memory refuses an embedding endpoint, which the in-memory store has no index profile for, naming retrieval.embedding") {
+  test("storage memory accepts a declared embedding endpoint, as every store does") {
     val file = Files.writeString(temp.file("blabber-embedding", ".credential"), "").toAbsolutePath.toString
-    assertEquals(refused(storage(withEmbedding(file)(identity), Json.fromString("memory"))), "invalid configuration: retrieval.embedding")
+    assert(Config.load(write(storage(withEmbedding(file)(identity), Json.fromString("memory")))).retrieval.embedding.nonEmpty)
   }
 
   test("storage mongodb is a word of the store axis and no store of this server: the configuration is refused naming storage") {

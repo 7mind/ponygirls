@@ -115,7 +115,7 @@ object StoreModules {
 
   val memory: ModuleDef = new ModuleDef {
     tag(Store.Memory)
-    make[StoreOpening].from((inputs: StoreInputs) => MemoryBlabberStorage.opening(Clock.systemUTC(), inputs.standing, inputs.config.indexing))
+    make[StoreOpening].from((inputs: StoreInputs) => MemoryBlabberStorage.opening(Clock.systemUTC(), inputs.standing, inputs.config.retrieval.policy, inputs.config.indexing))
     make[StoreReadiness].fromValue(new StoreReadiness(IO.unit))
     make[StoreFault].fromValue(new StoreFault(IO.never))
   }

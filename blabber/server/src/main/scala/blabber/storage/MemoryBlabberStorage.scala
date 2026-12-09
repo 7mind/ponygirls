@@ -2,9 +2,12 @@ package blabber.storage
 
 import blabber.auth.{BlabberAuth, DeclaredIdRecords, Standing}
 import cats.effect.IO
-import java.time.Clock
+import java.time.{Clock, Instant}
 import ponygirls.auth.{DeclaredInstallation, IndexingPolicy, IndexingService, MemoryAccountStorage, MemoryMonitor}
-import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalStore}
+import blabber.retrieval.{ProjectionPolicy, SearchIndex}
+import ponygirls.retrieval.{AdoptedManifest, CandidatePolicy, EmbeddingSpace, IndexingAllowance, ManifestLedger, MemoryManifestLedger, MemoryRetrieval, RetrievalProfile,
+  RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import ponygirls.storage.StorageFailure
 
 /** The hand-written in-memory [[BlabberStorage]]: the in-memory chat store, the shared module's in-memory account
   * storage and the record of declared ids as one store. Tests and local experiments only: nothing survives the process,
@@ -28,9 +31,14 @@ import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, Ret
   * after such a wait is stated there only (`PostgresAccountRacesSuite`); a unit of the accounts cannot end while a
   * chat unit is open, where a service's database lets one transaction commit beside another.
   *
-  * `clock` stamps what the account storage creates. `indexedBy`: whether an account's messages are found now
-  * ([[MemoryChatStore]]), given the composition's account storage. `standing`: the rule by which a chat unit judges its caller. */
-final class MemoryBlabberStorage(clock: Clock, indexedBy: MemoryAccountStorage => String => Boolean, standing: Standing) extends BlabberStorage {
+  * '''The index''' is the shared library's in-memory one (`ponygirls.retrieval.MemoryRetrieval`), account-controlled by
+  * `allowance` (given the composition's account storage). Every chat unit is one unit of it, under the lock of this
+  * composition; the embedding worker's units take that lock first, so that the two never wait for each other. The
+  * index has no profile until [[profile]] gives it one, as a start does once it knows the embedding identity; the
+  * rows are the same under every profile. The record of adopted manifests is the shared in-memory ledger.
+  *
+  * `clock` stamps what the account storage creates and measures the index's leases. `standing`: the rule by which a chat unit judges its caller. */
+final class MemoryBlabberStorage(clock: Clock, allowance: MemoryAccountStorage => IndexingAllowance, standing: Standing) extends BlabberStorage {
   /** The record of declared ids as the installations that ended left it. */
   private var declaredRecord = Map.empty[String, Boolean]
   /** The record as the unit of work that is running leaves it, once that unit wrote it. */
@@ -54,7 +62,7 @@ final class MemoryBlabberStorage(clock: Clock, indexedBy: MemoryAccountStorage =
     }
     def held: Boolean = Thread.holdsLock(this)
   }
-  private val store = new MemoryChatStore(monitor, owner => indexedBy(accounts)(owner), captured => judgement.of(captured))
+  private val store = new MemoryChatStore(monitor, () => retrieval, captured => judgement.of(captured))
   val accounts: MemoryAccountStorage =
     new MemoryAccountStorage(clock, fingerprints => username => fingerprints.retained(username) || store.owns(username), monitor)
   /** The rule over the account rows as a holder of the lock reads them. */
@@ -62,7 +70,24 @@ final class MemoryBlabberStorage(clock: Clock, indexedBy: MemoryAccountStorage =
   val chat: ChatStore = store
   /** The one store: nothing in memory separates capacity. */
   val background: ChatStore = store
-  val index: Option[RetrievalStore] = None
+  private val rows = new MemoryRetrieval.Rows
+  private val ledger = new MemoryManifestLedger(SearchIndex.Namespace, new MemoryManifestLedger.Rows)
+  private def indexOf(profile: Option[RetrievalProfile]): MemoryRetrieval =
+    new MemoryRetrieval(SearchIndex.Namespace, profile, CandidatePolicy.candidatesPerLeg, Some(allowance(accounts)), rows, () => clock.instant())
+  @volatile private var retrieval: MemoryRetrieval = indexOf(None)
+  /** Gives the index the profile of the embedding space a start goes on with; its rows are the ones it had. */
+  private[storage] def profile(profile: RetrievalProfile): Unit = retrieval = indexOf(Some(profile))
+  def index: Option[RetrievalStore] = {
+    val current = retrieval
+    Option.when(current.profile.nonEmpty)(new RetrievalStore {
+      def namespace: String = current.namespace
+      def controlsIndexing: Boolean = current.controlsIndexing
+      def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(monitor.unit(current.unit(work)))
+      def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(monitor.unit(current.read(work)))
+      def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds, now))
+      def failureCode(error: Throwable): Option[String] = StorageFailure.code(error)
+    })
+  }
   /** Nothing in memory keeps the models' readings. */
   val models: Option[ModelMeasurements] = None
   val migrate: IO[Unit] = IO.unit
@@ -88,15 +113,27 @@ final class MemoryBlabberStorage(clock: Clock, indexedBy: MemoryAccountStorage =
 }
 
 object MemoryBlabberStorage {
+  /** The composition in which an account's messages are found while `indexed` says so, at one epoch of its preference. */
+  def indexing(clock: Clock, indexed: String => Boolean, standing: Standing): MemoryBlabberStorage =
+    new MemoryBlabberStorage(clock, _ => new IndexingAllowance {
+      def allows(owner: String): Boolean = indexed(owner)
+      def epoch(owner: String): Long = 0L
+    }, standing)
+
   /** The composition as a server selects it (`storage: memory`): an account's messages are found while its indexing
     * preference, under the configured `indexing` policy, enables them, as the other stores' account-controlled index
-    * has it. */
-  def opening(clock: Clock, standing: Standing, indexing: IndexingPolicy): StoreOpening = {
-    val built = new MemoryBlabberStorage(clock, accounts => owner => accounts.preference(IndexingService.Blabber, owner).enabled(indexing), standing)
+    * has it. `saved` is the in-memory ledger's last adoption, and `profiled` records in it and gives the index its
+    * profile. */
+  def opening(clock: Clock, standing: Standing, policy: ProjectionPolicy, indexing: IndexingPolicy): StoreOpening = {
+    val built = new MemoryBlabberStorage(clock, accounts => new IndexingAllowance {
+      def allows(owner: String): Boolean = accounts.preference(IndexingService.Blabber, owner).enabled(indexing)
+      def epoch(owner: String): Long = accounts.preference(IndexingService.Blabber, owner).epoch
+    }, standing)
     new StoreOpening {
       def unprofiled: IO[BlabberStorage] = IO.pure(built)
-      def saved: IO[Option[AdoptedManifest]] = IO.pure(None)
-      def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = IO.pure(built)
+      def saved: IO[Option[AdoptedManifest]] = IO.blocking(built.ledger.unit(_.current))
+      def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] =
+        IO.blocking { built.ledger.unit(record); built.profile(RetrievalProfile(space, policy.id)) }.as(built)
     }
   }
 }
