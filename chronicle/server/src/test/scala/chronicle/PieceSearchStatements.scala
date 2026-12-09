@@ -101,7 +101,11 @@ private[chronicle] object PieceSearchStatements {
   /** The rows of an operand's visible set, from the sessions' side, up to the expression's restriction
     * (PostgresArchiveIndex.visibleRows): the corpus's sessions, and of each its search rows, asked for by its id,
     * that are pieces of its published generation, of a compatible profile and of three dimensions; `columns` is what
-    * is read of a row. */
+    * is read of a row.
+    *
+    * `c.indexing_allowed` is held by the pinned texts alone, these and [[archiveExactOfText]]; no answer shows its
+    * absence: `corpus` joins a session's generation only `AND policy.indexing_allowed`, so where an owner's indexing
+    * is off `c.published` and `c.lineage` are NULL and the rows' test passes no row of the session, in any state. */
   private def archiveVisible(columns: String): String = s"""corpus c CROSS JOIN LATERAL(SELECT ${columns} FROM ch_search_chunks ch WHERE ch.session_id=c.id AND (c.published=ch.generation OR ${held("c","ch")}) AND ${compatible} AND vector_dims(ch.embedding)=3 OFFSET 0) ch WHERE c.indexing_allowed AND """
   /** The count of an operand's visible set, up to the expression's restriction. */
   private val archiveCount = s"""${archiveCorpus} SELECT count(*) FROM (SELECT 1 FROM ${archiveVisible("1")}"""
