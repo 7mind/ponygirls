@@ -2,7 +2,7 @@ package ponygirls.auth.mongodb
 
 import com.mongodb.client.model.Indexes
 import java.time.Clock
-import ponygirls.auth.{AccountEffects, AccountFailure, AccountReads, AccountRules, AccountStore, IdentityHistory, IndexingPolicy, IndexingPreference,
+import ponygirls.auth.{AccountEffects, AccountFailure, AccountReads, AccountRecord, AccountRules, AccountStore, IdentityHistory, IndexingPolicy, IndexingPreference,
   IndexingService, RepositoryAccountReads, RepositoryAccountStore}
 import ponygirls.mongodb.{Doc, Index, MongoStore, ReadUnit, Stored, WriteUnit}
 import ponygirls.retrieval.mongodb.PreferenceDocuments
@@ -67,4 +67,8 @@ object MongoAccounts {
     PreferenceDocuments(Preferences, PreferenceRows.prefix(service), PreferenceRows.ownerKey, policy.defaultEnabled)
   def preference(view: ReadUnit, service: IndexingService, owner: String): IndexingPreference =
     PreferenceRows.read(new UnitRows(view, None), PreferenceRows.prefix(service) + PreferenceRows.ownerKey(owner)).getOrElse(IndexingPreference.inherited)
+
+  /** Imports one piece in the caller's unit. A refused piece must end that unit without a commit. */
+  def imported(view: WriteUnit, records: Vector[AccountRecord]): Unit = MongoAccountImport.take(view, records)
+
 }
