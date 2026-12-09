@@ -129,9 +129,10 @@ in {
 - **PostgreSQL retrieval upgrade (v6).** Stop old readers and workers and take a tested pre-upgrade restore point,
   subject to message retention. The first `migrate` (or `serve`'s layout step) rebuilds the `blabber` lexical
   namespace before serving, logs the result, and resumes if interrupted. It does not embed or replace vectors and
-  publications. Lexical and hybrid results change. An owned-server rehearsal took 8.079 s for 10,000 chunks
-  (1,238/s) and 70.745 s for 100,000 (1,414/s), excluding DDL and normal startup.
-  Allow for the migration unit's timeout; if it expires, the next `migrate` resumes. An old executable can only
+  publications. Lexical and hybrid results change. An owned-server rehearsal with the legacy HNSW index took 9.699 s for 10,000 chunks
+  (1,031/s) and 81.273 s for 100,000 (1,230/s), excluding DDL and normal startup.
+  Allow for the migration process timeout. Restarting resumes committed progress, but a PostgreSQL timeout within
+  the same batch can recur. An old executable can only
   search still-retained legacy `tsvector` and parked token values; the new binary no longer writes those columns,
   and old chunk writes fail the v6 constraints. Roll back by restoring the pre-upgrade database and replaying any
   later authoritative writes under the old layout, or with a separately rehearsed old-layout rebuild. See the

@@ -35,20 +35,24 @@ Hybrid unions chunks from the nearest-source window and the positive-credit chun
    An older oversized body is processed alone, up to PostgreSQL's one-GiB datum limit, not clipped. The namespace
    marker lock serializes competing batches; a committed row is not repeated on resume. A startup interrupted
    before the last coverage check remains refused. Restart the new binary to finish; a completed restart writes no
-   lexical data. A different rule identity is refused, not converted by this pre-v6 adoption path.
+   lexical data. If PostgreSQL ends a transaction for `idle_in_transaction_session_timeout` during analysis, the
+   next start selects the same uncommitted rows and can time out again. Check the server logs and allow enough time
+   for a batch under your migration role's settings; restarting alone does not resolve a per-batch timeout.
+   A different rule identity is refused, not converted by this pre-v6 adoption path.
 4. After readiness, check lexical and hybrid queries. Stemming, phrase positions, match eligibility and integer
    lexical credit can change the results and the hybrid window even with identical vectors.
 
 **Measured offline rebuild** (owned loopback PostgreSQL 18.7, pinned GraalVM JVM 25, durability enabled; 432-byte
-synthetic bodies, 60% indexed heads / 20% parked inputs / 20% publications, three-dimensional vectors). Times include
+synthetic bodies, 60% indexed heads / 20% parked inputs / 20% publications). The v5 profile's
+`pony_retrieval_hnsw_d3` vector index was present before migration and maintained during rebuild. Times include
 all rebuild transactions, from initial marker/count through readiness, but exclude v6 DDL, service reconciliation and
 startup. Real time and disk use depend on text, indexes, storage and server load; rehearse with a copy of the real
 corpus before choosing the maintenance window.
 
 | Retained chunks | Elapsed | Rows/s |
 |---:|---:|---:|
-| 10,000 | 8.079 s | 1,238 |
-| 100,000 | 70.745 s | 1,414 |
+| 10,000 | 9.699 s | 1,031 |
+| 100,000 | 81.273 s | 1,230 |
 
 **Rollback is not binary-only.** The new server does not write `document` (the old `tsvector`) or parked `token_text`.
 The earlier executable can read the retained legacy values on rows still holding them, but its lexical leg misses

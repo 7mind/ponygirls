@@ -143,7 +143,7 @@ backup. The first `serve` rebuilds the `haystack` retrieval namespace after sche
 projection and listen; the schema-only `migrate` command does not do this rebuild. It logs the count or that
 there was nothing to do. Interruption leaves the namespace refused until a new start resumes it. It sends
 nothing to the embedding endpoint and retains publications and vectors. Expect different lexical and hybrid
-results. An owned-server rehearsal rebuilt 10,000 chunks in 8.079 s (1,238/s) and 100,000 in 70.745 s (1,414/s),
+results. An owned-server rehearsal with the legacy HNSW index rebuilt 10,000 chunks in 9.699 s (1,031/s) and 100,000 in 81.273 s (1,230/s),
 excluding DDL and normal startup. Size the window and disk space on a backup copy of your corpus.
 
 Do not roll back only the package: old `tsvector` and parked token values are no longer maintained. The old
