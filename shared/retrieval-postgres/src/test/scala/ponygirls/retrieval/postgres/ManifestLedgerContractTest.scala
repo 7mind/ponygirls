@@ -93,11 +93,12 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
     3 -> "4f7cd027aad26b6b11518a28e347afb20aefaff8ac6d3803a58382344e3f1383",
     4 -> "4a67d274c75d2825590c4cad6ead68b0910712e682540ec403ebd8c8d944b32b",
     5 -> "32ec4ad332a8649bf9ffeb5d538033d486bceb6d88d639cdf190c11d6601c052",
-    6 -> "fc729f4f5f85a9e2bade9f080b073bf4f602f22b0c243bbe5d9304b44a0a0463")
+    6 -> "fc729f4f5f85a9e2bade9f080b073bf4f602f22b0c243bbe5d9304b44a0a0463",
+    7 -> "c094cd9783b752b99f01fe13b5662252fb7e9abf47d7e6740d536d6986c1a02a")
 
-  test("ML: the text of each migration has the SHA-256 that databases recorded when they applied it, and the migrations are these six in their order") {
+  test("ML: the text of each migration has the SHA-256 that databases recorded when they applied it, and the migrations are these seven in their order") {
     assertEquals(Schema.migrations.map((version,ddl) => version -> RetrievalChecks.hash(ddl)),applied)
-    assertEquals(Schema.migrations.map(_._2),List(Schema.v1,Schema.v2,Schema.v3,Schema.v4,Schema.v5,Schema.v6))
+    assertEquals(Schema.migrations.map(_._2),List(Schema.v1,Schema.v2,Schema.v3,Schema.v4,Schema.v5,Schema.v6,Schema.v7))
   }
 
   test("ML: PostgreSQL keeps a row for each adoption: its place in their order from 1, the manifest's id, its document without spaces, its source and its time") {
