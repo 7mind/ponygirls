@@ -26,7 +26,7 @@ object MongoLeg extends StoreLeg:
   private val stderr: String => IO[Unit] = line => IO(System.err.println(line))
   private val laterParts = manure.plugins.StorageWiring.laterParts(System.err.println)
 
-  private def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-mongodb-test-"))) { path => IO.blocking {
+  private[mongodb] def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-mongodb-test-"))) { path => IO.blocking {
     Using.resource(Files.walk(path))(_.iterator().asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)))
   }}
   private def database: Resource[IO,TestDatabase] = Resource.make(IO.blocking(new TestDatabase(OwnedMongo.required)))(db => IO.blocking(db.close()))
