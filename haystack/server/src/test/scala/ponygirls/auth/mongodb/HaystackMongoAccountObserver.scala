@@ -2,13 +2,20 @@ package ponygirls.auth.mongodb
 
 import com.mongodb.client.model.Filters
 import ponygirls.auth.{AccountRecord, StoredUser, IndexingPreference, IndexingService, RepositoryAccountExport, StoredPreferences}
-import ponygirls.mongodb.{Query, ReadUnit}
+import ponygirls.mongodb.{Doc, MongoStore, Query, ReadUnit}
 
 /** Test-only observation of Haystack's imported account records via the shared adapter's decoders. */
 object HaystackMongoAccountObserver {
   val Users = MongoAccounts.ImperativeUsers
   val Sessions = MongoAccounts.Sessions
   def fingerprint: AccountRecord = new AccountRecord.Fingerprint(StoredUser("account", "a" * 64, true))
+  def installLaterLayout(store: MongoStore): Unit = {
+    MongoAccounts.prepareCollections(store)
+    store.write { unit =>
+      unit.admit(1, 1)
+      unit.in(MongoAccounts.Layout).insert(Doc("_id" -> Doc.text("version"), "version" -> Doc.int(MongoAccounts.LayoutVersion + 1)))
+    }
+  }
   def records(unit: ReadUnit): Vector[AccountRecord] = {
     val rows = new UnitRows(unit, None)
     val preferences = new StoredPreferences {

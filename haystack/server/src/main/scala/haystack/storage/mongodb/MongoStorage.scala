@@ -47,7 +47,7 @@ final class MongoStorage(store: MongoStore, policy: ProjectionPolicy, retrieval:
       check(unit)
       MongoAccounts.initializeLayout(unit)
       MongoRetrieval.initialize(unit)
-      if (value(unit, LayoutKey).isEmpty) set(unit, LayoutKey, LayoutVersion.toString)
+      if (value(unit, LayoutKey).isEmpty) set(unit, LayoutKey, LayoutText)
       if (value(unit, ActivityKey).isEmpty) set(unit, ActivityKey, activityProjectId)
     }
   }
@@ -93,7 +93,7 @@ object MongoStorage {
       throw Fault("config", origin.fold(UnknownLayout)(StoreImport.retiredText))
     case _ => throw Fault("config", UnknownLayout)
   }
-  private val LayoutText = LayoutVersion.toString
+  private[mongodb] val LayoutText = LayoutVersion.toString
   private val UnknownLayout = "unknown database migration"
   private[mongodb] val RetiredOriginKey = "retired-origin"
 }

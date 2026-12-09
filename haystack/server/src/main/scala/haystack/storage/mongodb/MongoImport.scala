@@ -53,8 +53,11 @@ private[mongodb] final class MongoImport(store: MongoStore, items: MongoItemRepo
     QualifiedId.encodeComponent(activityProjectId)
     prepare(store)
     MongoAccounts.prepareCollections(store)
+    MongoRetrieval.prepareCollections(store)
     store.write { unit =>
       if (!empty(unit)) refuse(TransferRefusal.TargetOccupied)
+      MongoAccounts.initializeLayout(unit)
+      MongoRetrieval.initialize(unit)
       set(unit, LayoutKey, ImportingLayout)
       set(unit, ActivityKey, activityProjectId)
       save(unit, Marker(source, ImportProgress(0L, resume), None, complete = false))
@@ -97,7 +100,7 @@ private[mongodb] final class MongoImport(store: MongoStore, items: MongoItemRepo
     val marker = importing(unit)
     if (sequence != marker.progress.sequence) refuse(TransferRefusal.OutOfOrder)
     if (marker.open.nonEmpty) refuse(TransferRefusal.BrokenChain)
-    set(unit, LayoutKey, LayoutVersion.toString)
+    set(unit, LayoutKey, LayoutText)
     save(unit, marker.copy(complete = true))
   })
   def retireImport(source: ImportSource): IO[Unit] = IO.blocking {

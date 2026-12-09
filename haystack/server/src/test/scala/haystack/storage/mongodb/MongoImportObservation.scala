@@ -12,7 +12,13 @@ import ponygirls.mongodb.{MongoStore, Query, ReadUnit, Stored}
 /** Read-back of an import. Each piece must see the head where verification started. */
 private object MongoImportObservation {
   def open[A](store: MongoStore, bounds: PieceBounds, name: String)(work: ExportView => IO[A]): IO[A] = IO.blocking(store.read { unit =>
-    val activity = MongoStorage.value(unit, MongoStorage.ActivityKey).getOrElse(throw TransferRefused(TransferRefusal.SourceNotCurrent))
+    import MongoStorage.*
+    def notCurrent(): Nothing = throw TransferRefused(TransferRefusal.SourceNotCurrent)
+    value(unit, LayoutKey) match {
+      case Some(LayoutText | ImportingLayout) => ()
+      case _ => notCurrent()
+    }
+    val activity = value(unit, ActivityKey).getOrElse(notCurrent())
     new View(store, bounds, name, activity, unit.head)
   }).flatMap(work)
 
@@ -52,7 +58,13 @@ private object MongoImportObservation {
     def writes(after: Option[String]): IO[ExportPiece[RecordedWrite]] = atHead { unit =>
       val rows = unit.in(Documents.Writes).all(afterKey(after).limited(Math.addExact(bounds.records, 1)))
       val selected = rows.take(bounds.records)
-      ExportPiece(selected.map(Documents.recorded), Option.when(rows.size > selected.size)(Stored(Documents.Writes, selected.last).id))
+      val records = selected.map { row =>
+        val record = Documents.recorded(row)
+        if (Stored(Documents.Writes, row).id != Documents.writeKey(record.userId, record.tokenId, record.requestId))
+          throw TransferRefused(TransferRefusal.SourceInconsistent)
+        record
+      }
+      ExportPiece(records, Option.when(rows.size > selected.size)(Stored(Documents.Writes, selected.last).id))
     }
     def accounts(after: Option[String]): IO[ExportPiece[AccountRecord]] = atHead { unit =>
       val all = HaystackMongoAccountObserver.records(unit)
