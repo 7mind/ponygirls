@@ -10,7 +10,7 @@ Payload root MUST already exist, with no symlink components; explicit JNI mode
 JVM verification. Physical-root claim acquired BEFORE DB migrations or mutations.
 
 Configuration retains existing snake_case domain/network/limits/users fields.
-New REQUIRED `database` object:
+PostgreSQL, the default store, requires a `database` object:
 
 ```json
 {
@@ -82,6 +82,36 @@ Example minimal synthetic server configuration:
 
 The optional `indexing` object controls [whose artifacts enter indexed retrieval](../../docs/indexing-preferences.md).
 It does not change catalogue access, downloads or sharing.
+
+### Storage selection
+
+`storage` defaults to `postgresql`; existing configurations keep their `database` object, pool sizing, startup
+wait and root behavior. Set `storage` to `clickhouse`, `mongodb` or `memory` to select the corresponding adapter.
+One process uses one store. Changing the setting is not a data transfer. Every adapter still stores payload bytes
+in the root configured by `data_dir`; keep the payload and its metadata together when backing up a durable store.
+
+- **PostgreSQL:** durable metadata, search, accounts and model measurements. Use the existing `database` section.
+- **ClickHouse:** durable metadata, search and accounts in an existing database; configure the `clickhouse` section.
+  Starts wait for the endpoint before acquiring the engine. A fenced or faulted engine stops serving. The Models
+  view is not available, including when embedding is enabled.
+- **MongoDB:** durable metadata, search and accounts on a replica set; configure the `mongodb` section. Startup waits
+  for the primary before opening the serving pool. A root-identity fence stops serving. The Models view is not
+  available, including when embedding is enabled.
+- **Memory:** no database section needed. Use a disposable payload directory. Metadata, sessions, search, model
+  measurements and the binding exist only for the life of the process; the files do not disappear on exit. A new
+  process does not adopt a nonempty payload root left by the old one. `root_authority` is rejected as
+  `memory-root-authority-unsupported` because it requires a persistent portable binding. The root-identity commands refuse
+  `root-migration-unsupported`, because there is no durable binding to migrate.
+
+For ClickHouse, `clickhouse` contains `url`, `database`, `user` and optional absolute `passwordFile`. For MongoDB,
+`mongodb` contains `uri`, `database` and optional `login` with `user`, absolute `passwordFile` and authentication
+`source`. Use a credential-free `mongodb://` replica-set URI; SRV discovery is not accepted by offline configuration
+validation. Both sections accept `startWaitMs` (default 120,000; range 1,000 through 3,600,000).
+
+`check-config` validates the selected section without contacting a database or opening a credential file. `serve`
+uses the same validation, then opens resources. `migrate` initializes the selected store's schema only.
+Root-identity commands operate on the selected durable store. Stop all serving processes first, even on stores that
+fence stale writes rather than sampling clients.
 
 ### OCI image configuration and upgrade requirement
 
@@ -428,7 +458,7 @@ nothing of the account library's PostgreSQL side: the PostgreSQL adapters stand 
     credential ends it with the first part; a patch changes the visibility in the unit in which no grant is left; a
     deletion removes the artifact in its last unit and the files after it. PostgreSQL removes everything and answers
     `false`. What a limit of the configuration bounds is checked against a store's bound instead
-    (`Limits.within(UnitBound)`, `config`), once a configuration can select such a store.
+    (`Limits.within(UnitBound)`, `config`).
   - *The store's own failures* are four classes (`ponygirls.storage.StorageFailure`): after `unit-too-long`,
     `unit-too-large` and `conflict-with-writer` nothing of the unit exists; anything else leaves the outcome
     unknown. No caller makes a failed unit again in place: the routes answer `503` with `Retry-After`, a pass of the
@@ -651,8 +681,7 @@ where the store cannot equal PostgreSQL.
   returned without a use is judged then, before its block and its answer. A unit that only reads is not fenced: a
   root-identity migration changes the form of the binding and never the root it names. A storage whose start has
   not ended its unit of the binding has accepted nothing and runs no unit that may write. `ClickHouseStorage.fenced`
-  ends once a unit was refused; nothing consumes it yet, and the wiring that selects the store ends the process on it
-  (S2-M4).
+  ends once a unit was refused; the serving process ends on it.
 - **The accounts** of a unit (`accounts` of the unit's view) are Manure's one implementation of its account port
   (`StoreAuthTxn`, `StoreAuthReads`) over the account library's storage of the unit's view
   (`shared/service-auth-clickhouse`: `ClickHouseAccounts.writing`, `reading`), under the standard rules, as on
@@ -690,9 +719,8 @@ What an operator and the later slices go by:
   connected client, so `plan-root-identity` and `migrate-root-identity` cannot refuse `migration-active-clients` on
   this store: a server that still runs on it is not seen. What takes the sample's place is the fence: once a receipt
   exists, a server whose start observed the store without it fails its next unit that may write
-  (`root-binding-changed`) and ends. The fence is built with the unit of work of `Metadata` (above; slice S2-M2a),
-  before a configuration can select the store, and the wiring that selects the store ends the process on its signal
-  (S2-M4); it stops writes to the store and not file work that is already under way, so the rule stands with it.
+  (`root-binding-changed`) and ends. The fence stops writes to the store, not file work that is already under way,
+  so the operator must still stop the server before running the commands.
 - **The receipt has no guard of the store's own** (owner decision Q303). On PostgreSQL a trigger refuses every change
   of the receipt but `pending` to `applied`, and a missing or altered trigger refuses the commands. On ClickHouse the
   receipt is kept by the rules of the storage, which writes its key twice at the most and has no other write of it,
@@ -876,13 +904,14 @@ Every read uses a MongoDB snapshot. A writer runs once: the artifact, its index 
 commit together, or none do. Collections and indexes are prepared outside transactions; the root binding, account
 and retrieval layout markers, and manifest adoption commit together in startup's binding unit. A stale serving
 process's next writing unit refuses `root-binding-changed` when a migration has changed the binding or receipt;
-serving wiring must observe `MongoStorage.fenced`. The migration adapter does not sample connected clients. Stop
+the serving process ends on `MongoStorage.fenced`. The migration adapter does not sample connected clients. Stop
 all servers before a root-identity command; the database fence does not fence filesystem work already in progress.
 Migration plans identify the MongoDB address and replica set without copying driver options.
 
 The runtime requires a replica set. Its production limits include a 45-second unit, 25,000 documents and 100,000
-index entries per unit, and a 16 MiB BSON document limit. The shared retrieval adapter also bounds the bytes it
-writes in one unit. Grant and snapshot cleanup runs in bounded parts; clearing receipts or deleting an artifact's
+index entries per unit, and a 16 MiB BSON document limit. `check-config` and `serve` reject an upload configuration
+that can require more than 20,904 receipts per artifact (`mongo-upload-capacity`), leaving 4,096 document slots for
+publication work. The shared retrieval adapter also bounds the bytes it writes in one unit. Grant and snapshot cleanup runs in bounded parts; clearing receipts or deleting an artifact's
 values and edit history still has to fit in one unit. The cleaner pages over artifact IDs without reading manifests.
 A catalogue page scans metadata without manifests, retains a bounded top page using the shared catalogue policy,
 and hydrates only the selected artifacts. Search costs depend on the audience-scoped candidates and their pages of

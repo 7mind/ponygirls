@@ -6,6 +6,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
 import manure.{api => wire}
+import manure.storage.memory.MemoryChoices
 import munit.FunSuite
 
 /** Specified-origin shared business contract. Memory metadata is a handwritten

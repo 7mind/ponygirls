@@ -15,7 +15,7 @@
 import { fork, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { err } from "./errors.ts";
-import { bindChannel, validateEnvelope, type ChannelBinding, type IpcEnvelope, type ProviderAdmissionPayload, type ProviderAdmissionResponse, type WorkerEvent } from "./protocol.ts";
+import { bindChannel, isCacheRetention, validateEnvelope, type ChannelBinding, type IpcEnvelope, type ProviderAdmissionPayload, type ProviderAdmissionResponse, type WorkerEvent } from "./protocol.ts";
 import { PROTOCOL_VERSION } from "./types.ts";
 
 export const HANDSHAKE_TIMEOUT_MS = 30_000;
@@ -428,7 +428,7 @@ export class WorkerHandle {
     if (env.operation === "provider.admission") {
       // Narrow per-request admission query: available during hold so it can
       // return a denial (model inference itself is never exempt control).
-      const payload = env.payload as { reason?: unknown; provider?: unknown; modelId?: unknown; thinkingLevel?: unknown };
+      const payload = env.payload as { reason?: unknown; provider?: unknown; modelId?: unknown; thinkingLevel?: unknown; cacheRetention?: unknown };
       if (!this.onProviderAdmissionRequest) {
         this.respondAdmission(env, { ok: false, code: "UNSUPPORTED", error: "UNSUPPORTED: provider.admission not implemented by peer" });
         return;
@@ -437,16 +437,22 @@ export class WorkerHandle {
         this.respondAdmission(env, { ok: false, code: "INVALID", error: "INVALID: malformed provider admission request" });
         return;
       }
+      const retention = payload.cacheRetention;
+      if (retention !== undefined && (payload.reason !== "stream" || (retention !== null && !isCacheRetention(retention)))) {
+        this.respondAdmission(env, { ok: false, code: "INVALID", error: "INVALID: malformed session cache retention" });
+        return;
+      }
       if (typeof env.taskRunId !== "string" || env.taskRunId.length === 0 || typeof env.executionGeneration !== "number" || !Number.isInteger(env.executionGeneration) || env.executionGeneration < 0) {
         this.respondAdmission(env, { ok: false, code: "INVALID", error: "INVALID: provider admission requires a nonempty taskRunId and nonneg integer executionGeneration" });
         return;
       }
       try {
         this.respondAdmission(env, await this.onProviderAdmissionRequest({
-          reason: payload["reason"] as string,
-          provider: payload["provider"] as string,
-          modelId: payload["modelId"] as string,
-          thinkingLevel: payload["thinkingLevel"] as string,
+          reason: payload.reason,
+          provider: payload.provider,
+          modelId: payload.modelId,
+          thinkingLevel: payload.thinkingLevel,
+          ...(retention === undefined ? {} : { cacheRetention: retention }),
         }, env));
       } catch (e) {
         this.respondAdmission(env, { ok: false, code: "INVALID", error: `INVALID: ${(e as Error).message}` });
@@ -484,7 +490,14 @@ export class WorkerHandle {
       operation: "provider.admission",
       taskRunId: env.taskRunId,
       executionGeneration: env.executionGeneration,
-      payload: { ok: result.ok, ...(result.code !== undefined ? { code: result.code } : {}), ...(result.error !== undefined ? { error: result.error } : {}), ...(result.ok && result.auth !== undefined ? { auth: result.auth } : {}), ...(result.ok && result.retainedFragments !== undefined ? { retainedFragments: result.retainedFragments } : {}) },
+      payload: {
+        ok: result.ok,
+        ...(result.code !== undefined ? { code: result.code } : {}),
+        ...(result.error !== undefined ? { error: result.error } : {}),
+        ...(result.ok && result.auth !== undefined ? { auth: result.auth } : {}),
+        ...(result.ok && result.retainedFragments !== undefined ? { retainedFragments: result.retainedFragments } : {}),
+        ...(result.ok && result.cacheRetention !== undefined ? { cacheRetention: result.cacheRetention } : {}),
+      },
     };
     this.send(response);
   }

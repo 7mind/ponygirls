@@ -20,3 +20,7 @@ final class MongoStorage(store: MongoStore,root: RootLease,config: Config,clock:
 
 object MongoStorage:
   val Namespace = "manure"
+  /** Finish deletes one document per receipt in the same unit that writes the artifact, its index projection and
+    * its pinned snapshot. Leave room for those writes and the retrieval adapter's admission reserve. */
+  private val FinishDocumentReserve = 4096
+  val MaxUploadReceipts: Long = MongoStore.UnitDocuments.toLong - FinishDocumentReserve

@@ -1,10 +1,12 @@
 package haystack.storage.mongodb
 
 import cats.effect.IO
+import cats.syntax.all.*
 import haystack.domain.ItemMetadata
 import haystack.retrieval.ProjectionPolicy
 import haystack.storage.*
 import haystack.storage.TestSupport.*
+import haystack.storage.postgres.PostgresStorage
 import ponygirls.auth.{AccountFailure, IndexingPolicy}
 import ponygirls.auth.mongodb.{HaystackMongoAccountObserver, MongoAccounts}
 import ponygirls.mongodb.{Doc, MongoStore}
@@ -17,7 +19,7 @@ final class MongoImportSafetyTest extends ContractSuite {
 
   private def checkLaterSharedLayout(install: MongoStore => Unit)(isConfig: Throwable => Boolean): Unit =
     run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       for {
         _ <- IO.blocking(install(store))
         head <- IO.blocking(store.read(_.head))
@@ -50,7 +52,7 @@ final class MongoImportSafetyTest extends ContractSuite {
 
   test("compatible shared layouts alone still permit import") {
     run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       for {
         _ <- IO.blocking { MongoAccounts.initialize(store); MongoRetrieval.prepare(store) }
         _ <- target.beginImport(Activity, source, "start")
@@ -62,7 +64,7 @@ final class MongoImportSafetyTest extends ContractSuite {
   for (layout <- Vector("retired", "unknown", "missing")) {
     test(s"read-back refuses the $layout layout before invoking its consumer, even with an activity binding") {
       run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-        val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+        val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
         for {
           _ <- target.beginImport(Activity, source, "start")
           _ <- layout match {
@@ -73,7 +75,7 @@ final class MongoImportSafetyTest extends ContractSuite {
             })
             case other => IO.blocking(store.write(unit => MongoStorage.set(unit, MongoStorage.LayoutKey, other)))
           }
-          result <- MongoImportObservation.open(store, PieceBounds.production, "test-target")(_ => IO(fail("read-back invoked its consumer"))).attempt
+          result <- target.exporting(PieceBounds.production)(_ => IO(fail("read-back invoked its consumer"))).attempt
         } yield assertEquals(result, Left(TransferRefused(TransferRefusal.SourceNotCurrent)))
       })
     }
@@ -81,12 +83,12 @@ final class MongoImportSafetyTest extends ContractSuite {
 
   test("read-back rejects an imported recorded write stored at the wrong key") {
     run(MongoStorageAdapter.fixture.use { (store, _, _) =>
-      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults)
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
       val operation = op()
       val key = Documents.writeKey(Alice.userId, Alice.tokenId, operation.requestId)
       val metadata = ItemMetadata(Now, Alice.userId, Now, Alice.userId)
       val record = RecordedWrite(Alice.userId, Alice.tokenId, operation.requestId, operation.digest, Right(CommitSuccess(1L, metadata, false)), Now)
-      def readBack = MongoImportObservation.open(store, PieceBounds.production, "test-target")(_.writes(None))
+      def readBack = target.exporting(PieceBounds.production)(_.writes(None))
       for {
         _ <- target.beginImport(Activity, source, "start")
         _ <- target.importRevisions(1L, Vector(RevisionSnapshot(operation.key, 1L, operation.documentCanonical, metadata, Alice.tokenId, true)), "one")
@@ -104,4 +106,90 @@ final class MongoImportSafetyTest extends ContractSuite {
       } yield assertEquals(after, Left(TransferRefused(TransferRefusal.SourceInconsistent)))
     })
   }
+
+  test("read-back rejects an item whose first imported revision is missing") {
+    run(MongoStorageAdapter.fixture.use { (store, _, _) =>
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
+      val operation = op()
+      val key = operation.key.qualified
+      val metadata = ItemMetadata(Now, Alice.userId, Now, Alice.userId)
+      val first = RevisionSnapshot(operation.key, 1L, operation.documentCanonical, metadata, Alice.tokenId, false)
+      for {
+        _ <- target.beginImport(Activity, source, "start")
+        _ <- target.importRevisions(1L, Vector(first, first.copy(revision = 2L, current = true)), "one")
+        _ <- IO.blocking(store.write { unit =>
+          unit.admit(1, 1)
+          assert(unit.in(Documents.Revisions).delete(Documents.revisionKey(key, 1L)))
+        })
+        after <- target.exporting(PieceBounds.production)(_.revisions(None)).attempt
+      } yield assertEquals(after, Left(TransferRefused(TransferRefusal.SourceInconsistent)))
+    })
+  }
+
+
+  test("read-back rejects a current item with no remaining history") {
+    run(MongoStorageAdapter.fixture.use { (store, _, _) =>
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
+      val operation = op()
+      val metadata = ItemMetadata(Now, Alice.userId, Now, Alice.userId)
+      for {
+        _ <- target.beginImport(Activity, source, "start")
+        _ <- target.importRevisions(1L, Vector(RevisionSnapshot(operation.key, 1L, operation.documentCanonical, metadata, Alice.tokenId, true)), "one")
+        _ <- IO.blocking(store.write { unit =>
+          unit.admit(1, 1)
+          assert(unit.in(Documents.Revisions).delete(Documents.revisionKey(operation.key.qualified, 1L)))
+        })
+        after <- target.exporting(PieceBounds.production)(_.revisions(None)).attempt
+      } yield assertEquals(after, Left(TransferRefused(TransferRefusal.SourceInconsistent)))
+    })
+  }
+
+  test("verification cannot retire the source after the target's account data changes between digest and answer checks") {
+    run((TestSupport.emptyDatabase, MongoStorageAdapter.fixture).tupled.use { case (database, (store, _, _)) =>
+      val indexing = IndexingPolicy.defaults
+      val origin = PostgresStorage(database, policy, None, indexing)
+      val target = MongoStorage(store, policy, None, indexing, TransferSupport.Successor)
+      val report: String => IO[Unit] = line => IO.whenA(line.startsWith("verify content ")) {
+        target.accounts.transaction(account => account.indexing(ponygirls.auth.IndexingService.Haystack, indexing)
+          .setChoice("alice", ponygirls.auth.IndexingChoice.Disable)).void
+      }
+      for {
+        _ <- origin.migrate(Activity) *> origin.initializeProjection
+        _ <- origin.items.commit(op(), Alice, Now)
+        changed <- new StoreMigration(origin, target, TransferSupport.Successor, Activity, PieceBounds.production,
+          report, _ => IO.unit, IO.pure(false)).run.attempt
+        _ = assertEquals(changed.left.toOption.map(ponygirls.runtime.StartFailure.unstage(_)._3), Some(StoreMigrationRefused(StoreMigrationRefusal.TargetChanged)))
+        standing <- origin.standing
+        _ = assertEquals(standing.retirement, None)
+        state <- target.importState
+      } yield assert(state.isInstanceOf[ImportState.Unfinished], state)
+    })
+  }
+
+  test("a write after the last verification check cannot leave a servable target") {
+    run((TestSupport.emptyDatabase, MongoStorageAdapter.fixture).tupled.use { case (database, (store, _, _)) =>
+      val indexing = IndexingPolicy.defaults
+      val origin = PostgresStorage(database, policy, None, indexing)
+      val target = MongoStorage(store, policy, None, indexing, TransferSupport.Successor)
+      for {
+        _ <- origin.migrate(Activity) *> origin.initializeProjection
+        _ <- origin.items.commit(op(), Alice, Now)
+        verified <- IO.ref(false)
+        stopped = verified.getAndSet(false).flatMap { armed => IO.whenA(armed) {
+          target.accounts.transaction(account => account.indexing(ponygirls.auth.IndexingService.Haystack, indexing)
+            .setChoice("alice", ponygirls.auth.IndexingChoice.Disable)).void
+        }}.as(false)
+        changed <- new StoreMigration(origin, target, TransferSupport.Successor, Activity, PieceBounds.production,
+          _ => IO.unit, step => IO.whenA(step == StoreMigration.Step.Verified)(verified.set(true)), stopped).run.attempt
+        _ = assertEquals(changed.left.toOption.map(ponygirls.runtime.StartFailure.unstage(_)).map { (stage, _, error) => stage -> error },
+          Some("complete" -> StoreMigrationRefused(StoreMigrationRefusal.TargetChangedAfterRetire)))
+        standing <- origin.standing
+        _ = assertEquals(standing.retirement.map(_.successor), Some(TransferSupport.Successor))
+        state <- target.importState
+        _ = assert(state.isInstanceOf[ImportState.Unfinished], state)
+        _ <- expectFault(target.migrate(Activity), "config")
+      } yield ()
+    })
+  }
+
 }

@@ -25,8 +25,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { appendFileSync, closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
 import { join, relative, resolve, sep } from "node:path";
-import type { InitializePayload, IpcEnvelope, ProviderAdmissionResponse, WorkerEvent } from "./protocol.ts";
-import { bindChannel, taskHeader, validateEnvelope, validateInitializePayload } from "./protocol.ts";
+import type { InitializePayload, IpcEnvelope, ProviderAdmissionPayload, ProviderAdmissionResponse, WorkerEvent } from "./protocol.ts";
+import { bindChannel, isCacheRetention, taskHeader, validateEnvelope, validateInitializePayload } from "./protocol.ts";
 import type { Api, AssistantMessage, AssistantMessageEventStream, CredentialStore, Model, Provider, ProviderStreams, SimpleStreamOptions, ToolResultMessage, TranscriptContext, Usage } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { EventBus, Extension, ExtensionFactory, ExtensionRuntime, LoadExtensionsResult } from "@earendil-works/pi-coding-agent";
@@ -789,13 +789,7 @@ function requestPreparation(toolName: string, toolCallId: string, args: unknown)
  * Timeout denies visibly (never hangs, never silent allow); signal abort
  * denies with abort error and joins cleanup (listener removed on settle).
  */
-function requestProviderAdmission(
-  reason: string,
-  provider: string,
-  modelId: string,
-  thinkingLevel: string,
-  signal?: AbortSignal,
-): Promise<ProviderAdmissionResponse> {
+function requestProviderAdmission(payload: ProviderAdmissionPayload, signal: AbortSignal | undefined): Promise<ProviderAdmissionResponse> {
   return new Promise((resolve) => {
     const requestId = randomUUID();
     const finish = (result: ProviderAdmissionResponse): void => {
@@ -822,7 +816,7 @@ function requestProviderAdmission(
       type: "request",
       operation: "provider.admission",
       requestId,
-      payload: { reason, provider, modelId, thinkingLevel },
+      payload,
     });
   });
 }
@@ -1306,7 +1300,10 @@ export async function decorateProviderGuard(
       if (parentProvider !== null && !parentProvider.matchesRequest(model)) {
         admission = { ok: false, code: "POLICY_DENIED", error: "provider request does not match the approved parent model" };
       } else {
-        admission = await requestProviderAdmission("stream", admitted.provider, admitted.id, admitted.thinkingLevel, signal);
+        admission = await requestProviderAdmission({
+          reason: "stream", provider: admitted.provider, modelId: admitted.id, thinkingLevel: admitted.thinkingLevel,
+          ...(options?.sessionId === session.sessionId ? { cacheRetention: options.cacheRetention ?? null } : {}),
+        }, signal);
       }
     } catch (e: unknown) {
       const detail = e instanceof Error ? e.message : String(e);
@@ -1319,7 +1316,10 @@ export async function decorateProviderGuard(
       let raw: AssistantMessageEventStream;
       try {
         const request = parentProvider === null ? { model, options } : parentProvider.prepareRequest(model, options);
-        const streamOrPromise: ReturnType<StreamFn> = Reflect.apply(original, this, [request.model, withRetainedFragments(context, admission.retainedFragments, state.sdk?.getSummaryToolSources), request.options]) as ReturnType<StreamFn>;
+        const requestOptions = admission.cacheRetention !== undefined && request.options?.cacheRetention === undefined
+          ? { ...request.options, cacheRetention: admission.cacheRetention }
+          : request.options;
+        const streamOrPromise: ReturnType<StreamFn> = Reflect.apply(original, this, [request.model, withRetainedFragments(context, admission.retainedFragments, state.sdk?.getSummaryToolSources), requestOptions]) as ReturnType<StreamFn>;
         raw = await streamOrPromise;
       } catch (invokeError: unknown) {
         capturedGen.usage.unknown = true;
@@ -1613,7 +1613,9 @@ async function resolveModel(sdk: SdkModules, init: InitializePayload, agentDir: 
     const api = compat.getApiProvider(descriptor.api);
     if (api === undefined) throw new Error("MODEL_UNAVAILABLE: parent model uses an API unavailable in the worker");
     parentProvider = parentModelProvider(descriptor, api, async (signal) => {
-      const admission = await requestProviderAdmission("auth", init.model.provider, init.model.id, init.model.thinkingLevel, signal);
+      const admission = await requestProviderAdmission({
+        reason: "auth", provider: init.model.provider, modelId: init.model.id, thinkingLevel: init.model.thinkingLevel,
+      }, signal);
       if (!admission.ok) throw new Error(`${admission.code ?? "MODEL_UNAVAILABLE"}: ${admission.error ?? "parent provider authentication denied"}`);
       if (admission.auth === undefined) throw new Error("MODEL_UNAVAILABLE: parent provider authentication was not supplied");
       return admission.auth;
@@ -2132,10 +2134,17 @@ function handlePrepareResponse(envelope: IpcEnvelope): void {
 function handleAdmissionResponse(envelope: IpcEnvelope): void {
   const pending = envelope.requestId ? state.pendingAdmission.get(envelope.requestId) : undefined;
   if (!pending) return;
-  const payload = envelope.payload as { ok?: boolean; code?: string; error?: string; auth?: unknown; retainedFragments?: unknown };
+  const payload = envelope.payload as { ok?: boolean; code?: string; error?: string; auth?: unknown; retainedFragments?: unknown; cacheRetention?: unknown };
   if (payload?.ok === true) {
     try {
-      pending.resolve({ ok: true, ...(payload.auth === undefined ? {} : { auth: parseProviderRequestAuth(payload.auth) }), ...(payload.retainedFragments === undefined ? {} : { retainedFragments: parseRetainedFragments(payload.retainedFragments) }) });
+      const retention = payload.cacheRetention;
+      if (retention !== undefined && !isCacheRetention(retention)) throw new Error("invalid cache retention");
+      pending.resolve({
+        ok: true,
+        ...(payload.auth === undefined ? {} : { auth: parseProviderRequestAuth(payload.auth) }),
+        ...(payload.retainedFragments === undefined ? {} : { retainedFragments: parseRetainedFragments(payload.retainedFragments) }),
+        ...(retention === undefined ? {} : { cacheRetention: retention }),
+      });
     } catch {
       pending.resolve({ ok: false, code: "INVALID", error: "invalid provider admission response" });
     }

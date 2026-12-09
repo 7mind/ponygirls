@@ -23,6 +23,26 @@ test("portable auth supports tool continuations with known cumulative usage", as
   assert.equal(f.sup.list("governor")[0]!.usage.unknown, false);
 });
 
+test("retention for the admitted provider applies to the next request of a resident worker", async (t) => {
+  let cacheRetention: "long" | "short" = "long";
+  const f = await fixture(t, {
+    tool: () => undefined, highUsageAt: null,
+    configure: () => ({ workerCacheRetention: (provider) => provider === PROVIDER ? cacheRetention : undefined }),
+  }, "api-key");
+  const child = await f.sup.spawn("governor", { taskName: "retention", message: "Reply briefly.", profile: "reader" }, "retention");
+  const first = await terminal(f.sup, child.agentId, child.taskRunId, 1);
+  assert.equal(first.outcome, "succeeded", first.detail);
+  cacheRetention = "short";
+  const next = await f.sup.sendMessage("governor", child.agentId, "task", "Reply again.", {}, "retention-again");
+  assert.ok(next.taskRunId);
+  const second = await terminal(f.sup, child.agentId, next.taskRunId, 2);
+  assert.equal(second.outcome, "succeeded", second.detail);
+  assert.deepEqual(f.requests.map((request) => request.cacheRetention), ["24h", undefined]);
+  const streams = f.admissions.filter((admission) => admission.reason === "stream");
+  assert.equal(streams.length, 2);
+  assert.equal(streams[0]!.workerInstanceId, streams[1]!.workerInstanceId);
+});
+
 test("missing parent auth fails before transport without leaking provider errors", async (t) => {
   if (!process.env["PI_SUBAGENTS_SDK_ROOT"]) { t.skip("PI_SUBAGENTS_SDK_ROOT unset"); return; }
   const f = await fixture(t, "text", "api-key");
@@ -69,7 +89,10 @@ test("parent registrations cannot bypass the explicit model allowlist or custom-
 
 for (const overrideEndpoint of [false, true, "rotating"] as const) test(`parent auth survives automatic compaction (endpoint override: ${overrideEndpoint})`, async (t) => {
   if (!process.env["PI_SUBAGENTS_SDK_ROOT"]) { t.skip("PI_SUBAGENTS_SDK_ROOT unset"); return; }
-  const f = await fixture(t, "compact", "api-key");
+  const f = await fixture(t, {
+    tool: () => undefined, highUsageAt: 2,
+    configure: () => ({ workerCacheRetention: () => "long" }),
+  }, "api-key");
   let resolutions = 0;
   const resolve = f.source.resolveAuth;
   f.source.resolveAuth = async (selected) => {
@@ -94,6 +117,7 @@ for (const overrideEndpoint of [false, true, "rotating"] as const) test(`parent 
   const entries = readdirSync(join(f.sessionsDir, child.agentId)).filter((name) => name.endsWith(".jsonl")).flatMap((name) => readFileSync(join(f.sessionsDir, child.agentId, name), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { type: string }));
   assert.ok(entries.some((entry) => entry.type === "compaction"), `SDK must persist a real compaction summary; HTTP calls=${f.requests.length}, admissions=${JSON.stringify(f.admissions.map(({ reason, ok, error }) => ({ reason, ok, error })))}`);
   assert.ok(f.requests.length >= 3, "summary must reach stock transport");
+  assert.deepEqual(f.requests.map((request) => request.cacheRetention), ["24h", "24h", ...f.requests.slice(2).map(() => undefined)], "compaction requests keep their explicit no-cache setting");
 });
 
 test("the worker accepts only the endpoint approved by resolved parent auth", async (t) => {

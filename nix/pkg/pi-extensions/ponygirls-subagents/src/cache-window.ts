@@ -8,9 +8,17 @@
  * called it had only to take a few seconds.
  */
 
-/** Anthropic's default lifetime of a cache entry, the shortest among the providers in use. */
+import type { CacheRetention } from "@earendil-works/pi-ai";
+
+export interface PromptCacheRequest {
+  readonly startedAt: number;
+  /** The option used by this request, not the current setting. Undefined leaves the provider default in force. */
+  readonly cacheRetention: CacheRetention | undefined;
+}
+
+/** Anthropic's default lifetime of a cache entry. */
 export const PROMPT_CACHE_LIFETIME_MS = 5 * 60_000;
-/** The lifetime with `PI_CACHE_RETENTION=long`: an hour on Anthropic, longer elsewhere. */
+/** The Anthropic lifetime requested by long retention, used for the wait heuristic. */
 export const LONG_PROMPT_CACHE_LIFETIME_MS = 60 * 60_000;
 /**
  * What is kept of the lifetime for the caller to start its next request after a wait returns: tool results,

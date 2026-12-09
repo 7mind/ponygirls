@@ -1,13 +1,12 @@
 package ponygirls.auth.mongodb
 
 import cats.effect.IO
-import com.mongodb.client.model.Filters
 import java.nio.file.{Files, Path}
 import java.sql.{Connection, DriverManager}
 import java.time.{Clock, Instant}
 import java.util.UUID
 import ponygirls.auth.*
-import ponygirls.mongodb.{MongoStore, Query}
+import ponygirls.mongodb.MongoStore
 import scala.util.Using
 
 private final class MongoTransferTarget(store: MongoStore) extends AccountTransferStore {
@@ -16,22 +15,7 @@ private final class MongoTransferTarget(store: MongoStore) extends AccountTransf
   def storing(sessions: Vector[StoredSession], tokens: Vector[StoredToken]): Unit =
     throw new UnsupportedOperationException("only the source seeds transfer fixtures")
 
-  // The target side of the contract compares all the rows it received. This observer is test-only; the production
-  // adapter has no MongoDB export API and never pages an export from MongoDB.
-  def exporting[A](work: AccountExport => A): A = store.read { view =>
-    val rows = new UnitRows(view, None)
-    val preference = new StoredPreferences {
-      def all(service: IndexingService): Vector[(String, IndexingPreference)] = {
-        val prefix = PreferenceRows.prefix(service)
-        rows.all(MongoAccounts.Preferences, Query(Filters.and(Filters.gte("_id", prefix), Filters.lt("_id", prefix + "~"))))
-          .sortBy(_.id).map(row => row.id.drop(prefix.length) -> PreferenceRows.decode(row))
-      }
-      def get(service: IndexingService, ownerKey: String): Option[IndexingPreference] = PreferenceRows.read(rows, PreferenceRows.prefix(service) + ownerKey)
-      def put(service: IndexingService, ownerKey: String, row: IndexingPreference): Unit = throw new UnsupportedOperationException("test observer only reads")
-    }
-    val records = RepositoryAccountExport.all(new AccountRows(rows), new ImperativeRows(rows), preference, IndexingService.Haystack)
-    work(RepositoryAccountExport.of(records))
-  }
+  def exporting[A](work: AccountExport => A): A = store.read(view => work(MongoAccountReadBack.on(view, IndexingService.Haystack)))
 }
 
 final class MongoFromMemoryAccountTransferSuite extends AccountTransferContract {

@@ -682,21 +682,23 @@ rebuild duplicate fencing and never re-account.
 
 ## Waits and the prompt cache
 
-A provider keeps the prompt-cache entries of a conversation for a fixed time
-from the start of the request that last read them: five minutes by default,
-an hour with `PI_CACHE_RETENTION=long`. The request after a wait that outlasts
-them writes the whole prompt to the cache again. `wait_agent` therefore ends
-with reason `timeout` no later than that lifetime less 20 seconds after the
-start of the caller's latest provider request, even when `timeout_ms` asks for
-more (it takes at most 300 seconds). The model waits again, and that request
-refreshes the entries. When the window has passed already, or no request of the
-caller is known, the wait lasts as asked.
+To reduce prompt-cache misses, `wait_agent` can end with reason `timeout`
+before the requested timeout (which is capped at 300 seconds). It measures
+from the caller's most recent conversation request and reserves 20 seconds
+for the next request to start. Its budget follows the retention picked for
+that request, not the current setting. It uses Anthropic's five-minute or
+one-hour window as a heuristic, not as evidence of another provider's TTL
+or a cache hit. If caching was explicitly disabled, the window has already
+passed, or no request is known, the wait is not shortened for caching.
 
-- The governing session: the start is that of its model's latest answer, and
-  the lifetime follows `PI_CACHE_RETENTION` in Pi's environment.
-- A child: the start is the latest admission of a provider request of its
-  worker. Workers are launched with the `PI_CACHE_RETENTION` of the governing
-  process, so their entries live as long as its own.
+- The governing session records the option at Pi's request dispatch boundary.
+- Children use the governing session's preference for the admitted provider
+  unless the request already supplies its own option. The worker receives it
+  on admission, including when a resident worker is reused. Auxiliary calls
+  such as compaction don't take this preference or reset the wait window.
+- Where no scoped preference is supplied, `PI_CACHE_RETENTION` still supplies
+  the adapter default and the wait heuristic. Workers inherit that value at
+  launch.
 
 The rule does not help where the next request is late for another reason: a
 tool call of the same turn that runs longer than the wait, a child that queues

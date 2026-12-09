@@ -364,11 +364,13 @@ object SearchEmbedding:
   * model outside units of work and commits each accepted batch under the source/run/
   * profile/fence checks of the index (`index` is [[SearchStore.indexing]]).
   */
-final class SearchWorker(index: RetrievalStore,client: Option[EmbeddingClient],settings: Option[EmbeddingSettings]):
+final class SearchWorker(index: RetrievalStore,client: Option[EmbeddingClient],settings: Option[EmbeddingSettings],clock: IO[java.time.Instant]):
+  def this(index: RetrievalStore,client: Option[EmbeddingClient],settings: Option[EmbeddingSettings]) =
+    this(index,client,settings,IO.realTimeInstant)
   private val worker = for
     model <- client
     config <- settings
-  yield new IndexingWorker(index,model,config.batchSize,config.leaseSeconds,config.pollInterval,IO.realTimeInstant,
+  yield new IndexingWorker(index,model,config.batchSize,config.leaseSeconds,config.pollInterval,clock,
     event => IO(System.err.println("manure " + event.line)))
   def once(): IO[Boolean] = worker.fold(IO.pure(false))(_.once)
   def run: IO[Nothing] = worker.fold(IO.never)(_.run)

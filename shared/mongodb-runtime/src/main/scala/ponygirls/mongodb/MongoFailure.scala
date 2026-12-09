@@ -2,13 +2,14 @@ package ponygirls.mongodb
 
 import com.mongodb.{MongoBulkWriteException, MongoCommandException, MongoException, MongoExecutionTimeoutException, MongoInterruptedException, MongoNodeIsRecoveringException,
   MongoNotPrimaryException, MongoSocketException, MongoTimeoutException, MongoWriteException}
-import org.bson.BsonMaximumSizeExceededException
+import org.bson.{BSONException, BsonMaximumSizeExceededException}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 /** A failure of a store on MongoDB that the stores' common vocabulary has no class for: a fixed code and, where the
-  * server named one, its error code. Its message is the fixed code; it never holds the server's text, a statement or a
-  * value (`origin`, the driver's failure, is for an operator's log and may).
+  * server named one, its error code. Its message is the fixed code. Driver failures never retain the driver's text
+  * or cause, which can include connection settings or document values. `origin` is for runtime-authored diagnostics.
   *
   * What a unit of a [[MongoStore]] fails with:
   *  - what its `work` threw that is no failure of the driver: such a unit commits nothing;
@@ -64,6 +65,13 @@ object MongoFailure {
     case _ => Nil
   }
 
+  /** A call into the driver alone, where even an exception of an otherwise unrecognised type is a driver failure. */
+  private[mongodb] def driverCall[A](work: => A): A = try work catch {
+    case NonFatal(error) =>
+      val failure = classify(error, Phase.Work, aged = false)
+      throw (if (failure eq error) MongoFailure(Kind.Fault) else failure)
+  }
+
   /** What a caller is told for `error`, which a statement of a unit or its commit threw. `aged`: the unit was older
     * than its bound when it failed.
     *
@@ -86,7 +94,7 @@ object MongoFailure {
     * transaction. A store keeps its units below that by what it puts into them (the README, "What a unit can hold"). */
   private[mongodb] def classify(error: Throwable, phase: Phase, aged: Boolean): Throwable = {
     val codes = serverCodes(error)
-    def common(failureClass: StorageFailureClass): StorageFailure = StorageFailure(failureClass, Some(error))
+    def common(failureClass: StorageFailureClass): StorageFailure = StorageFailure(failureClass, None)
     def labelled(label: String): Boolean = error match { case mongo: MongoException => mongo.hasErrorLabel(label); case _ => false }
     def unknown: Boolean = phase == Phase.Commit && !labelled(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)
     error match {
@@ -95,10 +103,11 @@ object MongoFailure {
         if (labelled(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) common(StorageFailureClass.OutcomeUnknown)
         else if (codes.exists(code => code == TransactionTooLarge || DocumentTooLarge(code))) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLarge) }
         else if (mongo.isInstanceOf[MongoExecutionTimeoutException] || codes.contains(TimeLimit) || codes.contains(TransactionLifetime)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLong) }
-        else if (away(mongo, codes)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else MongoFailure(Kind.Unavailable, codes.headOption.filter(_ > 0), Some(error)) }
+        else if (away(mongo, codes)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else MongoFailure(Kind.Unavailable, codes.headOption.filter(_ > 0), None) }
         else if (labelled(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) common(if (aged) StorageFailureClass.UnitTooLong else StorageFailureClass.ConflictWithWriter)
         else if (phase == Phase.Commit) common(StorageFailureClass.OutcomeUnknown)
-        else MongoFailure(Kind.Fault, codes.headOption.filter(_ > 0), Some(error))
+        else MongoFailure(Kind.Fault, codes.headOption.filter(_ > 0), None)
+      case _: BSONException => if (phase == Phase.Commit) common(StorageFailureClass.OutcomeUnknown) else MongoFailure(Kind.Fault)
       case other => if (phase == Phase.Commit) common(StorageFailureClass.OutcomeUnknown) else other
     }
   }

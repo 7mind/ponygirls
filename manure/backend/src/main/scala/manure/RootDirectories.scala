@@ -16,7 +16,7 @@ object RootDirectories:
   /** Physical claims and leases precede JDBC, schema, recovery and HTTP.
     *
     * `kind` is the kind of the lease of the payload root, which the wiring names with the store it selected
-    * (`StorageWiring.lease`): every unit of work of the service runs under that lease. The lease of the control
+    * (`StoreProcess.lease`): every unit of work of the service runs under that lease. The lease of the control
     * directory, under which no unit runs, is of the exclusive kind.
     */
   def resource(config: Config,rejectLegacySqlite: Boolean,kind: RootLeaseKind): Resource[IO,RootDirectories] = for

@@ -219,7 +219,7 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
     BackendFixture.configuration.use { (config,token,_) =>
       def initialize = Main.resources(config).use { services => for
         _ <- IO(assert(services != null))
-        versions <- services.database.transaction(c => Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)))
+        versions <- services.postgresDiagnostics.get.database.transaction(c => Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)))
         _ <- IO(assertEquals(versions,Vector(1,2,3,4,5,6)))
       yield () }
       initialize *> initialize *> IO.blocking {
@@ -255,7 +255,7 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
           initialized <- services.artifacts.init(identity,InitUpload("legacy metadata\u0000馬",ArtifactKind.Directory,Visibility.Public,Vector.empty,None,Vector.empty,None,None))
           ready <- services.artifacts.finish(identity,initialized.artifact.id)
           version=services.projection.version(ready)
-          frozen <- services.database.transaction { c =>
+          frozen <- services.postgresDiagnostics.get.database.transaction { c =>
             val frozen=ledger(c)
             val old=CurrentWire.encode(api.Artifact.codecJson,services.projection.snapshot(ready)).mapObject(obj => obj.remove("tags").remove("hostname").remove("projectPath"))
             Jdbc.exec(c,"UPDATE manure.search_versions SET metadata=?",Exact.utf8(old.noSpaces))
@@ -269,10 +269,10 @@ final class RuntimePostgresSuite extends RuntimeContract(PostgresLeg):
         _ <- Main.resources(config).use { services => for
           current <- services.artifacts.info(identity,original._1.id)
           _ <- IO(assertEquals(current,original._1))
-          _ <- services.database.transaction { c =>
+          _ <- services.postgresDiagnostics.get.database.transaction { c =>
             assertEquals(ledger(c),original._3)
             assertEquals(Jdbc.rows(c,"SELECT version FROM ponygirls_runtime_migrations WHERE namespace='manure' ORDER BY version")(_.getInt(1)),Vector(1,2,3,4,5,6))
-            val pinned=services.postgres.pinned(c,current.id,original._2)
+            val pinned=services.postgresDiagnostics.get.search.pinned(c,current.id,original._2)
             assertEquals(pinned.tags,Nil);assertEquals(pinned.hostname,None);assertEquals(pinned.projectPath,None)
             val stored=Jdbc.rows(c,"SELECT metadata FROM manure.search_versions WHERE artifact_id=? AND version=?",Exact.utf8(current.id),Exact.utf8(original._2))(r => CurrentWire.parse(Exact.string(r.getBytes(1)))).head
             assertEquals(CurrentWire.decode(api.Artifact.codecJson,stored),pinned)
