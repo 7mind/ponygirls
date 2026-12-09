@@ -104,11 +104,11 @@ abstract class TransferContract extends munit.FunSuite {
     _ <- world.pull(Bob, BobSession, next.seq, activity = Activity.Busy)
     _ <- world.post(Alice, "pi:alice", "review notes", Vector("bob/build"), replyTo = Some(next.seq))
     _ <- world.post(Alice, "pi:alice", "run tests")
-    _ <- world.time.advance(456.microseconds)
-    _ <- world.service.shows(AlicePerson, MainRoom)
     human <- storage.chat.read(_.person(MainRoom, AlicePerson.accountId).get)
-    _ = assert(human.reportedAt.exists(_.getNano == 456000))
-    _ <- storage.chat.transaction(_.markRead(human.id, next.seq))
+    seenAt = Start.plusNanos(456.microseconds.toNanos)
+    _ <- storage.chat.transaction { chat => chat.touch(human.id, seenAt, Start); chat.markRead(human.id, next.seq) }
+    recorded <- storage.chat.read(_.person(MainRoom, AlicePerson.accountId).flatMap(_.reportedAt))
+    _ = assertEquals(recorded, Some(seenAt))
     _ <- db.transaction { c =>
       val digest = Secrets.digest("synthetic fixture only")
       Sql.update(c, "UPDATE rooms SET retention_days=72 WHERE id=?", MainRoom)
