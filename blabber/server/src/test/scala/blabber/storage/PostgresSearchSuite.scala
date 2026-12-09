@@ -100,65 +100,7 @@ final class PostgresSearchSuite extends ChatSuite {
 
   private val semantic = Vector(RetrievalMode.Semantic, RetrievalMode.Hybrid)
 
-  for (mode <- semantic; othersDirectAllowed <- Vector(true, false)) {
-    test(s"$mode, othersDirect ${if (othersDirectAllowed) "allowed" else "refused"} by the service: before the worker every caller finds nothing and pending counts only what it may see; after it, what history shows it") {
-      run(fresh(embeddedIndex, othersDirectAllowed)(e => for {
-      _ <- SearchScenario.build(e.world, hidden = true)
-      rows = SearchScenario.table(othersDirectAllowed).collect { case row @ Row(_, _, _, _, _, _, _, Right(words)) => row -> words }
-      before <- rows.traverse((row, _) => SearchScenario.ask(e.world, row, Common, mode))
-      _ = rows.zip(before).foreach { case ((row, words), answer) =>
-        val page = answer.fold(fault => fail(s"${row.label}: refused ${fault.code.wire}"), identity)
-        assertEquals((page.hits, page.total, page.pending), (Vector.empty, 0L, words.size.toLong), row.label)
-      }
-      // Eight Chat messages, each one source; the System message is not indexed.
-      completed <- e.drain
-      _ = assertEquals(completed, 8)
-      _ <- SearchScenario.table(othersDirectAllowed).traverse_ { row =>
-        SearchScenario.ask(e.world, row, Common, mode).map { answer =>
-          row.expected match {
-            case Right(words) =>
-              val page = answer.fold(fault => fail(s"${row.label}: refused ${fault.code.wire}"), identity)
-              assertEquals(SearchScenario.words(page).toSet, words, row.label)
-              assertEquals((page.total, page.pending, page.countScope, page.rankingLimit), (words.size.toLong, 0L, CountScope.CandidateWindow,
-                Some(CandidatePolicy.rankingLimit(mode))), row.label)
-            case Left(code) => assertEquals(answer.left.toOption.map(fault => (fault.code, fault.reason)), Some((code, None)), row.label)
-          }
-        }
-      }
-    } yield ()))
-    }
-  }
-
-  test("no semantic or hybrid hit, total or pending tells a non-party whether a direct message between others exists") {
-    def observed(e: Embedded): IO[Vector[Either[(FaultCode, String), SearchPage]]] = (for {
-      caller <- Vector(Alice, AlicePerson, Dave, Erin, Frank, Grace, Root, RootToken)
-      room <- Vector(None, Some(MainRoom))
-      query <- Vector(Common, Hidden, "carol")
-      mode <- semantic
-      direct <- Vector(None, Some(true))
-    } yield e.world.find(caller, query, mode, room = room, direct = direct)).traverse(_.attempt.map {
-      case Left(fault: Fault) => Left((fault.code, fault.message))
-      case Left(other) => throw other
-      case Right(page) => Right(page)
-    })
-    /** Both worlds start at the same time, so that their messages are stored at equal times. */
-    def both(hidden: Boolean, at: Instant): IO[(Vector[Either[(FaultCode, String), SearchPage]], Vector[Either[(FaultCode, String), SearchPage]])] =
-      embeddedDatabase { database =>
-        val store = PostgresAdapter.chatStore(database, embeddedIndex)
-        withEmbeddedAt(database, store, store, embeddedIndex, othersDirectAllowed = true, None,
-          CandidatePolicy.candidatesPerLeg, at) { e => SearchScenario.build(e.world, hidden) *> (observed(e), e.drain *> observed(e)).tupled }
-      }
-    run(for {
-      at <- start
-      without <- both(hidden = false, at)
-      present <- both(hidden = true, at)
-      _ = List(present._1 -> without._1, present._2 -> without._2).foreach { (a, b) =>
-        assertEquals(a.size, b.size)
-        a.zip(b).zipWithIndex.foreach { case ((x, y), i) => assertEquals(x, y, s"probe $i") }
-      }
-      _ = assert(present._1.exists(_.exists(_.pending > 0)) && present._2.exists(_.exists(_.hits.nonEmpty)) && present._2.exists(_.isLeft))
-    } yield ())
-  }
+  // The cases of semantic and hybrid search that the port states are the contract's (`SearchPortContract`), with a leg on each store.
 
   test("a message is searchable from the commit that stores it and not before; a post that rolls back leaves no row in any table of the index") {
     run(embeddedDatabase { database =>
