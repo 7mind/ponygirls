@@ -29,19 +29,25 @@ final class MongoOwnerRebuildCleanupTest extends MongoCheckpointCases {
     keep(storage, fresh, 0, chain)
     val before = storage.loadPartial(fresh, decision(fresh, 0))
     assert(before.isInstanceOf[PartialLoad.Found])
+    storage.fail(fresh, "model-http")
     storage.maintenance.retire.unsafeRunSync()
-    assertEquals(storage.loadPartial(fresh, decision(fresh, 0)), before)
+    val resumed = take()
+    assertEquals(resumed.runId, fresh.runId)
+    assertEquals(storage.loadPartial(resumed, decision(resumed, 0)), before)
     assert(storage.reading(Windows.get(_, old.jobId, old.runId, MongoAttempt.epoch(old), 1)).isEmpty)
-    assertEquals(storage.reserveAnnotation(fresh, decision(fresh, 0), true), AnnotationReservation.Reserved(2))
+    assertEquals(storage.reserveAnnotation(resumed, decision(resumed, 0), true), AnnotationReservation.Reserved(2))
   }}
 
   test("a rebuild run retried after a same-space target round trip still starts from its own work") { MongoFixture { fixture =>
     val storage = started(fixture)
-    storage.ingest("a", Fixtures.snapshot())
+    storage.ingest("a", ProblemPublicationFixtures.request(List("synthetic text")))
     def take(): Claim = storage.claim(storage.knownProfiles, ClaimScope.Owner("a"), lease).get
     val original = take()
     storage.checkpoint(original, decision(original, 0), value("donor"))
-    assert(ProblemPublicationFixtures.publish(storage, original, IndexProfileCatalog.current(config)))
+    val outline = Outline.root(original.sessionId, pieces = 1, perPassage = 1, perWindow = 1, "donor")
+    assert(storage.publishProblems(original, new OutlinedRows(outline, original.runId, config.embedding.dimensions,
+      config.indexing.metadataHorizonWindows, None, None)))
+    assert(storage.publicationParent(original).nonEmpty)
     val plan = storage.reindex.preview("a")
     storage.reindex("a", UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true)
     val old = take()

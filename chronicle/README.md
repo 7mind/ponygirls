@@ -2331,7 +2331,8 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane leaves Accounts-gated registrations off. Besides Accounts, these cases depend on other parts:
+The MongoDB lane registers 69 suites and 644 cases with Accounts-gated registrations off. Besides Accounts,
+these cases depend on other parts:
 
 - Raw: all 14 cases in `RawStoreContract`.
 - Uploads: the atomic unit spanning uploads in `OwnerMutationsContract`.
