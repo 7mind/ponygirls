@@ -383,23 +383,28 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     assert(sent.exists(_._1.contains(pageColumns)),expression)
     Wire.hash(sent.map((sql,bound) => subject(sql,bound)).mkString("\u0001"))
   }
-  /** Expressions whose every term has one item, with the digest of what the tree before terms (aff4db316) sent for each
-    * over this case's corpus. A digest that differs is printed with its expression. That tree's statements are of
+  /** Expressions whose every term has one item, with the digest of what this tree sends for each over this case's
+    * corpus: the statements of the tree before terms (aff4db316), except that since the narrowed waiting rule (unit
+    * WR) the statement that reads a reader's pending sessions before a search by meaning (IndexProfiles.visible)
+    * holds, in the condition of the job under way, `AND g.revision=s.revision AND j.annotation_retry_epoch=0` too; the
+    * entries of the lexical expressions and of the expressions without a text, whose digests that statement is not
+    * in, kept their values. With that one addition taken out of that one statement the digests are the earlier
+    * ones, all fifteen. A digest that differs is printed with its expression. The earlier tree's statements are of
     * vectors stored with each piece, so the case's store states the stored form `piece`, in the class of either
     * form: in a space of the form `text`, as a new database's is on this tree, the window of a term is another
     * statement (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22). */
   private val oneItemTerms=List(
-    "needle" -> "7c67f0bde08a144278374eeffd9062845e14634d1f0e1e6af275f0df2fd1da87",
-    "\"copper bridge\"" -> "f1c543e5c4abe877e661a693eb423882782b60def3c89c31497f60d60b71f6a3",
-    "ArchiveIndex" -> "b945c9f74590ad80e113be6ccfc462cd6a232adfd58087f47a76567040d7793e",
-    "needle AND amber" -> "142ef1e382d5714bbd686c51e468d1722ee7ca285706212452119b8f04b654ab",
-    "needle OR NOT amber" -> "202359d150dc5d4d3757fa90d2c18bf6d04f9c6d130844c8a9540305f7b3ddbd",
-    "NOT needle" -> "3d922b1afb3117fdc666f374f865a2d77f8b65326514d778b5916162f9c99d8a",
-    "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> "10463ce0956b4e94ecdad381b0cab696ea536e0959d7ade60c49def742ba48e2",
-    "\"->\" OR needle" -> "579f2f18d903e8a4138c55d8fcb41df066f725e2271d962fdb892ba56cfe316b",
-    "which" -> "b027079fbc4a5fe66a3f24d301e05f15243ebbdc5886a50e7057b34203428c9f",
-    "mode:semantic needle AND amber" -> "f15de713d0dcadb395616f5d07968b63d7003d5d7570780d49dec9414cde46cd",
-    "mode:semantic NOT needle" -> "cbb1e3961df9714008ebbf677f68c06011982cb231e56c8251e89e7713ca3d7c",
+    "needle" -> "cc5512404eddffc808c664cddbfc6dd551df6a7ccfc5a25b7fef159ee3b6e213",
+    "\"copper bridge\"" -> "e732c0a91fc5a4abd0a8650d5973cf1f999815de7c0a2ce95eb0b49f011444d5",
+    "ArchiveIndex" -> "5487a1dccfb447030a86ae3f64d3fe7ea227fd350ddc350831f043d87a13cb93",
+    "needle AND amber" -> "2f4e3382eff08e31d38a0654148430a2fc937ead81c7d8363d6d6d5f5726b3c4",
+    "needle OR NOT amber" -> "57ba0378624c5cc5acb58ba4654bd7a155c0bbcce4b0895ebb993b737e1bd50a",
+    "NOT needle" -> "f73471e9d319fbf0084ad6517558f3ed9ff475bc8827669f5bf6489458119b40",
+    "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> "19e5f65a84d17bd1d3bbea4f61dc66c010583a561f59aab791aab8f9f501d9ea",
+    "\"->\" OR needle" -> "3bc0b03f011b434defea7a575efc4051da21e37ae1d26ac984c56062a3ed8f5a",
+    "which" -> "58ff5a58fde5bf4a641da0a2d2f7faf995d6039e7a37f5c8148a3080a316f7af",
+    "mode:semantic needle AND amber" -> "d4f0b0f1b4a6d37524632301a66ad16310b953a0c05ae3d44a2813ae8db12b13",
+    "mode:semantic NOT needle" -> "26ad5e447fc774e33668cd0f0dff8c31b90a9de09ff248520d9758e0998f948c",
     "mode:lexical needle AND amber" -> "8632702e563a2dd7f8b068ed3a91ac449746ed08ab93cbf01c0bb97b9c7d356d",
     "mode:lexical (ne OR \"copper bridge\")" -> "e051403d4000281bf74f42774735ef6822612252e4e15a7bd4947624ec8ca72e",
     "project:project" -> "c5431441821a00736ba68857789ba9efa3360fd399609d11af74e02bb54ed55b",
