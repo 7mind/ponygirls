@@ -56,8 +56,8 @@ import java.util.UUID
   *  - Nine operations judge no browser's session in their unit: `CreateGroup`, `Invite`, `AcceptInvite`,
   *    `RemoveMember`, `LeaveGroup`, `DeleteGroup`, `ApplyRetryFailed`, `RetryJob` and `Purge` run, for a browser, on
   *    the identity that their request was resolved to before the unit began. A mint, a revocation,
-  *    `ApplyOwnerReindex`, `Logout` and the profile switch judge the browser's session in the unit. A token's job
-  *    mutation judges its token in the unit, whichever of its operations it is.
+  *    `ApplyOwnerReindex`, `ApplyMassRetry`, `Logout` and the profile switch judge the browser's session in the
+  *    unit. A token's job mutation judges its token in the unit, whichever of its operations it is.
   *  - The mint and the revocation of the account plane (HTTP: `Auth.issueAccountToken`, `Auth.revokeAccountToken`)
   *    keep no receipt: they are units of [[mutate]] that never ask for one, so a repeat of such a request is a
   *    request of its own, which mints another token or is judged against the token as it then is. The same two by

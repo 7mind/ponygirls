@@ -70,8 +70,11 @@ final class MassRetryActionsTest extends munit.FunSuite {
     c.archive.ingest("a",source.copy(requestId=UUID.randomUUID(),expectedRevision=1))
     assertEquals(preview(c,c.owner).selectionHash,plan.selectionHash,"the selection is the plan's again")
     assertEquals((answered(c,c.owner,request),call(c,c.owner,Operation.Receipt(request.requestId)),receipts(c),job(c,first.jobId)),(stored,stored,1L,("Failed",7L)))
-    val again=envelope(preview(c,c.owner),true)
-    assertEquals(answered(c,c.owner,again),Result.MassRetried(MassRetryResult(again.requestId,plan.targetProfile,plan.counts)))
+    // The plan made now has the first plan's selection and hash, and the populations as they are now: the other
+    // job's failure is of a superseded revision, and its source's new head is queued.
+    val fresh=preview(c,c.owner)
+    val again=envelope(fresh,true)
+    assertEquals(answered(c,c.owner,again),Result.MassRetried(MassRetryResult(again.requestId,fresh.targetProfile,fresh.counts)))
     assertEquals((receipts(c),job(c,first.jobId)),(2L,("Queued",8L)))
   }}
 

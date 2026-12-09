@@ -403,7 +403,10 @@ final class StartLockOrderTest extends munit.FunSuite {
   /** Every table of the archive and of the account library that `statements` name, in the order in which they name
     * them first; a transaction's temporary tables are none of them. */
   private def relations(statements: List[String]): List[String] = statements.flatMap(relation.findAllIn(_)).distinct.filterNot(temporary)
-  private val credentialTables=List("ponygirls_imperative_users","ponygirls_account_sessions","ch_users")
+  /** What the re-check of a browser's credential reads in a unit (Credentials.current): the directory of the
+    * imperative accounts, whichever way the switch is; the session's row; the fingerprint of the declared user, of
+    * the shared account library's own table, which no start locks at every start; and the user's projection row. */
+  private val credentialTables=List("ponygirls_imperative_users","ponygirls_account_sessions","ponygirls_account_users","ch_users")
   private val planTables=List("ch_owner_targets","ch_index_profiles","ch_embedding_spaces",preferences,"ch_jobs","ch_sources")
   private val applyTables=List("ch_owner_targets","ch_index_profiles","ch_embedding_spaces",preferences,"ch_sources","ch_jobs")
   private val cohortTables=List("ch_reindex_requests","ch_reindex_members")
@@ -440,7 +443,7 @@ final class StartLockOrderTest extends munit.FunSuite {
   private val modes=List[(String,Config => Config)]("with the imperative accounts off" -> identity,"with the imperative accounts on" -> AccountFixtures.switchedOn)
 
   for((mode,declared) <- modes)
-  test(s"MR.R17 (A3.7, A4.6): the admitted apply of a mass retry, $mode, first names the tables in this order: the directory of the imperative accounts, the sessions and the users, for the browser's credential, as a rebuild's apply does; the receipts; the owners' targets, the registry of the profiles and of the spaces, the indexing preferences, the sources and the jobs, the order of the apply of Retry failed; then the cohort's requests and its members; an apply that renews no job names neither of the cohort's; none names a generation, a chunk, a search row or a revision") { admitted(declared) { (store,auth,a,transactions) =>
+  test(s"MR.R17 (A3.7, A4.6): the admitted apply of a mass retry, $mode, first names the tables in this order: the directory of the imperative accounts, the sessions, the declared users' fingerprints and the users, for the browser's credential, as a rebuild's apply does; the receipts; the owners' targets, the registry of the profiles and of the spaces, the indexing preferences, the sources and the jobs, the order of the apply of Retry failed; then the cohort's requests and its members; an apply that renews no job names neither of the cohort's; none names a generation, a chunk, a search row or a revision") { admitted(declared) { (store,auth,a,transactions) =>
     def applied(operation: Operation): List[String] = relations(unit(transactions,"ch_mutations") {
       auth.mutate(a,ClientEnvelope(UUID.randomUUID(),operation)) match { case Result.Error(failure) => fail(s"the apply was refused: $failure"); case _ => () }
     })
@@ -464,12 +467,17 @@ final class StartLockOrderTest extends munit.FunSuite {
     assertEquals(requeueing,credentialTables++List("ch_mutations")++applyTables)
     assertEquals((mass.takeWhile(_!="ch_mutations"),mass.dropWhile(_!="ch_owner_targets").filterNot(cohortTables.contains)),(rebuild.takeWhile(_!="ch_mutations"),retry.dropWhile(_!="ch_owner_targets")),
       s"the credential's tables as the rebuild's apply names them, and from the owners' targets on the tables of the apply of Retry failed: rebuild ${rebuild.mkString(" ")}; Retry failed ${retry.mkString(" ")}")
-    assert(rebuild.indexOf("ch_jobs")<rebuild.indexOf("ch_reindex_requests") && rebuild.indexOf("ch_reindex_requests")<rebuild.indexOf("ch_reindex_members"),s"a rebuild names the jobs before the cohort's tables: ${rebuild.mkString(" ")}")
+    // No two tables that a start locks stand in the mass retry's order as they stand in neither of today's two.
+    val locked=mass.filter(StartLocks.tables.contains)
+    val added=for(first <- locked.indices.toList; second <- first+1 until locked.size
+      if !List(retry,rebuild).exists(order => order.contains(locked(first)) && order.indexOf(locked(first))<order.indexOf(locked(second)))) yield locked(first) -> locked(second)
+    assertEquals(added,Nil,s"a pair of tables that a start locks, in an order that neither the apply of Retry failed nor a rebuild's has: rebuild ${rebuild.mkString(" ")}; Retry failed ${retry.mkString(" ")}")
+    assert(locked.contains("ch_reindex_members") && !StartLocks.tables.contains("ch_reindex_requests"),"of the cohort's two tables a start locks the members' alone")
     assertEquals((mass++requeueing).filter(neverNamed),Nil)
   }}
 
   for((mode,declared) <- modes)
-  test(s"MR.R17 (A3.7, A4.6): the plan of a mass retry, $mode, first names the tables in this order: the directory of the imperative accounts, the sessions and the users, for the browser's credential, as a rebuild's plan does; then the owners' targets, the registry of the profiles and of the spaces, the indexing preferences, the jobs and the sources, the order of the plan of Retry failed; it names no generation, chunk, search row or revision, and neither of the cohort's tables") { admitted(declared) { (store,auth,a,transactions) =>
+  test(s"MR.R17 (A3.7, A4.6): the plan of a mass retry, $mode, first names the tables in this order: the directory of the imperative accounts, the sessions, the declared users' fingerprints and the users, for the browser's credential, as a rebuild's plan does; then the owners' targets, the registry of the profiles and of the spaces, the indexing preferences, the jobs and the sources, the order of the plan of Retry failed; it names no generation, chunk, search row or revision, and neither of the cohort's tables") { admitted(declared) { (store,auth,a,transactions) =>
     failures(store)
     val retry=relations(unit(transactions,"ch_jobs")(auth.previewRetryFailed(a)))
     val rebuild=relations(unit(transactions,"ch_sources")(auth.previewOwnerReindex(a)))
