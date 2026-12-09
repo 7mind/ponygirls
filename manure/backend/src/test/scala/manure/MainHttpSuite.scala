@@ -15,11 +15,12 @@ import scala.util.Using
 object MainHttpFixture:
   final case class Settings(path: Path,ownerToken: String)
 
-  /** Use the fixture's users, credential paths, asset paths and fresh payload root, but let Main build the ports. */
+  /** Use the fixture's users, credential paths and fresh payload root, but let Main build the ports. */
   def configure(config: Config,token: String)(edit: Json => Json): IO[Settings] = IO.blocking {
     val parent = config.dataDir.getParent
     val base = CurrentWire.parse(Files.readString(parent.resolve("config.json")))
-    Settings(Files.writeString(parent.resolve("main.json"),edit(base).noSpaces),token)
+    val apiOnly = base.mapObject(_.add("dashboard_dir",Json.Null).add("unlock_shell_dir",Json.Null).add("viewer_dir",Json.Null))
+    Settings(Files.writeString(parent.resolve("main.json"),edit(apiOnly).noSpaces),token)
   }
 
   def memory(base: Json): Json = base.mapObject(_.remove("database").add("storage",Json.fromString("memory")))
@@ -60,7 +61,7 @@ object MainHttpFixture:
 
 /** The shared HttpContract suites exercise all routes; these cases make the same wire calls through Main's real
   * config loader, storage wiring, startup and listening server. */
-abstract class MainHttpContract(persistent: Boolean) extends FunSuite:
+abstract class MainHttpContract(persistent: Boolean,modelsAvailable: Boolean) extends FunSuite:
   import MainHttpFixture.*
 
   protected def settings: Resource[IO,Settings]
@@ -72,12 +73,15 @@ abstract class MainHttpContract(persistent: Boolean) extends FunSuite:
   protected def query(mode: wire.SearchMode): wire.Command =
     wire.Command.Search(wire.SearchQuery("needle",mode,wire.SearchFilter(None,None,None,Nil,None,None),1,None))
 
-  protected def command(origin: String,message: wire.Command,token: Option[String],status: Int = 200): IO[wire.Result] =
+  private def submit(origin: String,message: wire.Command,token: Option[String]): IO[(UUID,Response)] =
     val id = UUID.randomUUID()
     val envelope = CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(id,"1.0.0",message))
     val headers = List("Content-Type" -> "application/json") ++ token.map(value => "Authorization" -> ("Bearer " + value))
-    request(origin,"POST","/api/current",Some(Exact.utf8(envelope.noSpaces)),headers*).map { response =>
-      assertEquals(response.status,status,clue(response.body))
+    request(origin,"POST","/api/current",Some(Exact.utf8(envelope.noSpaces)),headers*).map(id -> _)
+
+  protected def command(origin: String,message: wire.Command,token: Option[String]): IO[wire.Result] =
+    submit(origin,message,token).map { (id,response) =>
+      assertEquals(response.status,200,clue(response.body))
       val decoded = CurrentWire.decode(wire.ServerEnvelope.codecJson,response.json)
       assertEquals(decoded.requestId,id)
       decoded.result
@@ -89,9 +93,9 @@ abstract class MainHttpContract(persistent: Boolean) extends FunSuite:
     downloaded <- request(origin,"GET",s"/api/current/artifacts/$id/files/report.txt/content",None,"Range" -> "bytes=2-4")
     _ <- IO {
       val artifact = got.asInstanceOf[wire.Result.ArtifactInfo].artifact
-      assertEquals((artifact.id,artifact.name,artifact.state),(id,name,wire.ArtifactState.Ready))
+      assertEquals((artifact.artifactId,artifact.name,artifact.state),(id,name,wire.ArtifactState.Ready))
       val page = found.asInstanceOf[wire.Result.SearchResults].page
-      assertEquals(page.hits.map(_.artifact.id),List(id))
+      assertEquals(page.hits.map(_.artifact.artifactId),List(id))
       assertEquals(downloaded,Response(206,"234",Some("bytes 2-4/10")))
     }
   yield ()
@@ -100,8 +104,10 @@ abstract class MainHttpContract(persistent: Boolean) extends FunSuite:
     settings.use { cfg =>
       val token = cfg.ownerToken
       serve(cfg) { origin => for
-        denied <- command(origin,wire.Command.Whoami(),None,401)
-        _ <- IO(assertEquals(denied.asInstanceOf[wire.Result.Error].failure.code,wire.ErrorCode.Unauthorized))
+        denied <- submit(origin,wire.Command.Whoami(),None)
+        _ <- IO(assertEquals(denied._2.status,401))
+        models <- request(origin,"GET","/api/models/v1/summary",None)
+        _ <- IO(assertEquals(models.status,if modelsAvailable then 401 else 404))
         created <- command(origin,wire.Command.InitUpload(name,wire.ArtifactKind.File,wire.Visibility.Public,None,List(file),Nil,None,None),Some(token))
         id = created.asInstanceOf[wire.Result.UploadInitialized].artifactId
         put <- request(origin,"PUT",s"/api/current/artifacts/$id/chunks?path=report.txt&offset=0",Some(bytes),
@@ -117,7 +123,7 @@ abstract class MainHttpContract(persistent: Boolean) extends FunSuite:
     }.unsafeRunSync()
   }
 
-final class MainHttpClickHouseSuite extends MainHttpContract(persistent = true):
+final class MainHttpClickHouseSuite extends MainHttpContract(persistent = true,modelsAvailable = false):
   import MainHttpFixture.*
   protected def settings: Resource[IO,Settings] = ClickHouseLeg.owned.evalMap { (deployment,store) =>
     val database = store.database
@@ -129,7 +135,7 @@ final class MainHttpClickHouseSuite extends MainHttpContract(persistent = true):
       .add("storage",Json.fromString("clickhouse")).add("clickhouse",block)))
   }
 
-final class MainHttpMongoSuite extends MainHttpContract(persistent = true):
+final class MainHttpMongoSuite extends MainHttpContract(persistent = true,modelsAvailable = false):
   import MainHttpFixture.*
   protected def settings: Resource[IO,Settings] = for
     deployment <- MemoryLeg.deployment
@@ -139,14 +145,14 @@ final class MainHttpMongoSuite extends MainHttpContract(persistent = true):
       .add("storage",Json.fromString("mongodb")).add("mongodb",block))))
   yield cfg
 
-final class MainHttpPostgresSuite extends MainHttpContract(persistent = true):
+final class MainHttpPostgresSuite extends MainHttpContract(persistent = true,modelsAvailable = true):
   import MainHttpFixture.*
   protected def settings: Resource[IO,Settings] = BackendFixture.configuration.evalMap { (config,token,_) =>
     configure(config,token)(_.deepMerge(Json.obj("database" -> Json.obj(
       "user" -> Json.fromString(config.database.user),"passwordFile" -> Json.fromString(config.database.passwordFile.toString)))))
   }
 
-final class MainHttpMemorySuite extends MainHttpContract(persistent = false):
+final class MainHttpMemorySuite extends MainHttpContract(persistent = false,modelsAvailable = true):
   import MainHttpFixture.*
   protected def settings: Resource[IO,Settings] = MemoryLeg.deployment.evalMap(d => configure(d.config,d.ownerToken)(memory))
 
