@@ -252,7 +252,10 @@ final class MongoPurgeTest extends munit.FunSuite {
         "preview" -> (() => assertEquals(storage.reindex.preview(owner).heads, 0L)),
         "status" -> (() => assertEquals(storage.reindex.status(owner, rebuild).superseded, 1L)),
         "completed" -> (() => assert(!storage.reindex.completed(owner))),
-        "apply" -> (() => assertEquals(storage.reindex(owner, rebuild, plan.targetProfile, plan.selectionHash, true).requestId, rebuild)))),
+        "apply" -> (() => {
+          val plan = storage.reindex.preview(owner)
+          assertEquals(storage.reindex(owner, UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true).queued, 0L)
+        }))),
       classOf[ActivityIndex] -> (Set.empty, List(
         "summary" -> (() => assertEquals(activity.summary(user, collectors).archiveHeads, 0L)),
         "jobs" -> (() => assertEquals(activity.jobs(owner, jobPage).total, 0L)),
@@ -267,10 +270,13 @@ final class MongoPurgeTest extends munit.FunSuite {
         })))
     )
     // The classified names are exhaustive, including mixed ports whose other operations never look up jobs.
-    val overloaded = Set("fail", "reserveAnnotation", "rejectAnnotation", "checkpoint")
+    val overloaded = Set("claim", "fail", "reserveAnnotation", "rejectAnnotation", "checkpoint", "readSession", "messages", "pageChunks", "statuses")
     cases.foreach { (port, entry) =>
       val (nonJob, members) = entry
-      val declared = port.getDeclaredMethods.iterator.filter(method => java.lang.reflect.Modifier.isAbstract(method.getModifiers)).toVector
+      val declared = port.getDeclaredMethods.iterator.filter { method =>
+        val modifiers = method.getModifiers
+        java.lang.reflect.Modifier.isPublic(modifiers) && !java.lang.reflect.Modifier.isStatic(modifiers) && !method.isSynthetic
+      }.toVector
       val expected = (nonJob ++ members.map(_._1)).map(name => name -> (if (overloaded(name)) 2 else 1)).toMap
       assertEquals(declared.groupMapReduce(_.getName)(_ => 1)(_ + _), expected, port.getSimpleName)
     }
@@ -278,7 +284,7 @@ final class MongoPurgeTest extends munit.FunSuite {
       assertEquals(JobDocs.get(view, claim.jobId), None, "job by id")
       assertEquals(JobDocs.all(view, Seq(claim.jobId)), Vector.empty, "jobs by ids")
     }
-    val last = List("reindex", "profileSwitch", "sweepStaged")
+    val last = List("reindex", "apply", "profileSwitch", "sweepStaged")
     val members = cases.valuesIterator.flatMap(_._2).toList
     (members.filterNot((name, _) => last.contains(name)) ++ last.flatMap(name => members.filter(_._1 == name))).foreach { (name, check) =>
       check()
