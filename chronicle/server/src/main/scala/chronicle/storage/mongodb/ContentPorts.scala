@@ -109,10 +109,9 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     }
   }
   /** The jobs of sources visible to the reader, each as the store keeps it, but a Running job that its owner's indexing no
-    * longer admits, which is shown parked ([[StoredJob.shown]]). Count and page are of the unit's one state, by the
-    * jobs' index of their owners, in the order of their ids. An admitted read takes the costs of the page's jobs
-    * first, each of the job as the page shows it, by a statement that fetches no job ([[JobDocs.costs]]); charges
-    * them with the count; and then fetches the page. The count reads every key of the reader's jobs in that index. */
+    * longer admits, which is shown parked ([[StoredJob.shown]]). Count and page use the same live job relation
+    * and owner admission, in the unit's snapshot. An admitted read gets the costs of the ordered page by projection
+    * ([[JobDocs.View.costs]]), charges them with the count, then fetches the page. */
   def statuses(reader: String, offset: Int, limit: Int, budget: ReadBudget): StatusResult = {
     Check.page(offset, limit)
     val within = Reads.bound(this, budget)
@@ -120,12 +119,13 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
       val readable = Users.readable(unit, reader, within)
       val indexing = readable.iterator.map(owner => owner -> ownerIndexing(unit, owner, within)).toMap
       if (readable.isEmpty) { budget.admit(Reads.count("count", 0)); StatusResult(Nil, 0) } else {
-        val owned = ContentRows.bounded(JobDocs.readable(readable, PurgedSources.pending(unit, readable, within)), within)
-        val total = Math.toIntExact(JobDocs.count(unit, owned))
+        val jobs = new JobDocs.View(unit, within)
+        val owned = ContentRows.bounded(JobDocs.owned(readable), within)
+        val total = Math.toIntExact(jobs.count(owned))
         // A page from a position past the last job charges the count alone and fetches nothing.
         val page = Option.when(offset < total)(owned.skipping(offset).limited(limit))
-        if (budget != ReadBudget.Unrestricted) budget.admit(page.fold(Vector.empty[Long])(JobDocs.costs(unit, _, indexing)).foldLeft(Reads.count("count", total))(Math.addExact))
-        StatusResult(page.fold(List.empty[JobInfo])(JobDocs.read(unit, _).map(job => job.shown(indexing(job.owner))).toList), total)
+        if (budget != ReadBudget.Unrestricted) budget.admit(page.fold(Vector.empty[Long])(jobs.costs(_, indexing)).foldLeft(Reads.count("count", total))(Math.addExact))
+        StatusResult(page.fold(List.empty[JobInfo])(jobs.read(_).map(job => job.shown(indexing(job.owner))).toList), total)
       }
     }
   }

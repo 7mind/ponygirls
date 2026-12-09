@@ -2,10 +2,12 @@ package chronicle.storage.mongodb
 
 import cats.effect.unsafe.implicits.global
 import chronicle.*
-import chronicle.api.JobState
+import chronicle.api.*
+import io.circe.Json
+import java.time.{Clock, Instant, ZoneOffset}
 import scala.concurrent.duration.*
 import java.util.UUID
-import ponygirls.mongodb.{Query, WriteUnit}
+import ponygirls.mongodb.{Doc, Query, WriteUnit}
 
 final class MongoPurgeTest extends munit.FunSuite {
   import ArchiveStateFixtures.*
@@ -43,7 +45,7 @@ final class MongoPurgeTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](late.messages.reader(fetch).read(0)).code, "stale-claim")
     assertEquals(intercept[DomainError](cached.read(0)).code, "stale-claim")
     assertEquals(intercept[DomainError](storage.session("a", first.sessionId)).code, "not-found")
-    assertEquals(intercept[DomainError](storage.ingest("a", request)).code, "gone")
+    assertEquals(intercept[DomainError](storage.ingest("a", request.copy(requestId = UUID.randomUUID()))).code, "gone")
     assert(!storage.publishProblems(late, prepared))
     assertEquals(intercept[RuntimeException](storage.maintenance.deletePurged.unsafeRunSync()), interrupted)
     val reopened = fixture.storage(fixture.store(), config, limit, UnitSeam.none)
@@ -58,14 +60,230 @@ final class MongoPurgeTest extends munit.FunSuite {
       assert(PurgedSources.sourceRows.forall(_.in(view).first(Query(sourceRange)).isEmpty))
       assert(PurgedSources.queue.in(view).get(first.sessionId.toString).isEmpty)
       assert(Rebuilds.members.in(view).first(Query.all).isEmpty)
-      assert(JobDocs.get(view, first.jobId).isEmpty)
+      assert(JobDocs.collection.in(view).get(first.jobId.toString).isEmpty)
       assertEquals(WindowLeftovers.first(view, 2).map(_.jobs), Vector(Vector(other.jobId)))
       assert(!WindowLeftovers.first(view, 2).exists(_.first == first.jobId))
       assert(Published.get(view, first.sessionId).isEmpty)
       assert(SearchDocs.words.in(view).first(Query.all).isEmpty)
       assert(SearchDocs.vectors.in(view).first(Query.all).isEmpty)
     }
-    assertEquals(intercept[DomainError](reopened.ingest("a", request)).code, "gone")
+    assertEquals(intercept[DomainError](reopened.ingest("a", request.copy(requestId = UUID.randomUUID()))).code, "gone")
+  }}
+
+  test("reseed counts a purged queued job as absent before and after maintenance") { MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val storage = fixture.storage(config)
+    storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val queued = storage.ingest("a", revision(source(), 0, question))
+    assert(storage.mutations.mutate("a")(_.purge(queued.sessionId)))
+    val before = storage.reseedClaimOrder()
+    storage.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0))
+    assertEquals(before, ClaimOrderReseed(0, 0))
+  }}
+
+  test("retained purged jobs do not spend the reseed write bound") { MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val jobRoom = 12
+    val limits = Limits.production.copy(unit = UnitBounds(Limits.production.unit.documents, jobRoom * JobDocs.collection.entries))
+    val storage = fixture.storage(fixture.store(), config, limits, UnitSeam.none)
+    storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val purged = Vector.fill(jobRoom)(storage.ingest("a", revision(source(), 0, question)))
+    purged.foreach(receipt => assert(storage.mutations.mutate("a")(_.purge(receipt.sessionId))))
+    storage.ingest("a", revision(source(), 0, question))
+    assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0))
+    storage.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0))
+  }}
+
+  test("status counts, charges and pages live jobs without reading the purge backlog into a command") { MongoFixture { fixture =>
+    val config = Fixtures.config()
+    val storage = fixture.storage(config)
+    storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val Vector(removed, live) = Vector.fill(2)(storage.ingest("a", revision(source(), 0, question))).sortBy(_.jobId.toString): @unchecked
+    storage.ingest("b", revision(source(), 0, question))
+    assert(storage.mutations.mutate("a")(_.purge(removed.sessionId)))
+    val backlog = 128
+    storage.writing { view =>
+      PurgedSources.queue.in(view).insertAll(Vector.fill(backlog)(Doc("_id" -> Doc.text(UUID.randomUUID().toString), "owner" -> Doc.text("a"))))
+    }
+    val log = new StatementLog(fixture)
+    try {
+      var charged = 0L
+      val budget = ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged += bytes })
+      val statements = log.during {
+        val status = storage.statuses("a", 0, 1, budget)
+        assertEquals(status.total, 1)
+        assertEquals(status.jobs.map(_.id), List(live.jobId))
+      }
+      val cost = storage.reading(view => JobDocs.cost(JobDocs.get(view, live.jobId).get))
+      assertEquals(charged, Reads.count("count", 1) + cost)
+      val markers = statements.filter(_.collection == PurgedSources.queue.name)
+      assertEquals(markers.map(read => (read.keys, read.answered)), Vector(1L -> 1L))
+      assertEquals(statements.filter(_.collection == JobDocs.collection.name).map(_.operation), Vector.fill(3)("aggregate"))
+    } finally log.close()
+  }}
+
+  List(true, false).foreach { exact =>
+    test(if (exact) "exact ingest replay answers the receipt after purge" else "changed ingest replay conflicts after purge") { MongoFixture { fixture =>
+      val config = Fixtures.config()
+      val storage = fixture.storage(config)
+      storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+      val request = revision(source(), 0, question)
+      val receipt = storage.ingest("a", request)
+      assert(storage.mutations.mutate("a")(_.purge(receipt.sessionId)))
+      def replay(): Unit = if (exact) assertEquals(storage.ingest("a", request), receipt) else {
+        val changed = request.copy(metadata = request.metadata.copy(title = request.metadata.title + " changed"))
+        assertEquals(intercept[DomainError](storage.ingest("a", changed)).code, "conflict")
+      }
+      replay()
+      storage.maintenance.deletePurged.unsafeRunSync()
+      replay()
+      storage.reading { view =>
+        val retained = Receipts.collection.in(view).get(Receipts.key(receipt.sessionId, request.requestId)).get
+        assertEquals(retained.size, 4, "only the source/request key, revision, job id and digest remain")
+        assertEquals(Receipts.get(view, receipt.sessionId, request.requestId).map(_.receipt), Some(receipt))
+      }
+    }}
+  }
+
+  test("job ports agree that a retained purged job does not exist") { MongoFixture { fixture =>
+    val owner = "a"
+    val config = Fixtures.config()
+    val declaration = ArchiveDeclaration.of(config, IndexProfileCatalog.current(config))
+    val storage = fixture.storage(config)
+    storage.start(declaration, _ => ())
+    val scope = ClaimScope.Owner(owner)
+    val request = revision(source(), 0, question)
+    val receipt = storage.ingest(owner, request)
+    val plan = storage.reindex.preview(owner)
+    val rebuild = UUID.randomUUID()
+    storage.reindex(owner, rebuild, plan.targetProfile, plan.selectionHash, true)
+    val claim = storage.claim(storage.knownProfiles, scope, 300).get
+    assertEquals(claim.jobId, receipt.jobId)
+    val stage = IndexingStage.Annotation
+    val key = IndexCheckpoints.annotation(claim, 0, Json.Null)
+    val partial = AnnotationPartial(ProblemPassages.Decision(Vector.empty), 2, 1, 1, Vector(1), UUID.randomUUID())
+    val rows = ProblemsPublication.rows(ProblemPublicationFixtures.oneProblem(claim))
+    val failure = ProviderFailure("model-http", stage, ProviderFailureClass.Refunded, Some(1))
+    val clock = Clock.fixed(Instant.EPOCH, ZoneOffset.UTC)
+    val order = ActivityClaimOrderView.of(config)
+    val activity = storage.activity(order, clock)
+    val hints = storage.hints(order, clock)
+    val expression = "profile:"
+    val hint = ExpressionHintQuery(ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), expression, expression.length, 1)
+    val user = UserInfo(owner, owner, List(Scope.Read))
+    val jobPage = ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 1)
+    val collectors = ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 1)
+    val next = config.copy(annotation = config.annotation.copy(model = "another-synthetic-model"))
+    val switched = fixture.storage(next)
+    switched.start(ArchiveDeclaration.of(next, IndexProfileCatalog.current(next)), _ => ())
+    val staging = storage.writing(unit => Publication.start(unit, storage.standing(unit, claim), Vector.empty, None,
+      config.indexing.metadataHorizonWindows, storage.limits.unit).get._1)
+    assertEquals(activity.claimOrderSummary(user).queue.activeRunning, 1L)
+    assert(hints.hints(owner, hint).hints.nonEmpty)
+    storage.writing { view =>
+      val job = JobDocs.get(view, claim.jobId).get
+      JobDocs.put(view, job.copy(waitingSince = None, bulk = None))
+    }
+    assert(storage.mutations.mutate(owner)(_.purge(receipt.sessionId)))
+    val raw = storage.reading(view => JobDocs.collection.in(view).get(claim.jobId.toString))
+    assert(raw.nonEmpty)
+
+    def refuses(code: String)(work: => Any): Unit = assertEquals(intercept[DomainError](work).code, code)
+    def stale(work: => Any): Unit = refuses("stale-claim")(work)
+    def retryPlan = storage.mutations.retryFailedPlan(owner)
+    def rebuildPlan = storage.mutations.reindexPlan(owner)(_ => ())
+    val cases: Map[Class[?], (Set[String], List[(String, () => Unit)])] = Map(
+      classOf[JobClaims] -> (Set.empty, List(
+        "claim" -> (() => assertEquals(storage.claim(storage.knownProfiles, scope, 300), None)),
+        "claimInLane" -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, scope, 300, ClaimLane.of(2, 1)), ClaimOutcome.Idle)))),
+      classOf[SessionArchive] -> (Set("knownProfiles", "session", "publicationParent", "retire"), List(
+        "ingest" -> (() => refuses("gone")(storage.ingest(owner, request.copy(requestId = UUID.randomUUID(), expectedRevision = 1)))),
+        "renew" -> (() => assert(!storage.renew(claim, 300))),
+        "defer" -> (() => assert(!storage.defer(claim, 1))),
+        "progress" -> (() => assert(!storage.progress(claim, 1, 1))),
+        "authorizeModelDispatch" -> (() => stale(storage.authorizeModelDispatch(claim))),
+        "publishProblems" -> (() => assert(!storage.publishProblems(claim, rows))),
+        "fail" -> (() => { storage.fail(claim, "model-timeout"); storage.fail(claim, "model-timeout", stage) }),
+        "holdTransient" -> (() => assertEquals(storage.holdTransient(claim, Some(stage), Deadline.now + 30.seconds), TransientOutcome.Ended)),
+        "holdProvider" -> (() => assertEquals(storage.holdProvider(claim, failure, Deadline.now + 30.seconds), ProviderOutcome.Ended)))),
+      classOf[IndexCheckpoints] -> (Set.empty, List(
+        "reserveAnnotation" -> (() => { stale(storage.reserveAnnotation(claim, key)); stale(storage.reserveAnnotation(claim, key, true)) }),
+        "rejectAnnotation" -> (() => { stale(storage.rejectAnnotation(claim, key, 1, "reason")); stale(storage.rejectAnnotation(claim, key, 1, "reason", true)) }),
+        "loadPartial" -> (() => stale(storage.loadPartial(claim, key))),
+        "discardPartial" -> (() => stale(storage.discardPartial(claim, key))),
+        "continueAnnotation" -> (() => stale(storage.continueAnnotation(claim, key, 1, partial))),
+        "acceptAnnotation" -> (() => stale(storage.acceptAnnotation(claim, key, 1, 1, Json.Null))),
+        "checkpoint" -> (() => { stale(storage.checkpoint(claim, key)); stale(storage.checkpoint(claim, key, Json.Null)) }),
+        "windowWork" -> (() => stale(storage.windowWork(claim, key))),
+        "windowDecision" -> (() => stale(storage.windowDecision(claim, key, false))),
+        "publishedContent" -> (() => stale(storage.publishedContent(claim))),
+        "discardCheckpoints" -> (() => stale(storage.discardCheckpoints(claim, stage, 0))))),
+      classOf[ArchiveLifecycle] -> (Set("activeImperativeAccounts", "imperativeAccountsSealedByAnotherKey"), List(
+        "start" -> (() => {
+          storage.start(declaration, line => assertEquals(line, ArchiveLifecycle.startFillLine(0)))
+          assertEquals(storage.reading(unit => JobDocs.read(unit, JobDocs.Unfinished)), Vector.empty)
+        }),
+        "reseedClaimOrder" -> (() => assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0))))),
+      classOf[SessionReads] -> (Set("session", "readSession", "messages", "pageChunks", "locateMessage"), List(
+        "statuses" -> (() => assertEquals(storage.statuses(owner, 0, 1), StatusResult(Nil, 0))))),
+      classOf[OwnerMutations] -> (Set("mutate", "groups", "receipt", "profileSwitchPlan"), List(
+        "retryFailedPlan" -> (() => assertEquals(retryPlan.counts, RetryFailedCounts(0L, 0L, 0L, 0L, 0L, 0L, 0L))),
+        "reindexPlan" -> (() => assertEquals(rebuildPlan.heads, 0L)),
+        "reindexStatus" -> (() => assertEquals(storage.mutations.reindexStatus(owner, rebuild)(_ => ()).superseded, 1L)))),
+      classOf[OwnerUnit] -> (Set("receipted", "attempt", "memberships", "created", "held", "owns", "members", "invitations", "invited", "invitation", "accepted", "removed", "deleted"), List(
+        "purge" -> (() => assert(storage.mutations.mutate(owner)(_.purge(receipt.sessionId)))),
+        "retryJob" -> (() => refuses("not-found")(storage.mutations.mutate(owner)(_.retryJob(claim.jobId)))),
+        "retryFailed" -> (() => {
+          val plan = retryPlan
+          assertEquals(storage.mutations.mutate(owner)(_.retryFailed(UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true)).retried, 0L)
+        }),
+        "reindex" -> (() => {
+          val plan = rebuildPlan
+          assertEquals(storage.mutations.mutate(owner)(_.reindex(UUID.randomUUID(), plan.targetProfile, plan.selectionHash, true)).queued, 0L)
+        }),
+        "profileSwitch" -> (() => {
+          val plan = switched.mutations.profileSwitchPlan(owner)(_ => ())
+          val request = OwnerProfileSwitch.Apply(UUID.randomUUID(), plan.targetProfile, plan.selectionHash)
+          switched.mutations.mutate(owner)(_.profileSwitch(request))
+        }))),
+      classOf[OwnerReindex] -> (Set.empty, List(
+        "preview" -> (() => assertEquals(storage.reindex.preview(owner).heads, 0L)),
+        "status" -> (() => assertEquals(storage.reindex.status(owner, rebuild).superseded, 1L)),
+        "completed" -> (() => assert(!storage.reindex.completed(owner))),
+        "apply" -> (() => assertEquals(storage.reindex(owner, rebuild, plan.targetProfile, plan.selectionHash, true).requestId, rebuild)))),
+      classOf[ActivityIndex] -> (Set.empty, List(
+        "summary" -> (() => assertEquals(activity.summary(user, collectors).archiveHeads, 0L)),
+        "jobs" -> (() => assertEquals(activity.jobs(owner, jobPage).total, 0L)),
+        "claimOrderSummary" -> (() => assertEquals(activity.claimOrderSummary(user).queue.activeRunning, 0L)),
+        "claimOrderJobs" -> (() => assertEquals(activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(jobPage, None)).page.total, 0L)))),
+      classOf[ExpressionHintIndex] -> (Set.empty, List(
+        "hints" -> (() => assertEquals(hints.hints(owner, hint).hints, Nil)))),
+      classOf[StorageMaintenance] -> (Set("pruneCandidates", "deletePurged", "sweepUploads", "tune", "retire"), List(
+        "sweepStaged" -> (() => {
+          storage.maintenance.sweepStaged.unsafeRunSync()
+          assertEquals(storage.reading(unit => StagedDocs.get(unit, claim.jobId, claim.runId)), Some(staging), "only deletePurged will erase this cursor")
+        })))
+    )
+    // The classified names are exhaustive, including mixed ports whose other operations never look up jobs.
+    val overloaded = Set("fail", "reserveAnnotation", "rejectAnnotation", "checkpoint")
+    cases.foreach { (port, entry) =>
+      val (nonJob, members) = entry
+      val declared = port.getDeclaredMethods.iterator.filter(method => java.lang.reflect.Modifier.isAbstract(method.getModifiers)).toVector
+      val expected = (nonJob ++ members.map(_._1)).map(name => name -> (if (overloaded(name)) 2 else 1)).toMap
+      assertEquals(declared.groupMapReduce(_.getName)(_ => 1)(_ + _), expected, port.getSimpleName)
+    }
+    storage.reading { view =>
+      assertEquals(JobDocs.get(view, claim.jobId), None, "job by id")
+      assertEquals(JobDocs.all(view, Seq(claim.jobId)), Vector.empty, "jobs by ids")
+    }
+    val last = List("reindex", "profileSwitch", "sweepStaged")
+    val members = cases.valuesIterator.flatMap(_._2).toList
+    (members.filterNot((name, _) => last.contains(name)) ++ last.flatMap(name => members.filter(_._1 == name))).foreach { (name, check) =>
+      check()
+      assertEquals(storage.reading(view => JobDocs.collection.in(view).get(claim.jobId.toString)), raw, name)
+    }
   }}
 
   test("purged queued and Running jobs do not spend either order's claim probes or the running allowance") { MongoFixture { fixture =>

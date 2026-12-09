@@ -23,7 +23,7 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
   private val (staged, generations, passages, spans, pieces, words, vectors, deltas, counts, published, leftovers) =
     ("ch_staged", "ch_generations", "ch_passages", "ch_spans", "ch_pieces", "ch_words", "ch_vectors", "ch_tag_deltas", "ch_tag_counts", "ch_published", "ch_leftovers")
   /** The authority of a claim: its job, its source, its owner's user, target and preference, each by its id. */
-  private val authority = "ponygirls_indexing_preferences query" :: List(read("ch_jobs"), read("ch_sources"), read("ch_users"), read("ch_targets"))
+  private val authority = "ponygirls_indexing_preferences query" :: List("ch_jobs aggregate", read("ch_sources"), read("ch_users"), read("ch_targets"))
   private val head = "ponygirls_store findAndModify"
   /** What every unit of a call reads first: the claim's authority and the run's staged generation. */
   private val held = authority :+ read(staged)
