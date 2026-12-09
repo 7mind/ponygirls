@@ -28,8 +28,9 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
   /** One bounded step of the removal of what ended jobs kept for their windows, and whether anything is left after
     * it: the jobs' concern (`CheckpointPorts.clearEnded`), which the upkeep calls. */
   private[mongodb] def clearEnded(): Boolean
+  private[mongodb] def purgedSources: PurgedSources
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, new PurgedSources(this), () => clearEnded())
+  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, purgedSources, () => clearEnded())
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the
@@ -187,8 +188,8 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     * that generation's revision and of the claim's, and the generation's cut. Some when the port's conditions hold:
     * the published generation is a version of a lineage with a cut under the configured horizon, of the claim's
     * profile, not retired and in a current format; its revision is not above the claim's, both are revisions of one
-    * epoch and the claim's holds at least its messages. No run of this store is a rebuild's, so no rebuild forbids a
-    * parent. */
+    * epoch and the claim's holds at least its messages. Rebuild runs and publications fulfilling a rebuild's pending
+    * retirement must start a root. */
   def publicationParent(claim: Claim): Option[PublicationParent] = if (!deployment.indexing.incrementalPublication) None else reading { unit =>
     for {
       source <- Sources.get(unit, claim.sessionId) if !source.tombstone && !Rebuilds.requiresRoot(unit, claim)

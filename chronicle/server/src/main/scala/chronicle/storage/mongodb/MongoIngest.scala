@@ -24,9 +24,9 @@ private[mongodb] final case class Naming(receipt: IngestReceipt, documents: Long
 /** The units of an ingest (`SessionArchive.ingest`).
   *
   * '''The decision''' ([[decide]]) is one function of a unit's state, in PostgreSQL's order: `unauthorized` an owner
-  * that is no enabled user; under a request id that the source holds a receipt for, that receipt, or `conflict` when
+  * that is no enabled user; `gone` a purged source; under a request id that the source holds a receipt for, that receipt, or `conflict` when
   * it was given for another payload; `unavailable` a target profile that this deployment does not execute, while the
-  * owner's indexing is on; `gone` a source that was removed; `conflict` a head that is not the request's expected
+  * owner's indexing is on; `conflict` a head that is not the request's expected
   * revision; `too-large` a source at the last revision a source can have. A unit that only reads decides first, so
   * that a request that is refused or repeated enters no writers' queue, and so that the content is cut for the head
   * that is there. Its answer decides nothing: every unit that may write decides again at its own state, by the same
@@ -64,7 +64,7 @@ private[mongodb] final case class Naming(receipt: IngestReceipt, documents: Long
   *
   * So no insert meets a key, every delete is bounded, and after a naming unit nothing of its source is unnamed. What
   * an abandoned attempt leaves (a process that ended, a unit that failed) is read by nobody and lasts until the next
-  * ingest of that source, which deletes it; nothing else removes it.
+  * ingest of that source or its purge, which removes the ownership and schedules deletion.
   *
   * '''Two ingests at once.''' The units of two processes that are open at once meet as any two units do: the one
   * that ends later fails `conflict-with-writer` and leaves nothing, and its caller makes the ingest again, which then

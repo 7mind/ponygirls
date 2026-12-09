@@ -91,7 +91,7 @@ private[mongodb] object Publication {
 
   /** The deletion of a staged generation: its document, its generation's document if that is written, and, where a
     * part wrote a row, the entry by which its rows are removed in bounded units ([[Leftover.Staged]]): three
-    * documents and four index entries at the most. The caller advances the security epoch by one for each. */
+    * documents and five index entries at the most. The caller advances the security epoch by one for each. */
   def deleted(unit: WriteUnit, staging: StoredStaging): Unit = {
     StagedDocs.delete(unit, staging)
     if (staging.described) GenerationDocs.delete(unit, staging.generation)
@@ -297,7 +297,8 @@ private[mongodb] object Publication {
     *
     * '''What the unit writes.''' Five documents of its own (the generation, the source, the scope document, the
     * staged generation deleted, the job); for each changed tag its count and the staged change deleted, two
-    * documents, so 24 000 at production's bound of the tags; and an entry for what it leaves. All of it is decided,
+    * documents, so 24 000 at production's bound of the tags; and entries for what it leaves. A rebuild can also
+    * mark earlier generations retired and record their removals. All of it is decided,
     * counted and admitted under the bounds of a unit before the first write. The job is written last, and only
     * while its lease has not ended at that statement ([[switch]], ''The lease at the write''). */
   private def complete(unit: WriteUnit, claim: Claim, job: StoredJob, source: StoredSource, staging: StoredStaging, parent: Option[PublicationParent], limits: PublicationLimits,

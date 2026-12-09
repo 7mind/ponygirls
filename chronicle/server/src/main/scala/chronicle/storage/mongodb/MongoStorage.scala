@@ -20,7 +20,8 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * file of its own, mixed in here: the start and the epochs ([[LifecyclePorts]]), content ([[ContentPorts]]), Find and
   * the context of a message ([[FindPorts]]), jobs ([[JobPorts]]), publications ([[PublicationPorts]]), the search
   * index and the expression hints ([[SearchPorts]]), Activity and the collectors ([[ActivityPorts]]), and what this
-  * storage does not have ([[UnbuiltPorts]]). Account units are [[MongoAccountUnits]], and run authorization judges
+  * storage does not have ([[UnbuiltPorts]]). Account units and owner mutations are [[MongoAccountUnits]] and
+  * [[MongoOwnerMutations]], and run authorization judges
   * the credential and reads the security epoch in one snapshot. What answers [[NotBuilt]]: the members of [[UnbuiltPorts]]
   * (`UnbuiltPorts.scala`), and `IndexCheckpoints.windowDecision` where a second embedding space of the claim's
   * annotation identity is registered ([[CheckpointPorts]]). No configuration selects this storage.

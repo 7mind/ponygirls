@@ -223,7 +223,7 @@ private[mongodb] object JobDocs {
     * source, or the job of one claim. */
   def superseded(unit: WriteUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): Unit = superseding(unit, jobs, bounds).write(unit)
   /** `reseedClaimOrder`'s writes: every unfinished job waits from `at` and is filed as bulk work when it was retried
-    * (its ledger's budget epoch is above 0: [[QueueStart.bulkWork]], as a filter), else as fresh work. Two uniform
+    * (its ledger's budget epoch is above 0) or is a member of its owner's current rebuild, else as fresh work. Two uniform
     * updates, which change nothing else of a job; returns how many jobs were written and how many of them were
     * filed bulk. Its unit has counted the unfinished jobs, admitted them and read each ([[Unfinished]], [[count]],
     * [[QueueStart.reseed]]): the updates select by a job's fields, and would pass over a job without them. */

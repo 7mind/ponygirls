@@ -104,8 +104,9 @@ private[mongodb] object Removal {
   *    published generation again keeps everything, and its entry goes.
   *  - Of the pieces that a later version of a lineage put pieces of its own in the place of ([[Leftover.Range]]):
   *    their words and their vectors.
-  * Never removed: the pieces, the passages and the spans of a published generation. A view of a replaced generation
-  * reads as before. And no search changes a hit: a search selects by the runs of the scope documents, which name
+  *  - Of generations retired by a rebuild: their search entries and published payload. Their generation documents
+  *    remain as retired pins. Ordinary replacement does not retire pins or remove the payload of their views.
+  * No search changes a hit: a search selects by the runs of the scope documents, which name
   * nothing that a step removes. */
 private[mongodb] final class Retiring(storage: StorageUnits) {
   /** The entries and the staged generations that one statement reads. */
@@ -203,10 +204,9 @@ private[mongodb] object Retiring {
   * them left to remove (`ended`: one bounded step of it, which answers whether anything is left;
   * `CheckpointPorts.clearEnded`), step by step until nothing is left: every step is a unit of its own under the
   * bounds of a unit, a pass has no other bound, and a pass that fails between two steps has done the steps before.
-  * The embedding parts of ended runs are not removed on this store. The other steps have no work on this store as it
-  * is built: there is no candidate mask to prune (Find reads the folds that the pieces of the messages hold); no
-  * source can be purged and no upload can be opened, so neither has left anything; and nothing of this store is
-  * tuned by a step. A step without work succeeds and changes nothing. */
+  * `deletePurged` removes what the purge left in bounded, resumable units ([[PurgedSources]]). The embedding parts
+  * of other ended runs are not removed on this store. There is no candidate mask to prune, no open upload to
+  * sweep, and no store tuning step; those steps succeed and change nothing. */
 private[mongodb] final class MongoMaintenance(retiring: Retiring, purged: PurgedSources, ended: () => Boolean) extends StorageMaintenance {
   def pruneCandidates: IO[Unit] = IO.unit
   def deletePurged: IO[Unit] = IO.blocking(purged.complete())
