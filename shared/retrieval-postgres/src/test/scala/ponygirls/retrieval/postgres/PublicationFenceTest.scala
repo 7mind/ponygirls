@@ -32,7 +32,7 @@ class PostgresPublicationFenceTest extends PublicationFenceTest with OnPostgres 
       }
       v1(PostgresRetrieval.migrate)
       val migrated=state
-      assertEquals(migrated,(List(1 -> RetrievalChecks.hash(Schema.v1),2 -> RetrievalChecks.hash(Schema.v2),3 -> RetrievalChecks.hash(Schema.v3),4 -> RetrievalChecks.hash(Schema.v4),5 -> RetrievalChecks.hash(Schema.v5),6 -> RetrievalChecks.hash(Schema.v6)),List("Queued" -> 1L)))
+      assertEquals(migrated,(List(1 -> RetrievalChecks.hash(Schema.v1),2 -> RetrievalChecks.hash(Schema.v2),3 -> RetrievalChecks.hash(Schema.v3),4 -> RetrievalChecks.hash(Schema.v4),5 -> RetrievalChecks.hash(Schema.v5),6 -> RetrievalChecks.hash(Schema.v6),7 -> RetrievalChecks.hash(Schema.v7)),List("Queued" -> 1L)))
       v1(PostgresRetrieval.migrate)
       assertEquals(state,migrated)
       assertEquals(intercept[RetrievalError](v1(index.initialize)).code,"config")

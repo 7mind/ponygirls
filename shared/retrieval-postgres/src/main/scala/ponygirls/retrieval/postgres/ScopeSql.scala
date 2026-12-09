@@ -1,0 +1,104 @@
+package ponygirls.retrieval.postgres
+
+import ponygirls.retrieval.*
+import java.sql.Connection
+
+private[postgres] object ScopeSql {
+  import Jdbc.*
+
+  def account(value: String): Array[Byte] = { SourceAdmission.checkKey(value); bytes(value) }
+  def principals(labels: Principals): String = {
+    Principals.check(labels)
+    labels.values.iterator.map(key).toList.sorted.mkString(",")
+  }
+  val audience = "EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=ANY(string_to_array(?,',')))"
+
+  private def filter(leaf: AttributeFilter.Leaf): RetrievalPlan = {
+    def exists(key: AttributeKey,predicate: String,args: List[Value]): RetrievalPlan =
+      RetrievalPlan(s"EXISTS(SELECT 1 FROM pony_retrieval_attributes f WHERE f.namespace=s.namespace AND f.source_id=s.id AND f.key=?$predicate)",key.value::args)
+    leaf match {
+      case AttributeFilter.Equal(key,value) => exists(key," AND f.value=?",List(bytes(value.value)))
+      case AttributeFilter.Range(key,from,to) =>
+        val lower=from.map(v => " AND f.value>=?" -> bytes(v.value))
+        val upper=to.map(v => " AND f.value<=?" -> bytes(v.value))
+        val bounds=lower.toList++upper.toList
+        exists(key,bounds.map(_._1).mkString,bounds.map(_._2))
+    }
+  }
+  private def filters(input: Vector[AttributeFilter]): RetrievalPlan = {
+    import AttributeFilter.Step.*
+    val program=AttributeFilter.compile(input)
+    if(program.steps.forall(_.isInstanceOf[Atom]) && program.roots.forall(_>0)) {
+      val tests=program.steps.collect { case Atom(leaf) => filter(leaf) }
+      RetrievalPlan(tests.map(t => " AND "+t.sql).mkString,tests.toList.flatMap(_.args))
+    } else {
+      val atoms=Vector.newBuilder[RetrievalPlan]
+      var number=0
+      val code=program.steps.map {
+        case Atom(leaf) => number+=1; atoms+=filter(leaf); (number,0,0)
+        case Both(left,right) => (left,right,1)
+        case Either(left,right) => (left,right,0)
+      }
+      val tests=atoms.result()
+      val array=tests.map(_.sql).mkString("ARRAY[",",","]")
+      RetrievalPlan(s" AND pony_retrieval_scope_holds($array,?::int[],?::int[],?::int[],?::int[])",
+        tests.toList.flatMap(_.args)++List(Ints(code.map(_._1)),Ints(code.map(_._2)),Ints(code.map(_._3)),Ints(program.roots)))
+    }
+  }
+
+  // Drive the join from the enabled reader, through the reader's groups to enabled owners, then to sources.
+  // Digests are lookup accelerators: every join also requires equality of the complete raw bytes.
+  private val readerSources = """(WITH reader AS MATERIALIZED (
+        SELECT a.namespace,a.account FROM pony_retrieval_enabled_accounts a CROSS JOIN (VALUES (?::text,?::bytea)) r(ns,account)
+        WHERE a.namespace=r.ns AND sha256(a.account)=sha256(r.account) AND a.account=r.account), owners AS (
+        SELECT namespace,account FROM reader UNION
+        SELECT o.namespace,o.account FROM reader r
+        JOIN pony_retrieval_memberships m ON m.namespace=r.namespace AND sha256(m.account)=sha256(r.account) AND m.account=r.account
+        JOIN pony_retrieval_memberships peer ON peer.namespace=m.namespace AND sha256(peer.group_key)=sha256(m.group_key) AND peer.group_key=m.group_key
+        JOIN pony_retrieval_enabled_accounts o ON o.namespace=peer.namespace AND sha256(o.account)=sha256(peer.account) AND o.account=peer.account)
+      SELECT owned.* FROM owners o CROSS JOIN LATERAL (
+        SELECT s.* FROM pony_retrieval_source_admission binding JOIN pony_retrieval_sources s
+          ON s.namespace=binding.namespace AND s.id=binding.source_id
+        WHERE binding.namespace=o.namespace AND sha256(binding.account)=sha256(o.account) AND binding.account=o.account OFFSET 0) owned) s"""
+
+  private val targetedReader = """ AND EXISTS(
+    SELECT 1 FROM pony_retrieval_source_admission binding
+    JOIN pony_retrieval_enabled_accounts o ON o.namespace=binding.namespace AND sha256(o.account)=sha256(binding.account) AND o.account=binding.account
+    JOIN pony_retrieval_enabled_accounts r ON r.namespace=binding.namespace
+    CROSS JOIN (VALUES (?::bytea)) input(account)
+    WHERE binding.namespace=s.namespace AND binding.source_id=s.id AND sha256(r.account)=sha256(input.account) AND r.account=input.account
+      AND (binding.account=r.account OR EXISTS(
+        SELECT 1 FROM pony_retrieval_memberships m JOIN pony_retrieval_memberships peer
+          ON peer.namespace=m.namespace AND sha256(peer.account)=sha256(binding.account) AND peer.account=binding.account
+          AND sha256(peer.group_key)=sha256(m.group_key) AND peer.group_key=m.group_key
+        WHERE m.namespace=r.namespace AND sha256(m.account)=sha256(r.account) AND m.account=r.account)))"""
+
+  def sources(ns: String,scope: RetrievalScope,byId: Boolean): RetrievalPlan = {
+    EpochSeconds.check(scope.now)
+    val base="pony_retrieval_sources s"
+    val (from,fromArgs,admission,admissionArgs)=scope.admission match {
+      case labels: Principals => (base,List.empty[Value]," AND "+audience,List[Value](principals(labels)))
+      case SourceAdmission.Reader(reader) if byId || scope.among.nonEmpty => (base,Nil,targetedReader,List[Value](account(reader)))
+      case SourceAdmission.Reader(reader) => (readerSources,List[Value](ns,account(reader)),"",Nil)
+    }
+    val compiled=filters(scope.filters)
+    val among=scope.among.map { ids => RetrievalPlan(
+      " AND s.id IN (SELECT id FROM unnest(string_to_array(?,',')) AS wanted_ids(id))",
+      List(ids.values.iterator.map(key).toList.sorted.mkString(","))) }
+    RetrievalPlan(s"SELECT s.* FROM $from WHERE s.namespace=? AND s.head_generation<>'' AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?)"+
+      admission+compiled.sql+among.fold("")(_.sql),fromArgs++List[Value](ns,scope.includeArchived,scope.now.value)++admissionArgs++compiled.args++among.toList.flatMap(_.args))
+  }
+
+  def setEnabled(c: Connection,ns: String,name: String,enabled: Boolean): Unit = {
+    val raw=account(name)
+    if(enabled) exec(c,"INSERT INTO pony_retrieval_enabled_accounts VALUES(?,?) ON CONFLICT DO NOTHING",ns,raw)
+    else exec(c,"DELETE FROM pony_retrieval_enabled_accounts WHERE namespace=? AND sha256(account)=sha256(?::bytea) AND account=?",ns,raw,raw)
+    ()
+  }
+  def setMembership(c: Connection,ns: String,name: String,group: String,member: Boolean): Unit = {
+    val raw=account(name); val groupKey=account(group)
+    if(member) exec(c,"INSERT INTO pony_retrieval_memberships VALUES(?,?,?) ON CONFLICT DO NOTHING",ns,raw,groupKey)
+    else exec(c,"DELETE FROM pony_retrieval_memberships WHERE namespace=? AND sha256(account)=sha256(?::bytea) AND account=? AND group_key=?",ns,raw,raw,groupKey)
+    ()
+  }
+}
