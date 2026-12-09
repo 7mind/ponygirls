@@ -2909,9 +2909,15 @@ Nothing above is of a first change alone: a start decides on stored rows.
   and the start that adopts it retargets the owners again. A session that the change had not yet replaced is not
   embedded again: it is published under the earlier profile at its head, gets no job, and counts as embedded from
   that start on. A reader is answered semantic and hybrid searches again only once no session that it can read is
-  pending, under a scope of sessions as without one. A session that the change had replaced is embedded again from
-  its decisions: its generation of the earlier space lost its search rows and its vectors when it was replaced (of
-  a `text` space its search rows and its references). While its job is queued or running it is pending only where
+  pending, under a scope of sessions as without one. For a session that the change had replaced, the start queues
+  the job of its head under the earlier profile where the session is published at its head, or where the head's
+  job under the profile that the start leaves was queued or running: its generation of the earlier space lost its
+  search rows and its vectors when it was replaced (of a `text` space its search rows and its references), and the
+  queued job takes the published decisions for its windows of published content, as "The job of a session" above
+  says. Where the head is not published and its job under the profile that the start leaves had failed, the start
+  carries that failure into the job under the earlier profile, with its error, failure stage and attempts, and
+  the session is embedded once a retry of that job has succeeded ("A carried failure" under "The two job errors
+  of a change" above). While its job is queued or running it is pending only where
   it is published at its head and no retry took that job since the return's start, or a rebuild after it, queued
   it. A retry in the profile's earlier life does not count, whether it took that job (a row of the earlier profile
   that the start writes again) or the job of an earlier revision under that profile. A session whose head moved
