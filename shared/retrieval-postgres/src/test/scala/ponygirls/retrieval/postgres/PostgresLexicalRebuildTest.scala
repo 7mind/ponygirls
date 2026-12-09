@@ -5,7 +5,7 @@ import cats.effect.unsafe.implicits.global
 import munit.FunSuite
 import ponygirls.auth.{IndexingPolicy, IndexingPreferenceSql, IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.contract.ControlledFixtures.profile
+import ponygirls.retrieval.contract.ControlledFixtures.{profile, source}
 import java.sql.Connection
 import java.util.UUID
 
@@ -68,6 +68,27 @@ final class PostgresLexicalRebuildTest extends FunSuite {
       assertEquals(held,earlier)
       rebuild(p => IO(assertEquals(p,Progress(0,0,true))))
       assertEquals(held,earlier)
+    }
+  }
+
+  test("same-version replay refuses invalid UTF-16 even when UTF-8 replacement would match the original") {
+    isolated { tx =>
+      val index = new PostgresRetrieval("replay-unicode",None)
+      tx.transaction(index.initialize).unsafeRunSync()
+      def put(projection: SourceProjection): Unit = tx.transaction(c => index.put(c,projection)).unsafeRunSync()
+      val broken = "\ud800"
+      val where = ChunkProvenance("?",Some("?"),None,None)
+      val original = InputChunk("?","?",where)
+      val held = source("source","",Set("reader")).copy(chunks=List(original))
+      put(held)
+      for (chunk <- List(
+        InputChunk(original.id,broken,where),
+        original.copy(id=broken),
+        original.copy(provenance=where.copy(field=broken)),
+        original.copy(provenance=where.copy(pointer=Some(broken))))) {
+        assertEquals(intercept[RetrievalError](put(held.copy(chunks=List(chunk)))).code,"invalid")
+      }
+      put(held)
     }
   }
 }
