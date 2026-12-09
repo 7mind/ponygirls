@@ -8,8 +8,8 @@ import java.time.Clock
 import ponygirls.auth.{IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.mongodb.{MongoAccountStorage, MongoAccounts}
 import ponygirls.mongodb.{Doc, MongoStore, ReadUnit, Stored, WriteUnit}
-import ponygirls.retrieval.{AdoptedManifest, ManifestLedger, RetrievalLimits, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
+import ponygirls.retrieval.{AdoptedManifest, ManifestLedger, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval, RetrievalLimits}
 
 /** A database dedicated to Haystack. The account, retrieval and service layouts are prepared before serving;
   * requests and the worker share the same MongoStore, and all their units see the same commit history. */
@@ -18,8 +18,8 @@ final class MongoStorage(store: MongoStore, policy: ProjectionPolicy, retrieval:
   import Documents.*
   import MongoStorage.*
 
-  val items = new MongoItemRepository(store, Some(policy -> retrieval), indexing)
-  val accounts = new MongoAccountStorage(store, clock, (unit, fingerprints) => new IdentityHistory {
+  val items: MongoItemRepository = new MongoItemRepository(store, Some(policy -> retrieval), indexing)
+  val accounts: MongoAccountStorage = new MongoAccountStorage(store, clock, (unit, fingerprints) => new IdentityHistory {
     def retained(username: String): Boolean = fingerprints.retained(username) || unit.in(Identities).get(identityKey(username)).exists { row =>
       if (Stored(Identities, row).text("name") != username) broken("retained identity")
       true
