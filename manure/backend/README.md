@@ -866,6 +866,7 @@ and retrieval layout markers, and manifest adoption commit together in startup's
 process's next writing unit refuses `root-binding-changed` when a migration has changed the binding or receipt;
 serving wiring must observe `MongoStorage.fenced`. The migration adapter does not sample connected clients. Stop
 all servers before a root-identity command; the database fence does not fence filesystem work already in progress.
+Migration plans identify the MongoDB address and replica set without copying driver options.
 
 The runtime requires a replica set. Its production limits include a 45-second unit, 25,000 documents and 100,000
 index entries per unit, and a 16 MiB BSON document limit. The shared retrieval adapter also bounds the bytes it

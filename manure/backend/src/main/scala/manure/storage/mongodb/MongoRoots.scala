@@ -1,6 +1,9 @@
 package manure.storage.mongodb
 
 import cats.effect.IO
+import com.mongodb.ConnectionString
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.concurrent.ThreadLocalRandom
 import java.util.concurrent.atomic.AtomicReference
 import manure.*
@@ -10,6 +13,8 @@ import ponygirls.auth.mongodb.MongoAccounts
 import ponygirls.mongodb.{Doc,MongoEndpoint,MongoFailure,MongoStore,Query,ReadUnit,Stored,WriteUnit}
 import ponygirls.retrieval.mongodb.MongoRetrieval
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
+import scala.jdk.CollectionConverters.*
+import scala.util.control.NonFatal
 
 private[mongodb] object RootDocuments:
   import Collections.*
@@ -32,22 +37,24 @@ private[mongodb] object RootDocuments:
     if number(view).isEmpty then
       put(view,Doc("_id" -> Doc.text(Layout),Layout -> Doc.int(Version),Number -> Doc.long(ThreadLocalRandom.current().nextLong(1,Long.MaxValue))))
 
-  def binding(document: BsonDocument): Array[Byte] = Stored(Root,document).bytes(Identity)
+  private def fields[A](code: String)(read: => A): A =
+    try read
+    catch case failure: MongoFailure if failure.kind == MongoFailure.Kind.StoredRow => throw DomainError(code)
+  def binding(document: BsonDocument): Array[Byte] = fields("root-binding-invalid")(Stored(Root,document).bytes(Identity))
   def binding(bytes: Array[Byte]): BsonDocument = Doc("_id" -> Doc.text(Binding),Identity -> Doc.bytes(bytes))
   def receipt(document: BsonDocument): StoredRootMigration =
     val stored = Stored(Root,document)
-    val bytes = stored.bytes(Plan)
-    val status = stored.text(Status)
-    Require(bytes.length <= RootMigrationPlan.MaximumBytes && SecretCodec.sha256(bytes) == stored.text(Digest) &&
-      (status == StoredRootMigration.Pending || status == StoredRootMigration.Applied),"migration-receipt-invalid")
+    val (bytes,digest,status) = fields("migration-receipt-invalid")((stored.bytes(Plan),stored.text(Digest),stored.text(Status)))
+    Require(bytes.length <= RootMigrationPlan.MaximumBytes,"migration-receipt-invalid")
     val plan = RootMigrationPlan.decode(CurrentWire.parse(Exact.string(bytes)))
-    Require(plan.sha256 == stored.text(Digest),"migration-receipt-invalid")
+    Require(plan.sha256 == digest && java.util.Arrays.equals(bytes,plan.bytes) &&
+      (status == StoredRootMigration.Pending || status == StoredRootMigration.Applied),"migration-receipt-invalid")
     StoredRootMigration(plan,status)
   def receipt(plan: RootMigrationPlan,status: String): BsonDocument =
     Doc("_id" -> Doc.text(Receipt),Plan -> Doc.bytes(plan.bytes),Digest -> Doc.text(plan.sha256),Status -> Doc.text(status))
   def destination(view: ReadUnit): Option[ImportedDestination] = view.in(Root).get(Destination).map { document =>
     val stored = Stored(Root,document)
-    ImportedDestination(stored.text("id"),stored.text("root"),stored.text("source"),stored.flag("writesStarted"))
+    fields("migration-required")(ImportedDestination(stored.text("id"),stored.text("root"),stored.text("source"),stored.flag("writesStarted")))
   }
   def observe(view: ReadUnit,receipt: Option[BsonDocument]): RootOwnershipState =
     number(view)
@@ -116,11 +123,17 @@ private final class BindingUnit(view: WriteUnit) extends RootBindingUnit:
 /** Root-identity commands use the runtime's write fence instead of a server client sample. */
 final class MongoRootMigration(store: MongoStore,endpoint: MongoEndpoint) extends RootMigrationStore:
   import Collections.*
+  // Driver options can carry credentials, so build the plan address from only the parsed topology.
+  private val address =
+    val uri = try new ConnectionString(endpoint.uri) catch case NonFatal(_) => throw new IllegalArgumentException("invalid MongoDB URI")
+    val scheme = if uri.isSrvProtocol then "mongodb+srv" else "mongodb"
+    val replica = Option(uri.getRequiredReplicaSetName).fold("")(name => "?replicaSet=" + URLEncoder.encode(name,UTF_8))
+    s"$scheme://${uri.getHosts.asScala.mkString(",")}/$replica"
   private def rows(view: ReadUnit): RootRows = RootRows(view.in(Root).get(Binding),view.in(Root).get(Receipt))
   private def found(view: ReadUnit,held: RootRows,unlaid: => Nothing): RootMigrationView =
     val number = RootDocuments.number(view).getOrElse(unlaid)
     val binding = held.binding.map(row => RootBinding.decode(RootDocuments.binding(row))).getOrElse(throw DomainError("migration-required"))
-    RootMigrationView(RootMigrationDatabase(endpoint.uri,endpoint.login.fold("")(_.user),endpoint.database,number),binding,
+    RootMigrationView(RootMigrationDatabase(address,endpoint.login.fold("")(_.user),endpoint.database,number),binding,
       RootDocuments.destination(view),held.receipt.map(RootDocuments.receipt))
 
   def snapshot[A](work: RootMigrationView => A): IO[A] = IO.blocking(store.read { view =>
