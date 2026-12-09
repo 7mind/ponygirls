@@ -236,7 +236,7 @@ lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContr
 // ClickHouseSuites (blabber/scripts/test-clickhouse.sh: blabberServer/ClickHouseSuites/testFull); every other suite runs in Test, as before
 // (blabber/scripts/test-postgres.sh). Each suite is in exactly one configuration; both write their JUnit XML to blabber/server/target/test-reports, which each
 // runner moves aside first.
-lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
+lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
   Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
   name := "blabber-server",
