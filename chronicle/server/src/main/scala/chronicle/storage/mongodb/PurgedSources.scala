@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import cats.effect.IO
-import com.mongodb.client.model.Filters
+import com.mongodb.client.model.{Aggregates, Filters}
 import java.util.UUID
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
@@ -94,6 +94,10 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
 
 private[mongodb] object PurgedSources {
   val queue = Collection("ch_purged_sources", Vector(Index("owner", Doc("owner" -> Doc.int(1)), unique = false)))
+  private val Marker = "purgeMarker"
+  /** Keep only unmarked sources in the unit's snapshot, without bringing marker IDs to the caller. */
+  def excludingMarked(sourceField: String): Vector[Bson] = Vector(
+    Aggregates.lookup(queue.name, sourceField, "_id", Marker), Aggregates.`match`(Filters.exists(s"$Marker.0", false)), Aggregates.unset(Marker))
   private val Step = "deletePurged"
   private val SharingStep = "deletePurgedGroups"
   // Ingest receipts retain only IDs and the digest and still decide replay after cleanup.

@@ -113,7 +113,6 @@ private[mongodb] object JobDocs {
   private val Since = "since"
   private val Cost = "cost"
   private val ParkedCost = "parkedCost"
-  private val PurgeMarker = "purgeMarker"
   private def ascending(fields: String*): BsonDocument = Doc(fields.map(_ -> Doc.int(1))*)
 
   val Key: Index = Index("key", ascending(Source, Revision, Profile), unique = true)
@@ -245,14 +244,11 @@ private[mongodb] object JobDocs {
     * the job index before the join, but skip, limit, count and projection must see only survivors. Cleanup keeps
     * the marker until its last job is deleted. Writers use the ids selected by this relation in their own unit;
     * a racing purge changes the store head and prevents a stale unit from committing. */
-  private def live(query: Query): Vector[Bson] = {
-    Vector(Aggregates.`match`(query.filter)) ++ query.sort.map(Aggregates.sort) ++ Vector(
-      Aggregates.lookup(PurgedSources.queue.name, Source, Id, PurgeMarker), Aggregates.`match`(Filters.exists(s"$PurgeMarker.0", false)))
-  }
+  private def live(query: Query): Vector[Bson] =
+    Vector(Aggregates.`match`(query.filter)) ++ query.sort.map(Aggregates.sort) ++ PurgedSources.excludingMarked(Source)
   private def joined(unit: ReadUnit, query: Query): Vector[BsonDocument] = {
     val page = Option.when(query.skip > 0)(Aggregates.skip(query.skip)).toVector ++ query.limit.map(Aggregates.limit)
-    val fields = query.projection.map(Aggregates.project).getOrElse(Aggregates.unset(PurgeMarker))
-    collection.in(unit).aggregate(live(query) ++ page :+ fields, query.within)
+    collection.in(unit).aggregate(live(query) ++ page ++ query.projection.map(Aggregates.project), query.within)
   }
 
   /** A batch of job reads before any writes in the unit. When there are no markers, the live relation is just

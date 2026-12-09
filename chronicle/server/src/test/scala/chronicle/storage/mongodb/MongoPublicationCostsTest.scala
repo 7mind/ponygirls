@@ -69,7 +69,7 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
             remove(deltas), put(leftovers), remove(staged), put("ch_jobs"), head))(
         assert(storage.publishProblems(next, written)))
       cost("retire, the pieces that a version wrote again", List(read(leftovers), read(leftovers), s"$words aggregate", remove(words), remove(vectors), read(vectors), remove(leftovers), head))(storage.retire(next))
-      cost("StorageMaintenance.retire and sweepStaged, a store without work", List(read(leftovers), read("ch_window_leftovers"), read("ch_ended_windows"), read(staged), read(leftovers))) {
+      cost("StorageMaintenance.retire and sweepStaged, a store without work", List(read(leftovers), read("ch_window_leftovers"), read("ch_ended_windows"), s"$staged aggregate", read(leftovers))) {
         import cats.effect.unsafe.implicits.global
         storage.maintenance.retire.unsafeRunSync(); storage.maintenance.sweepStaged.unsafeRunSync()
       }

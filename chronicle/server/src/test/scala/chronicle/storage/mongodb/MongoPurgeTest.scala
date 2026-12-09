@@ -292,6 +292,38 @@ final class MongoPurgeTest extends munit.FunSuite {
     }
   }}
 
+  test("sweepStaged does not look up a source per retained purge cursor and still sweeps an unrelated abandoned stage") { MongoFixture { fixture =>
+    val owner = "a"
+    val config = Fixtures.config()
+    val storage = fixture.storage(config)
+    storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    def stage(): StoredStaging = {
+      val receipt = storage.ingest(owner, revision(source(), 0, question))
+      val claim = storage.claim(storage.knownProfiles, ClaimScope.Owner(owner), 300).get
+      assertEquals(claim.jobId, receipt.jobId)
+      storage.writing(unit => Publication.start(unit, storage.standing(unit, claim), Vector.empty, None,
+        config.indexing.metadataHorizonWindows, storage.limits.unit).get._1)
+    }
+    val backlog = 8
+    val purged = Vector.fill(backlog) {
+      val staged = stage()
+      assert(storage.mutations.mutate(owner)(_.purge(staged.source)))
+      staged
+    }
+    val abandoned = stage()
+    storage.writing(unit => StagedDocs.advance(unit, abandoned.copy(abandoned = true)))
+    val log = new StatementLog(fixture)
+    val statements = try log.during(storage.maintenance.sweepStaged.unsafeRunSync()) finally log.close()
+    storage.reading { view =>
+      assertEquals(StagedDocs.get(view, abandoned.job, abandoned.run), None)
+      purged.foreach(staged => assertEquals(StagedDocs.get(view, staged.job, staged.run), Some(staged)))
+    }
+    val sources = statements.filter(_.collection == Sources.collection.name)
+    assertEquals(sources.size, 1, "only the source recheck in the abandoned stage's deletion unit")
+    storage.maintenance.deletePurged.unsafeRunSync()
+    storage.reading(view => purged.foreach(staged => assertEquals(StagedDocs.get(view, staged.job, staged.run), None)))
+  }}
+
   test("purged queued and Running jobs do not spend either order's claim probes or the running allowance") { MongoFixture { fixture =>
     val config = Fixtures.config()
     val limits = Limits.production.copy(jobs = Limits.production.jobs.copy(running = 1))

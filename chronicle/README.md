@@ -1909,7 +1909,8 @@ spans of a publication, which no member of a port reads.
   cleanup keys windows by the ended run and budget, not by the replacement run's reused job ID.
   A purge commits its tombstone, job and search exclusion, receipt and security epoch together. It fences unfinished
   ingest and publication and new claim-content fetches. `deletePurged` drains the durable queue in bounded units,
-  cancellable between commits, deleting content, derived rows, vectors and job data. As on PostgreSQL, ingest
+  cancellable between commits, deleting content, derived rows, vectors and job data. `sweepStaged` uses the same
+  server-side exclusion before paging staged generations, leaving purged cursors to `deletePurged`. As on PostgreSQL, ingest
   checks the receipt before the tombstone: an exact replay returns the identifiers of the original receipt, the same
   request ID with another payload conflicts, and a new request for the purged source is `gone`. Only the receipt's
   identifiers and digest survive, not the payload. Receipt rows already erased by older code cannot be replayed.
@@ -2324,7 +2325,7 @@ is several cases.
 | `MongoPublicationCostsTest` | 4 |
 | `MongoPublicationDocsTest` | 14 |
 | `MongoPublicationTest` | 26 |
-| `MongoPurgeTest` | 9 |
+| `MongoPurgeTest` | 10 |
 | `MongoReferenceSequencesTest` | 3 |
 | `MongoRunsTest` | 5 |
 | `MongoSearchCostsTest` | 3 |
@@ -2336,7 +2337,7 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 69 suites and 650 cases with Accounts-gated registrations off. Besides Accounts,
+The MongoDB lane registers 69 suites and 651 cases with Accounts-gated registrations off. Besides Accounts,
 these cases depend on other parts:
 
 - Raw: all 14 cases in `RawStoreContract`.
