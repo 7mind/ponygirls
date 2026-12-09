@@ -3618,7 +3618,7 @@ run" or "a run" without one of the two names is of an earlier run.
     index shows the reader. Those owners are selected from the users, once a statement: the enabled users who are
     the reader or members of a group of the reader's, where the reader is an enabled user, and whose indexing is on.
     The list reads no generation's row. Each row that the walk is given is tested against the list's ids, and for a
-    session of the list the row's own test reads the session's row and, for a row of an earlier origin, the
+    session of the list the row's own test reads the session's row and, where the row is of another generation, the
     published generation's. In the hybrid mode with a word the same statement reads the word lists in one of two
     ways: through the word index, with the same test of each list row; or through both indexes of the lists for the
     list's sessions, and then it joins those sessions with their generations in a relation of its own, which is not
