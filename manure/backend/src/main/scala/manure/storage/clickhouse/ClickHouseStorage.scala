@@ -31,7 +31,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine,root: RootLease,config: C
   private[clickhouse] val units: ClickHouseUnits = new ClickHouseUnits(engine,root,fence,clock)
   private val startup = new ClickHouseStartup(engine,root,index,opening,fence)
   private val searchStore = new ClickHouseSearch(engine,units,index,startup.adopted(ledger),opening,projection)
-  val metadata: Metadata = new ClickHouseMetadata(units,projection,searchStore.writing,searchStore.prepareTables)
+  val metadata: Metadata = new ClickHouseMetadata(units,projection,searchStore.writing)
   val search: SearchStore = searchStore
   val binding: RootBindingStore = startup
   /** Ends once a unit of work that may write was refused by the fence (`root-binding-changed`), and not before: the

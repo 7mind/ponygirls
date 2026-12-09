@@ -4,8 +4,8 @@ import cats.effect.IO
 import manure.*
 import ponygirls.clickhouse.{KeyRange,Parameter,Row,SnapshotQuery,SnapshotTable}
 
-private[clickhouse] final class ClickHouseMetadata(units: ClickHouseUnits,project: SearchProjection,search: WritingUnit => SearchTxn,prepare: IO[Unit]) extends Metadata:
-  def transaction[A](body: MetadataTxn => A): IO[A] = prepare *> units.transaction(unit => body(new MetadataWriting(unit,project,() => search(unit))))
+private[clickhouse] final class ClickHouseMetadata(units: ClickHouseUnits,project: SearchProjection,search: WritingUnit => SearchTxn) extends Metadata:
+  def transaction[A](body: MetadataTxn => A): IO[A] = units.transaction(unit => body(new MetadataWriting(unit,project,() => search(unit))))
   def read[A](body: MetadataReads => A): IO[A] = units.read(unit => body(new MetadataReading(unit.rows,unit.accounts)))
 
 private[clickhouse] class MetadataReading(protected val rows: UnitRows,held: => AuthReads) extends MetadataReads:

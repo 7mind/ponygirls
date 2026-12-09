@@ -620,15 +620,15 @@ where the store cannot equal PostgreSQL.
   with what the other parts of the store need of a start. `migrate` lays the store out and then makes the staged
   tables used by the lexical index. The pre-opening ledger read checks the observed receipt and validates the
   root lease because it can still write the retrieval layout. `initialize` runs the same unit of the binding,
-  with three things more in
-  it when the start's work has returned, inside the same entry of the root lease: the receipt's row is read and is the
+  with three additions after the start's work returns, inside the same entry of the root lease: the receipt's row is read and is the
   one this port observed, or the unit fails `root-binding-changed`; the layout of the account kinds is recorded, or
   found recorded; and the index layout and any adoption of an embedding manifest are prepared. The root is validated
   after them. The binding, index and account changes, and the mark of the start are one block. The index is usable
-  only once that block succeeds. The first use of an accepted embedding profile (normally startup reprojection)
-  provisions its dimension’s vector staging table outside the binding unit. The engine cannot commit schema DDL
-  with the binding rows; a refused binding never provisions the table. The unit holds its caller (below). When it has committed, the
-  storage has what the start accepted: the receipt's row, and the binding's row where the start's work asked for the
+  only once that block succeeds. With a profiled opening, `initialize` prepares the dimension’s vector staging
+  table before the binding unit, repeatably and outside any unit. The engine cannot commit schema DDL with the
+  binding rows. A refused start may keep an empty table it prepared for the profile: it holds no row, is no part
+  of what the ports show, and the next start reuses it. Metadata and search operations never create tables.
+  The unit holds its caller (below). When it has committed, the storage has what the start accepted: the receipt's row, and the binding's row where the start's work asked for the
   binding, by `adopt` or by `stored`; a start in a mode that enforces no binding asks for none and has none compared.
   `ClickHouseRootBinding` by itself stays the port over the root's rows alone: it prepares neither the accounts nor
   the index, and its unit lets a cancelled caller go.

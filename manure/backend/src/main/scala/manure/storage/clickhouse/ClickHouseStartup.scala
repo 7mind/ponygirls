@@ -58,9 +58,9 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger,ClickHouseRetrie
   * rows, each wrote the layout's row in its first start's unit, so the unit is refused `store-layout-unknown`
   * ([[StoreRefusal]]) and wrote nothing.
   *
-  * Where it cannot equal PostgreSQL: the bootstrap of the index is not in the unit of the binding as a whole. Its
-  * tables are made by `migrate`, outside any unit, and only its layout's row is in the unit; PostgreSQL makes the
-  * tables of the index and of the accounts inside the transaction of `initialize`.
+  * Physical schema is repeatable and outside units: `migrate` makes the lexical staging tables, and a profiled
+  * opening can make its dimension's vector table before the binding unit. A refusal of that unit may leave an
+  * empty table; it leaves no adoption, layout change or open index from the refused unit.
   *
   * `engine`: the engine of the process. `root`: the lease of the payload root under which the service's units run.
   * `index`: the unprofiled index, for staging tables. `opening`: the start’s profile and manifest decision.
@@ -90,12 +90,16 @@ final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root
     root.validate()
     adopted
   }
-  def initialize(work: RootBindingUnit => Unit): IO[Unit] = port.unit(work,holding = true) { (view,binding) =>
-    val receipt = checkReceipt(view)
-    ClickHouseAccounts.initialize(view)
-    val prepared = opening.prepare(view)
-    (RootAccepted(receipt,binding.accepted),prepared)
-  }.flatMap { (accepted,prepared) => IO {
-    fence.accept(accepted)
-    opening.accept(prepared)
-  }}
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = IO.defer {
+    val prepared = opening.pending
+    val schema = if prepared.request.flatten.nonEmpty then engine.createTables(prepared.index.tables.filterNot(index.tables.contains)) else IO.unit
+    schema *> port.unit(work,holding = true) { (view,binding) =>
+      val receipt = checkReceipt(view)
+      ClickHouseAccounts.initialize(view)
+      opening.prepare(view,prepared)
+      RootAccepted(receipt,binding.accepted)
+    }.flatMap { accepted => IO {
+      fence.accept(accepted)
+      opening.accept(prepared)
+    }}
+  }

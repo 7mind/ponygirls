@@ -2,7 +2,7 @@ package manure.storage.clickhouse
 
 import cats.effect.IO
 import java.time.Instant
-import java.util.concurrent.atomic.{AtomicBoolean,AtomicReference}
+import java.util.concurrent.atomic.AtomicReference
 import manure.*
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,KeyRange,WriteView}
 import ponygirls.retrieval.*
@@ -15,7 +15,7 @@ private[clickhouse] final class SearchOpening(config: Config,ledger: ClickHouseM
   private def invariant(what: String): Nothing = throw new IllegalStateException("manure invariant: " + what)
   def tell(opening: Option[IndexOpening]): Unit = requested.set(Some(opening))
   def index: ClickHouseRetrieval = opened.get.getOrElse(invariant("the search index is used before a start opened it"))
-  def prepare(view: WriteView): SearchOpening.Prepared =
+  def pending: SearchOpening.Prepared =
     val request = requested.get
     val current = opened.get
     val profile = request match
@@ -25,9 +25,10 @@ private[clickhouse] final class SearchOpening(config: Config,ledger: ClickHouseM
       case Some(existing) if existing.profile == profile => existing
       case Some(_) => invariant("the search index is already open under another profile")
       case None => ClickHouseStorage.index(config,profile)
-    request.flatten.foreach(_.record(ledger.on(view)))
-    migrate(view,index)
     SearchOpening.Prepared(request,index)
+  def prepare(view: WriteView,prepared: SearchOpening.Prepared): Unit =
+    prepared.request.flatten.foreach(_.record(ledger.on(view)))
+    migrate(view,prepared.index)
   def accept(prepared: SearchOpening.Prepared): Unit =
     opened.set(Some(prepared.index))
     requested.compareAndSet(prepared.request,None)
@@ -40,19 +41,9 @@ private[clickhouse] object SearchOpening:
 
 private[clickhouse] final class ClickHouseSearch(engine: ClickHouseEngine,units: ClickHouseUnits,
   unprofiled: ClickHouseRetrieval,ledgerRead: IO[Option[AdoptedManifest]],opened: SearchOpening,projection: SearchProjection) extends SearchStore:
-  private val staged = new AtomicBoolean(false)
-  /** Vector storage is dimension-specific DDL. It cannot participate in a root-binding commit. Provision it before
-    * the first use of the already accepted profile, never on a start whose binding work is refused. */
-  private[clickhouse] def prepareTables: IO[Unit] = IO.defer {
-    if staged.get then IO.unit
-    else
-      val index = opened.index
-      if index.profile.isEmpty then IO.unit
-      else engine.createTables(index.tables.filterNot(unprofiled.tables.contains)) *> IO(staged.set(true))
-  }
   def writing(unit: WritingUnit): SearchTxn = new SearchWriting(unit,opened.index)
-  def transaction[A](body: SearchTxn => A): IO[A] = (prepareTables *> units.transaction(unit => body(writing(unit)))).adaptError(stale)
-  def read[A](body: SearchReads => A): IO[A] = prepareTables *> units.read { unit =>
+  def transaction[A](body: SearchTxn => A): IO[A] = units.transaction(unit => body(writing(unit))).adaptError(stale)
+  def read[A](body: SearchReads => A): IO[A] = units.read { unit =>
     body(new SearchReading(unit.rows,unit.accounts,opened.index.reads(unit.rows.view)))
   }
   def opening(opening: Option[IndexOpening]): IO[Unit] = IO(opened.tell(opening))
@@ -83,7 +74,7 @@ private[clickhouse] final class ClickHouseSearch(engine: ClickHouseEngine,units:
       case None => IO.unit
       case id => next(id)
     }
-    prepareTables *> next(None)
+    next(None)
 
 private class SearchReading(rows: UnitRows,held: => AuthReads,reading: => RetrievalReads) extends SearchReads:
   import ManureKinds.SearchVersion
