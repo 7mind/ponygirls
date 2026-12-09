@@ -49,6 +49,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   protected val queries: RetrievalQueries = index.queries
   protected val controls: Boolean = index.controlsIndexing
   private def sources: Reads = unit.in(Sources)
+  protected def checkRule(): Boolean = MongoRetrieval.checkRule(unit, index.namespace, index.ns)
 
   protected def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value), "invalid", "invalid Unicode retrieval value")
   /** A source id that a caller names: within its bound ([[RetrievalChecks.sourceId]]) and encodable, else `invalid`,
@@ -147,7 +148,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   /** The index's profile, when it is the claim's. */
   protected def executable(claim: WorkClaim): RetrievalProfile = index.profile.filter(_.id == claim.profile).getOrElse(throw RetrievalError("unavailable", "retrieval profile not executable"))
 
-  def requireCurrent(claim: WorkClaim): Unit = { claimed(claim); () }
+  def requireCurrent(claim: WorkClaim): Unit = { checkRule(); claimed(claim); () }
 
   protected def lease(seconds: Int): Unit = RetrievalChecks(seconds > 0 && seconds <= RetrievalUnit.MaxLeaseSeconds, "invalid", "invalid retrieval lease")
   /** An instant of the caller's clock in whole microseconds, cut and not rounded, and `more` of them beside:
@@ -214,6 +215,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     * ([[RetrievalQueries.state]]), with `within` as its own bound where one is given. `config` for an index without a
     * profile. Nothing is written. */
   private[mongodb] def indexState(now: Instant, within: Option[FiniteDuration]): IndexState = {
+    checkRule()
     val configured = index.profile.getOrElse(throw RetrievalError("config", IndexState.NoProfile))
     val answer = one(sources.aggregate(queries.state(configured.id, Moment.of(now), allowance()), within))
     val (found, embedded, failed) = (counted(answer, "sources"), counted(answer, "embedded"), counted(answer, "failed"))
@@ -251,6 +253,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     * preferences are read only where a head that is kept is parked, together for all of them. A publication is in
     * its source's document: what is to be attributed costs no further read. */
   def outstanding(sources: Seq[SourceProjection]): Outstanding = {
+    checkRule()
     RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
     // A text that can name no source (beyond the bound of an id, or not encodable) has no key: `put` would refuse it,
     // so it is outstanding, and nothing is read for it.
@@ -275,6 +278,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   }
 
   def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = {
+    checkRule()
     val (_, _, taken) = claimed(claim)
     RetrievalChecks(firstOrdinal >= 0 && count > 0 && firstOrdinal.toLong + count <= claim.chunks.size, "invalid", "invalid accepted batch range")
     val wanted = firstOrdinal until firstOrdinal + count
@@ -331,6 +335,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   }
 
   def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
+    checkRule()
     Principals.check(query.principals)
     RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1 && query.filters.size <= RetrievalUnit.MaxFilters, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
@@ -476,6 +481,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   def visible(query: RetrievalQuery, id: String): Boolean = visibleSource(query, id, None)
   def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = visibleSource(query, hit.id, Some(hit))
   private def visibleSource(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = {
+    checkRule()
     val scope = scopeOf(query)
     def scoped(found: SourceDoc => Boolean): Boolean = {
       sourceId(id)

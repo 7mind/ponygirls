@@ -87,7 +87,7 @@ private[mongodb] object UnitCounts {
   * exist (a job names the pages of the vectors it may yet be given): it counts against the bound as a deleted
   * document all the same, since the count is taken before anything is read of it. */
 private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteUnit) extends RetrievalViews(index, unit) with RetrievalUnit {
-  import MongoRetrieval.{Chunks, Sources, Vectors}
+  import MongoRetrieval.{Chunks, Layouts, Sources, Vectors}
   private val limits = index.limits
   private def newId(): String = UUID.randomUUID().toString
 
@@ -126,7 +126,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
     * the unit is held to have the room that the largest of the documents they leave needs ([[SourceDoc.need]]), and
     * refuses the call where it has not. No other call makes that room greater, so none asks for it. The room is not
     * of bytes. */
-  private def make(changes: Vector[Change], projection: Boolean = false): Unit = {
+  private def make(changes: Vector[Change], projection: Boolean = false, bindRule: Boolean = false): Unit = {
     val effective = changes.filterNot(_.nothing)
     if (effective.nonEmpty) {
       val left = effective.flatMap(change => change.next.map { next =>
@@ -140,7 +140,11 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
       val (chunksGone, vectorsGone) = (effective.flatMap(_.chunksGone), effective.flatMap(_.vectorsGone))
       val counted = effective.map(_.counted)
       val need = if (projection) left.iterator.map(_._2.need).foldLeft((0L, 0L))((most, one) => (math.max(most._1, one._1), math.max(most._2, one._2))) else (0L, 0L)
-      admit(counted.iterator.map(_._1).sum, counted.iterator.map(_._2).sum, left.iterator.map(_._4).sum + pages.iterator.map(_._2).sum, need)
+      val identity = Option.when(bindRule)(MongoRetrieval.ruleDocument(index.ns))
+      val identityBytes = identity.fold(0L)(doc => Encoded.bytes(doc).toLong)
+      admit(counted.iterator.map(_._1).sum + identity.size, counted.iterator.map(_._2).sum + identity.size,
+        left.iterator.map(_._4).sum + pages.iterator.map(_._2).sum + identityBytes, need)
+      identity.foreach(unit.in(Layouts).insert)
       inserted(Chunks, pages)
       val (fresh, changed) = left.partition(_._1.old.isEmpty)
       inserted(Sources, fresh.map((_, _, document, bytes) => document -> bytes))
@@ -171,29 +175,38 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
     }
   }
 
-  def put(source: SourceProjection): Unit = make(Vector(change(projecting(source, this.source), allowed)), projection = true)
+  def put(source: SourceProjection): Unit = {
+    val bound = checkRule()
+    make(Vector(change(projecting(source, this.source), allowed)), projection = true, bindRule = !bound)
+  }
 
   /** `put` of each, with what the projections read of the store read together: the sources' documents, then the
     * owners' preferences for the new heads and the parked ones. Every check is made in the order of `sources` before
     * anything is written, and the whole call is admitted against the bound of a unit before its first write. A
     * source given twice is projected the second time over what the first left: such a call is made source by
     * source. */
-  def putAll(sources: Seq[SourceProjection]): Unit =
+  def putAll(sources: Seq[SourceProjection]): Unit = {
+    val bound = checkRule()
     if (sources.size < 2 || sources.map(_.id).distinct.size != sources.size) sources.foreach(put)
     else {
       // The documents of the sources whose ids can name one: `put`'s checks refuse the others below, in the order of `sources`.
       val documents = held(sources.collect { case source if names(source.id) => keyOf(source.id) })
       val asked = sources.toVector.map(projecting(_, documents.get))
       val allows = allowing(asked.filter(one => one.changed || one.projected.parked).map(_.owners))
-      make(asked.map(change(_, allows)), projection = true)
+      make(asked.map(change(_, allows)), projection = true, bindRule = !bound)
     }
+  }
 
   /** The publication without owners is read, then the caller is asked for the owners of its version, then the
     * source is read again and the write is made from that: the callback may use this view, or the unit, and what it
     * left is what is written over. A source that the callback purged stays purged and a head that it projected stays
     * the head; where the publication it was asked about is no longer the source's, or has owners now, nothing is
     * written. */
-  def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = if (controls) {
+  def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = {
+    checkRule()
+    if (controls) backfill(id)(ownersForVersion)
+  }
+  private def backfill(id: String)(ownersForVersion: String => Set[String]): Unit = {
     sourceId(id)
     val key = keyOf(id)
     for {
@@ -201,6 +214,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
       asked <- found.pub if asked.owners.isEmpty
     } {
       val owners = ownersForVersion(asked.version)
+      checkRule()
       owners.foreach(encodable)
       val keys = ownerKeys(owners)
       for {
@@ -220,12 +234,14 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   }
 
   def remove(id: String): Unit = {
+    checkRule()
     sourceId(id)
     val key = keyOf(id)
     source(key).foreach(held => make(Vector(left(key, held, held.removed))))
   }
 
   def purge(id: String): Unit = {
+    checkRule()
     sourceId(id)
     val key = keyOf(id)
     source(key).foreach(held => make(Vector(Change(key, Some(held), None, Vector.empty))))
@@ -235,6 +251,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
     * the whole call is admitted against the bound of a unit before its first delete. An id given twice is one
     * source. */
   def purgeAll(ids: Seq[String]): Unit = {
+    checkRule()
     ids.foreach(sourceId)
     val keys = ids.map(keyOf).distinct.toVector
     val documents = held(keys)
@@ -244,7 +261,11 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   /** The claim's read finds the first source by id whose job is due ([[due]]); then the head's chunks are read, and
     * the claim is the job with a greater fence and a lease from the unit's instant, written with its source's
     * document. A claim that finds nothing due writes nothing. */
-  def claim(leaseSeconds: Int, now: Instant): Option[WorkClaim] = due(leaseSeconds, now).map { found =>
+  def claim(leaseSeconds: Int, now: Instant): Option[WorkClaim] = {
+    checkRule()
+    claimDue(leaseSeconds, now)
+  }
+  private def claimDue(leaseSeconds: Int, now: Instant): Option[WorkClaim] = due(leaseSeconds, now).map { found =>
     val chunks = chunksOf(found.source.head.getOrElse(throw MongoFailure.stored(Sources, "head")))
     val running = found.job.copy(state = JobState.Running, attempts = found.job.attempts + 1, fence = found.job.fence + 1, preference = Some(found.policy), retry = None,
       lease = Some(at + leaseSeconds * RetrievalViews.MicrosPerSecond))
@@ -253,6 +274,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   }
 
   def renew(claim: WorkClaim, leaseSeconds: Int): Unit = {
+    checkRule()
     val (key, held, taken) = claimed(claim)
     lease(leaseSeconds)
     make(Vector(left(key, held, held.copy(job = Some(taken.copy(lease = Some(at + leaseSeconds * RetrievalViews.MicrosPerSecond)))))))
@@ -262,6 +284,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
     * the pages of their ordinals, a page that exists by one update that keeps it in the order of the ordinals, a new
     * page by an insert. Vectors that are all held already send no write. */
   def accept(claim: WorkClaim, firstOrdinal: Int, vectors: List[List[Double]]): Unit = {
+    checkRule()
     val (_, _, taken) = claimed(claim)
     val configured = executable(claim)
     RetrievalChecks(firstOrdinal >= 0 && vectors.nonEmpty && firstOrdinal.toLong + vectors.size <= claim.chunks.size, "invalid", "invalid accepted batch range")
@@ -293,6 +316,7 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   }.sum
 
   def publish(claim: WorkClaim): String = {
+    checkRule()
     sourceId(claim.sourceId); encodable(claim.version)
     val key = keyOf(claim.sourceId)
     val read = source(key)
@@ -319,7 +343,11 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
     }
   }
 
-  def fail(claim: WorkClaim, now: Instant): Option[Instant] = current(claim).map { (key, held, taken) =>
+  def fail(claim: WorkClaim, now: Instant): Option[Instant] = {
+    checkRule()
+    returnClaim(claim, now)
+  }
+  private def returnClaim(claim: WorkClaim, now: Instant): Option[Instant] = current(claim).map { (key, held, taken) =>
     // `now` cut to the microsecond and the back-off, which is whole microseconds: `invalid` where 64 bits do not hold the
     // instant's microsecond or do not hold the retry, and answered everywhere else.
     val retry = micros(now, RetrievalUnit.retryDelay(claim.attempt).toMicros)

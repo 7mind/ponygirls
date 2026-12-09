@@ -2,8 +2,10 @@ package ponygirls.retrieval.mongodb
 
 import cats.effect.IO
 import java.time.Instant
-import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, ReadUnit, Stored, WriteUnit}
+import org.bson.BsonDocument
+import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, Query, ReadUnit, WriteUnit}
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import ponygirls.retrieval.lexical.LexicalRule
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
 import scala.concurrent.duration.*
@@ -254,7 +256,7 @@ object MongoRetrieval {
   val Vectors = "retrieval_vectors"
   /** One document an adoption of a manifest ([[MongoManifestLedger]]), read by ranges of `_id`. */
   val Manifests = "retrieval_manifests"
-  /** The one document that holds the number of the layout. */
+  /** The database layout and the rule identities of its namespaces. */
   val Layouts = "retrieval_layout"
   /** Every collection of the library with its indexes, as [[prepare]] makes them. A store that holds no document of
     * them holds nothing of an index. */
@@ -262,12 +264,31 @@ object MongoRetrieval {
     Sources -> List(Index("audience", Doc("ns" -> Doc.int(1), "audience" -> Doc.int(1)), unique = false), Index("queue", Doc("ns" -> Doc.int(1), "queue" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)),
     Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil)
 
-  /** The layout of the library's documents that this code reads and writes: a number for a database, in the one
-    * document of [[Layouts]]. */
-  val Layout: Int = 1
+  /** The layout of the library's documents, independent of the namespace's lexical identity. */
+  val Layout: Int = 2
   private val LayoutId = "layout"
-  /** What [[prepare]] is refused with (`config`) on a database of another layout than this binary's. */
-  val OtherLayout = "the retrieval index is laid out by a version this binary does not know"
+  private val LayoutField = "n"
+  val OtherLayout = s"the MongoDB retrieval layout is not version $Layout; rebuild the retrieval index in a fresh layout"
+
+  private[mongodb] def ruleDocument(ns: String): BsonDocument = {
+    val rule = LexicalRule.id
+    Doc("_id" -> Doc.text(s"rule/$ns"), "name" -> Doc.text(rule.name), "revision" -> Doc.int(rule.revision), "spec_sha256" -> Doc.text(rule.specSha256))
+  }
+  /** Whether the namespace already has a compatible rule. Only a genuinely empty namespace can be unbound. */
+  private[mongodb] def checkRule(unit: ReadUnit, namespace: String, ns: String): Boolean = {
+    val layouts = unit.in(Layouts)
+    RetrievalChecks(layouts.get(LayoutId).exists(doc => Doc.int(Layout) == doc.get(LayoutField)), "config", OtherLayout)
+    val expected = ruleDocument(ns)
+    val message = s"the MongoDB retrieval namespace '$namespace' has a missing or incompatible lexical rule; rebuild the retrieval index"
+    layouts.get(expected.getString("_id").getValue) match {
+      case Some(found) =>
+        RetrievalChecks(expected == found, "config", message)
+        true
+      case None =>
+        RetrievalChecks(unit.in(Sources).first(Query(Doc("ns" -> Doc.text(ns))).projected(Doc("_id" -> Doc.int(1)))).isEmpty, "config", message)
+        false
+    }
+  }
 
   /** Lays the library's part of a store's database out: its collections and indexes, made where they are missing
     * (`store.direct.ensure`, which leaves what exists as it is), and the number of the layout, written where the
@@ -282,10 +303,12 @@ object MongoRetrieval {
     store.write { unit =>
       val layouts = unit.in(Layouts)
       layouts.get(LayoutId) match {
-        case Some(held) => if (Stored(Layouts, held).int("n") != Layout) throw RetrievalError("config", OtherLayout)
+        case Some(held) => RetrievalChecks(Doc.int(Layout) == held.get(LayoutField), "config", OtherLayout)
         case None =>
+          val identity = Query.all.projected(Doc("_id" -> Doc.int(1)))
+          RetrievalChecks(Collections.forall((name, _) => unit.in(name).first(identity).isEmpty), "config", OtherLayout)
           UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
-          layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
+          layouts.insert(Doc("_id" -> Doc.text(LayoutId), LayoutField -> Doc.int(Layout)))
       }
     }
   }

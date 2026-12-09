@@ -139,10 +139,13 @@ private[mongodb] final case class Head(id: String, count: Int, starts: Vector[In
       case number => Vector(Keys.chunkPage(id, number))
     }
   }
-  def document: BsonValue = Doc("id" -> Doc.text(id), "count" -> Doc.int(count), "starts" -> Doc.array(starts.map(Doc.int)))
+  def document: BsonValue = Doc("id" -> Doc.text(id), "count" -> Doc.int(count), "starts" -> Doc.array(starts.map(Doc.int)), "rule" -> Doc.text(LexicalRule.id.specSha256))
 }
 private[mongodb] object Head {
-  def of(stored: Stored): Head = Head(stored.text("id"), stored.int("count"), Fields.ints(stored, "starts"))
+  def of(stored: Stored): Head = {
+    if (Doc.text(LexicalRule.id.specSha256) != stored.document.get("rule")) throw MongoFailure.stored(stored.collection, "rule")
+    Head(stored.text("id"), stored.int("count"), Fields.ints(stored, "starts"))
+  }
 }
 
 private[mongodb] enum JobState(val code: String) {
@@ -365,10 +368,14 @@ private[mongodb] object ChunkPages {
       if (framing + PieceFraming + bytes > limits.pageBytes) throw tooLarge
       add(n, piece, bytes); close()
     }
-    chunks.iterator.zipWithIndex.foreach { (chunk, n) =>
+    val rawSizes = chunks.map { chunk =>
       val textBytes = Encoded.utf8(chunk.text)
       val explicit = chunk.segments != Vector(chunk.text)
       val segmentBytes = if (explicit) chunk.segments.iterator.map(s => Encoded.utf8(s).toLong).sum else 0L
+      (textBytes, explicit, segmentBytes)
+    }
+    if (rawSizes.iterator.map((body, _, segments) => body + segments).sum > limits.unitBytes) throw tooLarge
+    chunks.iterator.zip(rawSizes.iterator).zipWithIndex.foreach { case ((chunk, (textBytes, explicit, segmentBytes)), n) =>
       if (textBytes + segmentBytes + charged + size > limits.unitBytes) throw tooLarge
       val doc = LexicalRule.analyze(chunk.segments)
       val analysis = LexicalPages.analysis(doc, limits.unitBytes)
