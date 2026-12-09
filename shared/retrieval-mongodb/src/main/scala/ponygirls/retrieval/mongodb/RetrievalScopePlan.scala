@@ -1,9 +1,10 @@
 package ponygirls.retrieval.mongodb
 
 import org.bson.{BsonDocument, BsonValue}
-import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored}
+import ponygirls.mongodb.{Doc, Query, ReadUnit, Reads, Stored}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.AttributeFilter.{Equal, Leaf, Range, Step}
+import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 
 /** A pipeline over current source metadata. Exceptionally wide predicates are evaluated during a bounded
@@ -48,7 +49,7 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
     }
     steps :+ matching(Doc("$expr" -> call("$and", program.roots.map(ref)*)))
   }
-  private val equalities = if (embeddedProgram && scope.filters.forall(_.isInstanceOf[Equal])) scope.filters.collect { case Equal(key, value) =>
+  private val equalities = if (embeddedProgram && scope.filters.forall(_.isInstanceOf[Equal])) scope.filters.distinct.collect { case Equal(key, value) =>
     Doc("attributes" -> Doc("$elemMatch" -> Doc("k" -> Doc.text(key.value), "v" -> Doc.text(value.value))))
   } else Vector.empty
 
@@ -63,17 +64,70 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
   def accepts(stored: Stored): Boolean =
     (embeddedPrincipals || stored.texts("audience").exists(principals)) && (embeddedProgram || {
       lazy val attributes = SourceDoc.attributes(stored).groupMap(_.key)(_.value)
-      program.holds {
-        case Equal(key, value) => attributes.get(key).exists(_.contains(value))
-        case Range(key, from, to) => attributes.get(key).exists(_.exists(value =>
-          from.forall(AttributeValue.byteOrder.lteq(_, value)) && to.forall(AttributeValue.byteOrder.lteq(value, _))))
-      }
+      program.holds(leafHolds(_, attributes))
     })
+
+  /** For the wide value scan, decide leaves by key before bringing raw source metadata into the process.
+    * At most one page of identities is live. A single atom too wide for a command still has an exact
+    * streaming metadata path; only the current document's needed keys are read. */
+  def acceptKeys(sources: Reads, keys: Vector[String], check: () => Unit): Set[String] = {
+    val keyed = queries.keyed(keys)
+    val position = keys.iterator.zipWithIndex.toMap
+    def matchingKeys(filter: BsonDocument): Iterator[Int] = sources.aggregate(
+      Vector(matching(queries.all(Vector(keyed, filter))), keep("_id")), within()).iterator.map(raw => position(Stored(sources.name, raw).id))
+    val audienceKeys = mutable.BitSet.empty
+    if (embeddedPrincipals) audienceKeys ++= keys.indices
+    else {
+      var oversized = false
+      principals.iterator.takeWhile(_ => audienceKeys.size < keys.size).foreach { label =>
+        if (Encoded.utf8(label) <= LocalOperandBytes) audienceKeys ++= matchingKeys(Doc("audience" -> Doc.text(label)))
+        else oversized = true
+      }
+      if (oversized && audienceKeys.size < keys.size) {
+        sources.foreach(Query(keyed).projected(Doc("audience" -> Doc.int(1))).copy(within = within())) { raw =>
+          check()
+          val row = Stored(sources.name, raw)
+          if (row.texts("audience").exists(principals)) audienceKeys += position(row.id)
+        }
+      }
+    }
+    if (embeddedProgram || audienceKeys.isEmpty) audienceKeys.iterator.map(keys).toSet
+    else {
+      val matches = new java.util.IdentityHashMap[Leaf, mutable.BitSet]()
+      val fields = Set.newBuilder[String]
+      program.steps.foreach {
+        case Step.Atom(leaf) =>
+          val sum = operands(leaf).map(value => Encoded.utf8(value).toLong).sum
+          if (sum <= LocalOperandBytes) matches.put(leaf, mutable.BitSet.fromSpecific(matchingKeys(Doc("$expr" -> atom(leaf)))))
+          else fields += attributeKey(leaf).value
+        case _ => ()
+      }
+      val selected = fields.result()
+      if (selected.isEmpty) audienceKeys.iterator.filter(i => program.holds(leaf => matches.get(leaf)(i))).map(keys).toSet
+      else {
+        val result = Set.newBuilder[String]
+        val wanted = Doc("$filter" -> Doc("input" -> Doc.text("$attributes"), "cond" -> call("$in", Doc.text("$$this.k"), Doc.texts(selected))))
+        sources.foreach(Query(queries.keyed(audienceKeys.iterator.map(keys).toVector)).projected(Doc("attributes" -> wanted)).copy(within = within())) { raw =>
+          check()
+          val row = Stored(sources.name, raw)
+          lazy val byKey = SourceDoc.attributes(row).groupMap(_.key)(_.value)
+          val index = position(row.id)
+          if (program.holds { leaf =>
+            val known = matches.get(leaf)
+            if (known != null) known(index) else leafHolds(leaf, byKey)
+          }) result += row.id
+        }
+        result.result()
+      }
+    }
+  }
+
 }
 
 private[mongodb] object RetrievalScopePlan {
   private val ProgramStages = 256
   private val LiteralBytes = 2L * 1024 * 1024
+  private val LocalOperandBytes = 8L * 1024 * 1024
   private val LiteralOverhead = 32
   private val Exists = Doc("$exists" -> Doc.flag(true))
   private def fits(literals: Iterator[String]): Boolean = {
@@ -87,6 +141,20 @@ private[mongodb] object RetrievalScopePlan {
   private def literal(value: String): BsonDocument = Doc("$literal" -> Doc.text(value))
   def matching(filter: BsonDocument): BsonDocument = Doc("$match" -> filter)
   def keep(fields: String*): BsonDocument = Doc("$project" -> Doc(fields.map(_ -> Doc.int(1))*))
+
+  private def attributeKey(leaf: Leaf): AttributeKey = leaf match {
+    case Equal(key, _) => key
+    case Range(key, _, _) => key
+  }
+  private def operands(leaf: Leaf): Iterator[String] = leaf match {
+    case Equal(_, value) => Iterator.single(value.value)
+    case Range(_, from, to) => (from.iterator ++ to.iterator).map(_.value)
+  }
+  private def leafHolds(leaf: Leaf, attributes: Map[AttributeKey, Vector[AttributeValue]]): Boolean = leaf match {
+    case Equal(key, value) => attributes.get(key).exists(_.contains(value))
+    case Range(key, from, to) => attributes.get(key).exists(_.exists(value =>
+      from.forall(AttributeValue.byteOrder.lteq(_, value)) && to.forall(AttributeValue.byteOrder.lteq(value, _))))
+  }
 
   private def atom(leaf: Leaf): BsonValue = {
     def has(key: AttributeKey, tests: Vector[BsonValue]): BsonValue =

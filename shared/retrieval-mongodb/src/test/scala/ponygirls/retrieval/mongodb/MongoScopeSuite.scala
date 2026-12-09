@@ -1,10 +1,13 @@
 package ponygirls.retrieval.mongodb
 
-import org.bson.BsonNull
-import ponygirls.mongodb.{Doc, MongoFailure, ServerSuite}
+import com.mongodb.client.MongoClients
+import org.bson.{BsonDocument, BsonNull}
+import ponygirls.mongodb.{Doc, ServerSuite, TestDatabase}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{ControlledFixtures, IndexUnderTest}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
+import scala.util.Using
 
 final class MongoScopeSuite extends ServerSuite {
   import ControlledFixtures.{field, query, source}
@@ -77,6 +80,9 @@ final class MongoScopeSuite extends ServerSuite {
       budget = ValuesBudget.Admitted(10.seconds, bytes => charged = Some(bytes)))
     assertEquals(index.read(_.values(selected)), List(ValueCount(wide, 1L)))
     assertEquals(charged, Some(ValueCount.bytes(wide, 1L)))
+    val oversized = AttributeFilter.Not(AttributeFilter.Equal(field, AttributeValue("y" * (9 * 1024 * 1024))))
+    val overScope = lexical.copy(filters = Vector(oversized), among = Some(SourceIds.of(Set("wide")))).scope
+    assertEquals(index.read(_.values(selected.copy(scope = overScope, budget = ValuesBudget.Unrestricted))), List(ValueCount(wide, 1L)))
   }
 
   database.test("a large cursor seeks correctly even beside maximal explicit scope and wide selection operands") { db =>
@@ -106,6 +112,57 @@ final class MongoScopeSuite extends ServerSuite {
     assertEquals(index.read(_.values(page)), List(ValueCount(value, 1L)))
   }
 
+  database.test("repeated large equalities validate all leaves but send a single predicate") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val index = new IndexUnderTest(backend.index("equalities", None, 1, None))
+    val value = AttributeValue("x" * (1024 * 1024))
+    val item = source("head", "alpha", Set("reader")).copy(attributes = Vector(ProjectionAttribute(field, value)))
+    index.put(item)
+    val equality = AttributeFilter.Equal(field, value)
+    val scoped = query(RetrievalMode.Lexical).copy(filters = Vector.fill(RetrievalUnit.MaxFilters)(equality))
+    val hit = index.search(scoped).hits.head
+    assert(index.visible(scoped, item.id))
+    assert(index.read(_.visible(scoped, hit)))
+    val values = ValuesQuery(scoped.scope, ValueCorpus.Heads, field, ValueOrder.ByValue, None, None, 1, ValuesBudget.Unrestricted)
+    assertEquals(index.read(_.values(values)), List(ValueCount(value, 1L)))
+    val facets = FacetsQuery(scoped.scope, ValueCorpus.Heads, Vector(FacetField(0, field, 1)), ValuesBudget.Unrestricted)
+    assertEquals(index.read(_.facets(facets)), List(FacetValueCount(0, 1, value, 1L)))
+    assertEquals(intercept[RetrievalError](index.search(scoped.copy(filters = scoped.filters :+ equality))).code, "invalid")
+  }
+
+  database.test("wide consent still counts an admitted unpublished head as pending") { db =>
+    val backend = new MongoBackend(db, db.store())
+    backend.adapter("setup", None, 1, None)
+    val preferences = PreferenceDocuments(TestPreferences.Collection, "p" * (300 * 1024) + "/", TestPreferences.key, defaultEnabled = true)
+    val adapter = new MongoRetrieval("pending", Some(ControlledFixtures.profile), 1, Some(preferences), RetrievalLimits.production)
+    val index = new IndexUnderTest(adapter.units(backend.store))
+    backend.store.write { unit =>
+      unit.admit(1L, 1L)
+      unit.in(preferences.collection).insert(Doc("_id" -> Doc.text(preferences.prefix + preferences.key("other account")),
+        "choice" -> Doc.flag(false), "override" -> BsonNull.VALUE, "epoch" -> Doc.long(1L)))
+      adapter.on(unit).put(source("pending", "alpha", Set("reader")).copy(owners = Set("publisher")))
+    }
+    ControlledFixtures.modes.filter(_ != RetrievalMode.Lexical).foreach { mode =>
+      val result = index.search(query(mode))
+      assertEquals((result.total, result.pending), (0L, 1L))
+    }
+  }
+
+  database.test("wide search charges admitted source metadata and never reads an unrelated reader's attributes") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val adapter = backend.adapter("read-budget", None, 1, None)
+    val capped = new MongoRetrieval(adapter.namespace, None, 1, None, RetrievalLimits.production,
+      SearchLimits.production.copy(bytes = 512 * 1024L))
+    val index = new IndexUnderTest(capped.units(backend.store))
+    val value = AttributeValue("x" * (1024 * 1024))
+    val item = source("head", "alpha", Set.empty).copy(admissionOwner = Some("owner"), attributes = Vector(ProjectionAttribute(field, value)))
+    index.unit { view => view.setAdmissionEnabled("owner", true); view.setAdmissionEnabled("reader", true); view.put(item) }
+    val scoped = query(RetrievalMode.Lexical).withReader("reader").copy(filters = Vector(AttributeFilter.Not(
+      AttributeFilter.Equal(field, AttributeValue("z" * (3 * 1024 * 1024))))))
+    assertEquals(index.search(scoped).total, 0L)
+    assertEquals(intercept[RetrievalError](index.search(scoped.withReader("owner"))).code, "unavailable")
+  }
+
   database.test("hydration never returns a value substituted by a reentrant charge") { db =>
     val backend = new MongoBackend(db, db.store())
     val adapter = backend.adapter("charged", None, 1, None)
@@ -115,13 +172,74 @@ final class MongoScopeSuite extends ServerSuite {
     val item = source("head", "alpha", Set("reader")).copy(attributes = Vector(ProjectionAttribute(field, initial)))
     backend.store.write(unit => adapter.on(unit).put(item))
     val page = ValuesQuery(lexical.scope, ValueCorpus.Heads, field, ValueOrder.ByValue, None, None, 1, ValuesBudget.Unrestricted)
-    assertEquals(intercept[MongoFailure] {
+    val refused = intercept[RetrievalError] {
       backend.store.write { unit =>
         val view = adapter.on(unit)
         view.values(page.copy(budget = ValuesBudget.Admitted(5.seconds, _ => view.put(item.copy(attributes = Vector(ProjectionAttribute(field, replacement)))))))
       }
-    }.kind, MongoFailure.Kind.StoredRow)
+    }
+    assertEquals(refused.code, "invalid")
+    assert(refused.getMessage.contains("replaced a selected attribute revision"))
     assertEquals(backend.store.read(unit => adapter.reads(unit).values(page)), List(ValueCount(initial, 1L)))
+    backend.store.direct.ensure("value_budget", Nil)
+    val delivered = backend.store.write { unit =>
+      adapter.on(unit).values(page.copy(budget = ValuesBudget.Admitted(5.seconds, bytes => {
+        unit.admit(1L, 1L)
+        unit.in("value_budget").insert(Doc("_id" -> Doc.text("charge"), "cost" -> Doc.long(bytes)))
+      })))
+    }
+    assertEquals(delivered, List(ValueCount(initial, 1L)))
+    assertEquals(db.rows("value_budget").head.getInt64("cost").getValue, ValueCount.bytes(initial, 1L))
+  }
+
+
+  /** Profile only this test's owned database. Read commands are inspected, not their execution time. */
+  private def profile(db: TestDatabase)(work: => Unit): Vector[BsonDocument] = Using.resource(MongoClients.create(db.server.uri)) { client =>
+    val database = client.getDatabase(db.name)
+    database.runCommand(Doc("profile" -> Doc.int(2)))
+    try work finally database.runCommand(Doc("profile" -> Doc.int(0)))
+    val cursor = database.getCollection("system.profile", classOf[BsonDocument]).find(Doc("ns" -> Doc("$in" -> Doc.texts(
+      MongoRetrieval.Collections.map((name, _) => s"${db.name}.$name"))))).iterator()
+    Using.resource(cursor)(_.asScala.toVector)
+  }
+
+  database.test("wide selection measures the rejected page without fetching its large raw buckets") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val index = new IndexUnderTest(backend.index("raw-key-budget", None, 1, None))
+    val size = 2 * 1024 * 1024
+    val first = AttributeValue("a" * size)
+    val third = AttributeValue("c" * size)
+    Vector(first, AttributeValue("b" * size), third, third).zipWithIndex.foreach { (value, n) =>
+      index.put(source(s"head-$n", "alpha", Set("reader")).copy(attributes = Vector(ProjectionAttribute(field, value))))
+    }
+    val filter = AttributeFilter.Not(AttributeFilter.Equal(field, AttributeValue("z" * (3 * 1024 * 1024))))
+    val scope = query(RetrievalMode.Lexical).copy(filters = Vector(filter)).scope
+    val rejection = new IllegalStateException("budget rejected the row")
+    val page = ValuesQuery(scope, ValueCorpus.Heads, field, ValueOrder.ByCount, None, None, 1,
+      ValuesBudget.Admitted(10.seconds, bytes => { assertEquals(bytes, ValueCount.bytes(third, 2L)); throw rejection }))
+    val sortMemory = "internalQueryMaxBlockingSortMemoryUsageBytes"
+    val previous = db.parameter(sortMemory, 2 * size)
+    val reads = try profile(db) { assert(intercept[IllegalStateException](index.read(_.values(page))) eq rejection) }
+    finally { db.parameter(sortMemory, previous); () }
+    assert(reads.nonEmpty)
+    assert(reads.forall(row => row.getNumber("responseLength").longValue() < size), "a read returned a raw bucket before its charge")
+  }
+
+  database.test("every admitted values read applies the caller deadline without loosening a stricter store limit") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val adapter = backend.adapter("deadline", None, 1, None)
+    backend.store.write(unit => adapter.on(unit).put(source("head", "alpha", Set("reader"))))
+    val configured = 1500.millis
+    val shorter = db.store(ServerSuite.Limits.copy(statement = configured))
+    val scope = query(RetrievalMode.Lexical).scope
+    val caller = 2.seconds
+    val page = ValuesQuery(scope, ValueCorpus.Heads, field, ValueOrder.ByValue, None, None, 1, ValuesBudget.Admitted(caller, _ => ()))
+    val sent = profile(db) {
+      backend.store.read(unit => adapter.reads(unit).values(page))
+      shorter.read(unit => adapter.reads(unit).values(page))
+    }.map(_.getDocument("command").getNumber("maxTimeMS").longValue())
+    assert(sent.nonEmpty && sent.forall(ms => ms > 0L && ms <= caller.toMillis), s"in-flight bounds: $sent")
+    assert(sent.contains(configured.toMillis), s"the shorter store bound was not used: $sent")
   }
 
 }

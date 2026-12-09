@@ -1,12 +1,12 @@
 package ponygirls.retrieval.mongodb
 
-import com.mongodb.MongoExecutionTimeoutException
 import org.bson.{BsonDocument, BsonNull, BsonValue}
-import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Stored}
+import ponygirls.mongodb.{Doc, MongoFailure, ReadUnit, Stored}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
-import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.collection.mutable
+import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 /** Group current metadata, keeping one representative source/ordinal per raw bucket. An admitted page is
   * measured using only those pointers and counts; its payload is read after the one charge. */
@@ -28,22 +28,24 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
     def check(): Unit = admitted.foreach { (nanos, _) =>
       if (System.nanoTime() - started >= nanos) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
     }
+    def within(): Option[FiniteDuration] = admitted.map { (nanos, _) =>
+      val left = (nanos - (System.nanoTime() - started)).nanos
+      if (left < 1.milli) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+      left.min(unit.statementLimit)
+    }
     def read[A](work: => A): A = {
       check()
-      val result = try work catch {
-        case error: MongoExecutionTimeoutException => check(); throw error
-        case error: StorageFailure if error.failureClass == StorageFailureClass.UnitTooLong => check(); throw error
-      }
+      val result = try work catch { case NonFatal(error) => check(); throw error }
       check()
       result
     }
-    def deliver[A](measure: => Long)(fetch: => A): A = {
-      admitted.foreach { (_, charge) =>
-        val bytes = measure
+    def deliver[A](rows: Vector[Result])(fetch: Boolean => A): A = admitted match {
+      case None => read(fetch(false))
+      case Some((_, charge)) =>
+        val bytes = measure(rows, this)
         check()
         charge(bytes)
-      }
-      read(fetch)
+        read(fetch(true))
     }
   }
 
@@ -63,8 +65,8 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
     val selection = new Selection(query.scope, query.corpus, deadline)
     val needle = deadline.read(query.contains.map(LexicalRule.fold).filter(_.nonEmpty))
     val chosen = selection.buckets(query.key, query.order, after, needle, query.limit).map(pointer => Result(pointer, None))
-    deadline.deliver(measure(chosen, deadline)) {
-      chosen.iterator.map(row => ValueCount(hydrate(row.pointer, deadline), row.pointer.count)).toList
+    deadline.deliver(chosen) { charged =>
+      chosen.iterator.map(row => ValueCount(hydrate(row.pointer, deadline, charged), row.pointer.count)).toList
     }
   }
 
@@ -80,25 +82,90 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
     val chosen = fields.sortBy(_.kind).flatMap { field =>
       buckets(field.key).take(field.limit).zipWithIndex.map((pointer, index) => Result(pointer, Some((field.kind, index + 1))))
     }
-    deadline.deliver(measure(chosen, deadline)) {
+    deadline.deliver(chosen) { charged =>
       val held = mutable.Map.empty[(String, Int), AttributeValue]
       chosen.iterator.map { row =>
         val (kind, ordinal) = row.facet.getOrElse(throw new IllegalStateException("retrieval facet without a field"))
         val pointer = row.pointer
-        FacetValueCount(kind, ordinal, held.getOrElseUpdate(pointer.source -> pointer.ordinal, hydrate(pointer, deadline)), pointer.count)
+        FacetValueCount(kind, ordinal, held.getOrElseUpdate(pointer.source -> pointer.ordinal, hydrate(pointer, deadline, charged)), pointer.count)
       }.toList
     }
   }
 
   private final class Selection(scope: RetrievalScope, corpus: ValueCorpus, deadline: Deadline) {
-    private val plan = new RetrievalScopePlan(queries, index.ns, scope, unit, () => { deadline.check(); None })
-    deadline.read(views.checkRule())
+    private val plan = new RetrievalScopePlan(queries, index.ns, scope, unit, () => deadline.within())
+    deadline.read(MongoRetrieval.checkRule(unit, index.namespace, index.ns, () => deadline.within()))
     private val publications = corpus == ValueCorpus.Publications
-    private val allowance = if (publications) deadline.read(views.allowance(None, () => deadline.check())) else Allowance.Everyone
-    private val localConsent = !allowance.embedded
+    private val preferences = if (publications) index.preferences else None
+    preferences.foreach { documents =>
+      deadline.read(views.foreachPreference(documents, None, () => deadline.within())((_, _) => deadline.check()))
+    }
     private val publication = Vector(Doc("pub.id" -> Doc("$exists" -> Doc.flag(true))))
-    private val base = if (publications) publication ++ (if (localConsent) Vector.empty else queries.allowed("pub.owners", allowance)) else Vector.empty
-    private val local = plan.local || localConsent
+
+    /** Keep a scalar witness, not a document per owner. The preference scan above validated these facts in
+      * this snapshot. Compare the count on default-off so a missing preference is not an opt-in. */
+    private def preferenceStages(documents: PreferenceDocuments): Vector[BsonDocument] = {
+      val policy = Doc("$ifNull" -> Doc.array(Vector(Doc.text("$override"), Doc.text("$choice"), Doc.flag(documents.defaultEnabled))))
+      val matchException = matching(Doc("$expr" -> call("$eq", policy, Doc.flag(!documents.defaultEnabled))))
+      val joined = Doc("$lookup" -> Doc("from" -> Doc.text(documents.collection), "localField" -> Doc.text("pub.owners"),
+        "foreignField" -> Doc.text("_id"), "pipeline" -> Doc.array(Vector(matchException, Doc("$count" -> Doc.text("n")))), "as" -> Doc.text("consent")))
+      val count = call("$ifNull", call("$arrayElemAt", Doc.text("$consent.n"), Doc.int(0)), Doc.int(0))
+      val expected = if (documents.defaultEnabled) Doc.int(0) else Doc("$size" -> Doc.text("$pub.owners"))
+      Vector(matching(Doc("pub.owners.0" -> Doc("$exists" -> Doc.flag(true)))), joined,
+        matching(Doc("$expr" -> call("$eq", count, expected))))
+    }
+
+    private def pairs(key: AttributeKey): Vector[BsonDocument] = plan.pipeline(if (publications) publication else Vector.empty) ++
+      preferences.toVector.flatMap(preferenceStages) ++ Vector(keep("attributes", "attributeRevision"),
+        Doc("$unwind" -> Doc("path" -> Doc.text("$attributes"), "includeArrayIndex" -> Doc.text("ordinal"))),
+        matching(Doc("attributes.k" -> Doc.text(key.value))))
+
+    /** MongoDB orders raw keys and gives each a numeric byte-order rank. Only compact pointers cross the
+      * wire while the client finishes the scope. Count one bucket at a time, keeping a bounded global heap. */
+    private def wide(key: AttributeKey, order: ValueOrder, after: Option[(AttributeValue, Long)], needle: Option[String], limit: Int): Vector[Pointer] = {
+      val ranked = pairs(key) ++ Vector(
+        Doc("$project" -> Doc("attributeRevision" -> Doc.int(1), "ordinal" -> Doc.int(1), "value" -> Doc.text("$attributes.v"))),
+        Doc("$setWindowFields" -> Doc("sortBy" -> Doc("value" -> Doc.int(1)), "output" -> Doc("rank" -> Doc("$denseRank" -> Doc())))),
+        keep("_id", "attributeRevision", "ordinal", "rank"),
+        Doc("$sort" -> Doc("rank" -> Doc.int(1), "_id" -> Doc.int(1), "ordinal" -> Doc.int(1))))
+      val sort = Ordering.by[(Long, Pointer), (Long, Long)] { (rank, pointer) =>
+        (if (order == ValueOrder.ByValue) 0L else -pointer.count, rank)
+      }
+      val top = mutable.PriorityQueue.empty[(Long, Pointer)](using sort)
+      var bucket = Option.empty[(Long, Pointer)]
+      def finish(): Unit = bucket.foreach { (rank, pointer) =>
+        lazy val value = internalKey(pointer, deadline)
+        val seek = after.forall { (cursor, count) =>
+          if (order == ValueOrder.ByCount && pointer.count != count) pointer.count < count
+          else AttributeValue.byteOrder.gt(value, cursor)
+        }
+        if (seek && needle.forall(text => deadline.read(LexicalRule.fold(value.value).contains(text)))) {
+          top.enqueue(rank -> pointer)
+          if (top.size > limit) top.dequeue()
+        }
+      }
+      Iterator.unfold(0L) { skip =>
+        val page = deadline.read(sources.aggregate(ranked ++ Vector(Doc("$skip" -> Doc.long(skip)),
+          Doc("$limit" -> Doc.int(RetrievalViews.ScopeKeysPerRead))), deadline.within())).map(Stored(sources.name, _))
+        Option.when(page.nonEmpty)(page -> (skip + page.size))
+      }.foreach { page =>
+        val admitted = deadline.read(plan.acceptKeys(sources, page.map(_.id).distinct, () => deadline.check()))
+        page.foreach { row =>
+          deadline.check()
+          if (admitted(row.id)) {
+            val rank = Fields.number(row, "rank").longValue
+            bucket match {
+              case Some((current, pointer)) if current == rank => bucket = Some(rank -> pointer.copy(count = Math.addExact(pointer.count, 1L)))
+              case _ =>
+                finish()
+                bucket = Some(rank -> Pointer(row.id, row.text("attributeRevision"), row.long("ordinal").toInt, 1L))
+            }
+          }
+        }
+      }
+      finish()
+      top.dequeueAll.reverseIterator.map(_._2).toVector
+    }
 
     /** Ordinary pages contain only representative pointers. For exact Unicode folding or an oversized
       * cursor, scan a bounded number of raw bucket keys at a time, before the delivered cut. */
@@ -107,40 +174,12 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
       def accepts(value: AttributeValue, count: Long): Boolean = deadline.read {
         after.forall(ordering.gt(value -> count, _)) && needle.forall(text => LexicalRule.fold(value.value).contains(text))
       }
-      if (local) {
-        val counts = mutable.HashMap.empty[AttributeValue, Pointer]
-        val fields = (plan.localFields ++ Vector("attributes", "attributeRevision")) ++ Option.when(localConsent)("pub.owners")
-        deadline.read {
-          views.keysIn(plan, base, () => { deadline.check(); None }).foreach { keys =>
-            sources.foreach(Query(queries.keyed(keys)).projected(Doc(fields.distinct.map(_ -> Doc.int(1))*))) { raw =>
-              deadline.check()
-              val row = Stored(sources.name, raw)
-              if (plan.accepts(row) && (!localConsent || allowance.allows(row.nested("pub").texts("owners")))) SourceDoc.attributes(row).iterator.zipWithIndex.foreach { (pair, n) =>
-                deadline.check()
-                if (pair.key == key) counts.updateWith(pair.value) {
-                  case None => Some(Pointer(row.id, row.text("attributeRevision"), n, 1L))
-                  case Some(found) => Some(found.copy(count = Math.addExact(found.count, 1L)))
-                }
-              }
-            }
-          }
-        }
-        val top = mutable.PriorityQueue.empty[(AttributeValue, Pointer)](using Ordering.by[(AttributeValue, Pointer), (AttributeValue, Long)](row => row._1 -> row._2.count)(using ordering))
-        counts.iterator.foreach { (value, pointer) =>
-          if (accepts(value, pointer.count)) {
-            top.enqueue(value -> pointer)
-            if (top.size > limit) top.dequeue()
-          }
-        }
-        top.dequeueAll.reverseIterator.map(_._2).toVector
-      } else {
+      if (plan.local) wide(key, order, after, needle, limit)
+      else {
         val embeddedAfter = after.filter((value, _) => Encoded.utf8(value.value) <= CursorLiteralBytes)
         val scan = needle.nonEmpty || after != embeddedAfter
-        val grouped = plan.pipeline(base) ++ Vector(keep("attributes", "attributeRevision"),
-          Doc("$unwind" -> Doc("path" -> Doc.text("$attributes"), "includeArrayIndex" -> Doc.text("ordinal"))),
-          matching(Doc("attributes.k" -> Doc.text(key.value))),
-          Doc("$group" -> Doc("_id" -> Doc.text("$attributes.v"), "n" -> Doc("$sum" -> Doc.long(1L)),
-            "pointer" -> Doc("$first" -> Doc("source" -> Doc.text("$_id"), "revision" -> Doc.text("$attributeRevision"), "ordinal" -> Doc.text("$ordinal"))))))
+        val grouped = pairs(key) :+ Doc("$group" -> Doc("_id" -> Doc.text("$attributes.v"), "n" -> Doc("$sum" -> Doc.long(1L)),
+          "pointer" -> Doc("$first" -> Doc("source" -> Doc.text("$_id"), "revision" -> Doc.text("$attributeRevision"), "ordinal" -> Doc.text("$ordinal")))))
         val seek = embeddedAfter.map { (value, count) =>
           val beyond = Doc("_id" -> Doc("$gt" -> Doc.text(value.value)))
           matching(if (order == ValueOrder.ByValue) beyond else Doc("$or" -> Doc.array(Vector(
@@ -149,7 +188,7 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
         val sorted = grouped ++ seek :+ Doc("$sort" -> (if (order == ValueOrder.ByValue) queries.byKey else Doc("n" -> Doc.int(-1), "_id" -> Doc.int(1))))
         def read(extra: Seq[BsonDocument], maximum: Int): Vector[Stored] = deadline.read {
           val fields = Doc("n" -> Doc.int(1), "pointer" -> Doc.int(1), "_id" -> Doc.int(if (scan) 1 else 0))
-          sources.aggregate(sorted ++ extra ++ Vector(Doc("$limit" -> Doc.int(maximum)), Doc("$project" -> fields)), None).map(Stored(sources.name, _))
+          sources.aggregate(sorted ++ extra ++ Vector(Doc("$limit" -> Doc.int(maximum)), Doc("$project" -> fields)), deadline.within()).map(Stored(sources.name, _))
         }
         def pointer(row: Stored): Pointer = {
           val place = row.nested("pointer")
@@ -169,7 +208,7 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
     Doc("$project" -> Doc("_id" -> Doc.int(0), "pair" -> call("$arrayElemAt", Doc.text("$attributes"), Doc.int(pointer.ordinal)))))
 
   private def one(rows: Seq[BsonDocument], deadline: Deadline): Stored = deadline.read {
-    sources.aggregate(rows, None) match {
+    sources.aggregate(rows, deadline.within()) match {
       case Vector(row) => Stored(sources.name, row)
       case _ => throw MongoFailure.stored(sources.name, "attributes")
     }
@@ -184,9 +223,12 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
         // b already includes the value row's punctuation and one digit of count.
         Doc("ordinal" -> Doc.int(row.pointer.ordinal), "extra" -> Doc.long(facet + row.pointer.count.toString.length - 1L))
       }
-      Doc("case" -> call("$eq", Doc.text("$_id"), Doc.text(source)), "then" -> Doc.array(fields))
+      val revision = selected.head.pointer.revision
+      if (!selected.forall(_.pointer.revision == revision)) throw MongoFailure.stored(sources.name, "attributeRevision")
+      Doc("case" -> call("$and", call("$eq", Doc.text("$_id"), Doc.text(source)),
+        call("$eq", Doc.text("$attributeRevision"), Doc.text(revision))), "then" -> Doc.array(fields))
     }.toVector
-    val requested = Doc("$switch" -> Doc("branches" -> Doc.array(cases)))
+    val requested = Doc("$switch" -> Doc("branches" -> Doc.array(cases), "default" -> Doc.array(Vector.empty)))
     val measured = Doc("$map" -> Doc("input" -> requested, "as" -> Doc.text("row"), "in" -> call("$add",
       call("$arrayElemAt", Doc.text("$attributes.b"), Doc.text("$$row.ordinal")), Doc.text("$$row.extra"))))
     val totals = one(Vector(matching(queries.keyed(bySource.keys)), Doc("$project" -> Doc("cost" -> measured)),
@@ -196,14 +238,27 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
     totals.long("bytes")
   }
 
-  private def hydrate(pointer: Pointer, deadline: Deadline): AttributeValue =
-    AttributeValue(one(at(pointer) :+ Doc("$project" -> Doc("value" -> Doc.text("$pair.v"))), deadline).text("value"))
+  private def payload(pointer: Pointer): Vector[BsonDocument] = at(pointer) :+ Doc("$project" -> Doc("value" -> Doc.text("$pair.v")))
+
+  private def internalKey(pointer: Pointer, deadline: Deadline): AttributeValue =
+    AttributeValue(one(payload(pointer), deadline).text("value"))
+
+  private def hydrate(pointer: Pointer, deadline: Deadline, charged: Boolean): AttributeValue = deadline.read {
+    sources.aggregate(payload(pointer), deadline.within()) match {
+      case Vector(row) => AttributeValue(Stored(sources.name, row).text("value"))
+      // Measurement proved that the revision existed immediately before the charge. The same snapshot
+      // can only lose it after an accepting callback by observing that callback's own writes.
+      case Vector() if charged =>
+        throw RetrievalError("invalid", "retrieval values charge replaced a selected attribute revision in its own unit")
+      case _ => throw MongoFailure.stored(sources.name, "attributes")
+    }
+  }
 }
 
 private[mongodb] object RetrievalValues {
   // A full explicit set can use 11.5 MB. Leave room for both 2 MiB operand budgets, consent and pipeline overhead.
   private val CursorLiteralBytes = 512 * 1024
-  private val BucketScanRows = 8
+  private val BucketScanRows = 1
   private final case class Pointer(source: String, revision: String, ordinal: Int, count: Long)
   private final case class Result(pointer: Pointer, facet: Option[(Int, Int)])
   private def call(name: String, arguments: BsonValue*): BsonDocument = Doc(name -> Doc.array(arguments))

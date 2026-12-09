@@ -316,20 +316,30 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
   witness for a source. No owner or group list is expanded in the request or assembled in a result document.
   Scope tests exact expiry and the optional set of source ids. Range tests use one raw value and simple collation;
   the Boolean program evaluates shared steps once per source. Very wide predicates or preference lists use
-  bounded internal reads of source ids and one cursor over projected metadata per batch. Only admitted ids enter
+  bounded internal reads of source ids and one cursor over projected metadata per batch. Search measures that
+  projected response against its 64 MiB limit before fetching it, after reader admission. Only scoped ids enter
   ranking or counting; the scan has one global vector window and one global word window, not per-batch windows.
   Point visibility first matches the scoped id, then checks indexing consent and any required generation pin.
 - **`values` and `facets`.** The same scope, with a choice of all heads or installed publications whose indexing
   owners currently consent. Normal grouping, counts, seek and order run in MongoDB; values are grouped by raw
-  spelling. Exact Unicode lowercase substring filtering scans bounded batches of raw bucket keys; an oversized
-  cursor uses the same scan. When the scope itself is too wide for a command, bounded source metadata scans
-  accumulate distinct bucket keys and counts before the single cut. Each bucket carries one source, attribute revision and ordinal for hydration. A charge callback that replaces
-  that attribute set through the same unit cannot substitute a different value at that ordinal. Facets select the largest requested prefix once per distinct field key. For either
-  admitted call, one bounded aggregation measures just the selected pointers, counting decimal ordinals and
-  counts; the callback is charged once, even for an empty selection. Only after it accepts are the selected values
-  hydrated by their pointers, within the same unit. Unrestricted reads skip measurement. The caller deadline is
-  checked between work steps and after charges and reads; server statements retain the runtime's own bounds.
-  A wide scope or negation can scan all otherwise admitted metadata regardless of the delivered limit.
+  spelling. Exact Unicode lowercase substring filtering or an oversized cursor can inspect one raw bucket key at
+  a time. When the scope itself is too wide for a command, MongoDB orders the raw keys and returns only numeric
+  ranks and compact pointers. The adapter finishes the predicate in identity batches, counts one bucket at a time
+  and keeps a global heap of at most the requested limit. No raw keys are retained in that heap. The compact scan
+  pages are under 1.5 MiB of BSON (`RetrievalViews.ScopeKeysPerRead`, 128 rows); the final heap is under 3.5 MiB
+  of pointers (`ValuesQuery.MaxLimit`, 300), exclusive of runtime object overhead. Filter answers occupy a bit per
+  source in the batch per leaf. Exceptionally wide individual atoms can stream projected keys from source documents
+  instead, one cursor batch and one current document at a time (the server's 16 MiB BSON batch/document bounds).
+  Optional raw comparisons hold one key at a time (at most `MongoStore.DocumentBytes`, 16 MiB). These working sets
+  do not grow with the number of sources or distinct values. Wide scopes can scan all otherwise admitted metadata.
+- **Value page delivery.** Facets select the largest prefix once per distinct field key. For either admitted call,
+  one aggregation measures the exact selected pointers and the callback is charged once, even for an empty
+  selection. Rejection fetches no page. Hydration uses the selected revision and ordinal in the same unit: an
+  accepting callback may write unrelated data, but if an adapter write replaces a selected revision, the page
+  refuses `invalid`. A missing revision without such a write is corruption. Unrestricted reads skip measurement.
+  Every admitted read asks for the smaller of the remaining caller time and `ReadUnit.statementLimit`; the runtime
+  also applies its remaining unit time. A stalled socket ends at the store's socket bound, not at the caller's
+  time. A read failure arriving after the caller deadline is reported as `unavailable/deadline-exceeded`.
 
 ## Account-controlled indexing: the preference documents
 
