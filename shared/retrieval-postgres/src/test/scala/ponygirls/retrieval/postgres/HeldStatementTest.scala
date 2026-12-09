@@ -20,7 +20,7 @@ class HeldStatementTest extends munit.FunSuite {
   import ControlledFixtures.*
   /** One more than the server plans with the values of a named statement before it may take a generic plan. */
   private val Executions = 6
-  private val Page = "WITH ann_scan AS MATERIALIZED("
+  private val Page = "WITH wanted AS MATERIALIZED("
   private val Count = "SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks"
   private val Insert = "INSERT INTO pony_retrieval_accepted"
   private val CastToVector = """\$(\d+)::vector""".r
@@ -52,8 +52,8 @@ class HeldStatementTest extends munit.FunSuite {
       asked(f,mode) { c =>
         val page=held(c,Page)
         assertEquals(page.text.contains("l2_normalize(ch.embedding)::halfvec"),scan=="approximate")
-        // The scan's distance and the ranking's.
-        assertEquals(page.vectors,List("vector","vector"))
+        // Original-vector distances share a typed parameter. Only the halfvec retrieval order has another.
+        assertEquals(page.vectors,if(scan=="approximate") List("vector","vector") else List("vector"))
       }
     }
 

@@ -460,13 +460,18 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       // which no index serves, over the authorization join: the window is the nearest sources. The HNSW scan keeps the
       // distinct sources among its first candidatesPerLeg*annChunksPerCandidate chunks; sources with more near chunks than
       // that can still fill the read.
+      val originalQuery="(SELECT v FROM wanted)"
       val (scan,scanArgs)=if(exact)
-        (s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM pony_retrieval_chunks ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation WHERE ch.namespace=? AND ch.profile=? AND $scope$publication""",List[Value](v,ns,p.id)++scopeArgs)
-      else
-        (s"""SELECT * FROM (SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS distance
-          FROM pony_retrieval_chunks ch WHERE $base ORDER BY distance FETCH FIRST ${candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate} ROWS WITH TIES) tied
-          ORDER BY distance,source_id,ordinal LIMIT ${candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate}""",v::baseArgs)
-      val ann=s"ann_scan AS MATERIALIZED($scan),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,ordinal,distance FROM ann_scan ORDER BY source_id,distance,ordinal),ann AS(SELECT id FROM ann_best ORDER BY distance,source_id,ordinal LIMIT $candidatesPerLeg)"
+        (s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding <=> $originalQuery AS distance FROM pony_retrieval_chunks ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation WHERE ch.namespace=? AND ch.profile=? AND $scope$publication""",List[Value](ns,p.id)++scopeArgs)
+      else {
+        val fetched=candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate
+        (s"""SELECT id,source_id,ordinal,embedding <=> $originalQuery AS distance FROM (
+          SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS approximate
+          FROM pony_retrieval_chunks ch WHERE $base ORDER BY approximate FETCH FIRST $fetched ROWS WITH TIES) tied
+          ORDER BY approximate,source_id,ordinal LIMIT $fetched""",v::baseArgs)
+      }
+      // Half precision chooses what is fetched, never which fetched chunk represents its source.
+      val ann=s"wanted AS MATERIALIZED(SELECT ?::vector AS v),ann_scan AS MATERIALIZED($scan),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,ordinal,distance FROM ann_scan ORDER BY source_id,distance,ordinal),ann AS(SELECT id FROM ann_best ORDER BY distance,source_id,ordinal LIMIT $candidatesPerLeg)"
       val program=Option.when(query.mode==RetrievalMode.Hybrid)(wordProgram(query.text))
       val evaluation=program.fold(RetrievalPlan("0::bigint",Nil))(_.evaluation)
       val (legs,legArgs)=program.filter(_.positive) match {
@@ -479,14 +484,14 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         case None => (",candidates AS(SELECT id FROM ann)",Nil)
       }
       val ranked=s""",ranked AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,g.version,ch.generation,ch.profile,g.space,
-        coalesce(${evaluation.sql},0) AS credit,ch.embedding <=> ?::vector AS distance FROM candidates w
+        coalesce(${evaluation.sql},0) AS credit,ch.embedding <=> $originalQuery AS distance FROM candidates w
         JOIN pony_retrieval_chunks ch ON ch.namespace=? AND ch.id=w.id JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation)"""
       val k=CandidatePolicy.reciprocalRankConstant
       val scoring=if(query.mode==RetrievalMode.Semantic) ",scored AS(SELECT *,1::float8-distance AS score FROM ranked)" else
         s""",numbered AS(SELECT *,row_number() OVER(ORDER BY credit DESC,source_id,ordinal) AS lr,row_number() OVER(ORDER BY distance,source_id,ordinal) AS vr FROM ranked),
           scored AS(SELECT *,CASE WHEN credit>0 THEN 1::float8/($k+lr) ELSE 0::float8 END + 1::float8/($k+vr) AS score FROM numbered)"""
       (s"WITH $ann$legs$ranked$scoring,sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,ordinal)",
-        scanArgs++legArgs++evaluation.args++List[Value](v,ns),pending)
+        List[Value](v)++scanArgs++legArgs++evaluation.args++List[Value](ns),pending)
     }
     // One statement: the pending count shares the snapshot of the ranked page.
     val payload="chunk_id,body,provenance,segments"
