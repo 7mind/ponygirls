@@ -12,6 +12,7 @@ import ponygirls.clickhouse.{ClickHouseWait, Endpoint}
 import ponygirls.losslessjson.LosslessJson
 import ponygirls.retrieval.{EmbeddingCodec, EmbeddingEndpoint, EmbeddingManifest, EmbeddingTransport, HttpEmbeddingService, RetrievalError}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
+import ponygirls.storage.Store
 import scala.concurrent.duration.*
 
 final case class RetentionConfig(defaultDays: Int, sweepInterval: FiniteDuration)
@@ -43,6 +44,8 @@ final case class ClickHouseConfig(endpoint: Endpoint, startWait: FiniteDuration)
 enum StoreConfig {
   case Postgresql(section: PostgresqlConfig)
   case ClickHouse(section: ClickHouseConfig)
+  /** No section: the state lives in the process. */
+  case Memory
 }
 /** `store`: the selected store. `postgresql` and `clickhouse`: the sections `database` and `clickhouse` as the file has
   * them, each validated when it is present whichever store is selected (a tool that reads both stores takes them from
@@ -75,9 +78,9 @@ final case class Config(
   * or `manifestUrl`, never both and never neither. Credential files are named by absolute paths. A failure names the
   * member, never a value. */
 object Config {
-  /** The values of the key `storage`; without the key a server keeps its state in PostgreSQL. */
-  val Postgresql = "postgresql"
-  val ClickHouse = "clickhouse"
+  /** The values of the key `storage` are the words of [[Store]]'s axis that name a store this service has; without the
+    * key a server keeps its state in PostgreSQL. `mongodb` is a word of the axis and no store of this service. */
+  private val Stores: Set[Store.AxisChoiceDef] = Set(Store.Memory, Store.Postgres, Store.ClickHouse)
   private val MaxConfigBytes = 1024 * 1024
   /** A pull must end before Ember's idle timeout (60 s by default) closes its connection. */
   val MaxPullWait: FiniteDuration = 50.seconds
@@ -219,10 +222,12 @@ object Config {
       .getOrElse(throw ConfigFault("configuration is not valid JSON"))
     // The selector is read first: it decides which section is required. Without the key the store is PostgreSQL and
     // the members required are those of a configuration that has never named a store.
-    val storage = json.hcursor.downField("storage").focus.fold(Postgresql)(_.asString.filter(Set(Postgresql, ClickHouse)).getOrElse(fail("storage")))
-    val (selected, other) = if (storage == ClickHouse) ("clickhouse", "database") else ("database", "clickhouse")
-    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "webRoot", selected, "auth", "authReloadMs", "limits", "live",
-      "presenceWindowMs", "retention", "administrators", "indexing", "retrieval"), Set("storage", other))
+    val storage = json.hcursor.downField("storage").focus.fold(Store.Postgres)(_.asString.flatMap(Store.choice).filter(Stores.contains).getOrElse(fail("storage")))
+    // The sections of the stores that are not selected are optional; a memory store has none of its own.
+    val selected = Map[Store.AxisChoiceDef, Set[String]](Store.Postgres -> Set("database"), Store.ClickHouse -> Set("clickhouse"), Store.Memory -> Set.empty)(storage)
+    val other = Set("database", "clickhouse") -- selected
+    val root = new Section(json.hcursor, "", Set("listenHost", "listenPort", "maxConnections", "webRoot", "auth", "authReloadMs", "limits", "live",
+      "presenceWindowMs", "retention", "administrators", "indexing", "retrieval") ++ selected, Set("storage") ++ other)
 
     val host = root.string("listenHost")
     if (com.comcast.ip4s.Host.fromString(host).isEmpty) fail("listenHost")
@@ -263,7 +268,11 @@ object Config {
         ClickHouseWait.startWait(ms.toLong).getOrElse(fail("clickhouse.startWaitMs"))))
     }
     // The root's members hold the selected store's section.
-    val store = if (storage == ClickHouse) StoreConfig.ClickHouse(clickhouse.getOrElse(fail("clickhouse"))) else StoreConfig.Postgresql(postgresql.getOrElse(fail("database")))
+    val store = storage match {
+      case Store.ClickHouse => StoreConfig.ClickHouse(clickhouse.getOrElse(fail("clickhouse")))
+      case Store.Memory => StoreConfig.Memory
+      case _ => StoreConfig.Postgresql(postgresql.getOrElse(fail("database")))
+    }
 
     // Design 4.2: Haystack's shape and key style, with Blabber's `reinstatedIds`; every member required (null where a value may be absent).
     val au = root.section("auth", Set("users", "reinstatedIds", "cookieSecure", "allowedHosts", "allowedOrigins", "insecureHttpOrigins", "accounts"), Set.empty)

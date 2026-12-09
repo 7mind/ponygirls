@@ -401,6 +401,19 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(selected.copy(store = Config.load(example).store, clickhouse = None), Config.load(example))
   }
 
+  test("storage memory selects the process's own store: no section is required, and a database or clickhouse section beside it is read and not selected") {
+    val alone = Config.load(write(storage(without(exampleJson, "database"), Json.fromString("memory"))))
+    assertEquals((alone.store, alone.postgresql, alone.clickhouse), (StoreConfig.Memory, None, None))
+    val both = Config.load(write(beside(storage(exampleJson, Json.fromString("memory")), clickhouse())))
+    assertEquals((both.store, both.postgresql, both.clickhouse.isDefined), (StoreConfig.Memory, Config.load(example).postgresql, true))
+    assertEquals(alone.copy(store = Config.load(example).store, postgresql = Config.load(example).postgresql), Config.load(example))
+  }
+
+  test("storage mongodb is a word of the store axis and no store of this server: the configuration is refused naming storage") {
+    val refused = intercept[ConfigFault](Config.load(write(storage(exampleJson, Json.fromString("mongodb")))))
+    assertEquals(refused.message, "invalid configuration: storage")
+  }
+
   test("the clickhouse section admits what the engine's endpoint admits, and a start wait of a second to an hour") {
     def admitted(members: (String, Json)*): ClickHouseConfig = clickhouseOf(Config.load(write(onClickHouse(without(exampleJson, "database"), clickhouse(members*)))))
     Vector("http://clickhouse.test", "http://127.0.0.1:8123/", "https://[::1]:8443", "http://127.0.0.1:65535").foreach { url =>
