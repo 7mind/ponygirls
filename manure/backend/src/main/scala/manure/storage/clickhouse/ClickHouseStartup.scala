@@ -5,8 +5,9 @@ import java.util.concurrent.atomic.AtomicReference
 import manure.{RootBindingStore,RootBindingUnit,RootOwnershipState}
 import manure.storage.RootLease
 import ponygirls.auth.clickhouse.ClickHouseAccounts
-import ponygirls.clickhouse.ClickHouseEngine
-import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+import ponygirls.clickhouse.{ClickHouseEngine,Row,WriteView}
+import ponygirls.retrieval.AdoptedManifest
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger,ClickHouseRetrieval}
 
 /** [[RootBindingStore]] of a serving storage on ClickHouse: the start-up port over the root's rows
   * ([[ClickHouseRootBinding]], whose sentences on the binding, the layout and the mark of a start hold here as they
@@ -73,18 +74,28 @@ final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root
   private val observed = new AtomicReference(Option.empty[Option[(String,String)]])
   def observe(): IO[RootOwnershipState] = port.observe().flatTap(state => IO(observed.set(Some(state.migration.map(found => (found.plan.sha256,found.status))))))
   def migrate(): IO[Unit] = port.migrate() *> engine.createTables(index.tables)
-  def initialize(work: RootBindingUnit => Unit): IO[Unit] = IO(opening.pending).flatMap { (decision,prepared) =>
-    // The chosen dimension is not known at migrate. Its staging table is infrastructure, not an adopted profile.
-    val tables = if prepared.profile.nonEmpty then engine.createTables(prepared.tables.filterNot(index.tables.contains)) else IO.unit
-    tables *> port.unit(work,holding = true) { (view,binding) =>
-      val receipt = view.get(Root,ReceiptKey)
-      val held = receipt.map(ManureRows.receipt).map(found => (found.plan.sha256,found.status))
-      if observed.get.exists(_ != held) then throw StoreRefusal(StoreRefusal.Reason.RootBindingChanged)
-      ClickHouseAccounts.initialize(view)
-      opening.prepare(view,decision,prepared)
-      RootAccepted(receipt,binding.accepted)
-    }.flatMap { accepted => IO {
-      fence.accept(accepted)
-      opening.accept(prepared)
-    }}
+  private def checkReceipt(view: WriteView): Option[Row] =
+    val receipt = view.get(Root,ReceiptKey)
+    val held = receipt.map(ManureRows.receipt).map(found => (found.plan.sha256,found.status))
+    if observed.get.exists(_ != held) then throw StoreRefusal(StoreRefusal.Reason.RootBindingChanged)
+    receipt
+  /** Pre-opening preparation can still write the retrieval layout, so hold the same lease and receipt check as
+    * initialize. A concurrent receipt write either precedes our check or wins the commit slot. */
+  private[clickhouse] def adopted(ledger: ClickHouseManifestLedger): IO[Option[AdoptedManifest]] = engine.writeHolding { view =>
+    val adopted = root.run {
+      checkReceipt(view)
+      opening.migrate(view,index)
+      ledger.current(view)
+    }
+    root.validate()
+    adopted
   }
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = port.unit(work,holding = true) { (view,binding) =>
+    val receipt = checkReceipt(view)
+    ClickHouseAccounts.initialize(view)
+    val prepared = opening.prepare(view)
+    (RootAccepted(receipt,binding.accepted),prepared)
+  }.flatMap { (accepted,prepared) => IO {
+    fence.accept(accepted)
+    opening.accept(prepared)
+  }}

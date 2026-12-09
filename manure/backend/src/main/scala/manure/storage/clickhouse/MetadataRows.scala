@@ -2,7 +2,7 @@ package manure.storage.clickhouse
 
 import io.circe.{Codec,Decoder,Encoder,Json}
 import io.circe.syntax.*
-import java.util.HexFormat
+import java.util.{Base64,HexFormat}
 import manure.*
 import ponygirls.clickhouse.{Columns,Row}
 
@@ -131,10 +131,15 @@ private[clickhouse] object MetadataRows:
 
   private val parser = new io.circe.jawn.JawnParser(None,false)
   private val hex = HexFormat.of()
+  private val base64 = Base64.getUrlEncoder.withoutPadding()
   // The terminator sorts below every hex digit, preserving byte order even for prefix-related components.
   def prefix(value: String): String = hex.formatHex(Exact.utf8(value)) + "!"
   def ordinal(value: Long): String = hex.toHexDigits(value ^ Long.MinValue)
-  def receiptKey(id: String,path: String,offset: Long): String = prefix(id) + prefix(path) + ordinal(offset)
+  def digest(value: String): String = SecretCodec.sha256(Exact.utf8(value))
+  def credentialPrefix(user: String,token: String): String = digest(user) + digest(token) + "/"
+  def receiptArtifactPrefix(id: String): String = base64.encodeToString(Exact.utf8(id)) + "/"
+  def receiptPathPrefix(id: String,path: String): String = receiptArtifactPrefix(id) + digest(path) + "/"
+  def receiptKey(id: String,path: String,offset: Long): String = receiptPathPrefix(id,path) + ordinal(offset)
   def editKey(id: String,revision: Long): String = prefix(id) + ordinal(revision)
 
   def text(kind: String,key: String,body: String): Row = Row(kind,key,body,Columns.empty)
@@ -147,7 +152,7 @@ private[clickhouse] object MetadataRows:
     // CataloguePolicy only needs the searchable header. A receipt's activity update must not rewrite the listing.
     val summary = a.copy(createdByToken = "",lastActivityAt = a.createdAtSeconds,manifestJson = "",externalPasswordHash = None)
     encode(ManureKinds.Listed,a.id,summary).copy(columns = Columns.empty.copy(
-      s1 = a.state.wire,s2 = a.createdByUser,n1 = a.reservedBytes,
+      s1 = a.state.wire,s2 = digest(a.createdByUser),n1 = a.reservedBytes,
       a1 = Vector(a.name,a.visibility.wire,a.state.wire,a.kind.wire,a.createdByUser,a.hostname.getOrElse(""),
         a.projectPath.getOrElse(""),a.reservedBytes.toString) ++ a.tags))
   def expiry(seconds: Double): Columns = Columns.empty.copy(n1 = java.lang.Double.doubleToRawLongBits(seconds))

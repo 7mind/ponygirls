@@ -610,18 +610,24 @@ where the store cannot equal PostgreSQL.
   version snapshot. The indexing worker’s units are fenced too; a poll takes a writer slot even if no job is due.
 - **Bounds.** Production’s engine bounds one write block at 1,048,448 rows and just under 256 MiB, and bounds
   reads and commits by the unit’s deadline (60 s from its opening read). It does not preempt the synchronous
-  callback. Unbounded grant revocations and snapshot deletions take parts of at most 1,000 per kind of work;
-  the artifact is removed in the final unit. The engine can still refuse a unit that exceeds its bounds.
+  callback. Receipt keys use a digest of the path, retaining the exact path in the body and sorting offsets within
+  each path. For a 32-byte artifact ID, a receipt tombstone accounts for at most 651 bytes, so 400,000 tombstones
+  cost at most 260,400,000 bytes, below the block bound. Session-owner and grant-credential lookups also use
+  bounded digest keys and compare the stored identifiers exactly. Unbounded grant revocations and snapshot
+  deletions take parts of at most 1,000 per kind of work; the artifact is removed in the final unit. The engine
+  can still refuse a unit that exceeds its bounds.
 - **The start** (`ClickHouseStartup`, the storage's `binding`) is `RootBindingStore` over `ClickHouseRootBinding`,
   with what the other parts of the store need of a start. `migrate` lays the store out and then makes the staged
-  tables used by the lexical index. Once a start decides its embedding dimension, `initialize` also ensures the
-  corresponding vector staging table exists. These tables are infrastructure and do not register an adoption.
-  `initialize` then runs the same unit of the binding, the same code, with three things more in
+  tables used by the lexical index. The pre-opening ledger read checks the observed receipt and validates the
+  root lease because it can still write the retrieval layout. `initialize` runs the same unit of the binding,
+  with three things more in
   it when the start's work has returned, inside the same entry of the root lease: the receipt's row is read and is the
   one this port observed, or the unit fails `root-binding-changed`; the layout of the account kinds is recorded, or
   found recorded; and the index layout and any adoption of an embedding manifest are prepared. The root is validated
   after them. The binding, index and account changes, and the mark of the start are one block. The index is usable
-  only once that block succeeds. The unit holds its caller (below). When it has committed, the
+  only once that block succeeds. The first use of an accepted embedding profile (normally startup reprojection)
+  provisions its dimension’s vector staging table outside the binding unit. The engine cannot commit schema DDL
+  with the binding rows; a refused binding never provisions the table. The unit holds its caller (below). When it has committed, the
   storage has what the start accepted: the receipt's row, and the binding's row where the start's work asked for the
   binding, by `adopt` or by `stored`; a start in a mode that enforces no binding asks for none and has none compared.
   `ClickHouseRootBinding` by itself stays the port over the root's rows alone: it prepares neither the accounts nor
@@ -770,9 +776,9 @@ earlier-schema cases of `RuntimePostgresSuite`, `PostgresAdmissionSuite`, `Acqui
 needs the owned clusters of `manure/scripts/test-backend.sh` and fails without them; none skips.
 
 The ClickHouse leg (`ClickHouseLeg`, with suites in `storage/clickhouse/ClickHouseLegs.scala`) uses one database
-per case on the runner’s owned ClickHouse server. It runs the backend and startup contracts. The connected-client
-sampling case in each of `RootBindingContract` and `RootMigrationContract` is not registered: ClickHouse does not
-provide that sample to the service role. The ClickHouse-specific fence suites cover what the store does instead.
+per case on the runner’s owned ClickHouse server. `RootMigrationContract` exercises the post-receipt write fence
+rather than client sampling; ClickHouse does not provide that sample to the service role. The sampling case in
+`RootBindingContract` is not registered.
 `ClickHouseRootPortsSuite` (`src/test/scala/manure/storage/clickhouse`) holds what only this
 store has: a database that was never laid out, or not to its end, or that holds one of the engine's two tables;
 another layout; the store's number, and a store that lost it; rows the storage did not write, by their bodies and by

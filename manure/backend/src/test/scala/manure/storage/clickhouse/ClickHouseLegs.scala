@@ -12,10 +12,10 @@ private[manure] final class ClickHouseFixtureBackend(engine: ClickHouseEngine,st
     val unprofiled = ClickHouseStorage.index(config,None)
     val ledger = new ClickHouseManifestLedger(unprofiled.namespace)
     val opening = new SearchOpening(config,ledger)
-    opening.accept(ClickHouseStorage.index(config,BackendFixture.profile(config)))
+    opening.accept(SearchOpening.Prepared(None,ClickHouseStorage.index(config,BackendFixture.profile(config))))
     val projection = new SearchProjection(config)
-    val search = new ClickHouseSearch(engine,storage.units,unprofiled,ledger,opening,projection)
-    Stores.counted(Stores(new ClickHouseMetadata(storage.units,projection,search.writing),search))
+    val search = new ClickHouseSearch(engine,storage.units,unprofiled,storage.search.adopted(),opening,projection)
+    Stores.counted(Stores(new ClickHouseMetadata(storage.units,projection,search.writing,search.prepareTables),search))
   def bootstrap(config: Config): IO[Unit] = engine.createTables(ClickHouseStorage.index(config,BackendFixture.profile(config)).tables)
   def binding(config: Config): RootBindingStore = storage.binding
 

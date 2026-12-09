@@ -2,7 +2,7 @@ package manure.storage.clickhouse
 
 import cats.effect.IO
 import java.time.Instant
-import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.atomic.{AtomicBoolean,AtomicReference}
 import manure.*
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,KeyRange,WriteView}
 import ponygirls.retrieval.*
@@ -10,38 +10,53 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger,ClickHouseRetrie
 
 /** A start's intent is not the active index: publish the index only after the binding unit succeeds. */
 private[clickhouse] final class SearchOpening(config: Config,ledger: ClickHouseManifestLedger):
-  private val requested = new AtomicReference(Option.empty[IndexOpening])
+  private val requested = new AtomicReference(Option.empty[Option[IndexOpening]])
   private val opened = new AtomicReference(Option.empty[ClickHouseRetrieval])
   private def invariant(what: String): Nothing = throw new IllegalStateException("manure invariant: " + what)
-  def tell(opening: Option[IndexOpening]): Unit = requested.set(opening)
+  def tell(opening: Option[IndexOpening]): Unit = requested.set(Some(opening))
   def index: ClickHouseRetrieval = opened.get.getOrElse(invariant("the search index is used before a start opened it"))
-  def pending: (Option[IndexOpening],ClickHouseRetrieval) =
-    val decision = requested.get
-    val profile = decision.map(_.profile)
-    val index = opened.get match
+  def prepare(view: WriteView): SearchOpening.Prepared =
+    val request = requested.get
+    val current = opened.get
+    val profile = request match
+      case Some(decision) => decision.map(_.profile)
+      case None => current.flatMap(_.profile)
+    val index = current match
       case Some(existing) if existing.profile == profile => existing
       case Some(_) => invariant("the search index is already open under another profile")
       case None => ClickHouseStorage.index(config,profile)
-    (decision,index)
-  def prepare(view: WriteView,decision: Option[IndexOpening],index: ClickHouseRetrieval): Unit =
-    decision.foreach(_.record(ledger.on(view)))
+    request.flatten.foreach(_.record(ledger.on(view)))
     migrate(view,index)
-  def accept(index: ClickHouseRetrieval): Unit = opened.set(Some(index))
+    SearchOpening.Prepared(request,index)
+  def accept(prepared: SearchOpening.Prepared): Unit =
+    opened.set(Some(prepared.index))
+    requested.compareAndSet(prepared.request,None)
+    ()
   def migrate(view: WriteView,index: ClickHouseRetrieval): Unit =
     if index.migrate(view,None).nonEmpty then throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
 
+private[clickhouse] object SearchOpening:
+  final case class Prepared(request: Option[Option[IndexOpening]],index: ClickHouseRetrieval)
+
 private[clickhouse] final class ClickHouseSearch(engine: ClickHouseEngine,units: ClickHouseUnits,
-  unprofiled: ClickHouseRetrieval,ledger: ClickHouseManifestLedger,opened: SearchOpening,projection: SearchProjection) extends SearchStore:
+  unprofiled: ClickHouseRetrieval,ledgerRead: IO[Option[AdoptedManifest]],opened: SearchOpening,projection: SearchProjection) extends SearchStore:
+  private val staged = new AtomicBoolean(false)
+  /** Vector storage is dimension-specific DDL. It cannot participate in a root-binding commit. Provision it before
+    * the first use of the already accepted profile, never on a start whose binding work is refused. */
+  private[clickhouse] def prepareTables: IO[Unit] = IO.defer {
+    if staged.get then IO.unit
+    else
+      val index = opened.index
+      if index.profile.isEmpty then IO.unit
+      else engine.createTables(index.tables.filterNot(unprofiled.tables.contains)) *> IO(staged.set(true))
+  }
   def writing(unit: WritingUnit): SearchTxn = new SearchWriting(unit,opened.index)
-  def transaction[A](body: SearchTxn => A): IO[A] = units.transaction(unit => body(writing(unit))).adaptError(stale)
-  def read[A](body: SearchReads => A): IO[A] = units.read { unit =>
+  def transaction[A](body: SearchTxn => A): IO[A] = (prepareTables *> units.transaction(unit => body(writing(unit)))).adaptError(stale)
+  def read[A](body: SearchReads => A): IO[A] = prepareTables *> units.read { unit =>
     body(new SearchReading(unit.rows,unit.accounts,opened.index.reads(unit.rows.view)))
   }
   def opening(opening: Option[IndexOpening]): IO[Unit] = IO(opened.tell(opening))
-  def adopted(): IO[Option[AdoptedManifest]] = engine.write { view =>
-    opened.migrate(view,unprofiled)
-    ledger.current(view)
-  }
+  def adopted(): IO[Option[AdoptedManifest]] = ledgerRead
   private val stale: PartialFunction[Throwable,Throwable] = {
     case ClickHouseFailure(ClickHouseFailure.Kind.LeaseEnded,_) => RetrievalError("stale-claim","retrieval claim no longer current")
   }
@@ -68,7 +83,7 @@ private[clickhouse] final class ClickHouseSearch(engine: ClickHouseEngine,units:
       case None => IO.unit
       case id => next(id)
     }
-    next(None)
+    prepareTables *> next(None)
 
 private class SearchReading(rows: UnitRows,held: => AuthReads,reading: => RetrievalReads) extends SearchReads:
   import ManureKinds.SearchVersion

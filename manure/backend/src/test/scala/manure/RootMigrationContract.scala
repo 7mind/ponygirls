@@ -401,6 +401,33 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
     }
   }
 
+  else test("the pending receipt fences an earlier start's metadata and search writes without sampling connected clients") {
+    run { (deployment,config,token) =>
+      val authority = provider(originalVolume,originalPod)
+      val search = new java.util.concurrent.atomic.AtomicReference(Option.empty[SearchStore])
+      def fenced(work: IO[Unit]): IO[Unit] = work.attempt.map { result =>
+        assertEquals(result.left.toOption.map(_.getMessage),Some("root-binding-changed"))
+      }
+      for
+        id <- initialize(deployment,config,token)
+        plan <- prepare(deployment,config,authority,"owned write-fence fixture")
+        _ <- deployment.store.startOver(config,stores => { search.set(Some(stores.search)); stores },_ => IO.unit).use { running =>
+          for
+            before <- deployment.store.contents
+            _ <- deployment.store.migration(config).use(_.exclusive(_.begin(plan)))
+            _ <- fenced(running.metadata.transaction(_.putExternalPassword(id,Some(ExternalPasswordSecret("fenced")))))
+            index <- IO(search.get.getOrElse(fail("the start did not install its search port")))
+            _ <- fenced(index.transaction(_.keepSnapshot(id,"fence-probe","{}")))
+            after <- deployment.store.contents
+            state <- deployment.store.observe
+          yield
+            assertEquals(after,before)
+            assertEquals(state.migration,Some(StoredRootMigration(plan,StoredRootMigration.Pending)))
+        }
+      yield ()
+    }
+  }
+
   test("a plan is bound to the store it was made for: on a copy of that store it is stale and changes nothing") {
     (leg.deployment,leg.deployment).tupled.use { (deployment,copy) =>
       val authority=provider(originalVolume,originalPod)

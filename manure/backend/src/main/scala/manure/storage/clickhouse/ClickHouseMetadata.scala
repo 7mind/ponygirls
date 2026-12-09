@@ -4,8 +4,8 @@ import cats.effect.IO
 import manure.*
 import ponygirls.clickhouse.{KeyRange,Parameter,Row,SnapshotQuery,SnapshotTable}
 
-private[clickhouse] final class ClickHouseMetadata(units: ClickHouseUnits,project: SearchProjection,search: WritingUnit => SearchTxn) extends Metadata:
-  def transaction[A](body: MetadataTxn => A): IO[A] = units.transaction(unit => body(new MetadataWriting(unit,project,() => search(unit))))
+private[clickhouse] final class ClickHouseMetadata(units: ClickHouseUnits,project: SearchProjection,search: WritingUnit => SearchTxn,prepare: IO[Unit]) extends Metadata:
+  def transaction[A](body: MetadataTxn => A): IO[A] = prepare *> units.transaction(unit => body(new MetadataWriting(unit,project,() => search(unit))))
   def read[A](body: MetadataReads => A): IO[A] = units.read(unit => body(new MetadataReading(unit.rows,unit.accounts)))
 
 private[clickhouse] class MetadataReading(protected val rows: UnitRows,held: => AuthReads) extends MetadataReads:
@@ -14,6 +14,7 @@ private[clickhouse] class MetadataReading(protected val rows: UnitRows,held: => 
 
   def accounts: AuthReads = held
   protected val ScanPage = 256
+  private val KeyPage = 8192
   protected def range(kind: String,prefix: String,after: Option[String],limit: Int,reverse: Boolean): Vector[Row] =
     if limit <= 0 then Vector.empty else rows.range(KeyRange(kind,prefix,after,limit,reverse))
   protected def scan(kind: String,prefix: String): Iterator[Row] =
@@ -33,8 +34,8 @@ private[clickhouse] class MetadataReading(protected val rows: UnitRows,held: => 
         ("limit" -> Parameter.Whole(limit.toLong)) :: bound)(_.text("key"))
   protected def allKeys(kind: String,start: String): Iterator[String] =
     Iterator.unfold(Option(Option.empty[String])) { cursor => cursor.flatMap { after =>
-      val page = keys(kind,start,after,ScanPage)
-      Option.when(page.nonEmpty)(page -> Option.when(page.size == ScanPage)(page.lastOption))
+      val page = keys(kind,start,after,KeyPage)
+      Option.when(page.nonEmpty)(page -> Option.when(page.size == KeyPage)(page.lastOption))
     }}.flatten
   private def artifactsFor(ids: Vector[String]): Vector[Artifact] =
     val headings = rows.all(ids.map(Artifacts -> _))
@@ -56,10 +57,15 @@ private[clickhouse] class MetadataReading(protected val rows: UnitRows,held: => 
   def externalPassword(id: String): Option[ExternalPasswordSecret] = rows.get(Password,id).map(row => ExternalPasswordSecret(row.body))
   def reservation: Long = select(Listed,"","SELECT sum(n1) AS bytes FROM current_rows",Nil)(_.whole("bytes")).head
   def sessions(user: Option[String]): Long =
-    val filter = if user.isDefined then " AND s2 = {owner:String}" else ""
-    select(Listed,"",s"SELECT count() AS sessions FROM current_rows WHERE s1 != {ready:String}$filter",
-      ("ready" -> Parameter.Text(UploadState.Ready.wire)) :: user.toList.map(u => "owner" -> Parameter.Text(u)))(_.whole("sessions")).head
-  def receipts(id: String,path: String): Vector[Receipt] = scan(Receipts,prefix(id) + prefix(path)).map(decode[Receipt]).toVector
+    val ready = "ready" -> Parameter.Text(UploadState.Ready.wire)
+    user match
+      case None => select(Listed,"","SELECT count() AS sessions FROM current_rows WHERE s1 != {ready:String}",List(ready))(_.whole("sessions")).head
+      case Some(owner) =>
+        val query = s"SELECT a1[${CreatorCheck.Creator}] AS owner, count() AS sessions FROM current_rows WHERE s1 != {ready:String} AND s2 = {digest:String} GROUP BY owner"
+        select(Listed,"",query,List(ready,"digest" -> Parameter.Text(digest(owner))))(r => (r.text("owner"),r.whole("sessions")))
+          .collectFirst { case (`owner`,count) => count }.getOrElse(0L)
+  def receipts(id: String,path: String): Vector[Receipt] =
+    scan(Receipts,receiptPathPrefix(id,path)).map(decode[Receipt]).filter(r => r.artifactId == id && r.path == path).toVector
   def oneTime(hash: String): Option[OneTimeGrant] = rows.get(Onetime,hash).map(decode[OneTimeGrant])
   def content(hash: String): Option[ContentGrant] = rows.get(Content,hash).map(decode[ContentGrant])
   def editing(id: String): Option[Editing] = rows.get(EditState,id).map(decode[Editing])
@@ -83,7 +89,7 @@ private[clickhouse] final class MetadataWriting(unit: WritingUnit,projection: Se
   private val DeletePage = 1000
   private def exists(id: String): Boolean = rows.get(Artifacts,id).nonEmpty
   private def store(row: Row): Unit = if !rows.get(row.kind,row.key).contains(row) then rows.put(row)
-  private def clear(kind: String,start: String): Unit = allKeys(kind,start).foreach(rows.delete(kind,_))
+  private def clear(kind: String,start: String): Unit = allKeys(kind,start).toVector.foreach(rows.delete(kind,_))
   def put(a: Artifact): Unit =
     store(header(a))
     store(listed(a))
@@ -123,13 +129,15 @@ private[clickhouse] final class MetadataWriting(unit: WritingUnit,projection: Se
     val key = receiptKey(receipt.artifactId,receipt.path,receipt.offset)
     Require(exists(receipt.artifactId) && rows.get(Receipts,key).isEmpty,"chunk-conflict")
     rows.put(encode(Receipts,key,receipt))
-  def deleteReceipt(id: String,path: String,offset: Long): Unit = rows.delete(Receipts,receiptKey(id,path,offset))
-  def clearReceipts(id: String): Unit = clear(Receipts,prefix(id))
+  def deleteReceipt(id: String,path: String,offset: Long): Unit =
+    val key = receiptKey(id,path,offset)
+    if rows.get(Receipts,key).map(decode[Receipt]).exists(r => r.artifactId == id && r.path == path) then rows.delete(Receipts,key)
+  def clearReceipts(id: String): Unit = clear(Receipts,receiptArtifactPrefix(id))
 
   private case class GrantKeys(kind: String,of: String,by: String):
     def artifact(id: String,hash: String): String = prefix(id) + hash
     def credential(user: Option[String],token: Option[String],hash: String): Option[String] =
-      for u <- user; t <- token yield prefix(u) + prefix(t) + hash
+      for u <- user; t <- token yield credentialPrefix(u,t) + hash
     def put(row: Row,id: String,user: Option[String],token: Option[String]): Unit =
       rows.put(row)
       rows.put(text(of,artifact(id,row.key),row.key))
@@ -138,6 +146,9 @@ private[clickhouse] final class MetadataWriting(unit: WritingUnit,projection: Se
       rows.delete(kind,hash)
       rows.delete(of,artifact(id,hash))
       credential(user,token,hash).foreach(rows.delete(by,_))
+    def belongs(hash: String,user: String,token: String): Boolean =
+      if kind == Onetime then oneTime(hash).exists(g => g.userId.contains(user) && g.tokenId.contains(token))
+      else content(hash).exists(g => g.userId.contains(user) && g.tokenId.contains(token))
     def remove(hash: String): Unit =
       if kind == Onetime then oneTime(hash).foreach(g => remove(hash,g.artifactId,g.userId,g.tokenId))
       else content(hash).foreach(g => remove(hash,g.artifactId,g.userId,g.tokenId))
@@ -165,7 +176,13 @@ private[clickhouse] final class MetadataWriting(unit: WritingUnit,projection: Se
     candidates.take(DeletePage).foreach((hash,grants) => grants.remove(hash))
     candidates.size > DeletePage
   def revokeArtifact(id: String): Boolean = revoke(g => range(g.of,prefix(id),None,DeletePage + 1,false).map(_.body))
-  def revokeCredential(user: String,token: String): Boolean = revoke(g => range(g.by,prefix(user) + prefix(token),None,DeletePage + 1,false).map(_.body))
+  def revokeCredential(user: String,token: String): Boolean = revoke { g =>
+    scan(g.by,credentialPrefix(user,token)).grouped(ScanPage).flatMap { page =>
+      val hashes = page.map(_.body).toVector
+      rows.all(hashes.map(g.kind -> _))
+      hashes.filter(g.belongs(_,user,token))
+    }.take(DeletePage + 1).toVector
+  }
   def sweepGrants(now: Double): Boolean = revoke { grants =>
     select(grants.kind,"","SELECT key FROM current_rows WHERE reinterpretAsFloat64(n1) <= reinterpretAsFloat64({now:Int64}) ORDER BY key LIMIT {limit:UInt64}",
       List("now" -> Parameter.Whole(java.lang.Double.doubleToRawLongBits(now)),"limit" -> Parameter.Whole(DeletePage.toLong + 1L)))(_.text("key"))

@@ -29,10 +29,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine,root: RootLease,config: C
   private val opening = new SearchOpening(config,ledger)
   private val projection = new SearchProjection(config)
   private[clickhouse] val units: ClickHouseUnits = new ClickHouseUnits(engine,root,fence,clock)
-  private val searchStore = new ClickHouseSearch(engine,units,index,ledger,opening,projection)
-  val metadata: Metadata = new ClickHouseMetadata(units,projection,searchStore.writing)
+  private val startup = new ClickHouseStartup(engine,root,index,opening,fence)
+  private val searchStore = new ClickHouseSearch(engine,units,index,startup.adopted(ledger),opening,projection)
+  val metadata: Metadata = new ClickHouseMetadata(units,projection,searchStore.writing,searchStore.prepareTables)
   val search: SearchStore = searchStore
-  val binding: RootBindingStore = new ClickHouseStartup(engine,root,index,opening,fence)
+  val binding: RootBindingStore = startup
   /** Ends once a unit of work that may write was refused by the fence (`root-binding-changed`), and not before: the
     * store belongs to another binding than this process started on, and the process is to end, as on the engine's
     * fault (`ClickHouseEngine.faulted`). Nothing here ends it: a service races this with its serving. */

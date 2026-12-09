@@ -61,6 +61,72 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
       .map(_._2.map(row => row.text("kind") + "/" + row.text("key")))
   private def write(s: Serving,key: String): IO[Unit] = s.storage.units.transaction(_.rows.put(Row(Password,key,"written",Columns.empty)))
 
+  private def reported: IndexOpening =
+    import ponygirls.retrieval.*
+    val manifest = EmbeddingManifest(EmbeddingSpace("fixture","v1",3,false,"","","cosine"),None)
+    IndexOpening(None,Adoption.Adopted(manifest,None),ManifestSource.Reported,java.time.Instant.now())
+
+  test("pre-opening ledger preparation does not commit after the observed receipt changes") {
+    serving.use { s =>
+      val bare = new ClickHouseRootBinding(s.engine,s.files.lease)
+      for
+        _ <- s.storage.binding.migrate() *> bare.initialize(_.adopt(s.own)) *> s.storage.binding.observe()
+        _ <- begin(s)
+        before <- IO.blocking(blocks(s))
+        refused <- failed(s.storage.search.adopted())
+        after <- IO.blocking(blocks(s))
+      yield assertEquals((refused,after),(changed,before))
+    }.unsafeRunSync()
+  }
+
+  test("pre-opening ledger preparation does not commit on a replaced root") {
+    serving.use { s =>
+      val path = s.config.dataDir
+      val aside = path.resolveSibling("payloads-moved")
+      for
+        _ <- s.storage.binding.observe() *> s.storage.binding.migrate()
+        before <- IO.blocking(blocks(s))
+        _ <- IO.blocking { Files.move(path,aside); Files.createDirectory(path) }
+        refused <- failed(s.storage.search.adopted()).guarantee(IO.blocking { Files.delete(path); Files.move(aside,path); () })
+        after <- IO.blocking(blocks(s))
+      yield
+        assert(refused.isInstanceOf[RootReplaced])
+        assertEquals(after,before)
+    }.unsafeRunSync()
+  }
+
+  test("refusing the binding of a reported profile leaves its new dimension unprepared") {
+    serving.use { s =>
+      val opening = reported
+      for
+        _ <- s.storage.binding.migrate() *> s.storage.search.opening(Some(opening))
+        before <- IO.blocking((tables(s),blocks(s)))
+        refused <- failed(s.storage.binding.initialize { unit => unit.adopt(s.own); throw DomainError("fixture-refusal") })
+        after <- IO.blocking((tables(s),blocks(s)))
+        _ <- s.storage.binding.initialize(_.adopt(s.own))
+        bound <- IO.blocking(tables(s))
+        _ <- s.storage.search.read(_.snapshot("fixture","absent"))
+        inUse <- IO.blocking(tables(s))
+      yield
+        assertEquals(refused,DomainError("fixture-refusal"))
+        assertEquals(after,before)
+        assertEquals(bound,before._1)
+        assertEquals(inUse.diff(bound),Vector("retrieval_vectors_3"))
+    }.unsafeRunSync()
+  }
+
+  test("repeating initialize without another decision reuses the accepted profile without adopting again") {
+    serving.use { s =>
+      val opening = reported
+      for
+        _ <- s.storage.binding.migrate() *> s.storage.search.opening(Some(opening))
+        _ <- s.storage.binding.initialize(_.adopt(s.own))
+        _ <- s.storage.binding.initialize(_ => ())
+        history <- s.store.manifests
+      yield assertEquals(history,List(opening.adopted))
+    }.unsafeRunSync()
+  }
+
   test("migrate lays the store out and then makes the index's staged tables, and the unit of the binding writes the layouts of the account kinds and of the index with the binding and the mark in one block; made again, migrate writes nothing and the unit the mark alone") {
     serving.use { s =>
       for
