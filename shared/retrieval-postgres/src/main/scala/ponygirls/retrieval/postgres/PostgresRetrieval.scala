@@ -96,6 +96,35 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   profile.foreach(_.validate())
   private val ns=key(namespace)
   private def transaction(c: Connection): Unit = RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
+  private val rule=ponygirls.retrieval.lexical.LexicalRule.id
+  private val hasData="EXISTS(SELECT 1 FROM pony_retrieval_sources WHERE namespace=n.ns) OR EXISTS(SELECT 1 FROM pony_retrieval_profiles WHERE namespace=n.ns)"
+  /** Same snapshot as the read, including the absent-source case. A writer keeps a compatible marker locked
+    * through its last statement; a read needs no row lock (and may be in a read-only transaction). */
+  private def guard(lock: Boolean): RetrievalPlan = {
+    val hold=if(lock) " FOR SHARE" else ""
+    RetrievalPlan(s"""SELECT CASE WHEN r.namespace IS NULL THEN NOT ($hasData)
+      ELSE r.name=? AND r.revision=? AND r.spec_sha256=? END AS rule_ok FROM (VALUES (?::text)) n(ns)
+      LEFT JOIN LATERAL(SELECT * FROM pony_retrieval_lex_rules WHERE namespace=n.ns$hold) r ON true""",List(rule.name,rule.revision,rule.specSha256,ns))
+  }
+  private def requireRule(ok: Boolean): Unit = RetrievalChecks(ok,"config",s"lexical rule missing or incompatible in namespace $namespace; rebuild the retrieval index")
+  private def checkRule(c: Connection,lock: Boolean): Unit = {
+    val g=guard(lock); requireRule(one(c,g.sql,g.args*)(_.getBoolean(1)).contains(true))
+  }
+  private def bindRule(c: Connection): Unit = {
+    exec(c,s"""INSERT INTO pony_retrieval_lex_rules(namespace,name,revision,spec_sha256)
+      SELECT n.ns,?,?,? FROM (VALUES (?::text)) n(ns) WHERE NOT EXISTS(SELECT 1 FROM pony_retrieval_lex_rules WHERE namespace=n.ns)
+      AND NOT ($hasData) ON CONFLICT(namespace) DO NOTHING""",rule.name,rule.revision,rule.specSha256,ns)
+    checkRule(c,true)
+  }
+  /** Append control fields after the operation's columns, so its JDBC reader is unchanged. Check the marker even
+    * when the operation finds no row. Writers use this for their first locking read, before changing any data. */
+  private def checkedOne[A](c: Connection,lock: Boolean,sql: String,args: Value*)(read: ResultSet => A): Option[A] = {
+    val g=guard(lock)
+    one(c,s"""WITH gate AS MATERIALIZED(${g.sql}) SELECT held.*,gate.rule_ok FROM gate LEFT JOIN LATERAL
+      (SELECT q.*,true AS rule_found FROM ($sql) q WHERE gate.rule_ok OFFSET 0) held ON true""",(g.args++args)*) { r =>
+      requireRule(r.getBoolean("rule_ok")); Option.when(r.getBoolean("rule_found"))(read(r))
+    }.flatten
+  }
   private def allowed(owners: String): String = indexing.fold("true") { (service,policy) => IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,owners) }
   private def preferenceEpoch(owners: String): String = indexing.fold("0::bigint") { (service,_) => IndexingPreferenceSql.epochSql(service,owners) }
   private def encodedOwners(owners: Set[String]): String = owners.iterator.map(IndexingPreferenceSql.ownerKey).toSet.toList.sorted.mkString(",")
@@ -112,6 +141,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     transaction(c)
     if(controlsIndexing) IndexingPreferenceSql.initialize(c)
     Schema.migrate(c)
+    if(profile.nonEmpty) bindRule(c) else checkRule(c,false)
     profile.foreach { p =>
       exec(c,"INSERT INTO pony_retrieval_profiles(namespace,id,space,descriptor,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",ns,p.id,p.space.id,p.space.json.noSpaces,bytes(p.policy))
       RetrievalChecks(one(c,"SELECT space=? AND descriptor=? AND policy=? FROM pony_retrieval_profiles WHERE namespace=? AND id=?",p.space.id,p.space.json.noSpaces,bytes(p.policy),ns,p.id)(_.getBoolean(1)).contains(true),"config","immutable retrieval profile mismatch")
@@ -153,6 +183,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
     source.expiresAt.foreach(EpochSeconds.check)
     val id=sourceKey(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
+    bindRule(c)
     // Creates or locks the row in one statement: a row deleted (purged) between finding and locking it is inserted afresh.
     // Assigning the key column takes the FOR UPDATE lock strength of a locking read.
     val old=one(c,"""INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,head_generation) VALUES(?,?,?,?,?,?)
@@ -191,7 +222,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val id=sourceKey(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
     val owners=if(controlsIndexing) encodedOwners(source.owners) else ""
     val allowance=indexing.fold("true")(_ => if(owners.isEmpty) "false" else allowed("owner_keys"))
-    one(c,s"""SELECT version,input_digest,target_profile,epoch,head_generation,array_to_string(owner_keys,','),head_parked,eligible,archived,
+    checkedOne(c,false,s"""SELECT version,input_digest,target_profile,epoch,head_generation,array_to_string(owner_keys,','),head_parked,eligible,archived,
       expires_at IS NOT DISTINCT FROM NULLIF(?,'')::numeric,$allowance FROM pony_retrieval_sources WHERE namespace=? AND id=?""",source.expiresAt.fold("")(_.value.bigDecimal.toPlainString),ns,id) { r =>
       (r.getString(1),r.getString(2),r.getString(3),r.getLong(4),r.getString(5),r.getString(6),r.getBoolean(7),r.getBoolean(8),r.getBoolean(9),r.getBoolean(10),r.getBoolean(11))
     }.exists { (heldVersion,heldDigest,heldTarget,epoch,generation,heldOwners,parked,eligible,archived,sameExpiry,allows) =>
@@ -203,7 +234,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       !changed && eligible==source.eligible && archived==source.archived && sameExpiry && heldOwners==owners &&
         attributes==source.attributes.map(a => a.key.value -> bytes(a.value.value).toVector).toSet && audience==source.audience.map(key) && !(parked && allows)
     }
-  } catch { case _: RetrievalError => false }
+  } catch { case e: RetrievalError if e.code!="config" => false }
   def outstanding(c: Connection,sources: Seq[SourceProjection]): Outstanding = {
     transaction(c)
     RetrievalChecks(sources.map(_.id).distinct.size==sources.size,"invalid","a source is asked for once")
@@ -221,7 +252,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     transaction(c)
     if(controlsIndexing) {
       val encoded=sourceKey(id)
-      val publication=one(c,"""SELECT g.id,g.version FROM pony_retrieval_sources s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published
+      val publication=checkedOne(c,true,"""SELECT g.id,g.version FROM pony_retrieval_sources s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published
         WHERE s.namespace=? AND s.id=? AND cardinality(g.owner_keys)=0 FOR UPDATE OF s""",ns,encoded)(r => (r.getString(1),unkey(r.getString(2))))
       publication.foreach { (generation,version) =>
         val owners=encodedOwners(ownersForVersion(version))
@@ -236,7 +267,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   def remove(c: Connection,id: String): Unit = {
     transaction(c)
-    one(c,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
+    checkedOne(c,true,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
       exec(c,"UPDATE pony_retrieval_jobs SET state='Superseded',fence=fence+1 WHERE namespace=? AND source_id=?",ns,encoded)
       exec(c,"UPDATE pony_retrieval_sources SET eligible=false,epoch=epoch+1,published=NULL,head_generation='',head_parked=false WHERE namespace=? AND id=?",ns,encoded)
       exec(c,"DELETE FROM pony_retrieval_audience WHERE namespace=? AND source_id=?",ns,encoded)
@@ -252,7 +283,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     * Afterwards a projection of the same id is a new source: nothing binds its version to earlier content. */
   def purge(c: Connection,id: String): Unit = {
     transaction(c)
-    one(c,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
+    checkedOne(c,true,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
       exec(c,"DELETE FROM pony_retrieval_accepted a USING pony_retrieval_jobs j WHERE a.namespace=? AND j.namespace=a.namespace AND j.id=a.job_id AND j.source_id=?",ns,encoded)
       exec(c,"DELETE FROM pony_retrieval_jobs WHERE namespace=? AND source_id=?",ns,encoded)
       exec(c,"DELETE FROM pony_retrieval_chunks WHERE namespace=? AND (source_id=? OR generation IN (SELECT id FROM pony_retrieval_generations WHERE namespace=? AND source_id=?))",ns,encoded,ns,encoded)
@@ -267,11 +298,12 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     * Due: Queued past its back-off, or Running past its lease (an expired lease is its own back-off). */
   def claim(c: Connection,leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
     transaction(c); RetrievalChecks(leaseSeconds>0 && leaseSeconds<=RetrievalUnit.MaxLeaseSeconds,"invalid","invalid retrieval lease")
+    if(profile.isEmpty) checkRule(c,false)
     profile.flatMap { p =>
       val policyExpired=if(controlsIndexing) s" OR j.preference_epoch IS DISTINCT FROM ${preferenceEpoch("s.owner_keys")}" else ""
       val due=s"((j.state='Queued' AND (j.not_before IS NULL OR j.not_before<=?)) OR (j.state='Running' AND (j.lease_until<clock_timestamp()$policyExpired)))"
       // Lock source before preference and job rows, matching put/remove/publication lock order.
-      val source=one(c,s"""SELECT s.id,s.version,array_to_string(s.owner_keys,','),s.head_parked FROM pony_retrieval_sources s
+      val source=checkedOne(c,true,s"""SELECT s.id,s.version,array_to_string(s.owner_keys,','),s.head_parked FROM pony_retrieval_sources s
         WHERE s.namespace=? AND s.target_profile=? AND s.eligible AND (s.expires_at IS NULL OR s.expires_at>?) AND ${allowed("s.owner_keys")} AND EXISTS(
         SELECT 1 FROM pony_retrieval_jobs j WHERE j.namespace=s.namespace AND j.source_id=s.id AND j.epoch=s.epoch AND j.profile=s.target_profile AND $due) ORDER BY s.id FOR UPDATE OF s SKIP LOCKED LIMIT 1""",ns,p.id,EpochSeconds.fromInstant(now).value,now)(r => (r.getString(1),r.getString(2),r.getString(3),r.getBoolean(4)))
       source.flatMap { (id,version,owners,parked) => lockedPreferenceEpoch(c,id,owners).flatMap { policy =>
@@ -287,7 +319,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   private def current(c: Connection,claim: WorkClaim): Boolean = {
     transaction(c)
     val id=sourceKey(claim.sourceId)
-    val owners=one(c,"""SELECT array_to_string(owner_keys,',') FROM pony_retrieval_sources WHERE namespace=? AND id=? AND epoch=? AND target_profile=? AND eligible
+    val owners=checkedOne(c,true,"""SELECT array_to_string(owner_keys,',') FROM pony_retrieval_sources WHERE namespace=? AND id=? AND epoch=? AND target_profile=? AND eligible
       AND version=? AND input_digest=? AND (expires_at IS NULL OR expires_at>?) FOR UPDATE""",ns,id,claim.epoch,claim.profile,key(claim.version),inputDigest(claim.chunks),EpochSeconds.fromInstant(Instant.now()).value)(_.getString(1))
     owners.exists(keys => lockedPreferenceEpoch(c,id,keys).contains(claim.preferenceEpoch)) &&
       one(c,"""SELECT 1 FROM pony_retrieval_jobs WHERE namespace=? AND id=? AND source_id=? AND epoch=? AND profile=? AND fence=? AND run_id=?
@@ -320,7 +352,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     transaction(c)
     val id=sourceKey(claim.sourceId)
     val lock=if(controlsIndexing) " FOR UPDATE OF s" else ""
-    val completed=one(c,s"""SELECT s.published,array_to_string(s.owner_keys,',') FROM pony_retrieval_sources s JOIN pony_retrieval_jobs j ON j.namespace=s.namespace AND j.source_id=s.id
+    val completed=checkedOne(c,true,s"""SELECT s.published,array_to_string(s.owner_keys,',') FROM pony_retrieval_sources s JOIN pony_retrieval_jobs j ON j.namespace=s.namespace AND j.source_id=s.id
       WHERE s.namespace=? AND s.id=? AND s.epoch=? AND s.version=? AND s.input_digest=? AND s.target_profile=? AND s.eligible
       AND j.id=? AND j.fence=? AND j.run_id=? AND j.state='Complete' AND (NOT ? OR j.preference_epoch=?)$lock""",ns,id,claim.epoch,key(claim.version),inputDigest(claim.chunks),claim.profile,claim.jobId,claim.fence,claim.run,controlsIndexing,claim.preferenceEpoch)(r => (r.getString(1),r.getString(2)))
       .collect { case (generation,owners) if lockedPreferenceEpoch(c,id,owners).contains(claim.preferenceEpoch) => generation }
@@ -461,14 +493,16 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         (if(controlsIndexing) s" UNION ALL SELECT $payload FROM pony_retrieval_parked_chunks WHERE $where AND page.parked" else "")
     }
     val fetchArgs=if(!semantic && controlsIndexing) List(ns,ns) else List(ns)
-    val page=sql+s",result_entities AS MATERIALIZED(SELECT * FROM sessions),pending AS(${pending.sql}) SELECT counted.total,pending.n AS pending,page.*,ch.* FROM pending,(SELECT count(*) AS total FROM result_entities) counted LEFT JOIN LATERAL(SELECT * FROM result_entities ORDER BY score DESC,source_id LIMIT ? OFFSET ?) page ON true LEFT JOIN LATERAL($fetch) ch ON true ORDER BY page.score DESC,page.source_id"
-    RetrievalPlan(page,args++pending.args++List[Value](query.limit,query.offset)++fetchArgs)
+    val g=guard(false)
+    val page=sql+s",result_entities AS MATERIALIZED(SELECT * FROM sessions),pending AS(${pending.sql}),gate AS(${g.sql}) SELECT gate.rule_ok,counted.total,pending.n AS pending,page.*,ch.* FROM gate,pending,(SELECT count(*) AS total FROM result_entities) counted LEFT JOIN LATERAL(SELECT * FROM result_entities ORDER BY score DESC,source_id LIMIT ? OFFSET ?) page ON true LEFT JOIN LATERAL($fetch) ch ON true ORDER BY page.score DESC,page.source_id"
+    RetrievalPlan(page,args++pending.args++g.args++List[Value](query.limit,query.offset)++fetchArgs)
   }
   /** A query's id prefixes (`RetrievalQuery.under`) are ignored: its statement is that of the query without them. */
   def search(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = {
     val compiled=plan(c,query,vector)
     val semantic=query.mode!=RetrievalMode.Lexical
     val result=rows(c,compiled.sql,compiled.args*) { r =>
+      requireRule(r.getBoolean("rule_ok"))
       val hit=Option(r.getString("source_id")).map { id => RetrievalHit(unkey(id),unkey(r.getString("version")),r.getString("generation"),Option(r.getString("profile")),Option(r.getString("space")),readChunk(r),r.getDouble("score")) }
       (r.getLong("total"),r.getLong("pending"),hit)
     }
@@ -481,7 +515,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   private def visibleSource(c: Connection,query: RetrievalQuery,id: String,hit: Option[RetrievalHit]): Boolean = {
     transaction(c); Principals.check(query.principals); val (scope,args)=authorization(query)
     def scoped(extra: String,extraArgs: List[Value]): Boolean =
-      one(c,s"SELECT 1 FROM pony_retrieval_sources s WHERE $scope AND s.id=?$extra",(args++List[Value](sourceKey(id))++extraArgs)*)(_ => true).contains(true)
+      checkedOne(c,false,s"SELECT 1 FROM pony_retrieval_sources s WHERE $scope AND s.id=?$extra",(args++List[Value](sourceKey(id))++extraArgs)*)(_ => true).contains(true)
     if(!controlsIndexing) scoped("",Nil)
     else if(query.mode==RetrievalMode.Lexical) {
       val head=s" AND ${allowed("s.owner_keys")}"
@@ -526,7 +560,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         allowing AS MATERIALIZED (SELECT k.keys FROM (SELECT owner_keys AS keys FROM held UNION SELECT publication_keys FROM held WHERE published) k WHERE ${allowed("k.keys")})
         $counted FROM (SELECT (h.published AND p.keys IS NOT NULL) AS embedded,h.returned
           FROM held h JOIN allowing a ON a.keys=h.owner_keys LEFT JOIN allowing p ON p.keys=h.publication_keys) x"""
-    val (sources,embedded,failed)=one(c,statement,p.id,p.id,ns,EpochSeconds.fromInstant(now).value)(r => (r.getLong(1),r.getLong(2),r.getLong(3))).get
+    val (sources,embedded,failed)=checkedOne(c,false,statement,p.id,p.id,ns,EpochSeconds.fromInstant(now).value)(r => (r.getLong(1),r.getLong(2),r.getLong(3))).get
     IndexState(sources,embedded,sources-embedded-failed,failed)
   }
   /** The index's probe for a writer loop of the models' readings: each `state` is [[indexState]] at the instant `clock`

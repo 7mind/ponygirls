@@ -58,7 +58,8 @@ private[postgres] final class LexicalProgram(plan: LexPlan) {
   /** Necessary, not sufficient. For a conjunction require all mandatory keys; for disjoint branches require at
     * least one branch's anchor. A branch without a mandatory term disables narrowing, never negate a hash hit. */
   val narrow: RetrievalPlan = {
-    val required=clauses.map(_.positive.flatMap(_.spellings.map(_.terms.toSet).reduce(_ intersect _)).distinct)
+    def mandatory(item: Item): Set[Term] = item.spellings.map(_.terms.toSet).reduce(_ intersect _)
+    val required=clauses.map(_.positive.flatMap(mandatory).distinct)
     if(plan.predicate==Predicate.NoChunks) RetrievalPlan("false",Nil)
     else if(required.isEmpty || required.exists(_.isEmpty)) RetrievalPlan("true",Nil)
     else {
