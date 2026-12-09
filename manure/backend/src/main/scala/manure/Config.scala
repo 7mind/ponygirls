@@ -160,6 +160,9 @@ final case class Config(
       Require(Vector(settings.caFile,settings.tokenFile,settings.podUidFile).forall(path => !writable.exists(path.startsWith)),"config")
     }
     database.validate(); store.validate(); embedding.foreach(_.validate())
+    store match
+      case _: StoreConfig.ClickHouse => limits.within(UnitBound.Engine)
+      case _ => ()
     migrationReceiptDir.foreach(p => Require(p.isAbsolute && dataDir == p.resolve("data"), "bad-envelope"))
   def contentMount(id: String): String = if contentMode == "path" then "/view/" + id else ""
   def contentUrl(id: String,origin: ApiOrigin): String =

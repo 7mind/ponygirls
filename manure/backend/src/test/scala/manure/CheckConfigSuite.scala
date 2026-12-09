@@ -185,6 +185,10 @@ final class CheckConfigSuite extends FunSuite:
 
       val clickhouseEndpoint=Endpoint(URI.create("http://127.0.0.1:1/"),"manure","writer",None)
       assertEquals(load(clickhouseConfig(clickhouse)).store,StoreConfig.ClickHouse(clickhouseEndpoint,120.seconds))
+      val aboveEngine = Math.toIntExact(UnitBound.Engine.grantsPerArtifact.toLong + 1L)
+      def larger(json: Json): Json = json.mapObject(_.add("max_grants_per_artifact",Json.fromInt(aboveEngine)))
+      assertEquals(load(larger(select("postgresql").mapObject(_.add("database",pg)))).limits.maxGrantsPerArtifact,aboveEngine)
+      assertEquals(intercept[DomainError](load(larger(clickhouseConfig(clickhouse)))).code,"config")
       val explicitClickhouse=clickhouse.mapObject(_.add("passwordFile",Json.fromString("/run/secrets/db")).add("startWaitMs",Json.fromInt(1000)))
       assertEquals(load(clickhouseConfig(explicitClickhouse)).store,
         StoreConfig.ClickHouse(clickhouseEndpoint.copy(passwordFile=Some(Path.of("/run/secrets/db"))),1.second))
