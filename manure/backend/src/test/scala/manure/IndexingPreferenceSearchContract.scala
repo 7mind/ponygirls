@@ -30,13 +30,16 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
       raw <- req.as[String]
       json <- IO.fromEither(io.circe.parser.parse(raw))
       texts <- IO.fromEither(json.hcursor.get[List[String]]("input"))
-      _ <- submitted.update(_ ++ texts.collect { case text if text.startsWith("doc:") => text.stripPrefix("doc:") })
+      _ <- submitted.update(_ ++ texts)
       body = Json.obj("data" -> Json.fromValues(texts.indices.map { i =>
         Json.obj("index" -> Json.fromInt(i),"embedding" -> Json.arr(Json.fromInt(1),Json.fromInt(0),Json.fromInt(0)))
       }))
     yield Response[IO](Status.Ok).withEntity(body.noSpaces) }
     server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpApp(app).build
   yield (s"http://127.0.0.1:${server.address.getPort}/embeddings",submitted)
+
+  private def documents(submitted: Ref[IO,Vector[String]]): IO[Vector[String]] =
+    submitted.get.map(_.collect { case text if text.startsWith("doc:") => text.stripPrefix("doc:") })
 
   /** The deployment's configuration with the scripted model and opt-in and opt-out allowed, its start, the two
     * managers and what the provider was sent. */
@@ -90,7 +93,7 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
         _ <- work(s,true) *> work(s,true)
         _ <- expectAll(s,config,reader,Set(old.id,other.id))
         oldSemantic <- search(s,config,reader,wire.SearchMode.Semantic,Some(producer.userId)).map(_.hits.head)
-        initialDocs <- submitted.get
+        initialDocs <- documents(submitted)
         before <- catalogue(s,config,reader)
         _ <- choose(s,config,producer,IndexingChoice.Disable)
         after <- catalogue(s,config,reader)
@@ -109,7 +112,7 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
         _ <- expectAll(s,config,reader,Set(other.id)) *> expectAll(s,config,producer,Set(other.id))
         _ <- expectAll(s,config,reader,Set.empty,Some(producer.userId))
         _ <- work(s,false)
-        _ <- submitted.get.map(assertEquals(_,initialDocs))
+        _ <- documents(submitted).map(assertEquals(_,initialDocs))
       yield (old,other,patched.artifact,oldSemantic,initialDocs) }
       (old,other,latest,oldSemantic,initialDocs) = saved
       _ <- start(config).use { s => for
@@ -128,7 +131,7 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
         }
         _ <- work(s,true) *> work(s,false)
         _ <- expectAll(s,config,reader,Set(old.id,latest.id),Some(producer.userId))
-        _ <- submitted.get.map(assertEquals(_,initialDocs ++ Vector(latest.name,filePath)))
+        _ <- documents(submitted).map(assertEquals(_,initialDocs ++ Vector(latest.name,filePath)))
       yield () }
     yield ()
   }}
