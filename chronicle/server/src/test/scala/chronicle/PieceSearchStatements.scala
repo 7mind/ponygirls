@@ -26,7 +26,10 @@ package chronicle
   * before it: the two counts of an Archive operand's visible set and the two page statements whose operand is ranked
   * exactly, places 24, 25, 30 and 31 ([[archiveVisible]]). They ask for the search rows of the admitted sessions,
   * session by session, where those of every build before joined the corpus with the search rows; the four that
-  * stood there are in the unit's record with each difference.
+  * stood there are in the unit's record with each difference. And since unit MF of that campaign (the medium
+  * filter) the count of the retrieval of pieces, places 9, 11 and 27 ([[counted]]), chooses its limit by the
+  * number of the admitted sessions and says which limit it applied: the one text that stood in the three places
+  * is in the unit's record, with the difference, which is that gate alone.
   *
   * One statement here is of a space of the form `text` and no member of [[sent]]: [[archiveExactOfText]], the page
   * statement of an Archive operand ranked exactly in that form (unit NF, the coordinator's ruling 7 after the fault
@@ -85,8 +88,10 @@ private[chronicle] object PieceSearchStatements {
   /** A statement's end from the ranking on, in Semantic mode and in Hybrid. */
   private val byMeaning = s"""${fused},scored AS(SELECT *,1.0-distance AS score FROM ranked2)${sessions}${page}"""
   private val byBoth = s"""${fused},scored AS(SELECT *,(CASE WHEN lex>0 THEN 1.0/(60+lr) ELSE 0 END)+1.0/(60+vr) AS score FROM ranked2)${sessions}${page}"""
-  /** The count of an admission's pieces, up to a bound. */
-  private def counted(admission: String): String = s"""WITH ${admission} SELECT count(*) FROM (SELECT 1 FROM ${admittedPieces} LIMIT ?) visible"""
+  /** The count of an admission's pieces, up to a limit that the statement chooses by the number of the admitted
+    * sessions, with whether they were within the gate (PieceRetrieval.count, since unit MF: the text of before it
+    * was `WITH <admission> SELECT count(*) FROM (SELECT 1 FROM <the admitted pieces> LIMIT ?) visible`). */
+  private def counted(admission: String): String = s"""WITH ${admission},gate AS MATERIALIZED(SELECT (SELECT count(*) FROM admitted)<=?::bigint AS few) SELECT (SELECT count(*) FROM (SELECT 1 FROM ${admittedPieces} LIMIT (SELECT CASE WHEN g.few THEN ?::bigint ELSE ?::bigint END FROM gate g)) visible),(SELECT g.few FROM gate g)"""
   /** PostgresArchiveIndex.admitted of a clause without a field: the web's relation of the sessions a clause admits. */
   private val admittedOfClause = s"""admitted AS MATERIALIZED(SELECT c.id,c.published,c.lineage,c.lineage_version FROM (SELECT s.id,s.owner,g.id AS published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE ${indexVisible}) c WHERE (true))"""
   /** A clause's statement from the ranking on, in Semantic mode: the retrieval's relations and the web's final

@@ -487,36 +487,40 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       // The rows of an admitted session that are no pieces of it: of a staged and of a retired generation, in two
       // sessions of `main`, and of the head without a published generation.
       val others=3L*archive.extraRows
-      val cap=SemanticLeg.visibleCap(oneBatch).toLong
-      // Each request with the admitted sessions, their pieces, and their rows that are no pieces. What a read sends
-      // after its count, and so which plans the case holds, follows the size of the visible set against the exact
-      // bound of 20,000 pieces (SemanticLeg.complete):
+      // Each request with its budget, the admitted sessions, their pieces, and their rows that are no pieces. What a
+      // read sends after its count, and so which plans the case holds, follows the size of the visible set against
+      // the budget's exact bound (SemanticLeg.complete): the product's 125,000 pieces, and in one request the 20,000
+      // of before unit MF (the medium filter), under which the reader's whole set is above the bound:
       //
-      //   request                         sessions  pieces  the case holds the plan of
-      //   no restriction (reader a)             96  28,800  the count alone: it stops at its cap of 20,001, and the
-      //                                                     read sends the leg through the index again, no exact leg
-      //   a wide project (main)                 60  18,000  the count and the exact leg
-      //   a rare project                        30   9,000  the count and the exact leg
-      //   a narrow project                       3     900  the count and the exact leg
-      //   a tag of the metadata                  3     900  the count and the exact leg
-      //   a generated tag                        4   1,200  the count and the exact leg
-      //   a reader of few sessions (reader c)   10   3,000  the count and the exact leg
-      //   the default mode (narrow)              3     900  the count and the exact leg
+      //   request                                    sessions  pieces  the case holds the plan of
+      //   no restriction (reader a)                        96  28,800  the count and the exact leg
+      //   no restriction, an exact bound of 20,000         96  28,800  the count alone: it stops at its cap of 20,001,
+      //                                                                and the read sends the leg through the index
+      //                                                                again, no exact leg
+      //   a wide project (main)                            60  18,000  the count and the exact leg
+      //   a rare project                                   30   9,000  the count and the exact leg
+      //   a narrow project                                  3     900  the count and the exact leg
+      //   a tag of the metadata                             3     900  the count and the exact leg
+      //   a generated tag                                   4   1,200  the count and the exact leg
+      //   a reader of few sessions (reader c)              10   3,000  the count and the exact leg
+      //   the default mode (narrow)                         3     900  the count and the exact leg
       //
-      // In the first two the corpus admits one session more, the reader's head without a published generation, which
+      // In the first three the corpus admits one session more, the reader's head without a published generation, which
       // has rows and no piece.
-      val requests=List[(String,Request,Long,Long,Long)](
-        ("no restriction",Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
-        ("a wide project",Request("a","mode:semantic project:main needle",east,false),made.main.size+unpublished,made.main.size.toLong*each,others),
-        ("a rare project",Request("a","mode:semantic project:rare needle",east,false),made.rare.size.toLong,made.rare.size.toLong*each,0L),
-        ("a narrow project",Request("a","mode:semantic project:narrow needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
-        ("a tag of the metadata",Request("a",s"mode:semantic tag:$metaTag needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
-        ("a generated tag",Request("a",s"mode:semantic tag:$madeTag needle",east,false),madeTagged.toLong,madeTagged.toLong*each,0L),
+      val requests=List[(String,SemanticLegBudget,Request,Long,Long,Long)](
+        ("no restriction",oneBatch,Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
+        ("no restriction, an exact bound of 20,000",oneBatch.copy(exactScanChunks=20000),Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
+        ("a wide project",oneBatch,Request("a","mode:semantic project:main needle",east,false),made.main.size+unpublished,made.main.size.toLong*each,others),
+        ("a rare project",oneBatch,Request("a","mode:semantic project:rare needle",east,false),made.rare.size.toLong,made.rare.size.toLong*each,0L),
+        ("a narrow project",oneBatch,Request("a","mode:semantic project:narrow needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
+        ("a tag of the metadata",oneBatch,Request("a",s"mode:semantic tag:$metaTag needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L),
+        ("a generated tag",oneBatch,Request("a",s"mode:semantic tag:$madeTag needle",east,false),madeTagged.toLong,madeTagged.toLong*each,0L),
         // The reader's own pieces are the nearest to `east`: its first pass comes back short for a vector at the other end.
-        ("a reader of few sessions",Request("c","mode:semantic needle",west,false),made.hidden.size.toLong,made.hidden.size.toLong*each,0L),
-        ("the default mode",Request("a","project:narrow needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L))
-      door(s,oneBatch) { d =>
-        for((name,request,sessions,pieces,failing) <- requests) {
+        ("a reader of few sessions",oneBatch,Request("c","mode:semantic needle",west,false),made.hidden.size.toLong,made.hidden.size.toLong*each,0L),
+        ("the default mode",oneBatch,Request("a","project:narrow needle",east,false),made.narrow.size.toLong,made.narrow.size.toLong*each,0L))
+      for((name,budget,request,sessions,pieces,failing) <- requests) {
+        door(s,budget) { d =>
+          val cap=SemanticLeg.visibleCap(budget).toLong
           val (_,sent)=d.executed(request.send(d.index))
           val (counts,pages)=sentBy(sent)
           // A set within the exact bound is ranked exactly; one above it is read through the index again.
