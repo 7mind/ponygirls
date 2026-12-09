@@ -28,20 +28,23 @@ trait RetrievalReads {
   def requireCurrent(claim: WorkClaim): Unit
   /** One page of the query's results, the count and `pending`, all of one state of the index. A source is found once,
     * by its best chunk; hits are ordered by score, then source id. `limit` at least 1, `offset` at least 0, at most
-    * [[RetrievalUnit.MaxQueryLength]] characters of text and [[RetrievalUnit.MaxFilters]] filters, `now` within
+    * [[RetrievalUnit.MaxQueryLength]] UTF-16 code units of query text and [[RetrievalUnit.MaxFilters]] filters, `now` within
     * [[EpochSeconds]]' bounds, else `invalid`.
     *
     * Lexical searches the heads in scope. [[lexical.LexicalRule.compileWeb]] compiles the original query text;
-    * [[lexical.LexicalRule.evaluate]] on a chunk's ordered lexical segments decides both its match and its integer
-    * credit (exactly representable as a Double). A phrase fits one stream of one segment. Only zero-length text
-    * lists every chunk at zero; a nonempty query without an effective clause matches nothing. A purely negative
-    * clause may match at zero. No chunk means no match. Return the highest-credit chunk per source, ties by lowest
-    * projection ordinal, sorted by descending score then source key. `total` counts all matching sources before
+    * [[lexical.LexicalRule.evaluate]] on a chunk's ordered lexical segments decides both its match and its checked,
+    * nonnegative Long credit (exactly representable as a Double). Compare complete analyzed terms by exact UTF-8
+    * bytes, never by clipped terms or a digest alone. Stored NUL separates words. A phrase fits one stream of
+    * one segment. Only zero-length text lists every chunk at zero; a nonempty query without an effective clause
+    * matches nothing. A purely negative effective clause matches exactly the chunks where none of its forbidden atoms
+    * matches, including termless chunks; that clause earns zero credit. No chunk means no match. Return the
+    * highest-credit chunk per source, ties by lowest projection ordinal, sorted by descending score then source key. `total` counts all matching sources before
     * paging ([[CountScope.ExactMatches]]), `pending` is zero, `rankingLimit` is absent, hits carry the head version.
     *
-    * Semantic and hybrid need the profile and `vector`, the embedding of the original text. Search the eligible
-    * publications under that profile. The vector leg admits up to a window of nearest sources, one nearest chunk
-    * per source; an approximate index may miss candidates. Hybrid adds up to a window of highest-credit matching
+    * Semantic and hybrid require the active profile and `vector`, the embedding of the original query text in
+    * that profile's space. Search the eligible publications under that profile. The vector leg ranks by ascending
+    * cosine distance and admits up to a window of nearest sources, one nearest chunk per source; an approximate
+    * index may miss candidates. Semantic ignores the lexical plan. Hybrid adds up to a window of highest-credit matching
     * chunks of the publications using the same plan, strictly positive credit only. A typed minus is never a veto
     * on the vector leg. Union by chunk, compute exact lexical credit (zero for a nonmatch) and distance on the union,
     * and number each rank from one: credit descending, distance ascending. Break ties at every leg cut and rank by
@@ -51,7 +54,7 @@ trait RetrievalReads {
     * then source key. `total` counts sources in the candidate union before paging ([[CountScope.CandidateWindow]],
     * `rankingLimit` its bound); `offset` is below `rankingLimit`. `pending` counts scoped heads still awaiting a
     * publication of their version under the profile. Hits carry their publication's own chunk, version, id, profile
-    * and embedding space, never a relabeled head. NUL in a search text is refused; malformed surrogate code units
+    * and embedding space, never a relabeled head. NUL in any search text is `invalid`; malformed surrogate code units
     * separate lexical words. A semantic mode's profile and vector checks precede the NUL refusal.
     *
     * '''A query that gives id prefixes''' ([[RetrievalQuery.under]]). The prefixes are a hint and never a filter of
@@ -64,9 +67,10 @@ trait RetrievalReads {
     * PostgreSQL). At most [[IdPrefixes.Max]] prefixes, each of at most as many bytes as a source id has
     * ([[RetrievalChecks.MaxSourceIdBytes]]): more, or a longer one, is no [[IdPrefixes]]. */
   def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage
-  /** Whether the source is in the query's scope now and, in an account-controlled index, could be found in the query's
-    * mode: for a lexical query when each owner of the head allows indexing, for a semantic or hybrid query when it has
-    * a publication under the profile whose owners each allow it. `invalid` for a `now` outside [[EpochSeconds]]'
+  /** Delivery eligibility, not textual membership: the source must be in scope now, but need not have a chunk or
+    * match the query's words. In an account-controlled index, lexical also requires that each owner of the head
+    * allows indexing; semantic or hybrid requires a publication under the profile whose owners each allow it.
+    * `invalid` for a `now` outside [[EpochSeconds]]'
     * bounds and for an id beyond the bound of a source id ([[RetrievalUnit]], "The bound of a source id"), here and
     * for a hit. The query's id prefixes ([[RetrievalQuery.under]]) take no part, here and for a hit: the answer is
     * that of the same query without them, whether the source lies under them or not. */
@@ -181,7 +185,8 @@ trait RetrievalReads {
   * '''Order.''' Equal scores are ordered by source id, and the due job of the first source by id is claimed first; ids
   * are compared by unsigned byte order of the unpadded base64url form of their UTF-8 bytes.
   *
-  * '''Refusals.''' `invalid`: an argument outside its bounds. `conflict`: a version or an accepted vector reused with
+  * '''Refusals.''' `config`: a namespace's lexical identity differs, or is missing for existing data.
+  * `invalid`: an argument outside its bounds, or a search text containing NUL. `conflict`: a version or an accepted vector reused with
   * other content. `stale-claim`: a claim that is not current. `incomplete-generation`: a publication with chunks that
   * have no vector. `unavailable`: no profile for the mode or the claim ([[UnavailableReason.NotConfigured]] for a
   * query), or no query vector ([[UnavailableReason.EmbeddingFailed]]); never a fallback to another mode. */

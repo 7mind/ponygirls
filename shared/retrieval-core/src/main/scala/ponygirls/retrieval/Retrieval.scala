@@ -189,6 +189,10 @@ object IdPrefixes {
   * name, where a service begins a source's id with its room). [[RetrievalReads.search]] states what a query with a
   * hint answers, also when the hint is not true. */
 final case class RetrievalQuery(principals: Principals,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes] = None)
+/** The lexical score represents exact nonnegative integer credit. Where serialized as score keys, use
+  * [[lexical.ScoreCodec.lexical]] for that integer (unsigned decimal, no redundant leading zeros) and
+  * [[lexical.ScoreCodec.binary64]] for semantic and hybrid scores (finite, shortest round-tripping decimal in
+  * plain notation, no trailing fractional zeros, signed zero as `0`). Compare scores numerically. */
 final case class RetrievalHit(id: String,version: String,generation: String,profile: Option[String],embeddingSpace: Option[String],chunk: InputChunk,score: Double)
 /** `pending`: sources in the query's scope whose current head has no publication under the active profile; 0 for lexical. */
 final case class RetrievalPage(hits: List[RetrievalHit],total: Long,countScope: CountScope,rankingLimit: Option[Int],pending: Long)
