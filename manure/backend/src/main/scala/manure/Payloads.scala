@@ -8,7 +8,8 @@ import scala.util.Using
 import io.circe.Json
 
 /** One opened version of a live payload file. The caller owns it until close, even after the
-  * authorization unit of work and the process gate end or the artifact is deleted.
+  * authorization unit of work and the process gate end or the artifact is deleted. A file-system
+  * handle survives unlink, not external modification of that inode in place.
   */
 trait OpenedPayload extends AutoCloseable:
   /** The size in bytes of this opened file. */
@@ -30,6 +31,21 @@ trait OpenedPayload extends AutoCloseable:
   * than fsync in a database. Payload writes may survive a failed metadata unit, but an acknowledged
   * metadata change must never depend on uncommitted payload writes. For a volatile store the same
   * ordering and visibility apply within the lifetime of the process.
+  *
+  * `stage` and `sidecar` run inside init's metadata writer unit; chunk puts use `receiptValid` and
+  * `write` inside theirs, and repair uses `stage`, `receiptValid` and `truncateTo` inside a writer
+  * unit. Finish checks `complete` and `structureComplete` inside its writer unit, and the ready
+  * transition can also call `complete` there. `cleanupOrphans` uses the caller's open writer unit
+  * to exclude an init that could claim a payload. These calls must return without waiting to enter
+  * another unit on that same serialized metadata writer. `open` runs inside the authorization read
+  * unit, but its handle must remain usable after the unit and the gate have been released.
+  *
+  * `initialize` runs at startup outside any metadata unit. Recovery also calls `complete` between
+  * units; `publish`, `forceLive`, `cleanupStage` and `cleanup` run outside metadata units. Usable
+  * live bytes must already be durable before the later ready commit and discoverable even if it
+  * never happens. A lost or uncertain metadata outcome is not permission to unlink: the caller
+  * removes staging after observing committed ready state, removes both namespaces after committed
+  * deletion, and removes orphans only against a freshly revalidated set of committed IDs.
   */
 trait Payloads:
   /** Prepares or reopens the two namespaces for recovery without discarding existing data. The file
@@ -38,9 +54,10 @@ trait Payloads:
     */
   def initialize(): Unit
   /** Prepares the staged tree, including manifest directories, implicit parents and empty files.
-    * Repeating this during repair preserves existing staged bytes and does not touch live content.
-    * The prepared entries are durable (new directories, empty files and their containing directories
-    * are forced on the file system). If init's metadata unit never commits, the stage is an orphan.
+    * Repeating this during repair preserves existing staged bytes, even in incomplete files, and
+    * does not touch live content. The file system refuses a nonempty file declared empty and forces
+    * new directories, empty files and their containing directories. If init's metadata unit never
+    * commits, the stage is an orphan.
     */
   def stage(a: Artifact): Unit
   /** Writes the file system's private init record (id, owner, token id, activity and manifest; no
@@ -52,7 +69,8 @@ trait Payloads:
   /** Writes only the given byte range in the staged file, creating it if needed and zero-filling gaps
     * logically. The bytes and their address are durable before the corresponding receipt may commit
     * (the file system forces the file, its parent and the stage root). A crash before receipt commit
-    * can leave bytes without a receipt; those bytes do not count as acknowledged progress.
+    * can leave bytes without a receipt; those bytes do not count as acknowledged progress, but
+    * `complete` still judges them as part of the logical file.
     */
   def write(a: Artifact, path: String, offset: Long, bytes: Array[Byte]): Unit
   /** Checks the staged bytes for the receipt's exact range and SHA-256 without changing anything.
@@ -61,14 +79,19 @@ trait Payloads:
     * failure reading the staged bytes as invalid. The caller checks manifest bounds separately.
     */
   def receiptValid(a: Artifact, r: Receipt): Boolean
-  /** Durably removes staged bytes at and beyond `end` without changing the prefix; a missing or
-    * shorter file is not created or extended. The file system forces a shortened file. Recovery
-    * uses the end of the last retained receipt, or zero, and can repeat the truncation.
+  /** Removes staged bytes at and beyond `end` without changing the prefix; a missing or shorter
+    * file is not created or extended. Repair uses the greatest retained receipt end, or zero;
+    * an earlier gap does not invalidate a later valid receipt. The file system forces the file
+    * if this call shortens it. Seeing an already-shortened file on retry does not force an earlier
+    * truncation; after a crash the tail can reappear and repair can truncate it again.
     */
   def truncateTo(a: Artifact, path: String, end: Long): Unit
-  /** Checks the selected namespace without modifying it: the tree and all manifest entries must
-    * exist with the declared types, exact lengths and file SHA-256 digests. Recovery checks live
-    * first, then staged; a false result never authorizes publication from that namespace.
+  /** Checks the selected namespace without modifying it: the tree and all listed entries must
+    * exist with the declared types, exact lengths and file SHA-256 digests. Hashes cover the logical
+    * bytes, including zero-filled holes. Finish can publish a matching tree without receipt coverage.
+    * Extra ordinary entries alone do not fail the check. The file system returns false on I/O failure
+    * or a rejected topology walk, such as a link or exceeded bound. A false result does not verify
+    * that namespace for publication or recovery.
     */
   def complete(a: Artifact, live: Boolean): Boolean
   /** Makes the same read-only check as `complete` except for file digests. Finish uses this to
@@ -79,9 +102,11 @@ trait Payloads:
     * Success leaves the complete tree durably live and the staged tree gone; private staging records
     * may remain until `cleanupStage`. The file system forces the staged tree, removes any old live
     * tree, atomically renames the staged tree and forces both rename parents and the live hierarchy.
-    * A database can instead commit the namespace change atomically. An interruption can leave the
-    * complete tree staged or live; if neither copy verifies, recovery returns the upload to repair
-    * rather than marking it ready. The fault callback exposes the file-system interruption points.
+    * A database needs a complete, logically atomic promotion, not a bulk move of all the bytes in
+    * one unit; for example it can durably switch which prepared version is live. An interruption can
+    * leave the complete tree staged or live. Recovery checks live first and forces it if usable;
+    * otherwise it publishes a verified stage or, if neither verifies, returns the upload to repair.
+    * The fault callback exposes the file-system interruption points.
     */
   def publish(a: Artifact, fault: String => Unit): Unit
   /** Makes an already verified live tree durable before the ready mark can commit after an interrupted
@@ -89,26 +114,32 @@ trait Payloads:
     * a database whose live publication is already durably committed can do nothing.
     */
   def forceLive(a: Artifact, fault: String => Unit): Unit
-  /** Removes staging entries (including private records and temps) without removing live content.
-    * Removal is durable and safe to repeat after the ready commit or an interruption. The file system
-    * forces the parents of removals it performs.
+  /** After the ready commit, removes staging entries (including private records and temps) without
+    * removing live content. It is safe to repeat. The file system forces the parents of removals
+    * this call makes, not of entries already absent. After power loss an earlier, unforced removal
+    * can reappear as staging residue; recovery can clean it again.
     */
   def cleanupStage(a: Artifact): Unit
-  /** After metadata deletion commits, durably removes both staged and live entries for the id.
-    * Missing entries are harmless, and orphan cleanup can finish an interrupted deletion.
+  /** After metadata deletion commits, removes both staged and live entries for the id. Missing
+    * entries are harmless. The file system forces the parents of removals this call makes, not of
+    * entries already absent. Orphan cleanup can remove any residue of an interrupted deletion,
+    * including an entry that reappears after power loss.
     */
   def cleanup(a: Artifact): Unit
-  /** Durably removes staged and live entries (including private staging records and temps) whose ids
-    * are absent from the caller's freshly revalidated set. Keeps known ids intact; interrupted passes
-    * are safe to repeat. The file system forces changed directories and fails on a cleanup bound
-    * rather than reporting a partial pass as complete.
+  /** Removes staged and live entries (including private staging records and temps) whose ids are
+    * absent from the caller's freshly revalidated set. Keeps known ids intact. The file system forces
+    * each namespace where this pass removed entries, and the root; forcing the root does not force
+    * an earlier removal in an unchanged namespace. Orphans that reappear after power loss can be
+    * removed in a later pass. A bound exceeded is a failure, not a completed pass.
     */
   def cleanupOrphans(known: Set[String]): Unit
-  /** Opens only a manifest-listed regular payload file of the declared size in the live namespace.
-    * Refuses invalid paths, unlisted paths, directories, missing entries and wrong sizes; it does not
-    * rehash. Authorization and the ready check are the caller's. After success, the handle pins the
-    * opened bytes independently of the metadata unit of work and later deletion; the caller closes
-    * it. The file system pins an inode; a database must retain the opened version or its bytes.
+  /** Opens only a manifest-listed regular payload file of the declared size in the live namespace,
+    * without rehashing it. Refuses an invalid path with `invalid-path`, and an unlisted path or a
+    * manifest directory with `not-found`. A listed file missing from live storage or of the wrong
+    * size is `unavailable`, not `not-found` (the file system raises an I/O error for the missing
+    * file, mapped to `unavailable` at HTTP). Authorization and the ready check are the caller's.
+    * The handle remains readable across service deletion: the file system pins an inode; a database
+    * must retain the opened version or its bytes. The caller closes it.
     */
   def open(a: Artifact, path: String): OpenedPayload
 
