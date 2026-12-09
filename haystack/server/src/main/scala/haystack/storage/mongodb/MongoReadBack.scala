@@ -1,6 +1,7 @@
 package haystack.storage.mongodb
 
 import cats.effect.IO
+import cats.syntax.all.*
 import com.mongodb.client.model.{Filters, Projections, Sorts}
 import haystack.domain.{Fault, QualifiedId, StoredItem}
 import haystack.storage.*
@@ -8,6 +9,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import ponygirls.auth.{AccountRecord, IndexingService}
 import ponygirls.auth.mongodb.MongoAccountReadBack
 import ponygirls.mongodb.{MongoFailure, MongoStore, Query, ReadUnit, Stored}
+import scala.jdk.CollectionConverters.*
 
 /** Read-back of an import. Each piece must see the head where verification started. */
 private[mongodb] object MongoReadBack {
@@ -31,11 +33,25 @@ private[mongodb] object MongoReadBack {
       case f: Fault if f.code == "unavailable" || f.code == "invalid-id" => TransferRefused(TransferRefusal.SourceUnreadable)
       case f: MongoFailure if f.code == "stored-row" => TransferRefused(TransferRefusal.SourceUnreadable)
     }
+    override def requireUnchanged: IO[Unit] = atHead(_ => ())
     private def inconsistent(): Nothing = throw TransferRefused(TransferRefusal.SourceInconsistent)
     private def afterKey(after: Option[String]): Query =
       Query(after.fold(Query.all.filter)(key => Filters.gt("_id", key))).sorted(Sorts.ascending("_id"))
 
-    def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]] = atHead { unit =>
+    /** The ordered revision scan checks each history it encounters. A reverse check in bounded head-pinned
+      * pages catches a current item whose history would otherwise never be encountered. */
+    private def checkHeads(after: Option[String]): IO[Unit] = atHead { unit =>
+      val query = afterKey(after).projected(Projections.include("_id", "revision")).limited(bounds.records)
+      val items = unit.in(Documents.Items).all(query).map(Stored(Documents.Items, _))
+      val keys = items.map(item => Documents.revisionKey(item.id, item.long("revision")))
+      if (keys.nonEmpty && unit.in(Documents.Revisions).count(Filters.in("_id", keys.asJava), None) != keys.size.toLong) inconsistent()
+      Option.when(items.size == bounds.records)(items.last.id)
+    }.flatMap(next => next.fold(IO.unit)(key => checkHeads(Some(key))))
+
+    def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]] =
+      IO.whenA(after.isEmpty)(checkHeads(None)) *> revisionPage(after)
+
+    private def revisionPage(after: Option[String]): IO[ExportPiece[RevisionSnapshot]] = atHead { unit =>
       val query = afterKey(after).projected(Projections.include("_id")).limited(Math.addExact(bounds.records, 1))
       val keys = unit.in(Documents.Revisions).all(query).map(Stored(Documents.Revisions, _).id)
       val revisions = Vector.newBuilder[RevisionSnapshot]

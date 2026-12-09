@@ -50,6 +50,9 @@ trait ExportView {
   def activityProject: String
   /** For which store the store was left, if it was ([[StoreRetirement]]): what the export's state says. */
   def retirement: Option[Retirement]
+  /** Target verification also observes the item ports outside this view. A head-pinned view can refuse
+    * `SourceChanged` if the store has moved since it opened. */
+  def requireUnchanged: IO[Unit] = IO.unit
   def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]]
   def writes(after: Option[String]): IO[ExportPiece[RecordedWrite]]
   /** The rows of the account storage (`ponygirls.auth.AccountRecord`: opaque rows of the account library, each with

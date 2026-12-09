@@ -201,17 +201,26 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
   }.recoverWith { case TransferRefused(TransferRefusal.SourceRetiredEarlier) => retiredEarlier }).flatMap { (carried, origin, pieces) =>
     // What the source holds now, outside the export the copy read: anything written since is seen here.
     val unchanged = source.exporting(bounds)(view => content(view).map(_ -> view.origin)).map(_ == (carried, origin))
-    stage("verify", for {
-      // The target's own export says "written during the export" of the target: here that is not the source.
-      held <- target.exporting(bounds)(content).adaptError { case TransferRefused(TransferRefusal.SourceChanged) => StoreMigrationRefused(StoreMigrationRefusal.TargetChanged) }
-      _ <- if (held == carried) report("verify content " + held.counts) else report("verify content differs in " + carried.differing(held).mkString(",")) *> refuse(StoreMigrationRefusal.ContentDiffers)
-      // Answers that differ are the target's fault only if the source still holds what was carried.
-      _ <- answers.recoverWith { case StoreMigrationRefused(StoreMigrationRefusal.AnswersDiffer) =>
-        unchanged.flatMap(same => refuse(if (same) StoreMigrationRefusal.AnswersDiffer else StoreMigrationRefusal.SourceChanged)) }
-      // The last read of the run: the source as it is when everything else was compared.
-      _ <- unchanged.flatMap(same => if (same) report("verify source unchanged") else refuse(StoreMigrationRefusal.SourceChanged))
-      _ <- after(Step.Verified)
-    } yield ()) *>
+    def targetRead[A](work: IO[A]): IO[A] = work.adaptError {
+      case TransferRefused(TransferRefusal.SourceChanged) => StoreMigrationRefused(StoreMigrationRefusal.TargetChanged)
+    }
+    stage("verify", target.exporting(bounds) { view =>
+      val sameHead = targetRead(view.requireUnchanged)
+      for {
+        held <- targetRead(content(view))
+        _ <- if (held == carried) report("verify content " + held.counts) else report("verify content differs in " + carried.differing(held).mkString(",")) *> refuse(StoreMigrationRefusal.ContentDiffers)
+        _ <- sameHead
+        // Don't attribute mixed-state answers to corrupt data. If the target is steady, a difference is the
+        // target's fault only if the source still holds what was carried.
+        _ <- answers.attempt.flatMap(result => sameHead *> IO.fromEither(result)).recoverWith {
+          case StoreMigrationRefused(StoreMigrationRefusal.AnswersDiffer) =>
+            unchanged.flatMap(same => refuse(if (same) StoreMigrationRefusal.AnswersDiffer else StoreMigrationRefusal.SourceChanged))
+        }
+        _ <- unchanged.flatMap(same => if (same) report("verify source unchanged") else refuse(StoreMigrationRefusal.SourceChanged))
+        _ <- after(Step.Verified)
+        _ <- sameHead
+      } yield ()
+    }) *>
       // The source first: from its retirement to the target's last unit neither store takes a server.
       stage("retire", proceed *> source.retire(Retirement.of(successor, carried.text)) *> report("retire source") *> after(Step.Retired)) *>
       stage("complete", proceed *> target.completeImport(pieces) *> report(s"complete pieces=$pieces")).as(Summary(carried, pieces))

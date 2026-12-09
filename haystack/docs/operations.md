@@ -107,8 +107,9 @@ section and loses items, accounts, index and manifest history at shutdown. See t
 MongoDB and memory are executable options; the Nix deployment modules do not render those configurations here.
 
 To move PostgreSQL to MongoDB, stop every process serving the source, retain a PostgreSQL backup, and prepare a
-configuration with the source `database` section and a dedicated empty `mongodb` target. Use `storage: mongodb`
-if the same file contains both target sections. Preserve the activity project and keep both configurations for rollback.
+configuration with the source `database` section and a dedicated empty `mongodb` target. Set `storage: mongodb`
+so the same file selects the target when serving (without `storage`, `serve` defaults to PostgreSQL). Preserve the
+activity project and keep both configurations for rollback.
 
 ```sh
 haystack-server check-config /runtime/transfer.json

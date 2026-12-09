@@ -5,7 +5,7 @@ import haystack.domain.Fault
 import haystack.retrieval.ProjectionPolicy
 import ponygirls.auth.IndexingPolicy
 import ponygirls.clickhouse.{ClickHouseWait,Endpoint}
-import ponygirls.mongodb.{MongoEndpoint,MongoLogin}
+import ponygirls.mongodb.{MongoEndpoint,MongoLimits,MongoLogin}
 import ponygirls.storage.Store
 import ponygirls.runtime.{DatabaseWait,JdbcConfig,JdbcLimits,JdbcPoolSizing}
 import ponygirls.retrieval.{EmbeddingEndpoint,EmbeddingManifest,EmbeddingSpace,EmbeddingTransport,HttpEmbeddingService}
@@ -133,7 +133,13 @@ object Config {
         case _=>fail()
       }
       val endpoint=MongoEndpoint(get[String](h,"url"),get[String](h,"database"),login)
-      try endpoint.validate() catch { case _:IllegalArgumentException=>fail() }
+      try {
+        endpoint.validate()
+        val options=new com.mongodb.ConnectionString(endpoint.uri)
+        // MongoStore reserves two connections beyond its readers and preserves the URI's minimum.
+        val pool=MongoLimits.production.readers.maxActive+2
+        if(Option(options.getMinConnectionPoolSize).exists(_.intValue()>pool))fail()
+      } catch { case _:IllegalArgumentException=>fail() }
       MongoConfig(endpoint,numeric[Long](h,"startWaitMs").fold(DatabaseWait.defaultBound)(DatabaseWait.startWait(_).getOrElse(fail())))
     }
     // A section that is present is read and validated, whichever store is selected.

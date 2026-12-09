@@ -56,6 +56,17 @@ final class MongoMainTest extends haystack.storage.ContractSuite {
   private val ReadyBound=60.seconds
   private val Loopback="127.0.0.1"
 
+  test("check-config and serve both refuse URI pools incompatible with the store's maximum") {
+    directory { dir=>
+      val json=valid(dir).mapObject(_.remove("database").add("storage",Json.fromString("mongodb")).add("mongodb",Json.obj(
+        "url"->Json.fromString("mongodb://127.0.0.1:27017/?replicaSet=fixture&minPoolSize=11"),"database"->Json.fromString("synthetic"))))
+      val path=file(dir,json).toString
+      val expected=(1,List("haystack failure stage=config code=config error=Fault message=\"invalid service configuration\""),"")
+      assertEquals(child(dir,Vector.empty,ExitBound,"check-config",path),expected)
+      assertEquals(child(dir,Vector.empty,ExitBound,"serve",path),expected)
+    }
+  }
+
   test("check-config, migrate and serve select MongoDB without a PostgreSQL section; an item survives a new process") {
     directory { dir=>run(MongoStorageAdapter.fixture.use { (_,db,_)=> IO.blocking {
       val port=Using.resource(new java.net.ServerSocket(0,1,java.net.InetAddress.getByName(Loopback)))(_.getLocalPort)

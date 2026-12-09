@@ -1,10 +1,12 @@
 package haystack.storage.mongodb
 
 import cats.effect.IO
+import cats.syntax.all.*
 import haystack.domain.ItemMetadata
 import haystack.retrieval.ProjectionPolicy
 import haystack.storage.*
 import haystack.storage.TestSupport.*
+import haystack.storage.postgres.PostgresStorage
 import ponygirls.auth.{AccountFailure, IndexingPolicy}
 import ponygirls.auth.mongodb.{HaystackMongoAccountObserver, MongoAccounts}
 import ponygirls.mongodb.{Doc, MongoStore}
@@ -121,6 +123,46 @@ final class MongoImportSafetyTest extends ContractSuite {
         })
         after <- target.exporting(PieceBounds.production)(_.revisions(None)).attempt
       } yield assertEquals(after, Left(TransferRefused(TransferRefusal.SourceInconsistent)))
+    })
+  }
+
+
+  test("read-back rejects a current item with no remaining history") {
+    run(MongoStorageAdapter.fixture.use { (store, _, _) =>
+      val target = MongoStorage(store, policy, None, IndexingPolicy.defaults, "test-target")
+      val operation = op()
+      val metadata = ItemMetadata(Now, Alice.userId, Now, Alice.userId)
+      for {
+        _ <- target.beginImport(Activity, source, "start")
+        _ <- target.importRevisions(1L, Vector(RevisionSnapshot(operation.key, 1L, operation.documentCanonical, metadata, Alice.tokenId, true)), "one")
+        _ <- IO.blocking(store.write { unit =>
+          unit.admit(1, 1)
+          assert(unit.in(Documents.Revisions).delete(Documents.revisionKey(operation.key.qualified, 1L)))
+        })
+        after <- target.exporting(PieceBounds.production)(_.revisions(None)).attempt
+      } yield assertEquals(after, Left(TransferRefused(TransferRefusal.SourceInconsistent)))
+    })
+  }
+
+  test("verification cannot retire the source after the target's account data changes between digest and answer checks") {
+    run((TestSupport.emptyDatabase, MongoStorageAdapter.fixture).tupled.use { case (database, (store, _, _)) =>
+      val indexing = IndexingPolicy.defaults
+      val origin = PostgresStorage(database, policy, None, indexing)
+      val target = MongoStorage(store, policy, None, indexing, TransferSupport.Successor)
+      val report: String => IO[Unit] = line => IO.whenA(line.startsWith("verify content ")) {
+        target.accounts.transaction(account => account.indexing(ponygirls.auth.IndexingService.Haystack, indexing)
+          .setChoice("alice", ponygirls.auth.IndexingChoice.Disable)).void
+      }
+      for {
+        _ <- origin.migrate(Activity) *> origin.initializeProjection
+        _ <- origin.items.commit(op(), Alice, Now)
+        changed <- new StoreMigration(origin, target, TransferSupport.Successor, Activity, PieceBounds.production,
+          report, _ => IO.unit, IO.pure(false)).run.attempt
+        _ = assertEquals(changed.left.toOption.map(ponygirls.runtime.StartFailure.unstage(_)._3), Some(StoreMigrationRefused(StoreMigrationRefusal.TargetChanged)))
+        standing <- origin.standing
+        _ = assertEquals(standing.retirement, None)
+        state <- target.importState
+      } yield assert(state.isInstanceOf[ImportState.Unfinished], state)
     })
   }
 
