@@ -95,7 +95,9 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
   private[mongodb] val accountUnits = new MongoAccountUnits(this, accountClock, () => catalog.preferred.profile)
   def accounts: AccountUnits = accountUnits
   private[mongodb] val purgedSources = new PurgedSources(this)
-  val mutations: chronicle.OwnerMutations = new MongoOwnerMutations(this, accountUnits, new OwnerRetry(this, catalog), purgedSources)
+  private val ownerReindex = new MongoOwnerReindex(this, catalog)
+  def reindex: chronicle.OwnerReindex = ownerReindex
+  val mutations: chronicle.OwnerMutations = new MongoOwnerMutations(this, accountUnits, new OwnerRetry(this, catalog), purgedSources, ownerReindex)
   private lazy val credentials = new Credentials(accountUnits, config, accountClock)
 
   private val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)

@@ -5,7 +5,7 @@ import chronicle.api.*
 import java.util.UUID
 import ponygirls.mongodb.WriteUnit
 
-private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: MongoAccountUnits, retry: OwnerRetry, purged: PurgedSources) extends OwnerMutations {
+private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: MongoAccountUnits, retry: OwnerRetry, purged: PurgedSources, rebuild: MongoOwnerReindex) extends OwnerMutations {
   def mutate[A](owner: String)(work: OwnerUnit => A): A = storage.writing { view =>
     units.joinChanges(view) { (accounts, changes) =>
       accounts.mutex(owner)
@@ -17,9 +17,9 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
     MutationReceipts.get(view, owner, request).map(_.result).getOrElse(throw OwnerMutations.noReceipt)
   }
   def retryFailedPlan(owner: String): RetryFailedPlan = storage.reading(view => retry.plan(view, owner))
-  def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = throw new NotBuilt("OwnerMutations.reindexPlan", None)
-  def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = throw new NotBuilt("OwnerMutations.profileSwitchPlan", None)
-  def reindexStatus(owner: String, request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = throw new NotBuilt("OwnerMutations.reindexStatus", None)
+  def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = storage.reading(view => units.joinReading(view) { joined => judged(joined); rebuild.preview(view, owner) })
+  def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = storage.reading(view => units.joinReading(view) { joined => judged(joined); rebuild.switchPlan(view, owner) })
+  def reindexStatus(owner: String, request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = storage.reading(view => units.joinReading(view) { joined => judged(joined); rebuild.status(view, owner, request) })
 
   private final class Owning(view: WriteUnit, account: AccountUnit, changes: AccountWrites, owner: String) extends OwnerUnit {
     export account.*
@@ -82,7 +82,7 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
     def retryFailed(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): RetryFailedResult =
       retry.failed(view, changes, owner, request, targetProfile, selectionHash, confirm)
     def purge(source: UUID): Boolean = purged.mark(view, changes, owner, source)
-    def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = throw new NotBuilt("OwnerUnit.reindex", None)
-    def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = throw new NotBuilt("OwnerUnit.profileSwitch", None)
+    def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = rebuild.rebuild(view, changes, owner, request, targetProfile, selectionHash, confirm)
+    def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = rebuild.switch(view, changes, owner, request)
   }
 }

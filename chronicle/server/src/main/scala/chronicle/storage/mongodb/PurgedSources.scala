@@ -48,6 +48,7 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
       } || Leftovers.of(view, source, None, 1).headOption.exists { left =>
         val rows = left match {
           case Leftover.Staged(_, generation) => eraseGeneration(view, generation)
+          case Leftover.Rebuilt(_, generation) => eraseGeneration(view, generation)
           case Leftover.Lineage(_, lineage, _) => eraseGeneration(view, lineage)
           case Leftover.Range(_, origin, _, _, _) => eraseGeneration(view, origin)
         }

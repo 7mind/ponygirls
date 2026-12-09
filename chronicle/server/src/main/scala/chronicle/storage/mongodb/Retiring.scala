@@ -135,6 +135,11 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
         removal.pieces(under, whole = true)
         List(SearchDocs.vectors, PieceDocs.collection, PassageDocs.collection, SpanDocs.collection, TagCounts.deltas.collection).foreach(removal.rows(_, under))
         removal.more
+      case Leftover.Rebuilt(_, generation) =>
+        val under = Keys.under(Keys.id(generation))
+        removal.pieces(under, whole = true)
+        List(SearchDocs.vectors, PieceDocs.collection, PassageDocs.collection, SpanDocs.collection, TagCounts.counts.collection).foreach(removal.rows(_, under))
+        removal.more
       case Leftover.Lineage(source, lineage, next) =>
         !Sources.get(unit, source).flatMap(_.published).exists(_.lineage == lineage) && (GenerationDocs.versionOf(unit, lineage, next) match {
           case Some(generation) =>
@@ -186,7 +191,7 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
 private[mongodb] object Retiring {
   /** What the switches left: the entries of replaced lineages and of superseded pieces. */
   def switched(entry: Leftover): Boolean = entry match {
-    case _: Leftover.Lineage | _: Leftover.Range => true
+    case _: Leftover.Lineage | _: Leftover.Range | _: Leftover.Rebuilt => true
     case _: Leftover.Staged => false
   }
   /** What deleted staged generations left. */

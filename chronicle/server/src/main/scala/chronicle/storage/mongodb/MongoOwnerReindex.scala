@@ -1,0 +1,209 @@
+package chronicle.storage.mongodb
+
+import chronicle.{Check, Claim, ClaimRule, DomainError, IndexProfileCatalog, OwnerProfileSwitch, OwnerReindex, OwnerReindexOutcome, OwnerReindexPreview, OwnerTarget, Wire}
+import chronicle.api.{JobState, ReindexStatusResult}
+import com.mongodb.client.model.Filters
+import io.circe.Json
+import java.util.UUID
+import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
+
+private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: IndexProfileCatalog) extends OwnerReindex {
+  import Rebuilds.*
+
+  def preview(owner: String): OwnerReindexPreview = storage.reading(view => preview(view, owner))
+  def apply(owner: String, request: UUID, profile: String, hash: String, confirm: Boolean): OwnerReindexOutcome = storage.writing { view =>
+    rebuild(view, new AccountWrites(view, storage.limits.unit), owner, request, profile, hash, confirm)
+  }
+  def status(owner: String, request: UUID): ReindexStatusResult = storage.reading(view => status(view, owner, request))
+  def completed(owner: String): Boolean = storage.reading { view =>
+    enabled(view, owner)
+    requests.in(view).first(Query(Filters.eq("owner", owner)).sorted(Doc("created" -> Doc.int(-1), "request" -> Doc.int(-1))))
+      .exists { row =>
+        val request = uuid(requests, Stored(requests.name, row), "request")
+        val state = status(view, owner, request)
+        state.total == state.complete
+      }
+  }
+
+  private def enabled(view: ReadUnit, owner: String): Unit =
+    Check(Users.get(view, owner).exists(_.enabled), "unauthorized", "owner disabled")
+  private def target(view: ReadUnit, owner: String): OwnerTarget =
+    Targets.get(view, owner).getOrElse(throw DomainError("internal", "missing owner target"))
+  private def indexingEpoch(view: ReadUnit, owner: String): Long = {
+    val indexing = storage.ownerIndexing(view, owner, None)
+    Check(indexing.allowed, "forbidden", "indexing is disabled for this account")
+    indexing.epoch
+  }
+  private def registered(view: ReadUnit, profile: String): StoredProfile = Registry.get(view, profile)
+    .getOrElse(throw DomainError("unavailable", "index profile has no verified descriptor"))
+
+  private case class Selection(plan: OwnerReindexPreview, sources: Vector[StoredSource], jobs: Vector[StoredJob])
+  private def selected(view: ReadUnit, owner: String, current: OwnerTarget): Selection = {
+    val epoch = indexingEpoch(view, owner)
+    val destination = profiles.preferred.profile
+    registered(view, destination)
+    val sources = Sources.owned(view, owner, None).sortBy(_.id.toString)
+    val ids = sources.iterator.map(_.id).toSet
+    val jobs = JobDocs.read(view, JobDocs.owned(Seq(owner))).filter(job => ids(job.source))
+    val digest = java.security.MessageDigest.getInstance("SHA-256")
+    def add(text: String): Unit = digest.update(text.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    val version = if (epoch == 0L) "finite-current-rebuild-v1" else s"finite-current-rebuild-v1:indexing-epoch:$epoch"
+    add(Json.arr(Json.fromString(version), Json.fromString(owner), Json.fromString(current.profile), Json.fromLong(current.epoch), Json.fromString(destination)).noSpaces)
+    sources.foreach { source =>
+      val head = Revisions.collection.in(view).first(Query.id(Revisions.key(source.id, source.head)).projected(ContentRows.only("binding")))
+        .getOrElse(throw DomainError("internal", "head revision of a live source is missing"))
+      val published = source.published.flatMap(p => GenerationDocs.get(view, p.generation, None))
+      add(Json.arr(Json.fromString(source.id.toString), Json.fromInt(source.head), Json.fromString(Stored(Revisions.collection.name, head).text("binding")),
+        published.fold(Json.Null)(p => Json.arr(Json.fromString(p.id.toString), Json.fromString(p.profile), Json.fromInt(p.revision), Json.fromBoolean(p.retired), Json.fromString(p.run.toString)))).noSpaces)
+    }
+    jobs.foreach { job =>
+      add(Json.arr(Json.fromString(job.id.toString), Json.fromString(job.source.toString), Json.fromInt(job.revision), Json.fromString(job.profile),
+        Json.fromString(job.state.toString), Json.fromString(job.run.toString), Json.fromLong(job.fence), Json.fromInt(job.attempts),
+        job.until.fold(Json.Null)(v => Json.fromLong(Doc.micros(v))), job.error.fold(Json.Null)(Json.fromString),
+        job.failureStage.fold(Json.Null)(v => Json.fromString(v.toString)), Json.fromInt(job.completed), job.total.fold(Json.Null)(Json.fromInt)).noSpaces)
+    }
+    val hash = java.util.HexFormat.of().formatHex(digest.digest())
+    Selection(OwnerReindexPreview(current.profile, destination, hash, sources.size.toLong, 0L, sources.size.toLong), sources, jobs)
+  }
+
+  def preview(view: ReadUnit, owner: String): OwnerReindexPreview = {
+    enabled(view, owner)
+    selected(view, owner, target(view, owner)).plan
+  }
+  def rebuild(view: WriteUnit, changes: AccountWrites, owner: String, request: UUID, profile: String, hash: String, confirm: Boolean): OwnerReindexOutcome = {
+    Check(request != null && confirm && hash != null && hash.matches("[0-9a-f]{64}"), "invalid", "valid rebuild selection and explicit confirmation required")
+    enabled(view, owner)
+    val current = target(view, owner)
+    val key = requestKey(owner, request)
+    requests.in(view).get(key).map { doc =>
+      val row = Stored(requests.name, doc)
+      Check(row.text("profile") == profile && row.text("hash") == hash, "conflict", "rebuild request ID bound to another selection")
+      val heads = row.long("heads")
+      OwnerReindexOutcome(request, profile, heads, heads, 0L, row.long("invalidated"))
+    }.getOrElse {
+      val selection = selected(view, owner, current)
+      val plan = selection.plan
+      Check(profile == plan.targetProfile && hash == plan.selectionHash, "conflict", "owner reindex selection changed; preview again")
+      Check(current.epoch < Long.MaxValue, "internal", "owner target epoch overflow")
+      val epoch = current.epoch + 1
+      val existing = selection.jobs.iterator.map(job => (job.source, job.revision, job.profile) -> job).toMap
+      val waiting = Some(view.now)
+      val jobs = selection.sources.map { source =>
+        val job = existing.get((source.id, source.head, profile))
+        val run = UUID.randomUUID()
+        job.fold(StoredJob(UUID.randomUUID(), source.id, owner, source.head, profile, JobState.Queued, 0L, run, 0, None, None, None,
+          0, None, 0L, 0L, waiting, Some(true), 0, 0L))(job => job.copy(state = JobState.Queued, fence = job.fence + (if (job.unfinished) 2L else 1L),
+          run = run, attempts = 0, until = None, error = None, failureStage = None, completed = 0, total = None, waitingSince = waiting, bulk = Some(true), consecutive = 0))
+      }
+      val nextIds = jobs.iterator.map(_.id).toSet
+      val unfinished = selection.jobs.filter(_.unfinished)
+      val ended = unfinished.filterNot(job => nextIds(job.id))
+      val removal = Windows.superseding(view, unfinished.map(_.id), storage.limits.jobs.checkpoints.superseded, individually = true)
+      changes.admit(2L + jobs.size * 2L + ended.size + removal.documents,
+        requests.entries + Targets.collection.entries + jobs.size.toLong * (members.entries + JobDocs.collection.entries) +
+          ended.size.toLong * JobDocs.collection.entries + removal.indexEntries)
+      Targets.put(view, owner, OwnerTarget(profile, epoch))
+      ended.foreach(job => JobDocs.put(view, job.superseded.copy(error = Some("explicit-rebuild-superseded"))))
+      removal.write(view)
+      jobs.foreach { job =>
+        JobDocs.put(view, job)
+        members.in(view).insert(Doc("_id" -> Doc.text(memberKey(key, job.source)), "source" -> Doc.text(job.source.toString), "job" -> Doc.text(job.id.toString),
+          "revision" -> Doc.int(job.revision), "run" -> Doc.text(job.run.toString), "epoch" -> Doc.long(epoch), "profile" -> Doc.text(profile),
+          "completed" -> Doc.flag(false), "retired" -> Doc.flag(false)))
+      }
+      val invalidated = unfinished.count(_.state == JobState.Running).toLong
+      requests.in(view).insert(Doc("_id" -> Doc.text(key), "owner" -> Doc.text(owner), "request" -> Doc.text(request.toString), "profile" -> Doc.text(profile),
+        "hash" -> Doc.text(hash), "created" -> Doc.instant(view.now), "heads" -> Doc.long(plan.heads), "invalidated" -> Doc.long(invalidated)))
+      OwnerReindexOutcome(request, profile, plan.heads, plan.heads, 0L, invalidated)
+    }
+  }
+
+  def status(view: ReadUnit, owner: String, request: UUID): ReindexStatusResult = {
+    enabled(view, owner)
+    val key = requestKey(owner, request)
+    val row = requests.in(view).get(key).map(Stored(requests.name, _)).getOrElse(throw DomainError("not-found", "rebuild request not found"))
+    val profile = row.text("profile")
+    val current = target(view, owner)
+    val judged = JobDocs.judged(view)
+    val outcomes = members.in(view).all(Query(Keys.under(Keys.text(key)))).map { doc =>
+      val member = Stored(members.name, doc)
+      if (member.flag("completed")) "complete"
+      else {
+        val source = Sources.get(view, uuid(members, member, "source"))
+        val job = JobDocs.get(view, uuid(members, member, "job"))
+        val leases = job.exists(j => ClaimRule.leased(j.state, j.until, judged))
+        if (!source.exists(s => !s.tombstone && (s.head == member.int("revision") || leases)) ||
+            !job.exists(_.run == uuid(members, member, "run")) || current != OwnerTarget(profile, member.long("epoch"))) "superseded"
+        else if (job.exists(_.state == JobState.Failed)) "failed"
+        else "pending"
+      }
+    }
+    ReindexStatusResult(request, profile, outcomes.size.toLong, outcomes.count(_ == "complete").toLong, outcomes.count(_ == "superseded").toLong,
+      outcomes.count(_ == "failed").toLong, outcomes.count(_ == "pending").toLong)
+  }
+
+  def switchPlan(view: ReadUnit, owner: String): OwnerProfileSwitch.Preview = {
+    enabled(view, owner)
+    switchPlan(view, owner, target(view, owner))
+  }
+  private def switchPlan(view: ReadUnit, owner: String, current: OwnerTarget): OwnerProfileSwitch.Preview = {
+    val destination = profiles.preferred.profile
+    val space = registered(view, destination).space
+    Check(space == profiles.preferred.embedding.id && registered(view, current.profile).space == space, "unavailable", "incompatible embedding space for profile switch")
+    val selection = Json.arr(Json.fromString("owner-profile-switch-selection-v1"), Json.fromString(owner), Json.fromString(current.profile),
+      Json.fromLong(current.epoch), Json.fromString(destination))
+    OwnerProfileSwitch.Preview(owner, current.profile, destination, Wire.hash(selection.noSpaces))
+  }
+  def switch(view: WriteUnit, changes: AccountWrites, owner: String, request: OwnerProfileSwitch.Apply): Unit = {
+    val current = target(view, owner)
+    val plan = switchPlan(view, owner, current)
+    Check(current.profile != plan.targetProfile && request.targetProfile == plan.targetProfile && request.selectionHash == plan.selectionHash,
+      "conflict", "profile switch selection changed or already current")
+    Check(current.epoch < Long.MaxValue, "unavailable", "owner target epoch overflow")
+    val ending = JobDocs.read(view, JobDocs.owned(Seq(owner))).filter(job => job.unfinished && job.profile != plan.targetProfile &&
+      Sources.get(view, job.source).exists(!_.tombstone))
+    val removal = Windows.superseding(view, ending.map(_.id), storage.limits.jobs.checkpoints.superseded, individually = true)
+    changes.admit(1L + ending.size + removal.documents, Targets.collection.entries + ending.size.toLong * JobDocs.collection.entries + removal.indexEntries)
+    Targets.put(view, owner, OwnerTarget(plan.targetProfile, current.epoch + 1))
+    ending.foreach(job => JobDocs.put(view, job.superseded.copy(error = Some(OwnerProfileSwitch.superseded))))
+    removal.write(view)
+  }
+}
+
+private[mongodb] object Rebuilds {
+  val requests = Collection("ch_rebuilds", Vector(Index("latest", Doc("owner" -> Doc.int(1), "created" -> Doc.int(-1), "request" -> Doc.int(-1)), unique = false)))
+  val members = Collection("ch_rebuild_members", Vector(Index("source_epoch", Doc("source" -> Doc.int(1), "epoch" -> Doc.int(1)), unique = false)))
+  def requestKey(owner: String, request: UUID): String = Keys.of(Keys.text(owner), Keys.id(request))
+  def memberKey(request: String, source: UUID): String = Keys.of(Keys.text(request), Keys.id(source))
+  def uuid(collection: Collection, row: Stored, field: String): UUID = ContentRows.uuid(collection, field, row.text(field))
+  private def member(view: ReadUnit, claim: Claim): Option[Stored] = members.in(view).first(Query(Filters.and(Filters.eq("source", claim.sessionId.toString),
+    Filters.eq("epoch", Doc.long(claim.targetEpoch))))).map(Stored(members.name, _)).filter(_.text("profile") == claim.profile)
+  private def exact(row: Stored, claim: Claim): Boolean = row.text("job") == claim.jobId.toString && row.text("run") == claim.runId.toString
+  private def retiring(row: Stored, claim: Claim): Boolean = !row.flag("retired") && row.int("revision") <= claim.revision
+  def exact(view: ReadUnit, claim: Claim): Boolean = member(view, claim).exists(exact(_, claim))
+  def requiresRoot(view: ReadUnit, claim: Claim): Boolean = member(view, claim).exists(row => exact(row, claim) || retiring(row, claim))
+
+  def published(view: ReadUnit, claim: Claim, generation: UUID, root: Boolean): JobWrites = member(view, claim).fold(JobWrites.none) { row =>
+    val complete = exact(row, claim) && !row.flag("completed")
+    val retire = retiring(row, claim)
+    if (!complete && !retire) JobWrites.none
+    else {
+      Check(!retire || root, "internal", "an explicit rebuild's publication is not a root of its lineage")
+      val older = if (retire) GenerationDocs.collection.in(view).all(Query(Filters.and(Filters.eq("source", claim.sessionId.toString),
+        Filters.ne("_id", generation.toString), Filters.gte("version", Doc.int(0)), Filters.eq("retired", false)))
+        .projected(ContentRows.only("_id", "format"))).map { doc =>
+          val stored = Stored(GenerationDocs.collection.name, doc)
+          ContentRows.uuid(GenerationDocs.collection, "_id", stored.id) -> stored.text("format")
+        } else Vector.empty
+      JobWrites(1L + older.size * 2L, members.entries + older.size.toLong * (GenerationDocs.collection.entries + Leftovers.collection.entries), write => {
+        older.foreach { (id, format) =>
+          GenerationDocs.mark(write, id, format, retired = true)
+          Leftovers.put(write, Leftover.Rebuilt(claim.sessionId, id))
+        }
+        members.in(write).update(Filters.eq("_id", row.id), Doc("$set" -> Doc("completed" -> Doc.flag(complete || row.flag("completed")),
+          "retired" -> Doc.flag(retire || row.flag("retired")))))
+        ()
+      })
+    }
+  }
+}

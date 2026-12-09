@@ -111,6 +111,7 @@ private[mongodb] object Publication {
   def start(unit: WriteUnit, standing: Standing, staged: Vector[StoredStaging], parent: Option[PublicationParent], horizon: Int, bounds: UnitBounds): Option[(StoredStaging, Int)] =
     standing.current.map { _ =>
       val claim = standing.claim
+      Check(parent.isEmpty || !Rebuilds.requiresRoot(unit, claim), "stale-claim", "an explicit rebuild requires a root publication")
       val continued = staged.find(staging => staging.run == claim.runId && !staging.abandoned && PublicationRules.continues(staging.point, parent, horizon))
       val gone = staged.filterNot(continued.contains)
       val created = Option.when(continued.isEmpty) {
@@ -341,8 +342,9 @@ private[mongodb] object Publication {
         Runs.superseded(of.holds.piece, pieces, of.pieces).map((origin, lo, hi) => Leftover.Range(source.id, origin, lo, lo, hi))
       case None => source.published.filter(_.lineage != staging.lineage).map(previous => Leftover.Lineage(source.id, previous.lineage, 0)).toVector
     }
-    bounds.admit(5L + counts.documents + staged.size + left.size, GenerationDocs.collection.entries.toLong + Sources.collection.entries + Published.collection.entries + StagedDocs.collection.entries +
-      JobDocs.collection.entries + counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries)
+    val rebuilt = Rebuilds.published(unit, claim, generation.id, parent.isEmpty)
+    bounds.admit(5L + counts.documents + staged.size + left.size + rebuilt.documents, GenerationDocs.collection.entries.toLong + Sources.collection.entries + Published.collection.entries + StagedDocs.collection.entries +
+      JobDocs.collection.entries + counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries + rebuilt.indexEntries)
 
     GenerationDocs.publish(unit, generation.id, version, held)
     Sources.publish(unit, source.id, Some(PublishedGeneration(generation.id, claim.revision, staging.lineage, version)))
@@ -351,6 +353,7 @@ private[mongodb] object Publication {
     if (staged.nonEmpty) TagCounts.deltas.collection.in(unit).deleteAll(Keys.under(Keys.id(generation.id)))
     left.foreach(Leftovers.put(unit, _))
     StagedDocs.delete(unit, staging)
+    rebuilt.write(unit)
     if (!JobDocs.putLeased(unit, job, job.copy(state = JobState.Complete, error = None, failureStage = None, until = None))) throw new Lapsed
   }
 }

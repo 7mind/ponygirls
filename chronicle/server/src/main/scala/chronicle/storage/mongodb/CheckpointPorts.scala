@@ -158,7 +158,7 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     }
     job -> (Work.accepted(unit, key, Work.get(unit, Coordinates.of(claim, key))) match {
       case Some(value) => Left(Some(WindowWork.Accepted(value)))
-      case None => key.contentHash.flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, key.stage, claim.jobId -> claim.runId, bounds.candidates),
+      case None => key.contentHash.filterNot(_ => Rebuilds.exact(unit, claim)).flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, key.stage, claim.jobId -> claim.runId, bounds.candidates),
         CheckpointPorts.lineage(unit, claimed.source, key.stage))).toRight(None)
     })
   }

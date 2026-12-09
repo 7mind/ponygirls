@@ -293,6 +293,10 @@ private[mongodb] object Leftover {
   final case class Lineage(source: UUID, lineage: UUID, next: Int) extends Leftover {
     def key: String = Leftovers.key(source, Leftovers.LineageKind, lineage)
   }
+  /** A generation retired by an explicit rebuild; its view stays retired after its payload is gone. */
+  final case class Rebuilt(source: UUID, generation: UUID) extends Leftover {
+    def key: String = Leftovers.key(source, Leftovers.RebuiltKind, generation)
+  }
   /** The search entries of the pieces of `origin` at the ordinals from `lo` to below `hi`, which a version put
     * pieces of its own in the place of. `first`: the ordinal that the range began at, which names the entry. */
   final case class Range(source: UUID, origin: UUID, first: Long, lo: Long, hi: Long) extends Leftover {
@@ -302,6 +306,7 @@ private[mongodb] object Leftover {
 private[mongodb] object Leftovers {
   val collection: Collection = Collection("ch_leftovers", Vector.empty)
   val StagedKind = "staged"
+  val RebuiltKind = "rebuilt"
   val LineageKind = "lineage"
   val RangeKind = "range"
   def key(source: UUID, kind: String, id: UUID): String = Keys.of(Keys.id(source), Keys.text(kind), Keys.id(id))
@@ -309,6 +314,7 @@ private[mongodb] object Leftovers {
   def document(entry: Leftover): BsonDocument = {
     val (kind, id, lo, hi, next) = entry match {
       case Leftover.Staged(_, generation) => (StagedKind, generation, None, None, 0)
+      case Leftover.Rebuilt(_, generation) => (RebuiltKind, generation, None, None, 0)
       case Leftover.Lineage(_, lineage, next) => (LineageKind, lineage, None, None, next)
       case Leftover.Range(_, origin, _, lo, hi) => (RangeKind, origin, Some(lo), Some(hi), 0)
     }
@@ -323,6 +329,7 @@ private[mongodb] object Leftovers {
     val (source, named, next) = (ContentRows.uuid(collection, "_id", parts(0)), id(collection, stored, "id"), stored.int("next"))
     val found = (stored.text("kind"), stored.longOption("lo"), stored.longOption("hi"), parts.length) match {
       case (StagedKind, None, None, 3) => Leftover.Staged(source, named)
+      case (RebuiltKind, None, None, 3) => Leftover.Rebuilt(source, named)
       case (LineageKind, None, None, 3) => Leftover.Lineage(source, named, next)
       case (RangeKind, Some(lo), Some(hi), 4) => Leftover.Range(source, named, ContentRows.long(collection, parts(3)), lo, hi)
       case _ => broken(collection, "kind")

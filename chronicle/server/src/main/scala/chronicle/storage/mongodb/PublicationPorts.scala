@@ -191,7 +191,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
     * parent. */
   def publicationParent(claim: Claim): Option[PublicationParent] = if (!deployment.indexing.incrementalPublication) None else reading { unit =>
     for {
-      source <- Sources.get(unit, claim.sessionId) if !source.tombstone
+      source <- Sources.get(unit, claim.sessionId) if !source.tombstone && !Rebuilds.requiresRoot(unit, claim)
       published <- source.published
       generation <- GenerationDocs.get(unit, published.generation, None)
       version <- generation.version
