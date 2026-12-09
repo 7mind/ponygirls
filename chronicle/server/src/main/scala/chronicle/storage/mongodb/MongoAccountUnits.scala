@@ -17,13 +17,15 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
   def joinReading[A](view: ReadUnit)(work: AccountReading => A): A =
     MongoAccounts.reading(view, clock, ChronicleAccounts.rules)(rows => work(new Projection(view) { val accounts = rows }))
 
-  def joinWriting[A](view: WriteUnit)(work: AccountUnit => A): A =
-    MongoAccounts.writing(view, clock, identity, ChronicleAccounts.rules, MongoAccountUnits.effects(view, () => ())) { rows =>
-      val joined = new Joined(view, rows)
+  def joinWriting[A](view: WriteUnit)(work: AccountUnit => A): A = {
+    val changes = new AccountWrites(view, storage.limits.unit)
+    MongoAccounts.writing(view, clock, identity, ChronicleAccounts.rules, changes.effects(() => ())) { rows =>
+      val joined = new Joined(view, rows, changes)
       val answer = work(joined)
       joined.finish()
       answer
     }
+  }
 
   private abstract class Projection(view: ReadUnit) extends AccountReading {
     protected def usable(): Unit = ()
@@ -33,10 +35,9 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
     def credential(id: String): Option[String] = projected(id).filter(_.enabled).map(_.credential)
   }
 
-  private final class Joined(view: WriteUnit, rows: AccountStore) extends Projection(view) with AccountUnit {
+  private final class Joined(view: WriteUnit, rows: AccountStore, changes: AccountWrites) extends Projection(view) with AccountUnit {
     private var excludes = false
-    private var refused = Option.empty[Throwable]
-    override protected def usable(): Unit = refused.foreach(failure => throw failure)
+    override protected def usable(): Unit = changes.usable()
     def accounts: AccountStore = { usable(); store }
     private val store: AccountStore = new AccountStore {
       export rows.{indexing as _, live as _, grant as _, reconciled as _, issue as _, install as _, lockOwners as _, pin as _, endSession as _,
@@ -55,7 +56,12 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
       def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = rows.installDeclared(declared, users)
       override def installDeclared(declared: DeclaredDirectory)(users: => Vector[AccountUser]): Unit = rows.installDeclared(declared)(users)
       override def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = rows.lockOwners(declarative, imperative)
-      override def pin(users: Vector[AccountUser], credential: AccountCredential): Boolean = rows.pin(users, credential)
+      override def pin(users: Vector[AccountUser], credential: AccountCredential): Boolean = {
+        usable()
+        val live = rows.pin(users, credential)
+        if (live) mutex(credential.userId)
+        live
+      }
       override def endSession(users: Vector[AccountUser], session: AccountCredential): Unit = rows.endSession(users, session)
       override def sessions(directory: () => Vector[AccountUser]): AccountSessions & IdentityHistory = rows.sessions(directory)
       override def sessions(directory: () => Vector[AccountUser], key: String => String): AccountSessions & IdentityHistory = rows.sessions(directory, key)
@@ -77,11 +83,9 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
           private def change(owner: String)(write: => IndexingPreference): IndexingPreference = {
             val before = get(owner)
             val after = write
-            if (service == IndexingService.Chronicle && before.epoch != after.epoch) {
-              try Epochs.indexingChanged(view) catch {
-                // The shared adapter already wrote the preference. A caught admission failure must not commit it alone.
-                case NonFatal(failure) => refused = Some(failure); throw failure
-              }
+            if (service == IndexingService.Chronicle && before.epoch != after.epoch) changes.required {
+              changes.admit(2, 2L * Epochs.collection.entries)
+              Epochs.indexingChanged(view)
             }
             after
           }
@@ -104,11 +108,11 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
     }
     def activated(id: String, login: String, credential: String): Unit = {
       usable()
-      view.admit(2, Users.collection.entries + Targets.collection.entries)
+      changes.admit(2, Users.collection.entries + Targets.collection.entries)
       // A duplicate-key write aborts the transaction at the server, including account views the caller already holds.
       try Users.insert(view, StoredUser(id, login, true, false, credential)) catch {
         case error: MongoWriteException if error.getError.getCategory == com.mongodb.ErrorCategory.DUPLICATE_KEY =>
-          refused = Some(StorageFailure(StorageFailureClass.Fault, Some(MongoAccountUnits.ActivationRefused),
+          changes.refuse(StorageFailure(StorageFailureClass.Fault, Some(MongoAccountUnits.ActivationRefused),
             new IllegalStateException("an account activation refused the unit")))
           throw AccountFailure("username-unavailable")
       }
@@ -116,15 +120,18 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
     }
     def updated(id: String, credential: String, enabled: Boolean): Boolean = projected(id).exists { before =>
       val after = before.copy(credential = credential, enabled = enabled)
-      if (before != after) view.admit(1, Users.collection.entries)
-      if (Users.put(view, Some(before), after)) MongoAccountUnits.secure(view, 1)
+      if (before != after) changes.required {
+        changes.admit(2, Users.collection.entries + Epochs.collection.entries)
+        Users.put(view, Some(before), after)
+        Epochs.secure(view, 1)
+      }
       true
     }
     def finish(): Unit = {
       usable()
       // A unit that only takes exclusion still has to participate in the runtime's commit fence.
       if (excludes && !view.wrote) {
-        view.admit(1, MongoAccountUnits.exclusion.entries)
+        changes.admit(1, MongoAccountUnits.exclusion.entries)
         MongoAccountUnits.exclusion.in(view).put(Doc("_id" -> Doc.text(MongoAccountUnits.ExclusionId)))
       }
     }
@@ -136,12 +143,33 @@ private[mongodb] object MongoAccountUnits {
   private val ExclusionId = "account"
   val exclusion: Collection = Collection("ch_account_exclusion", Vector.empty)
 
-  def secure(view: WriteUnit, changes: Int): Unit = if (changes > 0) {
-    view.admit(1, Epochs.collection.entries)
-    Epochs.secure(view, changes)
+}
+
+/** Counts Chronicle's writes beside the account library's in the same unit. An effect required by an already
+  * performed write must be allowed to abort the unit even if the caller catches its failure. */
+private[mongodb] final class AccountWrites(view: WriteUnit, bounds: UnitBounds) {
+  private var documents = 0L
+  private var entries = 0L
+  private var refused = Option.empty[Throwable]
+  def refuse(failure: Throwable): Unit = if (refused.isEmpty) refused = Some(failure)
+  def usable(): Unit = refused.foreach(failure => throw failure)
+  def required[A](work: => A): A = {
+    usable()
+    try work catch { case NonFatal(failure) => refuse(failure); throw failure }
   }
-  def effects(view: WriteUnit, install: () => Unit): AccountEffects = new AccountEffects {
+  def admit(documents: Long, entries: Long): Unit = required {
+    val nextDocuments = Math.addExact(this.documents, documents)
+    val nextEntries = Math.addExact(this.entries, entries)
+    bounds.admit(nextDocuments, nextEntries)
+    view.admit(documents, entries)
+    this.documents = nextDocuments
+    this.entries = nextEntries
+  }
+  def effects(install: () => Unit): AccountEffects = new AccountEffects {
     def installing(): Unit = install()
-    def sessionEnded(owner: String, sessionId: String): Unit = secure(view, 1)
+    def sessionEnded(owner: String, sessionId: String): Unit = required {
+      admit(1, Epochs.collection.entries)
+      Epochs.secure(view, 1)
+    }
   }
 }

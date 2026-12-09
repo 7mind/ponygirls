@@ -88,18 +88,14 @@ final class MongoExpressionHints private[mongodb] (storage: StorageUnits, activi
   def read(reader: String, target: ExpressionHintTarget, field: Option[HintField], prefix: String, limit: Int): HintValues = {
     val now = clock.instant()
     val folded = TextFold.fold(prefix)
-    // The published generations' own tags that the archive's tag fields offer beside the heads' ([[published]]).
-    var generated = (Vector.empty[String], false)
     val universe: List[String] = field match {
       case None => storage.reading(readable(_, reader)); Nil
       case Some(selected) => target match {
         case _: ExpressionHintTarget.Archive if generatedTagFields(selected) =>
-          val (own, offered) = Reads.answered(storage, indexed = true, Some(statement)) { unit =>
+          return Reads.answered(storage, indexed = true, Some(statement)) { unit =>
             val owners = readable(unit, reader)
-            (heads(unit, owners, selected), published(unit, owners, folded, limit))
+            answer(now, folded, limit, heads(unit, owners, selected), published(unit, owners, folded, limit))
           }
-          generated = offered
-          own
         case _: ExpressionHintTarget.Archive => storage.reading(unit => heads(unit, readable(unit, reader), selected))
         case _: ExpressionHintTarget.ActivityCollectors =>
           val rows = activity.read(reader, now, statement)
@@ -120,6 +116,10 @@ final class MongoExpressionHints private[mongodb] (storage: StorageUnits, activi
           }}
       }
     }
+    answer(now, folded, limit, universe, (Vector.empty, false))
+  }
+
+  private def answer(now: java.time.Instant, folded: String, limit: Int, universe: List[String], generated: (Vector[String], Boolean)): HintValues = {
     val distinct = universe.distinct.filter(value => TextFold.fold(value).startsWith(folded))
     def bytes(value: String): Int = value.getBytes(UTF_8).length
     // The published tags come as candidates already: the first `limit` of them in this order, so the first `limit`

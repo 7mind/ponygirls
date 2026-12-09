@@ -125,12 +125,18 @@ final class MongoActivityTest extends munit.FunSuite {
       cost("ActivityIndex.summary, an owner's collectors", ordinary ++ Epoch, Nil)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
       cost("ActivityIndex.claimOrderSummary", ordinary ++ Queue ++ Epoch, whole)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
       cost("ActivityIndex.claimOrderJobs", ordinary ++ Queue ++ Epoch, whole)(assertEquals(index.claimOrderJobs("a", claimed(50)).jobs.size, 5))
+      val badCursor = jobs(50, Some("not an encoded cursor"))
+      val refused = log.during {
+        assertEquals(intercept[DomainError](index.jobs("a", badCursor)).code, "invalid")
+        assertEquals(intercept[DomainError](index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(badCursor, None))).code, "invalid")
+      }
+      assert(!refused.exists(_.collection == "ch_epochs"), "a page that failed materialization did not reach its epoch check")
       // What the hints of an expression read: no profile is asked, and every statement of the read travels under its
       // bound, the reads of the viewer by its id among them.
       val hinted = log.during(assertEquals(index.read("a", at, 5.seconds).jobs.size, 5))
-      assertEquals(hinted.map(_.named).toList, Viewer.take(2) ++ List(Preference) ++ Owned ++ List(Described) ++ Epoch)
+      assertEquals(hinted.map(_.named).toList, Viewer.take(2) ++ List(Preference) ++ Owned ++ List(Described))
       val store = ServerSuite.Limits.statement.toMillis
-      assertEquals(hinted.map(_.bound).toList, List.fill(9)(Some(5000L)))
+      assertEquals(hinted.map(_.bound).toList, List.fill(7)(Some(5000L)))
       assertEquals(log.during { index.jobs("a", jobs(50, None)); () }.map(_.bound).toList, List.fill(10)(Some(store)), "Activity's own reads have the store's bound of a statement")
     } finally log.close()
   }}

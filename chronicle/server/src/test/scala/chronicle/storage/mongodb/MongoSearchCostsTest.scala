@@ -33,6 +33,7 @@ final class MongoSearchCostsTest extends munit.FunSuite {
   private val Acl = List(User, "ch_members query")
   private val IndexedAcl = Acl :+ "ponygirls_indexing_preferences query"
   private val Target = "ch_targets query"
+  private val Profile = "ch_profiles query"
   private val Words = "ch_words aggregate"
   private val Scopes = "ch_published aggregate"
   private val More = "ch_published getmore"
@@ -94,16 +95,16 @@ final class MongoSearchCostsTest extends munit.FunSuite {
       cost("a lexical search under a scope of ids and of a producer's id", IndexedAcl ++ List(Sessions, Carrying, Words) ++ hits ++ frame)(
         assertEquals(lexical("copper", SessionScope(sessions.take(3), List("session")), ReadBudget.unrestricted), 30))
       // A semantic search: the corpus as a whole, then the window, whose answer comes in two parts.
-      val semantic = cost("a semantic search, under a budget", IndexedAcl ++ List(Target, Scopes, Scopes, More, Words, Scopes, Sessions, Rows, Described, Rows) ++ frame)(assertEquals(ranked(SearchMode.Semantic, "", SessionScope.none, admitted), 30))
+      val semantic = cost("a semantic search, under a budget", IndexedAcl ++ List(Target, Profile, Scopes, Scopes, More, Words, Scopes, Sessions, Rows, Described, Rows) ++ frame)(assertEquals(ranked(SearchMode.Semantic, "", SessionScope.none, admitted), 30))
       val window = one(semantic, Scopes, 1)
       assertEquals((window.plan, window.documents), (Some(ByOwner), 30L + pieces), "the scope documents and the vectors that their runs hold, and no other vector")
       assert(window.keys >= 30L + pieces && window.keys <= 2 * 30L + pieces, s"each run a range of keys: $window")
-      val scoped = one(cost("a semantic search under a scope", IndexedAcl ++ List(Target, Scopes, Sessions, Scopes, Words, Scopes) ++ hits ++ frame)(
+      val scoped = one(cost("a semantic search under a scope", IndexedAcl ++ List(Target, Profile, Scopes, Sessions, Scopes, Words, Scopes) ++ hits ++ frame)(
         assertEquals(ranked(SearchMode.Semantic, "", SessionScope(sessions.take(3), Nil), ReadBudget.unrestricted), 3)), Scopes, 1)
       assertEquals((scoped.plan, scoped.documents), (Some(ByKey), 3L + 30L), "the scope's documents and their vectors")
-      cost("a hybrid search of two words", IndexedAcl ++ List(Target, Scopes, Scopes, More, Words, Words, Words, Words, "ch_words getmore", Words, Scopes) ++ hits ++ frame)(
+      cost("a hybrid search of two words", IndexedAcl ++ List(Target, Profile, Scopes, Scopes, More, Words, Words, Words, Words, "ch_words getmore", Words, Scopes) ++ hits ++ frame)(
         assertEquals(ranked(SearchMode.Hybrid, "copper quarry", SessionScope.none, ReadBudget.unrestricted), 30))
-      cost("a hybrid search of the empty text", IndexedAcl ++ List(Target, Scopes, Scopes, More, Words, Scopes) ++ hits ++ frame)(assertEquals(ranked(SearchMode.Hybrid, "", SessionScope.none, ReadBudget.unrestricted), 30))
+      cost("a hybrid search of the empty text", IndexedAcl ++ List(Target, Profile, Scopes, Scopes, More, Words, Scopes) ++ hits ++ frame)(assertEquals(ranked(SearchMode.Hybrid, "", SessionScope.none, ReadBudget.unrestricted), 30))
       // Facets and the tag catalog. Under a scope, and with a malformed filter, the corpus as a whole is asked first.
       val counted = one(cost("facets", IndexedAcl ++ List(Scopes) ++ frame)(assertEquals(storage.facets("a", none, SessionScope.none, ReadBudget.unrestricted).tags.map(_.value), List("made", "synthetic"))), Scopes)
       assertEquals((counted.plan, counted.keys, counted.documents), (Some(ByOwner), 30L, 30L))

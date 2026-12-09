@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{ActivityClaimOrderView, Check, CorpusExpressionHintIndex, DomainError, EmbeddingSpaceDescriptor, ExpressionHintIndex, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords,
+import chronicle.{ActivityClaimOrderView, Check, CorpusExpressionHintIndex, DomainError, EmbeddingSpaceDescriptor, ExpressionHintIndex, IndexPolicy, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords,
   SessionScope, SessionScopePolicy, TagSearchPolicy, TagSearchQuery, TextFold}
 import chronicle.api.{Facet, FacetsResult, SearchCountScope, SearchFilter, SearchHit, SearchMode, SearchQuery, SearchResult}
 import io.circe.Json
@@ -158,18 +158,21 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
   }
   private def refusal(check: => Unit): Option[DomainError] = try { check; None } catch { case refused: DomainError => Some(refused) }
   private def current(facts: Facts): Unit = Check(facts.stale == 0L, "unavailable", "a visible publication is not in the current passage format")
-  /** What a semantic leg refuses of the reader and of the corpus as a whole (`IndexProfiles.semantic`): a reader
-    * that is no enabled user; a target that is no profile of this deployment; and, of what the reader's corpus
-    * holds, the reader's target, where the reader has a source, or the profile of a publication that is not of the
-    * configured embedding space. */
+  /** Check the unscoped, index-eligible corpus, including sources that have no publication yet. */
   private def semantic(unit: ReadUnit, of: Reader, within: Option[FiniteDuration]): Unit = {
     Check(of.enabled, "unauthorized", "owner disabled")
     if (of.reads) {
       val ownIndexing = of.eligibility(of.id).allowed
       val target = Option.when(ownIndexing)(Targets.get(unit, of.id, within).map(_.profile)).flatten
-      Check(!ownIndexing || target.exists(executable.knownProfiles), "unavailable", "index profile has no verified descriptor")
+      val policies = IndexPolicy.values.iterator.map(_.toString).toSet
+      def registered(profile: String): Boolean = Registry.get(unit, profile, within).exists(row => policies(row.policy))
+      Check(!ownIndexing || target.exists(profile => executable.knownProfiles(profile) && registered(profile)), "unavailable", "index profile has no verified descriptor")
       val facts = SearchStatements.facts(of.owners).in(unit, within)
-      Check(facts.profiles.forall(compatible) && (!ownIndexing || target.exists(compatible) || !SearchStatements.owning(Vector(of.id)).in(unit, within)), "unavailable",
+      val unknown = of.owners.filterNot(_ == of.id).filterNot { owner =>
+        Targets.get(unit, owner, within).exists(target => registered(target.profile))
+      }
+      val suspect = if (ownIndexing && !target.exists(compatible)) of.id +: unknown else unknown
+      Check(facts.profiles.forall(compatible) && (suspect.isEmpty || !SearchStatements.owning(suspect).in(unit, within)), "unavailable",
         "visible publications or owner targets have an unknown or incompatible embedding profile")
     }
   }
@@ -181,8 +184,14 @@ private[mongodb] trait SearchPorts extends SearchIndex with StorageUnits {
     if (!of.enabled) Vector.empty else {
       val named = Sources.all(unit, scope.sessionIds.distinct, within).values.filter(source => !source.tombstone && of.readable.contains(source.owner)).map(_.id)
       val producers = scope.producerSessionIds.distinct
-      val carrying = if (producers.isEmpty) Vector.empty else SearchStatements.carrying(of.readable, producers, SessionScopePolicy.resolutionRows).in(unit, within)
-      val sessions = (named ++ carrying.groupMap(_._1)(_._2).values.flatMap(sources => SessionScopePolicy.named(of.id, sources.toList)).map(_.id)).toVector.distinct
+      val own = if (producers.isEmpty) Vector.empty else SearchStatements.carrying(Vector(of.id), producers, SessionScopePolicy.resolutionRows).in(unit, within)
+      SessionScopePolicy.bounded(own.size)
+      val shadowed = own.iterator.map(_._1).toSet
+      val unowned = producers.filterNot(shadowed)
+      val shared = of.readable.filterNot(_ == of.id)
+      val carrying = if (unowned.isEmpty || shared.isEmpty) Vector.empty else
+        SearchStatements.carrying(shared, unowned, SessionScopePolicy.resolutionRows - own.size).in(unit, within)
+      val sessions = (named ++ (own ++ carrying).map(_._2.id)).toVector.distinct
       SessionScopePolicy.bounded(sessions.size)
       sessions
     }

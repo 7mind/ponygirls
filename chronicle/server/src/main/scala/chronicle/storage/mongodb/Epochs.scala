@@ -38,7 +38,6 @@ private[mongodb] object Epochs {
     if (!collection.in(unit).update(Filters.eq("_id", counter), Doc("$inc" -> Doc(Field -> Doc.long(delta))))) throw unavailable(counter)
 
   def indexingChanged(unit: WriteUnit): Unit = {
-    unit.admit(2, 2L * collection.entries)
     advance(unit, Security, 1L)
     advance(unit, Indexing, 1L)
   }

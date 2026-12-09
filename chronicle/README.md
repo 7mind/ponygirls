@@ -1479,7 +1479,9 @@ has a part of its own below):
   and the unit does not run: the keys of this storage compare as their bytes, and under another collation two ids
   that differ can be one key (the runtime's `Direct.ensure`).
 - **Accounts.** `MongoAccountUnits` joins the shared account adapter and Chronicle's user projection in the same
-  unit. `RunAuthorization` checks a browser credential and reads the security epoch from one snapshot. An enabled
+  unit. A successful credential pin participates in the runtime's commit fence, even without any other write.
+  Required epoch writes cannot be abandoned while committing the account change. `RunAuthorization` checks a browser
+  credential and reads the security epoch from one snapshot. An enabled
   reader can read its own sources and those of enabled users in a shared group; indexed reads and claims consult
   the source owner's preference in that same unit. The owner mutation port that writes sharing and purge is not
   yet built.
@@ -2067,9 +2069,10 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   microseconds, each tag among the session's tags) and the scope. **A piece is of the corpus exactly when a run of
   its source's scope document holds its generation and its ordinal**: an entry of a staged generation, of a replaced
   lineage or of a piece that a later version wrote again is in no run, whether or not a retirement has removed it. A
-  scope's sessions are taken among the sessions the reader may read, published or not, by two statements at the
-  most (the ids, and the sources that carry a producer's session id, by the index of an owner's producers); more
-  than 1,000 are refused `invalid`, never cut, also for a reader whose indexing is off.
+  scope's sessions are taken among the sessions the reader may read, published or not: by archive ID, by the
+  reader's own producer IDs, then by shared producer IDs not shadowed by the reader's. More than 1,000 distinct
+  results are refused `invalid`, never cut, also for a reader whose indexing is off. Semantic search verifies
+  that eligible owners with visible sources have registered targets, including unpublished sources outside the scope.
 - **Lexical.** The language is `words` (`chronicle.SearchWords`), as on ClickHouse, and `MongoSearchTest` holds the
   store equal to the in-memory reference over generated texts. One statement over the entries: by the index, the
   owners' entries that hold the first word; of each fetched entry the other words and the scope; the score from

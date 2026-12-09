@@ -74,46 +74,41 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
     val profiles = declaration.profiles
     val registered = Registry.registering(unit, profiles.profiles)
 
-    // 3. The users: all disabled, then the declared ones written in their order, over the users as the unit read them.
-    val known = Users.all(unit).map(user => user.id -> user).toMap
     val declared = declaration.users
     DeclaredDirectoryRule(declared.map(user => user.id -> user.login))
-    val holders = mutable.Map.from(known.valuesIterator.map(user => user.login -> user.id))
-    val stated = declared.map { user =>
-      if (holders.get(user.login).exists(_ != user.id))
-        throw StorageFailure(StorageFailureClass.Fault, Some(LifecyclePorts.LoginHeld), new IllegalStateException("a login is held by one user of the store"))
-      known.get(user.id).foreach(was => holders.remove(was.login))
-      holders(user.login) = user.id
-      StoredUser(user.id, user.login, user.enabled, user.admin, user.credential)
-    }
     val accountsEnabled = declaration.accountsEnabled
-    val active = if (accountsEnabled) MongoAccountLifecycle.activeProjections(unit).map { projection =>
-      val previous = known.getOrElse(projection.id, throw DomainError("internal", "active imperative account without a user row"))
-      previous.copy(enabled = true, credential = projection.passwordHash)
-    } else Vector.empty
-    val named = (stated.iterator ++ active.iterator).map(_.id).toSet
-    // The declared users first and in their order: the order in which each login was found free.
-    val users = stated ++ active ++ known.valuesIterator.filterNot(user => named(user.id)).map(_.copy(enabled = false))
-    val differing = users.filterNot(user => known.get(user.id).contains(user))
-    val changes = differing.count(user => known.get(user.id).exists(user.changes))
-
     val directory = DeclaredUsers.directoryOf(declared)
     val managed = declaration.tokens.map(token => ManagedToken(token.id.toString, token.owner, token.hash, token.name,
       ChronicleAccounts.stored(token.scopes, token.operateJobs))).toVector
-
-    // 5. The targets.
-    val targets = Targets.all(unit)
-    val preferred = OwnerTarget(profiles.preferred.profile, 0L)
-    val untargeted = users.map(_.id).filterNot(targets.contains)
-
-    // 6. The jobs' step as it is decided, and the unit's bound over every document that the phase writes.
     val jobs = startJobs(unit)
-    val written = (if (laidOut) Vector.empty else LifecyclePorts.laying) ++ registered.map(_._1) ++ differing.map(_ => Users.collection) ++
-      (if (changes > 0) Vector(Epochs.collection) else Vector.empty) ++ untargeted.map(_ => Targets.collection)
-    limits.unit.admit(jobs.documents + written.size, jobs.indexEntries + written.map(_.entries.toLong).sum)
+    val writes = new AccountWrites(unit, limits.unit)
 
-    unit.admit(jobs.documents + written.size, jobs.indexEntries + written.map(_.entries.toLong).sum)
     def project(): Unit = {
+      // The shared installation has ruled out imperative name collisions before judging retained projection logins.
+      val known = Users.all(unit).map(user => user.id -> user).toMap
+      val holders = mutable.Map.from(known.valuesIterator.map(user => user.login -> user.id))
+      val stated = declared.map { user =>
+        if (holders.get(user.login).exists(_ != user.id))
+          throw StorageFailure(StorageFailureClass.Fault, Some(LifecyclePorts.LoginHeld), new IllegalStateException("a login is held by one user of the store"))
+        known.get(user.id).foreach(was => holders.remove(was.login))
+        holders(user.login) = user.id
+        StoredUser(user.id, user.login, user.enabled, user.admin, user.credential)
+      }
+      val active = if (accountsEnabled) MongoAccountLifecycle.activeProjections(unit).map { projection =>
+        val previous = known.getOrElse(projection.id, throw DomainError("internal", "active imperative account without a user row"))
+        previous.copy(enabled = true, credential = projection.passwordHash)
+      } else Vector.empty
+      val named = (stated.iterator ++ active.iterator).map(_.id).toSet
+      val users = stated ++ active ++ known.valuesIterator.filterNot(user => named(user.id)).map(_.copy(enabled = false))
+      val differing = users.filterNot(user => known.get(user.id).contains(user))
+      val changes = differing.count(user => known.get(user.id).exists(user.changes))
+      val targets = Targets.all(unit)
+      val preferred = OwnerTarget(profiles.preferred.profile, 0L)
+      val untargeted = users.map(_.id).filterNot(targets.contains)
+      val written = (if (laidOut) Vector.empty else LifecyclePorts.laying) ++ registered.map(_._1) ++ differing.map(_ => Users.collection) ++
+        (if (changes > 0) Vector(Epochs.collection) else Vector.empty) ++ untargeted.map(_ => Targets.collection)
+      writes.admit(jobs.documents + written.size, jobs.indexEntries + written.map(_.entries.toLong).sum)
+
       jobs.write(unit)
       if (!laidOut) {
         Layout.write(unit)
@@ -126,7 +121,7 @@ private[mongodb] trait LifecyclePorts extends ArchiveLifecycle with AccessEpochs
     }
     try {
       MongoAccounts.initializeLayout(unit)
-      MongoAccounts.writing(unit, Clock.systemUTC(), identity, ChronicleAccounts.rules, MongoAccountUnits.effects(unit, () => project()))(
+      MongoAccounts.writing(unit, Clock.systemUTC(), identity, ChronicleAccounts.rules, writes.effects(() => project()))(
         _.install(accountsEnabled, directory, directory.users, Some(managed)))
     } catch { case failure: AccountFailure => throw DomainError(failure.code, PostgresLifecycle.installationRefused) }
     jobs.filled
