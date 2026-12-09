@@ -60,7 +60,6 @@ private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extend
     view.in(Artifacts.collection).count(filter,None)
   def receipts(id: String,path: String): Vector[Receipt] =
     all(Receipts,Query(Filters.and(forArtifact(id),Filters.eq(Path,exact(path)))).sorted(Sorts.ascending(Offset)))(receipt)
-  override def uploadReceipts(a: Artifact): Vector[Receipt] = all(Receipts,Query(forArtifact(a.id)))(receipt)
   override def receiptCount(a: Artifact): Long = countReceipts(a.id)
   protected def countReceipts(id: String): Long = view.in(Receipts.collection).count(forArtifact(id),None)
   def oneTime(hash: String): Option[OneTimeGrant] = find(OneTime,hash)(MetadataDocuments.oneTime)

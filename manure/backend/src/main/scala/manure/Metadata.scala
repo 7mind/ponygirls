@@ -74,8 +74,7 @@ trait MetadataReads:
   def reservation: Long
   def sessions(user: Option[String]): Long
   def receipts(id: String, path: String): Vector[Receipt]
-  def uploadReceipts(a: Artifact): Vector[Receipt] = a.manifest.filterNot(_.directory).flatMap(e => receipts(a.id,e.path))
-  def receiptCount(a: Artifact): Long = uploadReceipts(a).size.toLong
+  def receiptCount(a: Artifact): Long = a.manifest.iterator.filterNot(_.directory).map(e => receipts(a.id,e.path).size.toLong).sum
   def oneTime(hash: String): Option[OneTimeGrant]
   def content(hash: String): Option[ContentGrant]
   /** What the store keeps of the artifact's values beside them ([[Editing]]); none for an artifact that was never

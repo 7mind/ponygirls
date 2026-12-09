@@ -19,7 +19,6 @@ trait Payloads:
   def receiptValid(a: Artifact, r: Receipt): Boolean
   def truncateTo(a: Artifact, path: String, end: Long): Unit
   def complete(a: Artifact, live: Boolean): Boolean
-  def stagedFileComplete(a: Artifact,e: ManifestEntry): Boolean
   def structureComplete(a: Artifact, live: Boolean): Boolean
   def publish(a: Artifact, fault: String => Unit): Unit
   def forceLive(a: Artifact, fault: String => Unit): Unit
@@ -106,24 +105,19 @@ final class FilesystemPayloads(root: ConfinedDirectory, limits: Limits) extends 
       val topology = root.tree(name(base), limits.cleanupEntries, 65).map(e => e.name.value -> e.directory).toMap
       a.manifest.forall { e =>
         if e.directory then topology.get(e.path).contains(true)
-        else topology.get(e.path).contains(false) && fileMatches(base,e,hashes)
+        else topology.get(e.path).contains(false) && Using.resource(root.openExistingFile(name(base + "/" + e.path), ExistingFileAccess.ReadOnly)) { file =>
+          if file.size() != e.size then false
+          else if !hashes then true
+          else
+            val hash = MessageDigest.getInstance("SHA-256")
+            var offset = 0L
+            while offset < e.size do
+              val bytes = file.read(offset, math.min(1048576L,e.size-offset).toInt)
+              Require(bytes.nonEmpty, "unavailable"); hash.update(bytes); offset += bytes.length
+            SecretCodec.hex(hash.digest()) == e.sha256
+        }
       }
     catch case _: IOException | _: DomainError => false
-  def stagedFileComplete(a: Artifact,e: ManifestEntry): Boolean =
-    try fileMatches(prefix(a,false),e,true)
-    catch case _: IOException | _: DomainError => false
-  private def fileMatches(base: String,e: ManifestEntry,hashes: Boolean): Boolean =
-    Using.resource(root.openExistingFile(name(base + "/" + e.path), ExistingFileAccess.ReadOnly)) { file =>
-      if file.size() != e.size then false
-      else if !hashes then true
-      else
-        val hash = MessageDigest.getInstance("SHA-256")
-        var offset = 0L
-        while offset < e.size do
-          val bytes = file.read(offset, math.min(1048576L,e.size-offset).toInt)
-          Require(bytes.nonEmpty, "unavailable"); hash.update(bytes); offset += bytes.length
-        SecretCodec.hex(hash.digest()) == e.sha256
-    }
   private def forceTree(a: Artifact, live: Boolean): Unit =
     val base = prefix(a,live)
     val topology = root.tree(name(base),limits.cleanupEntries,65)

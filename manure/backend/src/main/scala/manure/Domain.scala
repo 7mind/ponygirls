@@ -225,15 +225,6 @@ object UploadRules:
     Require(offset >= 0 && offset <= size && length.toLong <= size - offset && size > 0, "invalid-range")
     if offset + length < size then Require(length == limits.chunkBytes && offset % limits.chunkBytes == 0, "invalid-range")
     else Require(if size > limits.chunkBytes then offset % limits.chunkBytes == 0 else offset == 0, "invalid-range")
-  def chunkCount(size: Long,chunkBytes: Int): Long =
-    if size == 0 then 0L else 1L + (size - 1L) / chunkBytes
-  /** Counts the grid slots covered by merged ranges, including the possibly short last slot. */
-  def missingChunks(size: Long,chunkBytes: Int,covered: Vector[(Long,Long)]): Long =
-    val total = chunkCount(size,chunkBytes)
-    total - covered.iterator.map { (start,end) =>
-      val until = if end == size then total else end / chunkBytes
-      math.max(0L,until - chunkCount(start,chunkBytes))
-    }.sum
   def ranges(rows: Vector[Receipt], size: Long): Vector[(Long, Long)] =
     rows.map(r => (math.max(0L, r.offset), math.min(size, r.offset + r.length)))
       .filter((s,e) => e > s).sortBy(_._1).foldLeft(Vector.empty[(Long, Long)]) { (out, next) =>

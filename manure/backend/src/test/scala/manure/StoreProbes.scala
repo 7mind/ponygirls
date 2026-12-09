@@ -172,9 +172,6 @@ final class GatedPayloads(underlying: Payloads,gate: WatchedGate) extends Payloa
   def receiptValid(a: Artifact,r: Receipt): Boolean = mutating("receiptValid")(underlying.receiptValid(a,r))
   def truncateTo(a: Artifact,path: String,end: Long): Unit = mutating("truncateTo")(underlying.truncateTo(a,path,end))
   def complete(a: Artifact,live: Boolean): Boolean = mutating("complete")(underlying.complete(a,live))
-  def stagedFileComplete(a: Artifact,e: ManifestEntry): Boolean =
-    if !gate.readingHeld && !gate.mutatingHeld then throw new IllegalStateException("file verification outside the gate")
-    underlying.stagedFileComplete(a,e)
   def structureComplete(a: Artifact,live: Boolean): Boolean = mutating("structureComplete")(underlying.structureComplete(a,live))
   def publish(a: Artifact,fault: String => Unit): Unit = mutating("publish")(underlying.publish(a,fault))
   def forceLive(a: Artifact,fault: String => Unit): Unit = mutating("forceLive")(underlying.forceLive(a,fault))
