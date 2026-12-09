@@ -21,16 +21,16 @@ private[clickhouse] class MetadataReading(protected val rows: UnitRows,held: => 
       val page = range(kind,prefix,after,ScanPage,false)
       Option.when(page.nonEmpty)(page -> Option.when(page.size == ScanPage)(page.lastOption.map(_.key)))
     }}.flatten
-  protected def select[A](kind: String,sql: String,parameters: List[(String,Parameter)])(decode: ponygirls.clickhouse.Record => A): Vector[A] =
-    rows.select(SnapshotQuery(sql,List(SnapshotTable("current_rows",kind,"")),parameters))(decode)
+  protected def select[A](kind: String,start: String,sql: String,parameters: List[(String,Parameter)])(decode: ponygirls.clickhouse.Record => A): Vector[A] =
+    rows.select(SnapshotQuery(sql,List(SnapshotTable("current_rows",kind,start)),parameters))(decode)
   // Key-only reads for cleanup; edit bodies and manifests may be much bigger than their keys.
   protected def keys(kind: String,start: String,after: Option[String],limit: Int): Vector[String] =
     if limit <= 0 then Vector.empty
     else
       val bound = after.toList.map(key => "after" -> Parameter.Text(key))
-      val where = if after.isDefined then " AND key > {after:String}" else ""
-      select(kind,s"SELECT key FROM current_rows WHERE startsWith(key,{start:String})$where ORDER BY key LIMIT {limit:UInt64}",
-        List("start" -> Parameter.Text(start),"limit" -> Parameter.Whole(limit.toLong)) ++ bound)(_.text("key"))
+      val where = if after.isDefined then " WHERE key > {after:String}" else ""
+      select(kind,start,s"SELECT key FROM current_rows$where ORDER BY key LIMIT {limit:UInt64}",
+        ("limit" -> Parameter.Whole(limit.toLong)) :: bound)(_.text("key"))
   protected def allKeys(kind: String,start: String): Iterator[String] =
     Iterator.unfold(Option(Option.empty[String])) { cursor => cursor.flatMap { after =>
       val page = keys(kind,start,after,ScanPage)
@@ -54,10 +54,10 @@ private[clickhouse] class MetadataReading(protected val rows: UnitRows,held: => 
     val listings = scan(Listed,"").map(decode[Artifact]).toVector
     artifactsFor(CataloguePolicy.select(listings,selection).map(_.id))
   def externalPassword(id: String): Option[ExternalPasswordSecret] = rows.get(Password,id).map(row => ExternalPasswordSecret(row.body))
-  def reservation: Long = select(Listed,"SELECT sum(n1) AS bytes FROM current_rows",Nil)(_.whole("bytes")).head
+  def reservation: Long = select(Listed,"","SELECT sum(n1) AS bytes FROM current_rows",Nil)(_.whole("bytes")).head
   def sessions(user: Option[String]): Long =
     val filter = if user.isDefined then " AND s2 = {owner:String}" else ""
-    select(Listed,s"SELECT count() AS sessions FROM current_rows WHERE s1 != {ready:String}$filter",
+    select(Listed,"",s"SELECT count() AS sessions FROM current_rows WHERE s1 != {ready:String}$filter",
       ("ready" -> Parameter.Text(UploadState.Ready.wire)) :: user.toList.map(u => "owner" -> Parameter.Text(u)))(_.whole("sessions")).head
   def receipts(id: String,path: String): Vector[Receipt] = scan(Receipts,prefix(id) + prefix(path)).map(decode[Receipt]).toVector
   def oneTime(hash: String): Option[OneTimeGrant] = rows.get(Onetime,hash).map(decode[OneTimeGrant])
@@ -79,6 +79,7 @@ private[clickhouse] final class MetadataWriting(unit: WritingUnit,projection: Se
   import MetadataRows.{given,*}
 
   override def accounts: AuthTxn = unit.accounts
+  private lazy val projected = search()
   private val DeletePage = 1000
   private def exists(id: String): Boolean = rows.get(Artifacts,id).nonEmpty
   private def store(row: Row): Unit = if !rows.get(row.kind,row.key).contains(row) then rows.put(row)
@@ -87,12 +88,12 @@ private[clickhouse] final class MetadataWriting(unit: WritingUnit,projection: Se
     store(header(a))
     store(listed(a))
     store(text(Manifests,a.id,a.manifestJson))
-    rows.kept(projection.put(search(),a))
+    rows.kept(projection.put(projected,a))
   def delete(id: String): Boolean =
     if !exists(id) then false
     else if revokeArtifact(id) then true
     else
-      rows.kept(projection.remove(search(),id))
+      rows.kept(projection.remove(projected,id))
       val versions = keys(SearchVersion,prefix(id),None,DeletePage + 1)
       versions.take(DeletePage).foreach(rows.delete(SearchVersion,_))
       if versions.size > DeletePage then true
@@ -166,6 +167,6 @@ private[clickhouse] final class MetadataWriting(unit: WritingUnit,projection: Se
   def revokeArtifact(id: String): Boolean = revoke(g => range(g.of,prefix(id),None,DeletePage + 1,false).map(_.body))
   def revokeCredential(user: String,token: String): Boolean = revoke(g => range(g.by,prefix(user) + prefix(token),None,DeletePage + 1,false).map(_.body))
   def sweepGrants(now: Double): Boolean = revoke { grants =>
-    select(grants.kind,"SELECT key FROM current_rows WHERE reinterpretAsFloat64(n1) <= reinterpretAsFloat64({now:Int64}) ORDER BY key LIMIT {limit:UInt64}",
+    select(grants.kind,"","SELECT key FROM current_rows WHERE reinterpretAsFloat64(n1) <= reinterpretAsFloat64({now:Int64}) ORDER BY key LIMIT {limit:UInt64}",
       List("now" -> Parameter.Whole(java.lang.Double.doubleToRawLongBits(now)),"limit" -> Parameter.Whole(DeletePage.toLong + 1L)))(_.text("key"))
   }
