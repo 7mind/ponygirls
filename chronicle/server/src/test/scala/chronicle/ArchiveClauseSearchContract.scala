@@ -186,6 +186,21 @@ abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,ranking: String
     assertEquals(places(found,one),List(piece(published(s,one),"m0",12,"copper")))
   }}
 
+  test("ruling 6 of the unit, an excluded term of two words (4.6, OR.R13): `copper NOT (zinc tin)` is one clause whose one excluded term has the two items, and a found passage is left out when it holds every word of that term: of four sessions of one piece that holds `copper`, with neither of the two words, with `zinc` alone, with `tin` alone and with both, the first three are rows and are counted and the fourth is neither, in the default mode and by meaning; two excluded terms of one word each, `copper NOT zinc NOT tin`, leave the first alone") { withStore { s =>
+    val List(neither,zinc,tin,both)=List("wire" -> "a copper wire","sheet" -> "copper and zinc","plate" -> "copper and tin","alloy" -> "copper with zinc and tin").zipWithIndex.map { case ((title,text),n) => publish(s,"a",head(s"$title notes",List(text)),_ => at(0.1*(n+1))) }: @unchecked
+    val q=card("copper NOT (zinc tin)")
+    ArchiveClauses.route(q,ArchiveExpression.parse(q.expression)) match {
+      case ClauseRoute.Clauses(List(clause)) => assertEquals((clause.text,clause.excluded.map(_.items),clause.filter),("copper",Set(List("zinc","tin")),ArchiveExpression.True))
+      case other => fail(s"not one clause: $other")
+    }
+    // Without the exclusion every one of the four is found: what is left out below is left out by the excluded term.
+    assertEquals(answer(search(s,card("copper"))).map((found,total,more) => (found.toSet,total,more)),Right((Set(neither,zinc,tin,both),4L,false)))
+    assertEquals((answer(search(s,q)).map((found,total,more) => (found.toSet,total,more)),answer(search(s,card("mode:semantic copper NOT (zinc tin)")))),
+      (Right((Set(neither,zinc,tin),3L,false)),Right((List(neither,zinc,tin),3L,false))))
+    // The other expression: two excluded terms, each of one word, and a passage is left out when it holds either.
+    assertEquals((answer(search(s,card("copper NOT zinc NOT tin"))),answer(search(s,card("mode:semantic copper NOT zinc NOT tin")))),(Right((List(neither),1L,false)),Right((List(neither),1L,false))): (Answer,Answer))
+  }}
+
   test("F4 (OR.R28): under a field that leaves few pieces the window is of the sessions that pass it: `project:rare needle` finds the three sessions of the project in the order of their nearest pieces, each with its two nearest pieces as evidence, where more pieces than a window of another project are nearer") { withStore { s =>
     filler(s,beyondWindow,project="other")
     val rare=List.tabulate(3)(n => publish(s,"a",head(s"rare $n",List.tabulate(10)(i => s"rare session $n passage $i"),project="rare"),i => at(0.3+0.01*(10*n+i))))
