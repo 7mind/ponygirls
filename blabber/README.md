@@ -126,6 +126,15 @@ in {
   past their retention.
 - **Upgrade to the release whose account tables gain three columns** (`shared/service-auth/README.md`, "A first start of this release on a database"): make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again; the previous
   release keeps starting and serving on the database afterwards.
+- **PostgreSQL retrieval upgrade (v6).** Stop old readers and workers and take a tested pre-upgrade restore point,
+  subject to message retention. The first `migrate` (or `serve`'s layout step) rebuilds the `blabber` lexical
+  namespace before serving, logs the result, and resumes if interrupted. It does not embed or replace vectors and
+  publications. Lexical and hybrid results change. An owned-server rehearsal took 8.079 s for 10,000 chunks
+  (1,238/s) and 70.745 s for 100,000 (1,414/s), excluding DDL and normal startup. An old executable can only
+  search still-retained legacy `tsvector` and parked token values; the new binary no longer writes those columns,
+  and old chunk writes fail the v6 constraints. Roll back by restoring the pre-upgrade database and replaying any
+  later authoritative writes under the old layout, or with a separately rehearsed old-layout rebuild. See the
+  [adapter runbook](../shared/retrieval-postgres/README.md#offline-upgrade-from-v1v5).
 - **Proxy and the public origin.** A listener of its own on `ports.blabber` (8448): `/api/` to the backend with the
   stack's WebSocket headers, buffering off, a read timeout of 90 s (above the longest pull and the live socket's ping
   interval), nginx's error log off, a backend failure answered `503` with a fixed `Failure` (`application/json` whatever
@@ -1289,10 +1298,8 @@ counted nothing else; its ten rows of such bodies were 70 MiB.
   (`unit-too-long`) and is at most one block of 1 048 448 row versions and 256 MiB (`unit-too-large`). No request
   comes near either ("Costs" below). Retention deletes a part a unit and goes on in the next.
 - **A unit that only reads sees one state**, from its first call to its last, and waits for no writer.
-- **Search by words** is the retrieval adapter's rule on this store (`words-v1`: every word of the query, folded, no
-  stemming and no query syntax), where PostgreSQL has English stemming and the `websearch` syntax. A search costs
-  what its scope holds: a member of 512 rooms that hold half of a store of 100 000 messages waits six seconds
-  ("Search at a chat's size").
+- **Search by words** uses the shared lexical rule on this store and on PostgreSQL. The six-second measurement for
+  a member of 512 rooms in a store of 100 000 messages ("Search at a chat's size") predates this rule.
 - **A start costs two units of work a room**, whatever changed, and a staged `INSERT` for each message it projects
   ("Search at a chat's size"): 2.5 minutes for 100 000 messages in 1 024 rooms where nothing changed, 65 minutes
   where every message is projected.

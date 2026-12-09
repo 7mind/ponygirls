@@ -361,6 +361,8 @@ where PostgreSQL and ClickHouse fail with an `IllegalStateException`.
    projection of what it holds (`outstanding`, then `putAll` and `backfillPublishedOwners` for what it names, in
    units within the bound: at most 12 500 small new sources a unit); the worker over `index.units(store)`.
 
+An earlier layout-1 store is refused as `config` with a rebuild diagnostic; start empty or transfer from PostgreSQL.
+
 ## Failures
 
 A refusal of the port is a `RetrievalError`. The store's own failures reach a caller as the runtime raises them: the
