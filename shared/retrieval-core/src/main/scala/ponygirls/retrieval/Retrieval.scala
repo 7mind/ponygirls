@@ -4,11 +4,15 @@ import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.time.Instant
+import scala.annotation.tailrec
+import scala.concurrent.duration.FiniteDuration
 
 /** Closed set of query-time `unavailable` reasons; `text` is the fixed client-safe message. */
 enum UnavailableReason(val id: String, val text: String) {
   case NotConfigured extends UnavailableReason("not-configured","semantic retrieval is not configured; lexical-only capability")
   case EmbeddingFailed extends UnavailableReason("embedding-failed","query embedding failed")
+  case DeadlineExceeded extends UnavailableReason("deadline-exceeded","retrieval read deadline exceeded")
+  case ScopeNotImplemented extends UnavailableReason("scope-not-implemented","retrieval scope capability not implemented by this adapter")
 }
 /** Safe codes/messages only: never include provider bodies, credentials or indexed content. */
 final case class RetrievalError(code: String, detail: String, reason: Option[UnavailableReason] = None) extends RuntimeException(detail)
@@ -33,6 +37,10 @@ object RetrievalChecks {
     * an id its caller gives, before it reads or writes anything by it ([[RetrievalUnit]], "The bound of a source
     * id", says which calls). */
   def sourceId(id: String): Unit = apply(idWithinBound(id),"invalid","source id beyond its bound")
+  private[retrieval] def encodable(value: String): Unit =
+    apply(UTF_8.newEncoder().canEncode(value),"invalid","invalid Unicode retrieval value")
+  private[retrieval] def nonemptyKey(value: String): Boolean =
+    value.nonEmpty && idWithinBound(value) && UTF_8.newEncoder().canEncode(value)
 }
 
 final case class EmbeddingSpace(model: String, revision: String, dimensions: Int, sendDimensions: Boolean, queryPrefix: String, documentPrefix: String, normalization: String) {
@@ -95,7 +103,55 @@ object AttributeKey {
 final case class AttributeValue(value: String)
 final case class ProjectionAttribute(key: AttributeKey,value: AttributeValue)
 sealed trait AttributeFilter
-object AttributeFilter { final case class Equal(key: AttributeKey,value: AttributeValue) extends AttributeFilter }
+object AttributeFilter {
+  final case class Equal(key: AttributeKey,value: AttributeValue) extends AttributeFilter
+  final case class Range(key: AttributeKey,from: Option[AttributeValue],to: Option[AttributeValue]) extends AttributeFilter
+  final case class And(left: AttributeFilter,right: AttributeFilter) extends AttributeFilter
+  final case class Or(left: AttributeFilter,right: AttributeFilter) extends AttributeFilter
+  final case class Not(filter: AttributeFilter) extends AttributeFilter
+
+  /** Validate all leaves, then push negation to leaves without distribution. The resulting tree has depth bounded
+    * by the request-wide leaf bound, even if the input had arbitrarily many nested Nots. */
+  private[retrieval] def normalized(filters: Vector[AttributeFilter]): Vector[AttributeFilter] = {
+    @tailrec def check(todo: List[AttributeFilter],leaves: Int): Unit = todo match {
+      case Nil => ()
+      case next::rest => next match {
+        case Not(filter) => check(filter::rest,leaves)
+        case And(left,right) => check(left::right::rest,leaves)
+        case Or(left,right) => check(left::right::rest,leaves)
+        case leaf =>
+          RetrievalChecks(leaves<RetrievalUnit.MaxFilters,"invalid","too many retrieval filter leaves")
+          leaf match {
+            case Equal(_,value) => RetrievalChecks.encodable(value.value)
+            case Range(_,from,to) => (from.iterator++to.iterator).foreach(v => RetrievalChecks.encodable(v.value))
+            case _ => throw new IllegalStateException("retrieval invariant: not a filter leaf")
+          }
+          check(rest,leaves+1)
+      }
+    }
+    def push(filter: AttributeFilter,negate: Boolean): AttributeFilter = filter match {
+      case Not(inner) => push(inner,!negate)
+      case And(left,right) =>
+        if(negate) Or(push(left,true),push(right,true)) else And(push(left,false),push(right,false))
+      case Or(left,right) =>
+        if(negate) And(push(left,true),push(right,true)) else Or(push(left,false),push(right,false))
+      case leaf => if(negate) Not(leaf) else leaf
+    }
+    check(filters.toList,0)
+    filters.map(push(_,false))
+  }
+}
+object AttributeValue {
+  private[retrieval] val byteOrder: Ordering[AttributeValue] = (left,right) =>
+    java.util.Arrays.compareUnsigned(left.value.getBytes(UTF_8),right.value.getBytes(UTF_8))
+}
+object ProjectionAttribute {
+  private[retrieval] def canonical(attributes: Vector[ProjectionAttribute]): Vector[ProjectionAttribute] = {
+    RetrievalChecks(attributes.distinct.size==attributes.size,"invalid","duplicate projection attribute pair")
+    attributes.foreach(a => RetrievalChecks.encodable(a.value.value))
+    attributes.sortBy(a => (a.key.value,a.value))(using Ordering.Tuple2(using Ordering.String,AttributeValue.byteOrder))
+  }
+}
 /** Exact epoch seconds, including original binary64 expiry represented as a decimal;
   * deliberately NOT a PostgreSQL timestamptz (which rounds to microseconds).
   *
@@ -130,10 +186,17 @@ object InputChunk {
   def withSegments(id: String,text: String,provenance: ChunkProvenance,segments: Vector[String]): InputChunk = new InputChunk(id,text,provenance,segments)
 }
 /** `owners` are the exact account IDs of this version's contributors, for indexing policy only (not audience). */
-final case class SourceProjection(id: String,version: String,chunks: List[InputChunk],attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds],owners: Set[String] = Set.empty)
+final case class SourceProjection(id: String,version: String,chunks: List[InputChunk],attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds],owners: Set[String] = Set.empty,admissionOwner: Option[String] = None)
+/** Alternatives, not a union: a reader never falls back to principal labels. */
+sealed trait SourceAdmission
+object SourceAdmission {
+  final case class Reader(account: String) extends SourceAdmission
+  private[retrieval] def checkKey(value: String): Unit =
+    RetrievalChecks(RetrievalChecks.nonemptyKey(value),"invalid","invalid retrieval admission key")
+}
 /** The principals of one query: a source is visible when its audience contains at least one of them. Non-empty and
   * bounded; there is no value meaning "every source". Not a case class: no mirror, `apply` or `copy` skips `of`. */
-final class Principals private (val values: Set[String]) {
+final class Principals private (val values: Set[String]) extends SourceAdmission {
   override def equals(other: Any): Boolean = other match {
     case that: Principals => values==that.values
     case _ => false
@@ -182,13 +245,68 @@ object IdPrefixes {
   }
   def one(value: String): IdPrefixes = of(Set(value))
 }
+/** A present explicit set, including the empty set. Not an id-prefix hint. */
+final class SourceIds private (val values: Set[String]) {
+  override def equals(other: Any): Boolean = other match {
+    case that: SourceIds => values==that.values
+    case _ => false
+  }
+  override def hashCode: Int = values.hashCode
+}
+object SourceIds {
+  val Max = 1000
+  def of(values: Set[String]): SourceIds = {
+    RetrievalChecks(values.size<=Max && values.forall(RetrievalChecks.nonemptyKey),"invalid","invalid retrieval source scope")
+    new SourceIds(values)
+  }
+}
+final case class RetrievalScope(admission: SourceAdmission,filters: Vector[AttributeFilter],includeArchived: Boolean,now: EpochSeconds,among: Option[SourceIds])
 /** One query of an index. `text` is the original embedding input; for lexical and hybrid search it is also the
   * input to [[lexical.LexicalRule.compileWeb]]. The returned chunk body need not be a lexical segment. `under`: where the query's scope lies, as a hint for a store that can read less with it, and
   * never a filter of its own. It changes nothing of what the query may see: a caller gives it only when it knows that
   * every source in the query's scope lies under one of the prefixes (the sources of the rooms a query's principals
   * name, where a service begins a source's id with its room). [[RetrievalReads.search]] states what a query with a
   * hint answers, also when the hint is not true. */
-final case class RetrievalQuery(principals: Principals,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes] = None)
+final case class RetrievalQuery(admission: SourceAdmission,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes] = None,among: Option[SourceIds] = None) {
+  def scope: RetrievalScope = RetrievalScope(admission,filters,includeArchived,now,among)
+  private[retrieval] def legacyScope: (Principals,Vector[AttributeFilter.Equal]) = admission match {
+    case p: Principals if among.isEmpty =>
+      val equal=filters.map {
+        case filter: AttributeFilter.Equal => filter
+        case _ => throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+      }
+      (p,equal)
+    case _ => throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  }
+}
+
+enum ValueCorpus { case Heads, Publications }
+enum ValueOrder { case ByValue, ByCount }
+enum ValueCursor {
+  case ByValue(value: AttributeValue)
+  case ByCount(count: Long,value: AttributeValue)
+}
+enum ValuesBudget {
+  case Unrestricted
+  case Admitted(within: FiniteDuration,charge: Long => Unit)
+}
+final case class ValuesQuery(scope: RetrievalScope,corpus: ValueCorpus,key: AttributeKey,order: ValueOrder,after: Option[ValueCursor],contains: Option[String],limit: Int,budget: ValuesBudget)
+object ValuesQuery { val MaxLimit = 300 }
+final case class ValueCount(value: AttributeValue,count: Long)
+object ValueCount {
+  /** Byte measure of one delivered row, without building that row's JSON. */
+  def bytes(value: AttributeValue,count: Long): Long = {
+    val bytes=value.value.codePoints().mapToLong {
+      case '"' | '\\' | '\b' | '\t' | '\n' | '\f' | '\r' => 2L
+      case cp if cp<0x20 => 6L
+      case cp if cp<=0x7f => 1L
+      case cp if cp<=0x7ff => 2L
+      case cp if cp<=0xffff => 3L
+      case _ => 4L
+    }.sum()
+    bytes+"{\"value\": \"\", \"n\": }".length+count.toString.length
+  }
+}
 /** The lexical score represents exact nonnegative integer credit. Where serialized as score keys, use
   * [[lexical.ScoreCodec.lexical]] for that integer (unsigned decimal, no redundant leading zeros) and
   * [[lexical.ScoreCodec.binary64]] for semantic and hybrid scores (finite, shortest round-tripping decimal in

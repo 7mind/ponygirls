@@ -113,22 +113,67 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
   private def preferenceEpoch(owners: Set[String]): Option[Long] = Option.when(allowed(owners))(epochOf(owners))
   private def executable(claim: WorkClaim): RetrievalProfile = profile.filter(_.id==claim.profile).getOrElse(throw RetrievalError("unavailable","retrieval profile not executable"))
   private def lease(seconds: Int): Unit = RetrievalChecks(seconds>0 && seconds<=RetrievalUnit.MaxLeaseSeconds,"invalid","invalid retrieval lease")
-  /** The checks of a query's principals, time and filters that precede every read. */
-  private def checked(query: RetrievalQuery): Unit = {
-    Principals.check(query.principals)
-    EpochSeconds.check(query.now)
-    query.principals.values.foreach(encodable)
-    query.filters.foreach { case AttributeFilter.Equal(_,value) => encodable(value.value) }
+  private def filterHolds(filter: AttributeFilter,attributes: Vector[ProjectionAttribute]): Boolean = {
+    import AttributeFilter.*
+    filter match {
+      case Equal(key,value) => attributes.contains(ProjectionAttribute(key,value))
+      case Range(key,from,to) =>
+        val order=AttributeValue.byteOrder
+        attributes.exists(a => a.key==key && from.forall(order.lteq(_,a.value)) && to.forall(order.lteq(a.value,_)))
+      case And(left,right) => filterHolds(left,attributes) && filterHolds(right,attributes)
+      case Or(left,right) => filterHolds(left,attributes) || filterHolds(right,attributes)
+      case Not(inner) => !filterHolds(inner,attributes)
+    }
   }
-  private def inScope(query: RetrievalQuery,source: Source): Boolean =
-    source.eligible && (query.includeArchived || !source.archived) && source.expiresAt.forall(_.value>query.now.value) &&
-      source.audience.exists(query.principals.values) && query.filters.forall { case AttributeFilter.Equal(key,value) => source.attributes.contains(ProjectionAttribute(key,value)) }
 
   private final class View(var rows: Namespace) extends RetrievalUnit {
+    private def scopedBy(scope: RetrievalScope): (String,Source) => Boolean = {
+      val admitted: Source => Boolean = scope.admission match {
+        case principals: Principals =>
+          Principals.check(principals)
+          principals.values.foreach(encodable)
+          _.audience.exists(principals.values)
+        case SourceAdmission.Reader(reader) =>
+          SourceAdmission.checkKey(reader)
+          val enabled=rows.enabled
+          val memberships=rows.memberships
+          val groups=memberships.getOrElse(reader,Set.empty[String])
+          source => enabled(reader) && source.admissionOwner.exists(owner =>
+            enabled(owner) && (reader==owner || memberships.get(owner).exists(_.exists(groups))))
+      }
+      EpochSeconds.check(scope.now)
+      val filters=AttributeFilter.normalized(scope.filters)
+      (id,source) => source.headGeneration.nonEmpty && source.eligible && (scope.includeArchived || !source.archived) &&
+        source.expiresAt.forall(_.value>scope.now.value) && scope.among.forall(_.values(id)) && admitted(source) &&
+        filters.forall(filterHolds(_,source.attributes))
+    }
+    def setAdmissionEnabled(account: String,enabled: Boolean): Unit = {
+      SourceAdmission.checkKey(account)
+      if(rows.enabled(account)!=enabled) rows=rows.copy(enabled=if(enabled) rows.enabled+account else rows.enabled-account)
+    }
+    def setAdmissionMembership(account: String,group: String,member: Boolean): Unit = {
+      SourceAdmission.checkKey(account); SourceAdmission.checkKey(group)
+      val old=rows.memberships.getOrElse(account,Set.empty[String])
+      val groups=if(member) old+group else old-group
+      if(groups!=old) rows=rows.copy(memberships=if(groups.isEmpty) rows.memberships-account else rows.memberships.updated(account,groups))
+    }
+    def describe(id: String,expectedVersion: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit = {
+      sourceId(id)
+      RetrievalChecks(id.nonEmpty && expectedVersion.nonEmpty,"invalid","invalid source description")
+      encodable(expectedVersion)
+      val pairs=ProjectionAttribute.canonical(attributes)
+      audience.foreach(encodable)
+      expiresAt.foreach(EpochSeconds.check)
+      rows.sources.get(id).filter(_.headGeneration.nonEmpty).foreach { head =>
+        RetrievalChecks(head.version==expectedVersion,"conflict","source head version changed")
+        rows=rows.copy(sources=rows.sources.updated(id,head.copy(attributes=pairs,audience=audience,eligible=eligible,archived=archived,expiresAt=expiresAt)))
+      }
+    }
     def put(source: SourceProjection): Unit = {
       RetrievalChecks.sourceId(source.id)
       RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
-      RetrievalChecks(source.attributes.map(_.key).distinct.size==source.attributes.size,"invalid","duplicate projection attribute")
+      val pairs=ProjectionAttribute.canonical(source.attributes)
+      source.admissionOwner.foreach(SourceAdmission.checkKey)
       source.expiresAt.foreach(EpochSeconds.check)
       val owners=if(controlsIndexing) source.owners else Set.empty[String]
       (List(source.id,source.version)++owners).foreach(encodable)
@@ -140,10 +185,10 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
         RetrievalChecks(!controlsIndexing || held.version!=source.version || held.owners.isEmpty || held.owners==owners,"conflict","source version reused with different indexing owners")
       }
       val changed=old.forall(held => held.version!=source.version || held.targetProfile!=target || held.headGeneration.isEmpty)
-      (source.attributes.map(_.value.value)++source.audience).foreach(encodable)
+      source.audience.foreach(encodable)
 
-      val projected=old.getOrElse(Source(source.version,Nil,target,0L,"",None,true,false,None,Set.empty,false,Set.empty,Vector.empty,Nil))
-        .copy(eligible=source.eligible,archived=source.archived,expiresAt=source.expiresAt,owners=owners,audience=source.audience,attributes=source.attributes)
+      val projected=old.getOrElse(Source(source.version,Nil,target,0L,"",None,true,false,None,Set.empty,false,Set.empty,Vector.empty,Nil,None))
+        .copy(eligible=source.eligible,archived=source.archived,expiresAt=source.expiresAt,owners=owners,audience=source.audience,attributes=pairs,admissionOwner=source.admissionOwner)
       if(changed) {
         // A head whose owners do not all allow indexing is parked: what was indexed before stays beside it.
         val parked= !allowed(owners)
@@ -196,15 +241,15 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     def remove(id: String): Unit = {
       sourceId(id)
       rows.sources.get(id).foreach { source =>
-        rows=Namespace(
-          rows.sources.updated(id,source.copy(eligible=false,epoch=source.epoch+1,published=None,headGeneration="",headParked=false,audience=Set.empty,indexed=Nil)),
-          rows.jobs.map((jobId,job) => jobId -> (if(job.source==id) job.copy(state=JobState.Superseded,fence=job.fence+1) else job)),
-          rows.generations,rows.chunks-id)
+        rows=rows.copy(
+          sources=rows.sources.updated(id,source.copy(eligible=false,epoch=source.epoch+1,published=None,headGeneration="",headParked=false,audience=Set.empty,indexed=Nil)),
+          jobs=rows.jobs.map((jobId,job) => jobId -> (if(job.source==id) job.copy(state=JobState.Superseded,fence=job.fence+1) else job)),
+          chunks=rows.chunks-id)
       }
     }
     def purge(id: String): Unit = {
       sourceId(id)
-      rows=Namespace(rows.sources-id,rows.jobs.filterNot((_,job) => job.source==id),rows.generations.filterNot((_,generation) => generation.source==id),rows.chunks-id)
+      rows=rows.copy(sources=rows.sources-id,jobs=rows.jobs.filterNot((_,job) => job.source==id),generations=rows.generations.filterNot((_,generation) => generation.source==id),chunks=rows.chunks-id)
     }
     def purgeAll(ids: Seq[String]): Unit = ids.foreach(purge)
     def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
@@ -287,10 +332,10 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
         val source=rows.sources(claim.sourceId)
         val head=if(controlsIndexing && source.headParked) source.materialized else source
         val chunks=head.indexed.zipWithIndex.flatMap((chunk,ordinal) => job.accepted.get(ordinal).map(accepted => Embedded(chunk,accepted.vector)))
-        rows=Namespace(rows.sources.updated(claim.sourceId,head.copy(published=Some(generation))),
-          rows.jobs.updated(claim.jobId,job.copy(state=JobState.Complete,leaseUntil=None)),
-          rows.generations.updated(generation,Generation(claim.sourceId,head.version,p.id,p.space.id,head.owners)),
-          rows.chunks.updated(claim.sourceId,Publication(generation,p.id,chunks)))
+        rows=rows.copy(sources=rows.sources.updated(claim.sourceId,head.copy(published=Some(generation))),
+          jobs=rows.jobs.updated(claim.jobId,job.copy(state=JobState.Complete,leaseUntil=None)),
+          generations=rows.generations.updated(generation,Generation(claim.sourceId,head.version,p.id,p.space.id,head.owners)),
+          chunks=rows.chunks.updated(claim.sourceId,Publication(generation,p.id,chunks)))
         generation
       }
     }
@@ -300,14 +345,13 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       retryAt
     }
     def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = {
-      Principals.check(query.principals)
-      RetrievalChecks(query.text.length<=RetrievalUnit.MaxQueryLength && query.offset>=0 && query.limit>=1 && query.filters.size<=RetrievalUnit.MaxFilters,"invalid","invalid retrieval query")
+      RetrievalChecks(query.text.length<=RetrievalUnit.MaxQueryLength && query.offset>=0 && query.limit>=1,"invalid","invalid retrieval query")
       val semantic=query.mode!=RetrievalMode.Lexical
       RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
-      checked(query)
+      val inScope=scopedBy(query.scope)
       def checkText(): Unit = RetrievalChecks(!query.text.contains('\u0000'),"invalid","invalid retrieval query")
       lazy val plan=LexicalRule.compileWeb(query.text)
-      val scoped=rows.sources.toList.filter((_,source) => inScope(query,source))
+      val scoped=rows.sources.toList.filter(inScope.tupled)
       if(!semantic) {
         checkText()
         val found=for {
@@ -350,13 +394,72 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
         RetrievalPage(ranked.drop(query.offset).take(query.limit).map(r => hits(r.candidate).copy(score=r.score)),ranked.size.toLong,CountScope.CandidateWindow,Some(rankingLimit(query.mode)),pending.toLong)
       }
     }
+    def values(query: ValuesQuery): List[ValueCount] = {
+      val started=System.nanoTime()
+      val budget=query.budget match {
+        case ValuesBudget.Unrestricted => None
+        case ValuesBudget.Admitted(within,charge) =>
+          RetrievalChecks(within.toNanos>0L,"invalid","invalid retrieval values deadline")
+          Some((within.toNanos,charge))
+      }
+      def checkTime(): Unit = budget.foreach { (within,_) =>
+        if(System.nanoTime()-started>=within) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+      }
+      RetrievalChecks(query.limit>=1 && query.limit<=ValuesQuery.MaxLimit,"invalid","invalid retrieval values limit")
+      val inScope=scopedBy(query.scope)
+      val valueOrder=AttributeValue.byteOrder
+      def compare(a: (AttributeValue,Long),b: (AttributeValue,Long)): Int = {
+        val counts=if(query.order==ValueOrder.ByCount) java.lang.Long.compare(b._2,a._2) else 0
+        if(counts!=0) counts else valueOrder.compare(a._1,b._1)
+      }
+      val after=query.after.map { cursor =>
+        val pair=cursor match {
+          case ValueCursor.ByValue(value) if query.order==ValueOrder.ByValue => (value,0L)
+          case ValueCursor.ByCount(count,value) if query.order==ValueOrder.ByCount && count>0L => (value,count)
+          case _ => throw RetrievalError("invalid","invalid retrieval values cursor")
+        }
+        encodable(pair._1.value)
+        pair
+      }
+      val needle=query.contains.map { raw => encodable(raw); LexicalRule.fold(raw) }
+      val active=query.corpus match {
+        case ValueCorpus.Heads => None
+        case ValueCorpus.Publications => Some(profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured)).id)
+      }
+      val counts=scala.collection.mutable.Map.empty[AttributeValue,Long]
+      rows.sources.foreach { (id,source) =>
+        checkTime()
+        if(inScope(id,source) && active.forall(p => source.published.flatMap(rows.generations.get).exists(g => g.profile==p && allowed(g.owners)))) {
+          source.attributes.iterator.filter(_.key==query.key).foreach { attribute =>
+            checkTime()
+            val value=attribute.value
+            counts.update(value,Math.addExact(counts.getOrElse(value,0L),1L))
+          }
+        }
+      }
+      val selected=counts.iterator.filter { row =>
+        checkTime()
+        after.forall(compare(row,_)>0) && needle.forall(text => LexicalRule.fold(row._1.value).contains(text))
+      }.toVector.sortWith((a,b) => compare(a,b)<0).take(query.limit)
+      checkTime()
+      budget.foreach { (_,charge) =>
+        val bytes=selected.foldLeft(0L) { case (sum,(value,count)) =>
+          checkTime()
+          Math.addExact(sum,ValueCount.bytes(value,count))
+        }
+        checkTime()
+        charge(bytes)
+        checkTime()
+      }
+      selected.iterator.map((value,count) => ValueCount(value,count)).toList
+    }
     def visible(query: RetrievalQuery,id: String): Boolean = visibleSource(query,id,None)
     def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = visibleSource(query,hit.id,Some(hit))
     private def visibleSource(query: RetrievalQuery,id: String,hit: Option[RetrievalHit]): Boolean = {
-      checked(query)
+      val inScope=scopedBy(query.scope)
       def scoped(found: Source => Boolean): Boolean = {
         sourceId(id)
-        rows.sources.get(id).filter(inScope(query,_)).exists(found)
+        rows.sources.get(id).filter(inScope(id,_)).exists(found)
       }
       def pinned(): Unit = hit.foreach(named => encodable(named.version))
       if(!controlsIndexing) scoped(_ => true)
@@ -391,14 +494,15 @@ object MemoryRetrieval {
   /** `input`: the chunks of `version`, kept after `remove`. `indexed`: the chunks lexical queries read, those of an earlier
     * version while `headParked`. `headGeneration`: names the head for the delivery of a lexical hit; empty after `remove`. */
   private final case class Source(version: String,input: List[Analyzed],targetProfile: String,epoch: Long,headGeneration: String,published: Option[String],
-    eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds],owners: Set[String],headParked: Boolean,audience: Set[String],attributes: Vector[ProjectionAttribute],indexed: List[Analyzed]) {
+    eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds],owners: Set[String],headParked: Boolean,audience: Set[String],attributes: Vector[ProjectionAttribute],indexed: List[Analyzed],admissionOwner: Option[String]) {
     lazy val raw: List[InputChunk] = input.map(_.chunk)
     def sameInput(chunks: List[InputChunk]): Boolean = raw.corresponds(chunks) { (a,b) =>
       (a eq b) || (a.id==b.id && a.text==b.text && a.provenance==b.provenance && a.segmentsDigest==b.segmentsDigest)
     }
     def materialized: Source = copy(headParked=false,indexed=input)
   }
-  private final case class Namespace(sources: Map[String,Source],jobs: Map[String,Job],generations: Map[String,Generation],chunks: Map[String,Publication])
+  private final case class Namespace(sources: Map[String,Source],jobs: Map[String,Job],generations: Map[String,Generation],chunks: Map[String,Publication],
+    enabled: Set[String],memberships: Map[String,Set[String]])
 
   /** What indexes store: the rows of every namespace, changed by one unit of work at a time. */
   final class Rows {
@@ -416,8 +520,8 @@ object MemoryRetrieval {
         val before=namespaces.get(namespace)
         val bound=lexicalRules.get(namespace)
         RetrievalChecks(bound.fold(before.isEmpty)(_==LexicalRule.id),"config",s"lexical rule mismatch in $namespace: rebuild required")
-        val (after,result)=work(before.getOrElse(Namespace(Map.empty,Map.empty,Map.empty,Map.empty)))
-        if(before.forall(_ ne after) && (before.nonEmpty || after.sources.nonEmpty)) {
+        val (after,result)=work(before.getOrElse(Namespace(Map.empty,Map.empty,Map.empty,Map.empty,Set.empty,Map.empty)))
+        if(before.fold(after.sources.nonEmpty || after.enabled.nonEmpty || after.memberships.nonEmpty)(_ ne after)) {
           val id=LexicalRule.id
           namespaces=namespaces.updated(namespace,after)
           if(bound.isEmpty) lexicalRules.update(namespace,id)
