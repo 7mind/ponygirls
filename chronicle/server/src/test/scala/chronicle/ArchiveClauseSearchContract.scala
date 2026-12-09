@@ -227,6 +227,26 @@ abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,ranking: String
     assertEquals(ids(search(s,card("copper",limit=1,cursor=first.page.nextCursor))),List(short))
   }}
 
+  test("ruling 6 of the unit, the order of a row's places (6.5, A7): a row's places stand in the order of its pieces' scores, the better first, also where the better piece does not hold the word and the other does: of a session whose nearest piece of all is without the word and whose other piece holds it, the last by the vector and the last by the words behind seventy pieces of another session, the first place is the nearest piece, a place by meaning, and the second the word's place; the session's score is its nearest piece's") { withStore { s =>
+    // The scores, with k=60 (a piece's score in the default mode: 1/(k+its rank by the vector), and for a piece that
+    // holds the words 1/(k+its rank by the words) more). `rowed`, piece m0: the nearest of all, without the word:
+    // 1/61. `crowd`: seventy pieces that hold the word twice each, at the vector ranks 2 to 71 and the word ranks 1
+    // to 70 (both backends rank a piece that holds the word more often higher). `rowed`, piece m1: holds the word
+    // once and is the farthest but one: 1/(60+71)+1/(60+72), about 0.01521, less than 1/61, about 0.01639. (A piece
+    // of both ranks scores below one of the first vector rank alone only from the ranks 62 and 63 on: so the crowd.)
+    // `behind`: one piece without the word, the farthest, so that the row of `rowed` has a cursor behind it.
+    val rowed=publish(s,"a",head("gate notes",List("the nearest passage","a copper latch")),List(at(0.05),at(0.9)))
+    val crowd=publish(s,"a",head("crowd notes",List.tabulate(70)(n => s"copper copper crowd $n")),n => at(0.2+0.005*n))
+    val behind=publish(s,"a",head("door notes",List("a wooden door")),_ => at(1.5))
+    val found=search(s,card("copper"))
+    assertEquals((ids(found),found.page.total),(List(crowd,rowed,behind),3L))
+    val view=published(s,rowed)
+    assertEquals(places(found,rowed),List(piece(view,"m0",19,"copper"),word(view,"m1",2,8,"copper")))
+    // The row's score is its nearest piece's, 1/61, which is the flat score's number: the piece with the word scores no higher.
+    val second=search(s,card("copper",limit=1,cursor=search(s,card("copper",limit=1)).page.nextCursor))
+    assertEquals((ids(second),position(second.page.nextCursor).score),(List(rowed),flat))
+  }}
+
   test("F6 (OR.R28): a field under OR restricts the window of its own clause and of no other: `(project:x AND amber) OR (project:y AND basalt)` finds the session of x by `amber` and the two of y by `basalt`, where more pieces than a window of a third project are nearer to both; `(project:x OR project:y) amber` is one clause, which finds the three by `amber`") { withStore { s =>
     filler(s,beyondWindow,project="v")
     val x=publish(s,"a",head("first notes",List("a passage of the first"),project="x",time=Some("2026-03-01T00:00:00Z")),_ => at(0.2))
