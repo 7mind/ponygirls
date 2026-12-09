@@ -279,8 +279,6 @@ object Principals {
     new Principals(values)
   }
   def one(value: String): Principals = of(Set(value))
-  // withReader carries no usable labels, including if its reader is subsequently removed by copy.
-  private[retrieval] val noFallback: Principals = new Principals(Set.empty)
 }
 /** Beginnings of source ids, which a query gives as a hint of where its scope lies ([[RetrievalQuery.under]]): a source
   * lies under them when its id begins with one of them. Non-empty and bounded: at most [[IdPrefixes.Max]] beginnings,
@@ -332,13 +330,29 @@ final case class RetrievalScope(admission: SourceAdmission,filters: Vector[Attri
   * every source in the query's scope lies under one of the prefixes (the sources of the rooms a query's principals
   * name, where a service begins a source's id with its room). [[RetrievalReads.search]] states what a query with a
   * hint answers, also when the hint is not true. */
-final case class RetrievalQuery(principals: Principals,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes] = None,among: Option[SourceIds] = None,reader: Option[SourceAdmission.Reader] = None) {
-  def withReader(account: String): RetrievalQuery = copy(principals=Principals.noFallback,reader=Some(SourceAdmission.Reader(account)))
-  def admission: SourceAdmission = reader.getOrElse[SourceAdmission](principals)
+final case class RetrievalQuery(admission: SourceAdmission,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes],among: Option[SourceIds]) {
+  def this(principals: Principals,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes] = None,among: Option[SourceIds] = None) =
+    this(principals: SourceAdmission,text,mode,filters,includeArchived,offset,limit,now,under,among)
+
+  /** The legacy accessor exists on the query but only answers for principal admission. */
+  def principals: Principals = admission match {
+    case labels: Principals => labels
+    case _: SourceAdmission.Reader => throw RetrievalError("invalid","reader admission has no principals")
+  }
+  /** Keep the legacy parameter name and preserve the current admission when changing other query parameters. */
+  def copy(principals: SourceAdmission = admission,text: String = this.text,mode: RetrievalMode = this.mode,filters: Vector[AttributeFilter] = this.filters,
+    includeArchived: Boolean = this.includeArchived,offset: Int = this.offset,limit: Int = this.limit,now: EpochSeconds = this.now,
+    under: Option[IdPrefixes] = this.under,among: Option[SourceIds] = this.among): RetrievalQuery = {
+    (admission,principals) match {
+      case (_: SourceAdmission.Reader,_: Principals) => throw RetrievalError("invalid","reader admission cannot acquire principals by copy")
+      case _ => new RetrievalQuery(principals,text,mode,filters,includeArchived,offset,limit,now,under,among)
+    }
+  }
+  def withReader(account: String): RetrievalQuery = copy(principals=SourceAdmission.Reader(account))
   def scope: RetrievalScope = RetrievalScope(admission,filters,includeArchived,now,among)
-  private[retrieval] def principalsForLegacyScope: Principals = {
-    if(reader.nonEmpty || among.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-    principals
+  private[retrieval] def principalsForLegacyScope: Principals = admission match {
+    case labels: Principals if among.isEmpty => labels
+    case _ => throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
   }
   private[retrieval] def legacyScope: (Principals,Vector[AttributeFilter.Equal]) = {
     val principalScope=principalsForLegacyScope
@@ -348,6 +362,10 @@ final case class RetrievalQuery(principals: Principals,text: String,mode: Retrie
     }
     (principalScope,equal)
   }
+}
+object RetrievalQuery {
+  def apply(principals: Principals,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes] = None,among: Option[SourceIds] = None): RetrievalQuery =
+    new RetrievalQuery(principals: SourceAdmission,text,mode,filters,includeArchived,offset,limit,now,under,among)
 }
 
 enum ValueCorpus { case Heads, Publications }

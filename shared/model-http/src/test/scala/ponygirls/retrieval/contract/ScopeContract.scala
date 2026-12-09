@@ -201,8 +201,11 @@ private[retrieval] trait ScopeContract extends BackendSuite {
 
   test("T2 reader: live account and group facts admit before ranking, with no audience fallback or source rewrite") {
     val f=fixture(Some(profile),1); val index=f.index
-    val self=projected("mine","self").copy(admissionOwner=Some("reader"),audience=Set.empty)
-    val shared=projected("shared","shared").copy(admissionOwner=Some("host"),audience=Set.empty)
+    val tag=AttributeKey.parse("tag")
+    val common=ProjectionAttribute(tag,raw("common"))
+    val groupOnly=ProjectionAttribute(tag,raw("group-only"))
+    val self=projected("mine","self").copy(admissionOwner=Some("reader"),audience=Set.empty,attributes=Vector(pair("self"),common))
+    val shared=projected("shared","shared").copy(admissionOwner=Some("host"),audience=Set.empty,attributes=Vector(pair("shared"),common,groupOnly))
     val unshared=projected("private","private").copy(admissionOwner=Some("stranger"),chunks=List(InputChunk("loud","alpha alpha alpha",provenance)))
     val noOwner=projected("label-only","label-only")
     index.unit { u =>
@@ -225,9 +228,8 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     val q=query(RetrievalMode.Lexical).withReader("reader")
     val old=q.copy(mode=RetrievalMode.Semantic)
     assertEquals(index.search(q).hits.map(_.id),List("mine"))
-    val absent=q.copy(reader=Some(SourceAdmission.Reader("absent")),principals=Principals.one("reader"))
+    val absent=q.withReader("absent")
     assertEquals(index.search(absent).total,0L)
-    refused("invalid")(index.search(q.copy(reader=None)))
     assertEquals(index.search(old).pending,0L)
     val before=index.search(old).hits.head
     val rollback=new IllegalStateException("rollback group edge")
@@ -251,11 +253,16 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     assertEquals(index.search(q.copy(includeArchived=true)).hits.map(_.id).toSet,Set("mine","shared","host-pending","archived"))
     assertEquals(index.search(q.copy(mode=RetrievalMode.Hybrid)).hits.map(_.id).toSet,Set("mine","shared"))
     assertEquals(index.read(_.values(values(q))),List(row("self",1L),row("shared",2L)))
+    val facetQuery=FacetsQuery(q.scope,ValueCorpus.Publications,Vector(FacetField(0,tag,10)),ValuesBudget.Unrestricted)
+    val commonOnly=List(FacetValueCount(0,1,raw("common"),1L))
+    assertEquals(index.read(_.facets(facetQuery)),List(FacetValueCount(0,1,raw("common"),2L),FacetValueCount(0,2,raw("group-only"),1L)))
     index.unit { u =>
       u.setAdmissionMembership("host","g\u0000roup",false)
       assert(!u.visible(old,sharedHit)); assertEquals(u.search(old,Some(vector)).pending,0L)
+      assertEquals(u.facets(facetQuery),commonOnly)
     }
     assert(!index.visible(old,"shared"))
+    assertEquals(index.read(_.facets(facetQuery)),commonOnly)
     index.unit { u =>
       u.setAdmissionMembership("host","g\u0000roup",true)
       u.setAdmissionEnabled("host",false)
