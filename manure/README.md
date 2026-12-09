@@ -735,6 +735,7 @@ backup. The first `migrate` or `serve` rebuilds the `manure` lexical index befor
 root-binding transaction. It logs the result, does not re-embed or replace publications, and resumes after
 interruption before the index can serve. Lexical and hybrid results change. An owned-server rehearsal took
 8.079 s for 10,000 chunks (1,238/s) and 70.745 s for 100,000 (1,414/s), excluding DDL and normal startup.
+Allow for the migration unit's timeout when planning the window; if it expires, the next migration resumes.
 
 The old binary reads only retained old `tsvector` and parked token values; the new server no longer writes
 those columns, and old chunk writes do not satisfy v6. Roll back with a pre-upgrade database restore plus
