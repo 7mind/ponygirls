@@ -157,8 +157,10 @@ object RetrievalLimits {
   * indexing preferences; None for an index that is not account-controlled. `limits`: the library's own bounds
   * ([[RetrievalLimits.production]] in a service).
   */
-final class MongoRetrieval(val namespace: String, val profile: Option[RetrievalProfile], private[mongodb] val candidatesPerLeg: Int,
-  private[mongodb] val preferences: Option[PreferenceDocuments], private[mongodb] val limits: RetrievalLimits) {
+final class MongoRetrieval private[mongodb] (val namespace: String, val profile: Option[RetrievalProfile], private[mongodb] val candidatesPerLeg: Int,
+  private[mongodb] val preferences: Option[PreferenceDocuments], private[mongodb] val limits: RetrievalLimits, private[mongodb] val searchLimits: SearchLimits) {
+  def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceDocuments], limits: RetrievalLimits) =
+    this(namespace, profile, candidatesPerLeg, preferences, limits, SearchLimits.production)
   RetrievalChecks(candidatesPerLeg > 0, "config", "candidate window must be positive")
   RetrievalChecks.text(namespace, 128)
   profile.foreach(_.validate())

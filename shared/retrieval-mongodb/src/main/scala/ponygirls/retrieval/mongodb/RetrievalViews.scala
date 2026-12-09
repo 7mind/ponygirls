@@ -2,9 +2,11 @@ package ponygirls.retrieval.mongodb
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
-import org.bson.BsonDocument
+import org.bson.{BsonBinary, BsonDocument}
 import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Reads, Stored}
 import ponygirls.retrieval.*
+import ponygirls.retrieval.lexical.{LexPlan, LexicalRule, Predicate, Term}
+import scala.collection.mutable
 import scala.concurrent.duration.FiniteDuration
 
 /** An account's indexing preference as its document holds it ([[PreferenceDocuments]]). */
@@ -280,31 +282,42 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     Option.when(wanted.forall(held.contains))(wanted.toList.map(n => held(n).vector("v").toList.map(Singles.shown)))
   }
 
-  /** The chunks of the pages under `keys`, each page's pieces cut to those of `ordinals` where some are given: by
-    * the page's key, in the page's order. */
-  private def pieces(keys: Iterable[String], ordinals: Option[Vector[Int]]): Map[String, Vector[Stored]] =
-    runs(keys.toVector.distinct).flatMap { run =>
-      ordinals.fold(unit.in(Chunks).all(Query(queries.keyed(run))))(wanted => unit.in(Chunks).aggregate(queries.piecesOf(run, wanted), None))
-    }.map { found => val stored = Stored(Chunks, found); stored.id -> Fields.documents(stored, "pieces") }.toMap
   private def page(found: Map[String, Vector[Stored]], key: String): Vector[Stored] = found.getOrElse(key, throw MongoFailure.stored(Chunks, "_id"))
   /** Every chunk of a head, in the order of the source. */
   protected def chunksOf(head: Head): List[InputChunk] = {
-    val found = pieces(head.pages, None)
+    val found = runs(head.pages).flatMap(run => unit.in(Chunks).all(Query(queries.keyed(run)))).map { raw =>
+      val stored = Stored(Chunks, raw)
+      stored.id -> Fields.documents(stored, "pieces")
+    }.toMap
     val chunks = ChunkPages.chunks(head.pages.flatMap(page(found, _)))
     if (chunks.map(_._1) != (0 until head.count).toVector) throw MongoFailure.stored(Chunks, "pieces")
     chunks.map(_._2).toList
   }
-  /** The chunks at the places asked for, each a head and an ordinal of it, by the head's id and the ordinal: one
-    * statement for the pages that hold them, each cut to the ordinals asked for. */
-  protected def chunksAt(asked: Seq[(Head, Int)]): Map[(String, Int), InputChunk] = {
-    val wanted = asked.distinct.map((head, n) => (head, n, head.pagesOf(n)))
-    val found = if (wanted.isEmpty) Map.empty[String, Vector[Stored]] else pieces(wanted.flatMap(_._3), Some(wanted.map(_._2).distinct.sorted.toVector))
-    wanted.map { (head, n, keys) =>
-      ChunkPages.chunks(keys.flatMap(page(found, _)).filter(_.int("n") == n)) match {
-        case Vector((_, chunk)) => (head.id, n) -> chunk
-        case _ => throw MongoFailure.stored(Chunks, "pieces")
+
+  private final case class Ref(source: String, n: Int) {
+    def key: (String, Int) = (source.substring(index.ns.length + 1), n)
+  }
+
+  /** A batch's references are resolved in the same snapshot as its candidate selection. Do not fetch a body's
+    * text or raw segments to evaluate its plan, nor its analysis again to render the selected hit. */
+  private def withPieces[A](asked: Vector[(Ref, Head)], analysis: Boolean, budget: SearchBudget)(read: (Ref, Vector[Stored]) => A): Vector[A] = {
+    val wanted = asked.map { (ref, head) =>
+      if (ref.n < 0 || ref.n >= head.count) throw MongoFailure.stored(Chunks, "n")
+      (ref, head.pagesOf(ref.n))
+    }
+    val pages = wanted.flatMap(_._2).distinct.grouped(RetrievalViews.SearchPagesPerRead)
+    val ordinals = asked.map(_._1.n).distinct
+    val found = pages.flatMap { run =>
+      unit.in(Chunks).aggregate(queries.piecesOf(run, ordinals, analysis), None).map { raw =>
+        budget.charge(raw)
+        val stored = Stored(Chunks, raw)
+        stored.id -> Fields.documents(stored, "pieces").groupBy(_.int("n"))
       }
     }.toMap
+    wanted.map { (ref, keys) =>
+      val pieces = keys.flatMap(key => found.getOrElse(key, throw MongoFailure.stored(Chunks, "_id")).getOrElse(ref.n, Vector.empty))
+      read(ref, pieces)
+    }
   }
 
   /** The checks of a query's principals, time and filters that precede every read, and its scope as the statements
@@ -323,81 +336,141 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
     val scope = scopeOf(query)
-    // As the in-memory index: NUL is no part of a text a query holds, and is met after the checks of the mode.
-    def words: Vector[String] = {
-      RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
-      Words.of(query.text).distinct
-    }
+    def checkText(): Unit = RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
+    val budget = new SearchBudget(index.searchLimits)
     if (!semantic) {
-      val needles = words
-      // A text without a word matches no chunk; an empty text matches every chunk, with score 0.
-      if (query.text.nonEmpty && needles.isEmpty) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L) else lexical(scope, needles, query.offset, query.limit)
+      checkText()
+      lexical(scope, LexicalRule.compileWeb(query.text), query, budget)
     } else {
       val configured = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
       val wanted = Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), configured.space.dimensions)
-      val needles = words
-      ranked(scope, configured, wanted, if (query.mode == RetrievalMode.Hybrid) needles else Vector.empty, query)
+      checkText()
+      val plan = Option.when(query.mode == RetrievalMode.Hybrid)(LexicalRule.compileWeb(query.text))
+      ranked(scope, configured, wanted, plan, query, budget)
     }
   }
 
-  /** A query by words: the heads in scope, in an account-controlled index those whose owners each allow, with a chunk
-    * that holds every word of `words` (every head with a chunk for no word), each by its best chunk. An index without
-    * account control reads the chunks that were indexed, which for a parked head are those of the head before it; an
-    * account-controlled index reads the head's own, parked or not. */
-  private def lexical(scope: Scope, words: Vector[String], offset: Int, limit: Int): RetrievalPage = {
-    val head = if (controls) "head" else "indexed"
-    val filter = queries.all(queries.scope(scope) ++ queries.allowed("owners", allowance()) :+ Doc(s"$head.count" -> Doc("$gt" -> Doc.int(0))))
-    val (total, found) =
-      if (words.isEmpty) (sources.count(filter, None),
-        sources.all(Query(filter).sorted(queries.byKey).projected(queries.lexicalHit(head)).skipping(offset).limited(limit)).map(hit => (Stored(Sources, hit), 0, 0.0)))
-      else {
-        val answer = one(sources.aggregate(queries.lexical(filter, head, words, offset, limit), None))
-        (counted(answer, "total"), Fields.documents(answer, "page").map { hit => val best = hit.nested("best"); (hit, best.int("n"), Fields.number(best, "score").doubleValue) })
+  /** Only keys necessary for a positive item, common to all its spellings, can narrow that item's candidates.
+    * An empty clause prefilter permits all chunks. In the hybrid word leg, clauses without positives cannot earn
+    * credit and do not need an independent probe. */
+  private def requiredKeys(plan: LexPlan, positiveOnly: Boolean): Vector[Vector[BsonBinary]] = plan.predicate match {
+    case Predicate.AnyOf(clauses) =>
+      val digests = mutable.Map.empty[Term, BsonBinary]
+      clauses.filter(c => !positiveOnly || c.positive.nonEmpty).map { clause =>
+        clause.positive.flatMap { item =>
+          val terms = item.spellings.map(_.terms.toSet).reduce(_ intersect _)
+          terms.toVector.sorted.map(term => digests.getOrElseUpdate(term, new BsonBinary(term.prefilterKey)))
+        }.distinct
       }
-    val hits = found.map((hit, n, score) => (hit, Head.of(hit.nested(head)), n, score))
-    val chunks = chunksAt(hits.map((_, read, n, _) => (read, n)))
-    RetrievalPage(hits.toList.map((hit, read, n, score) => RetrievalHit(idOf(hit.id), hit.text("version"), hit.nested("head").text("id"), None, None, chunks((read.id, n)), score)),
-      total, CountScope.ExactMatches, None, 0L)
+    case _ => Vector.empty
+  }
+  private def references(filter: BsonDocument, path: String, clauses: Vector[Vector[BsonBinary]], budget: SearchBudget): Vector[Ref] = {
+    val rows = sources.aggregate(queries.wordCandidates(filter, path, clauses, budget.probe), None)
+    budget.check(rows.size)
+    rows.map { raw =>
+      budget.charge(raw)
+      val stored = Stored(Sources, raw)
+      Ref(stored.id, stored.int("n"))
+    }.sortBy(_.key)
+  }
+  private def metadata(refs: Vector[Ref], path: String, budget: SearchBudget): Map[String, Stored] = {
+    val projection = if (path == "pub.chunks") Doc("pub" -> Doc.int(1))
+      else if (path == "head") Doc("head" -> Doc.int(1), "version" -> Doc.int(1))
+      else Doc("indexed" -> Doc.int(1), "head.id" -> Doc.int(1), "version" -> Doc.int(1))
+    runs(refs.map(_.source).distinct).flatMap { keys =>
+      sources.all(Query(queries.keyed(keys)).projected(projection)).map { raw =>
+        budget.charge(raw)
+        val stored = Stored(Sources, raw)
+        stored.id -> stored
+      }
+    }.toMap
+  }
+  private def chunkHead(stored: Stored, path: String): Head =
+    Head.of(if (path == "pub.chunks") stored.nested("pub").nested("chunks") else stored.nested(path))
+  private def inspect[A](refs: Vector[Ref], path: String, analysis: Boolean, budget: SearchBudget)(read: (Ref, Stored, Vector[Stored]) => A): Vector[A] =
+    refs.grouped(RetrievalViews.SearchChunksPerRead).flatMap { batch =>
+      val found = metadata(batch, path, budget)
+      def document(ref: Ref): Stored = found.getOrElse(ref.source, throw MongoFailure.stored(Sources, "_id"))
+      val heads = found.map((key, stored) => key -> chunkHead(stored, path))
+      withPieces(batch.map(ref => ref -> heads(ref.source)), analysis, budget)((ref, pieces) => read(ref, document(ref), pieces))
+    }.toVector
+  private def evaluate(refs: Vector[Ref], path: String, plan: LexPlan, budget: SearchBudget): Vector[(Ref, Option[Long])] =
+    inspect(refs, path, analysis = true, budget) { (ref, _, pieces) =>
+      val doc = LexicalPages.analysis(LexicalPages.slices(pieces.iterator, LexicalPages.Analysis))
+      ref -> LexicalRule.evaluate(plan, doc)
+    }
+  private def delivered(ranks: Vector[(Ref, Double)], path: String, profile: Option[String], budget: SearchBudget): List[RetrievalHit] = {
+    val scores = ranks.toMap
+    inspect(ranks.map(_._1), path, analysis = false, budget) { (ref, stored, pieces) =>
+      val chunk = ChunkPages.chunks(pieces) match {
+        case Vector((n, found)) if n == ref.n => found
+        case _ => throw MongoFailure.stored(Chunks, "pieces")
+      }
+      val (version, generation, space) = if (path == "pub.chunks") {
+        val pub = stored.nested("pub")
+        (pub.text("version"), pub.text("id"), Some(pub.text("space")))
+      } else (stored.text("version"), stored.nested("head").text("id"), None)
+      RetrievalHit(idOf(ref.source), version, generation, profile, space, chunk, scores(ref))
+    }.toList
   }
 
-  /** A candidate of a semantic or hybrid query: a chunk of a publication, with its score by words and its distance.
-    * `id` orders candidates by their sources, then by their chunks' places: the source's key, a space, which is
-    * before every letter of a key, and the ordinal in as many digits as the greatest has. */
-  private final case class Candidate(entity: String, n: Int, generation: String, version: String, space: String, chunks: Head, lexical: Double, distance: Double) {
-    val id: String = entity + " " + "0" * (RetrievalViews.OrdinalDigits - n.toString.length) + n
+  private def lexical(scope: Scope, plan: LexPlan, query: RetrievalQuery, budget: SearchBudget): RetrievalPage = {
+    val head = if (controls) "head" else "indexed"
+    val filter = queries.all(queries.scope(scope) ++ queries.allowed("owners", allowance()) :+ Doc(s"$head.count" -> Doc("$gt" -> Doc.int(0))))
+    val found = plan.predicate match {
+      case Predicate.NoChunks => Vector.empty
+      case _ =>
+        val refs = references(filter, head, requiredKeys(plan, positiveOnly = false), budget)
+        evaluate(refs, head, plan, budget).flatMap((ref, score) => score.map(ref -> _)).groupBy(_._1.source).valuesIterator
+          .map(_.minBy((ref, score) => (-score, ref.n))).toVector.sortBy((ref, score) => (-score, ref.key))
+    }
+    val selected = found.slice(query.offset, (query.offset.toLong + query.limit).min(Int.MaxValue).toInt).map((ref, credit) => ref -> credit.toDouble)
+    RetrievalPage(delivered(selected, head, None, budget), found.size.toLong, CountScope.ExactMatches, None, 0L)
   }
-  /** A semantic or a hybrid query, over the publications under the index's profile of the sources in scope, in an
-    * account-controlled index those whose own owners each allow. `words`: the words of a hybrid query's text.
-    *
-    * The semantic leg keeps the nearest `candidatesPerLeg` sources, each by its nearest chunk; a hybrid query whose
-    * text has words adds the `candidatesPerLeg` chunks that match the text best. Both are ranked by `Fusion.rank`,
-    * the port's own arithmetic. `pending` counts the sources in scope whose head (in an account-controlled index:
-    * whose owners each allow) has no such publication of its own version. */
-  private def ranked(scope: Scope, configured: RetrievalProfile, wanted: Array[Float], words: Vector[String], query: RetrievalQuery): RetrievalPage = {
+
+  /** Distances for the word-only finalists, through the same expression as the semantic leg. */
+  private def distances(refs: Vector[Ref], wanted: Array[Float], budget: SearchBudget): Map[Ref, Double] =
+    refs.grouped(RetrievalViews.SearchChunksPerRead).flatMap { batch =>
+      val found = metadata(batch, "pub.chunks", budget)
+      val pages = batch.map(ref => ref -> Keys.vectorPage(found(ref.source).nested("pub").text("job"), Keys.firstOf(ref.n)))
+      val ordinals = batch.map(_.n).distinct
+      val distances = unit.in(Vectors).aggregate(queries.distances(pages.map(_._2).distinct, ordinals, wanted), None).map { raw =>
+        budget.charge(raw)
+        val stored = Stored(Vectors, raw)
+        (stored.id, stored.int("n")) -> Fields.number(stored, "d").doubleValue
+      }.toMap
+      pages.map((ref, page) => ref -> distances.getOrElse((page, ref.n), throw MongoFailure.stored(Vectors, "held")))
+    }.toMap
+
+  private def ranked(scope: Scope, configured: RetrievalProfile, wanted: Array[Float], plan: Option[LexPlan], query: RetrievalQuery, budget: SearchBudget): RetrievalPage = {
     val allowance = this.allowance()
     val pending = sources.count(queries.pending(scope, configured.id, allowance), None)
     val served = queries.all(queries.scope(scope) ++ queries.served(configured.id, allowance))
-    def candidate(found: BsonDocument, chunk: String, lexical: Stored => Double, distance: Stored => Double): Candidate = {
-      val stored = Stored(Sources, found)
-      val (published, best) = (stored.nested("pub"), stored.nested(chunk))
-      Candidate(stored.id.substring(index.ns.length + 1), best.int("n"), published.text("id"), published.text("version"), published.text("space"), Head.of(published.nested("chunks")),
-        lexical(stored), distance(stored))
+    val nearest = sources.aggregate(queries.nearest(served, wanted, index.candidatesPerLeg.min(budget.probe)), None).map { raw =>
+      budget.charge(raw)
+      val stored = Stored(Sources, raw)
+      val best = stored.nested("best")
+      Ref(stored.id, best.int("n")) -> Fields.number(best, "d").doubleValue
+    }.toMap
+    budget.check(nearest.size)
+    val (matching, credits) = plan.fold((Vector.empty[Ref], Map.empty[Ref, Long])) { compiled =>
+      val clauses = requiredKeys(compiled, positiveOnly = true)
+      val words = if (clauses.isEmpty) Vector.empty else references(served, "pub.chunks", clauses, budget)
+      val checked = (words ++ nearest.keys).distinct.sortBy(_.key)
+      budget.check(checked.size)
+      val scores = evaluate(checked, "pub.chunks", compiled, budget).collect { case (ref, Some(score)) if score > 0L => ref -> score }.toMap
+      val window = words.filter(scores.contains).sortBy(ref => (-scores(ref), ref.key)).take(index.candidatesPerLeg)
+      (window, scores)
     }
-    def only(stored: Stored, joined: String, field: String): Double = Fields.documents(stored, joined) match {
-      case Vector(found) => Fields.number(found, field).doubleValue
-      case _ => throw MongoFailure.stored(Sources, joined)
-    }
-    val nearest = sources.aggregate(queries.nearest(served, wanted, index.candidatesPerLeg, words), None)
-      .map(candidate(_, "best", stored => if (words.isEmpty) 0.0 else only(stored, "lexical", "score"), stored => Fields.number(stored.nested("best"), "d").doubleValue))
-    val matching = if (words.isEmpty) Vector.empty[Candidate] else sources.aggregate(queries.matching(served, wanted, index.candidatesPerLeg, words), None)
-      .map(candidate(_, "found", stored => Fields.number(stored.nested("found"), "score").doubleValue, stored => only(stored, "vector", "d")))
-    val candidates = (nearest ++ matching).distinctBy(_.id)
-    val byKey = candidates.map(found => (found.entity, found.n) -> found).toMap
-    val ranked = Fusion.rank(candidates.toList.map(found => Fusion.Candidate(found.entity, found.n, found.lexical.toLong, found.distance)), query.mode)
-    val page = ranked.drop(query.offset).take(query.limit).map(found => byKey(found.candidate.key) -> found.score)
-    val chunks = chunksAt(page.map((found, _) => (found.chunks, found.n)))
-    RetrievalPage(page.map((found, score) => RetrievalHit(Keys.text(found.entity), found.version, found.generation, Some(configured.id), Some(found.space), chunks((found.chunks.id, found.n)), score)),
-      ranked.size.toLong, CountScope.CandidateWindow, Some(index.rankingLimit(query.mode)), pending)
+    val extras = distances(matching.filterNot(nearest.contains), wanted, budget)
+    val union = nearest ++ extras
+    val refs = union.keysIterator.map(ref => ref.key -> ref).toMap
+    val ranked = Fusion.rank(union.iterator.map { (ref, distance) =>
+      val (source, n) = ref.key
+      Fusion.Candidate(source, n, credits.getOrElse(ref, 0L), distance)
+    }.toList, query.mode)
+    val page = ranked.drop(query.offset).take(query.limit).map(found => refs(found.candidate.key) -> found.score).toVector
+    RetrievalPage(delivered(page, "pub.chunks", Some(configured.id), budget), ranked.size.toLong, CountScope.CandidateWindow, Some(index.rankingLimit(query.mode)), pending)
   }
 
   def visible(query: RetrievalQuery, id: String): Boolean = visibleSource(query, id, None)
@@ -430,8 +503,8 @@ private[mongodb] object RetrievalViews {
   val AfterKeys = "{"
   /** What a preference document is read for. */
   val PreferenceFields: BsonDocument = Doc("choice" -> Doc.int(1), "override" -> Doc.int(1), "epoch" -> Doc.int(1))
-  /** The digits of the greatest ordinal of a chunk: a source has at most `RetrievalUnit.MaxSourceChunks`. */
-  val OrdinalDigits: Int = (RetrievalUnit.MaxSourceChunks - 1).toString.length
+  val SearchChunksPerRead = 256
+  val SearchPagesPerRead = 8
   val NanosPerMicro = 1000
   val MicrosPerSecond = 1000000L
 }
