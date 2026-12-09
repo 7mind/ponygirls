@@ -103,6 +103,7 @@ private[mongodb] object Ingest {
   def decide(unit: ReadUnit, catalog: IndexProfileCatalog, indexing: => Indexing, owner: String, key: String, request: IngestRequest, digest: String): Ingested = {
     Check(Users.get(unit, owner).exists(_.enabled), "unauthorized", "owner disabled")
     val source = Sources.keyed(unit, owner, key)
+    source.foreach(known => Check(!known.tombstone, "gone", "source purged; use a new collector namespace to restore"))
     source.flatMap(known => Receipts.get(unit, known.id, request.requestId)) match {
       case Some(bound) =>
         Check(bound.digest == digest, "conflict", "request ID bound to different payload")
@@ -112,7 +113,6 @@ private[mongodb] object Ingest {
         // execute refuses the ingest while the owner's indexing is on.
         val target = Targets.get(unit, owner).getOrElse(throw DomainError("internal", "missing owner target profile"))
         if (!catalog.knownProfiles(target.profile) && indexing.allowed) catalog.resolve(target.profile)
-        source.foreach(known => Check(!known.tombstone, "gone", "source purged; use a new collector namespace to restore"))
         val head = source.fold(0)(_.head)
         Check(head == request.expectedRevision, "conflict", s"expected revision mismatch; current=$head")
         Check(head < MaxRevision, "too-large", RevisionLimit)

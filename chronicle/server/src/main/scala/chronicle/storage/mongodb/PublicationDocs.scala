@@ -201,7 +201,7 @@ private[mongodb] object GenerationDocs {
   private val Version = "version"
   private val LineageOf = "lineage"
   val Lineage: Index = Index("lineage", Doc(LineageOf -> Doc.int(1), Version -> Doc.int(1)), unique = false)
-  val collection: Collection = Collection("ch_generations", Vector(Lineage))
+  val collection: Collection = Collection("ch_generations", Vector(Lineage, Index("source", Doc("source" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)))
   private def runs(of: Vector[Run]): BsonValue = Doc.array(of.map(run => Doc("g" -> Doc.text(run.origin.toString), "loMajor" -> Doc.int(run.lo._1), "lo" -> Doc.long(run.lo._2),
     "hiMajor" -> Doc.int(run.hi._1), "hi" -> Doc.long(run.hi._2))))
   private def held(of: Held): BsonValue = Doc(Points.kinds.map(kind => kind.sql -> runs(of.of(kind)))*)

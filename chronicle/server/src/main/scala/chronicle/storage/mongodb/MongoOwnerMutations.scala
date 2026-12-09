@@ -5,7 +5,7 @@ import chronicle.api.*
 import java.util.UUID
 import ponygirls.mongodb.WriteUnit
 
-private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: MongoAccountUnits, retry: OwnerRetry) extends OwnerMutations {
+private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: MongoAccountUnits, retry: OwnerRetry, purged: PurgedSources) extends OwnerMutations {
   def mutate[A](owner: String)(work: OwnerUnit => A): A = storage.writing { view =>
     units.joinChanges(view) { (accounts, changes) =>
       accounts.mutex(owner)
@@ -81,7 +81,7 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
     def retryJob(job: UUID): Unit = retry.one(view, changes, owner, job)
     def retryFailed(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): RetryFailedResult =
       retry.failed(view, changes, owner, request, targetProfile, selectionHash, confirm)
-    def purge(source: UUID): Boolean = throw new NotBuilt("OwnerUnit.purge", None)
+    def purge(source: UUID): Boolean = purged.mark(view, changes, owner, source)
     def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = throw new NotBuilt("OwnerUnit.reindex", None)
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = throw new NotBuilt("OwnerUnit.profileSwitch", None)
   }

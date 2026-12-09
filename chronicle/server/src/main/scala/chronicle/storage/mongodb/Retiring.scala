@@ -126,7 +126,7 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
 
   /** One unit of the entry that `named` names, as the unit's state holds it: whether another is to follow. An entry
     * that is gone has no work. */
-  def step(unit: WriteUnit, named: Leftover): Boolean = Leftovers.get(unit, named.key).exists { entry =>
+  def step(unit: WriteUnit, named: Leftover): Boolean = Leftovers.get(unit, named.key).filterNot(entry => Sources.get(unit, entry.source).exists(_.tombstone)).exists { entry =>
     val rows = storage.limits.publications.maintenanceRows
     val removal = new Removal(unit, rows, storage.limits.unit, 1L, Leftovers.collection.entries.toLong)
     val more = entry match {
@@ -171,10 +171,10 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
     val stale = storage.reading { unit =>
       val staged = paged[StoredStaging](last => StagedDocs.page(unit, last.map(found => StagedDocs.key(found.job, found.run)), Page))
       val jobs = JobDocs.all(unit, staged.map(_.job).distinct).map(job => job.id -> job).toMap
-      staged.filter(staging => gone(staging, jobs.get(staging.job)))
+      staged.filter(staging => gone(staging, jobs.get(staging.job)) && !Sources.get(unit, staging.source).exists(_.tombstone))
     }
     stale.foreach(staging => storage.unit(Units.SweepStaged) { unit =>
-      StagedDocs.get(unit, staging.job, staging.run).filter(current => current.generation == staging.generation && gone(current, JobDocs.get(unit, staging.job))).foreach { current =>
+      StagedDocs.get(unit, staging.job, staging.run).filter(current => current.generation == staging.generation && gone(current, JobDocs.get(unit, staging.job)) && !Sources.get(unit, current.source).exists(_.tombstone)).foreach { current =>
         storage.limits.unit.admit(Publication.DeletedDocuments + 1L, Publication.DeletedEntries + Epochs.collection.entries)
         Publication.deleted(unit, current)
         Epochs.secure(unit, 1)
@@ -202,9 +202,9 @@ private[mongodb] object Retiring {
   * is built: there is no candidate mask to prune (Find reads the folds that the pieces of the messages hold); no
   * source can be purged and no upload can be opened, so neither has left anything; and nothing of this store is
   * tuned by a step. A step without work succeeds and changes nothing. */
-private[mongodb] final class MongoMaintenance(retiring: Retiring, ended: () => Boolean) extends StorageMaintenance {
+private[mongodb] final class MongoMaintenance(retiring: Retiring, purged: PurgedSources, ended: () => Boolean) extends StorageMaintenance {
   def pruneCandidates: IO[Unit] = IO.unit
-  def deletePurged: IO[Unit] = IO.unit
+  def deletePurged: IO[Unit] = IO.blocking(purged.complete())
   def sweepUploads: IO[Unit] = IO.unit
   def tune: IO[Unit] = IO.unit
   def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())

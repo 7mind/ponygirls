@@ -81,7 +81,7 @@ private[mongodb] object Publication {
     * the claim, its job is Running under its fence and run with the lease not ended, and the staged generation is
     * not abandoned. */
   def owned(standing: Standing, staged: Option[StoredStaging], generation: UUID): StoredStaging =
-    (for { _ <- standing.leased if standing.admitted; staging <- staged if staging.generation == generation && !staging.abandoned } yield staging).getOrElse(throw new Stale)
+    (for { _ <- standing.leased if standing.admitted && standing.head.nonEmpty; staging <- staged if staging.generation == generation && !staging.abandoned } yield staging).getOrElse(throw new Stale)
   /** What a unit of a call writes under: [[owned]], while the document in the unit's state is the one that the call
     * holds, `call`, by its generation and its revision. */
   def held(standing: Standing, staged: Option[StoredStaging], call: StoredStaging): StoredStaging = {
