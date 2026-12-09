@@ -9,7 +9,7 @@ import java.time.Clock
 import ponygirls.auth.{AccountRecord, AccountStorage, IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.clickhouse.{AccountKinds, ClickHouseAccountStorage, ClickHouseAccounts, IndexingPreferenceLayout}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, KeyRange, ReadView, Row, WriteView}
-import ponygirls.retrieval.{AdoptedManifest, ManifestLedger, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.{AdoptedManifest, ManifestLedger, RetrievalError, RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval, PreferenceRows}
 
 /** Retained identities: the names the accounts' own rows hold and every identity the items name, read in the unit of
@@ -68,27 +68,21 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * that unit, which then writes nothing. Of two processes that call it at once, one commits the unit and the other
     * fails `conflict-with-writer` and, made again, finds the work done.
     *
-    * The same unit lays the index out (`ClickHouseRetrieval.migrate`): where the index's own layout row has this
-    * binary's number, one read; in a store that an earlier binary wrote (layout 2), the first thousand of the
-    * index's jobs get their rows of the queue there, and further units, each of a thousand jobs, follow until the
-    * index has recorded its number. Interrupted, the store is of layout 3 with an index that is not laid out to its
-    * end: the next call, which every start makes before anything else, goes on from the index's own row.
-    *
-    * No process of a binary of layout 2 runs beside this call or after it: the module's units stop it first, and by
-    * hand it is the operator's rule. One that keeps writing leaves the index jobs that no claim finds and rows of
-    * its queue on which every claim fails, and nothing repairs them (`ClickHouseRetrieval.migrate`). */
+    * The same unit validates or binds the index's lexical layout (`ClickHouseRetrieval.migrate`). An earlier
+    * index is refused as a configuration fault, and the service layout and activity binding are not written.
+    * The service's own layout can still be raised from 2 where the index is empty or compatible. */
   def migrate(activityProjectId: String): IO[Unit] = IO(QualifiedId.encodeComponent(activityProjectId)) *> engine.createTables(retrieval.tables) *> engine.write { view =>
     ClickHouseStorage.laidOut(view)
     ClickHouseStorage.settled(view, HaystackKinds.ActivityKey, activityProjectId, "activity namespace mismatch")
     ClickHouseAccounts.initialize(view)
     retrieval.migrate(view, None)
-  }.flatMap(beyond => if (beyond.isEmpty) IO.unit else retrieval.migrate(engine))
+  }.flatMap(beyond => if (beyond.isEmpty) IO.unit else retrieval.migrate(engine)).adaptError(ClickHouseStorage.indexLayout)
   /** The staged tables of this storage's index again (a storage opened with another profile than the one that
     * migrated has a table of its own for its vectors), then every current item, page by page
     * ([[ClickHouseItemRepository.initializeProjection]]): the items the index holds as they are projected are read
     * and left, the others projected, at most [[ClickHouseItemRepository.ProjectionItems]] in a unit. A store in the
     * middle of an import is refused by the first page's unit, before it reads an item, as `migrate` refuses it. */
-  def initializeProjection: IO[Unit] = engine.createTables(retrieval.tables) *> items.initializeProjection()
+  def initializeProjection: IO[Unit] = (engine.createTables(retrieval.tables) *> items.initializeProjection()).adaptError(ClickHouseStorage.indexLayout)
   /** The manifests adopted for the index's namespace are rows of the kind `ClickHouseManifestLedger.Kind` in the
     * store's `control` table, beside the index's. One unit that only reads, which waits for no unit that writes;
     * the layout of the index is `migrate`'s. */
@@ -101,7 +95,8 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * processes run one after another on this store: of two such units that read the same head, the one that loses
     * its slot fails `conflict-with-writer` and is decided again, on a ledger that then holds what the other wrote. */
   def openIndex(record: ManifestLedger => Unit): IO[IO[Unit]] =
-    engine.createTables(retrieval.tables) *> items.openProjection(view => record(ClickHouseStorage.manifests.on(view)))
+    (engine.createTables(retrieval.tables) *> items.openProjection(view => record(ClickHouseStorage.manifests.on(view))))
+      .adaptError(ClickHouseStorage.indexLayout).map(_.adaptError(ClickHouseStorage.indexLayout))
 
   /** One read of the store's own rows gives the head the export is of; every piece is then a unit that only reads
     * and fails unless it opened at that head ([[ClickHouseExport]]). A store in the middle of an import is exported
@@ -192,6 +187,9 @@ object ClickHouseStorage {
 
   /** What a start is told of a store whose layout's row no build of this binary's knowledge wrote. */
   private[clickhouse] val UnknownLayout = "unknown database migration"
+  private val indexLayout: PartialFunction[Throwable, Throwable] = {
+    case RetrievalError("config", _, _) => Fault("config", ClickHouseRetrieval.OtherLayout)
+  }
   /** The ledger of the manifests adopted for Haystack's index: the index's namespace. */
   private val manifests = new ClickHouseManifestLedger(HaystackStorage.IndexNamespace)
 

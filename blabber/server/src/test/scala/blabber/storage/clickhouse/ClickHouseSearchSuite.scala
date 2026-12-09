@@ -52,6 +52,8 @@ final class ClickHouseSearchSuite extends ChatSuite {
   /** What `operation` answered and the statements it sent. */
   private def sent[A](wire: RecordingWire)(operation: IO[A]): IO[(A, List[WireRequest])] =
     IO(wire.requests.size).flatMap(before => operation.flatMap(answer => IO(answer -> wire.requests.drop(before))))
+  private val RuleRead = "index: key of retrieval.lex-rule"
+
   /** A statement by its form (`ClickHouseStorageSuite.named`); the adapter's statement over the typed columns of the
     * messages, which the start sends for the bodies too large to project, by its text. */
   private def names(requests: List[WireRequest]): List[String] = requests.map { request =>
@@ -91,7 +93,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
     storage.chat.transaction { unit => unit.lockRoom(room); val deleted = unit.expire(room, cutoff); (deleted.messages, deleted.more) }
   private def dueKey(seconds: Long, seq: Int, room: String = MainRoom): String = Keys.due(room, Start.plusSeconds(seconds), seq)
 
-  test("the projection at start costs what changed: a start over messages the index does not hold stages each one's chunks, a batch a unit and a block; a start that changes nothing asks the index, for each batch, which of its projections it does not hold, in five statements a batch and without a block; a message stored since is the only one written") {
+  test("the projection at start costs what changed: a start over messages the index does not hold stages each one's chunks, a batch a unit and a block; a start that changes nothing asks the index, for each batch, which of its projections it does not hold, in six statements a batch and without a block; a message stored since is the only one written") {
     run(recorded.use { (engine, wire) =>
       val batch = blabber.application.SearchService.ProjectionBatch
       val beyond = 44
@@ -107,12 +109,12 @@ final class ClickHouseSearchSuite extends ChatSuite {
         (_, one) <- sent(wire)(world.search.reproject)
         found <- world.find(Alice, "harbour", limit = 1)
         sources <- held(engine)
-        unchanged = List("opening read", "several reads", "range of blabber.message", "index: range of retrieval.source", "index: range of retrieval.publication")
+        unchanged = List("opening read", "several reads", "range of blabber.message", RuleRead, "index: range of retrieval.source", "index: range of retrieval.publication")
         _ = assertEquals((names(everything).count(_ == "index: staged insert"), names(everything).count(_ == "block")), (batch + beyond, 2), "each message's chunks are staged, and each batch is one block")
         _ = assertEquals(units(nothing), List(
           List("opening read", "statement over the messages' columns", "engine: floor"), List("opening read", "range of blabber.room"),
           unchanged, unchanged, List("opening read", "several reads", "range of blabber.message")),
-          "the two reads; the room's two batches, each the room, a range of its messages and the index's two ranges; the unit that finds no more")
+          "the two reads; the room's two batches, each the room, a range of its messages, the rule binding and the index's two ranges; the unit that finds no more")
         _ = assertEquals((names(one).count(_ == "index: staged insert"), names(one).count(_ == "block")), (1, 1),
           "the one message the index did not hold is staged, in the one unit that commits")
         _ = assertEquals((found.total, sources("source")), ((batch + beyond + 1).toLong, batch + beyond + 1))
@@ -142,7 +144,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
     })
   }
 
-  test("a part of retention deletes its messages with their sources in one call of the index, in nine statements where its sources hold no more rows of a kind than one range of the index reads, and its range of what is due begins beyond the last row that the storage's earlier parts deleted: the first part of a storage reads from the beginning of the room's rows, each later one from where the one before stopped") {
+  test("a part of retention deletes its messages with their sources in one call of the index, in ten statements where its sources hold no more rows of a kind than one range of the index reads, and its range of what is due begins beyond the last row that the storage's earlier parts deleted: the first part of a storage reads from the beginning of the room's rows, each later one from where the one before stopped") {
     run(recorded.use { (engine, wire) =>
       val cutoff = Start.plusSeconds(100)
       for {
@@ -156,8 +158,8 @@ final class ClickHouseSearchSuite extends ChatSuite {
         left <- bodies(storage)
         _ = assertEquals(parts.map(_._1), Vector((3, true), (3, true), (1, false), (0, false)))
         _ = assertEquals(parts.take(3).map((_, statements) => names(statements)).distinct, Vector(List("opening read", "several reads", "range of blabber.due",
-          "index: range of retrieval.source", "index: range of retrieval.job", "index: range of retrieval.publication", "index: range of retrieval.accepted", "block", "read-back")),
-          "the room with its participants, the range of what is due, the index's four ranges for the part's sources (a thousand rows a range: these sources hold one row each), the block")
+          RuleRead, "index: range of retrieval.source", "index: range of retrieval.job", "index: range of retrieval.publication", "index: range of retrieval.accepted", "block", "read-back")),
+          "the room with its participants, the range of what is due, the rule binding, the index's four ranges for the part's sources (a thousand rows a range: these sources hold one row each), the block")
         _ = assertEquals(parts.flatMap((_, statements) => dueFrom(statements)), Vector(None, Some(dueKey(3, 3)), Some(dueKey(6, 6)), Some(dueKey(7, 7))))
         _ = assertEquals((before("source"), after("source"), left), (8, 1, Vector("harbour 8")), "no source of a deleted message is left in the index")
         found <- storage.chat.read(_.searchIndex(RetrievalQuery(Principals.one(Labels.room(MainRoom)), Common, RetrievalMode.Lexical, Vector.empty, true, 0, 10,
@@ -184,7 +186,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
     })
   }
 
-  test("a call of one source is the index's put of that source: a start whose indexer hands every message over by itself reads each unchanged source's row once, by its key, and puts nothing; a message stored since is written by the same call") {
+  test("a call of one source is the index's put of that source: a start whose indexer hands every message over by itself reads the rule binding and each unchanged source's row once, by their keys, and puts nothing; a message stored since is written by the same call") {
     run(recorded.use { (engine, wire) =>
       for {
         storage <- built(engine, Production)
@@ -197,10 +199,10 @@ final class ClickHouseSearchSuite extends ChatSuite {
         (_, one) <- sent(wire)(world.search.reproject)
         found <- world.find(Alice, "harbour", limit = 1)
         byKey = "index: key of retrieval.source"
-        _ = assertEquals(units(nothing).drop(2), List(List("opening read", "several reads", "range of blabber.message", byKey, byKey, byKey),
+        _ = assertEquals(units(nothing).drop(2), List(List("opening read", "several reads", "range of blabber.message", RuleRead, byKey, RuleRead, byKey, RuleRead, byKey),
           List("opening read", "several reads", "range of blabber.message")),
-          "the room's batch: each source's row by its key, no range of the index and no block; then the unit that finds no more")
-        _ = assertEquals((names(one).count(_ == byKey), names(one).count(_.startsWith("index: range of ")), names(one).count(_ == "index: staged insert"), names(one).count(_ == "block")), (4, 0, 1, 1))
+          "the room's batch: each source's row and the rule binding by key, no range of the index and no block; then the unit that finds no more")
+        _ = assertEquals((names(one).count(_ == byKey), names(one).count(_ == RuleRead), names(one).count(_.startsWith("index: range of ")), names(one).count(_ == "index: staged insert"), names(one).count(_ == "block")), (4, 4, 0, 1, 1))
         _ = assertEquals(found.total, 4L)
       } yield ()
     })
@@ -400,14 +402,14 @@ final class ClickHouseSearchSuite extends ChatSuite {
       (idle, poll) <- sent(e.wire)(e.worker.once)
       published <- (answers(e.world, Alice, Common), held(e.engine)).tupled
       _ = assertEquals((worked, idle), (true, false))
-      _ = assertEquals(queued, (Vector.fill(2)((Set.empty[Int], 0L, 1L)), Map("source" -> 1, "job" -> 1, "due" -> 1, "accepted" -> 0, "publication" -> 0)))
+      _ = assertEquals(queued, (Vector.fill(2)((Set.empty[Int], 0L, 1L)), Map("lex-rule" -> 1, "source" -> 1, "job" -> 1, "due" -> 1, "accepted" -> 0, "publication" -> 0)))
       // Whether a unit committed a block, and whether it staged rows: the look for a job that is due, which only
       // reads (the poll is the store's own claim); the claim; two units that only read (what the job has accepted,
       // and its chunks); the acceptance, which stages the vectors; the publication.
       _ = assertEquals(units(embedding).map(unit => (unit.count(_ == "block"), unit.count(_ == "index: staged insert"))), List((0, 0), (1, 0), (0, 0), (0, 0), (1, 1), (1, 0)), units(embedding).toString)
-      // The poll is its opening read, the index's statement over its queue and the engine's statement after it.
-      _ = assertEquals(units(poll).map(unit => (unit.size, unit.count(_ == "block"))), List((3, 0)), units(poll).toString)
-      _ = assertEquals(published, (Vector.fill(2)((Set(1), 1L, 0L)), Map("source" -> 1, "job" -> 1, "due" -> 0, "accepted" -> 1, "publication" -> 1)))
+      // The poll reads the rule binding between the opening read and the statement over the queue.
+      _ = assertEquals(units(poll).map(unit => (unit.size, unit.count(_ == RuleRead), unit.count(_ == "block"))), List((4, 1, 0)), units(poll).toString)
+      _ = assertEquals(published, (Vector.fill(2)((Set(1), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 1, "job" -> 1, "due" -> 0, "accepted" -> 1, "publication" -> 1)))
       _ = assertEquals(e.embedding.sent, Vector("harbour kestrel in the room"))
       _ = assert(!e.events.asScala.exists(_.line.contains("harbour")), "no event of the worker holds a message's text")
     } yield ()))
@@ -424,12 +426,12 @@ final class ClickHouseSearchSuite extends ChatSuite {
       parked <- (answers(e.world, Alice, "kestrel"), held(e.engine)).tupled
       _ = assertEquals((first, second, e.sent), (1, 0, Set("kestrel from carol")), "only Carol's message was embedded; nothing of the paused account was sent")
       // Bob's two jobs are in the queue, unfinished; nobody finds or counts his messages.
-      _ = assertEquals(parked, (Vector.fill(2)((Set(2), 1L, 0L)), Map("source" -> 3, "job" -> 3, "due" -> 2, "accepted" -> 1, "publication" -> 1)))
+      _ = assertEquals(parked, (Vector.fill(2)((Set(2), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 3, "job" -> 3, "due" -> 2, "accepted" -> 1, "publication" -> 1)))
       _ <- e.choose("bob", IndexingChoice.Enable)
       resumed <- e.drain
       freed <- (answers(e.world, Alice, "kestrel"), held(e.engine)).tupled
       _ = assertEquals((resumed, e.embedding.sent.sorted), (2, Vector("kestrel from carol", "kestrel harbour plan", "kestrel posted while paused")), "after the resume Bob's messages were sent, each once")
-      _ = assertEquals(freed, (Vector.fill(2)((Set(1, 2, 3), 3L, 0L)), Map("source" -> 3, "job" -> 3, "due" -> 0, "accepted" -> 3, "publication" -> 3)))
+      _ = assertEquals(freed, (Vector.fill(2)((Set(1, 2, 3), 3L, 0L)), Map("lex-rule" -> 1, "source" -> 3, "job" -> 3, "due" -> 0, "accepted" -> 3, "publication" -> 3)))
     } yield ()))
   }
 
@@ -444,7 +446,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
       chosen <- e.drain
       found <- (answers(e.world, Alice, "kestrel"), held(e.engine)).tupled
       _ = assertEquals((chosen, e.sent), (1, Set("kestrel harbour plan")))
-      _ = assertEquals(found, (Vector.fill(2)((Set(1), 1L, 0L)), Map("source" -> 2, "job" -> 2, "due" -> 1, "accepted" -> 1, "publication" -> 1)))
+      _ = assertEquals(found, (Vector.fill(2)((Set(1), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 2, "job" -> 2, "due" -> 1, "accepted" -> 1, "publication" -> 1)))
     } yield ()))
   }
 
@@ -459,13 +461,13 @@ final class ClickHouseSearchSuite extends ChatSuite {
       idle <- e.drain
       expired <- (answers(e.world, Alice, Common), held(e.engine)).tupled
       _ = assertEquals((embeddedInTime, idle, e.sent), (1, 0, Set("harbour embedded in time")), "the expired message's text never reached the endpoint")
-      _ = assertEquals(expired, (Vector.fill(2)((Set.empty[Int], 0L, 0L)), Map("source" -> 2, "job" -> 2, "due" -> 1, "accepted" -> 1, "publication" -> 1)),
+      _ = assertEquals(expired, (Vector.fill(2)((Set.empty[Int], 0L, 0L)), Map("lex-rule" -> 1, "source" -> 2, "job" -> 2, "due" -> 1, "accepted" -> 1, "publication" -> 1)),
         "nobody finds or counts either message; the queued job is still in the queue")
       // Alice's session is seen, so that the sweep does not take it for absent.
       _ <- e.world.pull(Alice, "pi:a1", 0)
       swept <- e.world.service.sweep
       purged <- held(e.engine)
-      _ = assertEquals((swept.messages, purged), (2, Map("source" -> 0, "job" -> 0, "due" -> 0, "accepted" -> 0, "publication" -> 0)))
+      _ = assertEquals((swept.messages, purged), (2, Map("lex-rule" -> 1, "source" -> 0, "job" -> 0, "due" -> 0, "accepted" -> 0, "publication" -> 0)))
       _ <- e.world.post(Alice, "pi:a1", "harbour posted afterwards")
       next <- e.drain
       found <- answers(e.world, Alice, Common)

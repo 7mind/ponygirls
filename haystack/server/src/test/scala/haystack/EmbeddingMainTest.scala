@@ -297,12 +297,12 @@ final class ClickHouseEmbeddingMainTest extends EmbeddingMain("clickhouse") {
         engine.write(_.put(Row(HaystackKinds.Store, HaystackKinds.LayoutKey, (HaystackKinds.LayoutVersion + 1).toString, Columns.empty)))
       }
       val carriedAway: String = "unknown database migration"
-      // The index's own layout row is `migrate`'s, written before a start asks its embedding service.
-      private val LayoutKind = "retrieval.layout"
+      // The layout and lexical rule binding are `migrate`'s, written before a start asks its embedding service.
+      private val LayoutKinds = Set("retrieval.layout", "retrieval.lex-rule")
       // The rows of the index's other kinds in the store's control table, whatever version: a store without items has
       // none before a first page committed, and none after one that was refused.
       def opened: IO[List[String]] = IO.blocking(db.rows(
-        s"SELECT concat(kind, ' ', key) AS line FROM control WHERE kind IN (${ponygirls.retrieval.clickhouse.ClickHouseRetrieval.Kinds.filterNot(_ == LayoutKind).map("'" + _ + "'").mkString(", ")}) ORDER BY kind, key, seq").map(_.text("line")).toList)
+        s"SELECT concat(kind, ' ', key) AS line FROM control WHERE kind IN (${ponygirls.retrieval.clickhouse.ClickHouseRetrieval.Kinds.filterNot(LayoutKinds).map("'" + _ + "'").mkString(", ")}) ORDER BY kind, key, seq").map(_.text("line")).toList)
       val lexicalSaid: List[String] = Nil
       val modelsViewSaid: List[String] = List("haystack: " + Main.ModelsViewAbsent)
       val modelsViewUnasked: (Int, String) = (404, "not-found")
