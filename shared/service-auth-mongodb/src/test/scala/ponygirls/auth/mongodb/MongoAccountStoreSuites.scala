@@ -2,10 +2,11 @@ package ponygirls.auth.mongodb
 
 import cats.effect.unsafe.implicits.global
 import com.mongodb.ConnectionString
-import java.time.{Clock, Instant}
+import java.nio.file.Files
+import java.time.{Clock, Duration, Instant, ZoneOffset}
 import java.util.concurrent.{CountDownLatch, TimeUnit}
 import ponygirls.auth.*
-import ponygirls.mongodb.{CutProxy, Doc, MongoEndpoint, MongoFailure, MongoStore, ServerSuite, Stored, WriteUnit}
+import ponygirls.mongodb.{CutProxy, Doc, MongoEndpoint, MongoFailure, MongoStore, ServerSuite, Stored, TestDatabase, WriteUnit}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.{Await, Future, Promise, blocking}
 import scala.concurrent.duration.*
@@ -26,17 +27,35 @@ final class MongoAccountRaceSuite extends ServerSuite {
   import SyntheticAccounts.*
   private given scala.concurrent.ExecutionContext = scala.concurrent.ExecutionContext.global
   private val Handoff = 15.seconds
-  override def beforeAll(): Unit = { super.beforeAll(); verified; () }
+  private val At = Instant.parse("2026-01-01T00:00:00Z")
+  private val fixed = Clock.fixed(At, ZoneOffset.UTC)
+  private val ImperativePassword = "synthetic imperative password"
+  private val TotpSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+  private lazy val hashed = DerivedBefore.imperative(FastPasswordHasher, Vector(ImperativePassword), Vector.empty)
+  private lazy val checked = DerivedBefore.imperative(FastPasswordHasher, Vector.empty, Vector(ImperativePassword -> hashed.hashed(ImperativePassword)))
+  private val keyDirectory = Files.createTempDirectory("mongo-account-race-")
+  private val key = keyDirectory.resolve("totp-key")
+  private lazy val settings = {
+    Files.writeString(key, Secrets.generate())
+    ImperativeSettings("race", true, false, true, 100, Duration.ofHours(24), "Race", Set.empty, TotpVault.load(key, "race"))
+  }
+  private lazy val declared = DeclaredDirectory(users, Set("alice"))
+  override def beforeAll(): Unit = { super.beforeAll(); verified; checked; settings; declared; () }
+  override def afterAll(): Unit = { try { Files.deleteIfExists(key); Files.delete(keyDirectory) } finally super.afterAll() }
 
   // Fix the first unit's snapshot, run a second unit to its commit, then resume the first.
-  private def race[A, B](first: MongoStore, second: MongoStore)(later: WriteUnit => A, winner: WriteUnit => B): (Try[A], B) = {
+  private def race[A, B](first: MongoStore, second: MongoStore)(later: WriteUnit => A, winner: WriteUnit => B): (Try[A], B) =
+    overtake(first, second)((view, pause) => { pause(); later(view) }, winner)
+
+  private def overtake[A, B](first: MongoStore, second: MongoStore)(loser: (WriteUnit, () => Unit) => A, winner: WriteUnit => B): (Try[A], B) = {
     val ready = Promise[Unit]()
     val resume = new CountDownLatch(1)
     val losing = Future(blocking(Try(first.write { view =>
       view.head
-      ready.success(())
-      require(resume.await(Handoff.toMillis, TimeUnit.MILLISECONDS), "winner did not finish")
-      later(view)
+      loser(view, () => {
+        ready.success(())
+        require(resume.await(Handoff.toMillis, TimeUnit.MILLISECONDS), "winner did not finish")
+      })
     })))
     val won = try { Await.result(ready.future, Handoff); Try(second.write(winner)) } finally resume.countDown()
     (Await.result(losing, Handoff), won.get)
@@ -89,6 +108,231 @@ final class MongoAccountRaceSuite extends ServerSuite {
     val (lost, _) = race(first, second)(install(_, disabled), install(_, enabled))
     conflict(lost)
     assertEquals(db.rows(MongoAccounts.Fingerprints).map(row => Stored(MongoAccounts.Fingerprints, row).flag("enabled")), Vector(true))
+  }
+
+  private def processes(db: TestDatabase): (MongoStore, MongoStore) = {
+    val first = db.store()
+    val second = db.store()
+    MongoAccounts.initialize(first)
+    (first, second)
+  }
+  private def core(store: AccountStore, derived: Derived): ImperativeAccounts =
+    store.imperative(Some(settings), declared, () => store.directory(Some(settings), declared), derived, fixed, new LifecycleRecord)
+  private def signup(view: WriteUnit): AccountOutcome[SignupResult] = MongoAccounts.writing(view, fixed, identity) { store =>
+    val code = Totp.code(Totp.decodeSecret(TotpSecret).get, Totp.stepAt(At))
+    core(store, hashed).signup("ivy", "ivy@example.test", NewCredentials(ImperativePassword, TotpSecret, code, false), None)
+  }
+  private def signInIvy(view: WriteUnit): AccountOutcome[SignedIn] = MongoAccounts.writing(view, fixed, identity) { store =>
+    core(store, checked).login("ivy", ImperativePassword, None, None) match {
+      case LoginDecision.Imperative(outcome) => outcome
+      case LoginDecision.NotImperative => throw new IllegalStateException("expected imperative login")
+    }
+  }
+  private def disable(view: WriteUnit, admin: AccountCredential): AccountOutcome[?] =
+    MongoAccounts.writing(view, fixed, identity)(store => core(store, Derived.none).setEnabled(admin, "ivy", false))
+  private def browser(store: MongoStore, session: AccountSession): Option[AccountCredential] = store.read(view =>
+    MongoAccounts.reading(view, fixed)(accounts => accounts.browser(accounts.directory(Some(settings), declared), session.secret)))
+  private def sessions(store: MongoStore, owner: String): Vector[StoredSession] =
+    store.read(view => new AccountRows(new UnitRows(view, None)).ownerSessions(owner))
+
+  database.test("two processes sign up one name: the loser leaves no user or session and a fresh attempt finds the name taken") { db =>
+    val (first, second) = processes(db)
+    first.write(install(_, users))
+    val before = first.read(_.head)
+    val (lost, kept) = race(first, second)(signup, signup)
+    conflict(lost)
+    val session = kept match {
+      case AccountOutcome.Completed(SignupResult.Active(result)) => result.session
+      case other => fail(s"expected an active sign-up, got $other")
+    }
+    assertEquals(db.rows(MongoAccounts.ImperativeUsers).map(Stored(MongoAccounts.ImperativeUsers, _).id), Vector("ivy"))
+    assertEquals(sessions(first, "ivy").map(_.id), Vector(session.credential.tokenId))
+    assertEquals(browser(first, session), Some(session.credential))
+    assertEquals(first.write(signup), AccountOutcome.Rejected(AccountRejection.UsernameUnavailable, None))
+    assertEquals(first.read(_.head), before + 1L)
+  }
+
+  private enum Again { case Fault, Unavailable, Replaces }
+  private final case class Rows(account: AccountRows, imperative: ImperativeRows)
+  private final case class RaceKey(what: String, collection: String, left: Rows => Unit, right: Rows => Unit, again: Again)
+  private def write(view: WriteUnit, change: Rows => Unit): Unit = {
+    val rows = new UnitRows(view, Some(view))
+    change(Rows(new AccountRows(rows), new ImperativeRows(rows)))
+    rows.verify()
+  }
+  private val keys: Vector[RaceKey] = {
+    import MongoAccounts.{Enrollments, ImperativeUsers, Sessions, Tokens}
+    val digest = Secrets.digest("synthetic row")
+    val other = Secrets.digest("synthetic other row")
+    val token = StoredToken("issued-one", "alice", digest, "Synthetic client", At, false, AccountScopes.Api, false)
+    val session = StoredSession("session-one", "alice", digest, Secrets.digest("synthetic password identity"), None)
+    val enrollment = StoredEnrollment("enrollment-one", digest, "ivy", EnrollmentKind.Invite, "root", At, At.plusSeconds(3600))
+    val user = StoredImperativeUser("ivy", AccountStatus.Active, "ivy@example.test", FastPasswordHasher.hash(ImperativePassword.toCharArray),
+      SealedTotp("key", new Array[Byte](12), new Array[Byte](36)), 0L, false, false, FailureCounter.Clear, FailureCounter.Clear, FailureCounter.Clear,
+      At, CreatedVia.Signup, None, None, None, At, At)
+    Vector(
+      RaceKey("one token digest", Tokens, _.account.insertToken(token), _.account.insertToken(token.copy(id = "issued-two", owner = "bob")), Again.Fault),
+      RaceKey("one token id", Tokens, _.account.insertToken(token), _.account.insertToken(token.copy(digest = other, owner = "bob")), Again.Fault),
+      RaceKey("one session digest", Sessions, _.account.insertSession(session), _.account.insertSession(session.copy(id = "session-two", owner = "bob")), Again.Fault),
+      RaceKey("one session id", Sessions, _.account.insertSession(session), _.account.insertSession(session.copy(digest = other, owner = "bob")), Again.Fault),
+      RaceKey("one enrollment digest", Enrollments, _.imperative.putEnrollment(enrollment),
+        _.imperative.putEnrollment(enrollment.copy(id = "enrollment-two", username = "joe")), Again.Fault),
+      RaceKey("one enrollment id", Enrollments, _.imperative.putEnrollment(enrollment),
+        _.imperative.putEnrollment(enrollment.copy(digest = other, username = "joe")), Again.Fault),
+      RaceKey("one enrollment username", Enrollments, _.imperative.putEnrollment(enrollment),
+        _.imperative.putEnrollment(enrollment.copy(id = "enrollment-two", digest = other)), Again.Replaces),
+      RaceKey("one imperative user _id", ImperativeUsers, _.imperative.insertUser(user),
+        _.imperative.insertUser(user.copy(email = "other@example.test")), Again.Unavailable))
+  }
+
+  keys.foreach { key =>
+    database.test(s"two processes race for ${key.what}: the loser gets conflict-with-writer and leaves no row") { db =>
+      val (first, second) = processes(db)
+      val before = first.read(_.head)
+      val (lost, _) = race(first, second)(write(_, key.left), write(_, key.right))
+      conflict(lost)
+      assertEquals(first.read(_.head), before + 1L)
+      TestStores.initialized { (reference, single) =>
+        single.write(write(_, key.right))
+        assertEquals(db.rows(key.collection), reference.rows(key.collection))
+        key.again match {
+          case Again.Fault => intercept[IllegalStateException](first.write(write(_, key.left)))
+          case Again.Unavailable => assertEquals(intercept[AccountFailure](first.write(write(_, key.left))).code, "username-unavailable")
+          case Again.Replaces =>
+            first.write(write(_, key.left))
+            single.write(write(_, key.left))
+        }
+        assertEquals(db.rows(key.collection), reference.rows(key.collection))
+      }
+    }
+  }
+
+  database.test("two layout initializers on the same empty snapshot: the losing insert gets conflict-with-writer") { db =>
+    val first = db.store()
+    val second = db.store()
+    first.direct.ensure(MongoAccounts.Layout, Nil)
+    val (lost, _) = race(first, second)(MongoAccounts.initializeLayout, MongoAccounts.initializeLayout)
+    conflict(lost)
+    assertEquals(db.rows(MongoAccounts.Layout).map(Stored(MongoAccounts.Layout, _).int("version")), Vector(MongoAccounts.LayoutVersion))
+    val before = first.read(_.head)
+    MongoAccounts.initialize(first)
+    assertEquals(first.read(_.head), before)
+  }
+
+  private def end(view: WriteUnit, session: AccountSession): Unit =
+    MongoAccounts.writing(view, clock, identity)(_.endSession(users, session.credential))
+  private def mint(view: WriteUnit, session: AccountSession, pause: () => Unit): Option[AccountIssued] = MongoAccounts.writing(view, clock, identity) { store =>
+    val pinned = store.pin(users, session.credential)
+    pause()
+    Option.when(pinned)(store.issue(users, session.credential, "Minted"))
+  }
+
+  database.test("a session pin followed by a write loses to an endSession that commits first") { db =>
+    val (first, second) = processes(db)
+    first.write(install(_, users))
+    val session = first.write(signIn(_, "alice")).session
+    val (lost, _) = overtake(first, second)((view, pause) => mint(view, session, pause), end(_, session))
+    conflict(lost)
+    assertEquals(first.write(mint(_, session, () => ())), None)
+    assertEquals(db.rows(MongoAccounts.Sessions), Vector.empty)
+    assertEquals(db.rows(MongoAccounts.Tokens), Vector.empty)
+  }
+
+  database.test("endSession loses to a session pin followed by a write that commits first") { db =>
+    val (first, second) = processes(db)
+    first.write(install(_, users))
+    val session = first.write(signIn(_, "alice")).session
+    val (lost, issued) = race(first, second)(end(_, session), mint(_, session, () => ()))
+    conflict(lost)
+    assertEquals(browser(first, session), Some(session.credential))
+    assertEquals(db.rows(MongoAccounts.Tokens).map(Stored(MongoAccounts.Tokens, _).id), Vector(issued.get.token.id))
+    first.write(end(_, session))
+    assertEquals(browser(first, session), None)
+    assertEquals(db.rows(MongoAccounts.Tokens).size, 1)
+  }
+
+  private val Told = "service_session_ended"
+  private def recording[A](view: WriteUnit, by: String)(work: AccountStore => A): A = {
+    val effects = new AccountEffects {
+      def installing(): Unit = ()
+      def sessionEnded(owner: String, sessionId: String): Unit = {
+        view.admit(1, 1)
+        view.in(Told).insert(Doc("_id" -> Doc.text(sessionId), "owner" -> Doc.text(owner), "by" -> Doc.text(by)))
+      }
+    }
+    MongoAccounts.writing(view, clock, identity, AccountRules.standard, effects)(work)
+  }
+  private def endAndRecord(view: WriteUnit, session: AccountSession): Unit =
+    recording(view, "credential")(_.endSession(users, session.credential))
+
+  Vector[(String, (AccountStore, AccountSession) => Unit, Boolean)](
+    ("owner revocation", (store, _) => store.sessions(() => users).revokeSessions("alice", None), true),
+    ("sign-out by secret", (store, session) => store.logout(users, session.secret), false)
+  ).foreach { (operation, remove, noOp) =>
+    database.test(s"sessionEnded: $operation racing endSession does not record a second removal") { db =>
+      val (first, second) = processes(db)
+      first.direct.ensure(Told, Nil)
+      first.write(install(_, users))
+      val session = first.write(signIn(_, "alice")).session
+      def removal(view: WriteUnit): Unit = recording(view, operation)(remove(_, session))
+      val (lost, _) = race(first, second)(removal, endAndRecord(_, session))
+      conflict(lost)
+      def recorded = db.rows(Told).map(Stored(Told, _)).map(row => row.id -> row.text("by"))
+      val winner = Vector(session.credential.tokenId -> "credential")
+      assertEquals(recorded, winner)
+      if (noOp) first.write(removal)
+      else assertEquals(intercept[AccountFailure](first.write(removal)).code, "unauthorized")
+      assertEquals(recorded, winner)
+      assertEquals(browser(first, session), None)
+    }
+  }
+
+  database.test("sessionEnded writes of a losing unit are rolled back with its session deletion") { db =>
+    val (first, second) = processes(db)
+    first.direct.ensure(Told, Nil)
+    first.write(install(_, users))
+    val alice = first.write(signIn(_, "alice")).session
+    val bob = first.write(signIn(_, "bob")).session
+    val (lost, _) = overtake(first, second)((view, pause) => {
+      endAndRecord(view, alice)
+      require(view.in(Told).get(alice.credential.tokenId).nonEmpty, "the losing unit did not write its effect")
+      pause()
+    }, endAndRecord(_, bob))
+    conflict(lost)
+    assertEquals(browser(first, alice), Some(alice.credential))
+    assertEquals(browser(first, bob), None)
+    assertEquals(db.rows(Told).map(Stored(Told, _).id), Vector(bob.credential.tokenId))
+    first.write(endAndRecord(_, alice))
+    assertEquals(db.rows(Told).map(Stored(Told, _).id).toSet, Set(alice.credential.tokenId, bob.credential.tokenId))
+  }
+
+  for (disableFirst <- Vector(true, false)) {
+    database.test(s"imperative sign-in races disabling: disabling commits first = $disableFirst") { db =>
+      val (first, second) = processes(db)
+      first.write(install(_, users))
+      first.write(signup) match {
+        case AccountOutcome.Completed(SignupResult.Active(_)) => ()
+        case other => fail(s"expected an active sign-up, got $other")
+      }
+      val admin = first.write(signIn(_, "alice")).session.credential
+      if (disableFirst) {
+        val (lost, ended) = race(first, second)(signInIvy, disable(_, admin))
+        conflict(lost)
+        assert(ended.isInstanceOf[AccountOutcome.Completed[?]])
+        assertEquals(first.write(signInIvy), AccountOutcome.Rejected(AccountRejection.Unauthorized, None))
+      } else {
+        val (lost, opened) = race(first, second)(disable(_, admin), signInIvy)
+        conflict(lost)
+        val session = opened match {
+          case AccountOutcome.Completed(result) => result.session
+          case other => fail(s"expected a session, got $other")
+        }
+        assertEquals(browser(first, session), Some(session.credential))
+        assert(first.write(disable(_, admin)).isInstanceOf[AccountOutcome.Completed[?]])
+        assertEquals(browser(second, session), None)
+      }
+      assertEquals(sessions(first, "ivy"), Vector.empty)
+    }
   }
 
 }
