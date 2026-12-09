@@ -91,8 +91,8 @@ const FAILURE_NAMES = FAILURE_KINDS.flatMap(kind => kind.names);
 //       That job completed with a publication under the deployment's profile (PostgresArchive.switch writes both in
 //       one transaction), and the session was published under another space after it. The job is queued again by a
 //       single retry of it, which takes a job in any state (Jobs.retry), and by a rebuild; a later revision of the
-//       session has a job of its own. Retry failed takes failed jobs alone (RetryFailedJobs), and no failed job
-//       shows such a session.
+//       session has a job of its own. Retry failed takes failed jobs alone (RetryFailedJobs), and such a head has
+//       no failed job to show.
 //    The line states what holds of every session of this class, and gives the usual cases as examples: it does not
 //    define the class, and it lists no kinds as all of them. What is published of such a session is of another
 //    embedding space, so no leg by meaning of a search holds it; and the change's refusal waits for none, since it is
