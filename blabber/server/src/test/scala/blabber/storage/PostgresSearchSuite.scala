@@ -77,6 +77,8 @@ final class PostgresSearchSuite extends ChatSuite {
     }
   private def embedded(name: String)(body: Embedded => IO[Unit]): Unit = test(name)(run(fresh(embeddedIndex, othersDirectAllowed = true)(body)))
 
+  // The lexical identity belongs to the namespace, not to a message, so a purge leaves it bound.
+  private val BoundEmpty = Map("pony_retrieval_lex_rules" -> 1L)
   /** Rows of the namespace in every table of the library that has a namespace column, but its registered profiles and
     * its record of adopted manifests: a profile's row and an adoption's stay when every source is purged. */
   private def held(database: JdbcDatabase): IO[Map[String, Long]] = database.transaction { c =>
@@ -160,7 +162,7 @@ final class PostgresSearchSuite extends ChatSuite {
     } yield ())
   }
 
-  test("a message is searchable from the commit that stores it and not before; a post that rolls back leaves no row in any table of the index") {
+  test("a message is searchable from the commit that stores it and not before; a post that rolls back leaves only the bound namespace rule") {
     run(embeddedDatabase { database =>
       val plain = PostgresAdapter.chatStore(database, embeddedIndex)
       val failing = new AtomicBoolean(false)
@@ -188,7 +190,7 @@ final class PostgresSearchSuite extends ChatSuite {
         _ = assert(lost.isLeft)
         _ = failing.set(false)
         nothing <- held(database)
-        _ = assertEquals(nothing.filter(_._2 > 0), Map.empty[String, Long])
+        _ = assertEquals(nothing.filter(_._2 > 0), BoundEmpty)
         _ <- e.world.post(Alice, "pi:a1", "harbour kept")
         _ = assertEquals(seenInside.get, Some(0L))
         after <- plain.transaction(_.searchIndex(query, None))
@@ -199,7 +201,7 @@ final class PostgresSearchSuite extends ChatSuite {
     })
   }
 
-  embedded("retention purges an embedded message from every table of the index: no row of the namespace is left and none names it") { e => for {
+  embedded("retention purges an embedded message from the index: only the namespace rule is left and no row names the message") { e => for {
     _ <- e.world.attach(Alice, "pi:a1", "api")
     _ <- e.world.attach(Bob, "pi:b1", "reviewer")
     _ <- e.world.post(Alice, "pi:a1", "harbour to purge", to = Vector("bob/reviewer"))
@@ -212,7 +214,7 @@ final class PostgresSearchSuite extends ChatSuite {
     swept <- e.world.service.sweep
     _ = assertEquals(swept.messages, 1)
     after <- held(e.database)
-    _ = assertEquals(after.filter(_._2 > 0), Map.empty[String, Long])
+    _ = assertEquals(after.filter(_._2 > 0), BoundEmpty)
     named <- mentioning(e.database, encoded(SearchSource.id(MainRoom, 1)))
     _ = assertEquals(named, Vector.empty)
   } yield () }
@@ -405,7 +407,7 @@ final class PostgresSearchSuite extends ChatSuite {
       swept <- e.world.service.sweep
       _ = assertEquals(swept.messages, 2)
       after <- held(e.database)
-      _ = assertEquals(after.filter(_._2 > 0), Map.empty[String, Long])
+      _ = assertEquals(after.filter(_._2 > 0), BoundEmpty)
     } yield () })
   }
 
@@ -431,7 +433,7 @@ final class PostgresSearchSuite extends ChatSuite {
           _ <- e.world.time.advance(RetentionDays.days + 1.milli)
           _ <- e.world.service.sweep
           after <- held(e.database)
-          _ = assertEquals(after.filter(_._2 > 0), Map.empty[String, Long])
+          _ = assertEquals(after.filter(_._2 > 0), BoundEmpty)
         } yield () }
       } yield ()
     })
