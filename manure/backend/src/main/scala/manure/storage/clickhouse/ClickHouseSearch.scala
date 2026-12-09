@@ -34,7 +34,9 @@ private[clickhouse] final class SearchOpening(config: Config,ledger: ClickHouseM
     requested.compareAndSet(prepared.request,None)
     ()
   def migrate(view: WriteView,index: ClickHouseRetrieval): Unit =
-    if index.migrate(view,None).nonEmpty then throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
+    val beyond = try index.migrate(view,None) catch
+      case RetrievalError("config",_,_) => throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
+    if beyond.nonEmpty then throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
 
 private[clickhouse] object SearchOpening:
   final case class Prepared(request: Option[Option[IndexOpening]],index: ClickHouseRetrieval)

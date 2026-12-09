@@ -652,7 +652,8 @@ where the store cannot equal PostgreSQL.
   root lease because it can still write the retrieval layout. `initialize` runs the same unit of the binding,
   with three additions after the start's work returns, inside the same entry of the root lease: the receipt's row is read and is the
   one this port observed, or the unit fails `root-binding-changed`; the layout of the account kinds is recorded, or
-  found recorded; and the index layout and any adoption of an embedding manifest are prepared. The root is validated
+  found recorded; and the index layout, its lexical rule binding and any adoption of an embedding manifest are
+  prepared. An earlier index is refused as `store-layout-unknown`, not converted. The root is validated
   after them. The binding, index and account changes, and the mark of the start are one block. The index is usable
   only once that block succeeds. With a profiled opening, `initialize` prepares the dimension’s vector staging
   table before the binding unit, repeatably and outside any unit. The engine cannot commit schema DDL with the
