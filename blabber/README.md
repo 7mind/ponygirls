@@ -215,7 +215,12 @@ process: neither `database` nor `clickhouse` is required (each is read if presen
 a restart included. It is a whole Blabber for quick simulations: the chat, the accounts and the search index are in
 memory, and `retrieval.embedding` (declared or reported) works as on every store: the start records the adopted
 manifest in the shared in-memory ledger, and the process's worker embeds through the shared in-memory index. What it is
-not: durable, shared between processes, or bounded (no store limit and no admission; every unit of the composition, the worker's and searches included, runs under one lock and waits for the unit that holds it); the models' readings
+not: durable, shared between processes, or bounded (no store limit and no admission). Its units are serialized in the
+process by one lock, the worker's and the searches' included, so a unit waits for the unit that holds the lock; that is
+no database lock wait: nothing waits for a transaction's row locks, and no unit fails by the store itself. Its limits in
+the contract suites: the index start contract runs on it for three of its eleven cases; the eight that need an
+inspection of the store and an injected profile refusal are not registered on it, split off as a follow-up unit after
+the branch that rewrites the shared in-memory index is merged. The models' readings
 are not kept, so there is no Models view (the start says so). A configuration
 without `storage` is a PostgreSQL configuration, as every configuration was before the key existed. Credential files
 are named by absolute paths. A refusal names the member, never its value.

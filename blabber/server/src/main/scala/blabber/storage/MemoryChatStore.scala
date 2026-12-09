@@ -80,6 +80,8 @@ object MemoryChatStore {
 
   /** The reads over one state: a view with nothing that writes. */
   private class Reads(protected var state: State, protected val index: RetrievalReads, val standing: CallerStanding) extends ChatReads {
+    /** A refusal of the store's own invariants; a unit that writes records it ([[Transaction]]). */
+    protected def refuse(invariant: String): Nothing = MemoryChatStore.refuse(invariant)
     protected def existingRoom(id: String): Room = state.rooms.getOrElse(id, refuse("unknown room"))
     protected def stored(room: String): SortedMap[Int, Stored] = state.messages.getOrElse(room, SortedMap.empty)
     protected def member(room: String, account: String): Boolean = state.participants.values.exists(p => p.room == room && p.owner == account)
@@ -146,7 +148,7 @@ object MemoryChatStore {
     /** The first write this unit had refused, whether or not the work caught it. */
     def refused: Option[Throwable] = failed
     private def noting[A](write: => A): A = try write catch { case error: Throwable => failed = failed.orElse(Some(error)); throw error }
-    private def refuse(invariant: String): Nothing = noting(MemoryChatStore.refuse(invariant))
+    override protected def refuse(invariant: String): Nothing = noting(super.refuse(invariant))
     private def existingParticipant(id: Long): Participant = state.participants.getOrElse(id, refuse("unknown participant"))
     private def update(participant: Participant): Unit = {
       val others = state.participants.values.filter(p => p.room == participant.room && p.id != participant.id)

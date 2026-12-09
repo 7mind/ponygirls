@@ -35,8 +35,13 @@ abstract class IndexStartContract extends ChatSuite {
   /** An empty credential file: the controlled service asks for no authentication. */
   private def credential(): Path = temp.file("blabber-embedding-credential", "")
   /** Whether the store lets a case read what its index holds (jobs, publications, profiles) and refuse a profile
-    * ([[Store.jobs]] and the members beside it). The in-memory store does not: the shared in-memory index keeps its
-    * rows to itself, so the cases that [[inspected]] states are not registered on that leg. */
+    * ([[Store.jobs]] and the members beside it). The in-memory leg does not register the eight cases that [[inspected]]
+    * states: split off by the coordinator as a follow-up unit, to follow the merge of the branch that rewrites the shared
+    * in-memory index, whose rows those hooks (an inspection of the store and an injected profile refusal) would touch.
+    * The eight: the first start with a reported identity; a start after the service's manifest changed; the switch from
+    * a declared identity to a reported one; the same switch while the service cannot be asked; a service that starts to
+    * report another manifest while a server runs; the order of a start whose layout fails; a start that its store
+    * refuses in the unit that initialises the index; a store indexed by a release before the record of manifests. */
   protected def inspects: Boolean = true
   private def inspected(name: String)(body: (Store, ManifestServer) => IO[Unit]): Unit = if (inspects) check(name)(body)
   private def check(name: String)(body: (Store, ManifestServer) => IO[Unit]): Unit =

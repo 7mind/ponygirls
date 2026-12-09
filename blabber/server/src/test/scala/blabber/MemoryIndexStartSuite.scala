@@ -10,9 +10,11 @@ import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestLedger, ManifestSource, RetrievalProfile}
 
 /** The start of a server's index on the in-memory store: a composition of the case's own that outlives the processes
-  * of the case, opened as `Main` opens it. The shared in-memory index keeps its rows (jobs, publications, profiles)
-  * to itself, so the cases that read them ([[IndexStartContract.inspects]]) have no leg here: the three that state
-  * the start through the record of manifests alone run. */
+  * of the case, opened as `Main` opens it. The three cases that state the start through the record of manifests alone
+  * run. The eight that need an inspection of the store (jobs, publications, profiles) and an injected profile refusal
+  * are not registered here ([[IndexStartContract.inspects]] names them): split off by the coordinator as a follow-up
+  * unit, after the branch that rewrites the shared in-memory index is merged, since those hooks would touch that
+  * index. */
 final class MemoryIndexStartSuite extends IndexStartContract {
   protected def label = "memory"
   override protected def inspects: Boolean = false

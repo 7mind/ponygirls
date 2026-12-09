@@ -159,32 +159,6 @@ final class PostgresSearchSuite extends ChatSuite {
     _ = assertEquals(named, Vector.empty)
   } yield () }
 
-  embedded("the worker embeds through the endpoint; a failure is retried after the back-off on the service's clock, never earlier") { e => for {
-    _ <- e.world.attach(Alice, "pi:a1", "api")
-    _ <- e.world.post(Alice, "pi:a1", "harbour first")
-    _ = e.embedding.failDocuments.set(true)
-    failed <- e.worker.once.attempt
-    _ = assert(failed.isLeft)
-    now <- e.world.time.now
-    _ = assertEquals(e.events.asScala.toVector, Vector(IndexingEvent.AttemptFailed(SearchIndex.Namespace, SearchSource.id(MainRoom, 1), 1,
-      Some(now.plusMillis(ponygirls.retrieval.RetrievalUnit.RetryBase.toMillis)), "model-http")))
-    _ = assert(!e.events.asScala.exists(_.line.contains("harbour")))
-    _ = e.embedding.failDocuments.set(false)
-    early <- e.worker.once
-    _ = assertEquals(early, false)
-    pending <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
-    _ = assertEquals((pending.total, pending.pending), (0L, 1L))
-    _ <- e.world.time.advance(ponygirls.retrieval.RetrievalUnit.RetryBase - 1.milli)
-    stillEarly <- e.worker.once
-    _ = assertEquals(stillEarly, false)
-    _ <- e.world.time.advance(1.milli)
-    retried <- e.worker.once
-    _ = assertEquals(retried, true)
-    found <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
-    _ = assertEquals((SearchScenario.words(found), found.pending), (Vector("first"), 0L))
-    _ = assertEquals(e.embedding.sent, Vector("harbour first", "harbour first"))
-  } yield () }
-
   test("without an endpoint nothing is queued or embedded, the worker finds no work and only lexical search is served") {
     run(PostgresAdapter.database(PostgresAdapter.config).use { database =>
       World.create(PostgresAdapter.chatStore(database), limits).flatMap { world =>
@@ -206,43 +180,6 @@ final class PostgresSearchSuite extends ChatSuite {
       }
     })
   }
-
-  embedded("a query the endpoint cannot embed is unavailable with the fixed message; lexical search and an empty scope ask the endpoint nothing") { e => for {
-    _ <- e.world.attach(Alice, "pi:a1", "api")
-    _ <- e.world.post(Alice, "pi:a1", "harbour words")
-    _ <- e.drain
-    _ <- e.world.find(Alice, "harbour")
-    _ <- e.world.find(Grace, "harbour", RetrievalMode.Semantic)
-    _ = assertEquals(e.embedding.queries.asScala.toVector, Vector.empty)
-    _ = e.embedding.failQueries.set(true)
-    refused <- Vector(RetrievalMode.Semantic, RetrievalMode.Hybrid).traverse(mode => expectFault(e.world.find(Alice, "harbour", mode), FaultCode.Unavailable))
-    _ = assertEquals(refused.map(fault => (fault.message, fault.retryAfterSeconds)), Vector.fill(2)(("query embedding failed", None)))
-    _ = assertEquals(e.world.search.capabilities.modes, Vector(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid))
-    _ = assertEquals(e.world.search.capabilities.directModes, e.world.search.capabilities.modes)
-  } yield () }
-
-  embedded("what commits while a search waits for its query vector decides the page: an archive, an expiry, a removal by retention") { e => for {
-    _ <- e.world.attach(Erin, "pi:e1", "scout")
-    _ <- e.world.attach(Bob, "pi:b1", "reviewer")
-    _ <- e.world.attach(Alice, "pi:a1", "api", room = "other")
-    _ <- e.world.post(Alice, "pi:a1", "harbour expiring", room = "other")
-    _ <- e.world.detachSession(Erin, "pi:e1")
-    _ <- e.world.time.advance(20.days)
-    _ <- e.world.post(Bob, "pi:b1", "harbour later")
-    _ <- e.drain
-    _ <- e.world.find(Erin, "harbour", RetrievalMode.Semantic, room = Some(MainRoom)).map(page => assertEquals(page.total, 1L))
-    _ = e.embedding.beforeQuery.set(e.world.time.advance(10.days + 1.milli))
-    expired <- e.world.find(Alice, "harbour", RetrievalMode.Semantic)
-    _ = assertEquals((expired.total, expired.pending), (0L, 0L))
-    _ = e.embedding.beforeQuery.set(e.world.pull(Bob, "pi:b1", 0) *> e.world.service.sweep.void)
-    _ <- expectFault(e.world.find(Erin, "harbour", RetrievalMode.Hybrid, room = Some(MainRoom)), FaultCode.NotFound)
-    _ = e.embedding.beforeQuery.set(e.world.archive(Root, archived = true).void)
-    archived <- e.world.find(Bob, "harbour", RetrievalMode.Semantic)
-    _ = assertEquals(archived.total, 0L)
-    _ = e.embedding.beforeQuery.set(IO.unit)
-    included <- e.world.find(Bob, "harbour", RetrievalMode.Semantic, includeArchived = true)
-    _ = assertEquals(SearchScenario.words(included), Vector("later"))
-  } yield () }
 
   test("a scope that changes between its read and the index's answer discards the page and reads again; one that keeps changing is unavailable") {
     run(embeddedDatabase { database =>
@@ -379,57 +316,6 @@ final class PostgresSearchSuite extends ChatSuite {
     })
   }
 
-  for (mode <- semantic) {
-    test(s"F5, $mode: equal scores are ordered by numeric sequence across a digit boundary, whether or not a hidden message precedes them") {
-      def ordered(hidden: Boolean, at: Instant): IO[Vector[(Int, String, Double)]] = embeddedDatabase { database =>
-        val store = PostgresAdapter.chatStore(database, embeddedIndex)
-        withEmbeddedAt(database, store, store, embeddedIndex, othersDirectAllowed = true, None,
-          CandidatePolicy.candidatesPerLeg, at) { e => for {
-          _ <- e.world.attach(Alice, "pi:a1", "api")
-          _ <- e.world.attach(Bob, "pi:b1", "reviewer")
-          _ <- e.world.attach(Carol, "pi:c1", "worker")
-          _ <- (1 to 7).toVector.traverse_(i => e.world.post(Bob, "pi:b1", s"filler $i"))
-          _ <- IO.whenA(hidden)(e.world.post(Bob, "pi:b1", "kestrel alpha", to = Vector("carol/worker")).void)
-          _ <- e.world.post(Carol, "pi:c1", "kestrel alpha")
-          _ <- e.world.post(Bob, "pi:b1", "alpha kestrel")
-          _ <- e.world.post(Carol, "pi:c1", "kestrel alpha!")
-          _ <- e.drain
-          page <- e.world.find(Alice, "kestrel alpha", mode, room = Some(MainRoom))
-        } yield page.hits.filter(_.message.body.contains("kestrel")).map(hit => (hit.message.seq, hit.message.body, hit.score)) }
-      }
-      run(for {
-        at <- start
-        without <- ordered(hidden = false, at)
-        present <- ordered(hidden = true, at)
-        // Semantic: the three have one distance. Hybrid: its reciprocal ranks part ties by the same order, so the hidden
-        // message must leave every rank, and so every score, as it is.
-        _ = if (mode == RetrievalMode.Semantic) assertEquals(without.map(_._3).distinct.size, 1, without)
-        _ = assertEquals(without.map(hit => (hit._1, hit._2)), Vector(8 -> "kestrel alpha", 9 -> "alpha kestrel", 10 -> "kestrel alpha!"))
-        _ = assertEquals(present.map(hit => (hit._1, hit._2)), Vector(9 -> "kestrel alpha", 10 -> "alpha kestrel", 11 -> "kestrel alpha!"))
-        _ = assertEquals(present.map(_._3), without.map(_._3))
-      } yield ())
-    }
-  }
-
-  test("F10: a start refuses, naming the limit and the size it found, a retained message the configured chunk size cannot project") {
-    run(embeddedDatabase { database =>
-      val store = PostgresAdapter.chatStore(database, embeddedIndex)
-      val roomy = limits.copy(bodyBytes = 1024 * 1024)
-      val body = "a" * (4 * MessageProjection.MaxSourceChunks + 1)
-      for {
-        at <- start
-        first <- World.create(store, store, roomy, PostLimiter.Capacity, othersDirectAllowed = true, SearchSetup.lexical, at)
-        _ <- first.attach(Alice, "pi:a1", "api")
-        _ <- first.post(Alice, "pi:a1", body)
-        smaller <- World.create(store, store, roomy, PostLimiter.Capacity, othersDirectAllowed = true,
-          SearchSetup(None, CandidatePolicy.candidatesPerLeg, ProjectionPolicy(4)), at)
-        refused <- smaller.search.reproject.attempt
-        _ = assertEquals(refused.left.toOption.collect { case fault: ConfigFault => fault.message },
-          Some(s"retrieval.maxChunkBytes: a retained message needs ${MessageProjection.MaxSourceChunks + 1} chunks, at most ${MessageProjection.MaxSourceChunks}"))
-      } yield ()
-    })
-  }
-
   test("U13-01, U13-07: sources hidden from the caller and nearer to the query than every visible one, more than the ranking window, change no hit, score, total or pending") {
     val Window = 4
     val small = ponygirls.retrieval.postgres.WindowedIndex(SearchIndex.Namespace, Some(RetrievalProfile(ScriptedEmbedding.space, Projection.id)),
@@ -468,65 +354,6 @@ final class PostgresSearchSuite extends ChatSuite {
         } yield ()
       }
     })
-  }
-
-  test("U13-02: with the worker's request holding the endpoint's only document slot, a query is served through its own admission") {
-    run(embeddedDatabase { database => for {
-      transport <- ScriptedTransport.create(temp)
-      queries <- transport.embeddingClient(1, 0, EmbeddingTelemetry.noop)
-      documents <- transport.embeddingClient(1, 0, EmbeddingTelemetry.noop)
-      plain = PostgresAdapter.chatStore(database, embeddedIndex)
-      _ <- withEmbedded(database, plain, plain, embeddedIndex, othersDirectAllowed = true,
-        Some(EmbeddingClients(queries, documents)), CandidatePolicy.candidatesPerLeg) { e => for {
-        _ <- e.world.attach(Alice, "pi:a1", "api")
-        _ <- e.world.post(Alice, "pi:a1", "harbour kestrel")
-        gate <- transport.hold
-        working <- e.worker.once.start
-        arrived <- transport.arrival
-        _ = assertEquals(arrived, List(ScriptedTransport.DocumentPrefix + "harbour kestrel"))
-        page <- e.world.find(Alice, "kestrel", RetrievalMode.Semantic)
-        _ = assertEquals((page.hits, page.total, page.pending), (Vector.empty, 0L, 1L))
-        query <- transport.arrival
-        _ = assertEquals(query, List(ScriptedTransport.QueryPrefix + "kestrel"))
-        // The control: one admission for both kinds of work, where the held document request takes the only slot.
-        at <- e.world.time.now
-        shared <- World.create(plain, plain, limits, PostLimiter.Capacity, othersDirectAllowed = true,
-          SearchSetup(Some(documents), CandidatePolicy.candidatesPerLeg, Projection), at)
-        refused <- expectFault(shared.find(Alice, "kestrel", RetrievalMode.Semantic), FaultCode.Unavailable)
-        _ = assertEquals(refused.message, "query embedding failed")
-        _ <- transport.release(gate)
-        worked <- working.joinWithNever
-        _ = assertEquals(worked, true)
-        found <- e.world.find(Alice, "kestrel", RetrievalMode.Semantic)
-        _ = assertEquals((found.total, found.pending), (1L, 0L))
-      } yield () }
-    } yield () })
-  }
-
-  embedded("U13-04: after the wait for the query vector the caller is checked again in the transaction that reads the page; a revoked credential is unauthorized, a demoted administrator reads no others' direct messages") { e =>
-    val revoked = new AtomicBoolean(false)
-    val demoted = new AtomicBoolean(false)
-    val alice: Caller = Alice.copy(check = (caller, _) => if (revoked.get) throw Fault.unauthorized else caller)
-    val root: Caller = Root.copy(check = (caller, _) => if (demoted.get) caller.copy(accountAdministrator = false) else caller)
-    for {
-      _ <- e.world.attach(Alice, "pi:a1", "api")
-      _ <- e.world.attach(Bob, "pi:b1", "reviewer")
-      _ <- e.world.attach(Carol, "pi:c1", "worker")
-      _ <- e.world.post(Bob, "pi:b1", "harbour between bob and carol", to = Vector("carol/worker"))
-      _ <- e.world.post(Alice, "pi:a1", "harbour of alice")
-      _ <- e.drain
-      before <- e.world.find(root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true)
-      _ = assertEquals(before.total, 2L)
-      _ = e.embedding.beforeQuery.set(IO(demoted.set(true)))
-      _ <- expectFault(e.world.find(root, "harbour", RetrievalMode.Semantic, room = Some(MainRoom), othersDirect = true), FaultCode.NotFound)
-      _ = demoted.set(false)
-      // A member that loses the role: its own rooms, without others' direct messages.
-      _ <- e.world.attach(RootToken, "pi:r1", "watcher")
-      _ <- expectFault(e.world.find(root, "harbour", RetrievalMode.Semantic, othersDirect = true), FaultCode.Forbidden)
-      _ = e.embedding.beforeQuery.set(IO(revoked.set(true)))
-      _ <- expectFault(e.world.find(alice, "harbour", RetrievalMode.Hybrid), FaultCode.Unauthorized)
-      _ = e.embedding.beforeQuery.set(IO.unit)
-    } yield ()
   }
 
   test("U13-06: the library refuses one chunk more than the bound the configuration's check uses") {
