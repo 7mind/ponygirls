@@ -74,9 +74,9 @@ lazy val losslessJson = project.in(file("shared/lossless-json")).settings(scala3
 lazy val manureTestGrouping: Option[TestGrouping] = sys.env.get("MANURE_TEST_GROUP_JDBC").map { databases =>
   TestGrouping(databases.split(' ').toSeq, sys.env.get("MANURE_TEST_GROUP_SEED").fold(0L)(_.toLong))
 }
-// The suites of ClickHouseSuites are no suites of Test (manureServer's filter): they take no place in a group either.
+// ClickHouse and MongoDB suites are separate lanes, not members of the PostgreSQL groups.
 def manureTestGroupingSettings(isolated: Seq[IsolatedSuite], serial: Seq[IsolatedSuite]): Seq[Setting[?]] =
-  manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings.of(Test, suite => !onClickHouse(suite), grouping.databases.map(database => Map("MANURE_TEST_JDBC_URL" -> database)), grouping.seed, "manure", isolated, serial))
+  manureTestGrouping.toSeq.flatMap(grouping => TestGroupSettings.of(Test, suite => !onClickHouse(suite) && !onMongo(suite), grouping.databases.map(database => Map("MANURE_TEST_JDBC_URL" -> database)), grouping.seed, "manure", isolated, serial))
 lazy val manureStorage = project.in(file("manure/server")).settings(scala3LibrarySettings ++ manureTestChildSettings).settings(
   name := "manure-storage"
 ).settings(manureTestGroupingSettings(Nil, Nil))
@@ -220,9 +220,10 @@ lazy val manureIsolatedSuites = manureSerialSuites ++ Seq(
 // ClickHouse server the runner owns and run in ClickHouseSuites (manure/scripts/test-clickhouse.sh: manureServer/ClickHouseSuites/testFull); every other suite
 // runs in Test, as before (manure/scripts/test-backend.sh), in its groups. Each suite is in exactly one configuration; both write their JUnit XML to
 // manure/backend/target/test-reports, which each runner moves aside first.
-lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
-  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
+lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites, MongoSuites).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onMongo(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
+  MongoSuites / testOptions := Seq(Tests.Filter(onMongo)),
   name := "manure-server",
   Compile / mainClass := Some("manure.Main"),
   assembly / mainClass := Some("manure.Main"),

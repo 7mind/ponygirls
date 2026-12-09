@@ -852,3 +852,31 @@ uses the **separate owned fixture administrator**, then transfers imported table
 ownership to the runtime role and grants only SELECT on migration control state.
 Helper failures never fall back to administrator-as-runtime or reset an arbitrary DB.
 `core`/`focused` scopes are iterative diagnostics, not release acceptance.
+
+### MongoDB storage
+
+`manure.storage.mongodb.MongoStorage` exposes metadata, search and startup over one `MongoStore` database and a
+payload-root lease; `MongoRootMigration` is the companion for root-identity commands. It stores artifact metadata,
+receipts, grants, recoverable external passwords, values and edits, per-version search snapshots, and the root
+binding and migration receipt. File bytes still belong to `Payloads`. Model measurements are not stored here.
+
+Every read uses a MongoDB snapshot. A writer runs once: the artifact, its index projection, and any account changes
+commit together, or none do. Collections and indexes are prepared outside transactions; the root binding, account
+and retrieval layout markers, and manifest adoption commit together in startup's binding unit. A stale serving
+process's next writing unit refuses `root-binding-changed` when a migration has changed the binding or receipt;
+serving wiring must observe `MongoStorage.fenced`. The migration adapter does not sample connected clients. Stop
+all servers before a root-identity command; the database fence does not fence filesystem work already in progress.
+
+The runtime requires a replica set. Its production limits include a 45-second unit, 25,000 documents and 100,000
+index entries per unit, and a 16 MiB BSON document limit. The shared retrieval adapter also bounds the bytes it
+writes in one unit. Grant and snapshot cleanup runs in bounded parts; clearing receipts or deleting an artifact's
+values and edit history still has to fit in one unit. The cleaner pages over artifact IDs without reading manifests.
+A catalogue page scans metadata without manifests, retains a bounded top page using the shared catalogue policy,
+and hydrates only the selected artifacts. Search costs depend on the audience-scoped candidates and their pages of
+chunks or vectors, and on the preference documents scanned by the shared retrieval adapter; semantic ranking uses
+exact cosine scoring, not an approximate index.
+
+Run `nix develop .#chronicle --command bash manure/scripts/test-mongodb.sh` or the `mongodb` part of `test.sh`.
+The runner owns its replica set, each case uses a disposable database, and JUnit rejects failures, skips and empty
+runs. The fourteen contract legs are under `src/test/scala/manure/storage/mongodb/`. The cases specifically about
+sampling connected clients apply to the stores that offer that guard; MongoDB exercises its write fence instead.
