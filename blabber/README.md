@@ -221,19 +221,21 @@ blabber-server migrate-store /runtime/transfer.json
 blabber-server serve /runtime/transfer.json
 ```
 
-The command exports one PostgreSQL snapshot and writes bounded pieces with their resume positions. It reads back
+The command exports one PostgreSQL snapshot and writes bounded pieces with their resume positions. A browser-session
+resume position names a session ID, not its credential digest. The command reads back
 the target at one store head and compares per-kind counts and SHA-256-based digests: rooms (including retention,
 archive and sequence head), participants (including acknowledgement/read cursors and presence), retained messages
 (including sequences, recipients, original request IDs and replay outlooks), installed/removed declared IDs, and
 the account library's fingerprints, browser sessions, tokens, imperative accounts, enrollments and indexing
-preferences. It also compares the latest adopted manifest and the participant ID allocation watermark. The
+preferences. ClickHouse read-back also checks the membership and typed message columns used by authorization and
+pull delivery. The command compares the latest adopted manifest and the participant ID allocation watermark. The
 recording times of declared IDs are not carried: product code only uses their installed/removed state. Previous
 model adoptions and model telemetry are not carried.
 
 Only after successful read-back does the command retire PostgreSQL, rechecking the exported content while writes
 are excluded. A pull that committed since the snapshot is included in that final check; if it changed the carried
 state, the command refuses retirement. Once retired, even a process already open on PostgreSQL cannot write chat,
-accounts or index data, and new starts report retirement. The target becomes servable only when completion commits
+accounts or index data. New starts report retirement; chat requests still in flight report it if their write is refused. The target becomes servable only when completion commits
 at the verified head. A concurrent target write invalidates verification rather than allowing an unverified start.
 
 - Before retirement, an interruption or unknown commit outcome is resumed by rerunning the same command. If the
@@ -1019,7 +1021,7 @@ per transaction to bound its work. Transactions can be refused for conflicts, si
 answer can leave the outcome unknown. See [MongoDB runtime](../shared/mongodb-runtime/README.md) for the bounds and
 guarantees. Selection alone does not move data; use `migrate-store` as described above.
 
-Run the MongoDB JVM lane on an owned replica set with `nix develop .#chronicle --command bash blabber/scripts/test.sh mongodb`,
+Run the MongoDB JVM lane on an owned replica set with `nix develop .#chronicle --command bash blabber/scripts/test-mongodb.sh`,
 or `nix build .#checks.x86_64-linux.blabber-mongodb-jvm`. `blabber/scripts/test.sh` runs the three JVM lanes in sequence.
 
 ## The storage on ClickHouse
@@ -1976,7 +1978,7 @@ server) and where it answers (`PostgresMainSuite`: `Main` in a child JVM on the 
 the store's record of the largest body over three starts ("Selecting it"). Inner loop on the host:
 
 ```bash
-nix develop .#chronicle --command bash blabber/scripts/test.sh clickhouse
+nix develop .#chronicle --command bash blabber/scripts/test-clickhouse.sh       # add --docker to use the pinned container
 ```
 
 Its suites are the ClickHouse legs of the contracts, each case on a database and an engine of its own

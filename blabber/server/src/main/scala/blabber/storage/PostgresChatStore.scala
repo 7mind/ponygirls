@@ -57,10 +57,11 @@ private[storage] object Sql {
   * (`lockParticipants`), which makes the two one state. It excludes by row locks, which the later unit waits for: it
   * never fails a unit `conflict-with-writer`. It bounds neither what a unit changes nor, by itself, how long a unit
   * lasts (the role's statement and lock timeouts fail a unit with the JDBC runtime's failure, which carries no
-  * class), so `unit-too-long` and `unit-too-large` never occur, and it classifies none of its failures: each is the
-  * JDBC runtime's and is to be taken as an unknown outcome. */
+  * class), so `unit-too-long` and `unit-too-large` never occur. The retirement trigger has its own refusal; other
+  * JDBC failures are taken as an unknown outcome. */
 final class PostgresChatStore(database: JdbcDatabase, index: PostgresRetrieval, standing: Standing, accounts: SharedAccountStorage) extends ChatStore {
-  def transaction[A](work: ChatTransaction => A): IO[A] = database.transaction(connection => work(PostgresChatStore.on(connection, index, standing, accounts)))
+  def transaction[A](work: ChatTransaction => A): IO[A] =
+    database.transaction(connection => work(PostgresChatStore.on(connection, index, standing, accounts))).adaptError(PostgresTransfer.retirementFailure)
   /** A transaction as `transaction`'s, over a view that has no statement that writes or locks: each call is one
     * statement and so one state (the caller's standing is several); the unit waits for no row lock, and no unit that
     * writes waits for it. */

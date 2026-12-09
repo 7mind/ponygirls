@@ -12,7 +12,7 @@ import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{AccountRecord, Secrets}
 import ponygirls.retrieval.ManifestSource
 import ponygirls.retrieval.postgres.PostgresManifestLedger
-import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcFailure}
+import ponygirls.runtime.{JdbcConfig, JdbcDatabase}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -64,7 +64,7 @@ private[blabber] object TransferPostgres {
 }
 
 object TransferContract {
-  final case class Target(transfer: StoreImport & StoreExport, storage: BlabberStorage, bumpHead: IO[Unit])
+  final case class Target(transfer: StoreImport & StoreExport, storage: BlabberStorage, bumpHead: IO[Unit], checkpoint: IO[String])
 }
 abstract class TransferContract extends munit.FunSuite {
   import Fixtures.*
@@ -169,9 +169,41 @@ abstract class TransferContract extends munit.FunSuite {
         _ = assert(original.nonEmpty)
         _ = assertEquals(replayed, original)
         retired <- storage.chat.pull(Pull.copy(after = Int.MaxValue), _ => ()).attempt
-        _ = assertEquals(retired.left.toOption.collect { case j: JdbcFailure => j.sqlState }, Some(Some("25006")))
+        _ = assertEquals(retired, Left(TransferRefused.RetiredWrite))
         restart <- storage.migrate.attempt
         _ = assert(restart.left.toOption.exists { case ConfigFault(text) => text.contains("retired"); case _ => false })
+      } yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a full session page resumes using a checkpoint without any session digest") {
+    (TransferPostgres.source, target).tupled.use { case ((db, _), to) =>
+      val source = new PostgresTransfer(db)
+      val bounds = TransferBounds.Production
+      val sessions = Vector.tabulate(bounds.records + 1)(n => s"session-$n" -> Secrets.digest(s"synthetic session $n"))
+      val sessionPrefix = s"${AccountRecord.Kinds.indexOf(AccountRecord.Sessions)}:"
+      def run(step: Step => IO[Unit]) = new StoreMigration(source, to.transfer, To, bounds, _ => IO.unit, step, IO.pure(false)).run
+      for {
+        _ <- db.transaction(c => sessions.foreach { (id, digest) =>
+          Sql.update(c, "INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity) VALUES (?,'alice',?,?)", id, digest, digest)
+        })
+        stopped <- run {
+          case Step.Piece(_) => to.transfer.importState.flatMap {
+            case ImportState.Present(marker) if marker.progress.kind.contains(TransferKind.Accounts) && marker.progress.after.exists(p => p.startsWith(sessionPrefix) && p.length > sessionPrefix.length) =>
+              IO.raiseError(Interrupted)
+            case _ => IO.unit
+          }
+          case _ => IO.unit
+        }.attempt
+        _ = assertEquals(stopped, Left(Interrupted))
+        checkpoint <- to.checkpoint
+        _ = assert(!sessions.exists((_, digest) => checkpoint.contains(digest)), "checkpoint contains a session digest")
+        _ = assert(sessions.exists((id, _) => checkpoint.contains(s"$sessionPrefix$id")), "checkpoint does not name a session id")
+        _ <- run(_ => IO.unit)
+        expected <- records(source)
+        imported <- records(to.transfer)
+        _ = assertEquals(imported._2.toSet, expected._2.toSet)
+        _ = assertEquals(imported._2.collect { case Account(value) if value.kind == AccountRecord.Sessions => value }.size, sessions.size)
       } yield ()
     }.unsafeToFuture()
   }
@@ -202,7 +234,7 @@ abstract class TransferContract extends munit.FunSuite {
         _ <- Resource.make(pull.start)(fiber => unpark *> fiber.cancel).use { held =>
           IO.blocking(ponygirls.clickhouse.Engines.await(judging)) *>
             migration(source, to, step => IO.whenA(step == Step.Retired)(unpark)) *>
-            held.joinWithNever.map(result => assertEquals(result.left.toOption.collect { case j: JdbcFailure => j.sqlState }, Some(Some("25006"))))
+            held.joinWithNever.map(result => assertEquals(result, Left(TransferRefused.RetiredWrite)))
         }
         _ <- to.storage.migrate
       } yield ()

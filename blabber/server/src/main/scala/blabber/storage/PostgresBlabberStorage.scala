@@ -26,8 +26,14 @@ import scala.util.Using
   * `retrieval`: the index of the database, whose rows the chat transactions write. `standing`: the rule by which a
   * chat transaction judges its caller, from the account reads of its own connection. */
 final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRetrieval, standing: Standing) extends BlabberStorage {
-  val accounts: SharedAccountStorage =
-    new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => PostgresBlabberStorage.identities(c, fingerprints))
+  val accounts: SharedAccountStorage = {
+    val jdbc = ConnectionTransactions.jdbc(database)
+    val transactions = new ConnectionTransactions {
+      def transaction[A](run: Connection => A): IO[A] = jdbc.transaction(run).adaptError(PostgresTransfer.retirementFailure)
+      def afterCommit(failure: Throwable): Boolean = jdbc.afterCommit(failure)
+    }
+    new SharedAccountStorage(transactions, (c, fingerprints) => PostgresBlabberStorage.identities(c, fingerprints))
+  }
   def declared(check: (DeclaredIdRecords, BlabberAuth) => Unit): DeclaredInstallation[BlabberAuth] =
     accounts.checked[BlabberAuth]((c, s) => check(new PostgresBlabberStorage.DeclaredRows(c), s))
   /** One statement, without a lock: a unit that only reads excludes no installation. */
@@ -36,11 +42,9 @@ final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRe
   val background: ChatStore = new PostgresChatStore(database.background, retrieval, standing, accounts)
   /** The library's units of work on the background admission, beside retention: requests never wait behind the
     * worker. */
-  val index: Option[RetrievalStore] = Option.when(retrieval.profile.nonEmpty)(retrieval.units(new RetrievalTransactions {
-    def transaction[A](run: Connection => A): IO[A] = database.background.transaction(run)
-  }))
+  val index: Option[RetrievalStore] = Option.when(retrieval.profile.nonEmpty)(retrieval.units(transactions(database.background)))
   private def transactions(of: JdbcDatabase): RetrievalTransactions = new RetrievalTransactions {
-    def transaction[A](run: Connection => A): IO[A] = of.transaction(run)
+    def transaction[A](run: Connection => A): IO[A] = of.transaction(run).adaptError(PostgresTransfer.retirementFailure)
   }
   /** The models' readings are the rows of the library's own three tables (`PostgresModelReadings.AdapterTables`,
     * the library's fifth migration, which every layout of the storage applies), under the index's namespace. The

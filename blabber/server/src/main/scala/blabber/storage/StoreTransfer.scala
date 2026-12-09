@@ -80,6 +80,7 @@ final case class TransferRefused(code: String, text: String) extends RuntimeExce
 object TransferRefused {
   val SourceLayout = TransferRefused("source-layout", "PostgreSQL must have the current Blabber layout; run migrate there first")
   val OtherTarget = TransferRefused("source-retired", "PostgreSQL has already been retired for another transfer")
+  val RetiredWrite = TransferRefused("store-retired", "the PostgreSQL store is retired; use the destination")
   val SourceChanged = TransferRefused("source-changed", "PostgreSQL changed since export; stop source writers and restart with an empty target")
   val TargetOccupied = TransferRefused("target-not-empty", "the target is not empty; use a dedicated empty target")
   val OtherSource = TransferRefused("target-other-source", "the target belongs to another export; check the configuration and the source's retirement before resetting it")
@@ -97,7 +98,7 @@ private[blabber] object TransferRows {
   import TransferKind.*
   import TransferRecord.*
   val Initial: ImportProgress = ImportProgress(0L, Some(Rooms), None)
-  private val Format = 1
+  private val Format = 2
   private def bad: Nothing = throw TransferRefused.Invalid
 
   def advance(previous: ImportProgress, piece: ExportPiece): ImportProgress = {

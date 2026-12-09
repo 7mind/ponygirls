@@ -6,7 +6,7 @@ import blabber.storage.*
 import cats.effect.IO
 import ponygirls.auth.IndexingService
 import ponygirls.auth.clickhouse.{AccountKinds, ClickHouseAccounts}
-import ponygirls.clickhouse.{ClickHouseEngine, Columns, KeyRange, ReadView, Row, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, KeyRange, ReadView, Row, SnapshotQuery, SnapshotTable, WriteView}
 import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetrieval}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
@@ -98,8 +98,31 @@ final class ClickHouseTransfer(engine: ClickHouseEngine, retrieval: ClickHouseRe
       val source = None
       val head = Some(openedHead)
       val nextParticipant = openedNext
-      def page(kind: TransferKind, after: Option[String]): IO[ExportPiece] = engine.read { view =>
+      private def atHead[A](read: ReadView => A): IO[A] = engine.read { view =>
         if (view.head != openedHead) throw TargetChanged
+        read(view)
+      }
+      // Participants require a membership row; scan the other way too, to reject stray memberships and wrong counts.
+      private def checkMembers(after: Option[String]): IO[Unit] = atHead { view =>
+        val limit = TransferKind.Participants.limit(bounds)
+        val members = view.range(KeyRange(Member, "", after, limit, reverse = false))
+        if (members.nonEmpty) {
+          val prefixes = members.map(_.key.split(Keys.Separator, -1) match {
+            case Array(owner, room) if Keys.part(owner) && Keys.part(room) => Keys.participants(room) + owner + Keys.Separator
+            case _ => throw Verify
+          })
+          val counts = view.select(SnapshotQuery(
+            """SELECT concat(parts[2], '/', parts[1]) AS member_key, count() AS total
+              |FROM (SELECT splitByChar('/', key) AS parts FROM participants) GROUP BY member_key""".stripMargin,
+            List(SnapshotTable.under("participants", Participant, prefixes.toList)), Nil)) { row =>
+            row.text("member_key") -> row.whole("total")
+          }.toMap
+          if (members.exists(row => !counts.get(row.key).contains(row.columns.n1))) throw Verify
+        }
+        Option.when(members.size == limit)(members.last.key)
+      }.flatMap(_.fold(IO.unit)(key => checkMembers(Some(key))))
+
+      def page(kind: TransferKind, after: Option[String]): IO[ExportPiece] = atHead { view =>
         val limit = if (kind == TransferKind.Posts) kind.limit(bounds).min(shape.page(bodyBytes)) else kind.limit(bounds)
         def range(name: String)(read: Row => TransferRecord): ExportPiece =
           TransferRows.page(view.range(KeyRange(name, "", after, limit, reverse = false)).map(row => row.key -> read(row)), limit)
@@ -107,13 +130,16 @@ final class ClickHouseTransfer(engine: ClickHouseEngine, retrieval: ClickHouseRe
           case TransferKind.Rooms => range(Room)(row => RoomRow(BlabberRows.room(row, required(view.get(Head, row.key)))))
           case TransferKind.Participants => range(Participant) { row =>
             val p = BlabberRows.participant(row, required(view.get(Seen, row.key)))
-            if (!view.get(ParticipantId, Keys.participantId(p.id)).exists(_.body == row.key)) throw Invalid
+            if (!view.get(ParticipantId, Keys.participantId(p.id)).exists(_.body == row.key) ||
+              !view.get(Member, Keys.member(p.owner, p.room)).exists(_.columns.n1 > 0) ||
+              row != BlabberRows.participant(p, BlabberRows.writes(row))) throw Verify
             ParticipantRow(p)
           }
           case TransferKind.Posts => range(Message) { row =>
             val held = BlabberRows.message(row)
             val m = held.message
-            if (row.key != Keys.message(m.room, m.seq.toLong, storedBucket) || !view.get(Due, BlabberRows.due(held).key).contains(BlabberRows.due(held))) throw Invalid
+            val due = BlabberRows.due(held)
+            if (row != BlabberRows.message(held, storedBucket) || !view.get(Due, due.key).contains(due)) throw Verify
             for (id <- held.requestId; sender <- m.sender) {
               if (!view.get(Request, Keys.request(sender.participantId, id)).exists(BlabberRows.request(_) == (m.room -> m.seq))) throw Invalid
             }
@@ -126,7 +152,7 @@ final class ClickHouseTransfer(engine: ClickHouseEngine, retrieval: ClickHouseRe
             ExportPiece(piece.records.map(Account(_)), piece.next)
           case TransferKind.Manifest => ExportPiece(ledger.current(view).toVector.map(Manifest(_)), None)
         }
-      }
+      }.flatMap(piece => IO.whenA(kind == TransferKind.Participants && piece.next.isEmpty)(checkMembers(None)).as(piece))
     }
   }.flatMap(work)
 }

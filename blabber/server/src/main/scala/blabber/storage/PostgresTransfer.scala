@@ -4,7 +4,7 @@ import blabber.domain.ConfigFault
 import cats.effect.IO
 import cats.effect.std.Dispatcher
 import java.sql.{Connection, SQLException}
-import ponygirls.auth.{AccountExportSql, IndexingService}
+import ponygirls.auth.{AccountExportSql, AccountRecord, IndexingService}
 import ponygirls.retrieval.postgres.PostgresManifestLedger
 import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
 
@@ -60,6 +60,11 @@ object PostgresTransfer {
   import PostgresChatStore.{MessageColumns, ParticipantColumns, RoomColumns, participant, recordedPost, room}
   import TransferDigest.{hash, hex}
 
+  private val RetiredSqlState = "PGB01"
+  private[storage] val retirementFailure: PartialFunction[Throwable, Throwable] = {
+    case failure: JdbcFailure if failure.sqlState.contains(RetiredSqlState) => TransferRefused.RetiredWrite
+  }
+  private val SessionPosition = s"${AccountRecord.Kinds.indexOf(AccountRecord.Sessions)}:"
   private val RetirementTable = "blabber_store_retirement"
   private val RetirementVersion = Int.MaxValue
   private val Ledger = "ponygirls_runtime_migrations"
@@ -106,8 +111,8 @@ object PostgresTransfer {
     Sql.update(c, s"INSERT INTO $RetirementTable VALUES (true,?,?,?)", mark.successor, mark.source.origin, mark.source.digest)
     // A previous binary also refuses to start: the version is outside its checksummed migration history.
     Sql.update(c, s"INSERT INTO $Ledger(namespace,version,name,checksum) VALUES (?,?,'retired',?)", PostgresBlabberStorage.Namespace, RetirementVersion, mark.source.digest)
-    Sql.update(c, """CREATE FUNCTION blabber_refuse_retired_write() RETURNS trigger LANGUAGE plpgsql AS $$
-      BEGIN RAISE EXCEPTION 'the Blabber store is retired' USING ERRCODE = '25006'; END $$""")
+    Sql.update(c, s"""CREATE FUNCTION blabber_refuse_retired_write() RETURNS trigger LANGUAGE plpgsql AS $$$$
+      BEGIN RAISE EXCEPTION 'the Blabber store is retired' USING ERRCODE = '$RetiredSqlState'; END $$$$""")
     Guarded.foreach(table => Sql.update(c, s"CREATE TRIGGER blabber_retired BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON $table FOR EACH STATEMENT EXECUTE FUNCTION blabber_refuse_retired_write()"))
   }
 
@@ -141,8 +146,14 @@ object PostgresTransfer {
         TransferRows.page(rows, limit)
       case DeclaredIds => simple("declared_ids", "id, removed_at IS NOT NULL", "id", after)(r => r.getString(1) -> DeclaredId(r.getString(1), r.getBoolean(2)))
       case Accounts =>
-        val piece = AccountExportSql.on(c, IndexingService.Blabber).records(after, limit)
-        ExportPiece(piece.records.map(Account(_)), piece.next)
+        // AccountExportSql scans sessions in digest order. Only the public session id crosses the checkpoint
+        // boundary; resolve it back to the library's cursor in this same PostgreSQL snapshot.
+        def sessionPosition(position: String, from: String, to: String): String =
+          if (!position.startsWith(SessionPosition) || position == SessionPosition) position
+          else SessionPosition + Sql.rows(c, s"SELECT $to FROM ponygirls_account_sessions WHERE $from=?", position.substring(SessionPosition.length))(_.getString(1))
+            .headOption.filter(_.nonEmpty).getOrElse(throw TransferRefused.Invalid)
+        val piece = AccountExportSql.on(c, IndexingService.Blabber).records(after.map(sessionPosition(_, "id", "digest")), limit)
+        ExportPiece(piece.records.map(Account(_)), piece.next.map(sessionPosition(_, "digest", "id")))
       case TransferKind.Manifest =>
         if (after.nonEmpty) throw TransferRefused.Invalid
         ExportPiece(ManifestLedger.on(c).current.toVector.map(TransferRecord.Manifest(_)), None)

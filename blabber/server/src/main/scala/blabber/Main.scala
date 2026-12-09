@@ -123,6 +123,7 @@ object Main extends IOApp {
   private def reloads(config: Config, file: Path, accounts: AccountLayer, time: TimeSource, notice: String => IO[Unit]): IO[Nothing] = {
     def describe(error: Throwable): String = error match {
       case fault: ConfigFault => fault.message
+      case TransferRefused.RetiredWrite => TransferRefused.RetiredWrite.text
       case other => other.getClass.getSimpleName
     }
     def loop(refused: Option[String]): IO[Nothing] = time.sleep(config.authReload) *>
