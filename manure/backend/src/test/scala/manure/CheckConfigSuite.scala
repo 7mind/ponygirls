@@ -127,6 +127,14 @@ final class CheckConfigSuite extends FunSuite:
       assert(!run(duplicate,1).contains("MANURE_CONFIG_OK"))
       val listener=config.mapObject(_.add("listen_address",Json.fromString("not a listen host")))
       assert(run(listener,1).contains("stage=config code=bad-envelope"))
+      val authority = Json.obj("kind" -> Json.fromString("kubernetes-csi-v1"),"api_origin" -> Json.fromString("https://127.0.0.1:1"),
+        "ca_file" -> Json.fromString(fifo.toString),"token_file" -> Json.fromString(fifo.toString),"pod_uid_file" -> Json.fromString(fifo.toString),
+        "namespace" -> Json.fromString("ns"),"pod_name" -> Json.fromString("pod"),"container_name" -> Json.fromString("manure"),
+        "expected_csi_driver" -> Json.fromString("storage.example.test"))
+      val withAuthority = config.mapObject(_.add("root_authority",authority))
+      assert(run(withAuthority,0).contains("MANURE_CONFIG_OK"))
+      val memoryAuthority = withAuthority.mapObject(_.remove("database").add("storage",Json.fromString("memory")))
+      assert(run(memoryAuthority,1).contains("stage=config code=memory-root-authority-unsupported"))
       assert(!Files.exists(directory.resolve("nonexistent-data")))
     finally
       mkfifo.destroyForcibly()
@@ -194,6 +202,10 @@ final class CheckConfigSuite extends FunSuite:
       val explicitClickhouse=clickhouse.mapObject(_.add("passwordFile",Json.fromString("/run/secrets/db")).add("startWaitMs",Json.fromInt(1000)))
       assertEquals(load(clickhouseConfig(explicitClickhouse)).store,
         StoreConfig.ClickHouse(clickhouseEndpoint.copy(passwordFile=Some(Path.of("/run/secrets/db"))),1.second))
+      def largeUpload(json: Json): Json = json.mapObject(_.add("chunk_bytes",Json.fromInt(262144))
+        .add("max_artifact_bytes",Json.fromLong(8589934592L)))
+      assertEquals(load(largeUpload(select("postgresql").mapObject(_.add("database",pg)))).limits.maxArtifactBytes,8589934592L)
+      assertEquals(intercept[DomainError](load(largeUpload(mongoConfig(mongo)))).code,"mongo-upload-capacity")
       val mongoEndpoint=MongoEndpoint("mongodb://127.0.0.1:1/?replicaSet=manure","manure",None)
       assertEquals(load(mongoConfig(mongo)).store,StoreConfig.Mongo(mongoEndpoint,120.seconds))
       val explicitMongo=mongo.mapObject(_.add("login",mongoLogin).add("startWaitMs",Json.fromInt(3600000)))

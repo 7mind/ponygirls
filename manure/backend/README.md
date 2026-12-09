@@ -10,7 +10,7 @@ Payload root MUST already exist, with no symlink components; explicit JNI mode
 JVM verification. Physical-root claim acquired BEFORE DB migrations or mutations.
 
 Configuration retains existing snake_case domain/network/limits/users fields.
-New REQUIRED `database` object:
+PostgreSQL, the default store, requires a `database` object:
 
 ```json
 {
@@ -99,7 +99,8 @@ in the root configured by `data_dir`; keep the payload and its metadata together
   available, including when embedding is enabled.
 - **Memory:** no database section needed. Use a disposable payload directory. Metadata, sessions, search, model
   measurements and the binding exist only for the life of the process; the files do not disappear on exit. A new
-  process does not adopt a nonempty payload root left by the old one. The root-identity commands refuse
+  process does not adopt a nonempty payload root left by the old one. `root_authority` is rejected as
+  `memory-root-authority-unsupported` because it requires a persistent portable binding. The root-identity commands refuse
   `root-migration-unsupported`, because there is no durable binding to migrate.
 
 For ClickHouse, `clickhouse` contains `url`, `database`, `user` and optional absolute `passwordFile`. For MongoDB,
@@ -908,8 +909,9 @@ all servers before a root-identity command; the database fence does not fence fi
 Migration plans identify the MongoDB address and replica set without copying driver options.
 
 The runtime requires a replica set. Its production limits include a 45-second unit, 25,000 documents and 100,000
-index entries per unit, and a 16 MiB BSON document limit. The shared retrieval adapter also bounds the bytes it
-writes in one unit. Grant and snapshot cleanup runs in bounded parts; clearing receipts or deleting an artifact's
+index entries per unit, and a 16 MiB BSON document limit. `check-config` and `serve` reject an upload configuration
+that can require more than 20,904 receipts per artifact (`mongo-upload-capacity`), leaving 4,096 document slots for
+publication work. The shared retrieval adapter also bounds the bytes it writes in one unit. Grant and snapshot cleanup runs in bounded parts; clearing receipts or deleting an artifact's
 values and edit history still has to fit in one unit. The cleaner pages over artifact IDs without reading manifests.
 A catalogue page scans metadata without manifests, retains a bounded top page using the shared catalogue policy,
 and hydrates only the selected artifacts. Search costs depend on the audience-scoped candidates and their pages of

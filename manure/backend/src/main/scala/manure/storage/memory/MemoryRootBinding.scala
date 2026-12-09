@@ -23,7 +23,7 @@ private[manure] final class MemoryRootUnit(initial: MemoryRootState,emptyArtifac
   * brought the schema up; a unit of work that throws leaves nothing. As on PostgreSQL, the unit of `initialize` is
   * also the one in which `search`, the search side of the same start, records the start's decision about its
   * embedding manifest and opens its index, after `work`: the binding, the record and the opening are kept together or
-  * not at all.
+  * not at all. The binding proves ownership only within this in-process store; a new process cannot rely on it.
   *
   * Where it cannot equal PostgreSQL:
   *  - One unit of work runs at a time, of any port, so `observe` returns one state and two adoptions never meet.

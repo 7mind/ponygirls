@@ -162,7 +162,10 @@ final case class Config(
     database.validate(); store.validate(); embedding.foreach(_.validate())
     store match
       case _: StoreConfig.ClickHouse => limits.within(UnitBound.Engine)
-      case _ => ()
+      case _: StoreConfig.Mongo =>
+        Require(limits.receiptsPerArtifact <= manure.storage.mongodb.MongoStorage.MaxUploadReceipts,"mongo-upload-capacity")
+      case StoreConfig.Memory => Require(rootAuthority.isEmpty,"memory-root-authority-unsupported")
+      case StoreConfig.Postgresql => ()
     migrationReceiptDir.foreach(p => Require(p.isAbsolute && dataDir == p.resolve("data"), "bad-envelope"))
   def contentMount(id: String): String = if contentMode == "path" then "/view/" + id else ""
   def contentUrl(id: String,origin: ApiOrigin): String =
