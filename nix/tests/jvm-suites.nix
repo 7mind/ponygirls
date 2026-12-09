@@ -157,6 +157,13 @@ in {
   };
   # The retrieval index on the MongoDB runtime: the contract suites of the index on MongoDB and what only that store
   # has, against a MongoDB server the runner owns, started as mongodb-runtime-jvm starts its own.
+  service-auth-mongodb-jvm = suite {
+    name = "service-auth-mongodb-jvm";
+    source = sources.serviceAuthMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash shared/service-auth-mongodb/scripts/test-mongodb.sh";
+    reports = [ "shared/service-auth-mongodb/target/test-reports" ];
+  };
   retrieval-mongodb-jvm = suite {
     name = "retrieval-mongodb-jvm";
     source = sources.retrievalMongodbJvmTests;
