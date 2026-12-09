@@ -141,7 +141,11 @@ object MongoChatStore {
     }
     override protected def checked[A](work: => A): A = {
       failed.foreach(throw _)
-      try work catch { case NonFatal(error) => failed = Some(error); throw error }
+      try work catch {
+        // Standing can report a rejected configuration reload; that is the policy's refusal, not the store's.
+        case error: ConfigFault => throw error
+        case NonFatal(error) => failed = Some(error); throw error
+      }
     }
     private def existingParticipant(id: Long): Participant = participant(id).getOrElse(refuse("unknown participant"))
     private def put(collection: String, entries: Long, document: BsonDocument): Unit = {
