@@ -26,6 +26,7 @@ class NearestTest extends FunSuite {
     def visible(query: RetrievalQuery, id: String): Boolean = throw new UnsupportedOperationException
     def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = throw new UnsupportedOperationException
     def values(query: ValuesQuery): List[ValueCount] = throw new UnsupportedOperationException
+    def facets(query: FacetsQuery): List[FacetValueCount] = throw new UnsupportedOperationException
     def outstanding(sources: Seq[SourceProjection]): Outstanding = throw new UnsupportedOperationException
   }
   private def index(ids: String*): Scripted = new Scripted(ids.toVector.map(hit(_, 1L)), ids.length.toLong, Vector(0L))

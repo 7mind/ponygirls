@@ -235,9 +235,11 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   protected def projecting(source: SourceProjection, held: String => Option[SourceDoc]): Projecting = {
     RetrievalChecks.sourceId(source.id)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
-    RetrievalChecks(source.attributes.distinct.size == source.attributes.size, "invalid", "duplicate projection attribute pair")
-    if (source.admissionOwner.nonEmpty || source.attributes.distinctBy(_.key).size != source.attributes.size)
+    if (source.attributes.map(_.key).distinct.size != source.attributes.size) {
+      RetrievalChecks(source.attributes.distinct.size == source.attributes.size, "invalid", "duplicate projection attribute pair")
       throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+    }
+    if (source.admissionOwner.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     val expires = source.expiresAt.map(Moment.code)
     val owners = if (controls) source.owners else Set.empty[String]
     (List(source.id, source.version) ++ owners).foreach(encodable)
@@ -259,10 +261,12 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     Projecting(source, key, keys, target, digest, old, changed, projected)
   }
 
+  def values(query: ValuesQuery): List[ValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def facets(query: FacetsQuery): List[FacetValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+
   /** The sources' documents read together ([[held]]) and `put`'s own checks over them ([[projecting]]). The owners'
     * preferences are read only where a head that is kept is parked, together for all of them. A publication is in
     * its source's document: what is to be attributed costs no further read. */
-  def values(query: ValuesQuery): List[ValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
   def outstanding(sources: Seq[SourceProjection]): Outstanding = {
     checkRule()
     RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
@@ -350,7 +354,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
 
   def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
     checkRule()
-    Principals.check(query.legacyScope._1)
+    Principals.check(query.principalsForLegacyScope)
     RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1 && query.filters.size <= RetrievalUnit.MaxFilters, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")

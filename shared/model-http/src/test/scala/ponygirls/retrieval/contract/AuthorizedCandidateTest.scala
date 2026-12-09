@@ -96,7 +96,7 @@ abstract class AuthorizedCandidateTest extends BackendSuite {
     }
     choice(IndexingChoice.Enable)
     parkedHeads(f.namespace).foreach(assertEquals(_,parked.keySet))
-    val q=query(RetrievalMode.Lexical).copy(admission=Principals.of(labels))
+    val q=query(RetrievalMode.Lexical).copy(principals=Principals.of(labels))
     val page=index.unit(_.search(q,None))
     val expected=Set("parked-room-one","parked-room-two","parked-direct","indexed-room-two")
     assertEquals((page.hits.map(_.id).toSet,page.total),(expected,expected.size.toLong))
@@ -118,7 +118,7 @@ abstract class AuthorizedCandidateTest extends BackendSuite {
     publishLeaning(f.index)
     // Projected, not yet embedded: two in scope, one outside it.
     f.index.unit(u => List("pending-one" -> Set("r:one"),"pending-two" -> Set("d:one:reader"),"pending-other" -> Set("r:three")).foreach((id,audience) => u.put(source(id,NearText,audience))))
-    val q=query(RetrievalMode.Semantic).copy(admission=Principals.of(labels))
+    val q=query(RetrievalMode.Semantic).copy(principals=Principals.of(labels))
     val indexes=readers(f,q)
     List(RetrievalMode.Lexical,RetrievalMode.Semantic,RetrievalMode.Hybrid).foreach { mode =>
       indexes.foreach { index =>
@@ -139,7 +139,7 @@ abstract class AuthorizedCandidateTest extends BackendSuite {
     f.index.unit { u =>
       List(RetrievalMode.Lexical,RetrievalMode.Semantic).foreach { mode =>
         assert(!u.visible(q.copy(mode=mode),"forbidden-0"))
-        assert(u.visible(q.copy(mode=mode,admission=Principals.one("x:one")),"forbidden-0"))
+        assert(u.visible(q.copy(mode=mode,principals=Principals.one("x:one")),"forbidden-0"))
         (0 until AuthorizedSources).foreach(i => assert(u.visible(q.copy(mode=mode),s"authorized-$i"),s"authorized-$i"))
       }
     }

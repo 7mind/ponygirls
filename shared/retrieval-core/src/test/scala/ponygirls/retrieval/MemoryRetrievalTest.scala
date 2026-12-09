@@ -1,6 +1,7 @@
 package ponygirls.retrieval
 
 import java.time.Instant
+import scala.concurrent.duration.*
 
 /** What the in-memory index alone states; the port's contract runs on it beside PostgreSQL in `retrieval-postgres`. */
 class MemoryRetrievalTest extends munit.FunSuite {
@@ -49,4 +50,30 @@ class MemoryRetrievalTest extends munit.FunSuite {
     assertEquals(found("!?"),Nil)
     assertEquals(found(""),List(("Alpha beta-gamma",0.0)))
   }
+  test("T2 values: an indexing consent transition during a multi-source count refuses before charge") {
+    val field=AttributeKey.parse("tag")
+    val value=AttributeValue("shared")
+    var enabled=true; var revision=0L; var changeOnRead=false
+    val policy=new IndexingAllowance {
+      def epoch(owner: String): Long = revision
+      def allows(owner: String): Boolean = {
+        val observed=enabled
+        if(changeOnRead) { enabled=false; revision+=1L; changeOnRead=false }
+        observed
+      }
+    }
+    val profile=RetrievalProfile(EmbeddingSpace("fixture","immutable",3,false,"","","cosine"),"metadata")
+    val memory=new MemoryRetrieval("values",Some(profile),CandidatePolicy.candidatesPerLeg,Some(policy),new MemoryRetrieval.Rows,() => start)
+    memory.unit { u =>
+      List("one","two").foreach(id => u.put(source(id).copy(attributes=Vector(ProjectionAttribute(field,value)),owners=Set("owner"))))
+      List("one","two").foreach(_ => u.publish(u.claim(30,start).get))
+    }
+    val requested=ValuesQuery(query("").scope,ValueCorpus.Publications,field,ValueOrder.ByValue,None,None,10,ValuesBudget.Unrestricted)
+    assertEquals(memory.read(_.values(requested)),List(ValueCount(value,2L)))
+    changeOnRead=true
+    val charged=requested.copy(budget=ValuesBudget.Admitted(5.seconds,_ => fail("charged a mixed selection")))
+    assertEquals(intercept[RetrievalError](memory.read(_.values(charged))).reason,Some(UnavailableReason.IndexingPolicyChanged))
+    assertEquals(memory.read(_.values(requested)),Nil)
+  }
+
 }

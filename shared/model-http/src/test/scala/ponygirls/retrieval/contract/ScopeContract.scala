@@ -70,6 +70,23 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     }
   }
 
+  test("T2 range: sign-flipped seconds order the epoch and strict before the earliest instant is false") {
+    val beforeEpoch="7fffffffffffffff999999999"
+    val epoch="8000000000000000000000000"
+    val minimum="7f8fe31014641400000000000"
+    assertEquals(InstantAttribute.value(Instant.EPOCH.minusNanos(1)),raw(beforeEpoch))
+    assertEquals(InstantAttribute.value(Instant.EPOCH),raw(epoch))
+    assertEquals(InstantAttribute.value(Instant.MIN),raw(minimum))
+    val index=fixture(None).index
+    index.unit(_.putAll(Seq(projected("negative",beforeEpoch),projected("epoch",epoch),projected("minimum",minimum),projected("untyped"))))
+    val q=query(RetrievalMode.Lexical)
+    def found(filter: AttributeFilter): Set[String] = index.search(q.copy(filters=Vector(filter))).hits.map(_.id).toSet
+    assertEquals(found(InstantAttribute.before(field,Instant.EPOCH)),Set("minimum","negative"))
+    assertEquals(found(InstantAttribute.before(field,Instant.EPOCH.plusNanos(1))),Set("minimum","negative","epoch"))
+    assertEquals(found(InstantAttribute.before(field,Instant.MIN)),Set.empty[String])
+    assertEquals(found(InstantAttribute.before(field,Instant.MIN.plusNanos(1))),Set("minimum"))
+  }
+
   test("T2 Boolean: scope gates both windows, distinct counts, pending and delivery before any cut") {
     val f=fixture(Some(profile),1); val index=f.index
     val near=projected("vector","middle")
@@ -123,6 +140,24 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       refused("invalid")(index.read(_.visible(invalid,hit)))
       refused("invalid")(index.read(_.values(values(invalid))))
     }
+  }
+
+  test("T2 Boolean: a routed expression shares original leaves without lifting the real input bound") {
+    val factors=(0 until 5).map(i => (eqProject(s"a$i"),eqProject(s"b$i")))
+    val (firstA,firstB)=factors.head
+    val (expanded,_)=factors.tail.foldLeft((firstA: AttributeFilter,firstB: AttributeFilter)) { case ((yes,no),(a,b)) =>
+      (Or(Or(And(yes,a),And(yes,b)),And(no,a)),And(no,b))
+    }
+    val index=fixture(None).index
+    index.unit(_.putAll(Seq(projected("first","a0","b1","b2","b3","b4"),projected("last","b0","b1","b2","b3","a4"),
+      projected("no-a","b0","b1","b2","b3","b4"),projected("missing","a0","a1","a2","a3"))))
+    val q=query(RetrievalMode.Lexical).copy(filters=Vector(Routed(expanded)))
+    // Ten original leaves, but 87 leaf occurrences if the router's shared result is unfolded.
+    assertEquals(index.search(q).hits.map(_.id).toSet,Set("first","last"))
+    refused("invalid")(index.search(q.copy(filters=Vector(expanded))))
+    // Distinct, equal leaves are distinct input occurrences, not copies of a routed leaf.
+    val fresh=Vector.tabulate(55)(_ => eqProject("a0"): AttributeFilter).reduceRight(Or.apply)
+    refused("invalid")(index.search(q.copy(filters=Vector(Routed(And(expanded,fresh))))))
   }
 
   test("T2 explicit ids: present empty differs from absent, and a single scope feeds both windows and pending") {
@@ -187,9 +222,12 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       }
       u.putAll(Seq(shared.copy(id="host-pending"),unshared.copy(id="stranger-pending")))
     }
-    val q=query(RetrievalMode.Lexical).copy(admission=SourceAdmission.Reader("reader"))
+    val q=query(RetrievalMode.Lexical).withReader("reader")
     val old=q.copy(mode=RetrievalMode.Semantic)
     assertEquals(index.search(q).hits.map(_.id),List("mine"))
+    val absent=q.copy(reader=Some(SourceAdmission.Reader("absent")),principals=Principals.one("reader"))
+    assertEquals(index.search(absent).total,0L)
+    refused("invalid")(index.search(q.copy(reader=None)))
     assertEquals(index.search(old).pending,0L)
     val before=index.search(old).hits.head
     val rollback=new IllegalStateException("rollback group edge")
@@ -244,7 +282,7 @@ private[retrieval] trait ScopeContract extends BackendSuite {
 
   test("T2 reader: no cap at the principal bound, even though no source grants an audience label") {
     val index=fixture(None).index
-    val q=query(RetrievalMode.Lexical).copy(admission=SourceAdmission.Reader("reader"))
+    val q=query(RetrievalMode.Lexical).withReader("reader")
     index.unit { u =>
       u.setAdmissionEnabled("reader",true)
       u.setAdmissionMembership("reader","large-group",true)
@@ -272,7 +310,7 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       refused("invalid")(index.unit(_.setAdmissionEnabled(key,true)))
       refused("invalid")(index.unit(_.setAdmissionMembership("owner",key,true)))
       refused("invalid")(index.put(projected("head","x").copy(admissionOwner=Some(key))))
-      refused("invalid")(index.search(query(RetrievalMode.Lexical).copy(admission=SourceAdmission.Reader(key))))
+      refused("invalid")(index.search(query(RetrievalMode.Lexical).withReader(key)))
     }
   }
 
@@ -283,7 +321,7 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     index.unit { u => u.setAdmissionEnabled("reader",true); u.put(head) }
     index.publishAll()
     val before=modes.map(mode => index.search(query(mode)).hits.head)
-    val q=query(RetrievalMode.Lexical).copy(admission=SourceAdmission.Reader("reader"),filters=Vector(eqProject("new")))
+    val q=query(RetrievalMode.Lexical).withReader("reader").copy(filters=Vector(eqProject("new")))
     val newHead=head.copy(attributes=Vector(pair("new"),pair("extra")),audience=Set("changed"),archived=true)
     val abort=new IllegalStateException("rollback description")
     val failure=intercept[IllegalStateException] {
@@ -388,7 +426,7 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       base.copy(order=ValueOrder.ByCount,after=Some(ValueCursor.ByCount(0L,raw("x")))),base.copy(after=Some(ValueCursor.ByValue(raw("\uD800")))),
       base.copy(contains=Some("\uD800")),base.copy(budget=ValuesBudget.Admitted(Duration.Zero,_ => fail("charged invalid read"))))
       .foreach(invalid => refused("invalid")(index.read(_.values(invalid))))
-    assertEquals(intercept[RetrievalError](index.read(_.values(base.copy(corpus=ValueCorpus.Publications)))).reason,Some(UnavailableReason.NotConfigured))
+    assertEquals(index.read(_.values(base.copy(corpus=ValueCorpus.Publications))),Nil)
   }
 
   test("T2 values: live consent hides publications, not field-only head metadata") {
@@ -405,4 +443,50 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     f.backend.choose(policy,owner,IndexingChoice.Enable)
     assertEquals(index.read(_.values(published)),List(row("x",1L)))
   }
+
+  test("T2 facets: charge project, branch and tag as one page before delivering any field") {
+    val branch=AttributeKey.parse("branch"); val tag=AttributeKey.parse("tag")
+    val index=fixture(None).index
+    def named(key: AttributeKey,text: String): ProjectionAttribute = ProjectionAttribute(key,raw(text))
+    index.unit(_.putAll(Seq(
+      projected("one","atlas").copy(attributes=Vector(pair("atlas"),named(branch,"main"),named(tag,"A"),named(tag,"b"))),
+      projected("two","atlas").copy(attributes=Vector(pair("atlas"),named(branch,"main"),named(tag,"b"))),
+      projected("three","zeta").copy(attributes=Vector(pair("zeta"),named(branch,"other"))))))
+    val base=FacetsQuery(query(RetrievalMode.Lexical).scope,ValueCorpus.Heads,
+      Vector(FacetField(2,tag,2),FacetField(0,field,2),FacetField(1,branch,1)),ValuesBudget.Unrestricted)
+    val expected=List(FacetValueCount(0,1,raw("atlas"),2L),FacetValueCount(0,2,raw("zeta"),1L),
+      FacetValueCount(1,1,raw("main"),2L),FacetValueCount(2,1,raw("b"),2L),FacetValueCount(2,2,raw("A"),1L))
+    var charged=Vector.empty[Long]
+    val admitted=base.copy(budget=ValuesBudget.Admitted(5.seconds,bytes => charged :+= bytes))
+    assertEquals(index.read(_.facets(admitted)),expected)
+    assertEquals(charged,Vector(245L))
+    val rejected=new IllegalStateException("combined facet page exceeds budget")
+    charged=Vector.empty
+    val failure=intercept[IllegalStateException] {
+      index.read(_.facets(base.copy(budget=ValuesBudget.Admitted(5.seconds,bytes => {
+        charged :+= bytes
+        if(bytes>101L) throw rejected
+      }))))
+    }
+    assert(failure eq rejected)
+    assertEquals(charged,Vector(245L))
+    List(Vector.empty,Vector(FacetField(0,field,300),FacetField(1,tag,1)),Vector(FacetField(0,field,1),FacetField(0,tag,1)))
+      .foreach(fields => refused("invalid")(index.read(_.facets(base.copy(fields=fields)))))
+  }
+
+  test("T2 values: an incompatible installed zero-chunk publication counts, unlike unpublished or nonconsenting heads") {
+    val f=fixture(); val policy=IndexingPolicy(true,allowOptIn=true,allowOptOut=true)
+    val index=f.open(f.profile,f.candidatesPerLeg,Some(policy))
+    val admitted=s"${f.namespace}/admitted"; val hidden=s"${f.namespace}/hidden"
+    index.put(projected("old","old").copy(chunks=Nil,owners=Set(admitted)))
+    index.put(projected("withdrawn","withdrawn").copy(chunks=Nil,owners=Set(hidden)))
+    index.publishAll()
+    index.put(projected("pending","pending").copy(chunks=Nil,owners=Set(admitted)))
+    f.backend.choose(policy,hidden,IndexingChoice.Disable)
+    val other=f.profile.map(p => p.copy(space=p.space.copy(revision="new-profile")))
+    val published=values(query(RetrievalMode.Lexical)).copy(corpus=ValueCorpus.Publications)
+    assertEquals(f.open(other,f.candidatesPerLeg,Some(policy)).read(_.values(published)),List(row("old",1L)))
+    assertEquals(f.open(None,f.candidatesPerLeg,Some(policy)).read(_.values(published)),List(row("old",1L)))
+  }
+
 }

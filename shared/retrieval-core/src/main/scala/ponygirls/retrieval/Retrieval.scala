@@ -4,6 +4,7 @@ import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.time.Instant
+import java.util.{HexFormat,IdentityHashMap}
 import scala.annotation.tailrec
 import scala.concurrent.duration.FiniteDuration
 
@@ -12,6 +13,7 @@ enum UnavailableReason(val id: String, val text: String) {
   case NotConfigured extends UnavailableReason("not-configured","semantic retrieval is not configured; lexical-only capability")
   case EmbeddingFailed extends UnavailableReason("embedding-failed","query embedding failed")
   case DeadlineExceeded extends UnavailableReason("deadline-exceeded","retrieval read deadline exceeded")
+  case IndexingPolicyChanged extends UnavailableReason("indexing-policy-changed","indexing policy changed during retrieval")
   case ScopeNotImplemented extends UnavailableReason("scope-not-implemented","retrieval scope capability not implemented by this adapter")
 }
 /** Safe codes/messages only: never include provider bodies, credentials or indexed content. */
@@ -104,47 +106,108 @@ final case class AttributeValue(value: String)
 final case class ProjectionAttribute(key: AttributeKey,value: AttributeValue)
 sealed trait AttributeFilter
 object AttributeFilter {
-  final case class Equal(key: AttributeKey,value: AttributeValue) extends AttributeFilter
-  final case class Range(key: AttributeKey,from: Option[AttributeValue],to: Option[AttributeValue]) extends AttributeFilter
+  sealed trait Leaf extends AttributeFilter
+  final case class Equal(key: AttributeKey,value: AttributeValue) extends Leaf
+  final case class Range(key: AttributeKey,from: Option[AttributeValue],to: Option[AttributeValue]) extends Leaf
   final case class And(left: AttributeFilter,right: AttributeFilter) extends AttributeFilter
   final case class Or(left: AttributeFilter,right: AttributeFilter) extends AttributeFilter
   final case class Not(filter: AttributeFilter) extends AttributeFilter
+  /** A routed formula reuses leaf objects for copies of the original input leaves. */
+  final case class Routed(filter: AttributeFilter) extends AttributeFilter
 
-  /** Validate all leaves, then push negation to leaves without distribution. The resulting tree has depth bounded
-    * by the request-wide leaf bound, even if the input had arbitrarily many nested Nots. */
-  private[retrieval] def normalized(filters: Vector[AttributeFilter]): Vector[AttributeFilter] = {
-    @tailrec def check(todo: List[AttributeFilter],leaves: Int): Unit = todo match {
-      case Nil => ()
-      case next::rest => next match {
-        case Not(filter) => check(filter::rest,leaves)
-        case And(left,right) => check(left::right::rest,leaves)
-        case Or(left,right) => check(left::right::rest,leaves)
-        case leaf =>
-          RetrievalChecks(leaves<RetrievalUnit.MaxFilters,"invalid","too many retrieval filter leaves")
-          leaf match {
-            case Equal(_,value) => RetrievalChecks.encodable(value.value)
-            case Range(_,from,to) => (from.iterator++to.iterator).foreach(v => RetrievalChecks.encodable(v.value))
-            case _ => throw new IllegalStateException("retrieval invariant: not a filter leaf")
-          }
-          check(rest,leaves+1)
+  /** Instructions are numbered from one, in dependency order. A negative reference tests the negated result. */
+  private[retrieval] enum Step {
+    case Atom(leaf: Leaf)
+    case Both(left: Int,right: Int)
+    case Either(left: Int,right: Int)
+  }
+  private[retrieval] final case class Program(steps: Vector[Step],roots: Vector[Int]) {
+    def holds(atom: Leaf => Boolean): Boolean = {
+      val evaluated=new Array[Boolean](steps.size+1)
+      def at(ref: Int): Boolean = if(ref<0) !evaluated(-ref) else evaluated(ref)
+      steps.iterator.zipWithIndex.foreach { (step,index) =>
+        evaluated(index+1)=step match {
+          case Step.Atom(leaf) => atom(leaf)
+          case Step.Both(left,right) => at(left) && at(right)
+          case Step.Either(left,right) => at(left) || at(right)
+        }
       }
+      roots.forall(at)
     }
-    def push(filter: AttributeFilter,negate: Boolean): AttributeFilter = filter match {
-      case Not(inner) => push(inner,!negate)
-      case And(left,right) =>
-        if(negate) Or(push(left,true),push(right,true)) else And(push(left,false),push(right,false))
-      case Or(left,right) =>
-        if(negate) And(push(left,true),push(right,true)) else Or(push(left,false),push(right,false))
-      case leaf => if(negate) Not(leaf) else leaf
+  }
+
+  private[retrieval] def compile(filters: Vector[AttributeFilter]): Program = {
+    val routed=new IdentityHashMap[AttributeFilter,java.lang.Boolean]()
+    @tailrec def check(todo: List[(AttributeFilter,Boolean)],leaves: Int): Unit = todo match {
+      case Nil => ()
+      case (filter,shared)::rest =>
+        if(shared && routed.put(filter,true)!=null) check(rest,leaves)
+        else filter match {
+          case Routed(inner) => check((inner,true)::rest,leaves)
+          case Not(inner) => check((inner,shared)::rest,leaves)
+          case And(left,right) => check((left,shared)::(right,shared)::rest,leaves)
+          case Or(left,right) => check((left,shared)::(right,shared)::rest,leaves)
+          case _: Leaf =>
+            RetrievalChecks(leaves<RetrievalUnit.MaxFilters,"invalid","too many retrieval filter leaves")
+            check(rest,leaves+1)
+        }
     }
-    check(filters.toList,0)
-    filters.map(push(_,false))
+    check(filters.iterator.map(_ -> false).toList,0)
+
+    val refs=new IdentityHashMap[AttributeFilter,Int]()
+    val steps=Vector.newBuilder[Step]
+    var size=0
+    def emit(step: Step): Int = { steps+=step; size+=1; size }
+    @tailrec def build(todo: List[(AttributeFilter,Boolean)]): Unit = todo match {
+      case Nil => ()
+      case (filter,ready)::rest =>
+        if(refs.containsKey(filter)) build(rest)
+        else if(ready) {
+          val ref=filter match {
+            case Not(inner) => -refs.get(inner)
+            case Routed(inner) => refs.get(inner)
+            case And(left,right) => emit(Step.Both(refs.get(left),refs.get(right)))
+            case Or(left,right) => emit(Step.Either(refs.get(left),refs.get(right)))
+            case leaf: Leaf =>
+              leaf match {
+                case Equal(_,value) => RetrievalChecks.encodable(value.value)
+                case Range(_,from,to) => (from.iterator++to.iterator).foreach(v => RetrievalChecks.encodable(v.value))
+              }
+              emit(Step.Atom(leaf))
+          }
+          refs.put(filter,ref)
+          build(rest)
+        } else {
+          val visit=(filter,true)::rest
+          filter match {
+            case Not(inner) => build((inner,false)::visit)
+            case Routed(inner) => build((inner,false)::visit)
+            case And(left,right) => build((left,false)::(right,false)::visit)
+            case Or(left,right) => build((left,false)::(right,false)::visit)
+            case _: Leaf => build(visit)
+          }
+        }
+    }
+    build(filters.iterator.map(_ -> false).toList)
+    Program(steps.result(),filters.map(refs.get))
   }
 }
 object AttributeValue {
   private[retrieval] val byteOrder: Ordering[AttributeValue] = (left,right) =>
     java.util.Arrays.compareUnsigned(left.value.getBytes(UTF_8),right.value.getBytes(UTF_8))
 }
+/** Sortable raw attribute representation for an instant; independent of expiry's EpochSeconds. */
+object InstantAttribute {
+  private val NanoDigits=9
+  def value(instant: Instant): AttributeValue = {
+    val nano=instant.getNano.toString
+    AttributeValue(HexFormat.of().toHexDigits(instant.getEpochSecond ^ Long.MinValue)+("0"*(NanoDigits-nano.length))+nano)
+  }
+  def before(key: AttributeKey,until: Instant): AttributeFilter.Range =
+    if(until==Instant.MIN) AttributeFilter.Range(key,Some(value(Instant.MAX)),Some(value(Instant.MIN)))
+    else AttributeFilter.Range(key,None,Some(value(until.minusNanos(1L))))
+}
+
 object ProjectionAttribute {
   private[retrieval] def canonical(attributes: Vector[ProjectionAttribute]): Vector[ProjectionAttribute] = {
     RetrievalChecks(attributes.distinct.size==attributes.size,"invalid","duplicate projection attribute pair")
@@ -216,6 +279,8 @@ object Principals {
     new Principals(values)
   }
   def one(value: String): Principals = of(Set(value))
+  // withReader carries no usable labels, including if its reader is subsequently removed by copy.
+  private[retrieval] val noFallback: Principals = new Principals(Set.empty)
 }
 /** Beginnings of source ids, which a query gives as a hint of where its scope lies ([[RetrievalQuery.under]]): a source
   * lies under them when its id begins with one of them. Non-empty and bounded: at most [[IdPrefixes.Max]] beginnings,
@@ -267,16 +332,21 @@ final case class RetrievalScope(admission: SourceAdmission,filters: Vector[Attri
   * every source in the query's scope lies under one of the prefixes (the sources of the rooms a query's principals
   * name, where a service begins a source's id with its room). [[RetrievalReads.search]] states what a query with a
   * hint answers, also when the hint is not true. */
-final case class RetrievalQuery(admission: SourceAdmission,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes] = None,among: Option[SourceIds] = None) {
+final case class RetrievalQuery(principals: Principals,text: String,mode: RetrievalMode,filters: Vector[AttributeFilter],includeArchived: Boolean,offset: Int,limit: Int,now: EpochSeconds,under: Option[IdPrefixes] = None,among: Option[SourceIds] = None,reader: Option[SourceAdmission.Reader] = None) {
+  def withReader(account: String): RetrievalQuery = copy(principals=Principals.noFallback,reader=Some(SourceAdmission.Reader(account)))
+  def admission: SourceAdmission = reader.getOrElse[SourceAdmission](principals)
   def scope: RetrievalScope = RetrievalScope(admission,filters,includeArchived,now,among)
-  private[retrieval] def legacyScope: (Principals,Vector[AttributeFilter.Equal]) = admission match {
-    case p: Principals if among.isEmpty =>
-      val equal=filters.map {
-        case filter: AttributeFilter.Equal => filter
-        case _ => throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-      }
-      (p,equal)
-    case _ => throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  private[retrieval] def principalsForLegacyScope: Principals = {
+    if(reader.nonEmpty || among.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+    principals
+  }
+  private[retrieval] def legacyScope: (Principals,Vector[AttributeFilter.Equal]) = {
+    val principalScope=principalsForLegacyScope
+    val equal=filters.map {
+      case filter: AttributeFilter.Equal => filter
+      case _ => throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+    }
+    (principalScope,equal)
   }
 }
 
@@ -292,6 +362,14 @@ enum ValuesBudget {
 }
 final case class ValuesQuery(scope: RetrievalScope,corpus: ValueCorpus,key: AttributeKey,order: ValueOrder,after: Option[ValueCursor],contains: Option[String],limit: Int,budget: ValuesBudget)
 object ValuesQuery { val MaxLimit = 300 }
+final case class FacetField(kind: Int,key: AttributeKey,limit: Int)
+final case class FacetsQuery(scope: RetrievalScope,corpus: ValueCorpus,fields: Vector[FacetField],budget: ValuesBudget)
+final case class FacetValueCount(kind: Int,ordinal: Int,value: AttributeValue,count: Long)
+object FacetValueCount {
+  private val additionalSyntaxBytes="\"kind\": , \"ordinal\": , ".length
+  def bytes(kind: Int,ordinal: Int,value: AttributeValue,count: Long): Long =
+    ValueCount.bytes(value,count)+additionalSyntaxBytes+kind.toString.length+ordinal.toString.length
+}
 final case class ValueCount(value: AttributeValue,count: Long)
 object ValueCount {
   /** Byte measure of one delivered row, without building that row's JSON. */

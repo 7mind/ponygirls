@@ -110,6 +110,8 @@ trait RetrievalReads {
   /** A bounded page of raw attribute values and distinct-source counts; selection, admission charge and
     * delivery share the unit's snapshot. See `shared/retrieval-core/T2.md` for the order, budgets and scope. */
   def values(query: ValuesQuery): List[ValueCount]
+  /** One bounded selection across all facet fields; admit the combined row charge before delivering any field. */
+  def facets(query: FacetsQuery): List[FacetValueCount]
 }
 /** The retrieval index of one namespace inside one unit of work of its caller, whatever stores it. An index has at most
   * one profile (embedding space and corpus policy); without one it serves lexical queries only.
@@ -130,7 +132,7 @@ trait RetrievalReads {
   * stores' common vocabulary (`ponygirls.storage.StorageFailureClass`); they are no [[RetrievalError]].
   *
   * '''Units that only read.''' [[RetrievalReads]] holds the calls that write nothing: `accepted`, `requireCurrent`,
-  * `search`, both `visible`, `outstanding` and `values`. A unit of work that makes no other call only reads; an index offers such units an
+  * `search`, both `visible`, `outstanding`, `values` and `facets`. A unit of work that makes no other call only reads; an index offers such units an
   * entry of their own (`RetrievalStore.read`, [[MemoryRetrieval.read]]), whose view is [[RetrievalReads]] alone.
   *
   * '''Lexical identity.''' The first data of a namespace binds [[lexical.LexicalRule.id]] independently of its

@@ -186,9 +186,11 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   def put(c: Connection,source: SourceProjection): Unit = {
     transaction(c)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
-    RetrievalChecks(source.attributes.distinct.size == source.attributes.size, "invalid", "duplicate projection attribute pair")
-    if (source.admissionOwner.nonEmpty || source.attributes.distinctBy(_.key).size != source.attributes.size)
+    if (source.attributes.map(_.key).distinct.size != source.attributes.size) {
+      RetrievalChecks(source.attributes.distinct.size == source.attributes.size, "invalid", "duplicate projection attribute pair")
       throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+    }
+    if (source.admissionOwner.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     source.expiresAt.foreach(EpochSeconds.check)
     val id=sourceKey(source.id); val version=key(source.version); val digest=inputDigest(source.chunks); val target=profile.fold("")(_.id)
     bindRule(c)
@@ -430,7 +432,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan = {
     transaction(c)
-    Principals.check(query.legacyScope._1)
+    Principals.check(query.principalsForLegacyScope)
     RetrievalChecks(query.text.length<=RetrievalUnit.MaxQueryLength && query.offset>=0 && query.limit>=1 && query.filters.size<=RetrievalUnit.MaxFilters,"invalid","invalid retrieval query")
     val semantic=query.mode!=RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
@@ -661,6 +663,7 @@ private class ReadView(index: PostgresRetrieval,c: Connection) extends Retrieval
   def visible(query: RetrievalQuery,id: String): Boolean = index.visible(c,query,id)
   def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = index.visible(c,query,hit)
   def values(query: ValuesQuery): List[ValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def facets(query: FacetsQuery): List[FacetValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
   def outstanding(sources: Seq[SourceProjection]): Outstanding = index.outstanding(c,sources)
 }
 /** The whole index on `c`: the reads and the calls that write. */

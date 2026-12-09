@@ -39,7 +39,8 @@ trait IndexingAllowance {
   *    writer, and no outcome is unknown.
   *  - Preferences. An account-controlled index asks `indexing` at each use, also within one call: a preference that
   *    changes while a call runs can decide one part of its answer and not another (the hits and the `pending` of one
-  *    `search`), which the port does not allow. PostgreSQL reads the preferences in the statement that answers.
+  *    `search`), which the port does not allow. `values` and `facets` instead fence observed preferences before delivery.
+  *    PostgreSQL reads preferences in the statement that answers.
   *  - Refusals. An owner id that is not encodable is `invalid` here and a failure of the account library in
   *    PostgreSQL. NUL in a query text is `invalid` here and, as in the job id, run or profile of a claim or the
   *    generation of a hit, a failure of the database in PostgreSQL. PostgreSQL knows the chunks of a version by a
@@ -113,16 +114,13 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
   private def preferenceEpoch(owners: Set[String]): Option[Long] = Option.when(allowed(owners))(epochOf(owners))
   private def executable(claim: WorkClaim): RetrievalProfile = profile.filter(_.id==claim.profile).getOrElse(throw RetrievalError("unavailable","retrieval profile not executable"))
   private def lease(seconds: Int): Unit = RetrievalChecks(seconds>0 && seconds<=RetrievalUnit.MaxLeaseSeconds,"invalid","invalid retrieval lease")
-  private def filterHolds(filter: AttributeFilter,attributes: Vector[ProjectionAttribute]): Boolean = {
+  private def leafHolds(filter: AttributeFilter.Leaf,attributes: Vector[ProjectionAttribute]): Boolean = {
     import AttributeFilter.*
     filter match {
       case Equal(key,value) => attributes.contains(ProjectionAttribute(key,value))
       case Range(key,from,to) =>
         val order=AttributeValue.byteOrder
         attributes.exists(a => a.key==key && from.forall(order.lteq(_,a.value)) && to.forall(order.lteq(a.value,_)))
-      case And(left,right) => filterHolds(left,attributes) && filterHolds(right,attributes)
-      case Or(left,right) => filterHolds(left,attributes) || filterHolds(right,attributes)
-      case Not(inner) => !filterHolds(inner,attributes)
     }
   }
 
@@ -142,10 +140,20 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
             enabled(owner) && (reader==owner || memberships.get(owner).exists(_.exists(groups))))
       }
       EpochSeconds.check(scope.now)
-      val filters=AttributeFilter.normalized(scope.filters)
+      val filters: Source => Boolean = if(scope.filters.forall(_.isInstanceOf[AttributeFilter.Equal])) {
+        RetrievalChecks(scope.filters.size<=RetrievalUnit.MaxFilters,"invalid","too many retrieval filter leaves")
+        val attributes=scope.filters.collect { case AttributeFilter.Equal(key,value) =>
+          encodable(value.value)
+          ProjectionAttribute(key,value)
+        }
+        source => attributes.forall(source.attributes.contains)
+      } else {
+        val compiled=AttributeFilter.compile(scope.filters)
+        source => compiled.holds(leafHolds(_,source.attributes))
+      }
       (id,source) => source.headGeneration.nonEmpty && source.eligible && (scope.includeArchived || !source.archived) &&
         source.expiresAt.forall(_.value>scope.now.value) && scope.among.forall(_.values(id)) && admitted(source) &&
-        filters.forall(filterHolds(_,source.attributes))
+        filters(source)
     }
     def setAdmissionEnabled(account: String,enabled: Boolean): Unit = {
       SourceAdmission.checkKey(account)
@@ -394,24 +402,70 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
         RetrievalPage(ranked.drop(query.offset).take(query.limit).map(r => hits(r.candidate).copy(score=r.score)),ranked.size.toLong,CountScope.CandidateWindow,Some(rankingLimit(query.mode)),pending.toLong)
       }
     }
-    def values(query: ValuesQuery): List[ValueCount] = {
-      val started=System.nanoTime()
-      val budget=query.budget match {
+    /** Every cached allowance stays current from before it is read through the first verification, giving all
+      * allowances a common instant after the last observation and before verification starts. */
+    private final class ConsentFence {
+      private val observed=scala.collection.mutable.Map.empty[String,(Long,Boolean)]
+      def allows(owners: Set[String]): Boolean = indexing.forall { policy =>
+        owners.nonEmpty && owners.forall { owner =>
+          observed.getOrElseUpdate(owner,(policy.epoch(owner),policy.allows(owner)))._2
+        }
+      }
+      def verify(): Unit = indexing.foreach { policy =>
+        if(observed.iterator.exists { case (owner,(epoch,_)) => policy.epoch(owner)!=epoch })
+          throw RetrievalError.unavailable(UnavailableReason.IndexingPolicyChanged)
+      }
+    }
+    private final class ValueSelection(budget: ValuesBudget) {
+      private val started=System.nanoTime()
+      private val limit=budget match {
         case ValuesBudget.Unrestricted => None
         case ValuesBudget.Admitted(within,charge) =>
           RetrievalChecks(within.toNanos>0L,"invalid","invalid retrieval values deadline")
           Some((within.toNanos,charge))
       }
-      def checkTime(): Unit = budget.foreach { (within,_) =>
+      private val consent=new ConsentFence
+      def checkTime(): Unit = limit.foreach { (within,_) =>
         if(System.nanoTime()-started>=within) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
       }
-      RetrievalChecks(query.limit>=1 && query.limit<=ValuesQuery.MaxLimit,"invalid","invalid retrieval values limit")
-      val inScope=scopedBy(query.scope)
-      val valueOrder=AttributeValue.byteOrder
-      def compare(a: (AttributeValue,Long),b: (AttributeValue,Long)): Int = {
-        val counts=if(query.order==ValueOrder.ByCount) java.lang.Long.compare(b._2,a._2) else 0
-        if(counts!=0) counts else valueOrder.compare(a._1,b._1)
+      def counts(scope: RetrievalScope,corpus: ValueCorpus,keys: Set[AttributeKey]): Map[AttributeKey,Vector[(AttributeValue,Long)]] = {
+        val inScope=scopedBy(scope)
+        val grouped=keys.iterator.map(_ -> scala.collection.mutable.Map.empty[AttributeValue,Long]).toMap
+        rows.sources.foreach { (id,source) =>
+          checkTime()
+          if(inScope(id,source) && (corpus==ValueCorpus.Heads ||
+            source.published.flatMap(rows.generations.get).exists(g => consent.allows(g.owners)))) {
+            source.attributes.foreach { attribute =>
+              checkTime()
+              grouped.get(attribute.key).foreach { counts =>
+                val value=attribute.value
+                counts.update(value,Math.addExact(counts.getOrElse(value,0L),1L))
+              }
+            }
+          }
+        }
+        grouped.map((key,counts) => key -> counts.iterator.toVector)
       }
+      def deliver[A](bytes: => Long)(fetch: => A): A = {
+        val measured=limit.map(_ => bytes)
+        consent.verify()
+        checkTime()
+        limit.zip(measured).foreach { case ((_,charge),cost) => charge(cost) }
+        checkTime()
+        val result=fetch
+        checkTime()
+        result
+      }
+    }
+    private type Bucket = (AttributeValue,Long)
+    private def bucketOrder(order: ValueOrder): Ordering[Bucket] = (a,b) => {
+      val counts=if(order==ValueOrder.ByCount) java.lang.Long.compare(b._2,a._2) else 0
+      if(counts!=0) counts else AttributeValue.byteOrder.compare(a._1,b._1)
+    }
+    def values(query: ValuesQuery): List[ValueCount] = {
+      val selection=new ValueSelection(query.budget)
+      RetrievalChecks(query.limit>=1 && query.limit<=ValuesQuery.MaxLimit,"invalid","invalid retrieval values limit")
+      val order=bucketOrder(query.order)
       val after=query.after.map { cursor =>
         val pair=cursor match {
           case ValueCursor.ByValue(value) if query.order==ValueOrder.ByValue => (value,0L)
@@ -422,36 +476,32 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
         pair
       }
       val needle=query.contains.map { raw => encodable(raw); LexicalRule.fold(raw) }
-      val active=query.corpus match {
-        case ValueCorpus.Heads => None
-        case ValueCorpus.Publications => Some(profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured)).id)
-      }
-      val counts=scala.collection.mutable.Map.empty[AttributeValue,Long]
-      rows.sources.foreach { (id,source) =>
-        checkTime()
-        if(inScope(id,source) && active.forall(p => source.published.flatMap(rows.generations.get).exists(g => g.profile==p && allowed(g.owners)))) {
-          source.attributes.iterator.filter(_.key==query.key).foreach { attribute =>
-            checkTime()
-            val value=attribute.value
-            counts.update(value,Math.addExact(counts.getOrElse(value,0L),1L))
-          }
-        }
-      }
+      val counts=selection.counts(query.scope,query.corpus,Set(query.key))(query.key)
       val selected=counts.iterator.filter { row =>
-        checkTime()
-        after.forall(compare(row,_)>0) && needle.forall(text => LexicalRule.fold(row._1.value).contains(text))
-      }.toVector.sortWith((a,b) => compare(a,b)<0).take(query.limit)
-      checkTime()
-      budget.foreach { (_,charge) =>
-        val bytes=selected.foldLeft(0L) { case (sum,(value,count)) =>
-          checkTime()
-          Math.addExact(sum,ValueCount.bytes(value,count))
-        }
-        checkTime()
-        charge(bytes)
-        checkTime()
+        selection.checkTime()
+        after.forall(order.gt(row,_)) && needle.forall(text => LexicalRule.fold(row._1.value).contains(text))
+      }.toVector.sorted(using order).take(query.limit)
+      selection.deliver(selected.iterator.map(ValueCount.bytes).foldLeft(0L)(Math.addExact)) {
+        selected.iterator.map((value,count) => ValueCount(value,count)).toList
       }
-      selected.iterator.map((value,count) => ValueCount(value,count)).toList
+    }
+    def facets(query: FacetsQuery): List[FacetValueCount] = {
+      val selection=new ValueSelection(query.budget)
+      val fields=query.fields
+      RetrievalChecks(fields.nonEmpty && fields.forall(f => f.kind>=0 && f.limit>0) &&
+        fields.distinctBy(_.kind).size==fields.size && fields.iterator.map(_.limit.toLong).sum<=ValuesQuery.MaxLimit,
+        "invalid","invalid retrieval facet fields")
+      val counts=selection.counts(query.scope,query.corpus,fields.iterator.map(_.key).toSet)
+      val order=bucketOrder(ValueOrder.ByCount)
+      val selected=fields.sortBy(_.kind).flatMap { field =>
+        selection.checkTime()
+        counts(field.key).sorted(using order).take(field.limit).zipWithIndex.map { case ((value,count),index) =>
+          (field.kind,index+1,value,count)
+        }
+      }
+      selection.deliver(selected.iterator.map(FacetValueCount.bytes).foldLeft(0L)(Math.addExact)) {
+        selected.iterator.map((kind,ordinal,value,count) => FacetValueCount(kind,ordinal,value,count)).toList
+      }
     }
     def visible(query: RetrievalQuery,id: String): Boolean = visibleSource(query,id,None)
     def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = visibleSource(query,hit.id,Some(hit))
