@@ -3,8 +3,9 @@ package ponygirls.retrieval.clickhouse
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
-import java.util.{Base64, Locale}
-import ponygirls.clickhouse.{Columns, Row, StageNames, StagedColumn, StagedTable}
+import java.util.Base64
+import ponygirls.clickhouse.{Columns, Row, StageNames, StagedColumn, StagedTable, StagedValue}
+import ponygirls.retrieval.lexical.*
 import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, RetrievalChecks}
 
 /** The name space of the index in the service's one `control` table and in its database.
@@ -23,6 +24,7 @@ import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, Retrieval
   * stage, or copies it from a row it read in the same unit (a publication from the `accepted` rows and the source).
   */
 private[clickhouse] object Names {
+  val Rule = "retrieval.lex-rule"
   val Source = "retrieval.source"
   val Job = "retrieval.job"
   val Accepted = "retrieval.accepted"
@@ -32,15 +34,12 @@ private[clickhouse] object Names {
   /** The layout of a namespace's rows: its number ([[ClickHouseRetrieval.Layout]]), under the namespace's key. */
   val Layout = "retrieval.layout"
 
-  /** A head's chunks as queries by words read them: the text index is over `words`. Named by a source that is not
-    * parked (`s1`), by a source's `indexed` (the chunks an index without account control reads by words) and by a
-    * publication (`s1`). A parked source's `s1` names a stage of [[Parked]]: declared here as well, which costs
-    * nothing, since a stage id is of one table. */
-  val Chunks: StagedTable = StagedTable("retrieval_chunks", List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"), StagedColumn.Text("provenance"),
-    StagedColumn.SearchableText("words")), List(StageNames.s1(Source), StageNames.bodyField(Source, "indexed"), StageNames.s1(Publication)))
-  /** The chunks of a head that is parked: kept, and in no index. Named by a parked source (`s1`). */
-  val Parked: StagedTable = StagedTable("retrieval_parked", List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"), StagedColumn.Text("provenance"),
-    StagedColumn.Text("words")), List(StageNames.s1(Source)))
+  private def chunkColumns(indexed: Boolean): List[StagedColumn] = List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"),
+    StagedColumn.Text("provenance"), StagedColumn.Texts("segments", false), StagedColumn.Text("rule"), StagedColumn.Texts("terms", false),
+    StagedColumn.Wholes("posting_data"), StagedColumn.Texts("term_keys", indexed), StagedColumn.Wholes("read_sizes"))
+  val Chunks: StagedTable = StagedTable("retrieval_chunks_v3", chunkColumns(true),
+    List(StageNames.s1(Source), StageNames.bodyField(Source, "indexed"), StageNames.s1(Publication)))
+  val Parked: StagedTable = StagedTable("retrieval_parked_v3", chunkColumns(false), List(StageNames.s1(Source)))
   /** The accepted vectors of one dimension. No vector index: under a scope the server would not use it (design 2.6).
     * Named by the `accepted` row of the `accept` that staged them (the `stage` of its body) and by the publication
     * built from those rows (`a1`). */
@@ -53,34 +52,6 @@ private[clickhouse] object Names {
   def digest(text: String): String = Base64.getUrlEncoder.withoutPadding.encodeToString(MessageDigest.getInstance("SHA-256").digest(text.getBytes(UTF_8)))
   /** What travels in an array parameter of a statement: nothing that the text form of an array would have to escape. */
   val Plain = "[A-Za-z0-9_-]+"
-}
-
-/** The words of a text, under the rule `words-v1`, the lexical rule of this store (the port leaves how words are told
-  * apart and compared to the store, owner decision Q254).
-  *
-  * A word is a longest run of letters and digits (Unicode categories L and N) of the text after it was folded by
-  * `toLowerCase(Locale.ROOT)`; everything else separates words and is no part of one, NUL and a lone surrogate
-  * included. Nothing is stemmed, no word is left out as a stop word, and a query has no syntax: quotes, `or` and `-`
-  * are separators or words like any other. A chunk matches a text when each word of the text is one of its words; its
-  * score is the number of its words that are words of the text. A text without a word matches no chunk.
-  *
-  * The server takes no part in the rule: a chunk's words are stored beside its text, joined by single spaces, and the
-  * server's text index over them splits at those spaces only (its tokenizer splits at ASCII characters that are no
-  * letter or digit, and a word here holds none; its preprocessor lowers ASCII letters, of which a folded word holds
-  * no capital).
-  *
-  * A text has as many words as its length allows (`RetrievalUnit.MaxQueryLength`: several hundred). The server's
-  * function that asks the text index, `hasAllTokens`, is documented to take at most 64 words in one call, so the
-  * statements ask it for a longer text in several calls of at most 64 words each, joined by AND
-  * (`RetrievalStatements.WordsPerCall`): every word still has to be held. The score and the scan of parked chunks do
-  * not go through that function and have no such bound.
-  */
-private[clickhouse] object Words {
-  val Rule = "words-v1"
-  private val Separator = "[^\\p{L}\\p{N}]+"
-  def of(text: String): Vector[String] = text.toLowerCase(Locale.ROOT).split(Separator).toVector.filter(_.nonEmpty)
-  /** The words of a chunk as its row keeps them. */
-  def column(text: String): String = of(text).mkString(" ")
 }
 
 /** An expiry or a query's time as text that orders as the number does, byte by byte: a sign, 38 digits before the
@@ -298,13 +269,34 @@ private[clickhouse] object ChunkRows {
   private def provenance(value: ChunkProvenance): String = Json.arr(Json.fromString(value.field), value.pointer.fold(Json.Null)(Json.fromString),
     value.start.fold(Json.Null)(Json.fromInt), value.end.fold(Json.Null)(Json.fromInt)).noSpaces
   /** The values of a chunk's row, in the order of the tables' columns. */
-  def values(chunk: InputChunk): List[String] = List(chunk.id, chunk.text, provenance(chunk.provenance), Words.column(chunk.text))
-  def chunk(id: String, text: String, provenance: String): InputChunk = {
+  def values(chunk: InputChunk): List[StagedValue] = {
+    val doc = LexicalRule.analyze(chunk.segments)
+    def positions(ps: Vector[Position]): Iterator[Long] = Iterator.single(ps.size.toLong) ++ ps.iterator.map(p => (p.segment.toLong << 32) | p.ordinal.toLong)
+    val data = doc.postings.flatMap(p => Iterator.single(p.frequency) ++ positions(p.plain) ++ positions(p.parts))
+    val raw = List(StagedValue.Text(chunk.id), StagedValue.Text(chunk.text), StagedValue.Text(provenance(chunk.provenance)), StagedValue.Texts(chunk.segments))
+    val analysis = List(StagedValue.Text(doc.rule.specSha256), StagedValue.Texts(doc.postings.map(_.term.text)), StagedValue.Wholes(data))
+    val keys: StagedValue.Texts = StagedValue.Texts(doc.postings.map(p => key(p.term)))
+    raw ++ analysis ++ List(keys, ChunkWire.widths(raw, analysis, keys))
+  }
+  def key(term: Term): String = Base64.getUrlEncoder.withoutPadding.encodeToString(term.prefilterKey)
+  def document(rule: String, terms: Vector[String], data: Vector[Long]): LexDoc = {
+    require(rule == LexicalRule.id.specSha256, "incompatible lexical payload: rebuild the retrieval namespace")
+    val input = data.iterator
+    def positions(): Vector[Position] = {
+      val count = Math.toIntExact(input.next())
+      require(count >= 0 && count <= input.knownSize, "invalid stored position count")
+      Vector.fill(count) { val packed = input.next(); Position((packed >>> 32).toInt, packed.toInt) }
+    }
+    val doc = LexDoc(LexicalRule.id, terms.map(t => Posting(Term(t), input.next(), positions(), positions())))
+    require(!input.hasNext, "unexpected trailing posting data")
+    doc
+  }
+  def chunk(id: String, text: String, provenance: String, segments: Vector[String]): InputChunk = {
     val fields = io.circe.parser.parse(provenance).toOption.flatMap(_.asArray).filter(_.size == 4).getOrElse(throw Bodies.unreadable(Names.Chunks.name))
     InputChunk(id, text, ChunkProvenance(fields(0).asString.getOrElse(throw Bodies.unreadable(Names.Chunks.name)), fields(1).asString,
-      fields(2).asNumber.flatMap(_.toInt), fields(3).asNumber.flatMap(_.toInt)))
+      fields(2).asNumber.flatMap(_.toInt), fields(3).asNumber.flatMap(_.toInt)), segments)
   }
   /** The name of the chunks of one version: what a claim's chunks are held against. */
   def digest(chunks: List[InputChunk]): String = RetrievalChecks.hash(Json.arr(chunks.map(chunk =>
-    Json.arr(Json.fromString(chunk.id), Json.fromString(chunk.text), Json.fromString(provenance(chunk.provenance))))*).noSpaces)
+    Json.arr(Json.fromString(chunk.id), Json.fromString(chunk.text), Json.fromString(provenance(chunk.provenance)), Json.fromString(chunk.segmentsDigest)))*).noSpaces)
 }

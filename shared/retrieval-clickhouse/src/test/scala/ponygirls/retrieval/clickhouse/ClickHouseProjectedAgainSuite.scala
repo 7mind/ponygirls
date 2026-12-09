@@ -38,6 +38,7 @@ final class ClickHouseProjectedAgainSuite extends ServerSuite {
   }
   /** The statements `work` sends, in their order. */
   private def sent[A](wire: RecordingWire)(work: IO[A]): IO[List[String]] = IO(wire.requests.size).flatMap(before => work *> IO(wire.requests.drop(before).map(named)))
+  private val RuleRead = s"key of ${Names.Rule}"
   private val Floor = "floor"
   private def range(kind: String, limit: Int): String = s"range of $kind, $limit"
 
@@ -55,13 +56,13 @@ final class ClickHouseProjectedAgainSuite extends ServerSuite {
         absent <- sent(wire)(index.read(_.outstanding((121 to 130).toList.map(text))))
         answers <- index.read(view => (view.outstanding(all), view.outstanding(ordered.take(10) ++ ordered.takeRight(10) ++ List(text(121)))))
       } yield {
-        assertEquals(whole, List("opening read", range(Names.Source, 120), range(Names.Publication, 120)))
-        assertEquals(first, List("opening read", range(Names.Source, 60), range(Names.Publication, 60)))
+        assertEquals(whole, List("opening read", RuleRead, range(Names.Source, 120), range(Names.Publication, 120)))
+        assertEquals(first, List("opening read", RuleRead, range(Names.Source, 60), range(Names.Publication, 60)))
         // The first ten and the hundred rows after them; then the last ten. No publication lies among the rows.
-        assertEquals(ends, List("opening read", range(Names.Source, 20), range(Names.Source, 10), range(Names.Publication, 20)))
+        assertEquals(ends, List("opening read", RuleRead, range(Names.Source, 20), range(Names.Source, 10), range(Names.Publication, 20)))
         // Sources the index does not hold have no publication to ask for.
-        assertEquals(absent.take(2), List("opening read", range(Names.Source, 10)))
-        assert(absent.drop(2).forall(_.startsWith(s"range of ${Names.Source}")), absent.toString)
+        assertEquals(absent.take(3), List("opening read", RuleRead, range(Names.Source, 10)))
+        assert(absent.drop(3).forall(_.startsWith(s"range of ${Names.Source}")), absent.toString)
         assertEquals(answers, (Outstanding(Set.empty, Set.empty), Outstanding(Set(text(121).id), Set.empty)))
       }
     })
@@ -84,10 +85,10 @@ final class ClickHouseProjectedAgainSuite extends ServerSuite {
         // Heads the index did not hold: no job to replace.
         // A unit that records a stage reads the stage floor of its head, the engine's row, the first time it records.
         val staged = List("staged INSERT", "key of engine.floor") ++ List.fill(39)("staged INSERT")
-        assertEquals(fresh, List("opening read", range(Names.Source, 40), preferences, Floor) ++ staged ++ List("block", "read-back"))
-        assertEquals(kept, List("opening read", range(Names.Source, 40)))
+        assertEquals(fresh, List("opening read", range(Names.Source, 40), RuleRead, s"key of ${Names.Layout}") ++ List(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due).map(range(_, 1)) ++ List(preferences, Floor) ++ staged ++ List("block", "read-back"))
+        assertEquals(kept, List("opening read", range(Names.Source, 40), RuleRead))
         // New heads over held ones: the jobs they replace by one range, and for each the rows of its earlier job's accepted vectors.
-        assertEquals(replaced, List("opening read", range(Names.Source, 40), preferences, Floor, range(Names.Job, 40)) ++
+        assertEquals(replaced, List("opening read", range(Names.Source, 40), RuleRead, preferences, Floor, range(Names.Job, 40)) ++
           List("staged INSERT", "key of engine.floor", range(Names.Accepted, RetrievalViews.RowsPerRead)) ++
           List.fill(39)(List("staged INSERT", range(Names.Accepted, RetrievalViews.RowsPerRead))).flatten ++ List("block", "read-back"))
         assertEquals(left, Outstanding(Set.empty, Set.empty))

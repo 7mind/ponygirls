@@ -2,7 +2,8 @@ package ponygirls.retrieval.clickhouse
 
 import java.nio.charset.StandardCharsets.UTF_8
 import ponygirls.clickhouse.{Columns, Parameter, Record, Row, SnapshotQuery, SnapshotTable, StagedTable}
-import ponygirls.retrieval.{CandidatePolicy, IdPrefixes}
+import ponygirls.retrieval.*
+import ponygirls.retrieval.lexical.{LexPlan, LexicalRule, Predicate}
 import scala.concurrent.duration.FiniteDuration
 
 /** The scope of a query as the statements take it: the terms of its principals and filters ([[SourceRow.principal]],
@@ -11,8 +12,10 @@ private[clickhouse] final case class Scope(principals: Vector[String], filters: 
 
 /** A found chunk as a statement returns it: the source (base64url form of its id), the chunk, its score, and the body
   * of the row a hit takes its names from (the source's for a query by words, the publication's otherwise). */
-private[clickhouse] final case class Found(source: String, ordinal: Int, score: Double, named: String, chunkId: String, text: String, provenance: String)
-private[clickhouse] final case class FoundPage(total: Long, pending: Long, hits: Vector[Found])
+private[clickhouse] final case class Found(source: String, ordinal: Int, named: String, chunk: InputChunk, distance: Double, nearest: Boolean, credit: Option[Long]) {
+  def candidate: Fusion.Candidate = Fusion.Candidate(source, ordinal, credit.getOrElse(0L), distance)
+}
+private[clickhouse] final case class FoundPage(total: Long, pending: Long, hits: List[(Found, Double)])
 
 /** What a claim's statement found in the queue: the least key of the rows it read (empty: it read none), the key of
   * the row of the first source by id whose job is due (empty: none is), and the fence of that source's owners'
@@ -117,118 +120,109 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   private def allowed(rows: PreferenceRows, owners: String): String =
     if (rows.defaultEnabled) s"(notEmpty($owners) AND NOT hasAny($owners, marked))" else s"(notEmpty($owners) AND hasAll(marked, $owners))"
   private def allowedOr(owners: String, otherwise: String): String = preferences.fold(otherwise)(allowed(_, owners))
-  /** The score of a chunk by words: how many of its words are words of the text. */
-  private val Hit = "arrayCount(word -> has({words:Array(String)}, word), splitByChar(' ', words))"
-  /** A chunk of the indexed table holds every one of `needles`, through the text index. The server's `hasAllTokens` is
-    * documented to take at most [[RetrievalStatements.WordsPerCall]] words in one call, so a text of more words is a
-    * conjunction of calls of at most that many each: the same condition, whatever the server's bound is. */
-  private def holdsAll(needles: Vector[String]): String =
-    needles.grouped(RetrievalStatements.WordsPerCall).toVector.indices.map(group => s"hasAllTokens(words, {words_$group:Array(String)})").mkString(" AND ")
-  /** The words of a text as the statements take them: all of them for the score and for a scan (`has`, `hasAll`: no
-    * bound), and in groups for [[holdsAll]]. */
-  private def wordParameters(needles: Vector[String]): List[(String, Parameter)] =
-    ("words" -> array(needles, plain = false)) :: needles.grouped(RetrievalStatements.WordsPerCall).zipWithIndex.map((group, index) => s"words_$index" -> array(group, plain = false)).toList
+  /** Web items have one spelling. Intersecting spelling terms keeps this only a necessary condition even for alternatives. */
+  private def filter(plan: LexPlan, positiveOnly: Boolean): (String, List[(String, Parameter)]) = plan.predicate match {
+    case Predicate.AnyOf(clauses) =>
+      val branches = clauses.filter(c => !positiveOnly || c.positive.nonEmpty).map(_.positive.flatMap { item =>
+        item.spellings.map(_.terms.toSet).reduce(_ intersect _).toVector.sorted
+      }.distinct.map(ChunkRows.key)).distinct
+      if (branches.isEmpty) ("0", Nil)
+      else if (branches.exists(_.isEmpty)) ("1", Nil)
+      else if (branches.size > RetrievalStatements.DirectBranches) {
+        // A maximum-length series of alternatives must still fit beside all the query's scope hints, even in a
+        // write unit (then the SQL text itself travels in a request field). Pass the long disjunction as one value.
+        val keys = branches.map(_.map(k => s"'$k'").mkString("[", ",", "]")).mkString("[", ",", "]")
+        ("arrayExists(ks -> hasAll(term_keys, ks), {clauses:Array(Array(String))})", List("clauses" -> Parameter.Text(keys)))
+      } else {
+        val parameters = branches.zipWithIndex.map((keys, n) => s"keys_$n" -> array(keys, plain = true)).toList
+        (parameters.map((name, _) => s"hasAll(term_keys, {$name:Array(String)})").mkString("(", " OR ", ")"), parameters)
+      }
+    case Predicate.ListChunks if !positiveOnly => ("1", Nil)
+    case _ => ("0", Nil)
+  }
 
   /** The one row of a statement whose answer is one row whatever it finds. */
   def answer[A](rows: Vector[A]): A = rows match {
     case Vector(row) => row
     case _ => throw new IllegalStateException("retrieval invariant: a statement of one row answered otherwise")
   }
-  private def aligned(sizes: Int*): Unit = if (sizes.distinct.size > 1) throw new IllegalStateException("retrieval invariant: columns of one answer differ in length")
+  private val Fields = "source, ordinal, chunk_id, body, provenance, segments, rule, terms, posting_data"
 
-  /** The page of a query, read from a row of the page's columns and the columns of its chunks. */
-  private def page(record: Record, total: Long, pending: Long): FoundPage = {
-    val found = record.texts("sources")
-    val (ordinals, scores, named) = (record.wholes("ordinals"), record.texts("scores"), record.texts("named"))
-    val (chunkSources, chunkOrdinals, chunkIds, texts, provenances) = (record.texts("chunk_sources"), record.wholes("chunk_ordinals"), record.texts("chunk_ids"), record.texts("texts"), record.texts("provenances"))
-    aligned(found.size, ordinals.size, scores.size, named.size)
-    aligned(chunkSources.size, chunkOrdinals.size, chunkIds.size, texts.size, provenances.size)
-    val chunks = chunkSources.indices.map(i => (chunkSources(i), chunkOrdinals(i)) -> i).toMap
-    FoundPage(total, pending, found.indices.toVector.map { i =>
-      val chunk = chunks.getOrElse((found(i), ordinals(i)), throw new IllegalStateException("retrieval invariant: a found chunk has no row"))
-      Found(found(i), ordinals(i).toInt, scores(i).toDouble, named(i), chunkIds(chunk), texts(chunk), provenances(chunk))
+  /** A page of a stage named by the head in this view. Only widths enter the ordinal probe. A single row
+    * above the frame travels in slices; no escape expansion of a user string enters the wire size. */
+  def chunkPage(table: StagedTable, source: String, stage: String, from: Long, offset: Int): SnapshotQuery = {
+    val frame = RetrievalStatements.ChunkFrameBytes
+    val staged = s"namespace = {namespace:String} AND source = {source:String} AND stage = {stage:String}"
+    val columns = table.columns.map(_.name).mkString(", ")
+    val text = s"""SELECT * FROM (WITH
+      |  (SELECT arraySort(groupArray((ordinal, width))) FROM (SELECT ordinal, read_sizes[3] AS width FROM ${table.name}
+      |   WHERE $staged AND ordinal >= {from:UInt32} ORDER BY ordinal LIMIT ${RetrievalViews.ChunksPerStatement})) AS sized,
+      |  arrayFilter((entry, total) -> total <= $frame OR entry.1 = {from:UInt32}, sized, arrayCumSum(sized.2)) AS page
+      |SELECT ordinal, read_sizes[3] AS width,
+      |  base64URLEncode(substring(formatRow('RowBinary', tuple($columns)), {offset:UInt64} + 1, $frame)) AS fragment FROM ${table.name}
+      |WHERE $staged AND ordinal IN (SELECT arrayJoin(page.1)) AND
+      |  (SELECT count() FROM binding WHERE key = {namespace:String} AND body = {rule:String} AND n1 = ${ClickHouseRetrieval.Layout}) = 1 ORDER BY ordinal)""".stripMargin
+    SnapshotQuery(text, List(SnapshotTable("binding", Names.Rule, namespace)), List("namespace" -> Parameter.Text(namespace), "rule" -> Parameter.Text(LexicalRule.id.specSha256),
+      "source" -> Parameter.Text(source), "stage" -> Parameter.Text(stage), "from" -> Parameter.Whole(from), "offset" -> Parameter.Whole(offset.toLong)))
+  }
+
+  /** A bounded answer, not a bounded (and hence possibly incorrect) ranking. The extra row detects overflow;
+    * the server omits the entire payload if it would not fit. There is still one answer for an empty scope. */
+  private def candidates(steps: List[String], from: String, pending: String, tables: List[SnapshotTable], params: List[(String, Parameter)],
+    plan: Option[LexPlan], mode: RetrievalMode, offset: Int, limit: Int): (SnapshotQuery, Record => FoundPage) = {
+    // Two passes at the same snapshot. The first projects only persisted byte counts and the dynamic names;
+    // the second cannot contribute even one tuple to serialization unless the entire set fits. The two String
+    // length prefixes need at most five bytes each, the ordinal, distance and nearby flag thirteen together.
+    val binary = "(packed_width + length(source) + name_width + 2 * 5 + 13)"
+    val charge = s"(intDiv(4 * $binary + 2, 3) + 3)" // unpadded base64, quotes and separator
+    val guard = s"(SELECT (count(), sum($charge)) FROM (SELECT source, name_width, packed_width FROM ($from) LIMIT ${RetrievalStatements.SearchRows + 1})) AS measured"
+    val text = s"""SELECT * FROM (WITH ${(steps :+ guard).mkString(",\n")}
+      |SELECT $pending AS pending, measured.1 AS n, measured.2 AS bytes,
+      |  (SELECT arrayMap(t -> base64URLEncode(formatRow('RowBinary', t)), groupArray(tuple($Fields, named, d, nearby))) FROM ($from)
+      |   WHERE measured.1 <= ${RetrievalStatements.SearchRows} AND measured.2 <= ${RetrievalStatements.SearchBytes}) AS candidates)
+      |SETTINGS join_use_nulls = 0""".stripMargin
+    (SnapshotQuery(text, tables ++ preferenceTable.toList, params), record => {
+      RetrievalChecks(record.whole("n") <= RetrievalStatements.SearchRows && record.whole("bytes") <= RetrievalStatements.SearchBytes,
+        "unavailable", "scoped retrieval candidates exceed the single-search read bound")
+      val rows = record.texts("candidates").map { payload =>
+        val in = new ChunkWire.Reader(ChunkWire.bytes(payload))
+        val (source, ordinal, id, body, prov, segments) = (in.text(), in.ordinal(), in.text(), in.text(), in.text(), in.texts())
+        val (rule, terms, data, named, distance, near) = (in.text(), in.texts(), in.wholes(), in.text(), in.distance(), in.nearest())
+        in.end()
+        val credit = plan.flatMap(LexicalRule.evaluate(_, ChunkRows.document(rule, terms, data)))
+        Found(source, ordinal, named, ChunkRows.chunk(id, body, prov, segments), distance, near, credit)
+      }
+      val union = if (mode == RetrievalMode.Lexical) rows.filter(_.credit.nonEmpty) else {
+        val words = rows.filter(_.credit.exists(_ > 0L)).sortBy(r => (-r.credit.get, r.source, r.ordinal)).take(window)
+        (rows.filter(_.nearest) ++ words).distinctBy(r => (r.source, r.ordinal))
+      }
+      val byKey = union.iterator.map(r => (r.source, r.ordinal) -> r).toMap
+      val ranked = Fusion.rank(union.toList.map(_.candidate), mode)
+      FoundPage(ranked.size.toLong, record.whole("pending"), ranked.drop(offset).take(limit).map(r => byKey(r.candidate.key) -> r.score))
     })
   }
-  private val PageColumns = "found.1 AS chunk_sources, arrayMap(ordinal -> toUInt64(ordinal), found.2) AS chunk_ordinals, found.3 AS chunk_ids, found.4 AS texts, found.5 AS provenances"
 
-  /** A query by words: the heads in scope with a chunk that holds every word of `words` (every chunk for None), each by
-    * its best chunk (the most words of the text; among equals the first of the source), ordered by score, then source.
-    * `total` counts every such source. In an account-controlled index only heads whose owners each allow, a parked one
-    * by the chunks it was written with, which no index holds: they are matched by a scan. `under`: the beginnings of
-    * keys the sources' rows are read under ([[beginnings]]); none for the namespace. */
-  def lexical(scope: Scope, words: Option[Vector[String]], offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
+  def lexical(scope: Scope, plan: LexPlan, offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
     val (sourceTables, fromSources) = declared("sources", Names.Source, under)
-    // An index without account control does not know parked heads: it reads what was indexed before one.
     val stage = if (controlled) "s1" else s"if($IsParked, JSONExtractString(body, 'indexed'), s1)"
     val origin = if (controlled) s"toUInt8($IsParked)" else "toUInt8(0)"
-    val hit = words.fold("toUInt64(0)")(_ => Hit)
-    def stages(parked: Int): String = s"(SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.2, scoped.4)) AS z) WHERE z.3 = $parked)"
-    def matching(table: StagedTable, parked: Int, holds: String): String =
-      s"SELECT source, ordinal, $hit AS hit, toUInt8($parked) AS origin FROM ${table.name} WHERE namespace = {namespace:String} AND (source, stage) IN ${stages(parked)}" + words.fold("")(_ => s" AND $holds")
-    def chunks(table: StagedTable, parked: Int): String =
-      s"SELECT source, ordinal, chunk_id, body, provenance FROM ${table.name} WHERE namespace = {namespace:String} " +
-        s"AND (source, ordinal) IN (SELECT z.1, z.3 FROM (SELECT arrayJoin(page) AS z) WHERE z.4 = $parked) AND (source, stage) IN ${stages(parked)}"
-    val indexed = (matching(Names.Chunks, 0, words.fold("")(holdsAll)), chunks(Names.Chunks, 0))
-    val parked = (matching(Names.Parked, 1, "hasAll(splitByChar(' ', words), {words:Array(String)})"), chunks(Names.Parked, 1))
-    val read = if (controlled) List(indexed, parked) else List(indexed)
-    val steps = marked ++ List(
-      s"""(SELECT (groupArray(id), groupArray(stage), groupArray(head), groupArray(origin)) FROM (
-         |  SELECT $Id AS id, $stage AS stage, body AS head, $origin AS origin FROM $fromSources WHERE $InScope AND ${allowedOr("a2", "1")})) AS scoped""".stripMargin,
-      s"""(SELECT groupArray((source, best, first, parked)) FROM (
-         |  SELECT source, max(hit) AS best, argMax(ordinal, (hit, -toInt64(ordinal))) AS first, any(origin) AS parked FROM (${read.map(_._1).mkString(" UNION ALL ")}) GROUP BY source)) AS matched""".stripMargin,
-      "arraySlice(arraySort(m -> (-toInt64(m.2), m.1), matched), {offset:UInt64} + 1, {limit:UInt64}) AS page",
-      s"(SELECT (groupArray(source), groupArray(ordinal), groupArray(chunk_id), groupArray(body), groupArray(provenance)) FROM (${read.map(_._2).mkString(" UNION ALL ")})) AS found")
-    val text = s"""SELECT * FROM (WITH ${steps.mkString(",\n")}
-      |SELECT toUInt64(length(matched)) AS total, arrayMap(m -> m.1, page) AS sources, arrayMap(m -> toUInt64(m.3), page) AS ordinals, arrayMap(m -> toString(m.2), page) AS scores,
-      |  arrayMap(m -> transform(m.1, scoped.1, scoped.3, ''), page) AS named, $PageColumns)""".stripMargin
-    val parameters = common ++ scoped(scope) ++ words.toList.flatMap(wordParameters) ++
-      List("offset" -> Parameter.Whole(offset.toLong), "limit" -> Parameter.Whole(limit.toLong))
-    (SnapshotQuery(text, sourceTables ++ preferenceTable.toList, parameters), record => page(record, record.whole("total"), 0L))
+    val (holds, parameters) = filter(plan, positiveOnly = false)
+    def matching(table: StagedTable, parked: Int): String =
+      s"SELECT $Fields, read_sizes[2] AS packed_width, transform(source, scoped.1, arrayMap(x -> length(x), scoped.3), toUInt64(0)) AS name_width, transform(source, scoped.1, scoped.3, '') AS named, toFloat64(0) AS d, toUInt8(0) AS nearby FROM ${table.name} " +
+        s"WHERE namespace = {namespace:String} AND (source, stage) IN (SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.2, scoped.4)) AS z) WHERE z.3 = $parked) AND $holds"
+    val read = matching(Names.Chunks, 0) :: Option.when(controlled)(matching(Names.Parked, 1)).toList
+    val steps = marked :+ s"""(SELECT (groupArray(id), groupArray(stage), groupArray(head), groupArray(origin)) FROM (
+      |SELECT $Id AS id, $stage AS stage, body AS head, $origin AS origin FROM $fromSources WHERE $InScope AND ${allowedOr("a2", "1")})) AS scoped""".stripMargin
+    candidates(steps, read.mkString(" UNION ALL "), "toUInt64(0)", sourceTables, common ++ scoped(scope) ++ parameters, Some(plan), RetrievalMode.Lexical, offset, limit)
   }
 
-  /** A semantic or a hybrid query, over the publications under the index's profile of the sources in scope, in an
-    * account-controlled index those whose own owners each allow. `words`: the words of a hybrid query's text.
-    *
-    * The semantic leg is an exact scan: the cosine distance of every vector the publications in scope name, each source
-    * by its nearest chunk (among equals the first of the source), the nearest `window` sources. A semantic query scores
-    * a source one minus that distance. A hybrid query adds the `window` chunks that match the text best and fuses both
-    * ranks as `Fusion.rank` does: a candidate scores the reciprocal of its rank by distance plus, when it matches, the
-    * reciprocal of its rank by words (each rank over every candidate, `CandidatePolicy.reciprocalRankConstant` added;
-    * equal candidates in the order of their sources, then of their chunks), and a source is found by its best
-    * candidate. `total` counts the sources among the candidates. `pending` counts the sources in scope whose head (in
-    * an account-controlled index: whose owners each allow) has no such publication of its own version. `under`: the
-    * beginnings of keys the sources' rows and the publications are read under ([[beginnings]]); none for the
-    * namespace. */
-  def ranked(scope: Scope, vector: List[Float], hybrid: Boolean, words: Vector[String], offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
+  def ranked(scope: Scope, vector: List[Float], plan: Option[LexPlan], offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
     val (sourceTables, fromSources) = declared("sources", Names.Source, under)
     val (publicationTables, fromPublications) = declared("publications", Names.Publication, under)
     val table = vectors.getOrElse(throw new IllegalStateException("retrieval invariant: a ranked query without a profile")).name
-    val distance = "cosineDistance(arrayMap(x -> toFloat64(x), embedding), wanted)"
     val servedChunks = "(SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.3)) AS z))"
     val servedVectors = "(SELECT z.1, arrayJoin(z.2) FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.2)) AS z))"
-    val candidates = "(SELECT z.1, z.2 FROM (SELECT arrayJoin(candidates) AS z))"
-    val reciprocal = CandidatePolicy.reciprocalRankConstant
-    val fused =
-      if (!hybrid) List("arrayMap(m -> (m.1, m.3, 1 - m.2), nearest) AS ranked")
-      // No word to match: every candidate is a nearest chunk, and its rank by distance is its place among them.
-      else if (words.isEmpty) List("arraySort(m -> (m.2, m.1), nearest) AS ordered", s"arrayMap((m, rank) -> (m.1, m.3, 1 / ($reciprocal + rank)), ordered, arrayEnumerate(ordered)) AS ranked")
-      else List(
-        s"""(SELECT groupArray((source, ordinal)) FROM (
-           |  SELECT source, ordinal, $Hit AS hit FROM ${Names.Chunks.name} WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND ${holdsAll(words)}
-           |  ORDER BY hit DESC, source ASC, ordinal ASC LIMIT {window:UInt64})) AS matching""".stripMargin,
-        "arrayDistinct(arrayConcat(arrayMap(m -> (m.1, m.3), nearest), matching)) AS candidates",
-        s"""(SELECT groupArray((source, ordinal, lex)) FROM (
-           |  SELECT source, ordinal, if(hasAll(splitByChar(' ', words), {words:Array(String)}), $Hit, 0) AS lex FROM ${Names.Chunks.name}
-           |  WHERE namespace = {namespace:String} AND (source, ordinal) IN $candidates AND (source, stage) IN $servedChunks)) AS lexical""".stripMargin,
-        s"""(SELECT groupArray((source, ordinal, d)) FROM (
-           |  SELECT source, ordinal, $distance AS d FROM $table WHERE namespace = {namespace:String} AND (source, ordinal) IN $candidates AND (source, stage) IN $servedVectors)) AS distances""".stripMargin,
-        s"""(SELECT groupArray((entity, chunk, score)) FROM (
-           |  SELECT entity, chunk, if(lex > 0, 1 / ($reciprocal + lr), 0) + 1 / ($reciprocal + vr) AS score FROM (
-           |    SELECT entity, chunk, lex, row_number() OVER (ORDER BY lex DESC, entity ASC, chunk ASC) AS lr, row_number() OVER (ORDER BY d ASC, entity ASC, chunk ASC) AS vr FROM (
-           |      SELECT a.entity AS entity, a.chunk AS chunk, a.lex AS lex, b.d AS d
-           |      FROM (SELECT l.1 AS entity, l.2 AS chunk, l.3 AS lex FROM (SELECT arrayJoin(lexical) AS l)) AS a
-           |      INNER JOIN (SELECT v.1 AS entity, v.2 AS chunk, v.3 AS d FROM (SELECT arrayJoin(distances) AS v)) AS b ON a.entity = b.entity AND a.chunk = b.chunk))
-           |  ORDER BY entity ASC, score DESC, chunk ASC LIMIT 1 BY entity)) AS ranked""".stripMargin)
+    val distances = s"SELECT source, ordinal, cosineDistance(arrayMap(x -> toFloat64(x), embedding), wanted) AS d FROM $table WHERE namespace = {namespace:String} AND (source, stage) IN $servedVectors"
     val steps = List("arrayMap(x -> toFloat64(x), {wanted:Array(Float32)}) AS wanted") ++ marked ++ List(
       s"""(SELECT (groupArrayIf(id, served), groupArrayIf(stages, served), groupArrayIf(chunks, served), groupArrayIf(publication, served), countIf(counted AND NOT (served AND current))) FROM (
          |  SELECT s.id AS id, p.stages AS stages, p.chunks AS chunks, p.publication AS publication, (p.present = 1 AND ${allowedOr("p.owners", "1")}) AS served,
@@ -236,24 +230,17 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
          |  FROM (SELECT key, $Id AS id, JSONExtractString(body, 'version') AS version, a2 AS owners FROM $fromSources WHERE $InScope) AS s
          |  LEFT JOIN (SELECT key, 1 AS present, a1 AS stages, s1 AS chunks, body AS publication, JSONExtractString(body, 'version') AS version, a2 AS owners
          |    FROM $fromPublications WHERE s2 = {profile:String}) AS p ON p.key = s.key)) AS scoped""".stripMargin,
-      s"""(SELECT groupArray((source, best, first)) FROM (
-         |  SELECT source, min(d) AS best, argMin(ordinal, (d, ordinal)) AS first FROM (
-         |    SELECT source, ordinal, $distance AS d FROM $table WHERE namespace = {namespace:String} AND (source, stage) IN $servedVectors)
-         |  GROUP BY source ORDER BY best ASC, source ASC LIMIT {window:UInt64})) AS nearest""".stripMargin) ++ fused ++ List(
-      "arraySlice(arraySort(m -> (-m.3, m.1), ranked), {offset:UInt64} + 1, {limit:UInt64}) AS page",
-      s"""(SELECT (groupArray(source), groupArray(ordinal), groupArray(chunk_id), groupArray(body), groupArray(provenance)) FROM (
-         |  SELECT source, ordinal, chunk_id, body, provenance FROM ${Names.Chunks.name} WHERE namespace = {namespace:String}
-         |  AND (source, ordinal) IN (SELECT z.1, z.2 FROM (SELECT arrayJoin(page) AS z)) AND (source, stage) IN $servedChunks)) AS found""".stripMargin)
-    // The join leaves a source without a publication its row, with the defaults of the publication's columns.
-    val text = s"""SELECT * FROM (WITH ${steps.mkString(",\n")}
-      |SELECT toUInt64(scoped.5) AS pending, toUInt64(length(ranked)) AS total, arrayMap(m -> m.1, page) AS sources, arrayMap(m -> toUInt64(m.2), page) AS ordinals,
-      |  arrayMap(m -> toString(m.3), page) AS scores, arrayMap(m -> transform(m.1, scoped.1, scoped.4, ''), page) AS named, $PageColumns) SETTINGS join_use_nulls = 0""".stripMargin
-    val needles = if (hybrid && words.nonEmpty) wordParameters(words) else Nil
-    val parameters = common ++ scoped(scope) ++ needles ++ List(
-      "profile" -> Parameter.Text(profile.getOrElse(throw new IllegalStateException("retrieval invariant: a ranked query without a profile"))),
-      "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong),
-      "offset" -> Parameter.Whole(offset.toLong), "limit" -> Parameter.Whole(limit.toLong))
-    (SnapshotQuery(text, sourceTables ++ publicationTables ++ preferenceTable.toList, parameters), record => page(record, record.whole("total"), record.whole("pending")))
+      s"""(SELECT groupArray((source, first)) FROM (SELECT source, min(d) AS best, argMin(ordinal, (d, ordinal)) AS first FROM ($distances)
+         | GROUP BY source ORDER BY best ASC, source ASC LIMIT {window:UInt64})) AS nearest""".stripMargin)
+    val (holds, parameters) = plan.fold(("0", List.empty[(String, Parameter)]))(filter(_, positiveOnly = true))
+    val selected = if (plan.isDefined) Fields else "source, ordinal, chunk_id, body, provenance, segments, '' AS rule, emptyArrayString() AS terms, emptyArrayUInt64() AS posting_data"
+    val chunks = s"SELECT $selected, read_sizes[${if (plan.isDefined) 2 else 1}] AS packed_width, has(nearest, (source, ordinal)) AS nearby FROM ${Names.Chunks.name} " +
+      s"WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND (nearby OR $holds)"
+    val read = s"SELECT $Fields, packed_width, transform(source, scoped.1, arrayMap(x -> length(x), scoped.4), toUInt64(0)) AS name_width, transform(source, scoped.1, scoped.4, '') AS named, d, nearby FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
+    val params = common ++ scoped(scope) ++ parameters ++ List("profile" -> Parameter.Text(profile.get),
+      "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong))
+    candidates(steps, read, "toUInt64(scoped.5)", sourceTables ++ publicationTables, params, plan,
+      if (plan.isDefined) RetrievalMode.Hybrid else RetrievalMode.Semantic, offset, limit)
   }
 
   /** The state of the index for the models' readings (`MemoryRetrieval.indexState` states the numbers): of the
@@ -347,10 +334,10 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   }
 }
 private[clickhouse] object RetrievalStatements {
-  /** The most words one call of the server's `hasAllTokens` is given: ClickHouse documents 64 as the function's bound.
-    * The pinned server (26.10.4.207) took 400 in one call (observed), so nothing failed there; a server that enforces
-    * the bound refuses the statement, and the port takes a text of up to `RetrievalUnit.MaxQueryLength` characters. */
-  val WordsPerCall = 64
+  val DirectBranches = 16
+  val ChunkFrameBytes = 1024 * 1024
+  val SearchRows = 8192
+  val SearchBytes = 8L * 1024 * 1024
   /** The most terms on the beginnings of keys that the tables of one statement are declared with, all its tables
     * together. Each is a field of the statement's request, of which the server takes 1 000 with everything else the
     * request carries (the engine's bound on a request), and a term of the statement's text. A query by words reads the

@@ -94,10 +94,10 @@ final class ClickHousePollSuite extends ServerSuite with SentStatements {
         queue <- IO.blocking(new ClickHouseBackend(db, loader).queue("idle"))
       } yield {
         // After each statement over declared tables the engine reads the recorded floor of collection, here and in every poll.
-        assertEquals(cold, List("opening read", key(Names.Layout), s"statement over ${Names.Job}", Floor, s"statement over ${Names.Due}", Floor), "the first poll of an index over a namespace without a layout row")
+        assertEquals(cold, List("opening read", key(Names.Rule), key(Names.Layout), s"statement over ${Names.Job}", Floor, s"statement over ${Names.Due}", Floor), "the first poll of an index over a namespace without a layout row")
         assertEquals((floor > 0L, Some(floor)), (true, queue.map(_.at).minOption), "a look that ended well leaves the index the bound it found, the head of the oldest row that is left, as a unit with a claim does")
         assertEquals(declared.toVector, Queue.from(floor), "and the next look declares the queue from that bound on")
-        assertEquals(poll, List("opening read", s"statement over ${Names.Due}", Floor))
+        assertEquals(poll, List("opening read", key(Names.Rule), s"statement over ${Names.Due}", Floor))
         assertEquals(once, poll, "the worker's poll is the store's own claim")
         assertEquals(before.filter(ofUnitsThatWrite), Nil, "the engine has run no unit that writes: its writer has not registered, and no block was sent")
         assertEquals(during._1, List.fill(6)(poll).flatten, "three polls of the store and three of the worker, while the queue of writers is held")

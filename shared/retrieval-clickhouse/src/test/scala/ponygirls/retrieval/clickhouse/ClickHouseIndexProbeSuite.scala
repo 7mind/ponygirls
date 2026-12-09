@@ -57,11 +57,11 @@ final class ClickHouseIndexProbeSuite extends ServerSuite {
         (untold, unowned) <- sent(plain.probe(engine, IO.pure(At), 250.millis))
       } yield {
         assertEquals((told, untold), (Some(IndexState(3, 0, 3, 0)), Some(IndexState(3, 0, 3, 0))))
-        assertEquals((requests.map(opening), unowned.map(opening)), (List(true, false, false), List(true, false, false)))
-        assertEquals((requests.map(floor), unowned.map(floor)), (List(false, false, true), List(false, false, true)), "after the probe's statement the engine reads the recorded floor")
-        assertEquals(kinds(requests(1)), List(Names.Source, Names.Publication, Names.Job, TestPreferences.Kind))
-        assertEquals(kinds(unowned(1)), List(Names.Source, Names.Publication, Names.Job))
-        assertEquals((requests(1).query.filter(_._1 == Bound), unowned(1).query.filter(_._1 == Bound)), (List(Bound -> "1.500"), List(Bound -> "0.250")))
+        assertEquals((requests.map(opening), unowned.map(opening)), (List(true, false, false, false), List(true, false, false, false)))
+        assertEquals((requests.map(floor), unowned.map(floor)), (List(false, false, false, true), List(false, false, false, true)), "after the probe's statement the engine reads the recorded floor")
+        assertEquals(kinds(requests(2)), List(Names.Source, Names.Publication, Names.Job, TestPreferences.Kind))
+        assertEquals(kinds(unowned(2)), List(Names.Source, Names.Publication, Names.Job))
+        assertEquals((requests(2).query.filter(_._1 == Bound), unowned(2).query.filter(_._1 == Bound)), (List(Bound -> "1.500"), List(Bound -> "0.250")))
         assertEquals(wire.commits.size, commits)
       }
     })
