@@ -2236,10 +2236,10 @@ retargeting's own statement and with a job's own read of a published decision, o
   A line `candidate=<its place among the arguments, from 1> sessions=<n> windows=<n>` counts the sessions of
   `unmatchedOwnCandidate` in which that candidate verified a decision, and the windows whose decision it verified.
 - **What is counted apart.** The owner decided that the published sessions which a change leaves waiting are
-  counted apart from the others: the sessions that it does not embed again without a person. A published session
-  whose head is ahead of its publication, and whose job the start queues, is a waiting session too after the start,
-  until that job has published ("What a reader is answered" below), and is among them only where the count classes
-  it `unmatched`. They are four numbers:
+  counted apart from the others: the sessions that it does not embed again without a person. A session that is
+  published under another embedding space than the destination's, whose head is ahead of its publication, and whose
+  job the start queues, is a waiting session too after the start, until that job has published ("What a reader is
+  answered" below), and is among them only where the count classes it `unmatched`. They are four numbers:
   `unmatched`, `carriedFailedPublished` and `noJobPublished` of the line `total indexing=on`, and
   `otherIdentityPublished` of the line `unselected`. Their
   sum is of the owners that the start retargets and of the owners of another annotation identity. It does not hold
