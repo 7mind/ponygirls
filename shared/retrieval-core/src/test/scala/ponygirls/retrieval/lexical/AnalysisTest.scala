@@ -60,6 +60,15 @@ class AnalysisTest extends munit.FunSuite {
     assertEquals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)),
       "b3f772a000465cb76e23adb03b47073c591c156fad8f7af09c8b8e80d6bd8eac")
   }
+  test("a term's complete UTF-8 and digest survive a supplementary letter on an encoding boundary") {
+    val prefix="a"*8191+"𠀀界"
+    val term=Term(prefix+"z")
+    val slices=term.utf8Chunks.map(bytes => new String(bytes,java.nio.charset.StandardCharsets.UTF_8)).toVector
+    assert(slices.size>1)
+    assertEquals(slices.mkString,prefix+"z")
+    assertEquals(HexFormat.of().formatHex(term.prefilterKey),"2116e0c06c4d7622dfee6a0d01950437ff1528b2e1bc19f92ed4eaaf950282e9")
+    assertEquals(HexFormat.of().formatHex(Term(prefix+"y").prefilterKey),"ca9f94924edacae721b306999500b209d79457e64991bf2c8970d999ab5d73f3")
+  }
   test("ordered raw segments are framed even for empty fields, NUL or malformed UTF-16") {
     val forms=Vector(Vector.empty,Vector(""),Vector("",""),Vector("a","b"),Vector("ab"),Vector("b","a"),Vector("a\u0000b"),Vector("\ud800"),Vector("?"))
     assertEquals(forms.map(RuleIdentity.segmentsDigest).distinct.size,forms.size)

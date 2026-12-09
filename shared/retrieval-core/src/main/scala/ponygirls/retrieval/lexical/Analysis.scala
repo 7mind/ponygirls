@@ -10,10 +10,22 @@ import ponygirls.retrieval.RetrievalChecks
 /** An exact scalar string; only its complete bytes, never the prefilter key, decide equality. */
 final case class Term(text: String) {
   require(text.nonEmpty && text.codePoints().noneMatch(cp => cp>=Character.MIN_SURROGATE && cp<=Character.MAX_SURROGATE))
-  def bytes: Array[Byte] = text.getBytes(UTF_8)
-  def prefilterKey: Array[Byte] = MessageDigest.getInstance("SHA-256").digest(bytes)
+  /** Complete UTF-8 in bounded, independently decodable slices, even when its byte length exceeds Int.MaxValue. */
+  def utf8Chunks: Iterator[Array[Byte]] = Iterator.unfold(0) { start =>
+    if(start==text.length) None else {
+      val next=start+(text.length-start).min(Term.ChunkUnits)
+      val end=if(Character.isHighSurrogate(text.charAt(next-1))) next-1 else next
+      Some((text.substring(start,end).getBytes(UTF_8),end))
+    }
+  }
+  def prefilterKey: Array[Byte] = {
+    val digest=MessageDigest.getInstance("SHA-256")
+    utf8Chunks.foreach(digest.update)
+    digest.digest()
+  }
 }
 object Term {
+  private val ChunkUnits=8192
   // For scalar text unsigned UTF-8 has exactly code-point order. Compare without re-encoding on every sort comparison.
   given Ordering[Term] with {
     def compare(a: Term, b: Term): Int = {
