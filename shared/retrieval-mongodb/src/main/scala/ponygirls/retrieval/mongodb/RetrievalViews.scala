@@ -238,7 +238,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     }
     val changed = old.forall(document => document.version != source.version || document.target != target || document.head.isEmpty)
     (source.attributes.map(_.value.value) ++ source.audience).foreach(encodable)
-    if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer).foreach(encodable))
+    if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer ++ chunk.segments).foreach(encodable))
     val projected = old.getOrElse(SourceDoc(source.version, digest, target, 0L, None, parked = false, None, eligible = true, archived = false, None, Vector.empty, Vector.empty, Vector.empty, None, None))
       .copy(eligible = source.eligible, archived = source.archived, expires = expires, owners = keys, audience = source.audience.toVector.sorted,
         attributes = source.attributes.map(attribute => SourceDoc.attribute(attribute.key.value, attribute.value.value)).sorted)

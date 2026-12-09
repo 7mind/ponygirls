@@ -4,13 +4,15 @@ import io.circe.Json
 import java.math.{MathContext, RoundingMode}
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
-import java.util.{Base64, Locale}
-import org.bson.{BsonBinaryWriter, BsonBoolean, BsonDocument, BsonInt32, BsonNumber, BsonValue}
+import java.util.Base64
+import org.bson.{BsonBinary, BsonBinaryWriter, BsonBoolean, BsonDocument, BsonInt32, BsonNumber, BsonValue}
 import org.bson.codecs.{BsonDocumentCodec, EncoderContext}
 import org.bson.io.BasicOutputBuffer
 import ponygirls.mongodb.{Doc, MongoFailure, Stored}
 import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, RetrievalChecks, Vectors}
+import ponygirls.retrieval.lexical.LexicalRule
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.collection.mutable
 
 /** The keys of the index's documents.
   *
@@ -38,23 +40,6 @@ private[mongodb] object Keys {
   def firstOf(n: Int): Int = n - n % MongoRetrieval.PageVectors
   /** What an account's key in the preference documents is made of. */
   val Plain = "[A-Za-z0-9_-]+"
-}
-
-/** The words of a text, under the rule `words-v1`, the lexical rule of this store (the port leaves how words are told
-  * apart and compared to the store): the rule of the in-memory index and of the ClickHouse index.
-  *
-  * A word is a longest run of letters and digits (Unicode categories L and N) of the text after it was folded by
-  * `toLowerCase(Locale.ROOT)`; everything else separates words and is no part of one, NUL and a lone surrogate
-  * included. Nothing is stemmed, no word is left out as a stop word, and a query has no syntax: quotes, `or` and `-`
-  * are separators or words like any other. A chunk matches a text when each word of the text is one of its words; its
-  * score is the number of its words that are words of the text. A text without a word matches no chunk.
-  *
-  * The server takes no part in the rule: a chunk's distinct words are stored beside its text with how often each
-  * occurs ([[ChunkPages]]), and the statements compare them as they are stored. */
-private[mongodb] object Words {
-  val Rule = "words-v1"
-  private val Separator = "[^\\p{L}\\p{N}]+"
-  def of(text: String): Vector[String] = text.toLowerCase(Locale.ROOT).split(Separator).toVector.filter(_.nonEmpty)
 }
 
 /** An expiry or a query's time as text that orders as the number does, byte by byte: a sign, 38 digits before the
@@ -317,33 +302,27 @@ private[mongodb] object SourceDoc {
   * estimate of its bytes. */
 private[mongodb] final case class Packed(head: Head, pages: Vector[(BsonDocument, Long)])
 
-/** A head's chunks in pages: documents of [[MongoRetrieval.Chunks]] with one field, `pieces`, the chunks in the order
-  * of the source. A piece is a chunk: its ordinal `n`, its id, text and provenance, and its distinct words under
-  * [[Words]] with how often each occurs (`words`, `counts`), which is all a query by words reads of it.
-  *
-  * A page holds at most `limits.pageChunks` pieces and `limits.pageBytes` bytes, by an upper estimate of its
-  * encoding. '''A chunk that does not fit a page is cut''': its first piece, alone in a page, has every field and the
-  * beginning of the text; each further part of the text is a piece of `n` and `text` alone, each in a page of its
-  * own, and all those pages begin with the chunk's ordinal ([[Head.starts]]). The text is cut between characters,
-  * never inside one. What a chunk has beside its text (its id, its provenance, its words) is not cut: a query by
-  * words needs the words in one place. A chunk whose other fields do not fit a page fails `unit-too-large`. */
+/** Immutable chunk pages. A large chunk's body, analysis, keys and explicit segments may span pages of their own;
+  * every continuation names the same ordinal. Publications retain those very pages. */
 private[mongodb] object ChunkPages {
-  /** What a page's own fields and a piece's place in its array take, beside the pieces: upper estimates. */
-  private val PageFraming = 32
+  import LexicalPages.{Analysis, KeysField, Segments}
+
+  private val PageFraming = 48
   private val PieceFraming = 12
-  /** The most bytes one character has in UTF-8: a part of a cut text holds at least one. */
   private val CharacterBytes = 4
+  // BSON binary array element: tag, up to 10 index digits and NUL, length and subtype, SHA-256 bytes.
+  private val KeyBytes = 49
+  private val Explicit = "explicit"
 
   private def provenance(value: ChunkProvenance): String = Json.arr(Json.fromString(value.field), value.pointer.fold(Json.Null)(Json.fromString),
     value.start.fold(Json.Null)(Json.fromInt), value.end.fold(Json.Null)(Json.fromInt)).noSpaces
   /** The name of the chunks of one version: what a claim's chunks are held against. */
   def digest(chunks: List[InputChunk]): String = RetrievalChecks.hash(Json.arr(chunks.map(chunk =>
-    Json.arr(Json.fromString(chunk.id), Json.fromString(chunk.text), Json.fromString(provenance(chunk.provenance))))*).noSpaces)
+    Json.arr(Json.fromString(chunk.id), Json.fromString(chunk.text), Json.fromString(provenance(chunk.provenance)), Json.fromString(chunk.segmentsDigest)))*).noSpaces)
 
-  private def whole(n: Int, chunk: InputChunk, text: String, words: Vector[String], counts: Map[String, Int]): BsonDocument = Doc("n" -> Doc.int(n), "id" -> Doc.text(chunk.id),
+  private def first(n: Int, chunk: InputChunk, text: String, explicit: Boolean, keys: Vector[BsonBinary]): BsonDocument = Doc("n" -> Doc.int(n), "id" -> Doc.text(chunk.id),
     "text" -> Doc.text(text), "field" -> Doc.text(chunk.provenance.field), "pointer" -> Doc.optional(chunk.provenance.pointer)(Doc.text),
-    "start" -> Doc.optional(chunk.provenance.start)(Doc.int), "end" -> Doc.optional(chunk.provenance.end)(Doc.int), "words" -> Doc.texts(words),
-    "counts" -> Doc.array(words.map(word => Doc.int(counts(word)))))
+    "start" -> Doc.optional(chunk.provenance.start)(Doc.int), "end" -> Doc.optional(chunk.provenance.end)(Doc.int), Explicit -> Doc.flag(explicit), KeysField -> Doc.array(keys))
   private def part(n: Int, text: String): BsonDocument = Doc("n" -> Doc.int(n), "text" -> Doc.text(text))
   /** The longest beginning of `text` of whole characters whose UTF-8 form has at most `budget` bytes, and the rest. */
   private def cut(text: String, budget: Int): (String, String) = {
@@ -357,50 +336,83 @@ private[mongodb] object ChunkPages {
     (text.substring(0, at), text.substring(at))
   }
 
-  /** The pages of the chunks of a head of the id `head`. `unit-too-large` for a chunk whose fields beside its text do
-    * not fit a page. */
   def pack(head: String, chunks: List[InputChunk], limits: RetrievalLimits): Packed = {
     val framing = PageFraming + Encoded.utf8(head)
     val pages = Vector.newBuilder[(BsonDocument, Long)]
     val starts = Vector.newBuilder[Int]
     var pieces = Vector.newBuilder[BsonValue]
-    var (number, held, size, first) = (0, 0, 0, 0)
+    var (number, held, size, firstOrdinal) = (0, 0, 0, 0)
+    var charged = 0L
+    def tooLarge = StorageFailure(StorageFailureClass.UnitTooLarge, None)
     def close(): Unit = if (held > 0) {
-      pages += Doc("_id" -> Doc.text(Keys.chunkPage(head, number)), "pieces" -> Doc.array(pieces.result())) -> (framing + size).toLong
-      starts += first
+      val bytes = (framing + size).toLong
+      charged += bytes
+      if (charged > limits.unitBytes) throw tooLarge
+      pages += Doc("_id" -> Doc.text(Keys.chunkPage(head, number)), "pieces" -> Doc.array(pieces.result())) -> bytes
+      starts += firstOrdinal
       pieces = Vector.newBuilder[BsonValue]
       number += 1; held = 0; size = 0
     }
     def add(n: Int, piece: BsonDocument, bytes: Int): Unit = {
-      if (held == 0) first = n
+      if (held == 0) firstOrdinal = n
       pieces += piece
       held += 1; size += bytes + PieceFraming
     }
-    /** A piece alone in a page of its own. */
-    def alone(n: Int, piece: BsonDocument): Unit = { close(); add(n, piece, Encoded.bytes(piece)); close() }
-    def room(bare: BsonDocument): Int = {
-      val left = limits.pageBytes - framing - PieceFraming - Encoded.bytes(bare)
-      if (left < CharacterBytes) throw StorageFailure(StorageFailureClass.UnitTooLarge, None)
-      left
+    def room(bare: BsonDocument): Int = limits.pageBytes - framing - PieceFraming - Encoded.bytes(bare)
+    def alone(n: Int, piece: BsonDocument): Unit = {
+      close()
+      val bytes = Encoded.bytes(piece)
+      if (framing + PieceFraming + bytes > limits.pageBytes) throw tooLarge
+      add(n, piece, bytes); close()
     }
     chunks.iterator.zipWithIndex.foreach { (chunk, n) =>
-      val found = Words.of(chunk.text)
-      val (words, counts) = (found.distinct, found.groupMapReduce(identity)(_ => 1)(_ + _))
-      val piece = whole(n, chunk, chunk.text, words, counts)
-      val bytes = Encoded.bytes(piece)
-      if (framing + bytes + PieceFraming <= limits.pageBytes) {
-        if (held == limits.pageChunks || framing + size + bytes + PieceFraming > limits.pageBytes) close()
-        add(n, piece, bytes)
-      } else {
-        val (beginning, rest) = cut(chunk.text, room(whole(n, chunk, "", words, counts)))
-        alone(n, whole(n, chunk, beginning, words, counts))
-        val further = room(part(n, ""))
-        var left = rest
-        while (left.nonEmpty) {
-          val (next, after) = cut(left, further)
-          alone(n, part(n, next))
-          left = after
-        }
+      val textBytes = Encoded.utf8(chunk.text)
+      val explicit = chunk.segments != Vector(chunk.text)
+      val segmentBytes = if (explicit) chunk.segments.iterator.map(s => Encoded.utf8(s).toLong).sum else 0L
+      if (textBytes + segmentBytes + charged + size > limits.unitBytes) throw tooLarge
+      val doc = LexicalRule.analyze(chunk.segments)
+      val analysis = LexicalPages.analysis(doc, limits.unitBytes)
+      val segments = if (explicit) LexicalPages.segments(chunk.segments, limits.unitBytes) else Array.emptyByteArray
+      val keys = doc.postings.map(p => new BsonBinary(p.term.prefilterKey)).distinct
+      def complete(): BsonDocument = {
+        val piece = first(n, chunk, chunk.text, explicit, keys).append(Analysis, new BsonBinary(analysis))
+        if (explicit) piece.append(Segments, new BsonBinary(segments)) else piece
+      }
+      val whole = Option.when(textBytes + analysis.length.toLong + segments.length + keys.size.toLong * KeyBytes <= limits.pageBytes)(complete())
+        .map(piece => (piece, Encoded.bytes(piece))).filter((_, bytes) => framing + bytes + PieceFraming <= limits.pageBytes)
+      whole match {
+        case Some((piece, bytes)) =>
+          if (held == limits.pageChunks || framing + size + bytes + PieceFraming > limits.pageBytes) close()
+          add(n, piece, bytes)
+        case None =>
+          val keyRoom = room(first(n, chunk, "", explicit, Vector.empty)) / KeyBytes
+          val (firstKeys, moreKeys) = keys.splitAt(keyRoom.max(0))
+          val textRoom = room(first(n, chunk, "", explicit, firstKeys))
+          val (beginning, rest) = cut(chunk.text, textRoom)
+          alone(n, first(n, chunk, beginning, explicit, firstKeys))
+          if (moreKeys.nonEmpty) {
+            def slice(ks: Vector[BsonBinary]): BsonDocument = part(n, "").append(KeysField, Doc.array(ks))
+            val perPage = room(slice(Vector.empty)) / KeyBytes
+            if (perPage <= 0) throw tooLarge
+            moreKeys.grouped(perPage).foreach(ks => alone(n, slice(ks)))
+          }
+          if (rest.nonEmpty) {
+            val further = room(part(n, ""))
+            if (further < CharacterBytes) throw tooLarge
+            var left = rest
+            while (left.nonEmpty) {
+              val (next, after) = cut(left, further)
+              alone(n, part(n, next)); left = after
+            }
+          }
+          def binary(name: String, data: Array[Byte]): Unit = if (data.nonEmpty) {
+            def slice(bytes: Array[Byte]): BsonDocument = part(n, "").append(name, new BsonBinary(bytes))
+            val perPage = room(slice(Array.emptyByteArray))
+            if (perPage <= 0) throw tooLarge
+            data.grouped(perPage).foreach(bytes => alone(n, slice(bytes)))
+          }
+          binary(Analysis, analysis)
+          binary(Segments, segments)
       }
     }
     close()
@@ -411,16 +423,23 @@ private[mongodb] object ChunkPages {
     * joined. */
   def chunks(pieces: Iterable[Stored]): Vector[(Int, InputChunk)] = {
     val found = Vector.newBuilder[(Int, InputChunk)]
-    var open = Option.empty[(Int, InputChunk, StringBuilder)]
-    def close(): Unit = { open.foreach((n, chunk, text) => found += n -> InputChunk(chunk.id, text.result(), chunk.provenance)); open = None }
+    var open = Option.empty[(Int, Stored, StringBuilder, mutable.ArrayBuffer[Stored])]
+    def close(): Unit = {
+      open.foreach { (n, head, text, parts) =>
+        val raw = text.result()
+        val segments = if (head.flag(Explicit)) LexicalPages.segments(LexicalPages.slices(parts.iterator, Segments)) else Vector(raw)
+        found += n -> InputChunk.withSegments(head.text("id"), raw,
+          ChunkProvenance(head.text("field"), head.textOption("pointer"), head.intOption("start"), head.intOption("end")), segments)
+      }
+      open = None
+    }
     pieces.foreach { piece =>
       val n = piece.int("n")
       if (piece.document.containsKey("id")) {
         close()
-        open = Some((n, InputChunk(piece.text("id"), "", ChunkProvenance(piece.text("field"), piece.textOption("pointer"), piece.intOption("start"), piece.intOption("end"))),
-          new StringBuilder(piece.text("text"))))
+        open = Some((n, piece, new StringBuilder(piece.text("text")), mutable.ArrayBuffer(piece)))
       } else open match {
-        case Some((`n`, _, text)) => text.append(piece.text("text"))
+        case Some((`n`, _, text, parts)) => text.append(piece.text("text")); parts += piece
         case _ => throw MongoFailure.stored(piece.collection, "pieces")
       }
     }
