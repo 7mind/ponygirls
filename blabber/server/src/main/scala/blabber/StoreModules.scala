@@ -15,6 +15,7 @@ import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ClickHouseWait
 import ponygirls.mongodb.{MongoLimits, MongoStore}
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalError}
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+import ponygirls.retrieval.mongodb.MongoRetrieval
 import ponygirls.runtime.{DatabaseWait, JdbcDatabase, JdbcPoolSizing}
 import ponygirls.storage.Store
 
@@ -122,8 +123,18 @@ object StoreModules {
       MongoStart.await(config.endpoint, config.startWait, Main.Service, waitLine))))
     make[MongoStore].fromResource((config: MongodbConfig) =>
       resource(MongoStore.resource(config.endpoint, MongoLimits.production, Main.Service).adaptError(Main.staged("database"))))
-    make[StoreOpening].from((store: MongoStore, inputs: StoreInputs) =>
-      MongoBlabberStorage.opening(store, inputs.config.retrieval.policy, inputs.config.indexing, inputs.standing))
+    make[StoreOpening].from { (store: MongoStore, inputs: StoreInputs) =>
+      val opening = MongoBlabberStorage.opening(store, inputs.config.retrieval.policy, inputs.config.indexing, inputs.standing)
+      val named: PartialFunction[Throwable, Throwable] = {
+        case AccountFailure("config") => ConfigFault(AccountsOfAnotherLayout)
+        case RetrievalError("config", MongoRetrieval.OtherLayout, _) => ConfigFault(IndexOfAnotherLayout)
+      }
+      new StoreOpening {
+        def unprofiled: IO[BlabberStorage] = opening.unprofiled.adaptError(named)
+        def saved: IO[Option[AdoptedManifest]] = opening.saved
+        def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = opening.profiled(space, record).adaptError(named)
+      }
+    }
     make[StoreFault].fromValue(new StoreFault(IO.never))
   }
 

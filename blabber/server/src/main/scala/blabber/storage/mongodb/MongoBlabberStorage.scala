@@ -6,10 +6,10 @@ import blabber.retrieval.{ProjectionPolicy, SearchIndex}
 import blabber.storage.{BlabberStorage, ChatStore, ModelMeasurements, StoreOpening}
 import cats.effect.IO
 import java.time.Clock
-import ponygirls.auth.{AccountFailure, DeclaredInstallation, IdentityHistory, IndexingPolicy, IndexingService}
+import ponygirls.auth.{DeclaredInstallation, IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.mongodb.{MongoAccounts, MongoAccountStorage}
 import ponygirls.mongodb.{Doc, MongoStore, Query, ReadUnit, Stored, WriteUnit}
-import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalError, RetrievalProfile, RetrievalStore}
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval, RetrievalLimits}
 
 /** Chat, accounts, and search all share the snapshot and commit fence of the same store. */
@@ -37,9 +37,6 @@ final class MongoBlabberStorage(store: MongoStore, retrieval: MongoRetrieval, st
       MongoRetrieval.initialize(view)
       record(ledger.on(view))
     }
-  }.adaptError {
-    case AccountFailure("config") => ConfigFault("the account rows are of another layout")
-    case RetrievalError("config", MongoRetrieval.OtherLayout, _) => ConfigFault("the index is of another layout")
   }
 }
 object MongoBlabberStorage {
