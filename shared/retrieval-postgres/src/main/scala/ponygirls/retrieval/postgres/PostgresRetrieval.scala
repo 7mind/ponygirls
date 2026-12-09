@@ -244,7 +244,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val projection=sources.filterNot(settled(c,_))
     val attribution=if(!controlsIndexing) Nil else sources.filter { source =>
       // No statement for an id that is none of the port's: beyond its bound, or not encodable.
-      RetrievalChecks.idWithinBound(source.id) && UTF_8.newEncoder().canEncode(source.id) && one(c,"""SELECT 1 FROM pony_retrieval_sources s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published
+      RetrievalChecks.idWithinBound(source.id) && UTF_8.newEncoder().canEncode(source.id) && checkedOne(c,false,"""SELECT 1 FROM pony_retrieval_sources s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published
         WHERE s.namespace=? AND s.id=? AND cardinality(g.owner_keys)=0""",ns,key(source.id))(_ => true).nonEmpty
     }
     Outstanding(projection.map(_.id).toSet,attribution.map(_.id).toSet)

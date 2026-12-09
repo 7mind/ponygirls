@@ -51,6 +51,18 @@ final class LexicalLayoutTest extends munit.FunSuite {
     assertEquals(intercept[RetrievalError](f.store.put(source("two","beta",Set("reader")))).code,"config")
   }
 
+  test("outstanding checks attribution's rule even when the projection itself is invalid") {
+    val f=new PgFixture(Some(profile)); val s=source("published","alpha",Set("reader"))
+    f.store.put(s); f.store.publishAll()
+    val policy=ponygirls.auth.IndexingPolicy(true,allowOptIn=true,allowOptOut=true)
+    val controlled=PostgresBackend.adapter(f.index.namespace,Some(profile),Some(policy))
+    f.tx(controlled.initialize)
+    val invalid=List(s.copy(version=""))
+    assertEquals(f.tx(c => controlled.outstanding(c,invalid)),Outstanding(Set(s.id),Set(s.id)))
+    assert(PostgresBackend.replaceRuleDigest(f.index.namespace,lexical.LexicalRule.id.specSha256,RetrievalChecks.hash("another rule")))
+    assertEquals(intercept[RetrievalError](f.tx(c => controlled.outstanding(c,invalid))).code,"config")
+  }
+
   test("the statements and their parameter types do not depend on the words or phrase offsets") {
     val f=new PgFixture(Some(profile))
     f.tx { c =>
