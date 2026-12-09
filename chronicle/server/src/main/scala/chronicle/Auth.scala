@@ -321,6 +321,7 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
     i.requireOperator(Operation.PreviewRetryFailed()); i.requireScope(Scope.Read)
     mutations.retryFailedPlan(i.user.id)
   }
+  def previewMassRetry(i: Identity): MassRetryPlan = MassRetry.notBuilt
   def previewOwnerReindex(i: Identity): OwnerReindexPlan = {
     i.requireBrowser(); i.requireScope(Scope.Read)
     val plan=mutations.reindexPlan(i.user.id)(unit => { credentials.current(unit,i); () })
@@ -410,6 +411,7 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
         unit.removed(id,owner); receipt("LeaveGroup",Some(id))
       case Operation.DeleteGroup(id) => groupOwner(id); unit.deleted(id); receipt("DeleteGroup",Some(id))
       case Operation.ApplyRetryFailed(targetProfile,selectionHash,confirm) => Result.RetryFailed(unit.retryFailed(e.requestId,targetProfile,selectionHash,confirm))
+      case _: Operation.ApplyMassRetry => MassRetry.notBuilt
       case Operation.ApplyOwnerReindex(targetProfile,selectionHash,confirm) =>
         val result=unit.reindex(e.requestId,targetProfile,selectionHash,confirm)
         Result.OwnerReindexed(OwnerReindexResult(result.requestId,result.targetProfile,result.heads,result.queued,result.alreadyCurrent,result.invalidatedClaims))

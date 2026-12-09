@@ -496,6 +496,8 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     def retryJob(owner: String,job: UUID): Unit = retryOwned(owner,job)
     def retryFailedPlan(owner: String): RetryFailedPlan = retryPlan(owner)
     def retryFailed(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = retryFailedOwned(owner,request,targetProfile,selectionHash,confirm)
+    def massRetryPlan(owner: String): MassRetryPlan = MassRetry.notBuilt
+    def massRetry(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult = MassRetry.notBuilt
     def reindexPlan(owner: String): OwnerReindexPreview = preview(owner)
     def reindex(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = DummyArchive.this.apply(owner,request,targetProfile,selectionHash,confirm)
     def reindexStatus(owner: String,request: UUID): ReindexStatusResult = status(owner,request)

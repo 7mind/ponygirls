@@ -67,7 +67,7 @@ import java.util.UUID
   *    request that is answered a stored result, and one whose id is bound to another digest, are not charged. The
   *    budget is the process's memory and no part of the unit: a unit that fails after its charge keeps the charge.
   *
-  * '''Units that only read''' ([[groups]], [[receipt]], the three plans and [[reindexStatus]]) write nothing and take
+  * '''Units that only read''' ([[groups]], [[receipt]], the four plans and [[reindexStatus]]) write nothing and take
   * no exclusion; each reads what units that ended wrote and nothing of any other. Where the store can, they wait for
   * no unit that writes, nor it for them. A plan and a rebuild's status are read from one state of the store: the
   * selection a plan names is the one its counts are of, and where the caller's credential is judged in the unit
@@ -92,6 +92,20 @@ trait OwnerMutations {
     * `unavailable` for an owner whose target profile this deployment does not execute, and `forbidden` while the
     * owner's indexing is off. */
   def retryFailedPlan(owner: String): RetryFailedPlan
+  /** The plan of a mass retry of the owner's failed jobs, which [[OwnerUnit.massRetry]] applies: the owner's target
+    * profile, the counts, and the hash of the selection. The selection is [[retryFailedPlan]]'s: the owner's failed
+    * jobs of a current revision (the head of a source of the owner's that is not purged) at the owner's target
+    * profile, whatever their sources publish. Each selected job has one of two treatments, by the code of its
+    * recorded failure: ''renewed'' where that is `annotation-decision-unmatched` ([[UnmatchedDecision.code]]),
+    * ''re-queued'' for every other. The counts: `retry`, the counts of [[retryFailedPlan]], whose
+    * `eligibleCurrentFailed` is the selection's size; `requeued` and `renewed`, the selected jobs of each treatment,
+    * which add up to it; `renewedWindows`, the window counts that the renewed jobs recorded at their failed
+    * attempts, added up over those that recorded one (0 where none did); and `renewedWithoutWindowCount`, the
+    * renewed jobs that recorded none. The hash binds the owner, the target profile with its epoch, the owner's
+    * indexing epoch, and each selected job with its fence and its treatment: a plan made before one of them changed
+    * is no longer the selection. The plan is read from one state of the store, the caller's credential among it
+    * (`judged`), and writes nothing. Refused as [[retryFailedPlan]] is, for the same causes in the same order. */
+  def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan
   /** The plan of a rebuild of the owner's sources at the deployment's preferred profile, which [[OwnerUnit.reindex]]
     * applies. Its selection is of the owner's sources and jobs as they are and of the owner's indexing epoch: a
     * plan made before the owner's indexing was turned off or on is no longer the selection. Refused `unauthorized`
@@ -194,6 +208,24 @@ trait OwnerUnit extends AccountUnit {
     * without `confirm` or with a text that is no hash; as [[retryJob]] for the owner, its target and its indexing;
     * and `conflict` when the selection is another, which is the refusal to [[attempt]]. */
   def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult
+  /** The owner's mass retry of its failed jobs, when `selectionHash` is the hash of [[OwnerMutations.massRetryPlan]]'s
+    * selection now and `targetProfile` the owner's target. Every selected job is queued again as [[retryFailed]]
+    * queues one: under a new fence, with no attempt charged and its counts cleared, its retry number advanced, as
+    * bulk work that waits from the unit's time. A ''re-queued'' job is otherwise as it was: its run, and the code
+    * and the stage of its last failure, stay. A ''renewed'' job has another run and no recorded failure, and is a
+    * member of the request's cohort: the cohort of a rebuild ([[reindex]]) that holds the renewed jobs alone, at the
+    * owner's target profile and target epoch as they are, neither of which the unit moves. So a renewed job's run
+    * takes nothing of another run and nothing of its source's publication: the annotation model decides every
+    * window of its revision again. The cohort's progress is [[OwnerMutations.reindexStatus]]'s under `request`,
+    * which is `not-found` where no job was renewed. The first publication of a renewed job's source under that
+    * target profile and epoch, at the job's revision or a later one, by that job or by another, retires every other
+    * generation of the source, once, as the publication of a rebuild's member does; until then nothing of what the
+    * source publishes changes. No other job of the owner's is written, and no source. Answers the counts that the
+    * plan would have. Refused, in this order: `unauthorized` for an owner that is not enabled; `unavailable` for an
+    * owner whose target profile this deployment does not execute; `invalid` without `confirm` or with a text that
+    * is no hash; `forbidden` while the owner's indexing is off; and `conflict` when the selection is another, which
+    * is the refusal to [[attempt]]. */
+  def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult
   /** The owner's rebuild of its sources at `targetProfile`, when `selectionHash` is the hash of
     * [[OwnerMutations.reindexPlan]]'s selection now: the owner's target moves to the profile at its next epoch,
     * every unfinished job of the owner ends, and a job of each head is queued as the request's cohort. Judged in

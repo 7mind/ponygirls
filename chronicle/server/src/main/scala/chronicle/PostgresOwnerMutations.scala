@@ -48,6 +48,7 @@ final class PostgresOwnerMutations(units: PostgresAccountUnits) extends OwnerMut
     db.profiles.resolve(OwnerTargets.read(c,owner,false).profile)
     RetryFailedJobs.preview(c,owner,db.indexingDefaultEnabled)
   }
+  def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = MassRetry.notBuilt
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = db.transaction { c =>
     c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     judged(units.reading(c))
@@ -114,6 +115,7 @@ private object PostgresOwnerMutations {
       db.profiles.resolve(OwnerTargets.read(c,owner,true).profile)
       RetryFailedJobs(c,owner,request,targetProfile,selectionHash,confirm,db.indexingDefaultEnabled)
     }
+    def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult = MassRetry.notBuilt
     def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome =
       OwnerReindex(c,owner,request,targetProfile,selectionHash,confirm,db.profiles,db.indexingDefaultEnabled)
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = OwnerProfileSwitch(c,owner,request,db.profiles)
