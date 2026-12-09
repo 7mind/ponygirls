@@ -21,18 +21,22 @@ private[clickhouse] object Reads {
   private def noView: Nothing = throw DomainError("not-found", "content view not found")
 
   /** The source `id` if `reader` may read it, with the indexing epoch of the unit's state: the source's row, the
-    * reader's and the counter, three small rows in one statement, and nothing of any revision. `not-found`, "session
+    * reader's, the counter, the reader's preference and its first page of memberships in one statement, and nothing
+    * of any revision. `not-found`, "session
     * not found", for any other id and reader, which no read tells apart. Every read of a session begins here: what a
     * read asks of a revision (its extent, the cost of its description, its row) it asks afterwards.
     *
     * A reader may read a source while the reader is an enabled user, the source is not purged, and the reader is its
-    * owner. A reader that shares a group with an enabled owner comes with groups (slice A5): until then nothing shares
-    * a source, and its owner's row is the reader's. */
-  def source(view: ReadView, reader: String, id: UUID): (StoredSource, Long) = {
+    * owner or a member of a group shared with its enabled owner. An indexed view is governed by that owner's
+    * preference, not the reader's. */
+  def source(view: ReadView, reader: String, id: UUID, policy: ponygirls.auth.IndexingPolicy): (StoredSource, Long, Boolean) = {
     if (!Keys.fits(reader)) noSession
-    val found = view.getAll(Vector(Src.name -> Src.key(id), User.name -> User.key(reader), Epoch.name -> IndexingKey), Nil).rows
-    val readable = found(0).map(SrcRow.value).filter(source => !source.tombstone && source.owner == reader && found(1).map(UserRow.value).exists(_.enabled))
-    (readable.getOrElse(noSession), found(2).map(EpochRow.value).getOrElse(Epochs.indexing(view)))
+    val found = view.getAll(Vector(Src.name -> Src.key(id), User.name -> User.key(reader), Epoch.name -> IndexingKey, OwnerAccess.preference(reader)),
+      Vector(OwnerAccess.firstGroups(reader)))
+    val source = found.rows(0).map(SrcRow.value).filter(source => !source.tombstone && found.rows(1).map(UserRow.value).exists(_.enabled) &&
+      OwnerAccess.canRead(view, reader, source.owner, found.ranges(0))).getOrElse(noSession)
+    val indexing = if (source.owner == reader) OwnerAccess.indexing(found.rows(3), policy) else OwnerAccess.indexing(view, source.owner, policy)
+    (source, found.rows(2).map(EpochRow.value).getOrElse(Epochs.indexing(view)), indexing.allowed)
   }
   /** What a session shows of its published generation: nothing while nothing is published or while its owner's
     * indexing is off (`allowed`). */

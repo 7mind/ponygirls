@@ -137,9 +137,12 @@ object ChronicleKinds {
   val Member: Kind = kind("member", List(Id("group"), Text("user")), "none", "", "ch_members", "A5")
   val MemberOf: Kind = kind("memberof", List(Text("user"), Id("group")), "none", "", "the groups of a user", "A5")
   val Invite: Kind = kind("invite", List(Id("invite")), "group, target, accepted", "t1 the invitation's end", "ch_invites", "A5")
+  val InviteByGroup: Kind = kind("invitegroup", List(Id("group"), Id("invite")), "none", "", "ch_invites by group", "A5")
+  val InviteByUser: Kind = kind("inviteuser", List(Text("target"), Id("invite")), "none", "", "ch_invites by target", "A5")
   val Mutation: Kind = kind("mutation", List(Text("owner"), Id("request id")), "operation digest, stored result", "", "ch_mutations", "A5")
 
   // Owner targets and the registry of profiles.
+  val AccountFence: Kind = kind("accountfence", List(Fixed(List("account"))), "none", "", "the account unit commit fence", "A5")
   val Target: Kind = kind("target", List(Text("owner")), "profile, epoch", "s1 profile, n1 epoch", "ch_owner_targets", "A0")
   val Profile: Kind = kind("profile", List(Text("name")), "embedding space, policy, descriptor", "", "ch_index_profiles", "A0")
   val Space: Kind = kind("space", List(Text("name")), "the registered descriptor, as it is", "", "ch_embedding_spaces", "A0")
@@ -294,10 +297,11 @@ object ChronicleKinds {
   val Collector: Kind = kind("collector", List(Text("owner"), Text("collector id")), "the report, received at", "n1 sequence", "ch_collector_progress", "A4a")
 
   /** Every kind of Chronicle's own, in the order of the design's table. */
-  val All: Vector[Kind] = Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, Mutation, Epoch, Target, Profile, Space, Source, Src,
+  val All: Vector[Kind] = Vector(User, Login, Session, SessionBy, Token, TokenHash, Group, Member, MemberOf, Invite, InviteByGroup, InviteByUser, Mutation, Epoch, Target, Profile, Space, Source, Src,
     SrcBy, Receipt, Rev, Seg, Upload, UploadBy, UploadSrc, Intent, Part, Job, JobKey, JobQ, JobBy, JobSrc, Ckpt, CkHash, CkRef, Att, Partial, SGen, Batch, Gen, LSeg, LVer, Pub,
-    PubTag, LTag, GCount, Producer, Retire, Reindex, Cohort, Collector, Layout)
+    PubTag, LTag, GCount, Producer, Retire, Reindex, Cohort, Collector, Layout, AccountFence)
 
+  val AccountFenceKey: String = AccountFence.key("account")
   val LayoutKey: String = Layout.key("chronicle")
   val SecurityKey: String = Epoch.key("security")
   val IndexingKey: String = Epoch.key("indexing")
