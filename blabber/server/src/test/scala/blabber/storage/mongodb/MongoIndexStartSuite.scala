@@ -9,7 +9,8 @@ import cats.effect.{IO, Resource}
 import java.time.Instant
 import org.bson.BsonDocument
 import ponygirls.auth.IndexingPolicy
-import ponygirls.mongodb.Doc
+import ponygirls.mongodb.{Doc, ServerSuite}
+import ponygirls.runtime.RuntimeFailure
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingManifest, ManifestLedger, ManifestSource, RetrievalProfile}
 import ponygirls.retrieval.mongodb.{MongoManifestLedger, MongoRetrieval}
 import scala.concurrent.duration.*
@@ -22,9 +23,16 @@ final class MongoIndexStartSuite extends IndexStartContract {
 
   protected def store: Resource[IO, Store] = MongoAdapter.database.map { db =>
     new Store {
-      def process: Resource[IO, Process] = MongoAdapter.open(db).map { store =>
-        val idle = IO.interruptibleMany(store.write(_ => ())).as(true).timeoutTo(IdleWait, IO.pure(false))
-        Process(MongoBlabberStorage.opening(store, Projection, IndexingPolicy.defaults, NoAccounts), idle)
+      def process: Resource[IO, Process] = {
+        val limits = ServerSuite.Limits
+        val exclusive = limits.copy(readers = limits.readers.copy(maxActive = 1, maxQueued = 0), writers = limits.writers.copy(maxQueued = 0))
+        MongoAdapter.open(db, exclusive).map { store =>
+          def vacant(probe: => Unit): IO[Boolean] = IO.interruptibleMany(probe).as(true).recover {
+            case RuntimeFailure("admission-full") => false
+          }.timeoutTo(IdleWait, IO.pure(false))
+          val idle = vacant(store.read(_ => ())).flatMap(readable => vacant(store.write(_ => ())).map(readable && _))
+          Process(MongoBlabberStorage.opening(store, Projection, IndexingPolicy.defaults, NoAccounts), idle)
+        }
       }
       def history: IO[List[AdoptedManifest]] = MongoAdapter.open(db).use(store => IO.blocking(store.read(ledger.history(_, ManifestLedger.MaxHistory))))
       private def fields(name: String): Vector[BsonDocument] = db.rows(MongoRetrieval.Sources).flatMap { row =>
