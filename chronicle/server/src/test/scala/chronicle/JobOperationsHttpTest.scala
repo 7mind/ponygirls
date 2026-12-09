@@ -230,6 +230,9 @@ class JobOperationsHttpTest extends munit.FunSuite {
     val scoped=f.auth.bearer(secret)
     assertEquals(intercept[DomainError](f.auth.mutate(scoped,ClientEnvelope(UUID.randomUUID(),Operation.Purge(f.failed("a","a1"))))),DomainError("forbidden","browser session required"))
     assertEquals(intercept[DomainError](f.auth.previewOwnerReindex(scoped)),DomainError("forbidden","browser session required"))
+    // The mass retry (MR.R10): its plan and its apply are a browser session's alone, as a rebuild's are.
+    assertEquals(intercept[DomainError](f.auth.previewMassRetry(scoped)),DomainError("forbidden","browser session required"))
+    assertEquals(intercept[DomainError](f.auth.mutate(scoped,ClientEnvelope(UUID.randomUUID(),Operation.ApplyMassRetry(f.config.profile,"0"*64,true)))),DomainError("forbidden","browser session required"))
   }}
 
   test("R-f S5: a revoked token and a disabled owner are refused, also by a mutation authenticated before the revocation") { withFixture { f =>

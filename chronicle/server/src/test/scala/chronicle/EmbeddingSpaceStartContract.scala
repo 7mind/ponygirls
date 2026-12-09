@@ -260,6 +260,26 @@ abstract class EmbeddingSpaceStartContract(adapter: StoreAdapter) extends munit.
     assertEquals(List(broken,lost).map(receipt => changed.job(successor(receipt)).state),List(JobState.Queued,JobState.Queued))
   }}
 
+  test("MR.R16: a start under another embedding space after an owner's mass retry ends the jobs that the mass retry queued, the renewed one and the re-queued one alike, as it ends every unfinished job of the earlier target, and queues a job of its own for each head under the deployment's profile, with no attempt charged; the owner's target moves by one epoch, and the mass retry's request counts its member superseded") { store { s =>
+    val first=s.config; val next=space(first,"space-2")
+    val selected=List(UnmatchedDecision.code,"model-http").map { code =>
+      val receipt=queued(s,"a")
+      s.plant(receipt.jobId)(_.copy(state=JobState.Failed,attempts=1,until=None,error=Some(code)))
+      receipt
+    }
+    val applied=s.massRetry("a")
+    assertEquals((applied.counts.renewed,applied.counts.requeued,s.reindex.status("a",applied.requestId)),(1L,1L,ReindexStatusResult(applied.requestId,first.profile,1L,0L,0L,0L,1L)))
+    val before=selected.map(receipt => (s.queueRow(receipt.jobId),s.run(receipt.jobId)))
+    assertEquals(before.map(_._1.state),List.fill(2)(JobState.Queued))
+    val epoch=target(s,"a")._2
+    val changed=s.under(next)
+    assertEquals(target(changed,"a"),(next.profile,epoch+1))
+    selected.zip(before).foreach { case (receipt,(was,ran)) => ended(changed,receipt.jobId,was,ran) }
+    val successors=selected.map(receipt => headJob(changed,receipt.sessionId,next.profile).getOrElse(fail(s"no job of the head of ${receipt.sessionId} under the deployment's profile")))
+    assertEquals(successors.map(job => (changed.job(job).state,changed.job(job).attempts)),List.fill(2)((JobState.Queued,0)))
+    assertEquals(changed.reindex.status("a",applied.requestId),ReindexStatusResult(applied.requestId,first.profile,1L,0L,1L,0L,0L))
+  }}
+
   test("U7.R5: a head without a job under the earlier target gets none, its unfinished job of another profile ends and continues nothing; an owner that is disabled and one whose indexing is off are retargeted as any owner") { store { s =>
     val first=s.config; val other=annotated(first,"another-annotation-model"); val next=space(first,"space-2")
     // The owner's session was queued while its target was of another annotation identity; then the owner switched back

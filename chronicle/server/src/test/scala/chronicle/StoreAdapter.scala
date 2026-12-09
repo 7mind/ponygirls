@@ -204,6 +204,12 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
   def textVectors: Set[(String,String)]
   /** An owner rebuild: its plan, confirmed. */
   def rebuild(owner: String): OwnerReindexOutcome = { val plan=reindex.preview(owner); reindex(owner,UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true) }
+  /** An owner's mass retry of its failed jobs: its plan, confirmed under a request id of its own, in a unit of the
+    * owner's mutations that judges no credential and keeps no receipt ([[mutations]]). */
+  def massRetry(owner: String): MassRetryResult = {
+    val plan=mutations.massRetryPlan(owner)(_ => ())
+    mutations.mutate(owner)(_.massRetry(UUID.randomUUID(),plan.targetProfile,plan.selectionHash,true))
+  }
 
   /** From now on `reader` reads `owner`'s sessions. PostgreSQL shares through a group of the two, so there `owner` reads
     * `reader`'s as well; the in-memory archive shares one way. */
