@@ -21,6 +21,7 @@ import type { ManagerStats } from './transport/types.ts';
 import { ArchiveReadLane } from './archive-requests.ts';
 import { SessionFindReadGate } from './session-find.ts';
 import { ReindexProgress, useRebuildProgress } from './ReindexProgress.tsx';
+import { rebuildCohort } from './reindex-status.ts';
 import { Access } from './Access.tsx';
 import { McpTester, useMcpTester } from './McpTester.tsx';
 import { Activity } from './activity/Activity.tsx';
@@ -250,7 +251,8 @@ export function App({ connection, theme }: { connection: ChronicleConnection; th
   const tester = useMcpTester(connection, stats, user === null ? null : user.id, route.view === 'mcp');
   const actions = useMutations(connection, identity.data?.id ?? null);
   const canRead = user !== null && user.scopes.includes(Scope.Read);
-  const rebuild = useRebuildProgress(connection, stats, user === null ? null : user.id, canRead, actions.ownerReindexed);
+  const rebuildAccepted = useMemo(() => actions.ownerReindexed === null ? null : rebuildCohort(actions.ownerReindexed), [actions.ownerReindexed]);
+  const rebuild = useRebuildProgress(connection, stats, user === null ? null : user.id, canRead, rebuildAccepted);
   const attention = useResource(connection, stats, `attention:${user === null ? '' : user.id}`, '', canRead, () => read(connection, new Operation_Activity(new ActivityQuery('', ActivityCollectorSort.CollectorId, SortDirection.Asc, undefined, ATTENTION_COLLECTOR_LIMIT)), r => r instanceof Result_Activity ? r.result : null));
   const attentionText = attention.data === null ? null : activityAttention(attention.data);
   const admin = useAccountAdmin(user === null ? null : user.id);

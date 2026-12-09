@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
-import { Operation_GetReindexStatus, Result_ReindexStatus, type OwnerReindexResult, type ReindexStatusResult } from './api.ts';
+import { Operation_GetReindexStatus, Result_ReindexStatus, type ReindexStatusResult } from './api.ts';
 import { read, type ChronicleConnection } from './client.ts';
 import { RequestFailure, type ManagerStats } from './transport/types.ts';
 import { REINDEX_STATUS_POLL_MS, ReindexStatusReadPermit, rebuildConclusion, validateReindexStatus, type RebuildCohort } from './reindex-status.ts';
 interface Tracking { scope: string; cohort: RebuildCohort; observation: ReindexStatusResult | null; phase: 'polling' | 'paused' | 'terminal'; error: string | null }
 export interface RebuildProgressState { tracking: Tracking | null; busy: boolean; check(): void }
 // App-owned: an accepted command identity outlives transient mutation notices and
-// Activity mounts. Observations never authorize or replay an Apply command.
-export function useRebuildProgress(connection: ChronicleConnection, stats: ManagerStats, ownerId: string | null, canRead: boolean, accepted: OwnerReindexResult | null): RebuildProgressState {
+// Activity mounts. Observations never authorize or replay an Apply command. `accepted` is the cohort of the accepted
+// command (its request, target and captured total); the same value while the command's result stands.
+export function useRebuildProgress(connection: ChronicleConnection, stats: ManagerStats, ownerId: string | null, canRead: boolean, accepted: RebuildCohort | null): RebuildProgressState {
   const permit = useMemo(() => new ReindexStatusReadPermit(), [connection]);
   const busy = useSyncExternalStore(permit.subscribe, permit.getSnapshot, permit.getSnapshot);
   const [state, setState] = useState<Tracking | null>(null), [epoch, setEpoch] = useState(0);
@@ -20,7 +21,7 @@ export function useRebuildProgress(connection: ChronicleConnection, stats: Manag
     if (!ready || accepted === null) return;
     const key = JSON.stringify([scope, accepted.requestId]); if (adopted.current === key) return;
     adopted.current = key;
-    setState({ scope, cohort: { requestId: accepted.requestId, targetProfile: accepted.targetProfile, total: accepted.heads }, observation: null, phase: 'polling', error: null });
+    setState({ scope, cohort: accepted, observation: null, phase: 'polling', error: null });
   }, [scope, ready, accepted]);
   const tracking = ready && state !== null && state.scope === scope ? state : null;
   const requestId = tracking === null ? null : tracking.cohort.requestId, target = tracking === null ? null : tracking.cohort.targetProfile, total = tracking === null ? null : tracking.cohort.total, phase = tracking === null ? null : tracking.phase;
