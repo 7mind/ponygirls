@@ -425,6 +425,46 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assert(leg.exists(node => str(node,"Filter").contains("hashed SubPlan")),s"the membership is hashed\n$described")
       }
     },
+    "specified: unit AL (the admitted list), C0: in way Index without a filter and without a scope the plan of admitted reads no generation, asks for an owner's indexing preference at most once a user and scans the sources once; and what OR.R3 and OR.R6 hold of a plan of this way holds beside that: nothing of the reader is read outside admitted, which is one sub-plan executed once, and the membership is one hashed sub-plan read once from it; by meaning and in hybrid mode without a word; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      // What the plan of this statement showed on production on 2026-12-09, at the fixture's size: before the unit a
+      // generation was read and a preference asked for once for each of the reader's sessions, 96 here, of three users.
+      val form=stored(s); val module=retrieval(s)
+      val (users,sources)=(count(s,"SELECT count(*) FROM ch_users").toLong,count(s,"SELECT count(*) FROM ch_sources").toLong)
+      val failures=List.newBuilder[String]
+      var (failed,recorded)=(Set.empty[String],Set.empty[String])
+      /** Holds `holds`, or records what the plan of the cell `label` showed; the first plan that fails a check of
+        * the kind `kind` is recorded whole, once. */
+      def check(holds: Boolean,kind: String,label: String,clue: => String,executed: => String): Unit = if(!holds) {
+        val shown= !failed(kind) && !recorded(label)
+        failures+=s"$kind, $label: $clue"+(if(shown) s"\nthe plan:\n$executed" else "")
+        failed+=kind
+        if(shown) recorded+=label
+      }
+      for(text <- List(semantic,wordless); (generic,memory) <- kinds) {
+        val executed=plan(s,module.candidates(admission(s,"a"),text,form,VectorWay.Index),everything,generic,memory)
+        val label=s"${text.mode}, generic $generic, $memory"
+        val placed=RankedSearches.placed(executed)
+        def scans(relation: String): List[Json] = of(placed,"admitted").filter(node => str(node,"Relation Name")==relation)
+        def described(nodes: List[Json]): String = nodes.map(node => s"${str(node,"Node Type")} of ${loops(node)} loops and ${examined(node)} rows").mkString("; ")
+        // (a) The generation's row is the row's own test's to read (GenerationRows.publishedPiece), not the list's.
+        val generations=scans("ch_generations")
+        check(generations.isEmpty,"(a)",label,s"the plan of admitted reads the generations: ${described(generations)}",executed)
+        // (b) The preference is the owner's: asked of the users, not of each session.
+        val preferences=scans("ponygirls_indexing_preferences")
+        check(preferences.nonEmpty && preferences.map(loops).sum<=users,"(b)",label,s"the plan of admitted asks for an indexing preference ${preferences.map(loops).sum} times, of $users users: ${described(preferences)}",executed)
+        // (c) One pass over the sources.
+        val listed=scans("ch_sources")
+        check(listed.map(loops)==List(1L) && listed.map(examined).sum<=sources,"(c)",label,s"the plan of admitted does not scan the sources once, examining at most the $sources of them: ${described(listed)}",executed)
+        // (d) What the case of OR.R3 and OR.R6 holds of a plan of this way, by its own assertions.
+        check(Try(decidedOnce(executed,ofReader,label)).isSuccess,"(d)",label,"a relation of the reader is scanned outside admitted, or admitted is not one sub-plan that is executed once and read",executed)
+        val leg=of(placed,"ann")
+        val membership=leg.filter(node => str(node,"CTE Name")=="admitted").map(node => (str(node,"Parent Relationship"),loops(node)))
+        check(membership==List(("SubPlan",1L)),"(d)",label,s"the membership is not one sub-plan over admitted, read once: $membership",executed)
+        check(leg.exists(node => str(node,"Filter").contains("hashed SubPlan")),"(d)",label,"the membership is not hashed",executed)
+      }
+      val found=failures.result()
+      assert(found.isEmpty,found.mkString(s"${found.size} of the plans' checks do not hold:\n","\n",""))
+    },
     "specified: OR.R7 ([NF] c3, c5, c6): the count and the leg of way Sessions name the search rows once, in a lateral that asks for a session's rows by its id through the sessions' index, once an admitted session, and read those rows alone; nothing of a session is read outside admitted; the count ends at its cap; in the form text a passing row's reference and vector are read by their keys and the count reads neither; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       for((filter,sessions,rows) <- List((project("narrow"),3L,900L),(project("rare"),30L,9000L)); (generic,memory) <- kinds) {
