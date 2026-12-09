@@ -1,5 +1,6 @@
 package haystack.storage
 
+import haystack.storage.memory.{MemoryItemRepository, MemoryState, MemoryStorage}
 import cats.effect.{IO, Outcome, Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
@@ -161,6 +162,8 @@ object MemoryStorageAdapter extends StorageAdapter {
   val label = "memory"
   private final class Store(wrap: HaystackStorage => HaystackStorage) extends StoreUnderTest {
     private val state = new MemoryState
+    private var retirement = Option.empty[Retirement]
+    private def active: IO[Unit] = IO(state.synchronized(retirement.foreach(held => throw Fault("config", s"the store was migrated to ${held.successor} and retired"))))
     private val sessionsLost = new AtomicBoolean(false)
     /** The account store once its browser sessions are lost: an operation of the store that reads one fails, in a
       * unit of work that only reads as in a transaction. What the imperative core reads of them is not cut: no case of
@@ -180,7 +183,9 @@ object MemoryStorageAdapter extends StorageAdapter {
     def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage = {
       val storage = new MemoryStorage(state, policy, profile, indexing)
       wrap(new HaystackStorage {
-        export storage.{migrate, items, index, background, initializeProjection}
+        export storage.{items, index, background}
+        def migrate(activityProjectId: String): IO[Unit] = active *> storage.migrate(activityProjectId)
+        def initializeProjection: IO[Unit] = active *> storage.initializeProjection
         val accounts: AccountStorage = new AccountStorage {
           def transaction[A](work: AccountStore => A): IO[A] = storage.accounts.transaction(store => work(if (sessionsLost.get) new Sessionless(store) else store))
           def read[A](work: AccountReads => A): IO[A] = storage.accounts.read(store => work(if (sessionsLost.get) new SessionlessReads(store) else store))
@@ -192,7 +197,35 @@ object MemoryStorageAdapter extends StorageAdapter {
       RetrievalStore.memory(new MemoryRetrieval(HaystackStorage.IndexNamespace, profile, CandidatePolicy.candidatesPerLeg, None, state.index, () => Instant.now())))
     def recordedWrites: IO[Long] = IO(state.items.recorded.toLong)
     def loseSessions: IO[Unit] = IO(sessionsLost.set(true))
-    override def source(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MemoryStorage = new MemoryStorage(state, policy, profile, indexing)
+    /** The memory source is a test of the retirement protocol, not a transfer source of the executable. */
+    override def source(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage & StoreExport & StoreRetirement = {
+      val storage = new MemoryStorage(state, policy, profile, indexing)
+      new HaystackStorage with StoreExport with StoreRetirement {
+        export storage.{accounts, items, index, background}
+        def migrate(activityProjectId: String): IO[Unit] = active *> storage.migrate(activityProjectId)
+        def initializeProjection: IO[Unit] = active *> storage.initializeProjection
+        def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] = storage.exporting(bounds) { view =>
+          IO(state.synchronized(Store.this.retirement)).flatMap(held => work(new ExportView {
+            export view.{origin, activityProject, revisions, writes, accounts}
+            val retirement = held
+          }))
+        }
+        def standing: IO[StoreStanding] = IO(state.synchronized {
+          if (state.bound.isEmpty) throw TransferRefused(TransferRefusal.SourceNotCurrent)
+          StoreStanding(state.origin, retirement)
+        })
+        def retire(held: Retirement): IO[Unit] = IO(state.synchronized {
+          require(held.valid, "invalid retirement")
+          if (state.bound.isEmpty) throw TransferRefused(TransferRefusal.SourceNotCurrent)
+          if (retirement.exists(_ != held)) throw TransferRefused(TransferRefusal.SourceRetired)
+          retirement = Some(held)
+        })
+        def restore(held: Retirement): IO[Unit] = IO(state.synchronized {
+          if (retirement.exists(_ != held)) throw TransferRefused(TransferRefusal.SourceRetired)
+          retirement = None
+        })
+      }
+    }
     override def target(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MemoryStorage = new MemoryStorage(state, policy, profile, indexing)
     /** Counted by the in-memory rows themselves, those of a unit that threw included. */
     def imperativeUserWrites: IO[Long] = IO(UnitsOpen.imperativeUserWrites(state.accounts))

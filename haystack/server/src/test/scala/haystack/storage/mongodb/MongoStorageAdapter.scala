@@ -45,12 +45,12 @@ object MongoStorageAdapter extends StorageAdapter {
 
   private final class Store(store: MongoStore, db: MongoDatabase) extends StoreUnderTest {
     private val ledger = new MongoManifestLedger(HaystackStorage.IndexNamespace)
-    def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MongoStorage = MongoStorage(store, policy, profile, indexing)
+    def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MongoStorage = MongoStorage(store, policy, profile, indexing, db.getName)
     override def serving(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MongoStorage = open(policy, profile, indexing)
     override def source(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage & StoreExport =
-      new ObservedImport(open(policy, profile, indexing), store)
+      open(policy, profile, indexing)
     override def target(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage & StoreImport & StoreExport =
-      new ObservedImport(open(policy, profile, indexing), store)
+      open(policy, profile, indexing)
     def unbound(profile: Option[RetrievalProfile]): IO[(ItemRepository, RetrievalStore)] = IO.blocking {
       MongoStorage.prepare(store)
       MongoRetrieval.prepare(store)
@@ -79,11 +79,5 @@ object MongoStorageAdapter extends StorageAdapter {
       val profiler = db.getCollection(Profile)
       profiler.countDocuments(Filters.and(Filters.eq("ns", db.getName + "." + HaystackMongoAccountObserver.Users), Filters.in("op", "insert", "update", "remove")))
     }
-  }
-
-  private final class ObservedImport(storage: MongoStorage, store: MongoStore) extends HaystackStorage with StoreImport with StoreExport {
-    export storage.{migrate, items, accounts, index, background, initializeProjection, importState, beginImport, importRevisions, importWrites, importAccounts, completeImport, retireImport}
-    def exporting[A](bounds: PieceBounds)(work: ExportView => IO[A]): IO[A] =
-      MongoImportObservation.open(store, bounds, "mongodb-test-target")(work)
   }
 }
