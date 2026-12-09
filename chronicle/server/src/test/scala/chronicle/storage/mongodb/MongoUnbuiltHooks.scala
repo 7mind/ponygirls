@@ -3,8 +3,8 @@ package chronicle.storage.mongodb
 import chronicle.*
 import java.util.UUID
 
-/** The members of `ContractStore` that only cases of the parts this storage does not have call: the account plane
-  * and the owner's mutations, uploads, the raw files' port, the archive index, a second registered embedding space,
+/** The members of `ContractStore` that only cases of the parts this storage does not have call: uploads, the raw
+  * files' port, the archive index, a second registered embedding space,
   * the widths of a session's vectors and the stored form of a space's vectors ([[UnbuiltPorts]]). Each raises [[NotBuilt]] and names no unit; a member
   * that is a port is the storage's own answer. */
 trait MongoUnbuiltHooks {

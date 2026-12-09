@@ -16,10 +16,9 @@ import scala.concurrent.duration.*
   * is a port the HTTP layer is given (the ingest; an upload's open, part, commit, abort and status; a collector's
   * report), over a store that fails where a case says, under which the store's real one works ([[FailingArchive]],
   * [[FailingUploads]], [[FailingCollectors]]). Written once and run with those ports on PostgreSQL and on the
-  * in-memory archive. Both legs need PostgreSQL: the HTTP layer is built on Auth and Application, which are built on
-  * Database until slice F5, so the bearer is always resolved there, and the routes whose units are Auth's own (the
-  * account plane, the sessions, an owner's mutation by the job route and by the socket) have no store under them that
-  * a case could make fail. What the worker does is StoreFailureContract's. */
+  * in-memory archive. Both legs use PostgreSQL for authentication. The profile-switch case injects the failure
+  * through `Auth`'s owner-mutation port and checks the account route's separate error handler.
+  * What the worker does is StoreFailureContract's. */
 abstract class StoreFailureHttpContract(memory: Boolean) extends munit.FunSuite {
   import PortOperation.*
   import UploadFixtures.*
