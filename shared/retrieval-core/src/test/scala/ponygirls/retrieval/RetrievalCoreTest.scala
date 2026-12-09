@@ -23,9 +23,9 @@ class RetrievalCoreTest extends munit.FunSuite {
     intercept[RetrievalError](Vectors.dimensions(4001))
   }
   test("BA: RRF k60 deterministic ties and entity best chunk grouping") {
-    val c=List(Fusion.Candidate("b","one",2,0.2),Fusion.Candidate("a","one",2,0.2),Fusion.Candidate("z","two",0,0.0))
+    val c=List(Fusion.Candidate("one",1,2L,0.2),Fusion.Candidate("one",0,2L,0.2),Fusion.Candidate("two",0,0L,0.0))
     val result=Fusion.rank(c,RetrievalMode.Hybrid)
-    assertEquals(result.map(_.candidate.id),List("a","z"))
+    assertEquals(result.map(_.candidate.key),List(("one",0),("two",0)))
     assertEqualsDouble(result.head.score,1.0/61+1.0/62,1e-12)
     assertEquals(Fusion.rank(c.reverse,RetrievalMode.Hybrid),result)
   }

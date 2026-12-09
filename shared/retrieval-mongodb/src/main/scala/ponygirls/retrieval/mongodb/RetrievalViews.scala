@@ -392,9 +392,9 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     val matching = if (words.isEmpty) Vector.empty[Candidate] else sources.aggregate(queries.matching(served, wanted, index.candidatesPerLeg, words), None)
       .map(candidate(_, "found", stored => Fields.number(stored.nested("found"), "score").doubleValue, stored => only(stored, "vector", "d")))
     val candidates = (nearest ++ matching).distinctBy(_.id)
-    val byId = candidates.map(found => found.id -> found).toMap
-    val ranked = Fusion.rank(candidates.toList.map(found => Fusion.Candidate(found.id, found.entity, found.lexical, found.distance)), query.mode)
-    val page = ranked.drop(query.offset).take(query.limit).map(found => byId(found.candidate.id) -> found.score)
+    val byKey = candidates.map(found => (found.entity, found.n) -> found).toMap
+    val ranked = Fusion.rank(candidates.toList.map(found => Fusion.Candidate(found.entity, found.n, found.lexical.toLong, found.distance)), query.mode)
+    val page = ranked.drop(query.offset).take(query.limit).map(found => byKey(found.candidate.key) -> found.score)
     val chunks = chunksAt(page.map((found, _) => (found.chunks, found.n)))
     RetrievalPage(page.map((found, score) => RetrievalHit(Keys.text(found.entity), found.version, found.generation, Some(configured.id), Some(found.space), chunks((found.chunks.id, found.n)), score)),
       ranked.size.toLong, CountScope.CandidateWindow, Some(index.rankingLimit(query.mode)), pending)

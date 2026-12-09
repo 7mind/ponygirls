@@ -36,14 +36,15 @@ class MemoryRetrievalTest extends munit.FunSuite {
     intercept[IllegalStateException](one.read(_ => throw new IllegalStateException("controlled failure")))
     List(one,two).foreach(index => assertEquals(index.read(_.search(query("alpha"),None)).hits.map(_.id),if(index eq one) List("kept") else Nil))
   }
-  test("BA: a chunk matches a text when every word of the text is one of its words, without case; its score counts those words") {
+  test("BA: lexical matching uses English stemming and counts occurrences, not prefixes") {
     val memory=index("words",new MemoryRetrieval.Rows)
     memory.unit(_.put(source("one","Alpha beta-gamma","alpha ALPHA delta")))
     def found(text: String): List[(String,Double)] = memory.unit(_.search(query(text),None)).hits.map(hit => (hit.chunk.text,hit.score))
     assertEquals(found("alpha"),List(("alpha ALPHA delta",2.0)))
     assertEquals(found("GAMMA beta"),List(("Alpha beta-gamma",2.0)))
-    // No stemming, no prefix, and every word is required.
-    List("alph","alphas","alpha epsilon","beta delta").foreach(text => assertEquals(found(text),Nil,text))
+    assertEquals(found("alphas"),List(("alpha ALPHA delta",2.0)))
+    // No implicit prefix; positive items must occur in the same chunk.
+    List("alph","alpha epsilon","beta delta").foreach(text => assertEquals(found(text),Nil,text))
     // A text without a word finds nothing; an empty text finds every source by its first chunk, with score 0.
     assertEquals(found("!?"),Nil)
     assertEquals(found(""),List(("Alpha beta-gamma",0.0)))

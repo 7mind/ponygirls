@@ -82,7 +82,7 @@ object CandidatePolicy {
   val candidatesPerLeg = 1000
   val reciprocalRankConstant = 60
   def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
-  def reciprocal(rank: Int): Double = { RetrievalChecks(rank>=1,"invalid","rank must be positive"); 1.0/(reciprocalRankConstant+rank) }
+  def reciprocal(rank: Int): Double = { RetrievalChecks(rank>=1,"invalid","rank must be positive"); 1.0/(reciprocalRankConstant.toLong+rank) }
 }
 final case class AttributeKey private (value: String)
 object AttributeKey {
@@ -195,17 +195,21 @@ final case class RetrievalPage(hits: List[RetrievalHit],total: Long,countScope: 
 
 /** Deterministic original-vector reranking, RRF and best chunk grouping; diagnostic/in-memory reference. */
 object Fusion {
-  final case class Candidate(id: String,entity: String,lexical: Double,distance: Double)
+  /** `sourceKey` is already encoded; projection ordinal, not chunk id, completes the key. */
+  final case class Candidate(sourceKey: String,ordinal: Int,lexical: Long,distance: Double) {
+    require(ordinal>=0 && lexical>=0)
+    def key: (String,Int) = (sourceKey,ordinal)
+  }
   final case class Ranked(candidate: Candidate,score: Double)
   def rank(candidates: List[Candidate],mode: RetrievalMode): List[Ranked] = {
-    RetrievalChecks(candidates.map(_.id).distinct.size==candidates.size,"invalid","duplicate candidate")
-    val lexical=candidates.sortBy(c => (-c.lexical,c.id)).zipWithIndex.map((c,i) => c.id->(i+1)).toMap
-    val vector=candidates.sortBy(c => (c.distance,c.id)).zipWithIndex.map((c,i) => c.id->(i+1)).toMap
+    RetrievalChecks(candidates.distinctBy(_.key).size==candidates.size,"invalid","duplicate candidate")
+    val lexical=candidates.sortBy(c => (-c.lexical,c.key)).zipWithIndex.map((c,i) => c.key->(i+1)).toMap
+    val vector=candidates.sortBy(c => (c.distance,c.key)).zipWithIndex.map((c,i) => c.key->(i+1)).toMap
     val scored=candidates.map { c => Ranked(c,mode match {
-      case RetrievalMode.Lexical => c.lexical
+      case RetrievalMode.Lexical => c.lexical.toDouble
       case RetrievalMode.Semantic => 1.0-c.distance
-      case RetrievalMode.Hybrid => (if(c.lexical>0) CandidatePolicy.reciprocal(lexical(c.id)) else 0.0)+CandidatePolicy.reciprocal(vector(c.id))
+      case RetrievalMode.Hybrid => (if(c.lexical>0) CandidatePolicy.reciprocal(lexical(c.key)) else 0.0)+CandidatePolicy.reciprocal(vector(c.key))
     }) }
-    scored.groupBy(_.candidate.entity).values.map(_.sortBy(r => (-r.score,r.candidate.id)).head).toList.sortBy(r => (-r.score,r.candidate.entity))
+    scored.groupBy(_.candidate.sourceKey).values.map(_.minBy(r => (-r.score,r.candidate.ordinal))).toList.sortBy(r => (-r.score,r.candidate.sourceKey))
   }
 }
