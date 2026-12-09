@@ -156,6 +156,7 @@ lazy val mongodbRuntime = project.in(file("shared/mongodb-runtime")).dependsOn(s
 // The account storage of shared/service-auth on the ClickHouse engine. Its suites are the account contracts of
 // shared/service-auth (test->test) on an owned server, with the engine's fixtures (test->test).
 lazy val serviceAuthClickhouse = project.in(file("shared/service-auth-clickhouse")).dependsOn(serviceAuth % "compile->compile;test->test", clickhouseRuntime % "compile->compile;test->test").settings(serviceSettings).settings(name := "service-auth-clickhouse")
+lazy val serviceAuthMongodb = project.in(file("shared/service-auth-mongodb")).dependsOn(serviceAuth % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", retrievalMongodb).settings(serviceSettings).settings(name := "service-auth-mongodb")
 lazy val retrievalPostgres = project.in(file("shared/retrieval-postgres")).dependsOn(serviceRuntime, serviceAuth, retrievalCore, modelHttp % "compile->compile;test->test").settings(serviceSettings).settings(name := "retrieval-postgres")
 // The retrieval index on the ClickHouse engine. Its suites take the engine's owned-server fixtures and the contract suites by test-to-test dependencies,
 // and the account adapter for one suite (ClickHouseAccountLayoutSuite: the index over that adapter's own preference rows); its main code depends on neither.
@@ -267,7 +268,7 @@ lazy val ontologyServer = project.in(file("ontology/server")).dependsOn(ontology
   assembly / mainClass := Some("ontology.Main"),
   assembly / assemblyJarName := "ontology-server.jar"
 )
-lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
+lazy val root = project.in(file(".")).aggregate(ontologyContracts, ontologyServer, baboonRuntime, contracts, chronicleServer, losslessJson, manureStorage, serviceRuntime, serviceAuth, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime, serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, retrievalMongodb, serviceAuthMongodb, haystackContracts, blabberContracts, manureContracts, ritesContracts, haystackServer, blabberServer, manureServer, ritesServer).settings(
   name := "backend-foundation",
   publish / skip := true,
   cleanFiles += baseDirectory.value / "target" / "contracts-coassembly.jar",
