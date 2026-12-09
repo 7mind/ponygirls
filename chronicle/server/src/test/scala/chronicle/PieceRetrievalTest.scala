@@ -910,6 +910,74 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       assert(level.map(_.session).distinct.size==tiedSessions && level.take(window-first).map(_.id).toSet!=level.sortBy(_.id.toString).take(window-first).map(_.id).toSet,"the order of the ids alone cuts the window otherwise")
       assertEquals(scored(s,module.candidates(admission(s,"a",project("rare")),semantic,form,VectorWay.Sessions)),truth.take(window))
       assertEquals(scored(s,module.candidates(admission(s,"a",none,Some(f.rare++f.hidden)),semantic,form,VectorWay.Scope)),truth.take(window))
+    },
+    "specified: unit AL (the admitted list), ruling 4, a published generation that names no row: a source that is no tombstone, of an owner the reader may read, whose published generation is set and names no row of the generations, which no writer of the server leaves, is a row of the list of ids and none of the relation, and the count that chooses the form of the word leg counts it with the list alone: with as many of them as bring the list to half of the sources whose published generation is set, the walk with the list reads the word lists through the word index where the walk with the relation reads them through both indexes; with either, a search by meaning and a hybrid search with a word have the same candidates and the same rows of the word leg and answer the same page, in the same order with the same total and without a refusal, and nothing is of a session so repointed, whose rows stand as they were and gave the first hit before" -> { (s,f) =>
+      // Today's behaviour, held as it is: the list is not given a test of the generation's row, which every search
+      // would pay for a state that no writer leaves and in which no answer differs (PostgresSearch.admittedIds).
+      val form=stored(s); val module=retrieval(s)
+      val texts=List("by meaning" -> semantic,"hybrid with a word" -> hybrid("half"))
+      def walk(built: Admission,text: PieceText): SearchStatement = module.candidates(built,text,form,VectorWay.Index)
+      /** What a read of `text` under `built` answers through the agents' page, as a door runs it (the read's passes,
+        * `PieceRetrieval.run`): the page's rows in their order, each with the total, the leg's rows, the session,
+        * the piece, the generation, the revision and the score; or the refusal. */
+      def answered(built: Admission,text: PieceText): Either[(String,String),List[(Long,Long,UUID,UUID,UUID,Int,java.math.BigDecimal)]] = Try(IndexedRead.transaction(s.db) { c =>
+        Sql.exec(c,s"SET LOCAL work_mem='$roomy'")
+        SemanticLeg.configure(c,SemanticLegBudget.production)
+        module.run(c,built,text,form)(s.search.pageStatement(_,SearchQuery("",text.mode,none,pageRows,0)))(r =>
+          (r.getLong("total"),r.getLong("ann_rows"),r.getObject("session_id",classOf[UUID]),r.getObject("id",classOf[UUID]),r.getObject("generation",classOf[UUID]),r.getInt("revision"),r.getBigDecimal("score")))(_.head._2)
+      }).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other }
+      // Before: the list and the relation hold the reader's ten sessions. The session to repoint is the reader's
+      // first hit by meaning.
+      val listed=admission(s,"c"); val joined=listed.copy(ids=None)
+      assertEquals((ids(s,walk(listed,semantic),"admitted").toSet,ids(s,walk(joined,semantic),"admitted").toSet),(f.hidden.toSet,f.hidden.toSet))
+      val repointed=answered(listed,semantic).toOption.flatMap(_.headOption).map(_._3).getOrElse(fail("the reader's search by meaning has no hit"))
+      val (held,absent)=(published(s,repointed),UUID.randomUUID())
+      // The archive's sources whose published generation is set: its 106 published sessions and its tombstone. And
+      // as many further sources of the reader as bring the list to half of them all: 87.
+      val pointers=count(s,"SELECT count(*) FROM ch_sources WHERE published IS NOT NULL")
+      assertEquals((f.hidden.size,pointers),(10,107))
+      val further=List.fill(pointers-2*f.hidden.size)(UUID.randomUUID())
+      assert(f.hidden.contains(repointed) && further.nonEmpty && count(s,"SELECT count(*) FROM ch_generations WHERE id=?",absent)==0,s"$repointed, ${further.size} further sources")
+      s.db.transaction { c =>
+        Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",absent,repointed)
+        Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,published) SELECT x,'c','a published generation that names no row, '||x,? FROM unnest(?::uuid[]) x",absent,literal(further))
+      }
+      try {
+        // What differs: the sessions of admitted, and with them the first of the two counts of the gate, and its choice.
+        val (withList,withRelation)=(walk(listed,hybrid("half")),walk(joined,hybrid("half")))
+        assertEquals((ids(s,withList,"admitted").toSet,ids(s,withRelation,"admitted").toSet),(f.hidden.toSet++further,f.hidden.toSet-repointed),"the sessions of admitted: with the list, with the relation")
+        def gate(statement: SearchStatement): (Long,Long,Boolean) =
+          read(s,statement,"SELECT (SELECT count(*) FROM admitted),(SELECT count(*) FROM ch_sources p WHERE p.published IS NOT NULL),(SELECT by_words FROM form)")(r => (r.getLong(1),r.getLong(2),r.getBoolean(3))).head
+        // With the list the reader's ten sessions, the repointed one among them, and the 87 further sources, of 194;
+        // with the relation the nine sessions whose published generation has its row.
+        assertEquals((gate(withList),gate(withRelation)),((97L,194L,true),(9L,194L,false)),
+          "the two counts of the gate and the form it gives (true: through the word index): with the list, with the relation")
+        // What does not: the rows. No candidate is of the repointed session, and the candidates are the same.
+        for((label,text) <- texts) {
+          def candidates(built: Admission): List[(UUID,UUID)] = read(s,walk(built,text),"SELECT id,session_id FROM scored")(r => (uuid(r,1),uuid(r,2)))
+          val (ofList,ofRelation)=(candidates(listed),candidates(joined))
+          assertEquals((ofList.count(_._2==repointed),ofRelation.count(_._2==repointed)),(0,0),s"$label: the candidates of the repointed session, with the list and with the relation")
+          assert(ofRelation.size>=window && ofList.toSet==ofRelation.toSet,s"$label: ${ofList.size} candidates with the list, ${ofRelation.size} with the relation, ${ofList.toSet.intersect(ofRelation.toSet).size} of them the same")
+        }
+        // The word leg, through the word index with the list and through both indexes with the relation: the pieces
+        // of the nine sessions that hold the word, as the exact search admits them, and the best of them.
+        val truth=matching(s,"c",none,"half")
+        assertEquals(truth.size,(f.hidden.size-1)*150)
+        for((label,statement) <- List("with the list" -> withList,"with the relation" -> withRelation)) {
+          val rows=relations(s,statement,roomy,"matched","lexical")
+          assertEquals((rows("matched").toSet,rows("lexical").toSet),(truth.toSet,truth.take(window).toSet),s"the word leg $label")
+        }
+        // The answers: the same page, of a full leg, with no hit of the repointed session.
+        for((label,text) <- texts) {
+          val (ofList,ofRelation)=(answered(listed,text),answered(joined,text))
+          assert(ofRelation.exists(page => page.nonEmpty && page.forall(row => row._1>=page.size && row._2==window.toLong)),s"$label, with the relation: $ofRelation")
+          assertEquals(ofList,ofRelation,s"$label: the page with the list is the page with the relation")
+          assert(ofList.exists(_.forall(_._3!=repointed)),s"$label: a hit of the repointed session")
+        }
+      } finally s.db.transaction { c =>
+        Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",held,repointed)
+        Sql.exec(c,"DELETE FROM ch_sources WHERE id=ANY(?::uuid[])",literal(further))
+      }
     }
   )
 
