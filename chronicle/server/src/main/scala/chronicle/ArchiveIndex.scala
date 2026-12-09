@@ -491,8 +491,26 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
       LEFT JOIN ch_jobs j ON j.session_id=s.id AND j.revision=s.revision AND j.profile=profile.profile
       CROSS JOIN ${IndexedJobRead.effective("j","s.owner","policy.indexing_allowed")} effective WHERE ${archive.visible}${if(named) " AND s.id=ANY(?::uuid[])" else ""})"""
   private def annRows(index: Int): String = s"ann_rows_$index"
-  /** A search row `ch` that is a piece of the published generation of corpus row `c` (which holds its lineage and version). */
-  private val published=s"(c.indexing_allowed AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","ch")})"
+  /** What a term's leg carries of a search row `ch`. */
+  private val legRow="ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal"
+  /** The rows of a term's visible set, from the sessions' side: the admitted sessions `c`, the rows of the page's
+    * `corpus` whose owner's indexing is on and that pass `restrictions`, the expression's required fields; and of
+    * each, in a lateral subquery, its search rows `ch`, asked for by the session's id, that are pieces of its
+    * published generation (the corpus's row holds its lineage and version), are of a profile of the configured
+    * space and, of the form `piece`, hold a vector of the configured dimensions. `columns`: what the subquery gives
+    * of a row. `reach`: the joins by which a reader reaches something of each such row.
+    *
+    * `OFFSET 0` keeps the subquery one of its own: it is executed for an admitted session and for no other, at most
+    * once a session, whatever is estimated of the corpus, and what admits a session names `c` alone and is decided
+    * once a session. Written as a join of the corpus with the search rows, the planner was free to scan every search
+    * row of the table and to hash the sessions against them, and did so on an archive of a size, where a restriction
+    * admitted a few sessions. How a session's rows are reached stays the planner's choice by cost; for a condition
+    * on the session's id it is the sessions' index, `ch_search_session`, unless the table is cheaper to scan.
+    * Arguments: the space, then those of `restrictions`. */
+  private def visibleRows(columns: String,stored: StoredVector,reach: String,restrictions: String): String = {
+    val sized=stored match { case StoredVector.Piece => s" AND vector_dims(ch.embedding)=${SearchPolicy.dimensions(config)}"; case _: StoredVector.Text => "" }
+    s"corpus c CROSS JOIN LATERAL(SELECT $columns FROM ch_search_chunks ch WHERE ch.session_id=c.id AND ${GenerationRows.piece("c.published","c.lineage","c.lineage_version","ch")} AND ${IndexProfiles.compatibleSql("ch.profile")}$sized OFFSET 0) ch$reach WHERE c.indexing_allowed AND ($restrictions)"
+  }
   /** What the index pass of a semantic leg asks of each row `ch` the vector index returns, beside its profile: that its
     * session is one of the corpus whose owner's indexing is on and that passes the metadata restrictions, and then that
     * the row is a piece of that session's published generation. The same rows as `EXISTS corpus c: c.id=ch.session_id
@@ -512,21 +530,26 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
     * passing the metadata restrictions, of a compatible profile, counted up to the second pass's cap. Of the form
     * `piece` the rows that hold a vector of the configured dimensions; of the form `text` every such search row,
     * with or without a reference, so that a served piece that has lost its reference makes a leg short
-    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R12). */
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R12): the count reads no reference and no
+    * vector. It reads the corpus, and then the search rows of the admitted sessions, session by session
+    * ([[visibleRows]]), until as many as the cap have passed. What is bounded is the number counted: a row of an
+    * admitted session that fails a row's test is read and does not count. */
   private def visibleCount(c: Connection,reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,stored: StoredVector): Long = {
     val restrictions=expression(parsed.candidateFilter,_ => throw DomainError("query","text in candidate metadata restriction"))
-    val vector=stored match { case StoredVector.Piece => s"vector_dims(ch.embedding)=${SearchPolicy.dimensions(config)} AND "; case _: StoredVector.Text => "" }
-    Sql.one(c,s"WITH ${corpus(tagsInCorpus(query,parsed),named=false)} SELECT count(*) FROM (SELECT 1 FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE $vector${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) LIMIT ?) visible",
+    Sql.one(c,s"WITH ${corpus(tagsInCorpus(query,parsed),named=false)} SELECT count(*) FROM (SELECT 1 FROM ${visibleRows("1",stored,"",restrictions.text)} LIMIT ?) visible",
       (List[Sql.Param](reader,reader,reader,EmbeddingSpaceDescriptor.from(config.embedding).id)++restrictions.args++List(SemanticLeg.visibleCap(budget)))*)(_.getLong(1)).get
   }
 
   /** `passes`: the terms (by index) whose windows are evaluated otherwise than by the first pass through the index.
     * `stored`: the stored form of the vectors of the configured embedding space. Of the form `piece` an operand's leg
-    * is the statement of the release before the form `text`. Of the form `text` its index pass scans the space's vector
-    * table and takes each entry's pieces that pass the leg's tests ([[StoredVector.Text.nearest]]), and its exact
-    * pass reaches each piece's vector through its reference; in both an operand's `distance`, by which its sessions
-    * are ranked, is the operator's between the stored vector and the query's converted one, never a value of the
-    * index's own arithmetic (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R11, SV.R15). */
+    * through the index is the statement of the release before the form `text`. Of the form `text` its index pass scans
+    * the space's vector table and takes each entry's pieces that pass the leg's tests ([[StoredVector.Text.nearest]]).
+    * An exact pass, of either form, ranks the term's visible set as it is read from the sessions' side
+    * ([[visibleRows]]): of the form `piece` by each row's own vector, of the form `text` by the vector that the row's
+    * reference names, each read by its key for a row that passed ([[StoredVector.Text.keyed]]). In both forms an
+    * operand's `distance`, by which its sessions are ranked, is the operator's between the stored vector and the
+    * query's converted one, never a value of the index's own arithmetic
+    * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R11, SV.R15). */
   private def compile(reader: String,query: ArchiveQuery,parsed: ParsedArchiveExpression,vectors: List[ArchiveVector],position: Option[ArchiveCursor],witnesses: Boolean,stored: Option[StoredVector],passes: Map[Int,LegPass]=Map.empty): ArchiveSql = {
     val ranked=relevanceOrdered(query,parsed)
     val semantic=parsed.mode!=SearchMode.Lexical
@@ -574,13 +597,13 @@ final class PostgresArchiveIndex(db: Database,archive: PostgresArchive,config: C
             ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND ${indexPassTests(restrictions.text)} ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT ${SearchPolicy.candidatesPerLeg})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args; args+=value
           case (StoredVector.Piece,LegPass.Exact) =>
-            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published WHERE vector_dims(ch.embedding)=$dimensions AND ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text}) ORDER BY distance,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})"
+            ctes+=s"a$index AS MATERIALIZED(SELECT $legRow,ch.embedding <=> ?::vector AS distance FROM ${visibleRows(s"$legRow,ch.embedding",StoredVector.Piece,"",restrictions.text)} ORDER BY distance,${SearchPolicy.tieBreakSql("ch.")} LIMIT ${SearchPolicy.candidatesPerLeg})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args
           case (text: StoredVector.Text,LegPass.Index) =>
             ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,${text.output("v.embedding")} AS distance FROM ${text.nearest(s"${IndexProfiles.compatibleSql("ch.profile")} AND ${indexPassTests(restrictions.text)}",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args; args+=value
           case (text: StoredVector.Text,LegPass.Exact) =>
-            ctes+=s"a$index AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.distance FROM ${text.exact("ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal",s"corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND $published${text.referred("ch.id")} WHERE ${IndexProfiles.compatibleSql("ch.profile")} AND (${restrictions.text})",SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)})"
+            ctes+=s"a$index AS MATERIALIZED(SELECT $legRow,ch.distance FROM ${text.exact(legRow,visibleRows(legRow,text,text.keyed("ch.id"),restrictions.text),SearchPolicy.tieBreakSql("ch."),SearchPolicy.candidatesPerLeg)})"
             args+=value; args+=EmbeddingSpaceDescriptor.from(config.embedding).id; args++=restrictions.args
         }
       }
