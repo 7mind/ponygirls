@@ -1,0 +1,243 @@
+diff --git a/packages/coding-agent/docs/extensions.md b/packages/coding-agent/docs/extensions.md
+index dfebf28..9feb0a5 100644
+--- a/packages/coding-agent/docs/extensions.md
++++ b/packages/coding-agent/docs/extensions.md
+@@ -353,10 +353,12 @@ The model request runs these hooks in order:
+ 
+ 1. `context` (can modify conversation messages)
+ 2. `context_with_system` (can modify the full transcript)
+-3. `before_provider_headers` (can mutate headers)
+-4. `before_provider_request` (can inspect or replace the payload)
+-5. `after_provider_response` (status and headers of each HTTP response, including errors and retried attempts; successful responses fire before their stream is consumed)
+-6. `provider_stream_event` (raw parsed stream events) and `message_start` / `message_update` / `message_end` for the assistant message
++3. `prompt_cache_retention` (can set an otherwise unset request option)
++4. `prompt_cache_request` (observes that option immediately before dispatch)
++5. `before_provider_headers` (can mutate headers)
++6. `before_provider_request` (can inspect or replace the payload)
++7. `after_provider_response` (status and headers of each HTTP response, including errors and retried attempts; successful responses fire before their stream is consumed)
++8. `provider_stream_event` (raw parsed stream events) and `message_start` / `message_update` / `message_end` for the assistant message
+ 
+ A tool call that executes runs these hooks in order:
+ 
+@@ -421,7 +423,7 @@ Handlers run in extension load order, then registration order. Some events notif
+ | Chained transformation | Later handlers receive the value returned by earlier `input`, `context`, `context_with_system`, `message_end`, `tool_result`, `before_provider_request`, and `compaction_settings` handlers. |
+ | Gate | A handled input, blocked tool call, cancelled session operation, or handled `user_bash` command stops that operation's normal fallback path. |
+ | Actionable boundary | Each `turn_end` or `agent_before_settle` handler sees the entries and continuation decision proposed so far. |
+-| Last override | The last `cache_warming_decision` handler that returns an action wins. |
++| Last override | The last `cache_warming_decision` handler that returns an action or `prompt_cache_retention` handler that returns a retention wins for that event. |
+ 
+ Notification handlers should not perform slow work on a streaming event. Transform handlers should preserve fields they do not intentionally own, and gate handlers should fail closed when their safety decision cannot be made.
+ 
+@@ -867,6 +869,14 @@ pi.on("context_with_system", async (event, ctx) => {
+ 
+ Rules: keep a system message at index 0 (providers read the prompt and initial tool declarations there; Pi reports an error if a handler drops it). Removing a system message removes the tool declarations and section patches it carries. Check your output with `getCurrentSystemPrompt()` and `getCurrentTools()` from `@earendil-works/pi-ai`. Handlers run in extension load order; a `systemPrompt` forced from `before_agent_start` is still projected onto the request afterwards.
+ 
++#### prompt_cache_retention / prompt_cache_request
++
++These events apply to ordinary conversation requests, not cache warming, compaction, branch summaries, or direct model calls. Both expose the actual routed request model in `event.model`; treat it as read-only.
++
++`prompt_cache_retention` only runs when the request has no explicit `cacheRetention`. Return `{ cacheRetention: "short" }`, `{ cacheRetention: "long" }`, or `{ cacheRetention: "none" }`. The last valid answer wins and applies to both the request and its cache warmer. Returning nothing abstains. If nobody answers, the option stays undefined and the provider applies its usual defaults.
++
++`prompt_cache_request` is notification-only. `event.cacheRetention` is the option passed to the model runtime, possibly `undefined`, not a claim about what the provider uses. `event.startedAt` is the wall-clock time in milliseconds captured once just before notification and dispatch to the model runtime, not the network send time. Handlers are awaited; keep them fast.
++
+ #### before_provider_headers
+ 
+ Fired after the outgoing HTTP headers are assembled. Use it to add, override, or remove request headers.
+diff --git a/packages/coding-agent/src/core/extensions/index.ts b/packages/coding-agent/src/core/extensions/index.ts
+index fee5a8c..64cd69f 100644
+--- a/packages/coding-agent/src/core/extensions/index.ts
++++ b/packages/coding-agent/src/core/extensions/index.ts
+@@ -140,6 +140,9 @@ export type {
+ 	ProjectTrustEventDecision,
+ 	ProjectTrustEventResult,
+ 	ProjectTrustHandler,
++	PromptCacheRequestEvent,
++	PromptCacheRetentionEvent,
++	PromptCacheRetentionEventResult,
+ 	// Provider Registration
+ 	ProviderConfig,
+ 	ProviderModelConfig,
+diff --git a/packages/coding-agent/src/core/extensions/runner.ts b/packages/coding-agent/src/core/extensions/runner.ts
+index 87db58f..95d7ab7 100644
+--- a/packages/coding-agent/src/core/extensions/runner.ts
++++ b/packages/coding-agent/src/core/extensions/runner.ts
+@@ -4,6 +4,7 @@
+ 
+ import type { AgentMessage, AgentTool } from "@earendil-works/pi-agent-core";
+ import {
++	type CacheRetention,
+ 	getCurrentSystemMessage,
+ 	type ImageContent,
+ 	type Model,
+@@ -77,6 +78,8 @@ import type {
+ 	ProjectTrustContext,
+ 	ProjectTrustEvent,
+ 	ProjectTrustEventResult,
++	PromptCacheRetentionEvent,
++	PromptCacheRetentionEventResult,
+ 	ProviderConfig,
+ 	RegisteredCommand,
+ 	RegisteredTool,
+@@ -198,6 +201,7 @@ type RunnerEmitEvent = Exclude<
+ 	| ContextEvent
+ 	| ContextWithSystemEvent
+ 	| CacheWarmingDecisionEvent
++	| PromptCacheRetentionEvent
+ 	| CompactionSettingsEvent
+ 	| BeforeProviderRequestEvent
+ 	| BeforeProviderHeadersEvent
+@@ -1219,6 +1223,34 @@ export class ExtensionRunner {
+ 		return settings;
+ 	}
+ 
++	async emitPromptCacheRetention(event: PromptCacheRetentionEvent): Promise<CacheRetention | undefined> {
++		const ctx = this.createContext();
++		let cacheRetention: CacheRetention | undefined;
++
++		for (const { ext, handlers } of snapshotEventHandlers(this.extensions, event.type)) {
++			for (const handler of handlers) {
++				try {
++					const result = (await handler(event, ctx)) as PromptCacheRetentionEventResult | undefined;
++					if (result === undefined) continue;
++					const retention = result.cacheRetention;
++					if (retention !== "short" && retention !== "long" && retention !== "none") {
++						throw new Error('Expected cacheRetention to be "short", "long", or "none"');
++					}
++					cacheRetention = retention;
++				} catch (err) {
++					this.emitError({
++						extensionPath: ext.path,
++						event: event.type,
++						error: err instanceof Error ? err.message : String(err),
++						stack: err instanceof Error ? err.stack : undefined,
++					});
++				}
++			}
++		}
++
++		return cacheRetention;
++	}
++
+ 	async emitMessageEnd(event: MessageEndEvent): Promise<AgentMessage | undefined> {
+ 		const ctx = this.createContext();
+ 		let currentMessage = event.message;
+diff --git a/packages/coding-agent/src/core/extensions/types.ts b/packages/coding-agent/src/core/extensions/types.ts
+index 1a3a910..0fd88f4 100644
+--- a/packages/coding-agent/src/core/extensions/types.ts
++++ b/packages/coding-agent/src/core/extensions/types.ts
+@@ -22,6 +22,7 @@ import type {
+ 	Api,
+ 	AssistantMessageEvent,
+ 	AssistantMessageEventStream,
++	CacheRetention,
+ 	ClassifierApi,
+ 	ConstrainedSamplingConfig,
+ 	ImageApi,
+@@ -991,6 +992,22 @@ export interface ContextWithSystemEvent {
+ 	messages: AgentMessage[];
+ }
+ 
++/** Resolve an unset cache retention for an ordinary conversation request. */
++export interface PromptCacheRetentionEvent {
++	readonly type: "prompt_cache_retention";
++	readonly model: Model<Api>;
++}
++
++/** Notification immediately before dispatching an ordinary conversation request. */
++export interface PromptCacheRequestEvent {
++	readonly type: "prompt_cache_request";
++	readonly model: Model<Api>;
++	/** The option passed to the runtime; undefined leaves provider defaults in effect. */
++	readonly cacheRetention: CacheRetention | undefined;
++	/** Wall-clock milliseconds captured just before notifying observers. */
++	readonly startedAt: number;
++}
++
+ /** Fired before a provider request is sent. Can replace the payload. */
+ export interface BeforeProviderRequestEvent {
+ 	type: "before_provider_request";
+@@ -1507,6 +1524,8 @@ export type ExtensionEvent =
+ 	| ContextEvent
+ 	| ContextWithSystemEvent
+ 	| CacheWarmingDecisionEvent
++	| PromptCacheRetentionEvent
++	| PromptCacheRequestEvent
+ 	| BeforeProviderRequestEvent
+ 	| BeforeProviderHeadersEvent
+ 	| AfterProviderResponseEvent
+@@ -1544,6 +1563,10 @@ export interface ContextEventResult {
+ export type TurnEndEventResult = BoundaryResult;
+ export type AgentBeforeSettleEventResult = BoundaryResult;
+ 
++export interface PromptCacheRetentionEventResult {
++	cacheRetention: CacheRetention;
++}
++
+ export type BeforeProviderRequestEventResult = unknown;
+ 
+ export type { CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult } from "../cache-warmer.ts";
+@@ -1760,6 +1783,11 @@ export interface ExtensionAPI {
+ 		event: "cache_warming_decision",
+ 		handler: ExtensionHandler<CacheWarmingDecisionEvent, CacheWarmingDecisionEventResult>,
+ 	): () => void;
++	on(
++		event: "prompt_cache_retention",
++		handler: ExtensionHandler<PromptCacheRetentionEvent, PromptCacheRetentionEventResult>,
++	): () => void;
++	on(event: "prompt_cache_request", handler: ExtensionHandler<PromptCacheRequestEvent>): () => void;
+ 	on(
+ 		event: "before_provider_request",
+ 		handler: ExtensionHandler<BeforeProviderRequestEvent, BeforeProviderRequestEventResult>,
+diff --git a/packages/coding-agent/src/core/index.ts b/packages/coding-agent/src/core/index.ts
+index fe82f56..a5fdaaa 100644
+--- a/packages/coding-agent/src/core/index.ts
++++ b/packages/coding-agent/src/core/index.ts
+@@ -74,6 +74,9 @@ export {
+ 	type LoadExtensionsResult,
+ 	type MessageRenderer,
+ 	type NormalizedBuildSystemPromptOptions,
++	type PromptCacheRequestEvent,
++	type PromptCacheRetentionEvent,
++	type PromptCacheRetentionEventResult,
+ 	type RegisteredCommand,
+ 	type SessionBeforeCompactEvent,
+ 	type SessionBeforeForkEvent,
+diff --git a/packages/coding-agent/src/core/sdk.ts b/packages/coding-agent/src/core/sdk.ts
+index a190125..c41dcbf 100644
+--- a/packages/coding-agent/src/core/sdk.ts
++++ b/packages/coding-agent/src/core/sdk.ts
+@@ -418,7 +418,20 @@ export async function createAgentSession(options: CreateAgentSessionOptions = {}
+ 			// shallow-copy the messages array or refresh the model object without changing
+ 			// the provider request, so top-level object identity is not a valid cache key.
+ 			if (options?.sessionId === sessionManager.getSessionId()) {
++				const runner = extensionRunnerRef.current;
++				if (requestOptions.cacheRetention === undefined && runner?.hasHandlers("prompt_cache_retention")) {
++					const cacheRetention = await runner.emitPromptCacheRetention({ type: "prompt_cache_retention", model });
++					if (cacheRetention !== undefined) requestOptions.cacheRetention = cacheRetention;
++				}
+ 				cacheWarmer.start({ model, context, options: requestOptions }, cacheContextIsCurrent(model));
++				if (runner?.hasHandlers("prompt_cache_request")) {
++					await runner.emit({
++						type: "prompt_cache_request",
++						model,
++						cacheRetention: requestOptions.cacheRetention,
++						startedAt: Date.now(),
++					});
++				}
+ 			}
+ 			return modelRuntime.streamSimple(model, context, requestOptions);
+ 		},
+diff --git a/packages/coding-agent/src/index.ts b/packages/coding-agent/src/index.ts
+index 03310c2..3c33773 100644
+--- a/packages/coding-agent/src/index.ts
++++ b/packages/coding-agent/src/index.ts
+@@ -149,6 +149,9 @@ export type {
+ 	ProjectTrustEventDecision,
+ 	ProjectTrustEventResult,
+ 	ProjectTrustHandler,
++	PromptCacheRequestEvent,
++	PromptCacheRetentionEvent,
++	PromptCacheRetentionEventResult,
+ 	ProviderConfig,
+ 	ProviderModelConfig,
+ 	ProviderStreamEvent,

@@ -17,6 +17,8 @@ import { HISTORY_CHANNEL, type HistoryRequest } from "./src/history.ts";
 import { CUSTOM_NOTICE, NoticeDelivery, type NoticeSink } from "./src/notice-delivery.ts";
 import { renderNotice, renderSpawnCall, renderSpawnResult } from "./src/render.ts";
 import { Supervisor, TOOL_RESULT_MAX, type AgentView, type CallerId } from "./src/supervisor.ts";
+import type { PromptCacheRequest } from "./src/cache-window.ts";
+import { requestPromptCachePreference } from "../prompt-cache-preference.ts";
 import type { GateSpecInput, ReviewSpecInput } from "./src/gate.ts";
 import { instructionsFromPromptOptions, parseSelection } from "./src/instructions.ts";
 import { defaultSupervisorPolicy, validateAllowedTools, validateSchedulerLimits, validateWorktreeRoot, type SupervisorPolicy } from "./src/policy.ts";
@@ -134,7 +136,8 @@ interface SessionBinding {
   /** Skills and context files pi loaded for the current run (what children can receive). */
   instructions: InstructionSet | null;
   /** The start of the governing model's latest provider request; null before any. */
-  requestStartedAt: number | null;
+  lastCacheRequest: PromptCacheRequest | null;
+  workerCacheRetention: (provider: string) => ReturnType<typeof requestPromptCachePreference>;
   notices: NoticeDelivery;
   ui: ExtensionContext["ui"] | null;
   statusTimer: ReturnType<typeof setTimeout> | null;
@@ -266,6 +269,11 @@ export default function (pi: ExtensionAPI): void {
     binding.childContext = () => active() ? contextHost?.current() : undefined;
     contextHost?.attach(scope);
     binding.prepareDelegatedCall = (call) => prepareThroughEventBus(pi.events, call);
+    binding.workerCacheRetention = (provider) => {
+      const current = binding.currentCtx;
+      if (current === null || !active()) return undefined;
+      return requestPromptCachePreference(pi.events, provider, current);
+    };
     finishHandoff?.();
     binding.onSupervisorChange = () => {
       if (!binding.governingActive) return;
@@ -336,7 +344,8 @@ export default function (pi: ExtensionAPI): void {
     const store = new FileRunStore(rootDir, sessionId);
     const binding: SessionBinding = {
       sessionId, rootDir, supervisor: null as unknown as Supervisor, model: null, modelRegistry: ctx.modelRegistry, backends, cwd: ctx.cwd, instructions: null,
-      requestStartedAt: null,
+      lastCacheRequest: null,
+      workerCacheRetention: () => undefined,
       projectTrusted: ctx.isProjectTrusted(),
       ui: ctx.ui, statusTimer: null, currentCtx: ctx, pane: new CustomViewToggle(), governingBaseCtx: null, governingActive: true, providerActive: true,
       prepareDelegatedCall: (call) => prepareThroughEventBus(pi.events, call),
@@ -372,7 +381,8 @@ export default function (pi: ExtensionAPI): void {
       workerProjectTrusted: () => binding.projectTrusted,
       // Pi reads the retention of this process's cache entries from its environment.
       cacheRetention: process.env["PI_CACHE_RETENTION"],
-      governorRequestStartedAt: () => binding.requestStartedAt,
+      workerCacheRetention: (provider) => binding.workerCacheRetention(provider),
+      governorCacheRequest: () => binding.lastCacheRequest,
       governingRegistry: () => {
         if (!binding.governingActive || !binding.governingBaseCtx) return null;
         const base = binding.governingBaseCtx;
@@ -875,11 +885,9 @@ export default function (pi: ExtensionAPI): void {
     binding.supervisor.cancelCallerWaits(caller);
   });
 
-  // The prompt cache of the governing model lives from the start of its latest request; its waits end within that.
-  pi.on("message_start", (event, ctx) => {
-    if (event.message.role !== "assistant") return;
+  pi.on("prompt_cache_request", (event, ctx) => {
     const binding = bindings.get(ctx.sessionManager.getSessionId());
-    if (binding) binding.requestStartedAt = event.message.timestamp;
+    if (binding) binding.lastCacheRequest = { startedAt: event.startedAt, cacheRetention: event.cacheRetention };
   });
 
   pi.on("session_shutdown", async (event, ctx) => {

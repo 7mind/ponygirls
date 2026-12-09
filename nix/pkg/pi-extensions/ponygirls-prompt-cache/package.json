@@ -1,0 +1,10 @@
+{
+  "name": "ponygirls-prompt-cache",
+  "version": "0.1.0",
+  "description": "Per-provider prompt-cache retention preferences for Pi",
+  "type": "module",
+  "engines": { "node": ">=24" },
+  "dependencies": { "@ponygirls/pi-settings": "0.1.0", "@ponygirls/pi-ui": "0.1.0" },
+  "peerDependencies": { "@earendil-works/pi-coding-agent": "*", "@earendil-works/pi-ai": "*" },
+  "scripts": { "test": "node --test tests/*.test.ts" }
+}

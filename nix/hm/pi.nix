@@ -171,9 +171,8 @@ let
     # PI_CACHE_RETENTION=long asks the provider for prompt-cache entries that live an hour, not five minutes: a
     # request more than five minutes after the one before wrote its whole prompt to the cache again, and such
     # requests wrote 58% of the cache-write tokens of the governing sessions and 70% of those of subagents
-    # (measured on 7 December 2026; Haystack ponygirls:fact-pi-prompt-cache-rewrites-by-cause). An entry costs
-    # 1.6 times as much to write. On trial: a session started with the variable set to anything else, or to
-    # nothing, keeps the short entries.
+    # (measured on 7 December 2026; Haystack ponygirls:fact-pi-prompt-cache-rewrites-by-cause). This remains
+    # the adapter baseline when no scoped /prompt-cache override applies, including outside session requests.
     postBuild = ''
       wrapProgram $out/bin/pi \
         --prefix PATH : ${ddgsPython}/bin \
@@ -1156,6 +1155,7 @@ in
             "${piExtensions}/ponygirls-quirk-kimi-401-retry.ts"
             # /fast on|off|status: persistent OpenAI priority processing, without changing reasoning.
             "${piExtensions}/ponygirls-openai-fast.ts"
+            "${piExtensions}/ponygirls-prompt-cache"
             # Select Codex's advertised maximum context override through live discovery.
             "${piExtensions}/ponygirls-codex-limits"
             # Visible scope clarification after Codex's cyber-risk flag, capped at two continuations.
