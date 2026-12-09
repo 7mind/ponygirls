@@ -3,8 +3,10 @@ package ponygirls.mongodb
 import com.mongodb.ConnectionString
 import java.nio.charset.StandardCharsets.UTF_8
 import java.nio.file.{Files, Path}
+import java.util.Locale
 import ponygirls.runtime.{AdmissionConfig, RuntimeFailure}
 import scala.concurrent.duration.*
+import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
 /** Who asks a MongoDB deployment: the user, the file that holds its password and nothing else (one trailing line end is
@@ -16,14 +18,25 @@ final case class MongoLogin(user: String, passwordFile: Path, source: String)
 /** Where a store on MongoDB is and who asks.
   *
   * @param uri the members of one replica set, as the driver takes them: `mongodb://host[:port][,host[:port]…]/?replicaSet=NAME`
-  *   with the driver's options. It names no user, no password and no database: a URI that does is refused, so that no
-  *   configuration and no log line holds a credential. A replica set is required (one member is enough): MongoDB has
+  *   with the driver's options other than credential-bearing options. It names no user, no password and no database.
+  *   A replica set is required (one member is enough): MongoDB has
   *   multi-document transactions on replica sets only, and every unit of work is one
   * @param database the store's database: one store a database
   * @param login who asks; None for a deployment without access control (a test server on loopback) */
 final case class MongoEndpoint(uri: String, database: String, login: Option[MongoLogin]) {
-  /** Refuses, with an `IllegalArgumentException` whose text holds no part of the URI, what no store can be opened on. */
-  def validate(): Unit = {
+  override def toString: String = "MongoEndpoint(<redacted>)"
+
+  /** Refuses, with an `IllegalArgumentException` whose text holds no URI or option value, what no store can be opened on. */
+  def validate(): Unit = { checkedConnectionString(); () }
+
+  /** The validated store location, not the connection URI. Only the replica set is carried over from the options. */
+  def identity: MongoEndpoint.Identity = {
+    val parsed = checkedConnectionString()
+    MongoEndpoint.Identity(parsed.getHosts.asScala.toVector, Option(parsed.getRequiredReplicaSetName), database, parsed.isSrvProtocol)
+  }
+
+  private[mongodb] def checkedConnectionString(): ConnectionString = {
+    MongoEndpoint.refuseCredentialOptions(uri)
     val parsed = try new ConnectionString(uri) catch { case NonFatal(_) => throw new IllegalArgumentException("invalid MongoDB URI") }
     require(parsed.getUsername == null && parsed.getPassword == null, "a MongoDB URI names no user and no password: the login does")
     require(parsed.getDatabase == null, "a MongoDB URI names no database: the endpoint does")
@@ -33,6 +46,7 @@ final case class MongoEndpoint(uri: String, database: String, login: Option[Mong
       require(who.user.nonEmpty && !who.user.contains('\u0000'), "invalid MongoDB user")
       require(MongoEndpoint.name(who.source), "invalid MongoDB authentication database")
     }
+    parsed
   }
   /** The login's password as its file holds it now; `credential-file` for a file that cannot be read or holds none. */
   private[mongodb] def password(who: MongoLogin): Array[Char] = {
@@ -43,6 +57,26 @@ final case class MongoEndpoint(uri: String, database: String, login: Option[Mong
   }
 }
 object MongoEndpoint {
+  /** The seed hosts with their configured ports (or the SRV name), replica set, and database. */
+  final case class Identity(hosts: Vector[String], replicaSet: Option[String], database: String, srv: Boolean)
+
+  // Driver 5.16.0 ConnectionString: SOCKS5 authentication uses proxyUsername and proxyPassword;
+  // createCredentials copies authMechanismProperties into the credential (e.g. AWS_SESSION_TOKEN).
+  private val CredentialOptions = Vector("proxyUsername", "proxyPassword", "authMechanismProperties")
+    .map(option => option.toLowerCase(Locale.ROOT) -> option).toMap
+
+  private def refuseCredentialOptions(uri: String): Unit = {
+    val query = uri.indexOf('?')
+    // Match ConnectionString.parseOptions: both separators, case-insensitive keys, and only values URL-decoded.
+    // Check before constructing the driver object, even if a credential option would make it throw or be ignored.
+    if (query >= 0) uri.substring(query + 1).split("&|;").iterator.foreach { part =>
+      val equals = part.indexOf('=')
+      if (equals >= 0) CredentialOptions.get(part.substring(0, equals).toLowerCase(Locale.ROOT)).foreach { option =>
+        throw new IllegalArgumentException(s"a MongoDB URI must not contain the credential option $option")
+      }
+    }
+  }
+
   /** A database name every MongoDB deployment takes: 1 to 63 of the characters `A-Z a-z 0-9 _ -`. */
   private[mongodb] def name(value: String): Boolean = value.nonEmpty && value.length <= 63 && value.forall(c => c < 128 && (c.isLetterOrDigit || c == '_' || c == '-'))
 }

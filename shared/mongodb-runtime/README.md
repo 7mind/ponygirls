@@ -6,9 +6,23 @@ adapters of the services. The one library it adds to the services' is the offici
 was measured.
 
 - `MongoEndpoint(uri, database, login)`: the members of one replica set, the store's database and who asks. The URI
-  names no user, password or database (a URI that does is refused); the password is read from `MongoLogin.passwordFile`
-  when a store is opened. A replica set is required, one member is enough: MongoDB has multi-document transactions
-  on replica sets only.
+  names no user, password or database. It accepts the driver's options except for the following credential-bearing
+  keys (matched without regard to case):
+  - `proxyUsername` and `proxyPassword` are the SOCKS5 authentication pair documented by the pinned driver's
+    [`ConnectionString`](https://github.com/mongodb/mongo-java-driver/blob/r5.16.0/driver-core/src/main/com/mongodb/ConnectionString.java#L158-L166).
+    `proxyHost` and `proxyPort` are not credentials and remain accepted.
+  - `authMechanismProperties` sets properties on the driver's
+    [credential](https://github.com/mongodb/mongo-java-driver/blob/r5.16.0/driver-core/src/main/com/mongodb/ConnectionString.java#L1005-L1023),
+    including secrets such as the [AWS session token](https://github.com/mongodb/mongo-java-driver/blob/r5.16.0/driver-core/src/main/com/mongodb/MongoCredential.java#L166-L171).
+
+  For an explicit login, the runtime supplies SCRAM-SHA-256 credentials from `MongoLogin`: user and authentication
+  database, with the password read from `MongoLogin.passwordFile` at open. There is no separate runtime configuration
+  for proxy authentication or mechanism properties. A replica set is required, one member is enough: MongoDB has
+  multi-document transactions on replica sets only. A `mongodb+srv` URI may discover its set through DNS.
+  Use `endpoint.identity` for records or display: it gives the seed hosts and configured ports (or SRV name), replica
+  set if specified or supplied by DNS, and store database, but no other options or login. The runtime's diagnostics
+  do not include the URI, option values or raw driver failures. Keep the driver's separate SLF4J logging disabled
+  if connection settings must not be logged.
 - `MongoLimits`: the bounds of a store, all required; `MongoLimits.production` is 5 s to connect and to find the
   primary, 20 s a statement on the server and 25 s on the client, 45 s a unit, 10 s a commit on the server, 64 waiting
   writers and 8 readers at once.
