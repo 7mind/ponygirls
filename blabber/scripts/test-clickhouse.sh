@@ -6,6 +6,7 @@
 # The other suites of the server, in memory and on PostgreSQL, are blabber/scripts/test-postgres.sh.
 # JUnit XML lands in blabber/server/target/test-reports; scripts/junit-gate.py fails the run on any failure, error or
 # skip and on an empty run.
+# The transfer contracts also require the dedicated owned PostgreSQL fixture (test.sh or the Nix check).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 usage='Usage: blabber/scripts/test-clickhouse.sh [--docker]'

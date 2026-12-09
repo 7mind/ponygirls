@@ -1,6 +1,8 @@
 package blabber
 
 import blabber.http.Wire
+import blabber.storage.TransferPostgres
+import cats.effect.IO
 import blabber.support.{MainChild, ManifestServer}
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
@@ -239,6 +241,31 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       assertEquals((server.exited(ExitBound), server.errors(Serving)), (Some(0), Nil))
       result
     } finally server.close()
+  }
+
+  store.test("migrate-store selects ClickHouse, retires PostgreSQL, and serves the transferred chat") { case (dir, db) =>
+    TransferPostgres.source.use { _ => IO.blocking {
+      val port = freePort()
+      val path = configuration(dir, section(db), port, change = _.mapObject(_.add("database", TransferPostgres.section)))
+      val config = io.circe.parser.parse(Files.readString(Path.of(path))).fold(throw _, identity)
+      val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
+      val text = "moved from PostgreSQL to ClickHouse"
+      serving(dir, source) {
+        assertEquals(attach(port), 200)
+        assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson,
+          api.PostRequest(Room, Session, Nil, text, None, "transfer-main")))._1, 200)
+      }
+      val migrated = MainChild.run(dir, ExitBound, "migrate-store", path)
+      assertEquals(migrated._1, 0, migrated._2.mkString(" | "))
+      val old = MainChild.run(dir, ExitBound, "serve", source)
+      assertEquals(old._1, 1)
+      assert(old._2.exists(_.contains("PostgreSQL store is retired")))
+      serving(dir, path) {
+        val (status, found) = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+        assertEquals(status, 200)
+        assertEquals(Wire.decode(api.HistoryResult.codecJson, found).messages.map(_.body), List(text))
+      }
+    }}.unsafeToFuture()
   }
 
   // Ten bodies of a megabyte travel through HTTP, in and out twice: the case's time is theirs.

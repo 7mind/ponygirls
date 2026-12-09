@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Blabber's MongoDB contract legs on a replica set this run owns. Run inside nix develop .#chronicle.
+# The transfer contracts also require the dedicated owned PostgreSQL fixture (test.sh or the Nix check).
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 if (( $# != 0 )); then echo 'Usage: blabber/scripts/test-mongodb.sh' >&2; exit 2; fi
