@@ -28,9 +28,10 @@ private[postgres] object LexicalColumns {
     }
     fields.result()
   }
-  def values(chunk: InputChunk): List[Jdbc.Value] = {
-    val segments=segmentBytes(chunk.segments)
-    val postings=LexicalRule.analyze(chunk.segments).postings
+  def values(chunk: InputChunk): List[Jdbc.Value] = values(chunk.segments)
+  def values(fields: Vector[String]): List[Jdbc.Value] = {
+    val segments=segmentBytes(fields)
+    val postings=LexicalRule.analyze(fields).postings
     def packed(p: Position): Long = (p.segment.toLong<<32) | p.ordinal.toLong
     def stream(s: Stream): List[Jdbc.Value] = {
       val starts=postings.scanLeft(1)((n,p) => Math.addExact(n,p.positions(s).size))
