@@ -1,0 +1,67 @@
+package haystack
+
+import cats.effect.{IO,Resource}
+import cats.syntax.all.*
+import distage.*
+import haystack.storage.{HaystackStorage,IndexManifests,ModelMeasurements}
+import haystack.storage.clickhouse.ClickHouseStorage
+import haystack.storage.postgres.PostgresStorage
+import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseWait,EngineConfig}
+import ponygirls.retrieval.RetrievalProfile
+import ponygirls.runtime.{CatsIOInjector,DatabaseWait,JdbcDatabase,JdbcPoolSizing}
+import ponygirls.runtime.StartFailure.{stage,staged}
+import ponygirls.storage.Store
+
+private[haystack] final class Opened(val storage:Option[RetrievalProfile]=>HaystackStorage & IndexManifests,
+  val measurements:Option[RetrievalProfile]=>Option[ModelMeasurements],val fault:IO[Nothing])
+
+/** A bounded, cancelable wait and an unopened resource. Acquiring the graph performs neither operation. */
+private[haystack] final class StoreBackend(val readiness:IO[Unit],val opened:Resource[IO,Opened])
+
+private[haystack] object StoreModules {
+  private final class Inputs(val config:Config,val serving:Boolean)
+  private def waitLine(line:String):Unit=System.err.println("haystack "+line)
+
+  private val postgres=new ModuleDef {
+    tag(Store.Postgres)
+    make[StoreBackend].from { (inputs:Inputs)=>
+      val config=inputs.config
+      val section=config.postgresql.getOrElse(throw new IllegalStateException("missing selected PostgreSQL section"))
+      val sizing=if(inputs.serving)section.pool else JdbcPoolSizing.compatible(section.database.limits)
+      val await=stage("database-wait",IO.interruptibleMany(DatabaseWait.await(section.database,section.startWait,waitLine)))
+      val opened=JdbcDatabase.service(section.database,sizing).adaptError(staged("database")).map { database=>
+        def storage(profile:Option[RetrievalProfile]):PostgresStorage=PostgresStorage(database,config.retrieval.policy,profile,config.indexingPolicy)
+        new Opened(storage,profile=>Some(storage(profile)),IO.never)
+      }
+      new StoreBackend(await,opened)
+    }
+  }
+  private val clickhouse=new ModuleDef {
+    tag(Store.ClickHouse)
+    make[StoreBackend].from { (inputs:Inputs)=>
+      val config=inputs.config
+      val section=config.clickhouse.getOrElse(throw new IllegalStateException("missing selected ClickHouse section"))
+      val await=stage("database-wait",IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,waitLine)))
+      val opened=ClickHouseEngine.resource(EngineConfig.production(section.endpoint)).adaptError(staged("database")).map { engine=>
+        new Opened(ClickHouseStorage(engine,config.retrieval.policy,_,config.indexingPolicy),_=>None,
+          engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault)))
+      }
+      new StoreBackend(await,opened)
+    }
+  }
+  private val stores=new ModuleDef {
+    include(postgres)
+    include(clickhouse)
+  }
+  def selected(config:Config,serving:Boolean):Resource[IO,StoreBackend]={
+    val graph=new ModuleDef {
+      include(stores)
+      make[Inputs].fromValue(new Inputs(config,serving))
+    }
+    val choice=config.store match {
+      case _:StoreConfig.Postgresql=>Store.Postgres
+      case _:StoreConfig.ClickHouse=>Store.ClickHouse
+    }
+    CatsIOInjector().produceGet[StoreBackend](graph,Store.activation(choice)).toCats
+  }
+}
