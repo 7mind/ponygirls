@@ -59,6 +59,7 @@ final class LexicalLayoutTest extends munit.FunSuite {
         val a=plan("\"gold the bridge\" -fog"); val b=plan("\"nickel river\" -rain")
         assertEquals(a.sql,b.sql); assertEquals(a.args.map(_.getClass.getName),b.args.map(_.getClass.getName))
         assert(!a.sql.contains("bridge") && !b.sql.contains("nickel"))
+        assertEquals(plan("alpha beta or alpha gamma").sql,plan("alpha beta or delta gamma").sql)
       }
     }
   }

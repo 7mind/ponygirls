@@ -64,15 +64,15 @@ private[postgres] final class LexicalProgram(plan: LexPlan) {
     if(plan.predicate==Predicate.NoChunks) RetrievalPlan("false",Nil)
     else if(required.isEmpty || required.exists(_.isEmpty)) RetrievalPlan("true",Nil)
     else {
-      val common=required.map(_.toSet).reduce(_ intersect _)
-      val (op,ts)=if(common.nonEmpty) ("@>",common.toVector.sorted) else ("&&",required.map(_.head).distinct)
-      val indexed=RetrievalPlan(s"ch.lex_keys $op ?::bytea[]",List(BytesArray(ts.map(_.prefilterKey))))
-      if(required.size==1) indexed else {
-        // Vary the data, not the statement: recheck the full necessary key set of at least one branch.
+      if(required.size==1) RetrievalPlan("ch.lex_keys @> ?::bytea[]",List(BytesArray(required.head.map(_.prefilterKey))))
+      else {
+        // Keep the OR shape even if branches happen to share words. The index needs any branch's anchor;
+        // the residual checks the full necessary key set of at least one branch.
+        val anchors=BytesArray(required.map(_.head).distinct.map(_.prefilterKey))
         val keys=required.flatten.map(_.prefilterKey)
         val bounds=required.scanLeft(1)((start,branch) => start+branch.size)
-        RetrievalPlan(indexed.sql+" AND EXISTS(SELECT 1 FROM unnest(?::int[],?::int[]) b(lo,hi) WHERE ch.lex_keys @> (?::bytea[])[b.lo:b.hi])",
-          indexed.args++List(Ints(bounds.init),Ints(bounds.tail.map(_-1)),BytesArray(keys)))
+        RetrievalPlan("ch.lex_keys && ?::bytea[] AND EXISTS(SELECT 1 FROM unnest(?::int[],?::int[]) b(lo,hi) WHERE ch.lex_keys @> (?::bytea[])[b.lo:b.hi])",
+          List(anchors,Ints(bounds.init),Ints(bounds.tail.map(_-1)),BytesArray(keys)))
       }
     }
   }

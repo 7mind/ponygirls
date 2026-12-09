@@ -23,7 +23,7 @@ class PostgresPublicationFenceTest extends PublicationFenceTest with OnPostgres 
         Using.resource(c.createStatement())(_.execute(Schema.v1))
         Jdbc.exec(c,"INSERT INTO pony_retrieval_migrations VALUES(1,?)",RetrievalChecks.hash(Schema.v1))
         val ns=Jdbc.key(index.namespace); val id=Jdbc.key("one")
-        Jdbc.exec(c,"INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,epoch,head_generation) VALUES(?,?,?,?,?,1,?)",ns,id,Jdbc.key("version-1"),"legacy-digest",profile.id,"legacy-head")
+        Jdbc.exec(c,"INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,epoch,head_generation) VALUES(?,?,?,?,?,1,?)",ns,id,Jdbc.key("version-1"),RetrievalChecks.hash("[]"),profile.id,"legacy-head")
         Jdbc.exec(c,"INSERT INTO pony_retrieval_jobs(namespace,id,source_id,epoch,profile,run_id,state,attempts) VALUES(?,?,?,1,?,?,'Failed',5)",ns,"legacy-job",id,profile.id,"legacy-run")
       }
       def state: (List[(Int,String)],List[(String,Long)]) = v1 { c =>
