@@ -354,11 +354,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     spaces are registered or compared (`config` when one is described otherwise); every user the store knows is
     disabled and each declared user written, in the declaration's order (a login another user holds at that point is
     the store's own refusal, a `StorageFailure` of the class `Fault`); the switch of the imperative accounts and the
-    configured tokens are read, so that a declaration that cannot give them refuses the start; every user without a
-    target gets the preferred profile at epoch 0. The unit puts only the rows that differ from what it read, and
-    the security epoch advances by one for each user whose login, credential or `enabled` differs in the end; a new
-    user advances nothing. A start whose declaration the store already holds puts nothing, sends no block and
-    advances nothing. A refused start sends no block. There is no later phase: no earlier release wrote this store.
+    configured tokens are reconciled in the same unit as the shared fingerprints and session sweep. Every user
+    without a target gets the preferred profile at epoch 0. The security epoch advances for each session removed
+    and each retained user whose login, credential or `enabled` changes. An unchanged declaration on a reconciled
+    store with no sessions to sweep sends no block. A refused start sends no block. There is no later phase.
     `reseedClaimOrder` is one unit over the unfinished jobs: each waits from the unit's one time and is filed as
     fresh work unless it was retried (a rebuild's members are bulk work once rebuilds exist, A5); on a store that no
     start laid out it is refused, `migration-required`.
@@ -487,12 +486,11 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     the process as Activity's reads are, so it grows with an owner's rows as they do and ends as they do, at every
     keystroke of a field: for the fields of the job list and of the collectors that is A4c's to replace by a
     statement on the server. In the archive: of the heads
-    of the reader's own sources, each head revision's owner, project, branch, producer, model, recorded yolo
+    of the reader's own and directly shared sources, each head revision's owner, project, branch, producer, model, recorded yolo
     profile, tags and latest time, and for the tag fields the tags of the published generation of each of those
     sources while the owner's indexing is on, selected, bounded and ordered by one statement of the server over
     the tags' rows (`ch.pubtag`; slice A4b-1), with PostgreSQL's refusal `unavailable` while a publication of the
-    reader's corpus is not in a current format and its last step, the indexing epoch read again (what is
-    shared, with groups, slice A5). Of Activity's collectors: the ids of the reader's reported collectors and of the
+    reader's corpus is not in a current format. The indexing epoch is checked after the hint is materialized. Of Activity's collectors: the ids of the reader's reported collectors and of the
     collectors its heads are under, and the times its reports were received, in microseconds. Of Activity's jobs, in
     a scope and under a collector: each job's collector, profile and last failure's code, and of its own revision's
     description what the archive offers of a head's. A value whose fold begins with the prefix's is a candidate;
@@ -543,7 +541,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     row and the owner's target, and judges them by the unit's stamp: the claim is *current* while the owner is
     enabled and has the claim's target, the source lives with a head not older than the claim's revision, and the job
     is Running under the claim's fence and run with a lease that has not ended; the owner's indexing admits it while
-    it is on, in the claim's indexing epoch (until an owner can choose, A5: the configuration's default, epoch 0).
+    it is on, in the claim's indexing epoch, from the owner's preference in that unit.
     A revision's own row is not read: it never changes and goes only with its source's tombstone, so the source's
     row stands for it, and megabytes of envelope do not travel with a renewal. A unit that writes for a current claim
     also *relies on the lease*: the server refuses its block once the lease has ended (the engine's `lease-ended`),
@@ -697,15 +695,30 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 
   Of `SessionArchive` and `SessionReads` no member is left in `UnbuiltPorts`, which holds
   `SearchIndex.embeddingProgress` alone (slice A4b-3). `windowDecision` raises `NotBuilt` where a second embedding
-  space of the claim's annotation identity is registered (slice A3-4), and the two counts of imperative accounts of
-  `ArchiveLifecycle` do, until slice A5.
+  space of the claim's annotation identity is registered (slice A3-4).
+
+  - **Accounts and run authorization.** `ClickHouseAccountUnits` joins the shared account store to the archive
+    projection in one engine unit. Start reconciles the projection, fingerprints, sessions and managed tokens
+    together, checking imperative login collisions before retained projection logins. The imperative account counts
+    read the shared rows in their own snapshot. A successful pin participates in the commit fence even without other
+    writes. Capture and verification judge the credential and read the security epoch from one snapshot. For a
+    session with an expiry, they fail closed with `unavailable`: the engine exposes a checked opening timestamp,
+    but not a fresh checked clock read inside that snapshot. Chronicle's sign-in issues sessions without an expiry.
+  - **Owner mutations so far.** Sharing, invitations, indexing choice, sessions and tokens, and retrying one job
+    write in one account unit with the operation's receipt. `OwnerUnit.attempt` drops the failed step's changes
+    through the engine scope, before returning a named refusal. The combined unit can exceed the engine's limits:
+    startup reconciliation and queue repair can touch the whole archive; revoking sessions can touch every session
+    of one owner; group deletion includes retained invitations as well as current members; retry clears all kept
+    annotation partials of the job. Callers can also combine multiple otherwise small effects in one unit. None of
+    these writes are split or partially committed. `ClickHouseAccountUnitsTest` and `ClickHouseOwnerMutationsTest`
+    exercise the built members while `StorePart.Accounts` remains disabled until its other operations are built.
 
   - **`SearchIndex`** (`SearchPorts`, `SearchStatements`; slice A4b-1): `search` in its three modes, `facets` and
     `tags`, each under a `SessionScope`. A read is one unit that only reads, and the port's last step, a second
     unit that reads the indexing epoch again.
-    - *The corpus* is the reader's own published sources while the reader is an enabled user and its indexing is on
-      (sharing and an owner's choice come with A5). It is read from the scope rows, `ch.pub` under the owner's
-      prefix, **inside the statement that ranks, counts or lists**, once, into arrays of the statement (a common
+    - *The corpus* is the eligible published sources the enabled reader owns or shares directly with an enabled
+      owner. The source owner's indexing choice decides eligibility. The scope rows (`ch.pub`) are read **inside
+      the statement that ranks, counts or lists**, once, into arrays of the statement (a common
       table expression would be read again by each reference): the sources that pass the filter and the scope,
       each with its view and its runs of pieces. So the filter (project and branch exactly, the bounds of the
       start as the microseconds of `SearchPolicy.microsecond`, every tag among the session's tags in `ch.pubtag`)
@@ -986,11 +999,10 @@ because a job's body is kept under three keys and the queue's row holds the leas
 so the versions of a job's rows, and what a claim's statement reads of the queue's index, grow with every renewal
 until the engine's collection runs (the design's section 3).
 
-The first unit of an engine that may write also registers its writer (one statement) and, on a log that holds
-units, checks the chain of headers (a statement for each 10 000). So a first start on an empty store is 19
-statements (the 12, the two reads, the registration, then 4), and the first start of another engine on a store that
-is laid out 18 (the 12, the two reads, the registration, the opening read, a page of the chain, the reads). Beyond 1 000 users a start reads a page more of
-users, of logins and of targets for each 1 000. The unit of an ingest reads its source's jobs with the source's
+The first unit of an engine that may write registers its writer and, on a log that holds units, checks the
+chain of headers (a statement for each 10 000). Startup reads the archive's projection and the shared account
+state before committing their changes in one block; `ClickHouseStartTest` pins its round trips with and without
+changes. Beyond 1 000 users a start reads a page more of users, logins and targets for each 1 000. The unit of an ingest reads its source's jobs with the source's
 rows while they are fewer than 64; for a source of more it asks for the unfinished ones by their state, one
 statement more, so that a head switch does not read the source's history. A staged `INSERT` holds at most 4 million
 characters of values or 20 000 rows; a larger row is a statement of its own. A read asks nothing of a revision in
@@ -1077,11 +1089,8 @@ claim's lease and was refused for it answers what its operation answers a claim 
 and `progress` false, the ledger and the accepted work `stale-claim`, a failure's record nothing). A try of a
 failure's record that its `deadline` cut is `OutcomeUnknown` (state `deadline`).
 
-**What is not built.** Of jobs, what other slices bring: an owner's
-indexing choice (A5), so every owner's indexing is the configuration's default in epoch 0, a claim is parked only
-under a configuration whose default is off, and a Running job is shown parked only then or with another indexing
-epoch than 0; the owner's retry, bulk retry and rebuild (A5), so a job's retry epoch stays 0, no job is bulk work
-for a rebuild, and a rebuild's run would still take another run's accepted work by reference; a publication's
+**What is not built.** The owner's purge and its cleanup, bulk retry, rebuild and profile switch are deferred
+until the two stores have a design for operations that span multiple units. A publication's
 resume hint, which this store never has (it has no last phase: the port's sentence). Of a change of the embedding space
 (U7): the rule of a window's decision where a second embedding space of an annotation identity is registered, the
 start's retargeting under another space with its record, and the runs that a run continues (A3-4). A start under
@@ -1096,13 +1105,7 @@ it; this store keeps no row by which a reference is found from the checkpoint it
 work of its own while a candidate exists can show the difference, which here a rebuild's run alone does: it is a
 precondition of rebuilds on this store (A5), with a case on the leg. Also A5's: the retirement of the generations
 that an explicit rebuild's publication retires (the marker and the removal of their rows), and a rebuild's refusal
-of a parent. In Activity's job rows
-the revision that a source has published (`SessionInfo.indexedRevision`, which `ClickHouseActivity.corpus` leaves
-None: PostgreSQL and the in-memory reference show the revision of the source's published generation while its
-owner's indexing is on; built once A3 is merged, with a contract case that reads it of a job row after a
-publication, on the three stores, since no case reads it today; the number is in the source's row, `ch.src`, the
-member `published` with the generation's revision, which the session's own description shows by the same rule);
-Activity's reads and the
+of a parent. Activity's reads and the
 hints of the job list and of the collectors as statements on the server (A4c, before a configuration may select this
 store: above), and with them, also A4c's: what one read may keep in the heap (today every row it read until it
 answers: 175 MB of answers at 100,000 jobs with small envelopes, a revision's row bounded only at 11 MB; to be a
@@ -1117,14 +1120,11 @@ Find, and the harness's session of 8 GiB and 2,000,000 messages takes 4 to 8 s. 
 measured here. PostgreSQL turns to its epoch's trigram candidates after 1 s of scanning; here the index is the
 design's 5.3, which waits for the owner's answer to Q-C8;
 the archive index (A4b-2: `browse`, `sourceSearch`, the lookup by a producer's session id; the head's description,
-`ch.srcby`, holds no sort key yet; the search index is built, "`SearchIndex`" above); the credential store (sessions, tokens, groups, imperative accounts and the two counts of
-them, an owner's indexing choice), sharing and the owner's mutations (A5), so a source is read by its owner alone,
-every owner's indexing is the configuration's default and nothing purges a source; uploads and raw files (A6), so no
+`ch.srcby`, holds no sort key yet; the search index is built, "`SearchIndex`" above); uploads and raw files (A6), so no
 ingest is refused `upload-busy` and a revision's raw is read by the suites' fixture alone; the configuration that
 selects the store, the wiring and the native image (A7); collection of what is replaced or unnamed (the engine's:
 the stages of a failed ingest and the values staged for a unit that did not commit stay in their tables, and so
-does every earlier version of a job's rows). A start therefore keeps no token, deletes no session and enables no
-imperative account, and the indexing epoch never advances: nothing switches an owner's indexing here yet.
+does every earlier version of a job's rows).
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-clickhouse.sh` (the part `clickhouse` of
 `scripts/test.sh`; the check `chronicle-clickhouse-jvm`, a member of `verify-chronicle`) runs the suites whose names
@@ -1249,11 +1249,65 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
+The pre-account-plane ClickHouse census: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
-**The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
+#### Partial Accounts handoff
+
+The adapter still omits `StorePart.Accounts`, so **all** registrations below wait, even when the product behavior is
+implemented. The remaining fixture work in `ClickHouseAdapter.scala` includes `accounts`, both `auth` overloads,
+`mutations`, `share`, `revokeSharing`, `indexing`, `chooseIndexing`, `retry`, `receipts`, `endInvitation` and
+`arriving` (for account/mutation contention as well as uploads). `retryFailed`, `purge`, `leftBehind` and `reindex`
+also need the deferred product operations. Standalone ClickHouse suites exercise the built members in the meantime.
+
+This inventory uses registration line numbers in `chronicle/server/src/test/scala/chronicle/`; each line means
+all its parameter variants and all applicable legs. The middle column needs the Accounts gate and fixture or leg
+wiring, but no additional deferred operation is identified. The last column needs that wiring **and** the reason
+shown: **P** purge/cleanup, **B** bulk retry, **R** rebuild/retirement, **A** Archive, **U** Uploads, **X** Raw,
+**V** StoredForm, **L** a last publication phase. A request rejected before dispatch does not by itself need the
+implementation of the rejected operation.
+
+| Test file | Accounts gate and wiring | Additional blockers |
+|---|---|---|
+| `AccessEpochsTest.scala` | 44, 68, 86, 125, 134, 155, 184, 207 | 59, 113 (P) |
+| `ActivityClaimOrderTest.scala` | 140, 207, 343, 416 | — |
+| `AnnotationAttemptsTest.scala` | 54 | — |
+| `AnnotationContinuationTest.scala` | 433, 489 | — |
+| `ArchiveLifecycleTest.scala` | 72, 312, 346, 368, 395, 426, 460, 496 | 144, 166 (R) |
+| `ClaimOrderColumnsTest.scala` | 93, 122, 152, 182 | 162 (B); 171 (R) |
+| `ClaimOrderLaneTest.scala` | 84 | — |
+| `ClaimOrderReplayTest.scala` | — | 48, 136, 141 (B) |
+| `ClaimOrderRerunTest.scala` | 75, 86 | — |
+| `ClaimOrderTest.scala` | 80, 101 | — |
+| `ClaimRuleContract.scala` | 104, 116 | — |
+| `CredentialsTest.scala` (no leg) | 33, 65, 89, 111, 124, 159, 177, 206, 215, 235, 259, 294, 305 | — |
+| `ExpressionHintsTest.scala` | 86, 124 | 108 (P) |
+| `IndexCheckpointsTest.scala` | 85 | — |
+| `JobHoldsTest.scala` | 89, 275 | 228 (R) |
+| `MessageContextTest.scala` | 212 | 220 (P) |
+| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 533, 565, 589 | 253 (P, B); 312, 360 (B); 389, 410, 423, 449 (R); 466 (P); 482 (P, U) |
+| `ProviderHoldTest.scala` | 366, 378, 436, 443 | 451 (B) |
+| `PublicationTest.scala` | 316, 449 | 346, 431 (R); 394 (R, L) |
+| `RawStoreTest.scala` (no leg) | — | 78, 111, 173, 193, 224, 244, 262, 282, 298, 320, 372, 437 (X); 134, 416 (X, P) |
+| `SearchIndexTest.scala` | 174, 259, 459, 475, 494, 511, 823 | 123, 321, 694, 799 (P); 849 (A); 958 (P, V) |
+| `SearchMaintenanceTest.scala` (no leg) | — | 114, 189 (A, P, L); 161 (A, R); 216 (A) |
+| `SessionMessageSearchTest.scala` | 123, 159 | 166 (P) |
+| `SessionReadsTest.scala` | 118, 147, 384, 470, 496, 565, 646, 662, 691 | 131 (P); 481 (R) |
+| `StorageMaintenanceTest.scala` | 185 | 115, 128, 145, 163 (P); 438, 465 (P, V); 482 (P, A, V) |
+| `StoreFailureTest.scala` | — | 540, 554, 559, 564, 575 (P) |
+| `TransientRecordTest.scala` | 168 | — |
+| `WindowReuseTest.scala` | 83 | 108, 149 (R) |
+
+Three requested legs also have cases **without** an Accounts gate and remain unregistered because the legs do not
+exist: `OwnerProfilesTest.scala:16,32,58,72` need rebuild; `:50` tests forged claims without a rebuild.
+`RunAuthorizationTest.scala:25,35,50,62,76` need a fixture including sharing or revocation; the source-purge
+variant at `:50` needs purge too. The checked-clock prerequisite applies to expiring sessions independently of that
+fixture. `IndexingReadPolicyTest.scala:50` needs Archive; `:82` can use the existing fixture's raw read and needs
+the account hooks. Profile-switch implementation remains deferred; the signed-out assertion at
+`OwnerMutationsTest.scala:253` tests its credential check, not a successful switch.
+
+**The two census tables and the census lines are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
 `--waiting` it lists every registration that waits, with its parts). The script keeps no list: it reads the legs,
 the storage's own suites, the storage's parts and each case's parts from the test sources. A slice that adds a leg,
@@ -1394,13 +1448,12 @@ has a part of its own below):
   A concern's building blocks are in further files of its own, and another concern reads and writes its documents
   through them (a job through `JobDocs`, a source through `Sources`, the generation of a view through
   `PublicationPorts.forView`).
-- **What answers `NotBuilt`.** `mutations`, `reindex`, `uploads`, `raws`, `archiveIndex`, and
+- **What answers `NotBuilt`.** `uploads`, `raws`, `archiveIndex`, and
   `SearchIndex.embeddingProgress`. And `IndexCheckpoints.windowDecision` does where a second embedding space of the
   claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
   rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
-  a port is theirs alone: the removal of the embedding parts of ended runs, by `retire` and by the maintenance, and
-  the retirement of a source's earlier generations that an explicit rebuild's publication asks (the publications'
-  part below).
+  a port is theirs alone: automatic retargeting on a second embedding space and removal of the embedding parts of
+  ended runs by `retire` and the maintenance.
 - The units (`StorageUnits`): `reading`, `writing`, `unit(name)`, `within(deadline, name)`, and `direct`, the calls
   outside any unit, which are for the layout alone: nothing of the archive is written outside a unit, and the
   runtime's `Direct` has no call that writes a document beside the store's own head. A unit that only reads reads one
@@ -1483,8 +1536,17 @@ has a part of its own below):
   Required epoch writes cannot be abandoned while committing the account change. `RunAuthorization` checks a browser
   credential and reads the security epoch from one snapshot. An enabled
   reader can read its own sources and those of enabled users in a shared group; indexed reads and claims consult
-  the source owner's preference in that same unit. The owner mutation port that writes sharing and purge is not
-  yet built.
+  the source owner's preference in that same unit. `MongoOwnerMutations` uses the account unit for receipts,
+  sharing, invitations, retries and credential changes. A refused attempt rolls back its single-document writes,
+  including the shared adapter's, before recording a refusal. Receipt replay never returns a token secret.
+  `MongoOwnerReindex` captures a fixed cohort in its receipt's unit. Its runs start from a root and do not reuse
+  another run's work. Publication completes the exact member; it fulfills source-level retirement once even if a
+  newer revision superseded the member. A same-space profile switch moves the target without queueing backfill.
+  **Accounts is not enabled in `MongoAdapter.parts`.** A rebuild that cannot capture its cohort and change the
+  target in one unit, a profile switch with too many unfinished jobs for one unit, and a rebuild publication
+  that cannot retire all earlier generations in its switch unit are unfinished. They can refuse `UnitTooLarge`
+  indefinitely; no staged or resumable decision is implemented for them. The same unit bound applies to a bulk
+  failed-job retry. See `MongoOwnerReindex.scala`, `OwnerRetry.scala` and `Publication.scala`.
 
 Statement counts and timings below that predate account integration are baseline measurements: authorization and
 owner preferences add indexed lookups. The profiler suites check the actual statement sequences.
@@ -1500,7 +1562,7 @@ its revision (`Content.claimed`).
   unique, and `produced` on owner and producer), `ch_revisions` (`<source>/<revision>`: binding, the revision that
   began its epoch, the count of messages, the files, the message chain, the latest time of its messages, what its
   description costs a read, and the request without messages and files as its JSON text; written once),
-  `ch_receipts` (`<source>/<request id>`), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
+  `ch_receipts` (`<source>/<request id>`: canonical request digest, revision and job id), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
   its id and its role also as fields of their own, with what a read charges and cuts by; the index `named` on epoch
   and message id), `ch_message_pieces`
   (`<source>/<base>/<position>/<n>`: the text), `ch_raw` (`<source>/<base>/<file>/<byte>`: strides of 1 MiB) and
@@ -1527,7 +1589,7 @@ its revision (`Content.claimed`).
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
   of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
   A page of messages reads the numbers of its positions, is cut and charged by them, and then reads the heads and
-  the pieces by two ranges of keys. A status page counts and pages by the jobs' index of their owners. Find is
+  the pieces by two ranges of keys. A status page admits owners before counting, paging and charging live jobs. Find is
   statements over the pieces' folds that the server matches by bytes, in the order of the keys. The context of a
   message is computed in the process from numbers: whether a byte continues a scalar, and what a part of a text
   measures; of a message it fetches the parts of the text that it charged, the id and the role (which the rules of
@@ -1611,6 +1673,11 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   as it is shown parked. Four indexes, each over every job (the runtime has no partial index): `key` (source,
   revision, profile; unique), `queue_today` (state, profile, owner, source), `queue_waiting` (state, profile, sized,
   bulk, since, source) and `owner` (owner, `_id`). A renewal and a progress report change no key of any.
+- **Job visibility.** Every job selection uses the same snapshot anti-join on `ch_purged_sources._id`. It costs
+  one indexed probe per candidate examined; no statement names the purge backlog, nor scans unrelated markers.
+  A single indexed existence probe allows a batch of reads to use the ordinary hinted cursors when the queue
+  is empty. With pending markers, the server chooses the aggregation plan and filters out purged jobs before
+  counting, paging or applying claim probe limits. Only `deletePurged` visits hidden job rows as cleanup cursors.
 - **The judging instant** (`JobDocs.judged`). The store's clock has whole milliseconds, and so has every stored end
   of a lease or a hold. A unit judges them a microsecond after its reading of the clock, and counts a new end from
   the reading itself: an end that equals the reading has been reached and passed, so a lease of no seconds has ended
@@ -1657,9 +1724,9 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   unit goes on; the same call made again runs after it.
 - **A start and the renewal of the claim order.** The jobs' step of a start reads every unfinished job with its
   source's head, ends those of older revisions superseded and gives the others a missing time and class; it is
-  decided before the first phase writes and counted with the phase's unit. `reseedClaimOrder` is one unit of two
-  uniform updates over the unfinished jobs, which it counts first, admits, and then reads whole: a job whose
-  document the storage did not write so fails it, `stored-row`, where the updates would pass it over.
+  decided before the first phase writes and counted with the phase's unit. `reseedClaimOrder` counts and admits
+  live unfinished jobs, reads them whole for classification, then updates those IDs in batches of at most 1 000,
+  still in one unit. Malformed job documents fail it before any update.
 - **Bounds.** Every unit that can write many documents counts them before its first write and is refused
   `UnitTooLarge` beyond the bounds of a unit: a job written is one document and five index entries, so production's
   bounds admit a renewal of the claim order of 20 000 unfinished jobs, and a start that ends or fills that many less
@@ -1682,14 +1749,13 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   statement for each of its two steps); a claim that takes a job 13 (the poll's four with the job's source and its
   revision, then the unit: the same reads again, the job's document, the store's head); `renew`, `progress`, `defer`,
   `fail` and a hold 6 (the authority's four reads, the job's document, the store's head), and 4 where nothing
-  changes; `authorizeModelDispatch` 4; `reseedClaimOrder` 6 (the layout, the count, the jobs, two updates, the
-  head). A claim that finds a Running job whose lease has ended, or of another indexing epoch, reads that job's
-  source by a statement of its own, before the candidates. The candidates are read by an `IXSCAN` of their index in
-  its order: a read examines the keys it answers, those it passes by (held jobs, jobs without attempts left, jobs of
-  owners that are not asked) and at most one more for each range, whatever the queue holds behind. The other reads
-  of jobs go by an index too: an owner's jobs by `owner` in the order of their ids (a page examines the keys it
-  skips and answers, also where it reads only what the jobs cost a status page, and a count reads keys alone), a
-  source's unfinished jobs by `key`, every unfinished job by `queue_today`.
+  changes; `authorizeModelDispatch` 4, before account and preference integration. A poll and a reseed each add
+  one marker probe. A reseed reads the layout, the live count, the jobs and their owners' targets, then writes its
+  nonempty batches and the store head. A claim that finds a Running job whose lease has ended, or of another indexing epoch, reads that job's
+  source by a statement of its own, before the candidates. With no pending markers the candidates are read by an
+  `IXSCAN` of their index in its order: a read examines the keys it answers, those it passes by (held jobs, jobs
+  without attempts left, jobs of owners that are not asked) and at most one more for each range. In that case the
+  status count reads only keys; with pending markers the count must read the candidates' source IDs for the join.
 - Tests: `MongoJobDocsTest` (the document and its types, the keys and costs a write derives, the writes, the reads,
   and the candidates of both orders against the rule's order and conditions over generated jobs), `MongoAuthorityTest`
   (what each of the four documents must say for a claim to be current), `MongoJobsTest` (two workers of a process and
@@ -1813,8 +1879,7 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   takes a donor's). The other suites plant their sources, revisions, jobs and generations through the documents'
   own writers. Of the contract suites, `AnnotationAttemptsMongoTest`, `AnnotationContinuationMongoTest`,
   `IndexCheckpointsMongoTest`, `WindowReuseMongoTest` and `StoreFailureMongoTest` hold the ledger and the accepted
-  work; their cases of the account plane, of a second embedding space and of the removal of embedding parts are no
-  cases of this store. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
+  work; cases requiring Accounts, a second embedding space or the removal of embedding parts are not registered. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
   space.
 
 **Publications, the reads of a generation, the retirement and the upkeep** (unit C4 of the build; `Runs.scala`,
@@ -1822,15 +1887,14 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
 `Retiring.scala`). Of `SessionArchive`, `publishProblems`, `publicationParent` and `retire` are built; of
 `SessionReads`, `passages` and `passageSpans`, and what `pageChunks` reads of a generation
 (`PublicationPorts.forView`, `chunkPage`); and `StorageMaintenance` (`MongoStorage.maintenance`). Not built: the
-removal of the embedding parts of ended runs, by `retire` or by the maintenance; the retirement of a source's
-earlier generations that an explicit rebuild's publication asks (no run of this store is a rebuild's); the Context
+removal of the embedding parts of ended runs by `retire` or by the maintenance, and the Context
 spans of a publication, which no member of a port reads.
 
 - **Collections.** `ch_staged`, a run's staged generation under `<job>/<run>`: the generation, its source, lineage
   and parent, the metadata horizon, the phase and the step at which a repeat starts, the last point that a recorded
   part added of each kind of row, the passages that are open, and a revision that every unit of a call advances.
   `ch_generations`, a generation under its id, staged (no version) or published (its version of its lineage and
-  what it holds), with its cut; an index on lineage and version. `ch_passages` (`<generation>/<ordinal>`; an index
+  what it holds), with its cut; indexes on lineage and version, and on source. `ch_passages` (`<generation>/<ordinal>`; an index
   on the passage's id), `ch_spans` (`<generation>/<passage>/<ordinal>`) and `ch_pieces` (`<generation>/<ordinal>`:
   the chunk, what its row costs a read, its passage, where it lies in the source), each row under the generation
   that wrote it. `ch_words` and `ch_vectors`: what makes a piece searchable, under the piece's key. `ch_tag_deltas`,
@@ -1894,8 +1958,19 @@ spans of a publication, which no member of a port reads.
   deletes it: a pass may end between any two units, and a later pass does the rest. A replaced lineage is removed
   only in a unit that reads the source's published generation off it, and a publication's read of its parent asks
   that pointer in its own state before it reads a row: a version whose parent a root replaced under way reads
-  nothing of a retired lineage, stops its parts, and its switch abandons what it staged. `pruneCandidates`,
-  `deletePurged`, `sweepUploads` and `tune` have no work on this store and succeed.
+  nothing of a retired lineage, stops its parts, and its switch abandons what it staged. Rebuild retirement erases
+  prior generations' payload and search rows; the old pins still answer `indexed-view-retired`. Deferred rebuild
+  cleanup keys windows by the ended run and budget, not by the replacement run's reused job ID.
+  A purge commits its tombstone, job and search exclusion, receipt and security epoch together. It fences unfinished
+  ingest and publication and new claim-content fetches. `deletePurged` drains the durable queue in bounded units,
+  cancellable between commits, deleting content, derived rows, vectors and job data. `sweepStaged` uses the same
+  server-side exclusion before paging staged generations, leaving purged cursors to `deletePurged`. As on PostgreSQL, ingest
+  checks the receipt before the tombstone: an exact replay returns the identifiers of the original receipt, the same
+  request ID with another payload conflicts, and a new request for the purged source is `gone`. Only the receipt's
+  identifiers and digest survive, not the payload. Receipt rows already erased by older code cannot be replayed.
+  Owner-mutation receipts also remain replayable and can retain source or job IDs. Group deletion removes
+  sharing and makes invitations unusable in its unit; `deletePurged` removes the invitation history afterwards.
+  `pruneCandidates`, `sweepUploads` and `tune` have no work on this store and succeed.
 - **Other than on ClickHouse.** There are no stage tables: a part's rows and its record are one unit, so no rows
   exist that nothing names, and a retirement deletes documents where ClickHouse renames stages. The lease at the
   switch is judged by the statement that completes the job (there: the server refuses the unit's block). A switch
@@ -1927,11 +2002,7 @@ spans of a publication, which no member of a port reads.
   that overlap, at each unit; discarded embedding parts; the sweep's bounded units; the four refusals beyond a
   bound. After each of them the entries that a search may select are exactly the pieces of the published
   generations, and after a retirement no other entry exists. The legs, declared in `MongoPublicationLegs.scala`
-  (121 cases): `PublicationContract` 5, `StorageMaintenanceContract` 3, `TransientRecordContract` 24,
-  `ProviderHoldContract` 46, `ProviderBackoffContract` 8, `ProviderCoolDownContract` 9, `ClaimOrderReplayContract`
-  1, `AnnotationContinuationContract` 12 under each claim order and `ClaimOrderLargeContinuationContract` 1. Their
-  other cases name accounts, uploads, the removal of embedding parts or a publication's last phase, which this
-  store does not have.
+  run their cases that need the parts of this adapter. Accounts and last-phase cases remain unregistered.
 
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
@@ -2027,9 +2098,7 @@ spans of a publication, which no member of a port reads.
   page's 1.8 s (2.7 s in another run); the 50 s of `claimOrderSummary` are the claim-order view's own work after
   the unit, which grows faster than the rows.
 - Tests. The legs `ActivityMongoTest` (the contract's 20 cases, which name no part: an index over a seed that
-  `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (14 cases: 1 names no part and 13 name Content and
-  Jobs, which `MongoAdapter.parts` holds; the contract's other 4 registrations name Accounts as well and are no
-  cases of this leg), declared in
+  `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (14 cases; its four Accounts cases wait), declared in
   `MongoActivityLegs.scala`. `MongoPlanting` (`MongoActivityHooks.scala`) plants a revision, a source, a job and a
   report, each through the writer of the concern that keeps it. `MongoActivityTest`, over planted sources,
   revisions and jobs and over the real claims and failure records of those jobs: a read of more revisions than one
@@ -2176,10 +2245,8 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   the scope documents of the page's sessions by their keys; then the six that end a lexical search. A scope adds
   one statement or two.
 - Tests. The part Search is stated (`MongoSearchHooks.parts`). The legs, declared in `MongoSearchLegs.scala`:
-  `SearchIndexMongoTest`, the contract's 26 cases that name Content, Jobs, Publications and Search (the others name
-  Accounts as well), and `ExpressionHintsMongoTest`, 8 cases: the 7 that name no part, over the seed that
-  `MongoHintSeed` plants, and the case of the published tags, which names Publications and Search (3 more name
-  Accounts). `MongoSearchTest` (14 cases), against the in-memory index under one configuration, with the charges of
+  `SearchIndexMongoTest` and `ExpressionHintsMongoTest` (over the seed `MongoHintSeed` plants); their Accounts
+  cases wait. `MongoSearchTest` (14 cases), against the in-memory index under one configuration, with the charges of
   both. Over documents that it plants through the writers of the publications (`MongoSearchCorpus`: `PieceWrite`, a
   generation's document with the runs of a root or of a version, `Published.of` and `put`): the largest piece's
   entry and the server's count of its keys; the lexical rule over generated texts; semantic, hybrid and lexical
@@ -2223,10 +2290,8 @@ each concern in a file of its own (`MongoContentHooks`, `MongoJobHooks`, `MongoP
 of the archive it needs (`StorePart`) and is a case of this backend when `MongoAdapter.parts` holds them. The parts
 are those that the concerns state, each in the file of its hooks: Content, Find and Context
 (`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
-(`MongoSearchHooks.parts`), which are the six parts of the storage on ClickHouse. So the contracts that have a leg
-there have one here, which runs their cases of those parts with the assertions of the other legs. A registration that
-waits names an incomplete part: owner mutations still gate `StorePart.Accounts`; other missing parts are uploads, the archive
-index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
+(`MongoSearchHooks.parts`). The legs use the same assertions as the other stores. Remaining parts
+include Accounts, uploads, the raw-files port, the archive index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
 (`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
 last phase is no case of this store, which has none
 (`MongoAdapter.lastPhase`), as on ClickHouse. No leg states a bound, a lease or a wait of its own.
@@ -2240,7 +2305,9 @@ under both orders, its lane, its large jobs, its queue and its rerun, the claim 
 the windows' reuse), `MongoPublicationLegs.scala` (ten: the publication, the storage's maintenance, the transient and
 the provider's records with the back-off and the cool-down, the replay of the claim order, the annotation
 continuations under both claim orders and at the large size), `MongoSearchLegs.scala` (two: the search index and the
-expression hints) and `MongoActivityLegs.scala` (three: the collectors, Activity and its claim-order reads).
+expression hints), `MongoActivityLegs.scala` (three: the collectors, Activity and its claim-order reads),
+`MongoOwnerProfilesTest.scala` (owner profiles, rebuild retirement and the indexing read-policy case without
+Archive), and `MongoRunAuthorizationTest.scala`. The gated credentials and owner-mutation legs wait for Accounts.
 
 The legs by contract, beside those on ClickHouse (the column ClickHouse of the first table under "Storage on
 ClickHouse", whose columns In memory and PostgreSQL are of the same contract suites). A number written as a sum is of
@@ -2273,7 +2340,7 @@ is several cases.
 | `ProviderBackoffContract` | 8 | 8 | none |
 | `ProviderCoolDownContract` | 9 | 9 | none |
 | `ProviderHoldContract` | 46 | 46 | 5: Accounts 5 |
-| `PublicationContract` | 5 | 5 | 5: Accounts 5 |
+| `PublicationContract` | 5 | 5 | Accounts; one Accounts case also needs a publication last phase |
 | `SearchIndexContract` | 26 | 26 | 16: Accounts 13, Archive 1, StoredForm 4 |
 | `SessionMessageSearchContract` | 12 | 12 | 3: Accounts 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | none |
@@ -2283,8 +2350,16 @@ is several cases.
 | `TransientRecordContract` | 24 | 24 | 1: Accounts 1 |
 | `WindowReuseContract` | 2 | 2 | 3: Accounts 3 |
 
+| `CredentialsContract` | — | — | Accounts |
+| `IndexingReadPolicyContract` | — | 1 | Archive 1 |
+| `OwnerMutationsContract` | — | — | Accounts; one case also needs Uploads |
+| `OwnerProfileContract` | — | 6 | none (includes one MongoDB profile-switch case) |
+| `RebuildRetirementContract` | — | 1 | none |
+| `RunAuthorizationContract` | — | 9 | none |
+
 | Suite of the MongoDB storage alone | Cases |
 |---|---|
+| `MongoAccountUnitsTest` | 9 |
 | `MongoActivityTest` | 5 |
 | `MongoAuthorityTest` | 6 |
 | `MongoCheckpointCostsTest` | 2 |
@@ -2299,27 +2374,37 @@ is several cases.
 | `MongoJobsTest` | 24 |
 | `MongoKeysTest` | 5 |
 | `MongoLedgerTest` | 14 |
+| `MongoOwnerAttemptTest` | 2 |
+| `MongoOwnerRebuildCleanupTest` | 2 |
 | `MongoPublicationCostsTest` | 4 |
 | `MongoPublicationDocsTest` | 14 |
 | `MongoPublicationTest` | 26 |
+| `MongoPurgeTest` | 10 |
 | `MongoReferenceSequencesTest` | 3 |
 | `MongoRunsTest` | 5 |
 | `MongoSearchCostsTest` | 3 |
 | `MongoSearchTest` | 14 |
-| `MongoSessionReadsTest` | 14 |
+| `MongoSessionReadsTest` | 15 |
+| `MongoSharedSearchTest` | 2 |
 | `MongoStartTest` | 20 |
 | `MongoValuesTest` | 6 |
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane: 60 suites, 608 cases: 34 legs of 32 contracts with 350 cases, and 26 suites of the storage alone with 258.
-The MongoDB storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
+The MongoDB lane registers 69 suites and 651 cases with Accounts-gated registrations off. Besides Accounts,
+these cases depend on other parts:
 
-Contract suites without a leg on MongoDB: the seventeen that have none on ClickHouse (the list under its tables). The
-numbers of the two tables and of the lines under them were counted from the JUnit XML of this lane
-(`chronicle/target/test-reports`, the `tests` of each suite's report) in a run of 2026-12-08 that the gate passed;
-`chronicle/scripts/clickhouse-legs.py` counts the ClickHouse legs alone, so a change that adds a leg, a case or a
-part to this store counts them again from a run of the lane.
+- Raw: all 14 cases in `RawStoreContract`.
+- Uploads: the atomic unit spanning uploads in `OwnerMutationsContract`.
+- Archive: the Running-work case of `IndexingReadPolicyContract`, the 1,000-session scope case of
+  `SearchIndexContract`, and the four Accounts cases of `SearchMaintenanceContract` (two also use a publication's
+  last phase, which MongoDB does not have).
+- Publication last phase: `PublicationContract` — “a claim that is no longer current publishes nothing: a
+  publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued
+  by the next claim of its run, and abandoned, never a view, once the job publishes as another run”. The second
+  half injects `SearchEntries(0)`; `MongoAdapter.lastPhase` is false.
+- StoredForm: the per-owner vector ranking case of `SearchIndexContract`; the two purge/erasure cases of
+  `StorageMaintenanceContract` (SV.R20 and N4); and its SV.R17 purge-before-maintenance case, which also needs Archive.
 
 What only this store has is said with each concern above, suite by suite. The skeleton's two suites:
 `MongoStartTest`, the layout written and refused; that a start whose declaration the store holds writes nothing, and

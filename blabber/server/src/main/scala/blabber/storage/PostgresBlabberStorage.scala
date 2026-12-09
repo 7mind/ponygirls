@@ -26,8 +26,14 @@ import scala.util.Using
   * `retrieval`: the index of the database, whose rows the chat transactions write. `standing`: the rule by which a
   * chat transaction judges its caller, from the account reads of its own connection. */
 final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRetrieval, standing: Standing) extends BlabberStorage {
-  val accounts: SharedAccountStorage =
-    new SharedAccountStorage(ConnectionTransactions.jdbc(database), (c, fingerprints) => PostgresBlabberStorage.identities(c, fingerprints))
+  val accounts: SharedAccountStorage = {
+    val jdbc = ConnectionTransactions.jdbc(database)
+    val transactions = new ConnectionTransactions {
+      def transaction[A](run: Connection => A): IO[A] = jdbc.transaction(run).adaptError(PostgresTransfer.retirementFailure)
+      def afterCommit(failure: Throwable): Boolean = jdbc.afterCommit(failure)
+    }
+    new SharedAccountStorage(transactions, (c, fingerprints) => PostgresBlabberStorage.identities(c, fingerprints))
+  }
   def declared(check: (DeclaredIdRecords, BlabberAuth) => Unit): DeclaredInstallation[BlabberAuth] =
     accounts.checked[BlabberAuth]((c, s) => check(new PostgresBlabberStorage.DeclaredRows(c), s))
   /** One statement, without a lock: a unit that only reads excludes no installation. */
@@ -36,11 +42,9 @@ final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRe
   val background: ChatStore = new PostgresChatStore(database.background, retrieval, standing, accounts)
   /** The library's units of work on the background admission, beside retention: requests never wait behind the
     * worker. */
-  val index: Option[RetrievalStore] = Option.when(retrieval.profile.nonEmpty)(retrieval.units(new RetrievalTransactions {
-    def transaction[A](run: Connection => A): IO[A] = database.background.transaction(run)
-  }))
+  val index: Option[RetrievalStore] = Option.when(retrieval.profile.nonEmpty)(retrieval.units(transactions(database.background)))
   private def transactions(of: JdbcDatabase): RetrievalTransactions = new RetrievalTransactions {
-    def transaction[A](run: Connection => A): IO[A] = of.transaction(run)
+    def transaction[A](run: Connection => A): IO[A] = of.transaction(run).adaptError(PostgresTransfer.retirementFailure)
   }
   /** The models' readings are the rows of the library's own three tables (`PostgresModelReadings.AdapterTables`,
     * the library's fifth migration, which every layout of the storage applies), under the index's namespace. The
@@ -66,8 +70,9 @@ final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRe
     * transaction has taken the library's lock (the library's lock before the ledger's). The profile's row, its vector
     * index and what `record` writes are committed together or not at all. */
   private def migrate(record: ManifestLedger => Unit, reportEmpty: Boolean): IO[Unit] =
-    PostgresBlabberStorage.schema(database) *> database.transaction(PostgresRetrieval.migrate) *>
+     PostgresBlabberStorage.schema(database) *> database.transaction(PostgresRetrieval.migrate) *>
       PostgresLexicalRebuild.atStartup(retrieval.namespace,transactions(database),reportEmpty)(IO.println) *> database.transaction { c =>
+        PostgresTransfer.requireActive(c)
         retrieval.initialize(c)
         record(PostgresBlabberStorage.ledger.on(c))
       }
@@ -107,6 +112,7 @@ object PostgresBlabberStorage {
   def opening(database: JdbcDatabase, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing): StoreOpening = new StoreOpening {
     def unprofiled: IO[BlabberStorage] = { val built = PostgresBlabberStorage(database, policy, None, indexing, standing); built.migrate.as(built) }
     def saved: IO[Option[AdoptedManifest]] = database.transaction { c =>
+      PostgresTransfer.requireActive(c)
       IndexingPreferenceSql.initialize(c)
       PostgresRetrieval.migrate(c)
       ledger.on(c).current
@@ -154,9 +160,13 @@ object PostgresBlabberStorage {
     * in one transaction, the shared account tables (sessions, issued tokens, the declared directory, imperative
     * accounts, the indexing preferences) by their own versioned initialisers, as Haystack carries them. Nothing of it
     * needs a superuser. */
+  private[storage] def migrations: List[Migration] =
+    versions.zipWithIndex.map { case (name, index) => Migration(index + 1, name, load(name)) }.toList
+
   private[storage] def schema(database: JdbcDatabase): IO[Unit] =
-    IO.blocking(versions.zipWithIndex.map { case (name, index) => Migration(index + 1, name, load(name)) }.toList)
+    database.transaction(PostgresTransfer.requireActive) *> IO.blocking(migrations)
       .flatMap(database.migrate(Namespace, _)) *> database.transaction { c =>
+        PostgresTransfer.requireActive(c)
         AccountSql.initialize(c)
         ImperativeAccountSql.initialize(c)
         IndexingPreferenceSql.initialize(c)

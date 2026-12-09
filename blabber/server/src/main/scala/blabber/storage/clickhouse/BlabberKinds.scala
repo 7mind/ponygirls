@@ -25,7 +25,7 @@ import ponygirls.clickhouse.{Columns, ReadView, Row, WriteView}
   *    sequence: what retention deletes first.
   *  - `blabber.identity`, key the digest of an account id: chat data has named the account.
   *  - `blabber.declared-id`, key the id: the record of declared ids.
-  *  - `blabber.import`: a migration's own row; this binary writes none. */
+  *  - `blabber.import`: a migration's progress and completion marker. */
 private[clickhouse] object BlabberKinds {
   val Layout = "blabber.layout"
   val Room = "blabber.room"

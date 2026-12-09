@@ -25,15 +25,18 @@ private[clickhouse] object Statuses {
     * `offset`-th on, at most `limit`, in the order of their ids' texts, each with what its row costs as it is shown;
     * with the jobs themselves where `fetched`. One statement, so the count and the page are of one reading of the
     * owners' jobs. `bound`: its own time bound. */
-  def page(view: ReadView, owners: List[String], indexing: Ingest.Indexing, offset: Int, limit: Int, fetched: Boolean, bound: Option[scala.concurrent.duration.FiniteDuration]): (Int, Vector[ListedJob]) = {
-    val table = SnapshotTable.under("jobs", JobBy.name, owners.map(owner => JobBy.prefix(owner)))
-    val cost = s"if(n1 = ${JobRows.state(JobState.Running)} AND ({allowed:UInt8} = 0 OR toInt64OrZero(a1[2]) != {epoch:Int64}), toInt64OrZero(a1[1]), n2)"
+  def page(view: ReadView, access: OwnerAccess.Relation, offset: Int, limit: Int, fetched: Boolean, bound: Option[scala.concurrent.duration.FiniteDuration]): (Int, Vector[ListedJob]) = {
+    val table = access.table("jobs", JobBy)
+    val where = access.admission("key", indexed = false)
+    val parked = if (!access.shared) "{allowed:UInt8} = 0 OR toInt64OrZero(a1[2]) != {epoch:Int64}" else
+      s"NOT (${access.admission("key", indexed = true)}) OR toInt64OrZero(a1[2]) != 0 AND ${access.preferenceEpoch("key")} NOT IN (SELECT key FROM acl_preferences) OR (${access.preferenceEpoch("key")}, toInt64OrZero(a1[2])) NOT IN (SELECT key, n1 FROM acl_preferences) AND ${access.preferenceEpoch("key")} IN (SELECT key FROM acl_preferences)"
+    val cost = s"if(n1 = ${JobRows.state(JobState.Running)} AND ($parked), toInt64OrZero(a1[1]), n2)"
+    val parameters = if (access.shared) access.parameters else List("allowed" -> Parameter.Whole(if (access.own.allowed) 1L else 0L), "epoch" -> Parameter.Whole(access.own.epoch))
     // A job's id is the last component of its key, 36 characters.
-    val page = s"SELECT key, ${if (fetched) "body" else "''"} AS body, $cost AS cost FROM jobs ORDER BY substring(key, -36) ASC LIMIT {limit:UInt64} OFFSET {offset:UInt64}"
-    val rows = view.select(SnapshotQuery("SELECT toUInt8(0) AS part, '' AS id, '' AS body, toInt64(count()) AS number FROM jobs UNION ALL " +
-      s"SELECT toUInt8(1) AS part, substring(key, -36) AS id, body, cost AS number FROM ($page)", List(table),
-      List("limit" -> Parameter.Whole(limit.toLong), "offset" -> Parameter.Whole(offset.toLong), "allowed" -> Parameter.Whole(if (indexing.allowed) 1L else 0L),
-        "epoch" -> Parameter.Whole(indexing.epoch)), bound)) { record =>
+    val page = s"SELECT key, ${if (fetched) "body" else "''"} AS body, $cost AS cost FROM jobs WHERE $where ORDER BY substring(key, -36) ASC LIMIT {limit:UInt64} OFFSET {offset:UInt64}"
+    val rows = view.select(SnapshotQuery(s"SELECT toUInt8(0) AS part, '' AS id, '' AS body, toInt64(count()) AS number FROM jobs WHERE $where UNION ALL " +
+      s"SELECT toUInt8(1) AS part, substring(key, -36) AS id, body, cost AS number FROM ($page)", table :: access.tables(indexed = true),
+      List("limit" -> Parameter.Whole(limit.toLong), "offset" -> Parameter.Whole(offset.toLong)) ++ parameters, bound)) { record =>
       (record.whole("part"), record.text("id"), record.whole("number"), Option.when(fetched && record.whole("part") == 1L)(JobRows.value(JobBy, record.text("body"))))
     }
     val total = rows.collect { case (0L, _, number, _) => number } match {

@@ -27,6 +27,8 @@ import cats.effect.IO
   * ends with one line that carries the failure's code.
   */
 trait Metadata:
+  /** Upload receipts that can be cleared in the unit that publishes an artifact. None means no bound. */
+  def uploadReceiptCapacity: Option[Long] = None
   /** A unit of work that may write: `body` runs once, over a view that reads and writes. */
   def transaction[A](body: MetadataTxn => A): IO[A]
   /** A unit of work that only reads: `body` runs once, over a view that has no call that writes. It sees what units
@@ -72,6 +74,7 @@ trait MetadataReads:
   def reservation: Long
   def sessions(user: Option[String]): Long
   def receipts(id: String, path: String): Vector[Receipt]
+  def receiptCount(a: Artifact): Long = a.manifest.iterator.filterNot(_.directory).map(e => receipts(a.id,e.path).size.toLong).sum
   def oneTime(hash: String): Option[OneTimeGrant]
   def content(hash: String): Option[ContentGrant]
   /** What the store keeps of the artifact's values beside them ([[Editing]]); none for an artifact that was never
@@ -113,8 +116,8 @@ trait MetadataTxn extends MetadataReads:
   def putEdit(edit: Edit): Unit
   def putReceipt(receipt: Receipt): Unit
   def deleteReceipt(id: String, path: String, offset: Long): Unit
-  /** Removes the receipts of the artifact. What it removes is bounded by the limits: a receipt for each chunk and
-    * each file of one artifact ([[Limits.receiptsPerArtifact]]). */
+  /** Removes the receipts of the artifact, in the unit that marks it ready. The caller has checked
+    * [[Metadata.uploadReceiptCapacity]] where the store declares one. */
   def clearReceipts(id: String): Unit
   def putOneTime(grant: OneTimeGrant): Unit
   def putContent(grant: ContentGrant): Unit

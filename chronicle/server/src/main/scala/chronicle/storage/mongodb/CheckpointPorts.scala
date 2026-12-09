@@ -158,7 +158,7 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     }
     job -> (Work.accepted(unit, key, Work.get(unit, Coordinates.of(claim, key))) match {
       case Some(value) => Left(Some(WindowWork.Accepted(value)))
-      case None => key.contentHash.flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, key.stage, claim.jobId -> claim.runId, bounds.candidates),
+      case None => key.contentHash.filterNot(_ => Rebuilds.exact(unit, claim)).flatMap(content => Work.reusable(claim, key, Work.candidates(unit, job.source, job.profile, content, key.stage, claim.jobId -> claim.runId, bounds.candidates),
         CheckpointPorts.lineage(unit, claimed.source, key.stage))).toRight(None)
     })
   }
@@ -213,13 +213,12 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * messages), and not otherwise.
     *
     * It answers the same where a second embedding space of the claim's annotation identity is registered: the rule
-    * does not ask on which space the generation's profile is. No run of this storage is a confirmed owner rebuild's,
-    * so the port's None for such a run has nothing to read. */
+    * does not ask on which space the generation's profile is. A confirmed rebuild's own run sees no prior publication. */
   def publishedContent(claim: Claim): Option[PublishedContent] = reading { unit =>
     val claimed = standing(unit, claim)
     authorized(claimed, prefix = false)
     for {
-      published <- claimed.source.flatMap(_.published)
+      published <- claimed.source.flatMap(_.published) if !Rebuilds.exact(unit, claim)
       own <- Registry.get(unit, claim.profile)
       generation <- Generations.get(unit, published.generation)
       held <- if (generation.profile == claim.profile) Some(own) else Registry.get(unit, generation.profile)
@@ -277,12 +276,13 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * A call that fails left what its unit left: nothing. Of two calls at once in two processes one may be refused
     * `conflict-with-writer`; the call made again does what is left. */
   private[mongodb] def clearEnded(): Boolean =
-    if (reading(unit => WindowLeftovers.first(unit, 1).isEmpty)) false
-    else unit(CheckpointPorts.ClearEnded) { unit =>
+    if (reading(unit => WindowLeftovers.first(unit, 1).nonEmpty)) unit(CheckpointPorts.ClearEnded) { unit =>
       val (writes, left) = Windows.clearing(unit, cleared)
       written(unit, writes)
-      left
+      left || EndedWindows.present(unit)
     }
+    else if (reading(EndedWindows.present)) unit(CheckpointPorts.ClearEnded)(EndedWindows.step(_, cleared, limits.unit))
+    else false
   /** The documents of windows that one step of [[clearEnded]] removes at the most: the storage's bound of what a
     * unit removes of ended jobs, and no more than the documents and the index entries of a unit less the one of the
     * list's write, a window's document and each chunk being a document and an index entry. */
@@ -292,7 +292,7 @@ private[mongodb] object CheckpointPorts {
   /** The collections of the ledger, of the windows' partial answers and of accepted work with its values, and the
     * lists of what ended jobs left, which a start makes with their indexes ([[Catalogue]], through
     * [[JobPorts.collections]]). */
-  val collections: Vector[Collection] = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, WindowLeftovers.collection)
+  val collections: Vector[Collection] = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, WindowLeftovers.collection, EndedWindows.collection)
   /** The name of the unit of [[CheckpointPorts.clearEnded]], as a case's seam is told it ([[UnitSeam]]). */
   val ClearEnded = "clearEnded"
   /** What a unit that ends `jobs` superseded does with what the store keeps for their windows, the partial answers

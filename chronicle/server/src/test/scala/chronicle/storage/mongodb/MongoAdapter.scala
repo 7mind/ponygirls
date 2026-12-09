@@ -110,8 +110,8 @@ object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSe
   /** Beside the start, the users and the epochs, which every store has: what the concerns state, each in the file of
     * its hooks, all six of them stated: Content, Find and Context ([[MongoContentHooks]]), Jobs ([[MongoJobHooks]]),
     * Publications ([[MongoPublicationHooks]]) and Search ([[MongoSearchHooks]]), as the storage on ClickHouse has
-    * them; Activity, the hints and the collectors are no part. The other parts are not built on MongoDB
-    * ([[UnbuiltPorts]]). */
+    * them; Activity, the hints and the collectors are no part. Accounts remains disabled: large rebuilds, profile
+    * switches and rebuild publication retirements have no bounded resumption path. */
   override val parts: Set[StorePart] = MongoContentHooks.parts ++ MongoJobHooks.parts ++ MongoPublicationHooks.parts ++ MongoSearchHooks.parts
   /** A piece is to be found by a search when a published generation holds it, as on ClickHouse: a publication has no
     * last phase here, and the cases of that phase are no cases of this leg. */
@@ -129,16 +129,18 @@ object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSe
   * [[MongoActivityHooks]]; [[MongoUnbuiltHooks]] for what this storage does not have), and not in the suites. Here:
   * the ports, the store's clock, the users and their targets, the owners of the queue, and the faults. */
 final class MongoContractStore(val config: Config, fixture: MongoFixture) extends ContractStore with MongoContentHooks with MongoJobHooks with MongoPublicationHooks
-  with MongoSearchHooks with MongoActivityHooks with MongoUnbuiltHooks {
+  with MongoSearchHooks with MongoActivityHooks with MongoAccountHooks with MongoUnbuiltHooks {
   /** The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them. */
   private val faults = new StoreFaults
   /** A storage over a store of its own on the case's database, as a process of `executed`'s profiles has one. */
   protected def deployment(executed: IndexProfileCatalog): MongoStorage = new MongoStorage(fixture.store(), config, executed, Limits.production, faults)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   protected val storage: MongoStorage = deployment(catalog)
+  protected lazy val besideRead: MongoStorage = deployment(catalog)
   val epochs: AccessEpochs = storage
   val lifecycle: ArchiveLifecycle = storage
   def declaration(declared: Config): ArchiveDeclaration = ArchiveDeclaration.of(declared, IndexProfileCatalog.current(declared))
+  def authorization: RunAuthorization = storage
   def archive: SessionArchive & SessionReads = storage
   /** A storage over a store of its own on the same database, as a process started beside the first has one. */
   def opened(): SessionArchive = deployment(catalog)

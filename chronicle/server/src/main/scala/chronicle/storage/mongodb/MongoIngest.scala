@@ -25,8 +25,9 @@ private[mongodb] final case class Naming(receipt: IngestReceipt, documents: Long
   *
   * '''The decision''' ([[decide]]) is one function of a unit's state, in PostgreSQL's order: `unauthorized` an owner
   * that is no enabled user; under a request id that the source holds a receipt for, that receipt, or `conflict` when
-  * it was given for another payload; `unavailable` a target profile that this deployment does not execute, while the
-  * owner's indexing is on; `gone` a source that was removed; `conflict` a head that is not the request's expected
+  * it was given for another payload, even after purge; `gone` a purged source without a matching request id;
+  * `unavailable` a target profile that this deployment does not execute, while the
+  * owner's indexing is on; `conflict` a head that is not the request's expected
   * revision; `too-large` a source at the last revision a source can have. A unit that only reads decides first, so
   * that a request that is refused or repeated enters no writers' queue, and so that the content is cut for the head
   * that is there. Its answer decides nothing: every unit that may write decides again at its own state, by the same
@@ -64,7 +65,7 @@ private[mongodb] final case class Naming(receipt: IngestReceipt, documents: Long
   *
   * So no insert meets a key, every delete is bounded, and after a naming unit nothing of its source is unnamed. What
   * an abandoned attempt leaves (a process that ended, a unit that failed) is read by nobody and lasts until the next
-  * ingest of that source, which deletes it; nothing else removes it.
+  * ingest of that source or its purge, which removes the ownership and schedules deletion.
   *
   * '''Two ingests at once.''' The units of two processes that are open at once meet as any two units do: the one
   * that ends later fails `conflict-with-writer` and leaves nothing, and its caller makes the ingest again, which then
@@ -108,11 +109,11 @@ private[mongodb] object Ingest {
         Check(bound.digest == digest, "conflict", "request ID bound to different payload")
         Ingested.Replayed(bound.receipt)
       case None =>
+        source.foreach(known => Check(!known.tombstone, "gone", "source purged; use a new collector namespace to restore"))
         // The owner's target, admitted as `Database.ingestTarget` admits it: a profile that this deployment does not
         // execute refuses the ingest while the owner's indexing is on.
         val target = Targets.get(unit, owner).getOrElse(throw DomainError("internal", "missing owner target profile"))
         if (!catalog.knownProfiles(target.profile) && indexing.allowed) catalog.resolve(target.profile)
-        source.foreach(known => Check(!known.tombstone, "gone", "source purged; use a new collector namespace to restore"))
         val head = source.fold(0)(_.head)
         Check(head == request.expectedRevision, "conflict", s"expected revision mismatch; current=$head")
         Check(head < MaxRevision, "too-large", RevisionLimit)

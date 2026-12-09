@@ -417,7 +417,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   /** The head revision as it is stored, for a reader that may read the source: its envelope, its messages by the
     * storage's own pages and its raw files from the staged rows that its segments name, all in one unit. */
   def headSnapshot(reader: String, id: UUID): IngestRequest = storage.reading { view =>
-    val (source, _) = Reads.source(view, reader, id)
+    val (source, _, _) = Reads.source(view, reader, id, storage.indexingPolicy)
     stored(view, source, Reads.revision(view, id, source.head))
   }
   private def stored(view: ReadView, source: StoredSource, revision: StoredRevision): IngestRequest = {
@@ -441,7 +441,7 @@ final class ClickHouseStore(val config: Config, val storage: ClickHouseStorage, 
   }
   def ingestLegacy(owner: String, request: IngestRequest): IngestReceipt = storage.ingest(owner, request, LegacyStart.judged(request))
   def raw(reader: String, id: UUID, revision: Int): RawResult = storage.reading { view =>
-    val (source, _) = Reads.source(view, reader, id)
+    val (source, _, _) = Reads.source(view, reader, id, storage.indexingPolicy)
     Check(revision > 0, "invalid", "content revision must be positive")
     val stored = Reads.revision(view, id, revision)
     RawResult(files(view, Content.Held(source.owner, stored), stored.files), revision)

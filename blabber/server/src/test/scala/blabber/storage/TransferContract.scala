@@ -1,0 +1,258 @@
+package blabber.storage
+
+import blabber.domain.{Activity, ConfigFault}
+import blabber.retrieval.SearchIndex
+import blabber.support.{Fixtures, ManifestServer, PostgresAdapter, World}
+import cats.effect.{IO, Ref, Resource}
+import cats.effect.unsafe.implicits.global
+import cats.syntax.all.*
+import io.circe.Json
+import java.nio.file.{Files, Path}
+import java.util.concurrent.CountDownLatch
+import ponygirls.auth.{AccountRecord, Secrets}
+import ponygirls.retrieval.ManifestSource
+import ponygirls.retrieval.postgres.PostgresManifestLedger
+import ponygirls.runtime.{JdbcConfig, JdbcDatabase}
+import scala.concurrent.duration.*
+import scala.util.Using
+
+private[blabber] object TransferPostgres {
+  /** Match the descriptor to the live, local and owned cluster before opening any JDBC connection. */
+  private def descriptor: Json = {
+    def refuse: Nothing = throw new IllegalStateException("Blabber transfer cases require the owned PostgreSQL fixture")
+    val root = Path.of(sys.env.getOrElse("PONYGIRLS_OWNED_FIXTURE_ROOT", refuse))
+    val binding = sys.env.getOrElse("PONYGIRLS_TEST_DATABASE_BLABBER", refuse)
+    if (!root.isAbsolute || root.toRealPath() != root || !root.getFileName.toString.startsWith("ponygirls-owned-pg-") ||
+      Files.readString(root.resolve(".owned-test-only")) != "ponygirls-owned-test-v1\n") refuse
+    val provider = io.circe.parser.parse(Files.readString(root.resolve("provider.json"))).fold(_ => refuse, _.hcursor)
+    val recorded = provider.downField("databases").downField("blabber")
+    val port = provider.get[Int]("port").getOrElse(refuse)
+    val pid = Files.readAllLines(root.resolve("cluster/data/postmaster.pid"))
+    if (!provider.get[String]("stateDirectory").contains(root.resolve("cluster").toString) || pid.size() < 4 || pid.get(3) != port.toString ||
+      !ProcessHandle.of(pid.get(0).toLong).isPresent) refuse
+    val json = io.circe.parser.parse(binding).getOrElse(refuse)
+    val database = json.hcursor
+    val name = recorded.get[String]("name").getOrElse(refuse)
+    val password = recorded.get[String]("passwordFile").getOrElse(refuse)
+    if (!database.get[String]("jdbcUrl").contains(s"jdbc:postgresql://127.0.0.1:$port/$name") ||
+      !recorded.get[String]("user").toOption.exists(database.get[String]("user").contains) ||
+      !database.get[String]("passwordFile").contains(password) || !Path.of(password).toRealPath().startsWith(root)) refuse
+    json
+  }
+  def section: Json = descriptor
+  def source: Resource[IO, (JdbcDatabase, PostgresBlabberStorage)] = Resource.eval(IO.blocking(descriptor)).flatMap { section =>
+    val c = section.hcursor
+    val config = JdbcConfig(c.get[String]("jdbcUrl").toOption.get, c.get[String]("user").toOption.get,
+      Path.of(c.get[String]("passwordFile").toOption.get), ponygirls.runtime.JdbcLimits(4, 8, 5.seconds, 5.seconds, 30.seconds, 5.seconds, 30.seconds, 40.seconds))
+    JdbcDatabase.resource(config).flatMap { db =>
+      val storage = PostgresAdapter.storage(db)
+      val fresh = db.transaction { c =>
+        if (Sql.rows(c, "SELECT to_regclass('ponygirls_runtime_migrations') IS NOT NULL OR to_regclass('rooms') IS NOT NULL")(_.getBoolean(1)).head)
+          throw new IllegalStateException("the transfer case needs its own empty Blabber PostgreSQL fixture")
+      }
+      Resource.make(fresh)(_ => db.transaction { c =>
+        // These are the case's tables in its dedicated fixture. Leave the fixture-owned extensions alone.
+        Using.resource(c.createStatement())(_.execute("DROP FUNCTION IF EXISTS blabber_refuse_retired_write() CASCADE"))
+        val tables = Sql.rows(c, """SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname=current_schema()
+          AND (tablename IN ('rooms','participants','messages','message_recipients','declared_ids','blabber_store_retirement')
+            OR starts_with(tablename, 'ponygirls_') OR starts_with(tablename, 'pony_retrieval_'))""")(_.getString(1))
+        if (tables.nonEmpty) Using.resource(c.createStatement())(_.execute("DROP TABLE " + tables.mkString(",") + " CASCADE"))
+        ()
+      }).evalTap(_ => storage.migrate).as(db -> storage)
+    }
+  }
+}
+
+object TransferContract {
+  final case class Target(transfer: StoreImport & StoreExport, storage: BlabberStorage, bumpHead: IO[Unit], checkpoint: IO[String])
+}
+abstract class TransferContract extends munit.FunSuite {
+  import Fixtures.*
+  import StoreMigration.Step
+  import TransferContract.Target
+  import TransferRecord.*
+
+  override val munitTimeout = 5.minutes
+  protected def target: Resource[IO, Target]
+  private val Bounds = TransferBounds(2)
+  private val To = "owned-target"
+  private val Interrupted = new IllegalStateException("test interrupted")
+  private val BobSession = "pi:bob"
+  private val Pull = SessionPull(MainRoom, Bob.accountId, BobSession, 0, limits.pullMaxLimit, Start, Some(Activity.Busy))
+  private val ManifestData = ManifestServer.manifest("transfer-model", 8)
+  private val Replay = "retained-request"
+
+  private def migration(source: PostgresTransfer, target: Target, step: Step => IO[Unit]): IO[Unit] =
+    new StoreMigration(source, target.transfer, To, Bounds, _ => IO.unit, step, IO.pure(false)).run
+  private def records(store: StoreExport): IO[(Long, Vector[TransferRecord])] = store.exporting(Bounds) { view =>
+    def rows(kind: TransferKind, from: Option[String]): IO[Vector[TransferRecord]] = view.page(kind, from).flatMap(piece =>
+      piece.next.fold(IO.pure(piece.records))(key => rows(kind, Some(key)).map(piece.records ++ _)))
+    TransferKind.values.toVector.flatTraverse(rows(_, None)).map(view.nextParticipant -> _)
+  }
+  private def populate(db: JdbcDatabase, storage: PostgresBlabberStorage): IO[World] = for {
+    _ <- PostgresAdapter.registered(PostgresBlabberStorage.index(Projection, Some(ManifestData.space), ponygirls.auth.IndexingPolicy.defaults))(db)
+    world <- World.create(storage.chat, limits)
+    _ <- world.attach(Alice, "pi:alice", "main", topic = Some("Release chat"))
+    _ <- world.attach(Bob, BobSession, "build")
+    _ <- world.join(AlicePerson)
+    _ <- world.join(Root, room = "archive-me")
+    _ <- world.archive(Root, true, room = "archive-me")
+    first <- world.post(Alice, "pi:alice", "old release")
+    _ <- world.store.transaction(_.expire(MainRoom, Start.plusNanos(1000)))
+    _ <- world.time.advance(1.second)
+    next <- world.post(Alice, "pi:alice", "new release", Vector("bob/build"), requestId = Replay)
+    _ <- world.pull(Bob, BobSession, next.seq, activity = Activity.Busy)
+    _ <- world.post(Alice, "pi:alice", "review notes", Vector("bob/build"), replyTo = Some(next.seq))
+    _ <- world.post(Alice, "pi:alice", "run tests")
+    human <- storage.chat.read(_.person(MainRoom, AlicePerson.accountId).get)
+    seenAt = Start.plusNanos(456.microseconds.toNanos)
+    _ <- storage.chat.transaction { chat => chat.touch(human.id, seenAt, Start); chat.markRead(human.id, next.seq) }
+    recorded <- storage.chat.read(_.person(MainRoom, AlicePerson.accountId).flatMap(_.reportedAt))
+    _ = assertEquals(recorded, Some(seenAt))
+    _ <- db.transaction { c =>
+      val digest = Secrets.digest("synthetic fixture only")
+      Sql.update(c, "UPDATE rooms SET retention_days=72 WHERE id=?", MainRoom)
+      Sql.update(c, "INSERT INTO declared_ids VALUES ('alice',?,NULL),('gone',?,?)", Start, Start, Start)
+      Sql.update(c, "INSERT INTO ponygirls_account_users VALUES ('alice',?,true)", digest)
+      Sql.update(c, "INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity,expires_at) VALUES ('session-test','alice',?,?,?)", digest, digest, Start.plusSeconds(60))
+      Sql.update(c, "INSERT INTO ponygirls_account_tokens(id,owner,digest,name,created_at,revoked,scopes,managed) VALUES ('issued-test','alice',?,'test',?,true,ARRAY['api'],false)", digest, Start)
+      Sql.update(c, """INSERT INTO ponygirls_imperative_users VALUES ('zed','pending','zed@example.test','synthetic-hash','key',
+        decode(repeat('00',12),'hex'),decode(repeat('00',36),'hex'),0,false,false,0,NULL,0,NULL,0,NULL,?,'signup',NULL,NULL,NULL,?,?)""", Start, Start, Start)
+      Sql.update(c, "INSERT INTO ponygirls_imperative_enrollments VALUES ('enrollment-test',?,'eve','invite','root',?,?)", digest, Start, Start.plusSeconds(60))
+      Sql.update(c, "INSERT INTO ponygirls_indexing_preferences(service,owner_key,user_choice,admin_override,epoch) VALUES ('blabber',?,true,NULL,7)", digest)
+      new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, SearchIndex.Namespace).on(c).adopt(ManifestData, ManifestSource.Reported, Start)
+      assert(next.seq > first.seq)
+    }
+  } yield world
+
+  test("copy all records, resume after each committed step, and preserve the next pull and request replay") {
+    (TransferPostgres.source, target).tupled.use { case ((db, storage), to) =>
+      val source = new PostgresTransfer(db)
+      for {
+        world <- populate(db, storage)
+        wanted <- storage.chat.pull(Pull, _ => ())
+        before <- records(source)
+        _ = assertEquals(before._2.collect { case Account(value) => value.kind }.toSet, AccountRecord.Kinds.toSet)
+        _ = assertEquals(before._2.collect { case TransferRecord.Manifest(a) => a.manifest }, Vector(ManifestData))
+        _ = assert(wanted.exists(_.messages.nonEmpty))
+        visited <- Ref.of[IO, Set[Step]](Set.empty)
+        stopAt = (step: Step) => visited.modify(held => (held + step, !held(step))).flatMap(first => IO.raiseWhen(first)(Interrupted))
+        _ <- {
+          def resume: IO[Unit] = migration(source, to, stopAt).attempt.flatMap {
+            case Left(`Interrupted`) => visited.get.flatMap { steps =>
+              to.transfer.importState.flatMap {
+                case ImportState.Present(marker) if marker.complete => IO(assert(steps(Step.Completed)))
+                case ImportState.Present(_) => to.storage.migrate.attempt.map(result => assertEquals(result, Left(TransferRefused.Unfinished)))
+                case other => IO(fail(s"missing checkpoint: $other"))
+              }
+            } *> IO.defer(resume)
+            case other => IO.fromEither(other)
+          }
+          resume
+        }
+        steps <- visited.get
+        _ = assert(steps(Step.Begun) && steps(Step.Verified) && steps(Step.Retired) && steps(Step.Completed))
+        _ = assert(steps.count { case Step.Piece(_) => true; case _ => false } > TransferKind.values.length)
+        after <- records(to.transfer)
+        _ = assertEquals(after._1, before._1)
+        _ = assertEquals(after._2.toSet, before._2.toSet)
+        _ = assertEquals(after._2.size, before._2.size)
+        head <- to.transfer.exporting(Bounds)(view => IO.pure(view.head))
+        _ <- migration(source, to, _ => IO(fail("completed transfer took a step")))
+        still <- to.transfer.exporting(Bounds)(view => IO.pure(view.head))
+        _ = assertEquals(still, head)
+        _ <- to.storage.migrate
+        pulled <- to.storage.chat.pull(Pull, _ => ())
+        _ = assertEquals(pulled, wanted)
+        original <- world.store.read(r => r.participantBySession(MainRoom, "alice", "pi:alice").flatMap(p => r.postByRequest(p.id, Replay)))
+        replayed <- to.storage.chat.read(r => r.participantBySession(MainRoom, "alice", "pi:alice").flatMap(p => r.postByRequest(p.id, Replay)))
+        _ = assert(original.nonEmpty)
+        _ = assertEquals(replayed, original)
+        retired <- storage.chat.pull(Pull.copy(after = Int.MaxValue), _ => ()).attempt
+        _ = assertEquals(retired, Left(TransferRefused.RetiredWrite))
+        restart <- storage.migrate.attempt
+        _ = assert(restart.left.toOption.exists { case ConfigFault(text) => text.contains("retired"); case _ => false })
+      } yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a full session page resumes using a checkpoint without any session digest") {
+    (TransferPostgres.source, target).tupled.use { case ((db, _), to) =>
+      val source = new PostgresTransfer(db)
+      val bounds = TransferBounds.Production
+      val sessions = Vector.tabulate(bounds.records + 1)(n => s"session-$n" -> Secrets.digest(s"synthetic session $n"))
+      val sessionPrefix = s"${AccountRecord.Kinds.indexOf(AccountRecord.Sessions)}:"
+      def run(step: Step => IO[Unit]) = new StoreMigration(source, to.transfer, To, bounds, _ => IO.unit, step, IO.pure(false)).run
+      for {
+        _ <- db.transaction(c => sessions.foreach { (id, digest) =>
+          Sql.update(c, "INSERT INTO ponygirls_account_sessions(id,owner,digest,password_identity) VALUES (?,'alice',?,?)", id, digest, digest)
+        })
+        stopped <- run {
+          case Step.Piece(_) => to.transfer.importState.flatMap {
+            case ImportState.Present(marker) if marker.progress.kind.contains(TransferKind.Accounts) && marker.progress.after.exists(p => p.startsWith(sessionPrefix) && p.length > sessionPrefix.length) =>
+              IO.raiseError(Interrupted)
+            case _ => IO.unit
+          }
+          case _ => IO.unit
+        }.attempt
+        _ = assertEquals(stopped, Left(Interrupted))
+        checkpoint <- to.checkpoint
+        _ = assert(!sessions.exists((_, digest) => checkpoint.contains(digest)), "checkpoint contains a session digest")
+        _ = assert(sessions.exists((id, _) => checkpoint.contains(s"$sessionPrefix$id")), "checkpoint does not name a session id")
+        _ <- run(_ => IO.unit)
+        expected <- records(source)
+        imported <- records(to.transfer)
+        _ = assertEquals(imported._2.toSet, expected._2.toSet)
+        _ = assertEquals(imported._2.collect { case Account(value) if value.kind == AccountRecord.Sessions => value }.size, sessions.size)
+      } yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a write after read-back prevents completion at a stale head; the next run verifies again") {
+    (TransferPostgres.source, target).tupled.use { case ((db, _), to) =>
+      val source = new PostgresTransfer(db)
+      for {
+        refused <- migration(source, to, step => IO.whenA(step == Step.Retired)(to.bumpHead)).attempt
+        _ = assertEquals(refused, Left(TransferRefused.TargetChanged))
+        cannotServe <- to.storage.migrate.attempt
+        _ = assertEquals(cannotServe, Left(TransferRefused.Unfinished))
+        _ <- migration(source, to, _ => IO.unit)
+        _ <- to.storage.migrate
+      } yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a pull already in flight cannot record an acknowledgement after retirement") {
+    (TransferPostgres.source, target).tupled.use { case ((db, storage), to) =>
+      val source = new PostgresTransfer(db)
+      val (judging, release) = (new CountDownLatch(1), new CountDownLatch(1))
+      val unpark = IO(release.countDown())
+      for {
+        world <- World.create(storage.chat, limits)
+        _ <- world.attach(Bob, BobSession, "build")
+        pull = storage.chat.pull(Pull, _ => { judging.countDown(); ponygirls.clickhouse.Engines.await(release) }).attempt
+        _ <- Resource.make(pull.start)(fiber => unpark *> fiber.cancel).use { held =>
+          IO.blocking(ponygirls.clickhouse.Engines.await(judging)) *>
+            migration(source, to, step => IO.whenA(step == Step.Retired)(unpark)) *>
+            held.joinWithNever.map(result => assertEquals(result, Left(TransferRefused.RetiredWrite)))
+        }
+        _ <- to.storage.migrate
+      } yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a pull committed after the source export prevents retirement and completion") {
+    (TransferPostgres.source, target).tupled.use { case ((db, storage), to) =>
+      val source = new PostgresTransfer(db)
+      for {
+        world <- World.create(storage.chat, limits)
+        _ <- world.attach(Bob, BobSession, "build")
+        refused <- migration(source, to, step => IO.whenA(step == Step.Verified)(storage.chat.pull(Pull, _ => ()).void)).attempt
+        _ = assertEquals(refused, Left(TransferRefused.SourceChanged))
+        cannotServe <- to.storage.migrate.attempt
+        _ = assertEquals(cannotServe, Left(TransferRefused.Unfinished))
+        _ <- storage.chat.transaction(_.setTopic(MainRoom, "still writable"))
+      } yield ()
+    }.unsafeToFuture()
+  }
+}

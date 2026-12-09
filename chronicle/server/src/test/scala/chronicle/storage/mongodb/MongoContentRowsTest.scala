@@ -315,6 +315,7 @@ final class MongoContentRowsTest extends munit.FunSuite {
     storage.writing { unit =>
       written.groupBy(_.collection).foreach((collection, documents) => collection.in(unit).insertAll(documents.map(_.document)))
       Revisions.insert(unit, cut.revision)
+      MongoPlanting.source(unit, id, "a", cut.revision.revision, snapshot, tombstone = false, None)
     }
     val extent = cut.revision.extent
     val pieces = fixture.db.rows("ch_message_pieces").map(Pieces.piece)
