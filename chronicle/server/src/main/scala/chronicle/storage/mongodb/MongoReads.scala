@@ -26,8 +26,7 @@ private[mongodb] object Reads {
 
   /** A read's unit and, for a read that can return indexed content (`indexed`), the port's last step: the indexing
     * epoch read again in a second unit of that one statement, and the read refused `unavailable` when it is another
-    * than the one of the state that the read answered of (an owner's indexing was switched meanwhile). Nothing of
-    * this storage moves that epoch: an owner's choice is the account plane's. `within` is the time bound of each of
+    * than the one of the state that the read answered of (an owner's indexing was switched meanwhile). `within` is the time bound of each of
     * the two statements that read the epoch: the bound of the read's statements ([[bound]]). */
   def answered[A](storage: StorageUnits, indexed: Boolean, within: Option[FiniteDuration])(work: ReadUnit => A): A = {
     val (answer, epoch) = storage.reading(unit => (work(unit), Option.when(indexed)(Epochs.indexing(unit, within))))

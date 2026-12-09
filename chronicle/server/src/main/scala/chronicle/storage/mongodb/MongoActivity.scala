@@ -95,12 +95,12 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
   /** What the job list and the collectors' union are made of, for the hints of an expression: of an enabled owner
     * whatever its target profile, as PostgreSQL's hints read their corpus. `within`: the time bound of each of the
     * read's own statements ([[found]]). */
-  private[mongodb] def read(owner: String, now: Instant, within: FiniteDuration): ActivityRows = corpus(storage.reading(found(_, owner, registered = false, Some(within))), now)
+  private[mongodb] def read(owner: String, now: Instant, within: FiniteDuration): ActivityRows = Reads.answered(storage, indexed = true, Some(within))(unit => corpus(found(unit, owner, registered = false, Some(within)), now))
   /** The ordinary reads: only of an owner whose target profile this deployment executes. Activity's own statements
     * have no bound of their own, as PostgreSQL's Activity gives its statements none: the store's bound of a statement
     * ends one, and its bound of a unit the read. */
-  protected def rows(owner: String, now: Instant): ActivityRows = {
-    val read = storage.reading(found(_, owner, registered = true, None))
+  protected def rows(owner: String, now: Instant): ActivityRows = Reads.answered(storage, indexed = true) { unit =>
+    val read = found(unit, owner, registered = true, None)
     catalog.resolve(read.viewer.profile)
     corpus(read, now)
   }
@@ -128,7 +128,7 @@ final class MongoActivity private[mongodb] (storage: StorageUnits, catalog: Inde
     * lease flags, the reasons, the candidates and the ranks are all judged. */
   private def claimReading(owner: String): (Found, MemoryActivityQueue, Instant) = {
     val now = clock.instant().truncatedTo(ChronoUnit.MICROS)
-    val (read, snapshot) = storage.reading { unit => val read = found(unit, owner, registered = true, None); read -> queue(unit, read, now) }
+    val (read, snapshot) = Reads.answered(storage, indexed = true) { unit => val read = found(unit, owner, registered = true, None); read -> queue(unit, read, now) }
     (read, new MemoryActivityQueue(snapshot, read.viewer, catalog.knownProfiles, order, now), now)
   }
   def claimOrderSummary(user: UserInfo): ActivityClaimOrderSummaryResult = {

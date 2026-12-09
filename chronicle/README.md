@@ -1453,8 +1453,8 @@ has a part of its own below):
   read is a `StorageFailure` of the class `Fault` (state `stored-row`), never a default.
 - **`AccessEpochs`.** `security()` and `indexing()` are each a unit that only reads; it waits for no unit that
   writes, of this process or another. The security counter advances in the unit of the change it counts
-  (`Epochs.secure`): changed projection rows, removed browser sessions, and deleted staged generations. The indexing
-  counter is not yet advanced by owner preference writes. On a database
+  (`Epochs.secure`): changed projection rows, removed browser sessions, deleted staged generations, and effective
+  indexing changes. Effective Chronicle preference changes advance the indexing counter in that same unit. On a database
   that no start laid out a reading is a `StorageFailure` of the class `Fault` (state `store-layout`), and
   `security-state` on a laid-out store without the counter.
 - **`ArchiveLifecycle.start`, its first phase.** The database is laid out as a store of units; a store of another

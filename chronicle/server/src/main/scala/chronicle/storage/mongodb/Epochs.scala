@@ -7,8 +7,7 @@ import scala.concurrent.duration.FiniteDuration
 
 /** The two counters of `AccessEpochs`, each a document of its own: `value`, from 0. A unit that makes a change the
   * security epoch counts advances the counter itself ([[secure]]), so the change and the advance take effect together
-  * or not at all: there is no trigger. Nothing advances the indexing epoch on this store: it counts the switches of
-  * an owner's indexing, which is the account plane's, and that is not built on MongoDB. */
+  * or not at all: there is no trigger. An effective Chronicle preference change advances both counters. */
 private[mongodb] object Epochs {
   val collection: Collection = Collection("ch_epochs", Vector.empty)
   private val Security = "security"
@@ -33,7 +32,15 @@ private[mongodb] object Epochs {
     * is written. `security-state` on a store that holds no counter: none is ever started again. */
   def secure(unit: WriteUnit, changes: Int): Unit = {
     require(changes >= 0, "a unit makes no negative number of changes")
-    if (changes > 0 && !collection.in(unit).update(Filters.eq("_id", Security), Doc("$inc" -> Doc(Field -> Doc.long(changes.toLong))))) throw unavailable(Security)
+    if (changes > 0) advance(unit, Security, changes.toLong)
+  }
+  private def advance(unit: WriteUnit, counter: String, delta: Long): Unit =
+    if (!collection.in(unit).update(Filters.eq("_id", counter), Doc("$inc" -> Doc(Field -> Doc.long(delta))))) throw unavailable(counter)
+
+  def indexingChanged(unit: WriteUnit): Unit = {
+    unit.admit(2, 2L * collection.entries)
+    advance(unit, Security, 1L)
+    advance(unit, Indexing, 1L)
   }
   /** Both counters at 0 where a store that the unit lays out holds none. */
   def lay(unit: WriteUnit): Unit = List(Security, Indexing).foreach { counter =>

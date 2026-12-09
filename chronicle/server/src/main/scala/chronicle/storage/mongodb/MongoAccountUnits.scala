@@ -3,9 +3,12 @@ package chronicle.storage.mongodb
 import chronicle.{AccountReading, AccountUnit, AccountUnits, ChronicleAccounts, OwnerTarget, StorageFailure, StorageFailureClass}
 import com.mongodb.MongoWriteException
 import java.time.Clock
-import ponygirls.auth.{AccountEffects, AccountFailure, AccountReads, AccountStore, ImperativePolicy}
+import ponygirls.auth.{AccountCredential, AccountEffects, AccountFailure, AccountGrant, AccountIssued, AccountReads, AccountSessions, AccountStore,
+  AccountUser, DeclaredDirectory, Derived, IdentityHistory, ImperativeAccounts, ImperativePolicy, ImperativeSettings, IndexingChoice, IndexingPolicy,
+  IndexingPreference, IndexingPreferences, IndexingService, ManagedToken}
 import ponygirls.auth.mongodb.MongoAccounts
 import ponygirls.mongodb.{Doc, ReadUnit, WriteUnit}
+import scala.util.control.NonFatal
 
 private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clock, profile: () => String) extends AccountUnits {
   def read[A](work: AccountReading => A): A = storage.reading(joinReading(_)(work))
@@ -32,10 +35,59 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
 
   private final class Joined(view: WriteUnit, rows: AccountStore) extends Projection(view) with AccountUnit {
     private var excludes = false
-    private var refused = false
-    override protected def usable(): Unit = if (refused) throw StorageFailure(StorageFailureClass.Fault,
-      Some(MongoAccountUnits.ActivationRefused), new IllegalStateException("an account activation refused the unit"))
-    def accounts: AccountStore = { usable(); rows }
+    private var refused = Option.empty[Throwable]
+    override protected def usable(): Unit = refused.foreach(failure => throw failure)
+    def accounts: AccountStore = { usable(); store }
+    private val store: AccountStore = new AccountStore {
+      export rows.{indexing as _, live as _, grant as _, reconciled as _, issue as _, install as _, lockOwners as _, pin as _, endSession as _,
+        sessions as _, imperativeOver as _, reconcile as _, installDeclared as _, *}
+      // Scala's wildcard exports do not replace the concrete defaults on AccountStore and AccountReads.
+      override def live(users: Vector[AccountUser], credential: AccountCredential): Boolean = rows.live(users, credential)
+      override def live(users: Vector[AccountUser], owner: String, id: String, digest: String): Boolean = rows.live(users, owner, id, digest)
+      override def grant(users: Vector[AccountUser], secret: String): Option[AccountGrant] = rows.grant(users, secret)
+      override def grant(users: Vector[AccountUser], credential: AccountCredential): Option[AccountGrant] = rows.grant(users, credential)
+      override def reconciled(users: Vector[AccountUser]): Boolean = rows.reconciled(users)
+      def issue(users: Vector[AccountUser], session: AccountCredential, name: String): AccountIssued = rows.issue(users, session, name)
+      override def issue(users: Vector[AccountUser], session: AccountCredential, name: String, scopes: Vector[String]): AccountIssued =
+        rows.issue(users, session, name, scopes)
+      override def install(on: Boolean, declared: DeclaredDirectory, users: Vector[AccountUser], managed: Option[Vector[ManagedToken]]): Unit =
+        rows.install(on, declared, users, managed)
+      def installDeclared(declared: DeclaredDirectory, users: Vector[AccountUser]): Unit = rows.installDeclared(declared, users)
+      override def installDeclared(declared: DeclaredDirectory)(users: => Vector[AccountUser]): Unit = rows.installDeclared(declared)(users)
+      override def lockOwners(declarative: Vector[String], imperative: Vector[String]): Unit = rows.lockOwners(declarative, imperative)
+      override def pin(users: Vector[AccountUser], credential: AccountCredential): Boolean = rows.pin(users, credential)
+      override def endSession(users: Vector[AccountUser], session: AccountCredential): Unit = rows.endSession(users, session)
+      override def sessions(directory: () => Vector[AccountUser]): AccountSessions & IdentityHistory = rows.sessions(directory)
+      override def sessions(directory: () => Vector[AccountUser], key: String => String): AccountSessions & IdentityHistory = rows.sessions(directory, key)
+      override def imperativeOver(settings: Option[ImperativeSettings], declared: DeclaredDirectory, sessions: AccountSessions, history: IdentityHistory,
+          derived: Derived, clock: Clock): ImperativeAccounts = rows.imperativeOver(settings, declared, sessions, history, derived, clock)
+      override def reconcile(users: Vector[AccountUser]): Unit = rows.reconcile(users)
+
+      def indexing(service: IndexingService, policy: IndexingPolicy): IndexingPreferences = {
+        usable()
+        val preferences = rows.indexing(service, policy)
+        new IndexingPreferences {
+          def lock(owner: String): Unit = {
+            mutex(owner)
+            preferences.lock(owner)
+          }
+          def get(owner: String): IndexingPreference = { usable(); preferences.get(owner) }
+          def setChoice(owner: String, choice: IndexingChoice): IndexingPreference = change(owner)(preferences.setChoice(owner, choice))
+          def setOverride(owner: String, choice: IndexingChoice): IndexingPreference = change(owner)(preferences.setOverride(owner, choice))
+          private def change(owner: String)(write: => IndexingPreference): IndexingPreference = {
+            val before = get(owner)
+            val after = write
+            if (service == IndexingService.Chronicle && before.epoch != after.epoch) {
+              try Epochs.indexingChanged(view) catch {
+                // The shared adapter already wrote the preference. A caught admission failure must not commit it alone.
+                case NonFatal(failure) => refused = Some(failure); throw failure
+              }
+            }
+            after
+          }
+        }
+      }
+    }
     def mutex(owner: String): Unit = {
       usable()
       if (!excludes) {
@@ -56,7 +108,8 @@ private[mongodb] final class MongoAccountUnits(storage: StorageUnits, clock: Clo
       // A duplicate-key write aborts the transaction at the server, including account views the caller already holds.
       try Users.insert(view, StoredUser(id, login, true, false, credential)) catch {
         case error: MongoWriteException if error.getError.getCategory == com.mongodb.ErrorCategory.DUPLICATE_KEY =>
-          refused = true
+          refused = Some(StorageFailure(StorageFailureClass.Fault, Some(MongoAccountUnits.ActivationRefused),
+            new IllegalStateException("an account activation refused the unit")))
           throw AccountFailure("username-unavailable")
       }
       Targets.insert(view, id, OwnerTarget(profile(), 0L))

@@ -73,4 +73,45 @@ final class MongoAccountUnitsTest extends munit.FunSuite {
     storage.writing(Users.enable(_, "b", false))
     hidden("a")
   }}
+
+  test("changing an owner's effective indexing advances both archive epochs, atomically with the preference") { MongoFixture { fixture =>
+    import ponygirls.auth.{IndexingChoice, IndexingService}
+    val config = Fixtures.config()
+    val storage = fixture.storage(config)
+    storage.start(ArchiveDeclaration.of(config, IndexProfileCatalog.current(config)), _ => ())
+    val before = (storage.security(), storage.indexing())
+    def epochs = (storage.security(), storage.indexing())
+    def change(choice: IndexingChoice): Unit = storage.accounts.write { unit =>
+      unit.accounts.indexing(IndexingService.Chronicle, config.indexingPolicy).setChoice("a", choice)
+      ()
+    }
+    change(IndexingChoice.Disable)
+    val disabled = (before._1 + 1L, before._2 + 1L)
+    assertEquals(epochs, disabled)
+    change(IndexingChoice.Disable)
+    assertEquals(epochs, disabled)
+    final class Abandoned extends RuntimeException
+    intercept[Abandoned] {
+      storage.accounts.write { unit =>
+        unit.accounts.indexing(IndexingService.Chronicle, config.indexingPolicy).setOverride("a", IndexingChoice.Enable)
+        throw new Abandoned
+      }
+    }
+    assertEquals(epochs, disabled)
+    assertEquals(storage.reading(storage.ownerIndexing(_, "a", None)), Indexing(false, 1L))
+
+    val limits = ponygirls.mongodb.ServerSuite.Limits.copy(unitDocuments = 2)
+    val bounded = fixture.storage(fixture.db.store(limits), config, Limits.production.copy(unit = UnitBounds(2, Limits.production.unit.indexEntries)), UnitSeam.none)
+    val refused = intercept[ponygirls.storage.StorageFailure] {
+      bounded.accounts.write { unit =>
+        val problem = intercept[ponygirls.storage.StorageFailure] {
+          unit.accounts.indexing(IndexingService.Chronicle, config.indexingPolicy).setChoice("a", IndexingChoice.Enable)
+        }
+        assertEquals(problem.failureClass, ponygirls.storage.StorageFailureClass.UnitTooLarge)
+      }
+    }
+    assertEquals(refused.failureClass, ponygirls.storage.StorageFailureClass.UnitTooLarge)
+    assertEquals(epochs, disabled)
+    assertEquals(storage.reading(storage.ownerIndexing(_, "a", None)), Indexing(false, 1L))
+  }}
 }
