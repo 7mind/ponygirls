@@ -19,8 +19,18 @@ private[chronicle] trait IndexingReadPolicyFixtures { self: munit.FunSuite =>
     val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
     val parsed=ArchiveExpression.parse(expression)
     val vectors=if(parsed.mode==SearchMode.Lexical) Nil else parsed.textOperands.map(ArchiveVector(_,vector))
-    val result=index.sourceSearch(reader,q,parsed,vectors,ReadBudget.unrestricted)
-    assertEquals(index.browse(reader,q,parsed,vectors),result.page)
+    val result=index.sourceSearch(reader,q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,vector)),ReadBudget.unrestricted)
+    val listed=index.browse(reader,q,parsed,vectors)
+    ArchiveClauses.route(q,parsed) match {
+      // A search that is not answered by clauses returns the list's page.
+      case ClauseRoute.Statements => assertEquals(listed,result.page)
+      // One that is answered by clauses ranks by a rule of its own, so its page is not the list's: it finds the
+      // sessions that the list finds and counts as many. Every match fits a page here, so the two pages hold every
+      // session found and are compared as sets; the order of such a page is ArchiveClauseSearchContract's.
+      case ClauseRoute.Clauses(_) =>
+        assert(listed.total<=q.limit && listed.nextCursor.isEmpty && result.page.nextCursor.isEmpty,s"$expression: the matches fit a page")
+        assertEquals((result.page.rows.map(_.head.id).toSet,result.page.total),(listed.rows.map(_.head.id).toSet,listed.total),expression)
+    }
     result
   }
   protected def missing(read: => Any): Unit = assertEquals(intercept[DomainError](read).code,"not-found")

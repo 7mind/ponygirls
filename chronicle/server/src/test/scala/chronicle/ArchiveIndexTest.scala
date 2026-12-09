@@ -147,9 +147,18 @@ abstract class ArchiveIndexSqlCases(form: SpaceForm) extends munit.FunSuite {
         val selected=q.copy(limit=ArchiveSearchPolicy.maximumPageSize,preferRelevance=relevance)
         val parsed=ArchiveExpression.parse(selected.expression)
         val vectors=parsed.textOperands.map(text => ArchiveVector(text,List(1.0,0.0,0.0)))
-        val cards=exactIndex.sourceSearch("a",selected,parsed,vectors,ReadBudget.unrestricted)
-        assertEquals(cards.page,browse(exactIndex,"a",selected),body)
-        assertEquals(cards.page.total,ranked.total,body)
+        val cards=exactIndex.sourceSearch("a",selected,parsed,SearchTexts.of(selected,parsed).map(text => ArchiveVector(text,List(1.0,0.0,0.0))),ReadBudget.unrestricted)
+        ArchiveClauses.route(selected,parsed) match {
+          case ClauseRoute.Statements =>
+            assertEquals(cards.page,browse(exactIndex,"a",selected),body)
+            assertEquals(cards.page.total,ranked.total,body)
+          // A search that is answered by clauses: each clause's window is of the sessions that pass the clause's own
+          // fields, wherever the fields stand in the expression. Every clause of these bodies has the target project
+          // among its fields, so the search finds the one session of that project, also where the list, which
+          // restricts a window by the required fields alone, finds none.
+          case ClauseRoute.Clauses(clauses) =>
+            assertEquals((cards.page.rows.map(_.head.id),cards.page.total),if(clauses.isEmpty) (Nil,0L) else (List(out.sessionId),1L),body)
+        }
       }
       ranked.total
     }
