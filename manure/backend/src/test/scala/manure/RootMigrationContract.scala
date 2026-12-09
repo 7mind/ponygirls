@@ -401,22 +401,31 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
     }
   }
 
-  if leg.offers(LegOffer.Start) && !leg.offers(LegOffer.ClientSample) then test("a pending receipt fences an already-started writer and leaves the artifact readable") {
+  else test("a pending receipt fences an already-started writer and leaves the artifact readable") {
     run { (deployment,config,token) =>
-      val authority=provider(originalVolume,originalPod)
+      val authority = provider(originalVolume,originalPod)
+      val search = new java.util.concurrent.atomic.AtomicReference(Option.empty[SearchStore])
+      def fenced[A](work: IO[A]): IO[Unit] = work.attempt.map { result =>
+        assertEquals(result.left.toOption.map(_.getMessage),Some("root-binding-changed"))
+      }
       for
         id <- initialize(deployment,config,token)
-        plan <- prepare(deployment,config,authority,"owned writer-fence fixture")
-        _ <- deployment.start(config).use { service =>
+        plan <- prepare(deployment,config,authority,"owned write-fence fixture")
+        _ <- deployment.store.startOver(config,stores => { search.set(Some(stores.search)); stores },_ => IO.unit).use { running =>
           for
+            before <- deployment.store.contents
             _ <- deployment.store.migration(config).use(_.exclusive(_.begin(plan)))
-            refused <- service.metadata.transaction(_.delete(id)).attempt
-            artifact <- service.metadata.read(_.artifact(id))
-            _ <- IO {
-              assertEquals(refused.left.toOption.map(_.getMessage),Some("root-binding-changed"))
-              assertEquals(artifact.map(_.state),Some(UploadState.Ready))
-            }
-          yield ()
+            _ <- fenced(running.metadata.transaction(_.delete(id)))
+            _ <- fenced(running.metadata.transaction(_.putExternalPassword(id,Some(ExternalPasswordSecret("fenced")))))
+            index <- IO(search.get.getOrElse(fail("the start did not install its search port")))
+            _ <- fenced(index.transaction(_.keepSnapshot(id,"fence-probe","{}")))
+            artifact <- running.metadata.read(_.artifact(id))
+            after <- deployment.store.contents
+            state <- deployment.store.observe
+          yield
+            assertEquals(artifact.map(_.state),Some(UploadState.Ready))
+            assertEquals(after,before)
+            assertEquals(state.migration,Some(StoredRootMigration(plan,StoredRootMigration.Pending)))
         }
       yield ()
     }
