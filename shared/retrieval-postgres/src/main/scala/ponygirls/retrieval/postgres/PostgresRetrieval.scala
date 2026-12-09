@@ -25,9 +25,11 @@ private[postgres] object Jdbc {
   final case class Longs(values: Vector[Long])
   type Value = BytesArray | Ints | Longs | String | Int | Long | Boolean | Array[Byte] | BigDecimal | Instant | VectorText
   def bind(p: PreparedStatement,args: Seq[Value]): Unit = args.zipWithIndex.foreach { (value,i) => value match {
-    case BytesArray(xs) => p.setArray(i+1,p.getConnection.createArrayOf("bytea",xs.toArray.asInstanceOf[Array[Object]]))
-    case Ints(xs) => p.setArray(i+1,p.getConnection.createArrayOf("int4",xs.map(Int.box).toArray.asInstanceOf[Array[Object]]))
-    case Longs(xs) => p.setArray(i+1,p.getConnection.createArrayOf("int8",xs.map(Long.box).toArray.asInstanceOf[Array[Object]]))
+    // Bind native arrays without obtaining a java.sql.Array: bounded transaction callbacks cannot expose
+    // handles with lazy I/O. pgjdbc encodes these Java arrays as bytea[], int4[] and int8[], respectively.
+    case BytesArray(xs) => p.setObject(i+1,xs.toArray,Types.ARRAY)
+    case Ints(xs) => p.setObject(i+1,xs.toArray,Types.ARRAY)
+    case Longs(xs) => p.setObject(i+1,xs.toArray,Types.ARRAY)
     case x: String => p.setString(i+1,x)
     case x: Int => p.setInt(i+1,x)
     case x: Long => p.setLong(i+1,x)
@@ -98,12 +100,14 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   private def transaction(c: Connection): Unit = RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
   private val rule=ponygirls.retrieval.lexical.LexicalRule.id
   private val hasData="EXISTS(SELECT 1 FROM pony_retrieval_sources WHERE namespace=n.ns) OR EXISTS(SELECT 1 FROM pony_retrieval_profiles WHERE namespace=n.ns)"
+  private val incomplete=List("head_chunks","parked_chunks","chunks").map(t =>
+    s"EXISTS(SELECT 1 FROM pony_retrieval_$t WHERE namespace=n.ns AND lex_build IS NULL)").mkString(" OR ")
   /** Same snapshot as the read, including the absent-source case. A writer keeps a compatible marker locked
     * through its last statement; a read needs no row lock (and may be in a read-only transaction). */
   private def guard(lock: Boolean): RetrievalPlan = {
     val hold=if(lock) " FOR SHARE" else ""
     RetrievalPlan(s"""SELECT CASE WHEN r.namespace IS NULL THEN NOT ($hasData)
-      ELSE r.name=? AND r.revision=? AND r.spec_sha256=? END AS rule_ok FROM (VALUES (?::text)) n(ns)
+      ELSE r.ready AND r.name=? AND r.revision=? AND r.spec_sha256=? AND NOT ($incomplete) END AS rule_ok,r.namespace IS NOT NULL AS rule_bound FROM (VALUES (?::text)) n(ns)
       LEFT JOIN LATERAL(SELECT * FROM pony_retrieval_lex_rules WHERE namespace=n.ns$hold) r ON true""",List(rule.name,rule.revision,rule.specSha256,ns))
   }
   private def requireRule(ok: Boolean): Unit = RetrievalChecks(ok,"config",s"lexical rule missing or incompatible in namespace $namespace; rebuild the retrieval index")
@@ -114,7 +118,8 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     exec(c,s"""INSERT INTO pony_retrieval_lex_rules(namespace,name,revision,spec_sha256)
       SELECT n.ns,?,?,? FROM (VALUES (?::text)) n(ns) WHERE NOT EXISTS(SELECT 1 FROM pony_retrieval_lex_rules WHERE namespace=n.ns)
       AND NOT ($hasData) ON CONFLICT(namespace) DO NOTHING""",rule.name,rule.revision,rule.specSha256,ns)
-    checkRule(c,true)
+    val g=guard(true)
+    requireRule(one(c,g.sql,g.args*)(r => r.getBoolean("rule_ok") && r.getBoolean("rule_bound")).contains(true))
   }
   /** Append control fields after the operation's columns, so its JDBC reader is unchanged. Check the marker even
     * when the operation finds no row. Writers use this for their first locking read, before changing any data. */
@@ -152,9 +157,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   private def provenance(p: ChunkProvenance): String = Json.arr(Json.fromString(p.field),p.pointer.fold(Json.Null)(Json.fromString),p.start.fold(Json.Null)(Json.fromInt),p.end.fold(Json.Null)(Json.fromInt)).noSpaces
   private def readChunk(r: ResultSet): InputChunk = {
     val p=io.circe.parser.parse(new String(r.getBytes("provenance"),UTF_8)).toOption.get.asArray.get
-    val fields=Using.resource(r.getArray("segments").getResultSet) { rs =>
-      val out=Vector.newBuilder[String]; while(rs.next()) out+=new String(rs.getBytes(2),UTF_8); out.result()
-    }
+    val fields=LexicalColumns.readSegments(r.getBytes("segments"))
     InputChunk.withSegments(unkey(r.getString("chunk_id")),new String(r.getBytes("body"),UTF_8),ChunkProvenance(p(0).asString.get,p(1).asString,p(2).asNumber.flatMap(_.toInt),p(3).asNumber.flatMap(_.toInt)),fields)
   }
   private def inputDigest(chunks: List[InputChunk]): String = RetrievalChecks.hash(Json.arr(chunks.map(ch => Json.arr(Json.fromString(ch.id),Json.fromString(ch.text),Json.fromString(provenance(ch.provenance)),Json.fromString(ch.segmentsDigest)))*).noSpaces)
@@ -466,7 +469,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val ann=s"ann_scan AS MATERIALIZED($scan),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,ordinal,distance FROM ann_scan ORDER BY source_id,distance,ordinal),ann AS(SELECT id FROM ann_best ORDER BY distance,source_id,ordinal LIMIT $candidatesPerLeg)"
       val program=Option.when(query.mode==RetrievalMode.Hybrid)(wordProgram(query.text))
       val evaluation=program.fold(RetrievalPlan("0::bigint",Nil))(_.evaluation)
-      val (legs,legArgs)=program.filter(_ => query.text.nonEmpty) match {
+      val (legs,legArgs)=program.filter(_.positive) match {
         case Some(word) =>
           val leg=s""",matched AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,${evaluation.sql} AS credit
             FROM pony_retrieval_chunks ch WHERE $base AND ${word.narrow.sql}),
@@ -524,6 +527,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         case Some(h) => scoped(head+" AND s.version=? AND s.head_generation=?",List[Value](key(h.version),h.generation))
       }
     }
+    else if(profile.isEmpty) { checkRule(c,false); false }
     else profile.exists { p =>
       val pin=if(hit.nonEmpty) " AND g.id=? AND g.version=?" else ""
       val pinArgs=hit.toList.flatMap(h => List[Value](h.generation,key(h.version)))

@@ -26,6 +26,7 @@ private[postgres] final class LexicalProgram(plan: LexPlan) {
   })
   private val choices=mutable.Map.empty[Choice,Long]
   private val clauses=plan.predicate match { case Predicate.AnyOf(cs) => cs; case _ => Vector.empty }
+  val positive: Boolean = clauses.exists(_.positive.nonEmpty)
   private val satisfied=clauses.zipWithIndex.map { (c,ci) =>
     val required=c.positive.zipWithIndex.map { (item,ii) =>
       val spells=item.spellings.map(atom)
@@ -65,7 +66,14 @@ private[postgres] final class LexicalProgram(plan: LexPlan) {
     else {
       val common=required.map(_.toSet).reduce(_ intersect _)
       val (op,ts)=if(common.nonEmpty) ("@>",common.toVector.sorted) else ("&&",required.map(_.head).distinct)
-      RetrievalPlan(s"ch.lex_keys $op ?::bytea[]",List(BytesArray(ts.map(_.prefilterKey))))
+      val indexed=RetrievalPlan(s"ch.lex_keys $op ?::bytea[]",List(BytesArray(ts.map(_.prefilterKey))))
+      if(required.size==1) indexed else {
+        // Vary the data, not the statement: recheck the full necessary key set of at least one branch.
+        val keys=required.flatten.map(_.prefilterKey)
+        val bounds=required.scanLeft(1)((start,branch) => start+branch.size)
+        RetrievalPlan(indexed.sql+" AND EXISTS(SELECT 1 FROM unnest(?::int[],?::int[]) b(lo,hi) WHERE ch.lex_keys @> (?::bytea[])[b.lo:b.hi])",
+          indexed.args++List(Ints(bounds.init),Ints(bounds.tail.map(_-1)),BytesArray(keys)))
+      }
     }
   }
 }
