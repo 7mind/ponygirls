@@ -21,7 +21,7 @@ object Main extends IOApp:
   def run(args: List[String]): IO[ExitCode] = unobserved.around { args match
     case List("check-casefold") => IO.blocking(UnicodeCaseFoldProbe.main(Array.empty[String])).as(ExitCode.Success)
     case List("serve",path) => runServer(path).as(ExitCode.Success)
-    case List("check-config",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(_ => IO.println("MANURE_CONFIG_OK")).as(ExitCode.Success)
+    case List("check-config",path) => stage("config",servingConfig(path)).flatMap(_ => IO.println("MANURE_CONFIG_OK")).as(ExitCode.Success)
     case List("migrate",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(config => buildResources(config,false,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)).as(ExitCode.Success)
     case List("plan-root-identity",path,output,evidence) => stage("plan-root-identity",for
       config <- IO.blocking(Config.load(Path.of(path)))
@@ -231,7 +231,11 @@ object Main extends IOApp:
   def runServer(path: String): IO[Unit] = runServer(path,reportReady)
   private def reportReady(origin: String,port: Int): IO[Unit] =
     IO.println("MANURE_READY " + Json.obj("apiOrigin" -> Json.fromString(origin),"port" -> Json.fromInt(port),"pid" -> Json.fromLong(ProcessHandle.current().pid())).noSpaces)
-  private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit]): IO[Unit] = stage("config",IO.blocking { val config=Config.load(Path.of(path)); (config,listener(config)) }).flatMap { (config,address) => stage("assets",requireAssetDirectories(config)) *> resources(config).use { services =>
+  private def servingConfig(path: String): IO[(Config,(Host,Port))] = IO.blocking {
+    val config = Config.load(Path.of(path))
+    (config,listener(config))
+  }
+  private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit]): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) => stage("assets",requireAssetDirectories(config)) *> resources(config).use { services =>
     val sweeper = (IO.sleep(config.sweepInterval) *> services.artifacts.sweep().void.handleErrorWith(_ => IO.unit)).foreverM
     val indexer = services.worker.run
     // The loop that writes the models' readings: none for a lexical-only server. It is cancelled with the two above,

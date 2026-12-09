@@ -125,6 +125,8 @@ final class CheckConfigSuite extends FunSuite:
       assert(run(config.mapObject(_.add("users",Json.arr(admin)).add("accounts",accounts)),0).contains("MANURE_CONFIG_OK"))
       val duplicate=config.mapObject(_.add("allowed_api_origins",Json.arr(Json.fromString("https://api.example.test:8443"))))
       assert(!run(duplicate,1).contains("MANURE_CONFIG_OK"))
+      val listener=config.mapObject(_.add("listen_address",Json.fromString("not a listen host")))
+      assert(run(listener,1).contains("stage=config code=bad-envelope"))
       assert(!Files.exists(directory.resolve("nonexistent-data")))
     finally
       mkfifo.destroyForcibly()
