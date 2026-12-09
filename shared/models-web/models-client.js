@@ -91,8 +91,8 @@ const FAILURE_NAMES = FAILURE_KINDS.flatMap(kind => kind.names);
 //       That job completed with a publication under the deployment's profile (PostgresArchive.switch writes both in
 //       one transaction), and the session was published under another space after it. The job is queued again by a
 //       single retry of it, which takes a job in any state (Jobs.retry), and by a rebuild; a later revision of the
-//       session has a job of its own. Retry failed takes failed jobs alone (RetryFailedJobs), and such a head has
-//       no failed job to show.
+//       session has a job of its own. That job is no failed job, and Retry failed, which takes failed jobs alone
+//       (RetryFailedJobs), does not queue it.
 //    The line states what holds of every session of this class, and gives the usual cases as examples: it does not
 //    define the class, and it lists no kinds as all of them. What is published of such a session is of another
 //    embedding space, so no leg by meaning of a search holds it; and the change's refusal waits for none, since it is
@@ -100,9 +100,9 @@ const FAILURE_NAMES = FAILURE_KINDS.flatMap(kind => kind.names);
 //    `archive`. The line does not say that nobody is refused for them: a session whose owner's target is no
 //    registered profile is counted here where it is published under another space, and the server refuses its
 //    readers as it did before a change (`unavailable`). Its last sentence points to Activity, which shows a signed-in
-//    user that user's own jobs, where the answering process executes the user's target. The figure's words hold of
-//    the search in its lexical mode and of the archive search in its Lexical and its Hybrid mode: neither the line
-//    nor the sentence says that the search's hybrid mode finds no such session, by its words either.
+//    user that user's own jobs. The figure's words hold of the search in its lexical mode and of the archive search
+//    in its Lexical and its Hybrid mode: neither the line nor the sentence says that the search's hybrid mode finds
+//    no such session, by its words either.
 export const APP_TEXT = Object.freeze({
   chronicle: Object.freeze({ unit: 'pieces', one: 'piece', scope: 'The figures cover the whole service, not only your conversations.',
     change: 'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. '

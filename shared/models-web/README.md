@@ -160,8 +160,8 @@ published under another embedding space than the deployment's:
     completed with a publication under the deployment's profile (`PostgresArchive.switch` writes both in one
     transaction), and the session was published under another space after it. That job is queued again by a
     single retry of it, which takes a job in any state (`Jobs.retry`), and by a rebuild, and a later revision of
-    the session has a job of its own; Retry failed takes failed jobs alone, and such a head has no failed job to
-    show.
+    the session has a job of its own. That job is no failed job, and Retry failed, which takes failed jobs alone,
+    does not queue it.
 
   The line states what holds of every session of this class and gives the usual cases as examples: it does not
   define the class, and it lists no kinds as all of them. What is published of such a session is of another
@@ -171,9 +171,9 @@ published under another embedding space than the deployment's:
   again." The line does not say that nobody is refused for them: a session whose owner's target is no registered
   profile is counted here where it is published under another space, and the server refuses its readers as it did
   before a change (`unavailable`). Its last sentence points to Activity, which shows a signed-in user that user's
-  own jobs, where the answering process executes the user's target. The figure's words hold of Chronicle's search
-  in its lexical mode and of its archive search in the Lexical and the Hybrid mode: neither the line nor the
-  sentence says that the search's hybrid mode finds no such session, by its words either.
+  own jobs. The figure's words hold of Chronicle's search in its lexical mode and of its archive search in the
+  Lexical and the Hybrid mode: neither the line nor the sentence says that the search's hybrid mode finds no such
+  session, by its words either.
 
 `chronicle/docs/operations.md`, "The Models view", says for an operator which of these sessions a job embeds and
 what the others need, and what a process that still runs under an earlier manifest counts.
