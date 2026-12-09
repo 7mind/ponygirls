@@ -59,9 +59,9 @@ final class PoolWiringSuite extends FunSuite:
           make[Option[EmbeddingService]].fromValue(Some(embedding))
           make[Semaphore[IO]].fromValue(gate)
           make[CredentialGate].fromValue(credentials)
-        }).use { services => for
+        },ponygirls.storage.Store.activation(ponygirls.storage.Store.Postgres)).use { services => for
           // The graph without its start: the index is opened as a start of this configuration opens it.
-          _ <- IO(services.postgres.open(BackendFixture.profile(config)))
+          _ <- IO(services.postgresDiagnostics.get.search.open(BackendFixture.profile(config)))
           releaseBackground <- held(3)(f => pool.background.transaction(f))
           outcomes <- (services.worker.once().attempt,services.artifacts.sweep().attempt.timed,services.http.app.run(list)).tupled.guarantee(releaseBackground)
           (claimed,(sweptAfter,swept),served) = outcomes
@@ -103,7 +103,7 @@ final class PoolWiringSuite extends FunSuite:
           make[Option[EmbeddingService]].fromValue(None)
           make[Semaphore[IO]].fromValue(gate)
           make[CredentialGate].fromValue(credentials)
-        }).use { services =>
+        },ponygirls.storage.Store.activation(ponygirls.storage.Store.Postgres)).use { services =>
           /** The status, the body and the Retry-After of an answer. */
           def answered(r: Request[IO]): IO[(Status,String,Option[String])] = services.http.app.run(r).flatMap(response =>
             response.as[String].map(body => (response.status,body,response.headers.get(CIString("Retry-After")).map(_.head.value))))

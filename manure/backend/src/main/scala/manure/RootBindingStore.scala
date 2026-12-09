@@ -101,8 +101,7 @@ final case class RootMigrationView(database: RootMigrationDatabase,binding: Root
   *    store keep this one.
   *  - A store that cannot show who is connected fences instead: once a receipt exists, no unit of work that may
   *    write, of [[Metadata]] or of [[SearchStore]], takes effect for a process whose start observed the store without
-  *    that receipt; such a unit fails `root-binding-changed`, and its process ends. No store of this kind is built
-  *    yet.
+  *    that receipt; such a unit fails `root-binding-changed`, and its process ends. ClickHouse and MongoDB keep this one.
   *
   * Excluding every other writer for the whole command is the operator's, and the physical claim on the payload
   * root, which the command holds from before its first unit of work until after its last, excludes another process

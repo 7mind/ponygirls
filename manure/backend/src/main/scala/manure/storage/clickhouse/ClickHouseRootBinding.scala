@@ -7,7 +7,7 @@ import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,ReadView,Row,WriteView}
 
 /** [[RootBindingStore]] in one database of a ClickHouse server, on one engine (`shared/clickhouse-runtime`): the
   * binding is the row `manure.root` / `binding` ([[ManureRows]]), one key, which `adopt` writes only in a unit that
-  * read none; nothing here writes it otherwise or deletes it. No configuration selects this storage yet.
+  * read none; nothing here writes it otherwise or deletes it.
   *
   * What keeps each sentence of the port:
   *
