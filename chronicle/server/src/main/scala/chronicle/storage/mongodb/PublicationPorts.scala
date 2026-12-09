@@ -63,7 +63,10 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
 
   private def start(claim: Claim, parent: Option[PublicationParent]): Option[(StoredStaging, Int)] = unit(Units.PublishStart) { unit =>
     val found = standing(unit, claim)
-    if (found.current.nonEmpty) Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
+    if (found.current.nonEmpty) {
+      Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
+      if (parent.isEmpty) Publication.admitRetirement(unit, claim, limits.publications, limits.unit)
+    }
     val staged = StagedDocs.ofJob(unit, claim.jobId)
     Check(staged.size <= StagedDocs.OfJob, "internal", "a job with more staged generations than a start reads")
     Publication.start(unit, found, staged, parent, deployment.indexing.metadataHorizonWindows, limits.unit)

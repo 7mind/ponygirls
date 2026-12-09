@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{Check, Claim, ClaimRule, DomainError, IndexProfileCatalog, OwnerProfileSwitch, OwnerReindex, OwnerReindexOutcome, OwnerReindexPreview, OwnerTarget, Wire}
 import chronicle.api.{JobState, ReindexStatusResult}
-import com.mongodb.client.model.Filters
+import com.mongodb.client.model.{Accumulators, Aggregates, Filters}
 import io.circe.Json
 import java.util.UUID
 import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
@@ -92,21 +92,23 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
       val jobs = selection.sources.map { source =>
         val job = existing.get((source.id, source.head, profile))
         val run = UUID.randomUUID()
-        job.fold(StoredJob(UUID.randomUUID(), source.id, owner, source.head, profile, JobState.Queued, 0L, run, 0, None, None, None,
+        val next = job.fold(StoredJob(UUID.randomUUID(), source.id, owner, source.head, profile, JobState.Queued, 0L, run, 0, None, None, None,
           0, None, 0L, 0L, waiting, Some(true), 0, 0L))(job => job.copy(state = JobState.Queued, fence = job.fence + (if (job.unfinished) 2L else 1L),
           run = run, attempts = 0, until = None, error = None, failureStage = None, completed = 0, total = None, waitingSince = waiting, bulk = Some(true), consecutive = 0))
+        next -> job.fold(JobDocs.collection.entries)(JobDocs.changeEntries(_, next))
       }
-      val nextIds = jobs.iterator.map(_.id).toSet
+      val nextIds = jobs.iterator.map(_._1.id).toSet
       val unfinished = selection.jobs.filter(_.unfinished)
-      val ended = unfinished.filterNot(job => nextIds(job.id))
+      val ended = unfinished.filterNot(job => nextIds(job.id)).map(job => job -> job.superseded.copy(error = Some("explicit-rebuild-superseded")))
       val removal = EndedWindows.ending(view, unfinished, storage.limits.jobs.checkpoints.superseded)
       changes.admit(2L + jobs.size * 2L + ended.size + removal.documents,
-        requests.entries + Targets.collection.entries + jobs.size.toLong * (members.entries + JobDocs.collection.entries) +
-          ended.size.toLong * JobDocs.collection.entries + removal.indexEntries)
+        requests.entries + Targets.collection.entries + jobs.iterator.map((_, entries) => members.entries.toLong + entries).sum +
+          ended.iterator.map((before, after) => JobDocs.changeEntries(before, after).toLong).sum + removal.indexEntries)
+      admitRetirements(view, selection.sources, storage.limits.publications, storage.limits.unit)
       Targets.put(view, owner, OwnerTarget(profile, epoch))
-      ended.foreach(job => JobDocs.put(view, job.superseded.copy(error = Some("explicit-rebuild-superseded"))))
+      ended.foreach((_, job) => JobDocs.put(view, job))
       removal.write(view)
-      jobs.foreach { job =>
+      jobs.foreach { (job, _) =>
         JobDocs.put(view, job)
         members.in(view).insert(Doc("_id" -> Doc.text(memberKey(key, job.source)), "source" -> Doc.text(job.source.toString), "requestKey" -> Doc.text(key), "job" -> Doc.text(job.id.toString),
           "revision" -> Doc.int(job.revision), "run" -> Doc.text(job.run.toString), "epoch" -> Doc.long(epoch), "profile" -> Doc.text(profile),
@@ -164,9 +166,11 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
     val ending = JobDocs.read(view, JobDocs.owned(Seq(owner))).filter(job => job.unfinished && job.profile != plan.targetProfile &&
       Sources.get(view, job.source).exists(!_.tombstone))
     val removal = EndedWindows.ending(view, ending, storage.limits.jobs.checkpoints.superseded)
-    changes.admit(1L + ending.size + removal.documents, Targets.collection.entries + ending.size.toLong * JobDocs.collection.entries + removal.indexEntries)
+    val ended = ending.map(job => job -> job.superseded.copy(error = Some(OwnerProfileSwitch.superseded)))
+    changes.admit(1L + ending.size + removal.documents,
+      Targets.collection.entries + ended.iterator.map((before, after) => JobDocs.changeEntries(before, after).toLong).sum + removal.indexEntries)
     Targets.put(view, owner, OwnerTarget(plan.targetProfile, current.epoch + 1))
-    ending.foreach(job => JobDocs.put(view, job.superseded.copy(error = Some(OwnerProfileSwitch.superseded))))
+    ended.foreach((_, job) => JobDocs.put(view, job))
     removal.write(view)
   }
 }
@@ -203,19 +207,40 @@ private[mongodb] object Rebuilds {
       true
     }
 
-  def published(view: ReadUnit, claim: Claim, generation: UUID, root: Boolean): JobWrites = member(view, claim).fold(JobWrites.none) { row =>
+  private val Source = "source"
+  private val RetirementCount = "publications"
+  private val SourcesPerStatement = 1000
+  private def unretired = Filters.and(Filters.gte("version", Doc.int(0)), Filters.eq("retired", false))
+  private def priorPublications(claim: Claim) = Filters.and(Filters.eq(Source, claim.sessionId.toString), unretired)
+  val retirementEntries: Int = GenerationDocs.collection.entries + Leftovers.collection.entries
+
+  /** A rebuild that cannot retire one of its members' pins must not queue any member. The largest count in each
+    * batch is sufficient: the same monotone budget applies to every source's eventual retiring switch. */
+  def admitRetirements(view: ReadUnit, sources: Vector[StoredSource], limits: PublicationLimits, bounds: UnitBounds): Unit =
+    sources.iterator.map(_.id.toString).grouped(SourcesPerStatement).foreach { batch =>
+      val largest = GenerationDocs.collection.in(view).aggregate(Seq(
+        Aggregates.`match`(Filters.and(Filters.in(Source, batch*), unretired)),
+        Aggregates.group(s"$$$Source", Accumulators.sum(RetirementCount, Doc.long(1L))),
+        Aggregates.sort(Doc(RetirementCount -> Doc.int(-1))), Aggregates.limit(1)), None)
+      largest.headOption.foreach(row =>
+        Publication.admitRetirement(Stored(GenerationDocs.collection.name, row).long(RetirementCount), limits, bounds))
+    }
+
+  def retiringPublications(view: ReadUnit, claim: Claim): Long =
+    if (member(view, claim).exists(retiring(_, claim))) GenerationDocs.collection.in(view).count(priorPublications(claim), None) else 0L
+
+  def published(view: ReadUnit, claim: Claim, root: Boolean): JobWrites = member(view, claim).fold(JobWrites.none) { row =>
     val complete = exact(row, claim) && !row.flag("completed")
     val retire = retiring(row, claim)
     if (!complete && !retire) JobWrites.none
     else {
       Check(!retire || root, "internal", "an explicit rebuild's publication is not a root of its lineage")
-      val older = if (retire) GenerationDocs.collection.in(view).all(Query(Filters.and(Filters.eq("source", claim.sessionId.toString),
-        Filters.ne("_id", generation.toString), Filters.gte("version", Doc.int(0)), Filters.eq("retired", false)))
+      val older = if (retire) GenerationDocs.collection.in(view).all(Query(priorPublications(claim))
         .projected(ContentRows.only("_id", "format"))).map { doc =>
           val stored = Stored(GenerationDocs.collection.name, doc)
           ContentRows.uuid(GenerationDocs.collection, "_id", stored.id) -> stored.text("format")
         } else Vector.empty
-      JobWrites(1L + older.size * 2L, members.entries + older.size.toLong * (GenerationDocs.collection.entries + Leftovers.collection.entries), write => {
+      JobWrites(1L + older.size * 2L, members.entries + older.size.toLong * retirementEntries, write => {
         older.foreach { (id, format) =>
           GenerationDocs.mark(write, id, format, retired = true)
           Leftovers.put(write, Leftover.Rebuilt(claim.sessionId, id))
