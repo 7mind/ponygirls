@@ -226,4 +226,13 @@ class MongoAttemptSuite extends ServerSuite {
     }
     assertEquals(store.read(rows), before)
   }
+  database.test("a native batch can report a modification even when the fields it leaves are unchanged") { db =>
+    val store = db.store(); val before = Doc("_id" -> Doc.text("a"), "values" -> Doc.texts(List("a", "b")))
+    store.write { unit =>
+      unit.in("t").insert(before)
+      val sort = Doc("$push" -> Doc("values" -> Doc("$each" -> Doc.array(Nil), "$sort" -> Doc.int(1))))
+      assertEquals(unit.attempt(unit.in("t").updateAll(all, sort))(PartialFunction.empty), 1L)
+    }
+    assertEquals(store.read(rows), Vector(before))
+  }
 }

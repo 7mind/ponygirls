@@ -139,11 +139,11 @@ against the remaining unit budget; it does not refund the forward charges. A ref
 undone is not replayed or charged again by the outer step.
 
 The journal holds at most `min(unitDocuments, unitIndexEntries)` preimages or inserted ids across all active steps,
-each at most one BSON document (16 MiB). For a stable filter, a batch update captures preimages and runs the
+each at most one BSON document (16 MiB). For a selector known to be repeatable, a batch update captures preimages and runs the
 original `updateMany`, leaving index choice and update order to the server. When several rows may exchange unique
-keys, undo deletes those rows before reinserting their preimages, and counts both writes. A predicate that uses
-randomness, the statement clock or user code cannot be rerun to identify the same preimages: the unit tests it
-row by row in the write that returns each preimage. Undo can exceed a bound even when the step fit; the transaction
+keys, undo deletes those rows before reinserting their preimages, and counts both writes. Other selectors (including randomness, the statement clock and user code) are evaluated once: the unit writes
+the ids selected by the original cursor in its order, or, for a positional update, tests the selector on each
+candidate in the write that binds the array position and returns the preimage. Undo can exceed a bound even when the step fit; the transaction
 then aborts.
 
 ## What was measured

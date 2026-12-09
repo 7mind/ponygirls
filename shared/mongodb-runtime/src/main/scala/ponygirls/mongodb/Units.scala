@@ -271,16 +271,21 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     }
     def updateAll(filter: Bson, update: Bson): Long = sent(collection.updateMany(session, filter, update).getMatchedCount) {
       val predicate = filter.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry)
-      if (volatileFilter(predicate)) {
-        // Such a predicate cannot be run twice to discover the preimages of a bulk command. Traverse immutable
-        // record ids and let the server test each row once, in the very call that changes it and returns its image.
-        var matched = 0L
+      val changes = update.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry)
+      val repeatable = repeatableFilter(predicate)
+      if (!repeatable && positional(changes)) {
+        // Both the target and its positional array binding must come from the same evaluation. Traverse the
+        // repeatable conjuncts in query order, not an imposed _id order. An index-key change may revisit a row.
+        val candidates = new BsonDocument()
+        predicate.entrySet().asScala.foreach { e => if (repeatableFilter(new BsonDocument(e.getKey, e.getValue))) candidates.append(e.getKey, e.getValue) }
+        val changedIds = mutable.HashSet.empty[AnyRef]
         var scanned = false
-        foreach(Query.all.hinted(Doc("$natural" -> Doc.int(1))).projected(Doc("_id" -> Doc.int(1)))) { doc =>
+        foreach(Query(candidates)) { doc =>
           scanned = true
-          if (changed(Filters.and(key(doc), predicate), update, new FindOneAndUpdateOptions()).isDefined) matched += 1
+          val id = IndexEntries.key(doc.get("_id"))
+          if (!changedIds(id) && changed(Filters.and(key(doc), predicate), changes, new FindOneAndUpdateOptions()).nonEmpty) changedIds += id
         }
-        if (scanned) matched else collection.updateMany(session, predicate, update).getMatchedCount
+        if (scanned) changedIds.size.toLong else collection.updateMany(session, predicate, changes).getMatchedCount
       } else {
         // Capture without prescribing the update's plan or its visitation order: an earlier row of the native
         // updateMany can free a unique key a later row takes. Charge each preimage before retaining it.
@@ -289,21 +294,23 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
           val cost = layout.cost(Some(before), None)
           attempts.observe(1, cost); images += ((before, cost))
         }
-        val result = collection.updateMany(session, predicate, update)
-        require(result.getMatchedCount == images.size, "batch update and its preimages disagree in one snapshot")
-        val clearFirst = images.size > 1 && layout.hasUniqueSecondary
+        writes()
+        val matched = if (repeatable) collection.updateMany(session, predicate, changes).getMatchedCount
+        else if (images.isEmpty) collection.updateMany(session, Filters.and(predicate, Filters.in("_id", java.util.List.of[BsonValue]())), changes).getMatchedCount
+        else {
+          // Freeze a volatile selection once, in the original matching cursor's order. No positional binding is
+          // needed here, so the writes can address those exact ids without a second evaluation of the selector.
+          images.iterator.map { (doc, _) => writes(); collection.updateOne(session, key(doc), changes).getMatchedCount }.sum
+        }
+        require(matched == images.size, "batch update and its preimages disagree in one snapshot")
+        val clearFirst = repeatable && images.size > 1 && layout.hasUniqueSecondary
         var extraEntries = 0L
-        var changedImages = 0L
-        images.foreach { (before, oldCost) =>
+        if (images.nonEmpty && layout.hasSecondary) images.foreach { (before, oldCost) =>
           val next = after(before.get("_id"))
-          if (before != next || bytes(before) != bytes(next)) changedImages += 1
           val cost = layout.cost(Some(before), Some(next))
           attempts.observe(0, cost - oldCost)
           if (clearFirst) extraEntries += oldCost + layout.cost(None, Some(next)) - cost
         }
-        // Equal *match counts* alone cannot prove there was no write outside the captured set. Compare BSON
-        // (including field order) and account for every modification the server actually reported.
-        require(changedImages == result.getModifiedCount, "batch update changed documents outside its preimages")
         if (images.nonEmpty) attempts.inverse {
           if (clearFirst) {
             // A find need not visit these rows in the plan order of updateMany. Release all their unique keys
@@ -313,17 +320,32 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
             images.iterator.foreach { (doc, _) => writes(); collection.insertOne(session, doc) }
           } else images.reverseIterator.foreach((doc, _) => replace(doc))
         }
-        result.getMatchedCount
+        matched
       }
     }
-    private def bytes(doc: BsonDocument): java.nio.ByteBuffer = new RawBsonDocument(doc, new BsonDocumentCodec()).getByteBuffer.asNIO()
-    private def volatileFilter(value: BsonValue): Boolean = value match {
-      case doc: BsonDocument => doc.entrySet().asScala.exists { field =>
-        OpenUnit.VolatileOperators(field.getKey) || volatileFilter(field.getValue)
+    private def positional(changes: BsonDocument): Boolean = changes.values().asScala.exists { args =>
+      args.isDocument && args.asDocument.keySet.asScala.exists(_.split("\\.", -1).contains("$"))
+    }
+    // A native bulk command is safe to journal by a separate read only for a selector whose answer cannot
+    // change between statements in this snapshot. Unknown operators take the single-evaluation path too.
+    private def repeatableFilter(value: BsonValue): Boolean = value match {
+      case doc: BsonDocument => doc.entrySet().asScala.forall { field =>
+        val k = field.getKey
+        if (k == "$expr") repeatableExpression(field.getValue)
+        else if (!k.startsWith("$") || OpenUnit.NestedMatchers(k)) repeatableFilter(field.getValue)
+        else OpenUnit.LiteralMatchers(k)
       }
-      case array: BsonArray => array.iterator().asScala.exists(volatileFilter)
-      case text: BsonString => OpenUnit.StatementVariables(text.getValue.takeWhile(_ != '.'))
-      case _ => false
+      case array: BsonArray => array.iterator().asScala.forall(repeatableFilter)
+      case _ => true
+    }
+    private def repeatableExpression(value: BsonValue): Boolean = value match {
+      case doc: BsonDocument => doc.entrySet().asScala.forall { field =>
+        val k = field.getKey
+        k == "$literal" || k == "$const" || ((!k.startsWith("$") || OpenUnit.RowExpressions(k)) && repeatableExpression(field.getValue))
+      }
+      case array: BsonArray => array.iterator().asScala.forall(repeatableExpression)
+      case text: BsonString => !text.getValue.startsWith("$$") || Set("$$ROOT", "$$CURRENT")(text.getValue.takeWhile(_ != '.'))
+      case _ => true
     }
     private def eachMatch(filter: Bson)(change: Bson => Option[BsonDocument]): Long = {
       var matched = 0L
@@ -364,7 +386,9 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
 }
 
 private object OpenUnit {
-  val VolatileOperators = Set("$rand", "$sampleRate", "$where", "$function", "$accumulator", "$meta")
-  val StatementVariables = Set("$$NOW", "$$CLUSTER_TIME", "$$USER_ROLES")
+  val NestedMatchers = Set("$and", "$or", "$nor", "$not", "$elemMatch", "$all")
+  val LiteralMatchers = Set("$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$in", "$nin", "$exists", "$type", "$mod", "$size", "$regex", "$options",
+    "$bitsAllSet", "$bitsAnySet", "$bitsAllClear", "$bitsAnyClear", "$geoWithin", "$geoIntersects", "$near", "$nearSphere", "$minDistance", "$maxDistance", "$text", "$jsonSchema", "$comment")
+  val RowExpressions = Set("$eq", "$ne", "$gt", "$gte", "$lt", "$lte", "$cmp", "$and", "$or", "$not", "$in", "$add", "$subtract", "$multiply", "$divide", "$ifNull", "$cond")
   val NamespaceNotFound = 26
 }
