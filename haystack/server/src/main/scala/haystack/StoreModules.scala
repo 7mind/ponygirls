@@ -7,6 +7,7 @@ import haystack.storage.{HaystackStorage,IndexManifests,ModelMeasurements}
 import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.PostgresStorage
 import haystack.storage.mongodb.{MongoReadiness,MongoStorage}
+import haystack.storage.memory.{MemoryState,MemoryStorage}
 import ponygirls.mongodb.{MongoLimits,MongoStore}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseWait,EngineConfig}
 import ponygirls.retrieval.RetrievalProfile
@@ -63,10 +64,22 @@ private[haystack] object StoreModules {
       new StoreBackend(await,opened)
     }
   }
+  private val memory=new ModuleDef {
+    tag(Store.Memory)
+    make[StoreBackend].from { (inputs:Inputs)=>
+      val config=inputs.config
+      new StoreBackend(IO.unit,Resource.eval(IO {
+        val state=new MemoryState
+        def storage(profile:Option[RetrievalProfile]):MemoryStorage=new MemoryStorage(state,config.retrieval.policy,profile,config.indexingPolicy)
+        new Opened(storage,profile=>Some(storage(profile)),IO.never)
+      }))
+    }
+  }
   private val stores=new ModuleDef {
     include(postgres)
     include(clickhouse)
     include(mongodb)
+    include(memory)
   }
   def selected(config:Config,serving:Boolean):Resource[IO,StoreBackend]={
     val graph=new ModuleDef {
@@ -77,6 +90,7 @@ private[haystack] object StoreModules {
       case _:StoreConfig.Postgresql=>Store.Postgres
       case _:StoreConfig.ClickHouse=>Store.ClickHouse
       case _:StoreConfig.Mongo=>Store.Mongo
+      case StoreConfig.Memory=>Store.Memory
     }
     CatsIOInjector().produceGet[StoreBackend](graph,Store.activation(choice)).toCats
   }

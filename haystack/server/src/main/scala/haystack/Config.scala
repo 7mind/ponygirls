@@ -43,6 +43,7 @@ enum StoreConfig {
   case Postgresql(section:PostgresqlConfig)
   case ClickHouse(section:ClickHouseConfig)
   case Mongo(section:MongoConfig)
+  case Memory
 }
 /** `store`: the selected store. `postgresql` and `clickhouse`: the two sections as the file has them, each validated
   * when it is present whichever store is selected (a tool that reads both stores takes them from one file); the
@@ -143,7 +144,7 @@ object Config {
       case Store.Postgres=>StoreConfig.Postgresql(postgresql.getOrElse(fail()))
       case Store.ClickHouse=>StoreConfig.ClickHouse(clickhouse.getOrElse(fail()))
       case Store.Mongo=>StoreConfig.Mongo(mongodb.getOrElse(fail()))
-      case _=>fail()
+      case Store.Memory=>StoreConfig.Memory
     }
     val r=child(c,"retrieval")
     val policy=ProjectionPolicy(get[String](r,"policy"),get[Boolean](r,"includeMetadata"),get[Vector[String]](r,"approvedFieldPrefixes"),number[Int](r,"maxChunkBytes"))
