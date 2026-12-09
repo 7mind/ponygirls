@@ -283,8 +283,8 @@ object PostgresChatStore {
 
     def chatMessagesOf(bytes: Int): Vector[Message] =
       rows(c, s"SELECT $MessageColumns FROM messages m WHERE m.kind='chat' AND octet_length(m.body)>=?", bytes)(PostgresChatStore.message)
-    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = index.search(c, query, vector)
-    def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = index.visible(c, query, hit)
+    def searchIndex(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = index.reads(c).search(query, vector)
+    def deliverable(query: RetrievalQuery, hit: RetrievalHit): Boolean = index.reads(c).visible(query, hit)
   }
 
   private final class Transaction(c: Connection, index: PostgresRetrieval, standing: CallerStanding) extends Reads(c, index, standing) with ChatTransaction {
@@ -359,15 +359,15 @@ object PostgresChatStore {
           message.room, message.seq, position, recipient.participantId, recipient.owner, recipient.handle)
       }
     }
-    def indexSource(source: SourceProjection): Unit = index.put(c, source)
+    def indexSource(source: SourceProjection): Unit = index.on(c).put(source)
     // The statements of `indexSource` for each source, in the order given: this index is asked nothing beforehand.
     def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
-    def purgeSource(id: String): Unit = index.purge(c, id)
+    def purgeSource(id: String): Unit = index.on(c).purge(id)
     def absent(room: String, seenBefore: Instant, at: Instant): Int =
       update(c, "UPDATE participants SET state='left',left_at=? WHERE room_id=? AND state='active' AND GREATEST(last_seen_at,active_since)<?", at, room, seenBefore)
     def expire(room: String, cutoff: Instant): ExpiredPart = {
       // Under the room's lock: no message of the room is stored between this read and the delete.
-      rows(c, "SELECT seq FROM messages WHERE room_id=? AND created_at<?", room, cutoff)(_.getInt("seq")).foreach(seq => index.purge(c, SearchSource.id(room, seq)))
+      rows(c, "SELECT seq FROM messages WHERE room_id=? AND created_at<?", room, cutoff)(_.getInt("seq")).foreach(seq => index.on(c).purge(SearchSource.id(room, seq)))
       val messages = update(c, "DELETE FROM messages WHERE room_id=? AND created_at<?", room, cutoff)
       val participants = update(c, "DELETE FROM participants WHERE room_id=? AND state='left' AND left_at<?", room, cutoff)
       // Everything in one call: PostgreSQL bounds neither what a transaction deletes nor, by itself, how long it lasts.
