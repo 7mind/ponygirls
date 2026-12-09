@@ -4,6 +4,7 @@ import blabber.auth.AuthConfig
 import blabber.domain.{ConfigFault, Limits, LiveLimits}
 import blabber.application.SearchService
 import blabber.retrieval.{MessageProjection, ProjectionPolicy}
+import blabber.storage.mongodb.MongoStart
 import io.circe.{Decoder, HCursor, Json}
 import java.nio.file.{Files, LinkOption, Path, StandardOpenOption}
 import ponygirls.auth.{ImperativePolicy, IndexingPolicy}
@@ -42,7 +43,9 @@ final case class PostgresqlConfig(database: JdbcConfig, startWait: FiniteDuratio
   * and how long a start waits for it. The engine's bounds are not configured: they are its production values. */
 final case class ClickHouseConfig(endpoint: Endpoint, startWait: FiniteDuration)
 /** The section `mongodb`: one database of a replica set, and the bound of its start wait. */
-final case class MongodbConfig(endpoint: MongoEndpoint, startWait: FiniteDuration)
+final case class MongodbConfig(endpoint: MongoEndpoint, startWait: FiniteDuration) {
+  override def toString: String = "MongodbConfig(<redacted>)"
+}
 /** The store a server keeps its state in, by the key `storage`, with that store's section. */
 enum StoreConfig {
   case Postgresql(section: PostgresqlConfig)
@@ -282,7 +285,7 @@ object Config {
       val sound = MongoEndpoint("mongodb://127.0.0.1/?replicaSet=blabber", "blabber", None)
       def validate(member: String, probe: MongoEndpoint): Unit =
         try probe.validate() catch { case _: IllegalArgumentException => fail(member) }
-      validate("mongodb.uri", sound.copy(uri = endpoint.uri))
+      try MongoStart.validateUri(sound.copy(uri = endpoint.uri)) catch { case _: IllegalArgumentException => fail("mongodb.uri") }
       validate("mongodb.database", sound.copy(database = endpoint.database))
       validate("mongodb.login", sound.copy(login = login))
       MongodbConfig(endpoint, m.optionalInt("startWaitMs", 1, hour).fold(DatabaseWait.defaultBound)(ms =>

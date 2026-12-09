@@ -12,7 +12,7 @@ import izumi.distage.model.definition.Lifecycle
 import java.time.Clock
 import ponygirls.auth.AccountFailure
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ClickHouseWait, EngineConfig}
-import ponygirls.mongodb.{MongoLimits, MongoStore}
+import ponygirls.mongodb.MongoStore
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalError}
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.retrieval.mongodb.MongoRetrieval
@@ -122,7 +122,7 @@ object StoreModules {
     make[StoreReadiness].from((config: MongodbConfig) => new StoreReadiness(Main.stage("database-wait",
       MongoStart.await(config.endpoint, config.startWait, Main.Service, waitLine))))
     make[MongoStore].fromResource((config: MongodbConfig) =>
-      resource(MongoStore.resource(config.endpoint, MongoLimits.production, Main.Service).adaptError(Main.staged("database"))))
+      resource(MongoStart.resource(config.endpoint, config.startWait, Main.Service).adaptError(Main.staged("database"))))
     make[StoreOpening].from { (store: MongoStore, inputs: StoreInputs) =>
       val opening = MongoBlabberStorage.opening(store, inputs.config.retrieval.policy, inputs.config.indexing, inputs.standing)
       val named: PartialFunction[Throwable, Throwable] = {

@@ -209,9 +209,9 @@ of the embedding service").
 
 Every member of `docs/config.example.json` is required and no other member is accepted, except the three optional
 ones of the shared database runtime under `database.limits` (`startWaitMs`, `requestConnections`,
-`backgroundConnections`), and except what selects a store: the key `storage` and the section `clickhouse` ("The
-storage on ClickHouse", "Selecting it"; with ClickHouse selected `database` is the optional one). `storage: memory` keeps the state in the
-process: neither `database` nor `clickhouse` is required (each is read if present), `retrieval.embedding` must be null
+`backgroundConnections`), and except what selects a store: the key `storage` and the sections `clickhouse` and `mongodb` (see each store's selection instructions).
+Only the selected store's section is required; any other section is validated when present. `storage: memory` keeps the state in the
+process: no database section is required, `retrieval.embedding` must be null
 (lexical search only; the in-memory store has no index profile, and a configuration that names an endpoint is refused
 naming `retrieval.embedding`), and nothing survives the process. A configuration
 without `storage` is a PostgreSQL configuration, as every configuration was before the key existed. Credential files
@@ -947,7 +947,9 @@ section is not required. For example:
 ```
 
 Use a replica set (one member is enough) and a database dedicated to Blabber. The URI names neither credentials nor
-a database. `login` is optional for deployments without access control; its password file path must be absolute.
+a database. Only replica set, topology, TLS, compression, monitoring and non-secret pool options are accepted in the
+URI; credentials and proxy options are refused. The runtime controls connection timeouts and the maximum pool size.
+`login` is optional for deployments without access control; its password must be in a regular file (not a symlink) at an absolute path.
 `startWaitMs` is optional (1 000–3 600 000, default 120 000). `check-config` checks the same configuration as `serve`
 without connecting. `migrate` and `serve` lay out the selected database and refuse an unknown layout.
 

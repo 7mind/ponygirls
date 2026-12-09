@@ -439,6 +439,20 @@ final class ConfigSuite extends munit.FunSuite {
     assertEquals(refused(onMongo("startWaitMs" -> Json.fromInt(999))), "invalid configuration: mongodb.startWaitMs")
   }
 
+  test("MongoDB URI options fit the production pool") {
+    val tooLarge = onMongo("uri" -> Json.fromString(MongoUri + "&minPoolSize=11"))
+    assertEquals(refused(tooLarge), "invalid configuration: mongodb.uri")
+    val fits = MongoUri + "&minPoolSize=10"
+    val admitted = Config.load(write(onMongo("uri" -> Json.fromString(fits))))
+    assertEquals(admitted.mongodb.map(_.endpoint.uri), Some(fits))
+    assert(!admitted.toString.contains(fits))
+  }
+
+  test("MongoDB URI options cannot carry credentials even without URI user info") {
+    val uri = MongoUri + "&proxyHost=127.0.0.1&proxyUsername=user&proxyPassword=secret"
+    assertEquals(refused(onMongo("uri" -> Json.fromString(uri))), "invalid configuration: mongodb.uri")
+  }
+
   test("the clickhouse section admits what the engine's endpoint admits, and a start wait of a second to an hour") {
     def admitted(members: (String, Json)*): ClickHouseConfig = clickhouseOf(Config.load(write(onClickHouse(without(exampleJson, "database"), clickhouse(members*)))))
     Vector("http://clickhouse.test", "http://127.0.0.1:8123/", "https://[::1]:8443", "http://127.0.0.1:65535").foreach { url =>

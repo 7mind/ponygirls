@@ -88,4 +88,39 @@ final class MongoMainSuite extends munit.FunSuite {
     }
     assertEquals(db.rows("blabber_layout").size, 0)
   }
+
+  private def withMongoMembers(path: String, members: (String, Json)*): Unit = {
+    val file = Path.of(path)
+    val json = io.circe.parser.parse(Files.readString(file)).fold(throw _, identity)
+    val configured = json.hcursor.downField("mongodb").withFocus(_.mapObject(original => members.foldLeft(original) {
+      case (objectValue, (key, value)) => objectValue.add(key, value)
+    })).top.get
+    Files.writeString(file, configured.noSpaces)
+    ()
+  }
+  private val ShortStartWaitMs = 1000
+  private val RefusalBound = 10.seconds
+
+  fixture.test("a FIFO password file is refused at database-wait without opening it") { case (dir, db) =>
+    val fifo = dir.resolve("password-fifo")
+    assertEquals(new ProcessBuilder("mkfifo", fifo.toString).start().waitFor(), 0)
+    val path = configuration(dir, db, port(), Credentials.token(), db.endpoint.uri)
+    val login = Json.obj("user" -> Json.fromString("blabber"), "source" -> Json.fromString("admin"), "passwordFile" -> Json.fromString(fifo.toString))
+    withMongoMembers(path, "login" -> login, "startWaitMs" -> Json.fromInt(ShortStartWaitMs))
+    val result = MainChild.run(dir, RefusalBound, "serve", path)
+    assertEquals(result._1, 1)
+    assert(result._2.exists(_.contains("stage=database-wait code=credential-file")))
+  }
+
+  fixture.test("a socket that cannot answer as a MongoDB primary is refused by the configured start wait") { case (dir, db) =>
+    Using.resource(new java.net.ServerSocket(0, 1, java.net.InetAddress.getByName("127.0.0.1"))) { silent =>
+      val uri = s"mongodb://127.0.0.1:${silent.getLocalPort}/?replicaSet=blabber"
+      val path = configuration(dir, db, port(), Credentials.token(), uri)
+      withMongoMembers(path, "startWaitMs" -> Json.fromInt(ShortStartWaitMs))
+      val result = MainChild.run(dir, RefusalBound, "serve", path)
+      assertEquals(result._1, 1)
+      assert(result._2.exists(_.contains("stage=database-wait code=database-wait-timeout")))
+    }
+  }
+
 }
