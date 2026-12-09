@@ -9,6 +9,7 @@ import scala.util.Using
 import scala.jdk.CollectionConverters.*
 import manure.plugins.{RuntimeTransactions,UnleasedTransactions}
 import manure.storage.*
+import manure.storage.memory.{MemoryChoices,MemoryMetadata,MemoryRootBinding,MemoryRootMigration,MemoryRootState,MemoryStore}
 import ponygirls.runtime.{JdbcDatabase,JdbcConfig}
 import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,EmbeddingEndpoint,EmbeddingManifest,EmbeddingService,EmbeddingTransport,IndexProbe,ManifestLedger,ManifestSource,ModelReadingsStore,RetrievalProfile}
 import scala.concurrent.duration.FiniteDuration

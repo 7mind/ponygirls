@@ -1,10 +1,11 @@
-package manure
+package manure.storage.memory
 
 import cats.effect.{IO,Resource}
 import java.time.Instant
+import manure.*
 import manure.storage.RootLease
 import ponygirls.auth.{AccountEffects,AccountRules,IndexingPolicy,IndexingPreference,IndexingService,MemoryAccountRows}
-import ponygirls.retrieval.{AdoptedManifest,CandidatePolicy,IndexingAllowance,ManifestLedger,MemoryManifestLedger,MemoryRetrieval,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
+import ponygirls.retrieval.{AdoptedManifest,AdoptionHistory,CandidatePolicy,IndexingAllowance,IndexProbe,IndexState,ManifestLedger,MemoryManifestLedger,MemoryModelReadings,MemoryRetrieval,ModelReadingsStore,RetrievalProfile,RetrievalReads,RetrievalStore,RetrievalUnit,WorkClaim}
 
 /** Manure's own rows. The account rows are not among them: they are the account library's in-memory rows
   * (`MemoryAccountRows`), which the store holds beside these and keeps or undoes with each unit. */
@@ -60,6 +61,9 @@ final class MemoryStore(choices: MemoryChoices):
   private val rows = new MemoryRetrieval.Rows
   /** The ledger of the manifests the index was built with, in the index's namespace. */
   private val ledger = new MemoryManifestLedger(MemoryMetadata.Namespace,new MemoryManifestLedger.Rows)
+  /** Readings have their own units; writing one does not hold the catalogue or the payload-root lease. */
+  private[memory] val modelReadings: ModelReadingsStore = ModelReadingsStore.memory(
+    new MemoryModelReadings(MemoryMetadata.Namespace,new MemoryModelReadings.Rows,MemoryStore.ReadingsExpiryPart))
   private var root = MemoryRootState.empty
   private var connected = Set.empty[AnyRef]
   /** The name and the number this store has for itself, drawn at random when it is created. */
@@ -108,14 +112,17 @@ final class MemoryStore(choices: MemoryChoices):
       val view = new MemoryChanges(committed,accounts,choices)
       index(rows,view).read(retrieval => work(view,retrieval))
     }}
+  /** The index and account preferences of the same committed state, without using the payload root. */
+  private[memory] def indexState(index: (MemoryRetrieval.Rows,MemoryChanges) => MemoryRetrieval,now: Instant): IndexState = synchronized {
+    index(rows,new MemoryChanges(committed,accounts,choices)).indexState(now)
+  }
 object MemoryStore:
+  private val ReadingsExpiryPart = 1024
   private val noData = MemoryData(Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,Map.empty)
 
-/** Handwritten contract dummy, not a second database/isolation emulator. Exact PG
-  * lock contention and uncertain commit cases live in real-adapter-only suites.
-  *
-  * It implements both ports over one [[MemoryStore]]: `transaction` is [[Metadata]], `search` is [[SearchStore]], and
-  * an artifact and its projection into [[ponygirls.retrieval.MemoryRetrieval]] change in the same serialized step.
+/** The process-local implementation over one [[MemoryStore]]: `transaction` is [[Metadata]], `search` is
+  * [[SearchStore]], and an artifact and its projection into [[ponygirls.retrieval.MemoryRetrieval]] change in the
+  * same serialized step.
   * The index is account-controlled by the indexing preferences of the in-memory accounts, under `config`'s policy,
   * and has the profile it is opened under, as on PostgreSQL: by the unit of the binding of a start that told it
   * what to open ([[SearchStore.opening]], [[initialize]]), or at once for a store a start brought up before
@@ -165,6 +172,13 @@ final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) ex
     new MemoryRetrieval(MemoryMetadata.Namespace,profile,CandidatePolicy.candidatesPerLeg,Some(allowance),rows,() => Instant.now())
   private def unit[A](work: MemoryTxn => A): A = store.unit(root,index)((changes,retrieval) => work(new MemoryTxn(changes,retrieval,projection)))
   private def reading[A](work: MemoryReads => A): A = store.read(root,index)((changes,retrieval) => work(new MemoryReads(changes,retrieval)))
+  val measurements: ModelMeasurements = new ModelMeasurements:
+    val readings: ModelReadingsStore = store.modelReadings
+    val recording: ModelReadingsStore = store.modelReadings
+    val adoptions: AdoptionHistory = new AdoptionHistory:
+      def last(limit: Int): IO[List[AdoptedManifest]] = IO.blocking(store.manifests(_.history(limit)))
+    def probe(clock: IO[Instant]): IndexProbe = new IndexProbe:
+      def state: IO[Option[IndexState]] = clock.flatMap(now => IO.blocking(Some(store.indexState(index,now))))
   def transaction[A](body: MetadataTxn => A): IO[A] = IO.blocking(unit(body))
   override def read[A](body: MetadataReads => A): IO[A] = IO.blocking(reading(body))
   val search: SearchStore = new SearchStore:

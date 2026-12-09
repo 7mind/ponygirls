@@ -1,6 +1,7 @@
-package manure
+package manure.storage.memory
 
 import cats.effect.{IO,Resource}
+import manure.*
 import manure.storage.RootLease
 
 /** A refusal by the in-memory store where PostgreSQL fails a statement (a relation that does not exist, a key or a
@@ -17,7 +18,7 @@ private[manure] final class MemoryRootUnit(initial: MemoryRootState,emptyArtifac
     if state.binding.isEmpty then state = state.copy(binding=Some(binding.bytes.toVector))
   def stored: Option[Array[Byte]] = state.binding.map(_.toArray)
 
-/** [[RootBindingStore]] over one [[MemoryStore]], for tests only. It is strict where PostgreSQL refuses: the store
+/** [[RootBindingStore]] over one [[MemoryStore]]. It is strict where PostgreSQL refuses: the store
   * holds one binding, which `adopt` writes only into a store that has none; `initialize` is refused before `migrate`
   * brought the schema up; a unit of work that throws leaves nothing. As on PostgreSQL, the unit of `initialize` is
   * also the one in which `search`, the search side of the same start, records the start's decision about its
