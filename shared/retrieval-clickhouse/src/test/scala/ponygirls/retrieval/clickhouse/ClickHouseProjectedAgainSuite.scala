@@ -85,7 +85,10 @@ final class ClickHouseProjectedAgainSuite extends ServerSuite {
         // Heads the index did not hold: no job to replace.
         // A unit that records a stage reads the stage floor of its head, the engine's row, the first time it records.
         val staged = List("staged INSERT", "key of engine.floor") ++ List.fill(39)("staged INSERT")
-        assertEquals(fresh, List("opening read", range(Names.Source, 40), RuleRead, s"key of ${Names.Layout}") ++ List(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due).map(range(_, 1)) ++ List(preferences, Floor) ++ staged ++ List("block", "read-back"))
+        // An unmarked namespace must have neither indexed data nor admission facts.
+        val data = List(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due, Names.AdmissionEnabled, Names.AdmissionMembership)
+        assertEquals(fresh, List("opening read", range(Names.Source, 40), RuleRead, s"key of ${Names.Layout}") ++
+          data.map(range(_, 1)) ++ List(preferences, Floor) ++ staged ++ List("block", "read-back"))
         assertEquals(kept, List("opening read", range(Names.Source, 40), RuleRead))
         // New heads over held ones: the jobs they replace by one range, and for each the rows of its earlier job's accepted vectors.
         assertEquals(replaced, List("opening read", range(Names.Source, 40), RuleRead, preferences, Floor, range(Names.Job, 40)) ++
