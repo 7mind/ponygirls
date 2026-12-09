@@ -3,8 +3,7 @@
 `ponygirls.retrieval.mongodb`: the retrieval index port of `shared/retrieval-core` (`RetrievalUnit`, `RetrievalReads`;
 `RetrievalStore` of `shared/model-http`) on the MongoDB runtime of `shared/mongodb-runtime` (called "the runtime"
 below), and beside it the ledger of the manifests an index was built with (`ManifestLedger`). It is the third store of
-the shared index, after PostgreSQL (`shared/retrieval-postgres`) and ClickHouse (`shared/retrieval-clickhouse`). No
-service is wired to it.
+the shared index, after PostgreSQL (`shared/retrieval-postgres`) and ClickHouse (`shared/retrieval-clickhouse`).
 
 ```scala
 import ponygirls.retrieval.mongodb.*
@@ -43,8 +42,8 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
 - **A publication is all or nothing.** It is one write of the source's document, which comes to name the head's pages
   of chunks and the job's pages of vectors as its publication. Nothing is copied, and every query moves to it at the
   unit's commit.
-- **Scope before every limit, count and `pending`.** Scope (eligibility, archive, exact expiry, audience, filters, and
-  in an account-controlled index the owners' preferences) is the first stage of each statement that ranks or counts.
+- **Scope before every limit, count and `pending`.** Eligibility, archive, exact expiry, admission, explicit ids, attribute
+  filters and any indexing consent are resolved before ranking or counting.
 - **A call that changes nothing writes nothing:** the same projection again, an id the index does not hold, a claim
   that finds no job, a publication made again, a `fail` of a claim that is not current. A unit of such calls moves no
   head and cannot be refused for another writer.
@@ -52,7 +51,7 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
 
 ## What it stores
 
-Five collections, whose names begin with `retrieval_` (`MongoRetrieval.Collections`); one set serves every namespace
+Seven collections, whose names begin with `retrieval_` (`MongoRetrieval.Collections`); one set serves every namespace
 of a database. `MongoRetrieval.prepare(store)` makes them and their indexes where they are missing and writes the
 layout marker (version 2) in an empty retrieval layout. A database with another version, or retrieval data without a
 layout marker, is refused `config` and requires a rebuild in a fresh layout. No deployment holds data on this adapter;
@@ -66,6 +65,8 @@ existing sources, is `config` and requires a rebuild. Identity is independent of
 | `retrieval_chunks` | a page of one head's chunks | `<head>/<k>`, k from 0 | none |
 | `retrieval_vectors` | a page of one job's accepted vectors | `<job>/<first>`, a multiple of 64 | none |
 | `retrieval_manifests` | an adoption of a manifest | `<namespace>/<place>`, the place in 19 digits | none |
+| `retrieval_admission_accounts` | an enabled account | `<namespace>/<account>` | none |
+| `retrieval_admission_edges` | an account's membership in a group | `<namespace>/<account>/<group>` | `account` (encoded namespace/account) |
 | `retrieval_layout` | the layout version and, separately, each namespace's rule name, revision and spec SHA-256 | `layout`, `rule/<namespace>` | none |
 
 **Keys.** The base64url form (without padding) of a namespace or a source id holds no `/` and is ASCII, which the
@@ -79,7 +80,7 @@ the version's chunks, kept after `remove`), `target` (the profile the head was p
 `indexed` (each the id of a head, the number of its chunks and the first ordinal of each of its pages; `indexed` is
 what an index without account control reads by words, an earlier head's while `parked`), `eligible`, `archived`,
 `expires` (the expiry as a text of 77 characters that orders as the number does, so that it is compared exactly),
-`audience` (the labels as written), `attributes` (each as `key=value`), `owners` (the `_id`s of the owners' preference
+`audience` (the labels as written), `attributes` (canonical raw pairs), `admissionOwner` (optional encoded namespace/account), `owners` (the `_id`s of the owners' preference
 documents), `job` (the indexing job of the head: id, run, epoch, profile, the head's count of chunks, state, fence,
 attempts, lease and retry in microseconds, the fence of the owners' preferences) and `pub` (the publication: id,
 version, profile, embedding space, owners, the job whose vectors are its own and the head whose chunks are). `queue`
@@ -136,7 +137,7 @@ What a call counts of its writes:
   changes. A deleted document counts all its entries.
 
 **Bytes are the index's own bound**, since the runtime counts none: `RetrievalLimits.unitBytes`, in production
-32 MiB, a quarter of the 128 MiB that were measured to commit. It bounds the sources' documents, a new namespace rule document and the pages (including analysis and keys) that
+32 MiB, a quarter of the 128 MiB that were measured to commit. It bounds the sources' documents, new admission facts, a new namespace rule document and the pages (including analysis and keys) that
 the calls of an index write in one unit, by an upper estimate, and is counted for the unit over all the views and
 indexes of the library. It is of the index's own writes: the document of an adoption in the ledger is not in it,
 and neither is what the caller writes besides.
@@ -149,6 +150,9 @@ With C the chunks of a source, P its pages of chunks (391 for 100 000 small chun
 | `put`, head kept | 0 or 1, and deleted: up to P where a parked head becomes the indexed one | E, each label it takes away, 1 where the job enters or leaves the queue, and the deleted pages |
 | `put`, new head | 1 + P, and deleted: up to 2 P + Q of what it replaces | the same, and P |
 | `putAll` | the sum of its sources (a small new source: 2) | the sum (a small new source: 4) |
+| `describe` | 0 or 1 | E, each label it takes away, and 1 where the job enters or leaves the queue |
+| `setAdmissionEnabled`, changed | 1 | 1 |
+| `setAdmissionMembership`, changed | 1 | 2 |
 | `claim`, `renew`, `fail` | 1 | E |
 | `backfillPublishedOwners` | 1 | E, and 1 where it queues a job |
 | `accept` of m vectors | at most ⌈m/64⌉ + 1 | as many |
@@ -182,8 +186,7 @@ before it, 2 P + Q.
 Where the source's document still names a larger earlier head, job or publication (a source that is projected with
 fewer chunks than it had), those pages count as they are, and `SourceDoc.need` has the exact form. So the room is
 closed: a projection that is no larger, over whatever the document has become, needs no greater room, and a
-publication, an attribution and a removal change nothing that the room is taken from. No call but a projection makes
-the room of a source greater, so no other call is held to it. The suite holds this over histories taken by chance,
+publication, an attribution and a removal change nothing that the room is taken from. `describe` also reserves that room because it may increase the audience. The suite holds this over histories taken by chance,
 on what the calls leave of a document (`SourceDoc.headed`, `settled`, `published`, `queuedAgain`, `removed`) and on
 what they count (`Change.counted`).
 
@@ -286,7 +289,7 @@ The exact semantic leg scans eligible publications' vectors with MongoDB's `$sim
 positive lexical credit, evaluates credit on vector candidates too, and measures distance for word-only finalists
 using the same cosine expression. It fuses the union by chunk with `Fusion.rank`. A typed minus never vetoes the
 vector leg. Ties at leg cuts, in the union ranks and on delivery use the port's source-key and ordinal order.
-`RetrievalQuery.under` is ignored; the audience index serves scope.
+`RetrievalQuery.under` is ignored, including under `among`; the vector leg is exact.
 
 A search admits up to **32,768 chunk candidates** and charges **64 MiB of returned BSON** for candidate references,
 source metadata, analyses, distances, selected bodies and every projected account preference row (even rows that
@@ -295,6 +298,54 @@ before the adapter fetches it; a batch that would exceed the remaining budget is
 travel together under one source key. The probe checks one past the candidate bound, and neither bound gives a
 partial page or count: the adapter returns `unavailable`. These are process-read limits, not limits on the pages
 MongoDB may visit internally. Server scans still have the runtime's statement and unit deadlines (`unit-too-long`).
+
+## Scope and admission
+
+- **Raw pairs and `describe`.** Each source stores the current pairs as `{k, v, b}`: a typed key, the raw BSON UTF-8
+  string (empty and NUL allowed), and the encoded byte cost of a one-digit `ValueCount` row. No attribute index or
+  per-pair cap; the enclosing source document and unit have the normal byte limits. `put` and `outstanding` compare
+  canonical sets. `describe` reads one source, validates the expected version and replaces its metadata and derived
+  queue key, never its owner binding, chunks, publication or job progress. An absent/removed head is unchanged.
+- **Admission writers.** Enabled accounts and membership edges are separate presence facts. Their keys include the
+  namespace; disabling does not remove edges. A setter reads one `_id` and changes at most one document (including
+  within an attempt); it never updates a source. The edge has two counted entries (`_id` and `account`); an account
+  has one. Inserts count their BSON bytes; a deletion writes no new payload.
+- **`search` and both `visible` calls.** Principal admission tests the existing audience. Reader admission checks
+  the reader's enabled fact once, then checks each candidate's owner and, unless it is the reader, walks the
+  owner's indexed edges. Each edge probes the reader's exact group edge by `_id`; the join keeps at most one
+  witness for a source. No owner or group list is expanded in the request or assembled in a result document.
+  Scope tests exact expiry and the optional set of source ids. Range tests use one raw value and simple collation;
+  the Boolean program evaluates shared steps once per source. Very wide predicates or preference lists use
+  bounded internal reads of source ids and one cursor over projected metadata per batch. Search holds one such
+  identity page at a time (up to 128 keys) and measures both that page and its projected metadata against the
+  same 64 MiB limit before fetching either response, after reader admission. Only scoped ids enter
+  ranking or counting; the scan has one global vector window and one global word window, not per-batch windows.
+  Point visibility first matches the scoped id, then checks indexing consent and any required generation pin.
+- **`values` and `facets`.** The same scope, with a choice of all heads or installed publications whose indexing
+  owners currently consent. Normal grouping, counts, seek and order run in MongoDB; values are grouped by raw
+  spelling. Exact Unicode lowercase substring filtering or an oversized cursor can inspect one raw bucket key at
+  a time. When the scope itself is too wide for a command, MongoDB orders the raw keys and returns only numeric
+  ranks and compact pointers. The adapter finishes the predicate in identity batches, counts one bucket at a time
+  and keeps a global heap of at most the requested limit. No raw keys are retained in that heap. The compact scan
+  pages are under 1.5 MiB of BSON (`RetrievalViews.ScopeKeysPerRead`, 128 rows); the final heap is under 3.5 MiB
+  of pointers (`ValuesQuery.MaxLimit`, 300), exclusive of runtime object overhead. Filter answers occupy a bit per
+  source in the batch per leaf. Exceptionally wide individual atoms can stream projected keys from source documents
+  instead, one cursor batch and one current document at a time (the server's 16 MiB BSON batch/document bounds).
+  Optional raw comparisons hold one key at a time (at most `MongoStore.DocumentBytes`, 16 MiB). These working sets
+  do not grow with the number of sources or distinct values. Wide scopes can scan all otherwise admitted metadata.
+- **Value page delivery.** Facets select the largest prefix once per distinct field key. For either admitted call,
+  one aggregation measures the exact selected pointers and the callback is charged once, even for an empty
+  selection. Rejection fetches no page. Hydration uses the selected revision and ordinal in the same unit: an
+  accepting callback may write unrelated data, but if an adapter write replaces a selected revision, the page
+  refuses `invalid`. A missing revision without such a write is corruption. Unrestricted reads skip measurement.
+  Every read, of one batch or of several, asks the server for the smaller of the caller's remaining time and
+  `ReadUnit.statementLimit` as its execution allowance; the runtime also clips this allowance to the remaining unit
+  time. MongoDB counts that allowance cumulatively across a cursor's continuations, without the time the batches
+  spend on the wire, and enforces it at its interrupt points only: a read can therefore finish after the caller's
+  deadline, and this adapter states no ceiling for how long after. A stalled socket ends at the store's socket
+  bound, not at the caller's time.
+  The caller's time is checked after every read: a read that arrives late, successful or not, refuses
+  `unavailable/deadline-exceeded` and returns no page.
 
 ## Account-controlled indexing: the preference documents
 

@@ -188,6 +188,14 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(db.rows("t"), Vector.empty)
   }
 
+  database.test("reading and writing units expose their configured statement bound") { db =>
+    val limits = ServerSuite.Limits.copy(statement = 3.seconds)
+    val store = db.store(limits)
+    store.direct.prepare()
+    assertEquals(store.read(_.statementLimit), limits.statement)
+    assertEquals(store.write(_.statementLimit), limits.statement)
+  }
+
   database.test("a read that the server ends at its time bound fails the unit unit-too-long") { db =>
     val store = db.store()
     store.write(_.in("t").insertAll((1 to 20000).map(n => Doc("_id" -> Doc.text(n.toString), "v" -> Doc.array((1 to 64).map(i => Doc.double(i.toDouble)))))))

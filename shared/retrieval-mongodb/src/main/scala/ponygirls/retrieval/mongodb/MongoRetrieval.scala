@@ -251,11 +251,14 @@ object MongoRetrieval {
   val Manifests = "retrieval_manifests"
   /** The database layout and the rule identities of its namespaces. */
   val Layouts = "retrieval_layout"
+  val AdmissionAccounts = "retrieval_admission_accounts"
+  val AdmissionEdges = "retrieval_admission_edges"
   /** Every collection of the library with its indexes, as [[prepare]] makes them. A store that holds no document of
     * them holds nothing of an index. */
   val Collections: List[(String, List[Index])] = List(
     Sources -> List(Index("audience", Doc("ns" -> Doc.int(1), "audience" -> Doc.int(1)), unique = false), Index("queue", Doc("ns" -> Doc.int(1), "queue" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)),
-    Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil)
+    Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil, AdmissionAccounts -> Nil,
+    AdmissionEdges -> List(Index("account", Doc("account" -> Doc.int(1)), unique = false)))
 
   /** The layout of the library's documents, independent of the namespace's lexical identity. */
   val Layout: Int = 2
@@ -268,17 +271,17 @@ object MongoRetrieval {
     Doc("_id" -> Doc.text(s"rule/$ns"), "name" -> Doc.text(rule.name), "revision" -> Doc.int(rule.revision), "spec_sha256" -> Doc.text(rule.specSha256))
   }
   /** Whether the namespace already has a compatible rule. Only a genuinely empty namespace can be unbound. */
-  private[mongodb] def checkRule(unit: ReadUnit, namespace: String, ns: String): Boolean = {
+  private[mongodb] def checkRule(unit: ReadUnit, namespace: String, ns: String, within: () => Option[FiniteDuration] = () => None): Boolean = {
     val layouts = unit.in(Layouts)
-    RetrievalChecks(layouts.get(LayoutId).exists(doc => Doc.int(Layout) == doc.get(LayoutField)), "config", OtherLayout)
+    RetrievalChecks(layouts.first(Query.id(LayoutId).copy(within = within())).exists(doc => Doc.int(Layout) == doc.get(LayoutField)), "config", OtherLayout)
     val expected = ruleDocument(ns)
     val message = s"the MongoDB retrieval namespace '$namespace' has a missing or incompatible lexical rule; rebuild the retrieval index"
-    layouts.get(expected.getString("_id").getValue) match {
+    layouts.first(Query.id(expected.getString("_id").getValue).copy(within = within())) match {
       case Some(found) =>
         RetrievalChecks(expected == found, "config", message)
         true
       case None =>
-        RetrievalChecks(unit.in(Sources).first(Query(Doc("ns" -> Doc.text(ns))).projected(Doc("_id" -> Doc.int(1)))).isEmpty, "config", message)
+        RetrievalChecks(unit.in(Sources).first(Query(Doc("ns" -> Doc.text(ns))).projected(Doc("_id" -> Doc.int(1))).copy(within = within())).isEmpty, "config", message)
         false
     }
   }
@@ -304,7 +307,7 @@ object MongoRetrieval {
 
   private val IdentityOnly = Query.all.projected(Doc("_id" -> Doc.int(1)))
 
-  /** Whether this snapshot contains any sources, chunks, vectors or manifest adoptions. Layout and rule markers
+  /** Whether this snapshot contains any retrieval or admission data. Layout and rule markers
     * are not data. */
   def hasData(unit: ReadUnit): Boolean =
     Collections.iterator.map(_._1).filterNot(_ == Layouts).exists(name => unit.in(name).first(IdentityOnly).nonEmpty)

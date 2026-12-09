@@ -320,7 +320,7 @@ final class MongoBoundsSuite extends ServerSuite {
     final case class Size(labels: Int, pages: Int, vectors: Int) { def within(other: Size): Boolean = labels <= other.labels && pages <= other.pages && vectors <= other.vectors }
     val sizes = for (labels <- Vector(0, 1, 3); (pages, vectors) <- Vector((0, 0), (1, 1), (1, 4), (2, 1), (4, 1), (2, 2), (7, 3), (3, 7))) yield Size(labels, pages, vectors)
     val Profile = "profile"
-    val absent = SourceDoc("", "", "", 0L, None, parked = false, None, eligible = true, archived = false, None, Vector.empty, Vector.empty, Vector.empty, None, None)
+    val absent = SourceDoc("", "", "", 0L, None, parked = false, None, eligible = true, archived = false, None, Vector.empty, Vector.empty, Vector.empty, None, None, None, "")
     var ids = 0
     def id(): String = { ids += 1; s"id-$ids" }
     def pick[A](among: Vector[A]): A = among(chance.nextInt(among.size))
