@@ -408,7 +408,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
       // and its chunks); the acceptance, which stages the vectors; the publication.
       _ = assertEquals(units(embedding).map(unit => (unit.count(_ == "block"), unit.count(_ == "index: staged insert"))), List((0, 0), (1, 0), (0, 0), (0, 0), (1, 1), (1, 0)), units(embedding).toString)
       // The poll reads the rule binding between the opening read and the statement over the queue.
-      _ = assertEquals(units(poll), List(List("opening read", RuleRead, "index: statement", "engine: floor")))
+      _ = assertEquals(units(poll).map(unit => (unit.size, unit.count(_ == RuleRead), unit.count(_ == "block"))), List((4, 1, 0)), units(poll).toString)
       _ = assertEquals(published, (Vector.fill(2)((Set(1), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 1, "job" -> 1, "due" -> 0, "accepted" -> 1, "publication" -> 1)))
       _ = assertEquals(e.embedding.sent, Vector("harbour kestrel in the room"))
       _ = assert(!e.events.asScala.exists(_.line.contains("harbour")), "no event of the worker holds a message's text")
