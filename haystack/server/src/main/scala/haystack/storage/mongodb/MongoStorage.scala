@@ -3,7 +3,7 @@ package haystack.storage.mongodb
 import cats.effect.IO
 import haystack.domain.{Fault, QualifiedId}
 import haystack.retrieval.ProjectionPolicy
-import haystack.storage.{ExportView, HaystackStorage, IndexManifests, PieceBounds, StoreExport, StoreImport}
+import haystack.storage.{ExportView, HaystackStorage, ImportFence, IndexManifests, PieceBounds, StoreExport, StoreImport}
 import java.time.Clock
 import ponygirls.auth.{IdentityHistory, IndexingPolicy, IndexingService}
 import ponygirls.auth.mongodb.{MongoAccountStorage, MongoAccounts}
@@ -30,6 +30,7 @@ final class MongoStorage(store: MongoStore, policy: ProjectionPolicy, retrieval:
   private val ledger = new MongoManifestLedger(HaystackStorage.IndexNamespace)
   private val transfer = new MongoImport(store, items)
   export transfer.{importState, beginImport, importRevisions, importWrites, importAccounts, completeImport, retireImport}
+  override def completeVerifiedImport(sequence: Long, fence: ImportFence): IO[Unit] = transfer.completeVerifiedImport(sequence, fence)
 
 
   def migrate(activityProjectId: String): IO[Unit] = IO.blocking {

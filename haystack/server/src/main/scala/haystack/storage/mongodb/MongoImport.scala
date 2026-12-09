@@ -1,12 +1,14 @@
 package haystack.storage.mongodb
 
 import cats.effect.IO
+import cats.syntax.all.*
 import haystack.domain.QualifiedId
-import haystack.storage.{ImportProgress, ImportRules, ImportSource, ImportState, RecordedWrite, RevisionSnapshot, StoreImport, TransferRefusal, TransferRefused}
+import haystack.storage.{ImportFence, ImportProgress, ImportRules, ImportSource, ImportState, RecordedWrite, RevisionSnapshot, StoreImport, TransferRefusal, TransferRefused}
 import ponygirls.auth.AccountRecord
 import ponygirls.auth.mongodb.MongoAccounts
 import ponygirls.mongodb.{Doc, MongoStore, Query, ReadUnit, Stored, WriteUnit}
 import ponygirls.retrieval.mongodb.MongoRetrieval
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
 
 /** A piece and its progress are one transaction. The target's own retirement marker is not a source retirement. */
 private[mongodb] final class MongoImport(store: MongoStore, items: MongoItemRepository) extends StoreImport {
@@ -96,7 +98,18 @@ private[mongodb] final class MongoImport(store: MongoStore, items: MongoItemRepo
       TransferRefused.accounts(MongoAccounts.imported(unit, records))
       marker
     }
-  def completeImport(sequence: Long): IO[Unit] = IO.blocking(store.write { unit =>
+  def completeImport(sequence: Long): IO[Unit] = complete(sequence, _ => ())
+  override def completeVerifiedImport(sequence: Long, fence: ImportFence): IO[Unit] = fence match {
+    case ImportFence.Head(head) => complete(sequence, unit => {
+      if (unit.head != head) refuse(TransferRefusal.SourceChanged)
+    }).adaptError {
+      // A concurrent writer after the snapshot check can still win the runtime's commit fence.
+      case failure if StorageFailure.classOf(failure).contains(StorageFailureClass.ConflictWithWriter) => TransferRefused(TransferRefusal.SourceChanged)
+    }
+    case ImportFence.Unfenced => IO.raiseError(new IllegalStateException("MongoDB completion requires its verified head"))
+  }
+  private def complete(sequence: Long, check: WriteUnit => Unit): IO[Unit] = IO.blocking(store.write { unit =>
+    check(unit)
     val marker = importing(unit)
     if (sequence != marker.progress.sequence) refuse(TransferRefusal.OutOfOrder)
     if (marker.open.nonEmpty) refuse(TransferRefusal.BrokenChain)

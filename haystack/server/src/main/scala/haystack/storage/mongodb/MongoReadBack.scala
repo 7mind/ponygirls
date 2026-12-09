@@ -34,6 +34,7 @@ private[mongodb] object MongoReadBack {
       case f: MongoFailure if f.code == "stored-row" => TransferRefused(TransferRefusal.SourceUnreadable)
     }
     override def requireUnchanged: IO[Unit] = atHead(_ => ())
+    override val completionFence: ImportFence = ImportFence.Head(head)
     private def inconsistent(): Nothing = throw TransferRefused(TransferRefusal.SourceInconsistent)
     private def afterKey(after: Option[String]): Query =
       Query(after.fold(Query.all.filter)(key => Filters.gt("_id", key))).sorted(Sorts.ascending("_id"))

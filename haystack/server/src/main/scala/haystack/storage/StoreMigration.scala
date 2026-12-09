@@ -22,6 +22,8 @@ enum StoreMigrationRefusal(val code: String, val text: String) {
     "the source was written during the run: the migration is not completed; stop every server of the source, empty the target store and run again")
   case TargetChanged extends StoreMigrationRefusal("target-changed",
     "the target was written while the run read it back: the migration is not completed; stop whatever else writes the target store and run the command again")
+  case TargetChangedAfterRetire extends StoreMigrationRefusal("target-changed",
+    "the source is retired and the target is unfinished: the completion could not use the verified target state; stop target writers and verify again with migrate-store, or go back with revert-store")
   case Interrupted extends StoreMigrationRefusal("interrupted", "interrupted: run the command again to go on")
   /** `successor`: the store the source was left for, as its retirement names it. */
   case SourceRetired(successor: String) extends StoreMigrationRefusal("source-retired",
@@ -80,10 +82,12 @@ final case class StoreMigrationRefused(refusal: StoreMigrationRefusal) extends R
   *     during the run, which fails it (answers that differ are told as that too, when it is the reason).
   *  5. `retire`. The run's one write to the source ([[StoreRetirement]]): it is retired for `successor`, the name of
   *     the target, with the digest of the content the run carried. From here on no server starts on the source.
-  *  6. `complete`. The target's last unit of the import. From here on a server starts on the target.
-  * At no instant do both stores take a server: the source is retired before the target is completed, and a run that
-  * dies between the two leaves both refused. A run that fails or dies before step 6 leaves the target in the middle of
-  * the import, which no server starts on; the next run goes on from it or refuses it.
+  *  6. `complete`. The target's last unit of the import. A target that returned a verification fence checks it
+  *     inside that unit; a mismatch leaves the target unfinished and the outcome says the source is already retired.
+  * At no instant do both stores take a server: the source is retired before the target is completed, so a crash or
+  * a completion refusal between those writes leaves both unservable rather than enabling two writers to diverge.
+  * A verification refusal before retirement leaves the source as it was. A subsequent run verifies again before
+  * attempting completion, or an operator can go back with `revert-store`.
   *
   * '''A source that is retired''' when a run begins is one that an earlier run retired. Retired for this target and
   * with the content the source holds, it is the source of a run that died between steps 5 and 6, or of a completed
@@ -219,11 +223,14 @@ final class StoreMigration(source: HaystackStorage & StoreExport & StoreRetireme
         _ <- unchanged.flatMap(same => if (same) report("verify source unchanged") else refuse(StoreMigrationRefusal.SourceChanged))
         _ <- after(Step.Verified)
         _ <- sameHead
-      } yield ()
-    }) *>
-      // The source first: from its retirement to the target's last unit neither store takes a server.
+      } yield view.completionFence
+    }).flatMap { fence =>
+      val complete = target.completeVerifiedImport(pieces, fence).adaptError {
+        case TransferRefused(TransferRefusal.SourceChanged) => StoreMigrationRefused(StoreMigrationRefusal.TargetChangedAfterRetire)
+      }
       stage("retire", proceed *> source.retire(Retirement.of(successor, carried.text)) *> report("retire source") *> after(Step.Retired)) *>
-      stage("complete", proceed *> target.completeImport(pieces) *> report(s"complete pieces=$pieces")).as(Summary(carried, pieces))
+        stage("complete", proceed *> complete *> report(s"complete pieces=$pieces")).as(Summary(carried, pieces))
+    }
   }
 }
 object StoreMigration {

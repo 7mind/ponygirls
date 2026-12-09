@@ -166,4 +166,30 @@ final class MongoImportSafetyTest extends ContractSuite {
     })
   }
 
+  test("a write after the last verification check cannot leave a servable target") {
+    run((TestSupport.emptyDatabase, MongoStorageAdapter.fixture).tupled.use { case (database, (store, _, _)) =>
+      val indexing = IndexingPolicy.defaults
+      val origin = PostgresStorage(database, policy, None, indexing)
+      val target = MongoStorage(store, policy, None, indexing, TransferSupport.Successor)
+      for {
+        _ <- origin.migrate(Activity) *> origin.initializeProjection
+        _ <- origin.items.commit(op(), Alice, Now)
+        verified <- IO.ref(false)
+        stopped = verified.getAndSet(false).flatMap { armed => IO.whenA(armed) {
+          target.accounts.transaction(account => account.indexing(ponygirls.auth.IndexingService.Haystack, indexing)
+            .setChoice("alice", ponygirls.auth.IndexingChoice.Disable)).void
+        }}.as(false)
+        changed <- new StoreMigration(origin, target, TransferSupport.Successor, Activity, PieceBounds.production,
+          _ => IO.unit, step => IO.whenA(step == StoreMigration.Step.Verified)(verified.set(true)), stopped).run.attempt
+        _ = assertEquals(changed.left.toOption.map(ponygirls.runtime.StartFailure.unstage(_)).map { (stage, _, error) => stage -> error },
+          Some("complete" -> StoreMigrationRefused(StoreMigrationRefusal.TargetChangedAfterRetire)))
+        standing <- origin.standing
+        _ = assertEquals(standing.retirement.map(_.successor), Some(TransferSupport.Successor))
+        state <- target.importState
+        _ = assert(state.isInstanceOf[ImportState.Unfinished], state)
+        _ <- expectFault(target.migrate(Activity), "config")
+      } yield ()
+    })
+  }
+
 }

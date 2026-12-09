@@ -53,6 +53,8 @@ trait ExportView {
   /** Target verification also observes the item ports outside this view. A head-pinned view can refuse
     * `SourceChanged` if the store has moved since it opened. */
   def requireUnchanged: IO[Unit] = IO.unit
+  /** The state a target can insist on when completing an import. */
+  def completionFence: ImportFence = ImportFence.Unfenced
   def revisions(after: Option[String]): IO[ExportPiece[RevisionSnapshot]]
   def writes(after: Option[String]): IO[ExportPiece[RecordedWrite]]
   /** The rows of the account storage (`ponygirls.auth.AccountRecord`: opaque rows of the account library, each with
@@ -139,6 +141,12 @@ enum ImportState {
   case OtherBuild(source: ImportSource, later: Boolean)
 }
 
+/** The verified target state carried into the import's final unit. */
+enum ImportFence {
+  case Unfenced
+  case Head(value: Long)
+}
+
 /** A store that can be filled from an export, while it holds nothing of the service.
   *
   * '''Units.''' Every call but `importState` is one atomic unit of work: all of it takes effect, with the progress it
@@ -167,6 +175,12 @@ trait StoreImport {
     * under each key the library keeps unique, and is one its row stores accept. */
   def importAccounts(sequence: Long, records: Vector[AccountRecord], resume: String): IO[Unit]
   def completeImport(sequence: Long): IO[Unit]
+  /** Completes a verified transfer. Where the read-back returned a fence, a mismatch is `SourceChanged`
+    * and must be checked in the same unit that marks the import complete. */
+  def completeVerifiedImport(sequence: Long, fence: ImportFence): IO[Unit] = fence match {
+    case ImportFence.Unfenced => completeImport(sequence)
+    case ImportFence.Head(_) => IO.raiseError(new IllegalStateException("target does not support a head fence"))
+  }
   /** Leaves the store for the store its import came from: one unit, which takes effect only on a store that holds an
     * import of `source`, ended or not, and makes it [[ImportState.Retired]]. From then on the store refuses a server
     * (`HaystackStorage.migrate` and `initializeProjection` fail as a configuration fault that names the source), of
