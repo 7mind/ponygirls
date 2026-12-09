@@ -32,5 +32,6 @@ final class MongoOwnerProfilesTest extends OwnerProfileContract(MongoAdapter) {
     assertEquals(storage.claim(storage.knownProfiles, ClaimScope.Owner("a"), 300).map(_.profile), Some(next.profile))
   }}
 }
+final class MongoOwnerOperationBoundTest extends OwnerOperationBoundContract(MongoAdapter)
 final class MongoRebuildRetirementTest extends RebuildRetirementContract(MongoAdapter)
 final class MongoIndexingReadPolicyTest extends IndexingReadPolicyContract(MongoAdapter)

@@ -3,7 +3,7 @@ package chronicle.storage.mongodb
 import chronicle.{Check, Claim, DomainError, GenerationRows, ProblemPassages, ProblemRows, PublicationParent, PublicationRules, StagedPhase, StorageFailure, StorageFailureClass}
 import chronicle.api.{JobState, PassageFormat}
 import java.util.UUID
-import ponygirls.mongodb.WriteUnit
+import ponygirls.mongodb.{ReadUnit, WriteUnit}
 
 /** A publication as units of work (`SessionArchive.publishProblems`): what each unit decides of its own state and
   * writes. Every unit decides all its refusals, and counts what it is about to write against the bounds of a unit,
@@ -100,6 +100,24 @@ private[mongodb] object Publication {
   /** The most documents and index entries that [[deleted]] writes. */
   val DeletedDocuments = 3L
   val DeletedEntries: Long = (StagedDocs.collection.entries + GenerationDocs.collection.entries + Leftovers.collection.entries).toLong
+
+  private val SwitchDocuments = 5L
+  private def switchEntries: Long = GenerationDocs.collection.entries.toLong + Sources.collection.entries + Published.collection.entries +
+    StagedDocs.collection.entries + JobDocs.collection.entries
+
+  /** A rebuilding switch is a root. Account for all its known retirements and reserve room for its ordinary writes,
+    * including the maximum tag changes, before accepting the rebuild. The worker checks the same budget before it
+    * can create a stage or remove an old one (which would advance the security epoch). */
+  def admitRetirement(unit: ReadUnit, claim: Claim, limits: PublicationLimits, bounds: UnitBounds): Unit =
+    admitRetirement(Rebuilds.retiringPublications(unit, claim), limits, bounds)
+
+  def admitRetirement(older: Long, limits: PublicationLimits, bounds: UnitBounds): Unit = {
+    if (older > 0) {
+      val rootEntries = switchEntries + Rebuilds.members.entries + Leftovers.collection.entries
+      val tagEntries = limits.tags.toLong * (TagCounts.counts.collection.entries + TagCounts.deltas.collection.entries)
+      bounds.admit(SwitchDocuments + 2L + 2L * limits.tags + 2L * older, rootEntries + tagEntries + older * Rebuilds.retirementEntries)
+    }
+  }
 
   /** The start, for a claim that is current: the run's staged generation that this publication continues
     * (`PublicationRules.continues`), or a new one, a root or the next version of the parent's lineage; every other
@@ -342,9 +360,9 @@ private[mongodb] object Publication {
         Runs.superseded(of.holds.piece, pieces, of.pieces).map((origin, lo, hi) => Leftover.Range(source.id, origin, lo, lo, hi))
       case None => source.published.filter(_.lineage != staging.lineage).map(previous => Leftover.Lineage(source.id, previous.lineage, 0)).toVector
     }
-    val rebuilt = Rebuilds.published(unit, claim, generation.id, parent.isEmpty)
-    bounds.admit(5L + counts.documents + staged.size + left.size + rebuilt.documents, GenerationDocs.collection.entries.toLong + Sources.collection.entries + Published.collection.entries + StagedDocs.collection.entries +
-      JobDocs.collection.entries + counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries + rebuilt.indexEntries)
+    val rebuilt = Rebuilds.published(unit, claim, parent.isEmpty)
+    bounds.admit(SwitchDocuments + counts.documents + staged.size + left.size + rebuilt.documents, switchEntries +
+      counts.indexEntries + staged.size.toLong * TagCounts.deltas.collection.entries + left.size.toLong * Leftovers.collection.entries + rebuilt.indexEntries)
 
     GenerationDocs.publish(unit, generation.id, version, held)
     Sources.publish(unit, source.id, Some(PublishedGeneration(generation.id, claim.revision, staging.lineage, version)))
