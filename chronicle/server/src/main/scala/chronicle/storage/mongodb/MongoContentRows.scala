@@ -132,12 +132,9 @@ private[mongodb] object Sources {
     * own time bound. */
   def owned(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Vector[StoredSource] =
     collection.in(unit).all(ContentRows.bounded(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("tombstone", Doc.flag(false)))).hinted(Keyed.keys), within)).map(source)
-  /** Who may read a source, in one place: the source `id` if `reader` may read it in the unit's state, which is while
-    * the reader may read its owner's sessions ([[Users.readable]]: an enabled user its own) and the source was not
-    * removed. None for any other id and reader, which no read tells apart. Two statements: the source by its id, and
-    * the reader's user, each under `within`. */
+  /** A non-tombstoned source visible to the reader under [[Users.canRead]], in the same snapshot. */
   def readable(unit: ReadUnit, reader: String, id: UUID, within: Option[FiniteDuration]): Option[StoredSource] =
-    get(unit, id, within).filter(source => !source.tombstone && Users.readable(unit, reader, within).contains(source.owner))
+    get(unit, id, within).filter(source => !source.tombstone && Users.canRead(unit, reader, source.owner, within))
   def readable(unit: ReadUnit, reader: String, id: UUID): Option[StoredSource] = readable(unit, reader, id, None)
   /** A source with its first revision. The unit has read that the owner's source key names none. */
   def insert(unit: WriteUnit, source: StoredSource): Unit = collection.in(unit).insert(document(source))

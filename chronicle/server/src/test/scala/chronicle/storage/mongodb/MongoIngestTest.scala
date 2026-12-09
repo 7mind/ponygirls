@@ -102,7 +102,7 @@ private[mongodb] trait MongoContentFixtures { self: munit.FunSuite =>
         val collection = kept.getString("ns").getValue.stripPrefix(fixture.db.name + ".")
         val command = kept.getDocument("command", new BsonDocument())
         val operation = kept.getString("op").getValue match { case "command" => command.getFirstKey; case other => other }
-        Option.when(collection.startsWith("ch_"))(Sent(s"$collection $operation", Option(kept.get("responseLength")).fold(0L)(_.asNumber.longValue),
+        Option.when(StatementLog.archiveCollection(collection))(Sent(s"$collection $operation", Option(kept.get("responseLength")).fold(0L)(_.asNumber.longValue),
           bound(command).orElse(Option(kept.get("originatingCommand")).flatMap(first => bound(first.asDocument)))))
       }
     } finally client.close()
@@ -193,7 +193,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     // Nothing of the ingest says that content is unnamed: the ownership is read, in the unit that writes, and never written.
     assertEquals(fixture.db.rows("ch_ingests"), Vector.empty)
     val decision = Vector("ch_users query", "ch_sources query", "ch_targets query", "ch_ingests query")
-    assertEquals(statements.map(_.named), decision ++ decision ++ Vector("ch_messages insert", "ch_message_pieces insert", "ch_raw insert", "ch_revisions insert", "ch_sources insert", "ch_jobs insert",
+    assertEquals(statements.map(_.named), decision ++ decision ++ Vector("ponygirls_indexing_preferences query", "ch_messages insert", "ch_message_pieces insert", "ch_raw insert", "ch_revisions insert", "ch_sources insert", "ch_jobs insert",
       "ch_receipts insert", "ponygirls_store findAndModify"), "a unit that reads, and the one unit that writes, which decides again")
     assert(!statements.exists(_.scanned), statements.mkString("\n"))
     // Neither epoch of AccessEpochs moves for new content.
@@ -226,7 +226,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     val log = new StatementLog(fixture)
     val statements = try log.during(assertEquals(storage.ingest("a", again(second, 2)).revision, 3)) finally log.close()
     val decision = Vector("ch_users query", "ch_sources query", "ch_receipts query", "ch_targets query")
-    assertEquals(statements.map(_.named), (decision :+ "ch_revisions query") ++ decision ++ Vector("ch_ingests query", "ch_jobs query", "ch_windows query", "ch_revisions insert", "ch_sources update", "ch_jobs update",
+    assertEquals(statements.map(_.named), (decision :+ "ch_revisions query") ++ decision ++ Vector("ch_ingests query", "ponygirls_indexing_preferences query", "ch_jobs query", "ch_windows query", "ch_revisions insert", "ch_sources update", "ch_jobs update",
       "ch_jobs insert", "ch_receipts insert", "ponygirls_store findAndModify"),
       "the head's document is read once, without its envelope, and the one unit that writes reads the head's job and what it keeps for its windows, ends it and queues the next")
     assert(!statements.exists(_.scanned), statements.mkString("\n"))

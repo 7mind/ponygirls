@@ -70,13 +70,14 @@ final class MongoStartTest extends munit.FunSuite {
   test("a start lays an empty database out in one unit: the catalogue's collections with their indexes, the layout's document with its number, both epochs at 0, the declaration's profile and space, and the users with their targets; it fills no job") { MongoFixture { fixture =>
     val storage = fixture.storage(config)
     assertEquals(started(storage, base), filled)
-    assertEquals(fixture.collections, Catalogue.all.map(_.name).toSet + unitsOwn)
+    assertEquals(fixture.collections.filter(_.startsWith("ch_")), Catalogue.all.map(_.name).toSet)
+    assert(storage.reading(ponygirls.auth.mongodb.MongoAccounts.hasData), "the shared directory was installed")
     Catalogue.all.foreach(collection => assertEquals(fixture.indexes(collection.name), collection.indexes.map(index => (index.name, index.keys.toBsonDocument, index.unique)).toSet, collection.name))
     assertEquals(fixture.indexes("ch_users"), Set(("login", Doc("login" -> Doc.int(1)), true)))
     val profile = base.profiles.preferred
     val ids = List("a", "b", "c")
     val stored = state(fixture)
-    assertEquals(stored.keySet, Set("ch_layout" -> "chronicle", "ch_epochs" -> "security", "ch_epochs" -> "indexing", "ch_spaces" -> profile.embedding.id, "ch_profiles" -> profile.profile) ++
+    assertEquals(stored.keySet.filter(_._1.startsWith("ch_")), Set("ch_layout" -> "chronicle", "ch_epochs" -> "security", "ch_epochs" -> "indexing", "ch_spaces" -> profile.embedding.id, "ch_profiles" -> profile.profile) ++
       ids.flatMap(id => List("ch_users" -> id, "ch_targets" -> id)))
     assertEquals(stored("ch_layout" -> "chronicle"), layout(Doc.int(Layout.Number)))
     assertEquals(List("security", "indexing").map(counter => stored("ch_epochs" -> counter)), List("security", "indexing").map(counter => Doc("_id" -> Doc.text(counter), "value" -> Doc.long(0L))))
@@ -194,7 +195,8 @@ final class MongoStartTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](storage.reading(Layout.require)), this.unprepared)
     // The collections without the unit of the first phase: a start whose declaration refused it.
     assertEquals(code(storage.start(meanwhile(base)(throw DomainError("config", "refused before its first write")), _ => ())), "config")
-    assertEquals((fixture.collections, head(storage)), (Catalogue.all.map(_.name).toSet + unitsOwn, 0L))
+    assertEquals((fixture.collections.filter(name => name.startsWith("ch_") || name == unitsOwn), head(storage)), (Catalogue.all.map(_.name).toSet + unitsOwn, 0L))
+    assert(!storage.reading(ponygirls.auth.mongodb.MongoAccounts.hasData))
     unprepared("collections that no start laid out")
     assertEquals(intercept[DomainError](storage.reading(Layout.require)), this.unprepared)
     assertEquals(started(storage, base), filled)
@@ -321,14 +323,12 @@ final class MongoStartTest extends munit.FunSuite {
     val storage = fixture.storage(config)
     assertEquals(started(storage, disabled("b")), filled)
     assertEquals(storage.reading(unit => List("a", "b", "nobody", "").map(Users.readable(unit, _))), List(Vector("a"), Vector.empty, Vector.empty, Vector.empty))
-    assertEquals(storage.ownersIndexing, Indexing(config.indexingPolicy.defaultEnabled, 0L))
+    assertEquals(storage.reading(storage.ownerIndexing(_, "a", None)), Indexing(config.indexingPolicy.defaultEnabled, 0L))
   }}
 
-  test("what this storage does not have says so, and names no unit that would build it: the ports of the account plane, of uploads, of the raw files and of the archive index, the counts of imperative accounts and the progress of an embedding change") { MongoFixture { fixture =>
+  test("what this storage does not have says so, and names no unit that would build it: the owner mutations, rebuild, uploads, raw files, archive index and the progress of an embedding change") { MongoFixture { fixture =>
     val storage = fixture.storage(config)
-    val members = List[(String, () => Any)]("ArchiveLifecycle.activeImperativeAccounts" -> (() => storage.activeImperativeAccounts()),
-      "ArchiveLifecycle.imperativeAccountsSealedByAnotherKey" -> (() => storage.imperativeAccountsSealedByAnotherKey("key")), "SearchIndex.embeddingProgress" -> (() => storage.embeddingProgress("a")),
-      "AccountUnits" -> (() => storage.accounts), "OwnerMutations" -> (() => storage.mutations), "OwnerReindex" -> (() => storage.reindex),
+    val members = List[(String, () => Any)]("SearchIndex.embeddingProgress" -> (() => storage.embeddingProgress("a")), "OwnerMutations" -> (() => storage.mutations), "OwnerReindex" -> (() => storage.reindex),
       "UploadStore" -> (() => storage.uploads(config, UploadPolicy.production)), "RawStore" -> (() => storage.raws(1)), "ArchiveIndex" -> (() => storage.archiveIndex))
     members.foreach((what, member) => assertEquals(intercept[NotBuilt](member()).getMessage, s"$what is not built on MongoDB"))
   }}
@@ -404,7 +404,7 @@ final class MongoStartTest extends munit.FunSuite {
     assertEquals((state(fixture), head(fewer)), (Map.empty[(String, String), BsonDocument], 0L))
     val storage = under(UnitBounds(documents, entries))
     assertEquals(started(storage, base), filled)
-    assertEquals((state(fixture).size, head(storage)), (documents, 1L))
+    assertEquals((state(fixture).keys.count(_._1.startsWith("ch_")), head(storage)), (documents, 1L))
     // A start that changes two users: their documents and the counter.
     val before = (state(fixture), head(storage), epochs(storage))
     val changed = users(user => if (user.id == "a") user else user.copy(enabled = false))
@@ -425,9 +425,12 @@ final class MongoStartTest extends munit.FunSuite {
       "requirement failed: a unit of this storage may write 100000 index entries, and a unit of its store 99999")
     intercept[IllegalArgumentException](made(store(10, 14), UnitBounds(11, 14)))
     intercept[IllegalArgumentException](made(store(11, 13), UnitBounds(11, 14)))
-    // The first start of the fixture's declaration writes 11 documents and 14 index entries.
-    assertEquals(started(made(store(11, 14), UnitBounds(11, 14)), base), filled)
-    assertEquals(started(made(store(11, 14), UnitBounds(3, 5)), users(user => if (user.id == "a") user else user.copy(enabled = false))), filled)
+    // First start: 11 Chronicle documents and 14 index entries, plus the account layout and three fingerprints.
+    val refused = made(store(14, 18), UnitBounds(11, 14))
+    assertEquals(intercept[CommonFailure](started(refused, base)).failureClass, CommonClass.UnitTooLarge)
+    assertEquals((state(fixture), head(refused)), (Map.empty[(String, String), BsonDocument], 0L))
+    assertEquals(started(made(store(15, 18), UnitBounds(11, 14)), base), filled)
+    assertEquals(started(made(store(15, 18), UnitBounds(3, 5)), users(user => if (user.id == "a") user else user.copy(enabled = false))), filled)
   }}
 
   test("the production bounds of a unit: 25 000 documents and 100 000 index entries") {

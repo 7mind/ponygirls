@@ -1,29 +1,27 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Config, IndexProfileCatalog, StorageFailure, StorageFailureClass}
+import cats.effect.IO
+import chronicle.{AccountUnits, Check, Config, Credentials, Identity, IndexProfileCatalog, RunAuthority, RunAuthorization, StorageFailure, StorageFailureClass}
+import java.time.Clock
 import java.util.concurrent.{ExecutionException, FutureTask, TimeUnit, TimeoutException}
+import ponygirls.auth.IndexingService
+import ponygirls.auth.mongodb.MongoAccounts
 import ponygirls.mongodb.{Direct, MongoStore, ReadUnit, WriteUnit}
-import scala.concurrent.duration.Deadline
+import scala.concurrent.duration.{Deadline, FiniteDuration}
 import scala.util.control.NonFatal
 
-/** A member of a port that Chronicle's storage on MongoDB does not have. `unit`: the unit of the storage's build that
-  * is to bring the member (C1 content with Find and the context of a message, C3 jobs, C4 publications, C5 the search
-  * index and the expression hints, C7 Activity and the collectors); None for what this storage is not to have, which
-  * is what the storage on ClickHouse does not have either ([[UnbuiltPorts]]). No configuration can select this store,
-  * so no deployment reaches one. */
+/** A member of a port that Chronicle's MongoDB storage has not implemented. */
 final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOperationException(
   unit.fold(s"$what is not built on MongoDB")(of => s"$what is not built on MongoDB yet (unit $of)"))
 
 /** Chronicle's storage in one database of a MongoDB replica set, on one store of units of work
-  * (`shared/mongodb-runtime`): the one object that implements Chronicle's storage ports as far as the storage on
-  * ClickHouse has them, over the collections that its concerns declare ([[Catalogue]]). Each concern is a trait in a
+  * (`shared/mongodb-runtime`), over the collections that its concerns declare ([[Catalogue]]) and the shared
+  * account adapter's collections. Each archive concern is a trait in a
   * file of its own, mixed in here: the start and the epochs ([[LifecyclePorts]]), content ([[ContentPorts]]), Find and
   * the context of a message ([[FindPorts]]), jobs ([[JobPorts]]), publications ([[PublicationPorts]]), the search
   * index and the expression hints ([[SearchPorts]]), Activity and the collectors ([[ActivityPorts]]), and what this
-  * storage does not have ([[UnbuiltPorts]]). Built: [[chronicle.AccessEpochs]] and the first phase of
-  * [[chronicle.ArchiveLifecycle.start]]; the six parts of the archive that the storage on ClickHouse has, which are
-  * content, the context of a message, Find, jobs, publications and search; Activity, the collectors and the hints of
-  * an expression. What answers [[NotBuilt]] is what this storage is not to have: the members of [[UnbuiltPorts]]
+  * storage does not have ([[UnbuiltPorts]]). Account units are [[MongoAccountUnits]], and run authorization judges
+  * the credential and reads the security epoch in one snapshot. What answers [[NotBuilt]]: the members of [[UnbuiltPorts]]
   * (`UnbuiltPorts.scala`), and `IndexCheckpoints.windowDecision` where a second embedding space of the claim's
   * annotation identity is registered ([[CheckpointPorts]]). No configuration selects this storage.
   *
@@ -58,7 +56,7 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   *   `IllegalArgumentException` ([[Limits]])
   * @param seam a case's place around the named units ([[UnitSeam]]); [[UnitSeam.none]] in a process that serves */
 final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfileCatalog, private[mongodb] val limits: Limits, seam: UnitSeam) extends StorageUnits
-  with LifecyclePorts with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts {
+  with LifecyclePorts with ContentPorts with FindPorts with JobPorts with PublicationPorts with SearchPorts with ActivityPorts with UnbuiltPorts with RunAuthorization {
   require(limits.unit.documents <= store.limits.unitDocuments, s"a unit of this storage may write ${limits.unit.documents} documents, and a unit of its store ${store.limits.unitDocuments}")
   require(limits.unit.indexEntries <= store.limits.unitIndexEntries,
     s"a unit of this storage may write ${limits.unit.indexEntries} index entries, and a unit of its store ${store.limits.unitIndexEntries}")
@@ -92,7 +90,29 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
   private[mongodb] def refusing(part: StagedPart): Unit = seam.part(part)
   protected def deployment: Config = config
   protected def executable: IndexProfileCatalog = catalog
-  private[mongodb] def ownersIndexing: Indexing = Indexing(config.indexingPolicy.defaultEnabled, 0L)
+  private[mongodb] def prepareAccounts(): Unit = classified(MongoAccounts.prepareCollections(store))
+  private[mongodb] val accountClock: Clock = Clock.systemUTC()
+  private[mongodb] val accountUnits = new MongoAccountUnits(this, accountClock, () => catalog.preferred.profile)
+  def accounts: AccountUnits = accountUnits
+  private lazy val credentials = new Credentials(accountUnits, config, accountClock)
+
+  private val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)
+  private[mongodb] def ownerIndexing(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Indexing =
+    IndexingDocuments.read(unit, preferences, owner, within)
+  def capture(identity: Identity): IO[RunAuthority] = IO.blocking {
+    identity.requireBrowser()
+    identity.requireScope(chronicle.api.Scope.Read)
+    reading { view =>
+      accountUnits.joinReading(view) { joined =>
+        val current = credentials.current(joined, identity)
+        RunAuthority(current, Epochs.security(view))
+      }
+    }
+  }
+  def verify(authority: RunAuthority): IO[Identity] = capture(authority.identity).map { current =>
+    Check(current.revision == authority.revision, "authorization-changed", "access changed; run data is no longer available")
+    current.identity
+  }
   def knownProfiles: Set[String] = catalog.knownProfiles
 }
 object MongoStorage {

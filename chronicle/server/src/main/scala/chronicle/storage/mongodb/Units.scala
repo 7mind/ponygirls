@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{Config, IndexProfileCatalog}
 import ponygirls.mongodb.{Direct, ReadUnit, WriteUnit}
-import scala.concurrent.duration.Deadline
+import scala.concurrent.duration.{Deadline, FiniteDuration}
 
 /** An owner's indexing as a unit finds it: whether it is on, and its indexing epoch. */
 private[mongodb] final case class Indexing(allowed: Boolean, epoch: Long)
@@ -17,9 +17,8 @@ private[mongodb] trait StorageUnits {
   protected def executable: IndexProfileCatalog
   /** The bounds that the units keep: what any unit may write, and each concern's own. */
   private[mongodb] def limits: Limits
-  /** Every owner's indexing: the configuration's default, in epoch 0. No owner can choose on this store: an owner's
-    * choice is the account plane's, which is not built on MongoDB, and would be read here. */
-  private[mongodb] def ownersIndexing: Indexing
+  private[mongodb] def ownerIndexing(unit: ReadUnit, owner: String, within: Option[FiniteDuration]): Indexing
+  private[mongodb] def prepareAccounts(): Unit
   /** A unit that only reads: one state for all it reads, and no wait for a unit that writes. */
   private[mongodb] def reading[A](work: ReadUnit => A): A
   /** A unit that may write: its writes take effect together, when `work` has returned, or not at all. */

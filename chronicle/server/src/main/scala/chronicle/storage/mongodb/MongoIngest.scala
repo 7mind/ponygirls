@@ -100,7 +100,7 @@ private[mongodb] object Ingest {
   /** What `request`, whose canonical payload has the digest `digest`, meets in the unit's state as `owner`'s ingest
     * under the source key `key`: the port's refusals in their order, the receipt of a repeat, or the admission. Three
     * statements, four with a source: the owner's user, the source of the key, the receipt, the owner's target. */
-  def decide(unit: ReadUnit, catalog: IndexProfileCatalog, indexing: Indexing, owner: String, key: String, request: IngestRequest, digest: String): Ingested = {
+  def decide(unit: ReadUnit, catalog: IndexProfileCatalog, indexing: => Indexing, owner: String, key: String, request: IngestRequest, digest: String): Ingested = {
     Check(Users.get(unit, owner).exists(_.enabled), "unauthorized", "owner disabled")
     val source = Sources.keyed(unit, owner, key)
     source.flatMap(known => Receipts.get(unit, known.id, request.requestId)) match {
@@ -241,7 +241,7 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
     * entry fewer than a unit may: the first one of an attempt holds the ownership document beside them. */
   private def batch(): Vector[Written] = Ingest.batch(content, math.max(bounds.documents - 1L, 1L), math.max(bounds.indexEntries - Ingests.collection.entries.toLong, 1L), limits.unitBytes)
   private def named(unit: ReadUnit, target: OwnerTarget, source: Option[StoredSource]): Naming =
-    Ingest.naming(unit, storage.ownersIndexing, storage.limits.jobs.checkpoints, owner, key, request, digest, target, source, cut)
+    Ingest.naming(unit, storage.ownerIndexing(unit, owner, None), storage.limits.jobs.checkpoints, owner, key, request, digest, target, source, cut)
 
   /** What an attempt's first unit left to do. */
   private enum Begun {
