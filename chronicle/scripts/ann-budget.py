@@ -1,7 +1,13 @@
 #!/usr/bin/env python3
 """Semantic legs crowded by invisible index entries at production scale, on an embedding space of one stored form of
 vectors, under one `work_mem` of the service's role: the script's two arguments. See
-chronicle/scripts/test-ann-budget.sh, which runs it for each form under each of two regimes of that memory."""
+chronicle/scripts/test-ann-budget.sh, which runs it for each form under each of two regimes of that memory.
+
+The script sends no statement of a vector leg. That the fixture crowds the product's leg it reads from the server
+log of its own cluster, which has every statement of the service's role: for each request of each phase, the
+statements of a vector leg that the service sent, in their order, must be the ones that SemanticLeg gives for the
+phase (the fragments below LEG_MARKS; ServerLog, legs, asked, due). The script is its server's only client and sends
+one request at a time: on that the statements of a leg between a request's two reads are taken for the request's."""
 import base64, hashlib, json, os, re, secrets, signal, socket, struct, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -31,8 +37,62 @@ BACKGROUND = 3000            # cloned sessions of 100 chunks
 TOPIC_SESSIONS = 50          # of them on the query's topic
 TOPICS = 400
 LEG = 1000                   # SearchPolicy.candidatesPerLeg
-PRODUCTION_FIRST_PASS = "SET LOCAL hnsw.iterative_scan=strict_order; SET LOCAL hnsw.ef_search=1000; SET LOCAL hnsw.max_scan_tuples=200000; SET LOCAL hnsw.scan_mem_multiplier=4;"
 QUERY = 'topicalpha'
+# What tells the service's statements of a vector leg apart in the server log, which has each in the text that the
+# server was sent: a parameter is `$n` there, so no fragment has one. LEG_MARKS are what a leg reads and sets: the
+# distance operator of pgvector, which every statement that ranks pieces by a vector has; the table of the search
+# rows, and the vector table and the reference table of a space of the form text (StoredVector.Text.vectors and
+# pieces, of any space), which every leg and every count of a leg's visible set reads; a setting of the index scan.
+# A statement that has one of them is one of OTHER_STATEMENTS or has exactly one of the fragments after them, each
+# the shortest that tells its statement from the others, and the same in both stored forms unless it names them;
+# and a statement that has one of the fragments is a statement of a leg whether it has a mark or not.
+LEG_MARKS = ('<=>', 'ch_search_chunks', 'ch_text_vectors_', 'ch_text_pieces_', 'hnsw.')
+# The statements of the script's five requests that have a mark and are of no leg, each whole: the lock statement of
+# a search of pieces through MCP (PostgresSearch.pieceLocks, Search.scala) and of a search by clauses by meaning
+# (PostgresArchiveIndex.semanticLocks, ArchiveIndex.scala). The Archive's list sends none.
+OTHER_STATEMENTS = ('LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_segments IN ACCESS SHARE MODE',
+                    'LOCK TABLE ch_revision_info,ch_search_chunks,ch_lineage_segments IN ACCESS SHARE MODE')
+# The retrieval of pieces (PieceRetrieval.scala), which answers MCP search_sessions and the web's Search by clauses.
+# Through the index: PieceRetrieval.admittedPiece of a row `ch`, the admission inside the walk, which the way Index of
+# PieceRetrieval.nearest alone has (the word leg has it of a row `w`).
+RETRIEVAL_INDEX = 'ch.session_id IN (SELECT a.id FROM admitted a)'
+# Exactly, the way Sessions of PieceRetrieval.nearest: what it selects of PieceRetrieval.pieces, of the form piece the
+# row's vector, of the form text the distance (StoredVector.Text.exact).
+RETRIEVAL_EXACT = {'piece': 'ch.embedding FROM admitted c', 'text': 'AS distance FROM admitted c'}[FORM]
+# The count of the admitted pieces: PieceRetrieval.count.
+RETRIEVAL_COUNT = 'SELECT 1 FROM admitted c'
+# An operand of the Archive (ArchiveIndex.scala, PostgresArchiveIndex.compile), which answers the Archive's list and a
+# Search that is not answered by clauses. Through the index: PostgresArchiveIndex.indexPassTests.
+OPERAND_INDEX = 'ch.session_id IN (SELECT c.id FROM corpus c'
+# Exactly: the pass LegPass.Exact of compile, in both forms the distance selected of the corpus's pieces.
+OPERAND_EXACT = 'AS distance FROM corpus c JOIN'
+# The count of the operands' visible set: PostgresArchiveIndex.visibleCount.
+OPERAND_COUNT = 'SELECT 1 FROM corpus c JOIN'
+# A setting of the index scan, `SET LOCAL hnsw.<name> = <value>`: CandidateSql.configureStatements, SemanticLeg.configure
+# and SemanticLeg.secondPass.
+SCAN_SETTING = 'SET LOCAL hnsw.'
+LEG_STATEMENTS = {'retrieval index': RETRIEVAL_INDEX, 'retrieval exact': RETRIEVAL_EXACT, 'retrieval count': RETRIEVAL_COUNT,
+                  'operand index': OPERAND_INDEX, 'operand exact': OPERAND_EXACT, 'operand count': OPERAND_COUNT, 'setting': SCAN_SETTING}
+# The two scan settings by which a pass through the index is told, and their values in the first pass
+# (CandidatePolicy.maxScanTuples and scanMemoryMultiplier) and in the second (SemanticLegBudget.production:
+# secondScanTuples and secondScanMemoryMultiplier). The second pass's deadline (secondPassMillis) is not among them:
+# its statement is the one that tightens any transaction's statement timeout, and its value is a parameter, which
+# the log does not have.
+BUDGET = ('max_scan_tuples', 'scan_mem_multiplier')
+FIRST_PASS, SECOND_PASS = ('200000', '4'), ('1000000', '64')
+# The statements that end a transaction, as the service's driver sends them, and the seconds for which `asked` waits
+# for the one of a request's transaction after the request's answer.
+TRANSACTION_ENDS = ('COMMIT', 'ROLLBACK')
+WINDOW_SECONDS = 10
+# The role of the service in the script's cluster, the only role whose statements the server logs, and what begins
+# each line of that log: the marker, the backend's process id, the number of the line among the backend's, the role.
+SERVICE_ROLE = 'chronicle'
+LOG_LINE_PREFIX = 'ann-budget %p %l [%u] '
+LOG_LINE = re.compile(r'ann-budget (\d+) (\d+) \[(.*?)\] ([A-Z]+):  (.*)', re.S)
+# A statement as log_statement writes it: of the simple protocol, or an execution of the extended one, which the
+# service's driver uses (`execute <unnamed>: …`, `execute S_1: …`). A later fetch from the same portal
+# (`execute fetch from …`) is no further execution.
+EXECUTION = re.compile(r'(?:statement|execute (?!fetch from )[^:]+): (.*)', re.S)
 # The server's `embedding` block as far as it decides the embedding space, and that space as the server derives it
 # (ponygirls.retrieval.EmbeddingSpace): its descriptor, and its id, the SHA-256 of the descriptor.
 EMBEDDING = dict(model='stub-embedding', revision='ann-budget', dimensions=DIMENSIONS, sendDimensions=False, queryPrefix='query: ', documentPrefix='passage: ')
@@ -130,17 +190,20 @@ def cluster():
                    check=True, capture_output=True)
     with (data / 'postgresql.conf').open('a') as conf:
         conf.write(f"listen_addresses='127.0.0.1'\nport={PORT}\nunix_socket_directories='{SOCKETS}'\nshared_buffers='4GB'\nmaintenance_work_mem='4GB'\n"
-                   "max_parallel_maintenance_workers=8\nmax_wal_size='8GB'\nautovacuum=off\nfsync=off\nsynchronous_commit=off\nfull_page_writes=off\n")
+                   "max_parallel_maintenance_workers=8\nmax_wal_size='8GB'\nautovacuum=off\nfsync=off\nsynchronous_commit=off\nfull_page_writes=off\n"
+                   f"log_line_prefix='{LOG_LINE_PREFIX}'\nlog_parameter_max_length=0\n")
     subprocess.run([str(PG / 'pg_ctl'), '-D', str(data), '-l', str(DATA / 'postgres.log'), '-w', 'start'], check=True, capture_output=True)
     password = secrets.token_urlsafe(24)
     (DATA / 'database-password').write_text(password + '\n'); (DATA / 'database-password').chmod(0o600)
     subprocess.run([str(PG / 'psql'), '-X', '-h', str(SOCKETS), '-p', str(PORT), '-U', 'postgres', '-d', 'postgres', '-v', 'ON_ERROR_STOP=1', '-q', '-v', f'pw={password}'],
                    input="CREATE ROLE chronicle LOGIN PASSWORD :'pw';\nCREATE DATABASE chronicle OWNER chronicle;\n", text=True, check=True, capture_output=True)
     # The role settings of a deployment: production's timeouts (deploy4 evidence 15; the second pass's 5 s deadline
-    # sits under them), and the run's work_mem.
+    # sits under them), and the run's work_mem. And one of this check alone: the server logs every statement of the
+    # role (ServerLog), each backend writing a statement's line before it runs it.
     psql("CREATE EXTENSION vector; CREATE EXTENSION pg_trgm;"
          "ALTER ROLE chronicle IN DATABASE chronicle SET statement_timeout='30s'; ALTER ROLE chronicle IN DATABASE chronicle SET lock_timeout='35s';"
-         f"ALTER ROLE chronicle IN DATABASE chronicle SET idle_in_transaction_session_timeout='60s'; ALTER ROLE chronicle IN DATABASE chronicle SET work_mem='{WORK_MEM}';")
+         f"ALTER ROLE chronicle IN DATABASE chronicle SET idle_in_transaction_session_timeout='60s'; ALTER ROLE chronicle IN DATABASE chronicle SET work_mem='{WORK_MEM}';"
+         "ALTER ROLE chronicle IN DATABASE chronicle SET log_statement='all';")
     if FORM == 'piece':
         # Before the server's first start, the space's row as the release before the forms registered a space: in that
         # release's registry (migration 007's table, which has no column of forms), by its statement, which names no
@@ -273,10 +336,115 @@ class Browser:
                 self.send({'requestId': envelope['requestId'], 'operation': {'Pong': {'nonce': result['Ping']['nonce']}}}); continue
             if envelope['requestId'] == request: return result
 
-    def archive(self):
+    def archive(self, operation):
+        """The query's word by meaning, as the web sends it: `ArchiveSearch`, its Search, which is answered by clauses
+        through the retrieval of pieces (ArchiveClauses.route: the request prefers relevance); or `Archive`, the
+        Archive's list, which the Archive's own operand statements answer. (seconds, result)."""
         t0 = time.monotonic()
-        result = self.call({'ArchiveSearch': {'query': {'expression': f'mode:semantic {QUERY}', 'sort': 'LastTimestamp', 'direction': 'Desc', 'cursor': None, 'limit': 10, 'preferRelevance': True}}})
+        result = self.call({operation: {'query': {'expression': f'mode:semantic {QUERY}', 'sort': 'LastTimestamp', 'direction': 'Desc', 'cursor': None, 'limit': 10, 'preferRelevance': True}}})
         return round(time.monotonic() - t0, 3), result
+
+
+# ---------------------------------------------------------------- what the service sent
+
+class ServerLog:
+    """The server log of the script's cluster, read forward. A backend writes the line of a statement itself, before it
+    runs the statement. A read ends the run where the log cannot be what was written: it is missing or cannot be
+    read or decoded, it is shorter than what was read of it, a line is neither a line of the prefix nor the
+    continuation of one, or a backend's lines are not numbered one after another (lines were lost). A line that has
+    no end yet is left for the next read."""
+    def __init__(self):
+        self.path, self.offset, self.numbers, self.last = DATA / 'postgres.log', 0, {}, None
+
+    def read(self, where):
+        """The statements that the service's role sent since the last read, in the log's order: (backend, text).
+        `where`: what the read is for, which begins the message of a log that cannot be read."""
+        try:
+            assert self.path.stat().st_size >= self.offset, f'{where}: {self.path} is shorter than the {self.offset} bytes read of it'
+            with self.path.open('rb') as log:
+                log.seek(self.offset); data = log.read()
+            data = data[:data.rfind(b'\n') + 1]; lines = data.decode().split('\n')[:-1]
+        except (OSError, UnicodeDecodeError) as error:
+            raise RuntimeError(f'{where}: {self.path} cannot be read: {error}') from error
+        self.offset += len(data); records = []
+        for line in lines:
+            if line.startswith('\t'):
+                assert self.last is not None, f'{where}: {self.path} begins with the continuation of a line'
+                self.last[2] += '\n' + line[1:]; continue
+            found = LOG_LINE.fullmatch(line)
+            assert found, f'{where}: {self.path}: neither a line of the prefix nor a continuation: {line[:300]!r}'
+            backend, number = int(found[1]), int(found[2])
+            assert number in (1, self.numbers.get(backend, 0) + 1), \
+                f'{where}: {self.path}: line {number} of the backend {backend} follows its line {self.numbers.get(backend)}: lines were lost'
+            self.numbers[backend] = number
+            self.last = [backend, found[3] == SERVICE_ROLE and found[4] == 'LOG', found[5]]; records.append(self.last)
+        return [(backend, EXECUTION.fullmatch(text)[1]) for backend, logged, text in records if logged and EXECUTION.fullmatch(text)]
+
+
+def fragments(text):
+    """The names of the fragments of LEG_STATEMENTS that a statement has, or None for a statement that is none of a
+    leg: one of OTHER_STATEMENTS, or one without a fragment and without a mark."""
+    names = [name for name, fragment in LEG_STATEMENTS.items() if fragment in text]
+    return names if names or text not in OTHER_STATEMENTS and any(mark in text for mark in LEG_MARKS) else None
+
+
+def legs(statements):
+    """Of the statements of one request (ServerLog.read), those of a vector leg (`fragments`), in the order sent,
+    each by the name of the one fragment it has; a pass through the index with the two scan settings of BUDGET it
+    ran under: the last values that `SET LOCAL` statements of its transaction had given them. Not read: a value
+    given otherwise (the restore after a second pass, by set_config), and the deadline of the second pass. A
+    setting is not named: it is in what the passes after it ran under. What cannot be named is in the result as
+    what it is, and so equals nothing that `due` gives: a statement of a leg with none of the fragments or with
+    several; a setting that is not of SCAN_SETTING's form; a statement of a leg after its transaction rolled back
+    to a savepoint, which makes the settings in force unknown (the product's cancelled second pass sends none
+    after it); statements of a leg from more than one backend."""
+    sent, settings, unknown, backends = [], {}, set(), set()
+    for backend, text in statements:
+        if text in TRANSACTION_ENDS: settings.pop(backend, None); unknown.discard(backend)
+        if text.startswith('ROLLBACK TO '): unknown.add(backend)
+        names = fragments(text)
+        if names is None: continue
+        backends.add(backend)
+        setting = re.fullmatch(re.escape(SCAN_SETTING) + r'(\w+) = (\w+)', text)
+        if len(names) != 1 or (names == ['setting']) != (setting is not None): sent.append(f'a statement of a leg with {len(names)} of the fragments {names}: {text[:300]}')
+        elif setting: settings.setdefault(backend, {})[setting[1]] = setting[2]
+        else:
+            budget = ' ' + '/'.join(settings.get(backend, {}).get(name, 'unset') for name in BUDGET) if names[0].endswith(' index') else ''
+            sent.append(names[0] + budget + (' after a rollback to a savepoint' if backend in unknown else ''))
+    return sent + ([f'statements of a leg from {len(backends)} backends'] if len(backends) > 1 else [])
+
+
+def ended(statements):
+    """Whether the statements are a request's whole: a backend sent statements of a leg, and every backend that sent
+    one has ended its transaction after its last."""
+    last = {backend: place for place, (backend, text) in enumerate(statements) if fragments(text) is not None}
+    return bool(last) and all(any(other == backend and text in TRANSACTION_ENDS for other, text in statements[place:]) for backend, place in last.items())
+
+
+def asked(log, where, request):
+    """`request()`, and what the service sent for it (legs): the statements from before the request to the end of
+    the transaction that sent its statements of a leg, which the log has when the request is answered or within
+    WINDOW_SECONDS after. Where it has not, the result says so and equals nothing that `due` gives: the log may
+    lack what the request sent. `where`: the phase and the request, for a log that cannot be read."""
+    log.read(where); answer = request(); statements = log.read(where); deadline = time.monotonic() + WINDOW_SECONDS
+    while not ended(statements) and time.monotonic() < deadline:
+        time.sleep(0.05); statements += log.read(where)
+    return *answer, legs(statements) + ([] if ended(statements) else [f'no end, within {WINDOW_SECONDS} s of the answer, of a transaction with statements of a leg'])
+
+
+def due(door, crowded, filtered):
+    """What `legs` is to give for a request, by SemanticLeg under SemanticLegBudget.production. `door`: whose
+    statements answer it, 'retrieval' or 'operand'. A request under a filter that leaves at most exactScanChunks
+    pieces (SemanticLeg.counted): the count, then the leg exactly, and no pass through the index. A request without
+    a filter (SemanticLeg.complete): the leg through the index under the first pass's scan settings and nothing
+    more where it came back full; where the invisible entries crowd it (`crowded`), then the count of its visible
+    set, which is above exactScanChunks, and the leg through the index again under the second pass's two scan
+    settings, whether the request is then answered or fails `unavailable`. Returns the statements and the sentence
+    of them."""
+    first, second = (f'{door} index ' + '/'.join(budget) for budget in (FIRST_PASS, SECOND_PASS))
+    if filtered: return [f'{door} count', f'{door} exact'], 'the count of its visible set and then its leg exactly, with no pass through the index'
+    if crowded: return [first, f'{door} count', second], 'its leg through the index, the count of its visible set and the leg again under the second pass\'s two scan settings'
+    return [first], 'its leg once, through the index, with no count and no second execution'
 
 
 # ---------------------------------------------------------------- data
@@ -438,48 +606,40 @@ def exact(project=None):
       SELECT session_id FROM c GROUP BY session_id ORDER BY min(d),session_id;""")]
 
 
-def first_pass_rows():
-    """The leg's first pass alone (production budget), as role chronicle, whose sessions in this database have the
-    run's work_mem as the server's have: it sizes the scan's memory. The statement's own session reads it back, and
-    the run ends where it is another. Rows of {LEG}, milliseconds, and the work_mem read. The leg of
-    the form: of piece the search rows through the index over them (Search.scala, LegPass.Index); of text the entries
-    of the space's vector table through its index, each giving the search rows of the pieces that refer to it and pass
-    the leg's filter, the limit counting pieces (StoredVector.Text.nearest)."""
-    q = literal(embed('query: ' + QUERY))
-    visible = """(SELECT true FROM ch_sources s JOIN ch_revision_info r
-  ON r.session_id=s.id AND r.revision=ch.revision WHERE s.id=ch.session_id AND s.published=ch.generation AND s.owner='alice' AND NOT s.tombstone OFFSET 0)"""
-    leg = {'piece': f"""ch_search_chunks ch WHERE vector_dims(ch.embedding)={DIMENSIONS} AND {visible}
-  ORDER BY l2_normalize(ch.embedding)::halfvec({DIMENSIONS}) <=> {unit(q)}""",
-           'text': f"""{VECTORS} v CROSS JOIN LATERAL(SELECT ch.* FROM {REFERENCES} p JOIN ch_search_chunks ch ON ch.id=p.chunk WHERE p.owner=v.owner AND p.text_key=v.text_key AND {visible}
-  ORDER BY ch.session_id,ch.ordinal,ch.id OFFSET 0) ch
-  ORDER BY v.embedding <=> {unit(q)}"""}[FORM]
-    rows = psql(f"""BEGIN ISOLATION LEVEL REPEATABLE READ; {PRODUCTION_FIRST_PASS}
-SELECT current_setting('work_mem'),pg_size_bytes(current_setting('work_mem'))=pg_size_bytes('{WORK_MEM}');
-\\timing on
-SELECT count(*) FROM (SELECT ch.id FROM {leg} LIMIT {LEG}) leg;
-COMMIT;""", user='chronicle')
-    memory, same = rows[0]
-    assert same == 't', f'the session of the first pass alone has work_mem {memory}, not {WORK_MEM}'
-    values = [r[0] for r in rows[1:]]
-    count = next(v for v in values if not v.startswith('Time:'))
-    return int(count), float(values[values.index(count) + 1].split()[1]), memory
+# The requests of a phase, by the key of its record: its name in a check of what the service sent, whose statements
+# answer it (due), and whether it is under a filter.
+REQUESTS = {'semantic': ('semantic', 'retrieval', False), 'hybrid': ('hybrid', 'retrieval', False), 'rare': ('the project filter', 'retrieval', True),
+            'archive': ('Archive search', 'retrieval', False), 'list': ("the Archive's list", 'operand', False)}
 
 
-def measure(label, server):
+def measure(label, server, log, crowded):
+    """One phase: each request's answer against the exact window, and what the service sent for it against what
+    is due (`crowded`: the phase has the invisible entries)."""
     window, rare = exact(), exact('rare')
-    record = dict(exactWindowSessions=len(window), exactRareSessions=len(rare), firstPass=first_pass_rows())
-    seconds, semantic = server.search('semantic')
-    record['semantic'] = dict(seconds=seconds, **({'failure': semantic['failure']} if 'failure' in semantic else dict(total=semantic['total'],
+    record = dict(exactWindowSessions=len(window), exactRareSessions=len(rare))
+
+    def named(key):
+        name, door, _ = REQUESTS[key]
+        return {of: fragment for of, fragment in LEG_STATEMENTS.items() if of.startswith(door) or of == 'setting'}, f'{label}: {name}'
+
+    def sends(key, request):
+        named_fragments, where = named(key)
+        return asked(log, f'{where} (its statements, of the fragments {named_fragments}, could not be read)', request)
+    seconds, semantic, sent = sends('semantic', lambda: server.search('semantic'))
+    record['semantic'] = dict(seconds=seconds, sent=sent, **({'failure': semantic['failure']} if 'failure' in semantic else dict(total=semantic['total'],
                              top20Shared=len(set(window[:20]) & {h['session']['id'] for h in semantic['hits']}))))
-    seconds, hybrid = server.search('hybrid')
-    record['hybrid'] = dict(seconds=seconds, **({'failure': hybrid['failure']} if 'failure' in hybrid else dict(total=hybrid['total'])))
-    seconds, filtered = server.search('semantic', project='rare')
-    record['rare'] = dict(seconds=seconds, **({'failure': filtered['failure']} if 'failure' in filtered else dict(total=filtered['total'],
+    seconds, hybrid, sent = sends('hybrid', lambda: server.search('hybrid'))
+    record['hybrid'] = dict(seconds=seconds, sent=sent, **({'failure': hybrid['failure']} if 'failure' in hybrid else dict(total=hybrid['total'])))
+    seconds, filtered, sent = sends('rare', lambda: server.search('semantic', project='rare'))
+    record['rare'] = dict(seconds=seconds, sent=sent, **({'failure': filtered['failure']} if 'failure' in filtered else dict(total=filtered['total'],
                           sessions=sorted(h['session']['id'] for h in filtered['hits']) == sorted(rare))))
     browser = Browser(server.origin)   # a fresh socket per phase: an idle one is closed by the server's heartbeat
-    seconds, archive = browser.archive(); browser.socket.close()
+    seconds, archive, sent = sends('archive', lambda: browser.archive('ArchiveSearch'))
     page = archive.get('ArchiveSearch', {}).get('result', {}).get('page')
-    record['archive'] = dict(seconds=seconds, **(dict(total=int(page['total'])) if page else {'failure': archive.get('Error', {}).get('failure', archive)}))
+    record['archive'] = dict(seconds=seconds, sent=sent, **(dict(total=int(page['total'])) if page else {'failure': archive.get('Error', {}).get('failure', archive)}))
+    seconds, listed, sent = sends('list', lambda: browser.archive('Archive')); browser.socket.close()
+    page = listed.get('Archive', {}).get('result')
+    record['list'] = dict(seconds=seconds, sent=sent, **(dict(total=int(page['total'])) if page else {'failure': listed.get('Error', {}).get('failure', listed)}))
     summary['phases'][label] = record
     print(json.dumps({'form': FORM, 'workMem': WORK_MEM, label: record}), flush=True)
 
@@ -488,8 +648,11 @@ def measure(label, server):
     check(f'{label}: semantic is the complete window or unavailable', answered(record['semantic'], lambda v: v['total'] >= 0.9 * len(window) and v['top20Shared'] >= 18), record['semantic'])
     check(f'{label}: hybrid answers or is unavailable as a whole', 'failure' not in record['hybrid'] or record['hybrid']['failure'].get('code') == 'unavailable', record['hybrid'])
     check(f'{label}: a project filter of {len(rare)} sessions is exact', 'failure' not in record['rare'] and record['rare']['sessions'], record['rare'])
-    check(f'{label}: Archive search is the complete window or unavailable', answered(record['archive'], lambda v: v['total'] >= 0.9 * len(window)), record['archive'])
-    return record
+    check(f'{label}: Archive search, which the retrieval of pieces answers by clauses, is the complete window or unavailable', answered(record['archive'], lambda v: v['total'] >= 0.9 * len(window)), record['archive'])
+    check(f'{label}: the Archive\'s list, which the Archive\'s own operand statements answer, is the complete window or unavailable', answered(record['list'], lambda v: v['total'] >= 0.9 * len(window)), record['list'])
+    for key, (name, door, narrowed) in REQUESTS.items():
+        statements, sentence = due(door, crowded, narrowed); sent = record[key]['sent']
+        check(f'{label}: for {name} the service sent {sentence}', sent == statements, sent if sent == statements else f'it sent {sent}, not {statements}; the fragments: {named(key)[0]}')
 
 
 def main():
@@ -498,21 +661,19 @@ def main():
     started = time.monotonic()
     stub = ThreadingHTTPServer(('127.0.0.1', 0), Stub); threading.Thread(target=stub.serve_forever, daemon=True).start()
     stub_origin = f'http://127.0.0.1:{stub.server_address[1]}'
-    cluster(); server = None; holders = []
+    cluster(); server = None; holders = []; log = ServerLog()
     try:
         role_memory()
         server = Server(stub_origin, 'template'); registered(); template = ingest_template(server); server.stop()
+        assert log.read('before the phases'), f'{log.path} has no statement of the service\'s role: what a request makes it send could not be read'
         t0 = time.monotonic(); background(template); summary['backgroundSeconds'] = round(time.monotonic() - t0, 1)
         summary['searchRows'] = int(psql('SELECT count(*) FROM ch_search_chunks')[0][0])
         server = Server(stub_origin, 'search')
-        baseline = measure('baseline', server)
-        check('baseline: the first pass alone is full', baseline['firstPass'][0] == LEG, baseline['firstPass'])
+        measure('baseline', server, log, crowded=False)
         t0 = time.monotonic(); holders = hold_invisible(); summary['insertSeconds'] = round(time.monotonic() - t0, 1)
-        crowded = measure('uncommitted', server)
-        check(f'uncommitted: {INVISIBLE} in-flight rows make the first pass alone short', crowded['firstPass'][0] < LEG, crowded['firstPass'])
+        measure('uncommitted', server, log, crowded=True)
         release(holders); holders = []
-        dead = measure('dead', server)
-        check(f'dead: {INVISIBLE} rolled-back rows make the first pass alone short', dead['firstPass'][0] < LEG, dead['firstPass'])
+        measure('dead', server, log, crowded=True)
     finally:
         for process in holders:
             if process.poll() is None: os.killpg(process.pid, signal.SIGTERM)
