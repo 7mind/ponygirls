@@ -188,7 +188,7 @@ final class MemoryMetadata(store: MemoryStore,root: RootLease,config: Config) ex
       val namespace: String = MemoryMetadata.Namespace
       val controlsIndexing: Boolean = true
       def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(MemoryMetadata.this.unit(tx => work(tx.index)))
-      def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(MemoryMetadata.this.unit(tx => work(tx.index)))
+      def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(MemoryMetadata.this.reading(tx => work(tx.index)))
       def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = None
     def adopted(): IO[Option[AdoptedManifest]] = IO.blocking(store.manifests(_.current))
