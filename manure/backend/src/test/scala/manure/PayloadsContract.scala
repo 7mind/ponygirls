@@ -162,7 +162,10 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     p.truncateTo(a,filePath,tail.offset + tail.length)
     assert(p.receiptValid(a,tail))
     assert(p.complete(a,false))
-    assertEquals(contents(p,publish(p,a)),expected.toVector)
+    Using.resource(p.open(publish(p,a),filePath)) { opened =>
+      assertEquals(opened.size(),expected.length.toLong)
+      assertEquals(bytesOf(opened),expected.toVector)
+    }
   }}
   test("receipt validity requires staged bytes at the exact offset, length and digest") { run { p =>
     val a = specimen()
@@ -272,6 +275,11 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     assert(p.complete(keptLive,true))
     assert(!p.complete(lostStage,false))
     assert(!p.complete(lostLive,true))
+  }}
+  test("open distinguishes missing live bytes from an unlisted path") { run { p =>
+    val ready = specimen().copy(state=UploadState.Ready)
+    unavailableOpen(p,ready,filePath)
+    assertEquals(intercept[DomainError](Using.resource(p.open(ready,emptyPath))(_ => ())).code,"not-found")
   }}
   test("open rejects invalid and unlisted paths and manifest directories") { run { p =>
     val a = emptyTree()
