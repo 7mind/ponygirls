@@ -27,7 +27,10 @@ private[mongodb] object UploadRows {
   private val ByIntent = Index("intent", Doc("owner" -> Doc.int(1), "key" -> Doc.int(1), "request" -> Doc.int(1), "attempt" -> Doc.int(-1)), unique = true)
   private val ByOwner = Index("owner_lease", Doc("owner" -> Doc.int(1), "phase" -> Doc.int(1), "expires" -> Doc.int(1)), unique = false)
   private val BySource = Index("source_phase", Doc("owner" -> Doc.int(1), "key" -> Doc.int(1), "phase" -> Doc.int(1)), unique = false)
-  val attempts = Collection("ch_uploads", Vector(ByIntent, ByOwner, BySource))
+  /** What the purge asks of a source's key: an attempt that is not cleaned. One entry examined whatever the cleaned
+    * history of the key holds. */
+  private val ByCleaned = Index("uncleaned", Doc("owner" -> Doc.int(1), "key" -> Doc.int(1), "cleaned" -> Doc.int(1)), unique = false)
+  val attempts = Collection("ch_uploads", Vector(ByIntent, ByOwner, BySource, ByCleaned))
   val parts = Collection("ch_upload_parts", Vector.empty)
   val bytes = new MongoFileBytes(Collection("ch_upload_bytes", Vector.empty))
   private val NamedMessage = Index("message", Doc("upload" -> Doc.int(1), "message" -> Doc.int(1), "ordinal" -> Doc.int(1)), unique = false)
@@ -70,7 +73,7 @@ private[mongodb] object UploadRows {
       .map(decode(_, unit.now))
   /** An attempt of the source's key whose staging may remain: one that is not cleaned. */
   def uncleaned(unit: ReadUnit, owner: String, key: String): Option[MongoUpload] =
-    attempts.in(unit).first(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("key", key), Filters.eq("cleaned", false))).hinted(BySource.keys))
+    attempts.in(unit).first(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("key", key), Filters.eq("cleaned", false))).hinted(ByCleaned.keys))
       .map(decode(_, unit.now))
   def latest(unit: ReadUnit, owner: String, key: String, request: UUID): Option[MongoUpload] =
     attempts.in(unit).first(Query(Filters.and(Filters.eq("owner", owner), Filters.eq("key", key), Filters.eq("request", request.toString)))

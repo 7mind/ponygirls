@@ -14,7 +14,7 @@ import ponygirls.mongodb.WriteUnit
   * its source (a tombstoned one is `gone`) in the same unit as it writes. Writing units are serial across processes
   * ([[PurgedSources]], the store's head), so a unit of an upload that was open before the purge committed fails
   * `conflict-with-writer` and one that begins after it meets the tombstone and the ended attempt: no unit brings
-  * bytes back. The maintenance of the purge removes them afterwards, in units of [[deleteRaw]] and [[deleteStaging]]. */
+  * bytes back. The maintenance of the purge removes them afterwards, in units of [[deleteContent]]. */
 private[mongodb] object MongoFilePurge {
   /** Invoke in the unit that tombstones the source, counting one attempt document and its index entries if present. */
   def abortUploads(unit: WriteUnit, source: StoredSource, bounds: UnitBounds): Unit =
@@ -24,27 +24,26 @@ private[mongodb] object MongoFilePurge {
       UploadRows.put(unit, a.end(unit.now, UploadPhase.Aborted, Some(Uploads.purged)))
     }
 
-  /** A deletion step after the tombstone: raw files (including any unnamed raw tail). True if more pages remain.
-    * The upload sweep removes the attempt's private copies; it cannot remove another attempt's or a revision's bytes. */
-  def deleteRaw(unit: WriteUnit, source: UUID, documents: Long, entries: Long, limits: ContentLimits): Boolean = {
-    Check(Sources.get(unit, source).exists(_.tombstone), "internal", "raw purge requires a tombstoned source")
-    Ingest.clear(unit, Vector(RawStrides.collection -> MongoFileBytes.source(source)), documents, entries, limits).nonEmpty
-  }
-
-  /** A deletion step after the tombstone: the staged parts, bytes and names of the first attempt of the purged source
-    * that is not cleaned, then the attempt's mark `cleaned`. One attempt document is written by a step, which the
-    * deletions leave room for. True while a step may find more to do; each step that answers true removed a document
-    * or marked an attempt, so the steps end. */
-  def deleteStaging(unit: WriteUnit, source: StoredSource, bounds: UnitBounds, limits: ContentLimits): Boolean = {
-    Check(source.tombstone, "internal", "upload staging purge requires a tombstoned source")
-    UploadRows.uncleaned(unit, source.owner, source.key).exists { a =>
-      val left = UploadSweep.cleanParts(unit, a.id, bounds.documents.toLong - 1, bounds.indexEntries.toLong - UploadRows.attempts.entries, limits)
-      if (left.isEmpty) {
-        bounds.admit(1, UploadRows.attempts.entries)
-        UploadRows.put(unit, a.copy(cleaned = true, writer = None))
-      }
-      true
+  /** A step of the purge's maintenance after the tombstone, which removes the source's revision rows, message pieces,
+    * heads and raw strides, and the staged parts, bytes and names of the first attempt of its key that is not cleaned,
+    * all by one call of the clean-up of uploads ([[Ingest.clear]]): so one budget of documents, index entries and bytes
+    * (`limits.unitBytes`) holds for the whole unit, whatever it takes from which collection. The unit writes one more
+    * document, the attempt's mark `cleaned`, once its staging is gone, and the deletions leave room for it. Answers
+    * whether the unit wrote anything: a step that did ends there, the batch that took the last of the files included,
+    * and the steps that follow do the rest; one that wrote nothing found nothing of the files, and each step that
+    * wrote removed a document or marked an attempt, so the steps end. */
+  def deleteContent(unit: WriteUnit, source: UUID, known: Option[StoredSource], bounds: UnitBounds, limits: ContentLimits): Boolean = {
+    Check(known.forall(_.tombstone), "internal", "content purge requires a tombstoned source")
+    Check(!unit.wrote, "internal", "the removal of a purged source's files is the first work of its unit")
+    val staged = known.flatMap(found => UploadRows.uncleaned(unit, found.owner, found.key))
+    val ranges = Vector(Revisions.collection, Pieces.collection, Heads.collection, RawStrides.collection).map(_ -> MongoFileBytes.source(source)) ++
+      staged.fold(Vector.empty[(Collection, Bson)])(a => UploadRows.staged(a.id))
+    val left = Ingest.clear(unit, ranges, bounds.documents.toLong - 1, bounds.indexEntries.toLong - UploadRows.attempts.entries, limits)
+    if (left.isEmpty) staged.foreach { a =>
+      bounds.admit(1, UploadRows.attempts.entries)
+      UploadRows.put(unit, a.copy(cleaned = true, writer = None))
     }
+    unit.wrote
   }
 }
 

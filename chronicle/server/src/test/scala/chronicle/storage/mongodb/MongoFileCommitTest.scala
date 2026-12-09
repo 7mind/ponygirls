@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import ponygirls.mongodb.{Doc, MongoStore, Query, WriteUnit}
 
 final class MongoFileCommitTest extends munit.FunSuite with MongoContentFixtures {
+  import MongoFileCommitTest.profiled
   /** Beyond what a command may carry (a document's 16 MiB and 16 KiB for the command around it). */
   private val ParentBytes = 18 * 1024 * 1024
 
@@ -285,20 +286,6 @@ final class MongoFileCommitTest extends munit.FunSuite with MongoContentFixtures
     assert(storage.reading(unit => UploadRows.get(unit, id).get.cleaned))
   }}
 
-  /** The profiler's records of the statements on `collection` while `work` runs. */
-  private def profiled(fixture: MongoFixture, collection: String)(work: => Unit): Vector[org.bson.BsonDocument] = {
-    val client = com.mongodb.client.MongoClients.create(fixture.db.server.uri)
-    try {
-      val database = client.getDatabase(fixture.db.name)
-      def level(value: Int): Unit = { database.runCommand(new org.bson.BsonDocument("profile", new org.bson.BsonInt32(value))); () }
-      database.getCollection("system.profile").drop()
-      level(2)
-      try work finally level(0)
-      import scala.jdk.CollectionConverters.*
-      database.getCollection("system.profile", classOf[org.bson.BsonDocument]).find().asScala.toVector.filter(_.getString("ns").getValue == s"${fixture.db.name}.$collection")
-    } finally client.close()
-  }
-
   test("a clean-up of many large heads deletes within the unit's bytes at every pass, makes progress, and reads no document to count them") { MongoFixture { fixture =>
     final class Interrupted extends RuntimeException
     val config = Fixtures.config()
@@ -333,4 +320,20 @@ final class MongoFileCommitTest extends munit.FunSuite with MongoContentFixtures
     assert(probes.nonEmpty)
     assert(probes.forall(probe => probe.getNumber("docsExamined").intValue == 0 && probe.getNumber("keysExamined").intValue <= UnitBounds.production.documents + 1), probes.map(_.toJson).mkString("\n"))
   }}
+}
+
+private[mongodb] object MongoFileCommitTest {
+  /** The profiler's records of the statements on `collection` while `work` runs. */
+  def profiled(fixture: MongoFixture, collection: String)(work: => Unit): Vector[org.bson.BsonDocument] = {
+    val client = com.mongodb.client.MongoClients.create(fixture.db.server.uri)
+    try {
+      val database = client.getDatabase(fixture.db.name)
+      def level(value: Int): Unit = { database.runCommand(new org.bson.BsonDocument("profile", new org.bson.BsonInt32(value))); () }
+      database.getCollection("system.profile").drop()
+      level(2)
+      try work finally level(0)
+      import scala.jdk.CollectionConverters.*
+      database.getCollection("system.profile", classOf[org.bson.BsonDocument]).find().asScala.toVector.filter(_.getString("ns").getValue == s"${fixture.db.name}.$collection")
+    } finally client.close()
+  }
 }

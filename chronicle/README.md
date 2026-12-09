@@ -1586,7 +1586,7 @@ its revision (`Content.claimed`).
   ingest that meets that document, of an attempt in flight or of an abandoned one, takes the ownership over in its
   first unit, deletes in bounded units what no revision holds, writes its own content and names it; the attempt it
   took over fails at its next unit, `ConflictWithWriter` (state `ingest-owner`), and is made again by its caller.
-- **Uploads and raw files.** Layout 1 adds `ch_uploads` (attempts, indexed by intent, live owner lease and source phase),
+- **Uploads and raw files.** Layout 1 adds `ch_uploads` (attempts, indexed by intent, live owner lease, source phase and, for the purge, not cleaned),
   `ch_upload_parts` (accepted part markers), `ch_upload_bytes` (private parts), and `ch_upload_message_ids`
   (duplicate checks across accepted parts). Both private parts and revision
   files use binary pieces of at most 1 MiB. A part larger than a unit is copied under its next ordinal and accepted
@@ -1625,11 +1625,15 @@ its revision (`Content.claimed`).
   has ended, and its source, which is `gone`, in the unit that writes). A commit that began before the purge fails at
   its next unit: writing units are serial across processes through the store's head, so such a unit conflicts with
   the purge or meets its tombstone, and no unit of an upload writes after it. `deletePurged` removes the rest in
-  units of its own: the raw strides by the byte-capped clean-up of the uploads (about a hundred pieces a unit at
-  most, as above), then the staged parts, bytes and names of each attempt of the source's key that is not cleaned,
-  one attempt document written a unit to mark it cleaned, then the rows the purge removed before. Each unit that
-  answers that it did something removed a document or marked an attempt, so a stopped pass is resumed by the next
-  with nothing repeated. What stays is the attempt's document, its receipt and digests (see above). `MongoFilePurgeTest` holds each sentence.
+  units of its own: one call of the uploads' clean-up takes, under one budget of documents, index entries and bytes
+  for the whole unit (a piece, a stride and a revision row at the largest size their writer allows, a head at its
+  stored `bytes`, none read), the source's revision rows, pieces, heads and raw strides and then the staged parts,
+  bytes and names of the first attempt of its key that is not cleaned, and marks that attempt cleaned (one document
+  more) when its staging is gone. A unit that wrote something ends there, the batch that took the last of the files
+  included, so no unit removes more than `unitBytes` of files and content together, and a stopped pass is resumed
+  by the next with nothing repeated. The attempt is found by the index `uncleaned` (owner, source key, cleaned),
+  which examines one entry whatever the cleaned history of the key holds. What stays is the attempt's document, its
+  receipt and digests (see above). `MongoFilePurgeTest` holds each sentence.
 - **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
   of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
