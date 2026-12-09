@@ -49,7 +49,7 @@ private[mongodb] final class MongoUnits(store: MongoStore,root: RootLease,fence:
     val result = root.run {
       fence.verify(view)
       MongoAccounts.writing(view,clock,identity) { accounts =>
-        val auth = new StoreAuthTxn(accounts,() => MongoAccounts.initialize(view),username => {
+        val auth = new StoreAuthTxn(accounts,() => MongoAccounts.initializeLayout(view),username => {
           Exact.utf8(username)
           view.in(Collections.Artifacts).first(Query(Filters.eq(Collections.Creator,username))).nonEmpty
         })

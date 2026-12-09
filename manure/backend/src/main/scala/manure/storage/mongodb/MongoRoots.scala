@@ -86,7 +86,7 @@ private[mongodb] final class MongoRootBinding(store: MongoStore,root: RootLease,
         if observed.get().exists(_ != receipt) then throw new RootBindingChanged()
         receipt.foreach(RootDocuments.receipt)
         work(unit)
-        MongoAccounts.initialize(view)
+        MongoAccounts.initializeLayout(view)
         MongoRetrieval.initialize(view)
         (RootAccepted(receipt,unit.accepted),initializeSearch(view))
       }
