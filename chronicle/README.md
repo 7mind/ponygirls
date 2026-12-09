@@ -1250,7 +1250,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ReadBudgetClickHouseTest` | 3 |
 
 The ClickHouse lane: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
-The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 **The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
@@ -1532,7 +1532,15 @@ its revision (`Content.claimed`).
   declaration, reserves the ingest's unnamed tail and copies the accepted parts to it in bounded units. Only its last
   transaction switches the head, queues work and records the receipt and Committed phase. Repeating an interrupted
   commit clears the unnamed tail and copies again; the upload sweep clears abandoned contents and forgets old
-  noncommitted attempts. A raw window seeks the piece covering its start and reads the following pieces up to its
+  noncommitted attempts. Every deletion of unnamed content or of private parts is bounded by the unit's bytes as well
+  as its documents and index entries (it reads the documents' BSON sizes; a document beyond the bound goes alone), in
+  the sweep, a commit's replay and an ingest's takeover. The document of `ch_ingests` also names the upload whose
+  copied tail the source holds (`uploadTail`) until the clearing that removes it has ended, so that the sweep
+  keeps that upload's maintenance, also when another writer took the ownership over and stopped. A part that is
+  refused after some of its units committed (a lease that ended, a lost race) removes the pieces of its own writer
+  token; an attempt that has ended keeps its receipt and digests, and no resumable hash state, which holds up to 63
+  bytes of the raw. A delta's parents that name base messages are looked up in batches of 512 ids a read unit; an id
+  longer than a message's is looked up in the base's raw records only. A raw window seeks the piece covering its start and reads the following pieces up to its
   end, clipping both edges. Each window judges the session and visibility again in one snapshot.
 - **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
@@ -2236,7 +2244,7 @@ are those that the concerns state, each in the file of its hooks: Content, Find 
 (`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
 (`MongoSearchHooks.parts`), which are the six parts of the storage on ClickHouse. So the contracts that have a leg
 there have one here, which runs their cases of those parts with the assertions of the other legs. A registration that
-waits names an incomplete part: owner mutations still gate `StorePart.Accounts`; other missing parts are uploads, the archive
+waits names an incomplete part: owner mutations still gate `StorePart.Accounts`; other missing parts are the archive
 index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
 (`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
 last phase is no case of this store, which has none
@@ -2307,7 +2315,7 @@ is several cases.
 | `MongoCollectorsTest` | 5 |
 | `MongoContentRowsTest` | 10 |
 | `MongoDecisionsTest` | 8 |
-| `MongoFileCommitTest` | 2 |
+| `MongoFileCommitTest` | 10 |
 | `MongoFindTest` | 9 |
 | `MongoIngestTest` | 19 |
 | `MongoJobCostsTest` | 4 |
@@ -2329,7 +2337,7 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 65 suites and 669 cases: 36 legs of 34 contracts with 398 cases, and 29 suites of the storage alone with 271.
+The MongoDB lane registers 65 suites and 677 cases: 36 legs of 34 contracts with 398 cases, and 29 suites of the storage alone with 279.
 The MongoDB adapter also registers Uploads and Raw. The raw leg supplies its own account fixtures; the owner-mutation contract still waits for that port. The other parts are Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8.
 
 Contract suites without a leg on MongoDB: those that have none on ClickHouse (the list under its tables), except

@@ -89,7 +89,7 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
 
   private def payload(unit: ReadUnit, id: UUID, ordinal: Int): UploadPart = {
     val found = part(unit, id, ordinal)
-    val data = bytes.window(unit, blob(id, ordinal), 0L, found.bytes.toLong)
+    val data = bytes.window(unit, blob(id, ordinal, found.writer), 0L, found.bytes.toLong)
     val value = Wire.decode(UploadPart.codecJson, Wire.parse(new String(data, UTF_8)))
     Check(value.ordinal == ordinal && value.sha256 == found.digest, "internal", "upload part does not match its stored marker")
     value
@@ -99,9 +99,9 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
     val received = Uploads.received(sent, bodyBytes, config)
     val raw = sent.raw.getBytes(UTF_8)
     val body = Wire.encode(UploadPart.codecJson, sent).noSpaces.getBytes(UTF_8)
-    val marker = Part(body.length, sent.sha256)
     val writer = UUID.randomUUID()
-    val docs = (bytes.writes(blob(id, sent.ordinal), 0L, body, content.rawBytes) ++ names(id, sent.ordinal, received.messages.iterator.map(_.id))).buffered
+    val marker = Part(writer, body.length, sent.sha256)
+    val docs = (bytes.writes(blob(id, sent.ordinal, writer), 0L, body, content.rawBytes) ++ names(id, sent.ordinal, writer, received.messages.iterator.map(_.id))).buffered
     val room = attempts.entries + parts.entries
     def batch(): Vector[Written] = Ingest.batch(docs, math.max(1L, bounds.documents - 2L), math.max(1L, bounds.indexEntries.toLong - room), content.unitBytes)
     val first = batch()
@@ -124,7 +124,7 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
       put(unit, updated)
       state(updated)
     }
-    val initial = settled[Either[UploadState, Boolean]](PartUnit) { unit =>
+    val initial = settled[Either[UploadState, Option[UUID]]](PartUnit) { unit =>
       val a = current(unit, owner, id)
       Uploads.writable(a).toLeft {
         checked(unit, a).map(Left(_)).getOrElse {
@@ -139,13 +139,13 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
             bounds.admit(1, attempts.entries)
             if (!a.live(freshTime(unit, id))) throw Uploads.expired
             put(unit, a.copy(partWriter = Some(writer)))
-            Right(a.partWriter.nonEmpty)
+            Right(a.partWriter)
           }
         }
       }
     }
     initial.fold(identity, clearing => {
-      def continuing[A](work: (WriteUnit, MongoUpload) => A): Either[UploadState, A] = storage.writing { unit =>
+      def continuing[A](name: String)(work: (WriteUnit, MongoUpload) => A): Either[UploadState, A] = storage.unit(name) { unit =>
         val a = known(unit, owner, id)
         Uploads.writable(a).foreach(error => throw error)
         checked(unit, a).toLeft {
@@ -154,19 +154,36 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
           work(unit, a)
         }
       }
-      var winner = Option.empty[UploadState]
-      if (clearing) {
-        var ranges = candidate(id, sent.ordinal)
-        while (ranges.nonEmpty && winner.isEmpty) continuing { (unit, _) =>
-          Ingest.clear(unit, ranges, math.min(bounds.documents, UploadSweep.MaxDeletes), bounds.indexEntries.toLong)
-        }.fold(found => winner = Some(found), left => ranges = left)
+      def discard(): Unit = {
+        var ranges = candidate(id, sent.ordinal, writer)
+        while (ranges.nonEmpty) ranges = storage.unit(PartClearUnit) { unit =>
+          if (acceptedBy(unit, id, sent.ordinal, writer)) Vector.empty else {
+            val a = get(unit, id).filter(_.partWriter.contains(writer))
+            val left = Ingest.clear(unit, ranges, bounds.documents.toLong - a.size, bounds.indexEntries.toLong - a.size * attempts.entries, content.unitBytes)
+            if (left.isEmpty) a.foreach(held => put(unit, held.copy(partWriter = None)))
+            left
+          }
+        }
       }
-      var rows = first
-      while (rows.nonEmpty && winner.isEmpty) {
-        continuing { (unit, _) => bounds.admit(rows.size.toLong, Ingest.entries(rows)); inserted(unit, rows) }.left.foreach(found => winner = Some(found))
-        rows = batch()
+      val result = try {
+        var winner = Option.empty[UploadState]
+        clearing.foreach { previous =>
+          var ranges = candidate(id, sent.ordinal, previous)
+          while (ranges.nonEmpty && winner.isEmpty) continuing(PartClearUnit) { (unit, _) =>
+            Ingest.clear(unit, ranges, bounds.documents.toLong, bounds.indexEntries.toLong, content.unitBytes)
+          }.fold(found => winner = Some(found), left => ranges = left)
+        }
+        var rows = first
+        while (rows.nonEmpty && winner.isEmpty) {
+          continuing(PartCopyUnit) { (unit, _) => bounds.admit(rows.size.toLong, Ingest.entries(rows)); inserted(unit, rows) }.left.foreach(found => winner = Some(found))
+          rows = batch()
+        }
+        winner.fold(continuing(PartAcceptUnit) { (unit, a) => bounds.admit(2, room); accepted(unit, a) })(Left(_))
+      } catch {
+        case refused: DomainError => discard(); throw refused
+        case failed if StorageFailure.classOf(failed).contains(StorageFailureClass.ConflictWithWriter) => discard(); throw failed
       }
-      winner.getOrElse(continuing { (unit, a) => bounds.admit(2, room); accepted(unit, a) }.fold(identity, identity))
+      result.fold(found => { discard(); found }, identity)
     })
   }
 
@@ -185,6 +202,9 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
 private[mongodb] object MongoUploads {
   val OpenUnit = "uploadOpen"
   val PartUnit = "uploadPart"
+  val PartClearUnit = "uploadPartClear"
+  val PartCopyUnit = "uploadPartCopy"
+  val PartAcceptUnit = "uploadPartAccept"
   val JudgeUnit = "uploadJudge"
   val CommitUnit = "uploadCommit"
   def receiptDigest(digest: String): String = s"upload:$digest"

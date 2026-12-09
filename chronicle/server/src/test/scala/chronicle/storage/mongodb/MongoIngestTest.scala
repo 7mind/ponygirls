@@ -675,7 +675,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     var receipt = Option.empty[IngestReceipt]
     val statements = sent(fixture) { receipt = Some(storage.ingest("a", next)) }.map(_.named)
     val asked = statements.filter(name => contentCollections.exists(collection => name.startsWith(collection.name + " ")) && !name.endsWith(" insert"))
-    assertEquals(asked, Vector("ch_messages query", "ch_messages remove", "ch_message_pieces query", "ch_message_pieces remove", "ch_raw query", "ch_raw remove"), statements.mkString(", "))
+    assertEquals(asked, Vector("ch_messages aggregate", "ch_messages remove", "ch_message_pieces aggregate", "ch_message_pieces remove", "ch_raw aggregate"), statements.mkString(", "))
     assertEquals((receipt.map(_.revision), content(fixture).keySet, fixture.db.rows("ch_ingests")), (Some(2), cut(id, small, List(first, next)), Vector.empty))
   }}
 

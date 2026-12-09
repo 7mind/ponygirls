@@ -83,10 +83,10 @@ trait MongoFileHooks {
     val ids = storage.reading(unit => Sources.collection.in(unit).all(Query(Filters.eq("tombstone", true))).map(Sources.source).map(_.id))
     val bounds = storage.limits.unit
     ids.foreach { id =>
-      while (storage.writing(unit => MongoFilePurge.deleteRaw(unit, id, bounds.documents.toLong, bounds.indexEntries.toLong))) {}
+      while (storage.writing(unit => MongoFilePurge.deleteRaw(unit, id, bounds.documents.toLong, bounds.indexEntries.toLong, storage.limits.content.unitBytes))) {}
       val tables = Vector(Heads.collection, Pieces.collection, Revisions.collection).map(_ -> Keys.under(Keys.id(id)))
       var left = tables
-      while (left.nonEmpty) left = storage.writing(unit => Ingest.clear(unit, left, bounds.documents.toLong, bounds.indexEntries.toLong))
+      while (left.nonEmpty) left = storage.writing(unit => Ingest.clear(unit, left, bounds.documents.toLong, bounds.indexEntries.toLong, storage.limits.content.unitBytes))
     }
   }
 }

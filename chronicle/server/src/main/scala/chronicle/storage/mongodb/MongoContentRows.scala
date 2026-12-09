@@ -417,6 +417,10 @@ private[mongodb] object RawStrides {
   * and that every later one writes under. */
 private[mongodb] final case class IngestOwner(attempt: UUID, source: UUID)
 
+/** A copied upload tail remains its upload's maintenance work until the transaction that finishes clearing it,
+  * even if another attempt has taken ownership and now holds the right to clear. */
+private[mongodb] final case class IngestLease(owner: IngestOwner, uploadTail: Option[UUID])
+
 /** The ownership documents, one for an owner's source key under `<owner>/<source key>` (`ch_ingests`): `attempt` text,
   * `source` text. A source holds content that no committed revision holds only while its ownership document exists
   * ([[Ingest]]). The key is of the source key and not of the source, so that the document exists before a source's
@@ -424,12 +428,20 @@ private[mongodb] final case class IngestOwner(attempt: UUID, source: UUID)
 private[mongodb] object Ingests {
   val collection: Collection = Collection("ch_ingests", Vector.empty)
   def key(owner: String, sourceKey: String): String = Keys.of(Keys.text(owner), Keys.text(sourceKey))
-  def get(unit: ReadUnit, owner: String, sourceKey: String): Option[IngestOwner] = collection.in(unit).get(key(owner, sourceKey)).map { document =>
+  private val UploadTail = "uploadTail"
+  def lease(unit: ReadUnit, owner: String, sourceKey: String): Option[IngestLease] = collection.in(unit).get(key(owner, sourceKey)).map { document =>
     val stored = Stored(collection.name, document)
-    IngestOwner(ContentRows.uuid(collection, "attempt", stored.text("attempt")), ContentRows.uuid(collection, "source", stored.text("source")))
+    val owner = IngestOwner(ContentRows.uuid(collection, "attempt", stored.text("attempt")), ContentRows.uuid(collection, "source", stored.text("source")))
+    val tail = Option.when(document.containsKey(UploadTail))(stored.textOption(UploadTail)).flatten.map(ContentRows.uuid(collection, UploadTail, _))
+    IngestLease(owner, tail)
   }
-  /** The ownership as `value` states it, in the place of what the document held. */
-  def put(unit: WriteUnit, owner: String, sourceKey: String, value: IngestOwner): Unit =
-    collection.in(unit).put(Doc("_id" -> Doc.text(key(owner, sourceKey)), "attempt" -> Doc.text(value.attempt.toString), "source" -> Doc.text(value.source.toString)))
+  def get(unit: ReadUnit, owner: String, sourceKey: String): Option[IngestOwner] = lease(unit, owner, sourceKey).map(_.owner)
+  /** A takeover carries the old debt; only the last clearing unit may drop it or replace it with its own. */
+  def put(unit: WriteUnit, owner: String, sourceKey: String, value: IngestLease): Unit = {
+    val document = Doc("_id" -> Doc.text(key(owner, sourceKey)), "attempt" -> Doc.text(value.owner.attempt.toString), "source" -> Doc.text(value.owner.source.toString))
+    value.uploadTail.foreach(upload => document.append(UploadTail, Doc.text(upload.toString)))
+    collection.in(unit).put(document)
+  }
+  def put(unit: WriteUnit, owner: String, sourceKey: String, value: IngestOwner): Unit = put(unit, owner, sourceKey, IngestLease(value, None))
   def delete(unit: WriteUnit, owner: String, sourceKey: String): Unit = { collection.in(unit).delete(key(owner, sourceKey)); () }
 }

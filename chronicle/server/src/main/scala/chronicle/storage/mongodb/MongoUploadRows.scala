@@ -19,7 +19,7 @@ private[mongodb] final case class MongoUpload(id: UUID, owner: String, key: Stri
   def rawEnd: Long = declaration.base.fold(0L)(_.rawBytes) + rawBytes
   def live(now: Instant): Boolean = phase == UploadPhase.Open && expires.isAfter(now)
   def expiresIn: Int = math.min(Int.MaxValue.toLong, math.max(0L, (Duration.between(observed, expires).toMillis + 999L) / 1000L)).toInt
-  def end(now: Instant, phase: UploadPhase, failure: Option[String]): MongoUpload = copy(phase = phase, ended = Some(now), failure = failure)
+  def end(now: Instant, phase: UploadPhase, failure: Option[String]): MongoUpload = copy(phase = phase, ended = Some(now), failure = failure, rawState = Array.emptyByteArray)
 }
 
 private[mongodb] object UploadRows {
@@ -33,7 +33,9 @@ private[mongodb] object UploadRows {
   private val NamedMessage = Index("message", Doc("upload" -> Doc.int(1), "message" -> Doc.int(1), "ordinal" -> Doc.int(1)), unique = false)
   private val messageIds = Collection("ch_upload_message_ids", Vector(NamedMessage))
   val collections: Vector[Collection] = Vector(attempts, parts, bytes.collection, messageIds)
-  private val LookupIds = 512
+  val LookupIds = 512
+  // UploadValidation bounds the ID of a message, unlike its parent reference or a raw record's ID.
+  val MessageIdChars = 256
   val Page = 128
   val OwnerNotFound = DomainError("not-found", "upload not found")
   def owner(unit: ReadUnit, id: String): Unit =
@@ -82,30 +84,42 @@ private[mongodb] object UploadRows {
     Instant.ofEpochMilli(row.getDateTime("now").getValue)
   }
   def partKey(id: UUID, ordinal: Int): String = Keys.of(Keys.id(id), Keys.number(ordinal))
-  def blob(id: UUID, ordinal: Int): String = partKey(id, ordinal)
-  def candidate(id: UUID, ordinal: Int): Vector[(Collection, Bson)] = Vector(bytes.collection, messageIds).map(_ -> Keys.under(Keys.id(id), Keys.number(ordinal)))
-  def names(id: UUID, ordinal: Int, messages: Iterator[String]): Iterator[Written] = messages.map { message =>
-    val row = Doc("_id" -> Doc.text(Keys.of(Keys.id(id), Keys.number(ordinal), Keys.text(message))), "upload" -> Doc.text(id.toString),
-      "message" -> Doc.text(message), "ordinal" -> Doc.int(ordinal))
+  def blob(id: UUID, ordinal: Int, writer: UUID): String = Keys.of(Keys.id(id), Keys.number(ordinal), Keys.id(writer))
+  def candidate(id: UUID, ordinal: Int, writer: UUID): Vector[(Collection, Bson)] =
+    Vector(bytes.collection, messageIds).map(_ -> Keys.under(Keys.id(id), Keys.number(ordinal), Keys.id(writer)))
+  def names(id: UUID, ordinal: Int, writer: UUID, messages: Iterator[String]): Iterator[Written] = messages.map { message =>
+    val row = Doc("_id" -> Doc.text(Keys.of(Keys.id(id), Keys.number(ordinal), Keys.id(writer), Keys.text(message))), "upload" -> Doc.text(id.toString),
+      "message" -> Doc.text(message), "ordinal" -> Doc.int(ordinal), "part" -> Doc.text(partKey(id, ordinal)), "writer" -> Doc.text(writer.toString))
     Written(messageIds, row, ContentRows.size(row))
   }
+  private def acceptedMessages(filter: Bson): Vector[Bson] = Vector(Aggregates.`match`(filter), Aggregates.lookup(parts.name, "part", "_id", "accepted"),
+    Aggregates.`match`(Filters.expr(Doc("$in" -> Doc.array(List(Doc.text("$writer"), Doc.text("$accepted.writer")))))))
   def duplicates(unit: ReadUnit, a: MongoUpload, base: Option[RevisionExtent], messages: Iterable[String]): Boolean = messages.grouped(LookupIds).exists { ids =>
     val named = Filters.in("message", ids.toList.asJava)
-    val staged = a.parts > 0 && messageIds.in(unit).first(Query(Filters.and(Filters.eq("upload", a.id.toString), Filters.lt("ordinal", a.parts), named))
-      .hinted(NamedMessage.keys).projected(ContentRows.keyAlone)).nonEmpty
-    staged || base.filter(_.messages > 0).exists { extent =>
-      Heads.collection.in(unit).first(Query(Filters.and(Filters.eq("epoch", Heads.epochField(extent.epoch)),
-        Heads.between(extent.epoch, 0, extent.messages), Filters.in("id", ids.toList.asJava))).hinted(Heads.Named.keys).projected(ContentRows.keyAlone)).nonEmpty
+    val filter = Filters.and(Filters.eq("upload", a.id.toString), Filters.lt("ordinal", a.parts), named)
+    val staged = a.parts > 0 && messageIds.in(unit).aggregate(acceptedMessages(filter) :+ Aggregates.limit(1), None).nonEmpty
+    staged || base.exists(extent => baseMessages(unit, extent, ids.toList).nonEmpty)
+  }
+  def baseMessages(unit: ReadUnit, extent: RevisionExtent, ids: List[String]): Vector[String] = {
+    require(ids.size <= LookupIds && ids.forall(_.length <= MessageIdChars), "bounded message ID lookup")
+    if (ids.isEmpty || extent.messages == 0) Vector.empty else {
+      Heads.collection.in(unit).all(Query(Filters.and(Filters.eq("epoch", Heads.epochField(extent.epoch)),
+        Heads.between(extent.epoch, 0, extent.messages), Filters.in("id", ids.asJava))).hinted(Heads.Named.keys).projected(ContentRows.only("id")))
+        .map(row => Stored(Heads.collection.name, row).text("id"))
     }
   }
-  case class Part(bytes: Int, digest: String)
-  def part(unit: ReadUnit, id: UUID, ordinal: Int): Part = {
-    val row = Stored(parts.name, parts.in(unit).get(partKey(id, ordinal)).getOrElse(ContentRows.broken(parts, "_id")))
-    Part(row.int("size"), row.text("digest"))
+  case class Part(writer: UUID, bytes: Int, digest: String)
+  private def marker(unit: ReadUnit, id: UUID, ordinal: Int): Option[Part] = parts.in(unit).get(partKey(id, ordinal)).map { doc =>
+    val row = Stored(parts.name, doc)
+    Part(ContentRows.uuid(parts, "writer", row.text("writer")), row.int("size"), row.text("digest"))
   }
+  def part(unit: ReadUnit, id: UUID, ordinal: Int): Part = marker(unit, id, ordinal).getOrElse(ContentRows.broken(parts, "_id"))
+  def acceptedBy(unit: ReadUnit, id: UUID, ordinal: Int, writer: UUID): Boolean = marker(unit, id, ordinal).exists(_.writer == writer)
   def record(unit: WriteUnit, id: UUID, ordinal: Int, part: Part): Unit = parts.in(unit).insert(Doc("_id" -> Doc.text(partKey(id, ordinal)),
-    "size" -> Doc.int(part.bytes), "digest" -> Doc.text(part.digest)))
-  def stagedMessageCount(unit: ReadUnit, id: UUID, accepted: Int): Int = Math.toIntExact(messageIds.in(unit).count(
-    ContentRows.between(partKey(id, 0), partKey(id, accepted)), None))
+    "size" -> Doc.int(part.bytes), "digest" -> Doc.text(part.digest), "writer" -> Doc.text(part.writer.toString)))
+  def stagedMessageCount(unit: ReadUnit, id: UUID, accepted: Int): Int = {
+    val filter = ContentRows.between(partKey(id, 0), partKey(id, accepted))
+    messageIds.in(unit).aggregate(acceptedMessages(filter) :+ Aggregates.count("count"), None).headOption.fold(0)(_.getInt32("count").getValue)
+  }
   def staged(id: UUID): Vector[(Collection, Bson)] = Vector(parts, bytes.collection, messageIds).map(_ -> Keys.under(Keys.id(id)))
 }

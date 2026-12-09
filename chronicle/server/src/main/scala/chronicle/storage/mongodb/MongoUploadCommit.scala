@@ -48,12 +48,24 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, placement: File
       part.messages.foreach(message => waiting.remove(Uploads.key(message.id)))
       if (waiting.nonEmpty) UploadValidation.records(part.raw)(ids => UploadValidation.parentKeys(ids).foreach(id => waiting.remove(Uploads.key(id))))
     }
-    if (waiting.nonEmpty && start.declaration.base.nonEmpty) storage.reading { unit =>
-      if (check(unit).isLeft) throw Ingest.overtaken
-      val base = head(unit, start).getOrElse(Reads.noView)
-      waiting.filterInPlace { (_, id) => Content.locate(unit, base.extent, id, None).isEmpty }
-      if (waiting.nonEmpty) MongoUploads.rawRecords(unit, base, base.files.head.bytes, placement, None) { ids =>
-        UploadValidation.parentKeys(ids).foreach(id => waiting.remove(Uploads.key(id)))
+    if (waiting.nonEmpty && start.declaration.base.nonEmpty) {
+      val base = storage.reading { unit =>
+        if (check(unit).isLeft) throw Ingest.overtaken
+        head(unit, start).getOrElse(Reads.noView)
+      }
+      val messageIds = waiting.valuesIterator.filter(_.length <= MessageIdChars).toVector
+      messageIds.grouped(LookupIds).foreach { batch =>
+        val found = storage.reading { unit =>
+          if (check(unit).isLeft) throw Ingest.overtaken
+          baseMessages(unit, base.extent, batch.toList)
+        }
+        found.foreach(id => waiting.remove(Uploads.key(id)))
+      }
+      if (waiting.nonEmpty) storage.reading { unit =>
+        if (check(unit).isLeft) throw Ingest.overtaken
+        MongoUploads.rawRecords(unit, base, base.files.head.bytes, placement, None) { ids =>
+          UploadValidation.parentKeys(ids).foreach(id => waiting.remove(Uploads.key(id)))
+        }
       }
     }
     Uploads.failing(start, waiting.size.toLong)
@@ -102,9 +114,10 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, placement: File
             val selected = cut(previous.filter(_ => a.declaration.base.nonEmpty))
             val naming = plan(unit, selected, found)
             bounds.admit(naming.documents + 2L, naming.indexEntries + attempts.entries + Ingests.collection.entries)
-            val earlier = Ingests.get(unit, owner, key)
-            if (found.isEmpty && earlier.exists(_.source != a.source)) throw Ingest.overtaken
-            Ingests.put(unit, owner, key, owned)
+            val earlier = Ingests.lease(unit, owner, key)
+            if (found.isEmpty && earlier.exists(_.owner.source != a.source)) throw Ingest.overtaken
+            val tail = earlier.fold(Some(id): Option[UUID])(_.uploadTail)
+            Ingests.put(unit, owner, key, IngestLease(owned, tail))
             put(unit, a.copy(writer = Some(writer)))
             Right(Right((selected, earlier.fold(Vector.empty)(_ => Ingest.unnamed(a.source, previous)))))
         }
@@ -123,7 +136,9 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, placement: File
     var replay = Option.empty[IngestReceipt]
     var left = clearing
     while (left.nonEmpty && replay.isEmpty) writing(Ingest.ClearingUnit) { (unit, _, _) =>
-      Ingest.clear(unit, left, math.min(bounds.documents.toLong, UploadSweep.MaxDeletes), bounds.indexEntries.toLong)
+      val remaining = Ingest.clear(unit, left, bounds.documents.toLong - 1, bounds.indexEntries.toLong - Ingests.collection.entries, limits.unitBytes)
+      if (remaining.isEmpty) Ingests.put(unit, owner, key, IngestLease(owned, Some(id)))
+      remaining
     }.fold(receipt => replay = Some(receipt), ranges => left = ranges)
     val content = selected.content().buffered
     while (replay.isEmpty && content.hasNext) {
@@ -137,7 +152,7 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, placement: File
       val requiredDocs = named.documents + 2L
       val requiredEntries = named.indexEntries + attempts.entries + Ingests.collection.entries
       bounds.admit(requiredDocs, requiredEntries)
-      val cleaned = UploadSweep.cleanParts(unit, id, bounds.documents - requiredDocs, bounds.indexEntries - requiredEntries).isEmpty
+      val cleaned = UploadSweep.cleanParts(unit, id, bounds.documents - requiredDocs, bounds.indexEntries - requiredEntries, limits.unitBytes).isEmpty
       named.write(unit)
       Ingests.delete(unit, owner, key)
       put(unit, a.end(unit.now, UploadPhase.Committed, None).copy(receipt = Some(named.receipt), cleaned = cleaned, writer = None, partWriter = None))
