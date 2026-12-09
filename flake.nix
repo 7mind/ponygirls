@@ -994,7 +994,7 @@
           chronicle-protocol = self.packages.${system}.chronicle.protocolValidation;
           inherit (import ./nix/tests/jvm-suites.nix { inherit pkgs; squishLib = inputs.squish.lib; })
             chronicle-backend-full chronicle-clickhouse-jvm chronicle-mongodb-jvm haystack-jvm haystack-clickhouse-jvm haystack-clickhouse-provisioned-jvm haystack-both-stores-jvm blabber-jvm
-            blabber-clickhouse-jvm manure-clickhouse-jvm manure-mongodb-jvm shared-jvm
+            blabber-clickhouse-jvm blabber-mongodb-jvm manure-clickhouse-jvm manure-mongodb-jvm shared-jvm
             clickhouse-runtime-jvm mongodb-runtime-jvm
             service-auth-clickhouse-jvm service-auth-mongodb-jvm retrieval-clickhouse-jvm retrieval-mongodb-jvm;
           chronicle-browser = pkgs.callPackage ./nix/tests/chronicle-browser.nix { };
@@ -1176,7 +1176,8 @@
                 ponygirls-blabber shared-jvm account-web-browser models-web-browser
                 # Blabber's ClickHouse storage, which no configuration selects yet, and the engine and the two shared
                 # adapters it is built on (shared/clickhouse-runtime, shared/service-auth-clickhouse, shared/retrieval-clickhouse).
-                blabber-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm;
+                blabber-clickhouse-jvm clickhouse-runtime-jvm service-auth-clickhouse-jvm retrieval-clickhouse-jvm
+                blabber-mongodb-jvm mongodb-runtime-jvm service-auth-mongodb-jvm retrieval-mongodb-jvm;
             };
             crossService = {
               inherit (checks) shared-services-modules service-accounts service-cli-hm shared-postgres shared-postgres-modules

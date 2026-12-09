@@ -931,6 +931,41 @@ replica), like the pull signals.
 - **The request log**: one JSON line per request (route, status, duration, and the account id and credential id of a
   request that succeeded); never a credential, a message body or exception text.
 
+## The storage on MongoDB
+
+Set `storage` and add a `mongodb` section alongside the other configuration keys; the PostgreSQL `database`
+section is not required. For example:
+
+```json
+"storage": "mongodb",
+"mongodb": {
+  "uri": "mongodb://mongo.example:27017/?replicaSet=blabber",
+  "database": "blabber",
+  "login": {"user": "blabber", "source": "admin", "passwordFile": "/var/lib/blabber/credentials/mongo-password"},
+  "startWaitMs": 120000
+}
+```
+
+Use a replica set (one member is enough) and a database dedicated to Blabber. The URI names neither credentials nor
+a database. `login` is optional for deployments without access control; its password file path must be absolute.
+`startWaitMs` is optional (1 000–3 600 000, default 120 000). `check-config` checks the same configuration as `serve`
+without connecting. `migrate` and `serve` lay out the selected database and refuse an unknown layout.
+
+The chat data, account standing, declared-id records and the search index share one transaction whenever an
+operation uses them together. A pull reads its window and records its acknowledgement atomically. Messages retain
+the sender and recipients as posted; retention removes each expired message together with its index source and
+releases names no remaining chat or account data retains. An embedding profile enables the shared MongoDB retrieval
+adapter's semantic and hybrid search; there is no Models view on this store.
+
+The runtime queues writers per process and fences commits across processes. Only one serving process should use a
+database. Requests, retention and indexing share admissions; retention purges at most one message and its source
+per transaction to bound its work. Transactions can be refused for conflicts, size or time limits, and a lost commit
+answer can leave the outcome unknown. See [MongoDB runtime](../shared/mongodb-runtime/README.md) for the bounds and
+guarantees. Selection does not transfer an existing PostgreSQL database.
+
+Run the MongoDB JVM lane on an owned replica set with `nix develop .#chronicle --command bash blabber/scripts/test-mongodb.sh`,
+or `nix build .#checks.x86_64-linux.blabber-mongodb-jvm`. `blabber/scripts/test.sh` runs the three JVM lanes in sequence.
+
 ## The storage on ClickHouse
 
 `blabber.storage.clickhouse` is Blabber's storage on the ClickHouse storage engine (`shared/clickhouse-runtime`), behind
