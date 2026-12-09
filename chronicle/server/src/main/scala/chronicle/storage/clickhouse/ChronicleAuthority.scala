@@ -25,7 +25,7 @@ private[clickhouse] final case class Standing(claim: Claim, job: Option[StoredJo
   def head: Option[Int] = source.filter(stored => stored.owner == claim.owner && stored.head >= claim.revision && !stored.tombstone).map(_.head)
   /** The claim's job as it stands under the claim's fence and run, whatever its state: where a record of the claim's
     * attempt left it. */
-  def standing: Option[StoredJob] = job.filter(stored => stored.id == claim.jobId && stored.source == claim.sessionId && stored.revision == claim.revision &&
+  def standing: Option[StoredJob] = job.filter(stored => head.nonEmpty && stored.id == claim.jobId && stored.source == claim.sessionId && stored.revision == claim.revision &&
     stored.profile == claim.profile && stored.fence == claim.fence && stored.run == claim.runId && stored.indexingEpoch == claim.indexingEpoch)
   /** The job while it is Running under the claim's fence and run, whatever its lease. */
   def held: Option[StoredJob] = standing.filter(_.state == JobState.Running)

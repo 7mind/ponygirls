@@ -1,0 +1,316 @@
+package chronicle.storage.clickhouse
+
+import cats.effect.unsafe.implicits.global
+import chronicle.*
+import chronicle.api.*
+import io.circe.Json
+import java.lang.reflect.Modifier
+import java.time.Clock
+import java.util.UUID
+import scala.concurrent.duration.*
+
+final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures with ClickHouseContentFixtures {
+  protected def adapter: StoreAdapter = ClickHouseAdapter
+  override val munitTimeout: Duration = ClickHouseAdapter.LegBound
+  private val owner = "a"
+  private val reader = "b"
+  private val budget = ReadBudget.unrestricted
+  private val noFilter = SearchFilter(None, None, None, None, Nil)
+  private val vector = List(1.0, 0.0, 0.0)
+  private val annotation = IndexingStage.Annotation
+  private val provider = ProviderFailure("model-timeout", IndexingStage.Embedding, ProviderFailureClass.Charged, None)
+  private val jobList = ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 10)
+  private val collectorList = ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 10)
+  private def user(id: String): UserInfo = UserInfo(id, id, List(Scope.Read))
+  private def purge(storage: ClickHouseStorage, id: UUID): Boolean = storage.mutations.mutate(owner)(_.purge(id))
+  private def fails(code: String)(work: => Any): Unit = assertEquals(refused(work)._1, code)
+  private def take(storage: ClickHouseStorage): Option[Claim] = storage.claim(storage.knownProfiles, ClaimScope.Owner(owner), 300)
+  private def work(claim: Claim): CheckpointKey = IndexCheckpoints.key(claim, annotation, 0, 0, "purge-case", Json.obj())
+  private def share(storage: ClickHouseStorage): Unit = {
+    val (group, invitation) = (UUID.randomUUID(), UUID.randomUUID())
+    storage.mutations.mutate(owner) { unit => unit.created(group, "purge case"); unit.invited(invitation, group, reader) }
+    storage.mutations.mutate(reader)(_.accepted(invitation, group))
+  }
+
+  test("purge removes the owner's session and job at its commit and keeps the ingest receipt") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val request = Fixtures.snapshot()
+    val receipt = storage.ingest(owner, request)
+    val security = storage.security()
+    val indexing = storage.indexing()
+    def sourceState = state(fixture).filterNot(_._1._1 == ChronicleKinds.AccountFence.name)
+    val before = sourceState
+    assert(!storage.mutations.mutate(reader)(_.purge(receipt.sessionId)))
+    assert(!purge(storage, UUID.randomUUID()))
+    assertEquals(sourceState, before)
+    val stopped = new IllegalStateException("owner unit rolled back")
+    assertEquals(intercept[IllegalStateException](storage.mutations.mutate(owner) { unit =>
+      assert(unit.purge(receipt.sessionId)); throw stopped
+    }), stopped)
+    assertEquals(sourceState, before)
+    val requestId = UUID.randomUUID()
+    val result = Result.Mutation(MutationReceipt(requestId, "Purge", Some(receipt.sessionId)))
+    storage.mutations.mutate(owner) { unit =>
+      unit.receipted(requestId, "purge-case", None) { assert(unit.purge(receipt.sessionId)); result }
+    }
+    assertEquals(storage.mutations.receipt(owner, requestId), result)
+    assertEquals(storage.security(), security + 1)
+    assertEquals(storage.indexing(), indexing)
+    assert(purge(storage, receipt.sessionId))
+    fails("not-found")(storage.session(owner, receipt.sessionId))
+    assertEquals(storage.statuses(owner, 0, 10, budget), StatusResult(Nil, 0))
+    def replays(): Unit = {
+      assertEquals(storage.ingest(owner, request), receipt)
+      fails("conflict")(storage.ingest(owner, request.copy(redacted = !request.redacted)))
+      fails("gone")(storage.ingest(owner, again(request, 1)))
+    }
+    replays()
+    storage.maintenance.deletePurged.unsafeRunSync()
+    replays()
+    assertEquals(storage.security(), security + 1)
+  }}
+
+  test("source-bearing port inventory: a published source and a running claim are gone to all paths before erasure") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    share(storage)
+    val request = revision(Fixtures.snapshot().source, 0, List("m0" -> "copper bridge", "m1" -> "copper elsewhere"))
+    val receipt = storage.ingest(owner, request)
+    val current = take(storage).get
+    val published = publish(store(storage), current)
+    val nextRequest = revision(request.source, 1, List("m0" -> "copper bridge", "m1" -> "copper elsewhere", "m2" -> "third message"))
+    storage.ingest(owner, nextRequest)
+    val running = take(storage).get
+    val (id, key) = (receipt.sessionId, work(running))
+    val stage = Json.fromString("accepted")
+    storage.checkpoint(running, key, stage)
+    val rows = ProblemsPublication.rows(TestPublications.from(running, Nil))
+    val partial = AnnotationPartial(ProblemPassages.Decision(Vector.empty), 2, 1, 1, Vector(1), UUID.randomUUID())
+    val clock = Clock.systemUTC()
+    val activity = new ClickHouseActivity(storage, IndexProfileCatalog.current(config), ActivityClaimOrderView.of(config), clock)
+    val hints = new ClickHouseExpressionHints(storage, activity, clock)
+    val tagQuery = TagSearchQuery("", noFilter, None, 10, SessionScope.none)
+    val anchor = Span("m0", 0, 4)
+    val passage = storage.passages(reader, id, 0, 10, Some(published)).passages.head.id
+    val fresh = SearchQuery("copper", SearchMode.Lexical, noFilter, 10, 0)
+    assertEquals(storage.search(reader, fresh, SessionScope.none, None, budget).total, 1)
+    assertEquals(storage.statuses(reader, 0, 10, budget).total, 2)
+    assertEquals(storage.checkpoint(running, key), Some(stage))
+    assert(hints.read(reader, ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 10).values.nonEmpty)
+    val cursor = storage.searchSessionMessages(reader, id, published, "copper", None, 1, budget).nextCursor
+    assert(cursor.nonEmpty)
+    val security = storage.security()
+    assert(purge(storage, id))
+    assertEquals(storage.security(), security + 1)
+    val purged = state(fixture)
+    assert(purged.contains(ChronicleKinds.Job.name -> ChronicleKinds.Job.key(running.jobId)), "no erasure has run")
+    val inventory: List[(Class[?], List[(String, () => Any)])] = List(
+      classOf[SessionReads] -> List(
+        "session" -> (() => fails("not-found")(storage.session(reader, id))),
+        "readSession" -> (() => fails("not-found")(storage.readSession(reader, id, Some(published), budget))),
+        "messages" -> (() => fails("not-found")(storage.messages(reader, id, 0, 10, None, budget))),
+        "pageChunks" -> (() => fails("not-found")(storage.pageChunks(reader, id, 0, 10, Some(published), budget))),
+        "locateMessage" -> (() => fails("not-found")(storage.locateMessage(reader, id, published, "m0"))),
+        "statuses" -> (() => List(owner, reader).foreach(who => assertEquals(storage.statuses(who, 0, 1, budget), StatusResult(Nil, 0))))),
+      classOf[PassageReader] -> List(
+        "passages" -> (() => fails("not-found")(storage.passages(reader, id, 0, 10, Some(published)))),
+        "passageSpans" -> (() => fails("not-found")(storage.passageSpans(reader, id, passage, 0, 10, Some(published))))),
+      classOf[MessageSearchReader] -> List("searchSessionMessages" -> (() => fails("not-found")(storage.searchSessionMessages(reader, id, published, "copper", cursor, 10, budget)))),
+      classOf[ContextReader] -> List("readMessageContext" -> (() => fails("not-found")(storage.readMessageContext(reader, id, published, anchor, 0, 0, budget)))),
+      classOf[SearchIndex] -> List(
+        "search" -> (() => for {
+          who <- List(owner, reader)
+          mode <- List(SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid)
+          scope <- List(SessionScope.none, SessionScope(List(id), Nil), SessionScope(Nil, List(request.source.producerSessionId)))
+        } {
+          val result = storage.search(who, fresh.copy(mode = mode), scope, Option.when(mode != SearchMode.Lexical)(vector), budget)
+          assertEquals((result.hits, result.total), (Nil, 0))
+        }),
+        "facets" -> (() => assertEquals(storage.facets(reader, noFilter).projects, Nil)),
+        "tags" -> (() => assertEquals(storage.tags(reader, tagQuery, budget), Nil))),
+      classOf[ExpressionHintStore] -> List("read" -> (() => {
+        List(owner, reader).foreach(who => assertEquals(hints.read(who, ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 10).values, Nil))
+        assertEquals(hints.read(owner, ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), Some(HintField.Project), "", 10).values, Nil)
+      })),
+      classOf[ActivityIndex] -> List(
+        "summary" -> (() => assertEquals(activity.summary(user(owner), collectorList).collectors, Nil)),
+        "jobs" -> (() => assertEquals(activity.jobs(owner, jobList).total, 0L)),
+        "claimOrderSummary" -> (() => assertEquals(activity.claimOrderSummary(user(owner)).queue.fresh.claimable, 0L)),
+        "claimOrderJobs" -> (() => assertEquals(activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(jobList, None)).jobs, Nil))),
+      classOf[JobClaims] -> List(
+        "claim" -> (() => assertEquals(take(storage), None)),
+        "claimInLane" -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1)), ClaimOutcome.Idle))),
+      classOf[ArchiveLifecycle] -> List(
+        "start" -> (() => storage.start(declared(), _ => ())),
+        "reseedClaimOrder" -> (() => assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0)))),
+      classOf[ClaimedMessages] -> List("reader" -> (() => fails("stale-claim")(running.messages.decoded))),
+      classOf[OwnerUnit] -> List(
+        "retryJob" -> (() => fails("not-found")(storage.mutations.mutate(owner)(_.retryJob(running.jobId)))),
+        "purge" -> (() => assert(purge(storage, id)))),
+      classOf[SessionArchive] -> List(
+        "ingest" -> (() => fails("gone")(storage.ingest(owner, again(request, 2)))),
+        "session" -> (() => fails("not-found")(storage.session(owner, id))),
+        "defer" -> (() => assert(!storage.defer(running, 1))),
+        "renew" -> (() => assert(!storage.renew(running, 300))),
+        "authorizeModelDispatch" -> (() => fails("stale-claim")(storage.authorizeModelDispatch(running))),
+        "progress" -> (() => assert(!storage.progress(running, 0, 1))),
+        "publishProblems" -> (() => assert(!storage.publishProblems(running, rows))),
+        "publicationParent" -> (() => assertEquals(storage.publicationParent(running), None)),
+        "retire" -> (() => storage.retire(running)),
+        "fail" -> (() => { storage.fail(running, "model-timeout"); storage.fail(running, "model-timeout", annotation) }),
+        "holdTransient" -> (() => assertEquals(storage.holdTransient(running, None, 10.seconds.fromNow), TransientOutcome.Ended)),
+        "holdProvider" -> (() => assertEquals(storage.holdProvider(running, provider, 10.seconds.fromNow), ProviderOutcome.Ended))),
+      classOf[IndexCheckpoints] -> List(
+        "reserveAnnotation" -> (() => { fails("stale-claim")(storage.reserveAnnotation(running, key)); fails("stale-claim")(storage.reserveAnnotation(running, key, true)) }),
+        "rejectAnnotation" -> (() => { fails("stale-claim")(storage.rejectAnnotation(running, key, 1, "shape")); fails("stale-claim")(storage.rejectAnnotation(running, key, 1, "shape", true)) }),
+        "loadPartial" -> (() => fails("stale-claim")(storage.loadPartial(running, key))),
+        "discardPartial" -> (() => fails("stale-claim")(storage.discardPartial(running, key))),
+        "continueAnnotation" -> (() => fails("stale-claim")(storage.continueAnnotation(running, key, 1, partial))),
+        "acceptAnnotation" -> (() => fails("stale-claim")(storage.acceptAnnotation(running, key, 1, 0, stage))),
+        "checkpoint" -> (() => { fails("stale-claim")(storage.checkpoint(running, key)); fails("stale-claim")(storage.checkpoint(running, key, stage)) }),
+        "windowWork" -> (() => fails("stale-claim")(storage.windowWork(running, key))),
+        "windowDecision" -> (() => fails("stale-claim")(storage.windowDecision(running, key, published = true))),
+        "publishedContent" -> (() => fails("stale-claim")(storage.publishedContent(running))),
+        "discardCheckpoints" -> (() => fails("stale-claim")(storage.discardCheckpoints(running, annotation, 0)))))
+    val nonSourceOrDeferred = Map[Class[?], Set[String]](
+      classOf[SessionArchive] -> Set("knownProfiles"), classOf[SearchIndex] -> Set("embeddingProgress"),
+      classOf[ClaimedMessages] -> Set("count"), // A count on a previously obtained handle, not a store read.
+      classOf[ArchiveLifecycle] -> Set("activeImperativeAccounts", "imperativeAccountsSealedByAnotherKey"),
+      classOf[OwnerUnit] -> Set("receipted", "attempt", "memberships", "created", "held", "owns", "members", "invitations", "invited", "invitation",
+        "accepted", "removed", "deleted", "retryFailed", "reindex", "profileSwitch"))
+    inventory.foreach { (port, members) =>
+      val sourceMembers = port.getDeclaredMethods.iterator.filter(method => Modifier.isAbstract(method.getModifiers)).map(_.getName).toSet -- nonSourceOrDeferred.getOrElse(port, Set.empty)
+      assertEquals(members.map(_._1).toSet, sourceMembers, port.getSimpleName)
+      members.foreach { (member, read) =>
+        try { read(); () } catch { case error: Throwable => throw new AssertionError(s"${port.getSimpleName}.$member", error) }
+      }
+    }
+    def sourceRows(rows: Map[(String, String), (String, Long)]) = rows.filterNot(_._1._1 == ChronicleKinds.AccountFence.name)
+    assertEquals(sourceRows(state(fixture)), sourceRows(purged), "none of the stale writers committed a change")
+  }}
+
+  test("reseed and status use the live relation with identical SQL and round trips while purges await erasure") { ClickHouseFixture { fixture =>
+    val (engine, wire) = fixture.recorded()
+    val storage = started(fixture, engine)
+    val live = storage.ingest(owner, Fixtures.snapshot())
+    def measured(work: => Unit): List[String] = {
+      val before = wire.requests.size
+      work
+      wire.requests.drop(before).map(ClickHouseFixture.text)
+    }
+    def listing(): List[String] = measured {
+      val result = storage.statuses(owner, 0, 1, budget)
+      assertEquals((result.total, result.jobs.map(_.id)), (1, List(live.jobId)))
+    }
+    def reseed(): List[String] = measured { assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)) }
+    val (beforePage, beforeSeed) = (listing(), reseed())
+    val pending = Vector.fill(24)(storage.ingest(owner, Fixtures.snapshot()))
+    pending.foreach(done => assert(purge(storage, done.sessionId)))
+    assertEquals(listing(), beforePage)
+    assertEquals(reseed(), beforeSeed)
+    assertEquals(take(storage).map(_.jobId), Some(live.jobId))
+  }}
+
+  test("the purge winning before ingest's record leaves the staged revision unnamed") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val request = Fixtures.snapshot()
+    val receipt = storage.ingest(owner, request)
+    val next = again(request, 1)
+    var after = Option.empty[Map[(String, String), (String, Long)]]
+    fails("gone")(storage.ingest(owner, next, next, _ => {
+      assert(purge(storage, receipt.sessionId))
+      after = Some(state(fixture))
+    }))
+    assertEquals(Some(state(fixture)), after)
+    fails("gone")(storage.ingest(owner, next))
+  }}
+
+  test("a purge commits after a competing claim, renewal, checkpoint or publication has opened its write snapshot") { ClickHouseFixture { fixture =>
+    val winner = started(fixture)
+    val gate = new UnitGate
+    val worker = fixture.storage(fixture.engine(), config, fixture.limits, gate)
+    List(Units.Claim, Units.Renew, Units.Checkpoint, Units.PublishPassages, Units.PublishSwitch).foreach { op =>
+      val receipt = winner.ingest(owner, Fixtures.snapshot())
+      val claim = if (op == Units.Claim) None else take(worker)
+      var cut = false
+      var after = Option.empty[Map[(String, String), (String, Long)]]
+      gate.inside = name => if (name == op) {
+        assert(!cut, s"$op entered twice")
+        cut = true
+        assert(purge(winner, receipt.sessionId))
+        after = Some(state(fixture))
+      }
+      def action(): Any = op match {
+        case Units.Claim => take(worker)
+        case Units.Renew => worker.renew(claim.get, 300)
+        case Units.Checkpoint => worker.checkpoint(claim.get, work(claim.get), Json.obj())
+        case Units.PublishPassages | Units.PublishSwitch => worker.publishProblems(claim.get, ProblemsPublication.rows(TestPublications.from(claim.get, Nil)))
+      }
+      assertEquals(failure(action())._1, Some(StorageFailureClass.ConflictWithWriter), op)
+      assert(cut, op)
+      assertEquals(Some(state(fixture)), after, op)
+      gate.inside = _ => ()
+      assertEquals(take(worker), None)
+      claim.foreach(taken => assert(!worker.renew(taken, 300)))
+    }
+  }}
+
+  test("a purge also hides the stored answer to an already-recorded hold") { ClickHouseFixture { fixture =>
+    val storage = started(fixture)
+    val transient = storage.ingest(owner, Fixtures.snapshot())
+    val t = take(storage).get
+    assert(storage.holdTransient(t, None, 10.seconds.fromNow).isInstanceOf[TransientOutcome.Held])
+    assert(purge(storage, transient.sessionId))
+    assertEquals(storage.holdTransient(t, None, 10.seconds.fromNow), TransientOutcome.Ended)
+    val backedOff = storage.ingest(owner, Fixtures.snapshot())
+    val p = take(storage).get
+    assert(storage.holdProvider(p, provider, 10.seconds.fromNow).isInstanceOf[ProviderOutcome.Held])
+    assert(purge(storage, backedOff.sessionId))
+    assertEquals(storage.holdProvider(p, provider, 10.seconds.fromNow), ProviderOutcome.Ended)
+  }}
+
+  test("a bounded erasure interrupted between units resumes without the caller's state") { ClickHouseFixture { fixture =>
+    val steady = started(fixture)
+    val gate = new UnitGate
+    val interrupted = fixture.storage(fixture.engine(), config, fixture.limits.copy(maintenanceRows = 1), gate)
+    val request = revision(Fixtures.snapshot().source, 0, List("m0" -> "copper bridge"))
+    val first = steady.ingest(owner, request)
+    val claim = take(steady).get
+    steady.checkpoint(claim, work(claim), Json.obj())
+    val published = publish(store(steady), claim).generationId.get
+    val next = steady.ingest(owner, again(request, 1))
+    val staged = take(interrupted).get
+    val stoppedPublication = new IllegalStateException("stop before the staged generation switches")
+    gate.inside = name => if (name == Units.PublishSwitch) throw stoppedPublication
+    assertEquals(intercept[IllegalStateException](interrupted.publishProblems(staged, ProblemsPublication.rows(TestPublications.from(staged, Nil)))), stoppedPublication)
+    val stagedId = steady.reading(view => SGenRow.value(view.get(ChronicleKinds.SGen.name, SGenRow.key(staged.jobId, staged.runId)).get).generation)
+    val live = steady.ingest(owner, Fixtures.snapshot())
+    val stagedPieces = count(fixture, ChronicleTables.Pieces.name)
+    assert(purge(steady, first.sessionId))
+    val mark = slots(fixture)
+    assertEquals(block(fixture, mark).keySet, Set(ChronicleKinds.Src, ChronicleKinds.SrcBy, ChronicleKinds.Tombstone,
+      ChronicleKinds.PurgeQ, ChronicleKinds.Epoch, ChronicleKinds.AccountFence).map(_.name))
+    val epochs = (steady.security(), steady.indexing())
+    steady.maintenance.sweepStaged.unsafeRunSync()
+    steady.maintenance.retire.unsafeRunSync()
+    assertEquals(slots(fixture), mark, "the other maintenance steps leave purged rows to deletePurged")
+    val stopped = new IllegalStateException("stop after one erasure unit")
+    gate.inside = name => if (name == Units.DeletePurged && slots(fixture) > mark) throw stopped
+    assertEquals(intercept[IllegalStateException](interrupted.maintenance.deletePurged.unsafeRunSync()), stopped)
+    assertEquals(slots(fixture), mark + 1)
+    assertEquals(steady.statuses(owner, 0, 10, budget).jobs.map(_.id), List(live.jobId))
+    val resume = fixture.storage(fixture.engine(), config, fixture.limits.copy(maintenanceRows = 1))
+    resume.maintenance.deletePurged.unsafeRunSync()
+    val left = state(fixture)
+    val ids = List(first.sessionId, first.jobId, next.jobId, published, stagedId).map(_.toString)
+    val durable = Set(ChronicleKinds.Receipt.name, ChronicleKinds.Source.name, ChronicleKinds.Tombstone.name)
+    val unerased = left.collect { case ((kind, key), (body, _)) if !durable(kind) && ids.exists(id => key.contains(id) || body.contains(id)) => kind -> key }
+    assertEquals(unerased.toList, Nil)
+    assertEquals(count(fixture, ChronicleTables.Pieces.name), stagedPieces, "no physical collection pass has run")
+    assertEquals((resume.security(), resume.indexing()), epochs)
+    val done = slots(fixture)
+    resume.maintenance.deletePurged.unsafeRunSync()
+    assertEquals(slots(fixture), done)
+    assertEquals(resume.ingest(owner, request), first)
+    assertEquals(take(resume).map(_.jobId), Some(live.jobId))
+  }}
+}

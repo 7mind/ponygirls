@@ -108,7 +108,7 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
     val bytes = storage.limits.rowBytes
     val reports = Collectors.of(view, owner).map(kept => kept.report -> kept.received)
     val heads = Paged.all(view, SnapshotTable("heads", SrcBy.name, SrcBy.prefix(owner)), "n1", bytes, within)(record => Stored.id(SrcBy, Stored.parts(SrcBy, record.text("key"))(1)) -> record.whole("n1").toInt).toMap
-    val jobs = Paged.all(view, SnapshotTable("jobs", JobBy.name, JobBy.prefix(owner)), "body", bytes, within)(record => JobRows.value(JobBy, record.text("body"))).filter(job => heads.contains(job.source))
+    val jobs = Paged.all(view, SnapshotTable("jobs", JobBy.name, JobBy.prefix(owner)), "body", bytes, within)(record => JobRows.value(JobBy, record.text("body")))
     val wanted = (jobs.map(job => job.source -> job.revision) ++ heads.toVector).distinct
     val keys = wanted.map((source, revision) => Rev.name -> RevRow.key(source, revision)) ++
       (if (of.allowed) heads.keysIterator.map(source => Src.name -> Src.key(source)).toVector else Vector.empty)

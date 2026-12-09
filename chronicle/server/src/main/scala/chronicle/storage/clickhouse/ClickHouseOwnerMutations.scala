@@ -60,7 +60,7 @@ private[clickhouse] final class ClickHouseOwnerMutations(storage: ClickHouseStor
       throw new NotBuilt("OwnerUnit.retryFailed", "A5")
     def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = throw new NotBuilt("OwnerUnit.reindex", "A5")
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = throw new NotBuilt("OwnerUnit.profileSwitch", "A5")
-    def purge(source: UUID): Boolean = throw new NotBuilt("OwnerUnit.purge", "A5")
+    def purge(source: UUID): Boolean = PurgedSources.mark(view, owner, source)
   }
 }
 

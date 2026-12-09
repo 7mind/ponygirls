@@ -210,6 +210,7 @@ private[clickhouse] object Units {
   /** A unit of a retirement, and of the sweep of the staged generations. */
   val Retire = "retire"
   val SweepStaged = "sweepStaged"
+  val DeletePurged = "deletePurged"
 }
 /** A case's place around the units of a claimed job's operations (tests; production's changes nothing). `unit` is
   * given the work of the unit that an operation is about to make, under the operation's name ([[Units]]), and
@@ -314,18 +315,19 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   with PublicationPorts with SearchPorts {
   private def run[A](unit: IO[A]): A = try unit.unsafeRunSync()(using runtime) catch { case scala.util.control.NonFatal(error) => throw Failures.ofStore(error) }
   /** A unit of this storage that only reads. */
-  private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(work))
+  private[clickhouse] def reading[A](work: ReadView => A): A = run(engine.read(view => work(LiveSources.reading(view))))
   /** A unit of this storage that may write. */
-  private[clickhouse] def writing[A](work: WriteView => A): A = run(engine.write(work))
+  private[clickhouse] def writing[A](work: WriteView => A): A = run(engine.write(view => work(LiveSources.writing(view))))
   private[clickhouse] def unit[A](name: String)(work: WriteView => A): A = {
-    val answer = run(engine.write(seam.unit(name, work)))
+    val answer = writing(seam.unit(name, work))
     seam.left(name)
     answer
   }
   private[clickhouse] def within[A](deadline: Deadline, name: String)(work: WriteView => A): A = {
     def cut(failureClass: StorageFailureClass, text: String): StorageFailure = StorageFailure(failureClass, Some("deadline"), new java.util.concurrent.TimeoutException(text))
     if (deadline.isOverdue()) throw cut(StorageFailureClass.Unavailable, "the deadline of a try had passed before the try began")
-    val answer = run(engine.write(seam.unit(name, work)).timeoutTo(deadline.timeLeft, IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline"))))
+    val entered = seam.unit(name, work)
+    val answer = run(engine.write(raw => entered(LiveSources.writing(raw))).timeoutTo(deadline.timeLeft, IO.raiseError(cut(StorageFailureClass.OutcomeUnknown, "a try was cut at its deadline"))))
     seam.left(name)
     answer
   }
@@ -334,9 +336,14 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   protected def executable: IndexProfileCatalog = catalog
   protected def storageLimits: StorageLimits = limits
   private[clickhouse] def refusing(part: StagedPart): Unit = seam.part(part)
-  private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows)
-  /** The store's upkeep of what publications leave ([[ClickHouseMaintenance]]). */
-  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring)
+  private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows, limits.rowBytes)
+  private val purged = new PurgedSources(limits.maintenanceRows, step => {
+    // Erasure is the one consumer of the hidden rows, not a read of the live projection.
+    val more = run(engine.write(seam.unit(Units.DeletePurged, step)))
+    seam.left(Units.DeletePurged)
+    more
+  })
+  val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring, purged)
 
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
@@ -628,7 +635,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     val profiles = catalog.profiles
     val registry = (profiles.map(profile => Space.name -> SpaceRow.kind.key(profile.embedding.id)) ++ profiles.map(profile => Profile.name -> ProfileRow.kind.key(profile.profile))).distinct
     val own = Vector(Layout.name -> LayoutKey, Epoch.name -> SecurityKey, Epoch.name -> IndexingKey)
-    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), JobQ.page()(None, Users.PageRows))
+    val pages = Vector[KeyRange](User.page()(None, Users.PageRows), Login.page()(None, Users.PageRows), Target.page()(None, Users.PageRows), JobQ.page()(None, 1))
     val asked = own ++ registry.take(ReadLimits.MaxKeys - own.size)
     val found = view.getAll(asked, pages)
     val stored = (asked.zip(found.rows) ++ registry.drop(asked.size - own.size).map(key => key -> view.get(key._1, key._2))).collect { case (key, Some(row)) => key -> row }.toMap
@@ -646,7 +653,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
       .getOrElse(if (stored.contains(Layout.name -> LayoutKey)) throw DomainError("security-state", Epochs.SecurityUnavailable) else 0L)
 
     // 2. Jobs: the unfinished ones of older revisions end superseded, and the claim-order values that are missing are filled.
-    val filled = QueueStart.start(view, found.ranges(3))
+    val filled = QueueStart.start(view, found.ranges(3).nonEmpty, limits.rowBytes)
 
     // 3. The registry of profiles.
     profiles.foreach { (profile: IndexProfile) =>
@@ -706,7 +713,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   def reseedClaimOrder(): ClaimOrderReseed = writing { view =>
     if (!view.get(ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey).flatMap(LayoutRow.version).contains(ChronicleKinds.LayoutVersion))
       throw DomainError("migration-required", "this ClickHouse store is not laid out for this release; start this release first")
-    QueueStart.reseed(view)
+    QueueStart.reseed(view, limits.rowBytes)
   }
   def activeImperativeAccounts(): Int = accountUnits.read(_.accounts.activeImperativeUsers())
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = reading(ClickHouseAccountLifecycle.imperativeAccountsSealedByAnotherKey(_, keyId))

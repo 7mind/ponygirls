@@ -105,7 +105,10 @@ private[clickhouse] object Ingest {
             Replayed(receipt)
           case None =>
             val admitted = target
-            val stored = rows(0).map(SrcRow.value).getOrElse(throw DomainError("internal", "the row of a named source is missing"))
+            val stored = rows(0).map(SrcRow.value).getOrElse {
+              Check(view.get(Tombstone.name, Tombstone.key(source)).isEmpty, "gone", "source purged; use a new collector namespace to restore")
+              throw DomainError("internal", "the row of a named source is missing")
+            }
             Check(!stored.tombstone, "gone", "source purged; use a new collector namespace to restore")
             Check(stored.head == request.expectedRevision, "conflict", s"expected revision mismatch; current=${stored.head}")
             Check(stored.head < MaxRevision, "too-large", RevisionLimit)

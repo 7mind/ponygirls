@@ -28,7 +28,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
   private def bytes(one: String, other: String): Int = java.util.Arrays.compareUnsigned(one.getBytes(UTF_8), other.getBytes(UTF_8))
 
   test("every kind of the design is declared once, under a name of its own that begins with ch. and is no kind of the engine, the accounts or the index") {
-    assertEquals(All.size, 54)
+    assertEquals(All.size, 56)
     assertEquals(All.map(_.name).distinct.size, All.size, s"two kinds under one name: ${All.groupBy(_.name).collect { case (name, kinds) if kinds.size > 1 => name }}")
     All.foreach { kind =>
       assert(kind.name.startsWith(Prefix) && kind.name.length > Prefix.length && kind.name != "commit", kind.name)
@@ -174,7 +174,7 @@ final class ClickHouseKindsTest extends munit.FunSuite {
         assertEquals(List(byId, byOwner, bySource).map(_.body).distinct, List(JobRows.body(job)))
         List(Job -> byId, JobBy -> byOwner, JobSrc -> bySource).foreach((kind, row) => assertEquals((row.kind, JobRows.value(kind, row.body)), (kind.name, job)))
         assertEquals((byId.key, byId.columns), (job.id.toString, Columns.empty.copy(s1 = owner, s2 = source.toString, t1 = job.until.fold(0L)(_ * 1000L))))
-        assertEquals((byOwner.key, byOwner.columns), (JobBy.key(owner, job.id), Columns.empty.copy(n1 = JobRows.state(job.state), n2 = JobRows.cost(job),
+        assertEquals((byOwner.key, byOwner.columns), (JobBy.key(owner, job.id), Columns.empty.copy(s2 = source.toString, n1 = JobRows.state(job.state), n2 = JobRows.cost(job),
           a1 = Vector(JobRows.cost(job.parked).toString, "5"))))
         assertEquals((bySource.key, bySource.columns), (JobSrc.key(source, job.id), Columns.empty.copy(n1 = JobRows.state(job.state))))
         val queued = JobRows.queue(job)

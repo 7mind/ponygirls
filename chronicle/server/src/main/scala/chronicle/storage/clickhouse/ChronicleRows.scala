@@ -428,7 +428,7 @@ private[clickhouse] object JobRows {
   def rows(job: StoredJob): List[Row] = {
     val text = body(job)
     List(Row(kind.name, kind.key(job.id), text, Columns.empty.copy(s1 = job.owner, s2 = job.source.toString, t1 = job.until.fold(0L)(_ * micros))),
-      Row(ChronicleKinds.JobBy.name, ChronicleKinds.JobBy.key(job.owner, job.id), text, Columns.empty.copy(n1 = state(job.state), n2 = cost(job),
+      Row(ChronicleKinds.JobBy.name, ChronicleKinds.JobBy.key(job.owner, job.id), text, Columns.empty.copy(s2 = job.source.toString, n1 = state(job.state), n2 = cost(job),
         a1 = Vector(cost(job.parked).toString, job.indexingEpoch.toString))),
       Row(ChronicleKinds.JobSrc.name, ChronicleKinds.JobSrc.key(job.source, job.id), text, Columns.empty.copy(n1 = state(job.state))))
   }
