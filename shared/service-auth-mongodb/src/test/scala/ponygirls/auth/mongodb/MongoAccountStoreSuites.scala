@@ -79,6 +79,18 @@ final class MongoAccountRaceSuite extends ServerSuite {
     first.write(install(_, alice))
     assertEquals(held, Vector("alice" -> true, "bob" -> false))
   }
+
+  database.test("two installations that add the same id cannot both commit from the empty directory") { db =>
+    val first = db.store()
+    val second = db.store()
+    MongoAccounts.initialize(first)
+    val enabled = users.take(1)
+    val disabled = enabled.map(_.copy(enabled = false))
+    val (lost, _) = race(first, second)(install(_, disabled), install(_, enabled))
+    conflict(lost)
+    assertEquals(db.rows(MongoAccounts.Fingerprints).map(row => Stored(MongoAccounts.Fingerprints, row).flag("enabled")), Vector(true))
+  }
+
 }
 
 final class MongoAccountRowsSuite extends ServerSuite {
