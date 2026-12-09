@@ -25,15 +25,17 @@ private[mongodb] final class MongoSearch(store: MongoStore,root: RootLease,units
 
   /** Records the opening in the binding transaction. Publish the local view only after commit. */
   def initialize(view: WriteUnit): () => Unit =
-    val next = told.getAndSet(None)
-    val profile = next.fold(opened.get().flatMap(_.profile))(_.map(_.profile))
-    val index = opened.get() match
-      case Some(current) =>
-        if current.profile.map(_.id) != profile.map(_.id) then throw new IllegalStateException("manure invariant: the search index is opened under a second profile")
-        current
-      case None => new MongoRetrieval(MongoStorage.Namespace,profile,MongoRetrieval.CandidatesPerLeg,Some(preferences),RetrievalLimits.production)
-    next.flatten.foreach(_.record(ledger.on(view)))
-    () => opened.set(Some(index))
+    told.getAndSet(None) match
+      case None => () => ()
+      case Some(next) =>
+        val profile = next.map(_.profile)
+        val index = opened.get() match
+          case Some(current) =>
+            if current.profile.map(_.id) != profile.map(_.id) then throw new IllegalStateException("manure invariant: the search index is opened under a second profile")
+            current
+          case None => new MongoRetrieval(MongoStorage.Namespace,profile,MongoRetrieval.CandidatesPerLeg,Some(preferences),RetrievalLimits.production)
+        next.foreach(_.record(ledger.on(view)))
+        () => opened.set(Some(index))
 
   def on(unit: WritingUnit): SearchTxn = new MongoSearchTxn(unit.view,unit.accounts,engine.on(unit.view))
   def transaction[A](body: SearchTxn => A): IO[A] = units.transaction(unit => body(on(unit)))
