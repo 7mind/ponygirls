@@ -207,7 +207,7 @@ object MongoChatStore {
       putRoom(room.copy(lastSeq = message.seq))
     }
     def indexSource(source: SourceProjection): Unit = retrieval.put(source)
-    def indexSources(sources: Vector[SourceProjection]): Unit = sources.foreach(indexSource)
+    def indexSources(sources: Vector[SourceProjection]): Unit = retrieval.putAll(sources)
     def purgeSource(id: String): Unit = retrieval.purge(id)
     def absent(room: String, seenBefore: Instant, at: Instant): Int = {
       val gone = participants(room).filter(p => p.active && p.activeSince.isBefore(seenBefore) && p.lastSeenAt.forall(_.isBefore(seenBefore)))
