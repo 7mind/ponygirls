@@ -186,7 +186,7 @@ test('reported and verified: the manifest\'s name, the cut width, the prompts as
   assert.deepEqual(described.roles, ['embedding', 'annotation']);
   assert.deepEqual(described.sub, ['The models this service calls, what its index holds of the embedding model and how the calls went.', 'The figures cover the whole service, not only your conversations.']);
   assert.deepEqual(described.index.figures.map(figure => [figure.status, figure.count, figure.text]),
-    [['ok', '5,812,440', ' pieces embedded with this model'], ['idle', '0', ' waiting'], ['neutral', '3', ' found by words only'], ['total', null, 'of 5,812,443 pieces']]);
+    [['ok', '5,812,440', ' pieces embedded with this model'], ['idle', '0', ' waiting'], ['warn', '3', ' found by words only'], ['total', null, 'of 5,812,443 pieces']]);
   assert.equal(described.index.bar.label, '5,812,440 of 5,812,443 pieces embedded, 0 waiting, 3 found by words only');
   assert.equal(barWidth(described.index.bar.share), '1000', 'three of 5.8 million are less than a tenth of a unit of the bar');
   assert.equal(barWidth(0.31), '310');
@@ -284,13 +284,15 @@ const wordsOnlyLine = model => `Found by words only: these conversations' publis
 const WORDS_ONLY_LINE = wordsOnlyLine('this model');
 test('Chronicle\'s third figure is "found by words only": amber above 0 and idle at 0, with one line under the figures that says what it counts, only while it is above 0', () => {
   const steady = describeSummary(CHRONICLE.summary, null, 'chronicle').index;
-  assert.deepEqual([steady.figures[2].status, steady.figures[2].count, steady.figures[2].text], ['neutral', '3', ' found by words only']);
+  assert.deepEqual([steady.figures[2].status, steady.figures[2].count, steady.figures[2].text], ['warn', '3', ' found by words only']);
   assert.equal(steady.bar.label, '5,812,440 of 5,812,443 pieces embedded, 0 waiting, 3 found by words only');
   assert.equal(texts(steady.hint), WORDS_ONLY_LINE);
   assert.deepEqual(steady.hint[0], { t: 'strong', text: 'Found by words only:' }, 'the figure\'s words are set strong');
   // During a change the one bar is the notice's; the figures stand under the notice, and the line under the figures.
   const changing = describeSummary(CHANGE.summary, CHANGE.history['1h'], 'chronicle').index;
-  assert.deepEqual([changing.figures[2].status, changing.figures[2].count, changing.figures[2].text, changing.bar], ['neutral', '3', ' found by words only', null]);
+  assert.deepEqual([changing.figures[2].status, changing.figures[2].count, changing.figures[2].text, changing.bar], ['warn', '3', ' found by words only', null]);
+  // The second figure, which is above 0 during the change, keeps its status: `warn` is the third figure's alone.
+  assert.deepEqual([changing.figures[1].status, changing.figures[1].count, changing.figures[1].text], ['neutral', '4,010,583', ' waiting']);
   assert.equal(texts(changing.hint), WORDS_ONLY_LINE);
   // At 0 the figure is idle under the same words, and nothing stands for the line.
   const none = describeSummary(edited(CHRONICLE.summary, value => { value.index.embedded = value.index.sources; value.index.failed = 0; }), null, 'chronicle').index;

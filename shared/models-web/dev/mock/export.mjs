@@ -113,8 +113,8 @@ const DIFFERENT_ON_PURPOSE = [
       for (const item of items) {
         if (typeof item.kind === 'string' && item.kind.startsWith('count:') && FIGURE.test(item.text)) {
           item.text = item.text.replace(FIGURE, '$1 found by words only'); count++;
-          // A count above 0 has the amber dot of a count that is no failure (the plain status), not the red one.
-          if (item.kind === 'count:status-danger') { item.kind = 'count:plain'; above = true; }
+          // A count above 0 has the amber dot of a count that is no failure (the class `status-warn`), not the red one.
+          if (item.kind === 'count:status-danger') { item.kind = 'count:status-warn'; above = true; }
         } else if (item.kind === 'bar' && BAR.test(item.label)) { item.label = item.label.replace(BAR, ', $1 found by words only'); count++; }
       }
       if (!above) return count;

@@ -269,7 +269,7 @@ try {
     assert.match(await fact(page, 'embedding', 'Identity').textContent(), /another model since \d{4}-\d\d-\d\d \d\d:\d\d UTC$/);
     assert.match(await view(page).locator('.index-figures').textContent(), /embedded with the model the index was built with/);
     // The example counts 12 pieces in the third figure: the line under the figures names the model as the first figure does.
-    assert.deepEqual([(await indexFigures(page))[2], await texts(view(page).locator('.models-index .index-hint'))], [['status', '12 found by words only'], [wordsOnlyLine('the model the index was built with')]]);
+    assert.deepEqual([(await indexFigures(page))[2], await texts(view(page).locator('.models-index .index-hint'))], [['status status-warn', '12 found by words only'], [wordsOnlyLine('the model the index was built with')]]);
   });
   await run('a model change being worked off: the notice in "Index" with its one bar; the hour\'s history is asked for the rate while another range is shown', async ({ page, open }) => {
     await open('state-rebuilding', AS_DRAWN);
@@ -282,14 +282,14 @@ try {
     assert.match(await status.textContent(), /A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected\. A piece counted as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again\.$/);
     // Under the notice the figures, and under them the line of the third figure, which is above 0 in the example.
     assert.deepEqual(await indexBlocks(page), ['notice', 'index-figures', 'index-hint']);
-    assert.deepEqual([(await indexFigures(page))[2], await texts(view(page).locator('.models-index .index-hint'))], [['status', '3 found by words only'], [WORDS_ONLY_LINE]]);
+    assert.deepEqual([(await indexFigures(page))[2], await texts(view(page).locator('.models-index .index-hint'))], [['status status-warn', '3 found by words only'], [WORDS_ONLY_LINE]]);
     assert.deepEqual([await pressed(page, 'Range'), await made(page, 'history/24h'), await made(page, 'history/1h')], [['24 h'], 1, 1]);
   });
   await run('Chronicle\'s third figure is "found by words only" with the amber dot, and a line under the figures says what it counts while it is above 0; at 0 the figure is idle and the line is not in the page; another dashboard\'s figure is "failed" in red, without a line', async ({ page, open }) => {
     await page.clock.install({ time: START });
     await open('chronicle-models', AS_DRAWN);
     const line = view(page).locator('.models-index .index-hint');
-    assert.deepEqual([(await indexFigures(page))[2], await texts(line), await texts(line.locator('strong'))], [['status', '3 found by words only'], [WORDS_ONLY_LINE], ['Found by words only:']]);
+    assert.deepEqual([(await indexFigures(page))[2], await texts(line), await texts(line.locator('strong'))], [['status status-warn', '3 found by words only'], [WORDS_ONLY_LINE], ['Found by words only:']]);
     assert.deepEqual(await indexBlocks(page), ['index-figures', 'index-hint', 'models-bar'], 'the line stands under the figures, above their bar');
     // The next answer counts nothing there.
     const summary = mock('chronicle-models').summary;
