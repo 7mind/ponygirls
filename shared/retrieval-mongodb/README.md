@@ -323,8 +323,8 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
   owners currently consent. Normal grouping, counts, seek and order run in MongoDB; values are grouped by raw
   spelling. Exact Unicode lowercase substring filtering scans bounded batches of raw bucket keys; an oversized
   cursor uses the same scan. When the scope itself is too wide for a command, bounded source metadata scans
-  accumulate distinct bucket keys and counts before the single cut. Each bucket carries one source/attribute
-  ordinal for hydration. Facets select the largest requested prefix once per distinct field key. For either
+  accumulate distinct bucket keys and counts before the single cut. Each bucket carries one source, attribute revision and ordinal for hydration. A charge callback that replaces
+  that attribute set through the same unit cannot substitute a different value at that ordinal. Facets select the largest requested prefix once per distinct field key. For either
   admitted call, one bounded aggregation measures just the selected pointers, counting decimal ordinals and
   counts; the callback is charged once, even for an empty selection. Only after it accepts are the selected values
   hydrated by their pointers, within the same unit. Unrestricted reads skip measurement. The caller deadline is

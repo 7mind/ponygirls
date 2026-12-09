@@ -1,6 +1,6 @@
 package ponygirls.retrieval.mongodb
 
-import ponygirls.mongodb.ServerSuite
+import ponygirls.mongodb.{MongoFailure, ServerSuite}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{ControlledFixtures, IndexUnderTest}
 import scala.concurrent.duration.*
@@ -25,17 +25,17 @@ final class MongoScopeSuite extends ServerSuite {
       view.setAdmissionMembership(owner, group, true)
     }
     val original = backend.document("admission", item.id)
-    final class Refused extends RuntimeException
+    val refused = new IllegalStateException("refuse the attempt")
     backend.store.write { unit =>
       val view = adapter.on(unit)
-      def reject(step: => Unit): Unit = unit.attempt { step; throw new Refused } { case _: Refused => () }
+      def reject(step: => Unit): Unit = unit.attempt { step; throw refused } { case error if error eq refused => () }
       reject {
         view.setAdmissionMembership("reader", group, true)
         assert(view.visible(reader, item.id))
         assert(!other.reads(unit).visible(reader, item.id))
       }
       assert(!view.visible(reader, item.id))
-      unit.attempt(view.setAdmissionMembership("reader", group, true)) { case _: Refused => fail("not refused") }
+      unit.attempt(view.setAdmissionMembership("reader", group, true)) { case error if error eq refused => fail("not refused") }
       reject {
         view.setAdmissionEnabled(owner, false)
         view.setAdmissionMembership(owner, group, false)
@@ -77,4 +77,23 @@ final class MongoScopeSuite extends ServerSuite {
     assertEquals(index.read(_.values(selected)), List(ValueCount(wide, 1L)))
     assertEquals(charged, Some(ValueCount.bytes(wide, 1L)))
   }
+
+  database.test("hydration never returns a value substituted by a reentrant charge") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val adapter = backend.adapter("charged", None, 1, None)
+    val lexical = query(RetrievalMode.Lexical)
+    val initial = AttributeValue("original")
+    val replacement = AttributeValue("replaced")
+    val item = source("head", "alpha", Set("reader")).copy(attributes = Vector(ProjectionAttribute(field, initial)))
+    backend.store.write(unit => adapter.on(unit).put(item))
+    val page = ValuesQuery(lexical.scope, ValueCorpus.Heads, field, ValueOrder.ByValue, None, None, 1, ValuesBudget.Unrestricted)
+    assertEquals(intercept[MongoFailure] {
+      backend.store.write { unit =>
+        val view = adapter.on(unit)
+        view.values(page.copy(budget = ValuesBudget.Admitted(5.seconds, _ => view.put(item.copy(attributes = Vector(ProjectionAttribute(field, replacement)))))))
+      }
+    }.kind, MongoFailure.Kind.StoredRow)
+    assertEquals(backend.store.read(unit => adapter.reads(unit).values(page)), List(ValueCount(initial, 1L)))
+  }
+
 }

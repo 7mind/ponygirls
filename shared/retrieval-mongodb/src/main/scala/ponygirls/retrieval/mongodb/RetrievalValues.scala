@@ -108,7 +108,7 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
       }
       if (local) {
         val counts = mutable.HashMap.empty[AttributeValue, Pointer]
-        val fields = (plan.localFields :+ "attributes") ++ Option.when(localConsent)("pub.owners")
+        val fields = (plan.localFields ++ Vector("attributes", "attributeRevision")) ++ Option.when(localConsent)("pub.owners")
         views.keysIn(plan, base, () => { deadline.check(); None }).foreach { keys =>
           deadline.read {
             sources.foreach(Query(queries.keyed(keys)).projected(Doc(fields.distinct.map(_ -> Doc.int(1))*))) { raw =>
@@ -117,7 +117,7 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
               if (plan.accepts(row) && (!localConsent || allowance.allows(row.nested("pub").texts("owners")))) SourceDoc.attributes(row).iterator.zipWithIndex.foreach { (pair, n) =>
                 deadline.check()
                 if (pair.key == key) counts.updateWith(pair.value) {
-                  case None => Some(Pointer(row.id, n, 1L))
+                  case None => Some(Pointer(row.id, row.text("attributeRevision"), n, 1L))
                   case Some(found) => Some(found.copy(count = Math.addExact(found.count, 1L)))
                 }
               }
@@ -135,11 +135,11 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
       } else {
         val embeddedAfter = after.filter((value, _) => Encoded.utf8(value.value) <= CursorLiteralBytes)
         val scan = needle.nonEmpty || after != embeddedAfter
-        val grouped = plan.pipeline(base) ++ Vector(keep("attributes"),
+        val grouped = plan.pipeline(base) ++ Vector(keep("attributes", "attributeRevision"),
           Doc("$unwind" -> Doc("path" -> Doc.text("$attributes"), "includeArrayIndex" -> Doc.text("ordinal"))),
           matching(Doc("attributes.k" -> Doc.text(key.value))),
           Doc("$group" -> Doc("_id" -> Doc.text("$attributes.v"), "n" -> Doc("$sum" -> Doc.long(1L)),
-            "pointer" -> Doc("$first" -> Doc("source" -> Doc.text("$_id"), "ordinal" -> Doc.text("$ordinal"))))))
+            "pointer" -> Doc("$first" -> Doc("source" -> Doc.text("$_id"), "revision" -> Doc.text("$attributeRevision"), "ordinal" -> Doc.text("$ordinal"))))))
         val seek = embeddedAfter.map { (value, count) =>
           val beyond = Doc("_id" -> Doc("$gt" -> Doc.text(value.value)))
           matching(if (order == ValueOrder.ByValue) beyond else Doc("$or" -> Doc.array(Vector(
@@ -152,7 +152,7 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
         }
         def pointer(row: Stored): Pointer = {
           val place = row.nested("pointer")
-          Pointer(place.text("source"), place.long("ordinal").toInt, row.long("n"))
+          Pointer(place.text("source"), place.text("revision"), place.long("ordinal").toInt, row.long("n"))
         }
         if (!scan) read(Vector.empty, limit).map(pointer)
         else Iterator.unfold(0L) { skip =>
@@ -164,7 +164,7 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
   }
 
   private def at(pointer: Pointer): Vector[BsonDocument] = Vector(
-    matching(Doc("_id" -> Doc.text(pointer.source))),
+    matching(Doc("_id" -> Doc.text(pointer.source), "attributeRevision" -> Doc.text(pointer.revision))),
     Doc("$project" -> Doc("_id" -> Doc.int(0), "pair" -> call("$arrayElemAt", Doc.text("$attributes"), Doc.int(pointer.ordinal)))))
 
   private def one(rows: Seq[BsonDocument], deadline: Deadline): Stored = deadline.read {
@@ -202,7 +202,7 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
 private[mongodb] object RetrievalValues {
   private val CursorLiteralBytes = 1024 * 1024
   private val BucketScanRows = 8
-  private final case class Pointer(source: String, ordinal: Int, count: Long)
+  private final case class Pointer(source: String, revision: String, ordinal: Int, count: Long)
   private final case class Result(pointer: Pointer, facet: Option[(Int, Int)])
   private def call(name: String, arguments: BsonValue*): BsonDocument = Doc(name -> Doc.array(arguments))
   private def bucketOrder(order: ValueOrder): Ordering[(AttributeValue, Long)] = (a, b) => {

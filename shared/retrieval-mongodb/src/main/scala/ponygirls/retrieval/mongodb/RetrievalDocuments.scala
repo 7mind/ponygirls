@@ -206,7 +206,7 @@ private[mongodb] object PubDoc {
   * at some time ([[queue]]), written wherever the document is, so that the claim's index holds the jobs that can be
   * claimed and no other. */
 private[mongodb] final case class SourceDoc(version: String, digest: String, target: String, epoch: Long, head: Option[Head], parked: Boolean, indexed: Option[Head],
-  eligible: Boolean, archived: Boolean, expires: Option[String], audience: Vector[String], attributes: Vector[ProjectionAttribute], owners: Vector[String], job: Option[JobDoc], pub: Option[PubDoc], admissionOwner: Option[String]) {
+  eligible: Boolean, archived: Boolean, expires: Option[String], audience: Vector[String], attributes: Vector[ProjectionAttribute], owners: Vector[String], job: Option[JobDoc], pub: Option[PubDoc], admissionOwner: Option[String], attributeRevision: String) {
   /** The profile whose queue the job is in: the job is unfinished, is the job of the head (their epochs are equal),
     * and the source is eligible and targets the job's profile. What no passing of time and no account's preference
     * changes; whether the job is due is then a matter of the two clocks, of the expiry and of the owners. */
@@ -277,8 +277,8 @@ private[mongodb] final case class SourceDoc(version: String, digest: String, tar
     * What the document names of a larger earlier head, job or publication is counted as it is, so the room is closed:
     * a projection that is no larger, over whatever this document has become, leaves a document whose room is no
     * greater, and a publication, an attribution that queues a job again and a removal change nothing that the room
-    * is taken from. So no call but a projection makes the room of a source greater, and every later call about the
-    * source declares no more than this. */
+    * is taken from. A projection or `describe` can increase the room, and every later call about the source declares no more
+    * than this unless it increases the room again. */
   def need: (Long, Long) = {
     val (p, q) = (head.fold(0)(_.starts.size), head.fold(0)(found => Keys.vectorPageCount(found.count)))
     val (publishedChunks, publishedVectors) = pub.fold((0, 0))(found => (found.chunks.starts.size, Keys.vectorPageCount(found.chunks.count)))
@@ -290,7 +290,7 @@ private[mongodb] final case class SourceDoc(version: String, digest: String, tar
   def document(key: String, ns: String): BsonDocument = Doc("_id" -> Doc.text(key), "ns" -> Doc.text(ns), "version" -> Doc.text(version), "digest" -> Doc.text(digest),
     "target" -> Doc.text(target), "epoch" -> Doc.long(epoch), "head" -> Doc.optional(head)(_.document), "parked" -> Doc.flag(parked), "indexed" -> Doc.optional(indexed)(_.document),
     "eligible" -> Doc.flag(eligible), "archived" -> Doc.flag(archived), "expires" -> Doc.optional(expires)(Doc.text), "audience" -> Doc.texts(audience),
-    "attributes" -> Doc.array(attributes.map(SourceDoc.attributeDocument)), "owners" -> Doc.texts(owners), "queue" -> Doc.optional(queue)(Doc.text), "job" -> Doc.optional(job)(_.document),
+    "attributes" -> Doc.array(attributes.map(SourceDoc.attributeDocument)), "attributeRevision" -> Doc.text(attributeRevision), "owners" -> Doc.texts(owners), "queue" -> Doc.optional(queue)(Doc.text), "job" -> Doc.optional(job)(_.document),
     "pub" -> Doc.optional(pub)(_.document), "admissionOwner" -> Doc.optional(admissionOwner)(Doc.text))
 }
 private[mongodb] object SourceDoc {
@@ -302,7 +302,7 @@ private[mongodb] object SourceDoc {
   }
   def of(stored: Stored): SourceDoc = SourceDoc(stored.text("version"), stored.text("digest"), stored.text("target"), stored.long("epoch"), Fields.nested(stored, "head").map(Head.of),
     stored.flag("parked"), Fields.nested(stored, "indexed").map(Head.of), stored.flag("eligible"), stored.flag("archived"), stored.textOption("expires"), stored.texts("audience"),
-    attributes(stored), stored.texts("owners"), Fields.nested(stored, "job").map(JobDoc.of), Fields.nested(stored, "pub").map(PubDoc.of), stored.textOption("admissionOwner"))
+    attributes(stored), stored.texts("owners"), Fields.nested(stored, "job").map(JobDoc.of), Fields.nested(stored, "pub").map(PubDoc.of), stored.textOption("admissionOwner"), stored.text("attributeRevision"))
 }
 
 /** The pages of one head's chunks as a unit writes them: the head that names them, and the pages, each with an upper

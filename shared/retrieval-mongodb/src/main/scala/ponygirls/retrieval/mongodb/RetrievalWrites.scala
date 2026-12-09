@@ -172,7 +172,9 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
     val effective = changes.filterNot(_.nothing)
     if (effective.nonEmpty) {
       val left = effective.flatMap(change => change.next.map { next =>
-        val document = next.document(change.key, index.ns)
+        // Hydration pointers must not silently refer to another pair if a charge callback re-enters this unit.
+        val persisted = if (change.old.exists(_.attributes == next.attributes)) next else next.copy(attributeRevision = newId())
+        val document = persisted.document(change.key, index.ns)
         val bytes = Encoded.bytes(document)
         if (bytes > MongoStore.DocumentBytes) throw StorageFailure(StorageFailureClass.UnitTooLarge, None)
         (change, next, document, bytes.toLong)
