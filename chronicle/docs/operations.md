@@ -3818,15 +3818,17 @@ modules.
     - *Its owner targets the deployment's profile: others that the condition counts, these among them.* A head
       that has no job under the deployment's profile: a start gives a job only to a head that has one under its
       owner's earlier target ("The jobs of their sessions" above, whose third row gets none either), and a
-      **Switch without backfill** moves the target and queues no job. The count before a change has the sessions
-      that a start would leave so as `noJobPublished`. A rebuild, and a later revision of the session, give the
-      head a job. And a head whose job under the deployment's profile is `Complete` while what is published is of
-      another space: that job completed with a publication under the deployment's profile, and the session was
-      published under another space after it. No worker claims a `Complete` job, **Retry failed** takes failed jobs
-      alone, and such a head has no failed job for **Activity** to show. What queues that job again is `RetryJob`
-      of it, which takes a job in any state (the dashboard offers **Retry indexing** on a failed job only; the
-      command-line client's `jobs retry` sends it for the job that it is given), and the owner's rebuild; and a
-      later revision of the session has a job of its own.
+      **Switch without backfill** moves the target and queues no job. Of the sessions of the owners that the counted
+      change retargets, the count before a change has as `noJobPublished` those that are published under another
+      embedding space than the destination's and for which a start would make or write again no job under the
+      destination's profile (its rows `noJob` and `noJobPublished`, "The count before a change" above). A rebuild,
+      and a later revision of the session, give the head a job. And a head whose job under the deployment's profile
+      is `Complete` while what is published is of another space: that job completed with a publication under the
+      deployment's profile, and the session was published under another space after it. No worker claims a
+      `Complete` job; it is no failed job, and **Retry failed**, which takes failed jobs alone, does not queue it.
+      What queues that job again is `RetryJob` of it, which takes a job in any state (the dashboard offers **Retry
+      indexing** on a failed job only; the command-line client's `jobs retry` sends it for the job that it is
+      given), and the owner's rebuild; and a later revision of the session has a job of its own.
 
     While the figure is above 0 the page has one line under the figures: "Found by words only: these conversations'
     published pieces are not embedded with this model, and the refusal after a model change does not wait for them,
@@ -3840,8 +3842,7 @@ modules.
     says that the change's refusal does not wait for these sessions, and not that nobody is refused for them. What a
     search finds of a session of this class is in that section's table: nothing by its meaning, and by its words
     what the lexical modes and the archive's Hybrid mode find; the search's hybrid mode finds no such session, which
-    the figure's words do not say. An owner's failed jobs in **Activity** explain only a part of the class, and
-    **Activity** shows an owner its jobs only where the answering process executes that owner's target;
+    the figure's words do not say. An owner's failed jobs in **Activity** explain only a part of the class;
   - "of N pieces": the three together.
 
   A session that was never published is in no number, whatever its job does: new sessions and sessions whose
