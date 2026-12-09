@@ -10,8 +10,9 @@ private[mongodb] final class MongoMetadata(units: MongoUnits,search: WritingUnit
   def transaction[A](body: MetadataTxn => A): IO[A] = units.transaction(unit => body(new MongoMetadataTxn(unit,search(unit),projection)))
   def read[A](body: MetadataReads => A): IO[A] = units.read(unit => body(new MongoMetadataReads(unit.view,unit.accounts)))
 
-private[mongodb] class MongoMetadataReads(view: ReadUnit,val accounts: AuthReads) extends MetadataReads:
+private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extends MetadataReads:
   import MetadataDocuments.*
+  def accounts: AuthReads = auth
   private val CatalogueBatch = 256
   protected def find[A](docs: Documents,id: String)(decode: Stored => A): Option[A] =
     view.in(docs.collection).get(exact(id)).map(row => decode(docs.stored(row)))

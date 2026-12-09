@@ -384,7 +384,7 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
     }
   }
 
-  test("the commands refuse while another client of the store is connected and leave the store and the root as they were") {
+  if leg.offers(LegOffer.ClientSample) then test("the commands refuse while another client of the store is connected and leave the store and the root as they were") {
     run { (deployment,config,token) =>
       val authority=provider(originalVolume,originalPod)
       for

@@ -49,6 +49,10 @@ private[mongodb] object RootDocuments:
     val stored = Stored(Root,document)
     ImportedDestination(stored.text("id"),stored.text("root"),stored.text("source"),stored.flag("writesStarted"))
   }
+  def observe(view: ReadUnit,receipt: Option[BsonDocument]): RootOwnershipState =
+    number(view)
+    RootOwnershipState(destination(view),view.in(Root).get(Binding).map(row => RootBinding.decode(binding(row))),
+      view.in(Artifacts).first(Query.all).isEmpty,receipt.map(RootDocuments.receipt))
   def put(view: WriteUnit,document: BsonDocument): Unit =
     view.admit(1,1)
     view.in(Root).put(document)
@@ -59,11 +63,8 @@ private[mongodb] final class MongoRootBinding(store: MongoStore,root: RootLease,
   private val observed = new AtomicReference(Option.empty[Option[BsonDocument]])
 
   def observe(): IO[RootOwnershipState] = IO.blocking(store.read { view => root.run {
-    RootDocuments.number(view)
-    val rows = view.in(Root)
-    val receipt = rows.get(Receipt)
-    val state = RootOwnershipState(RootDocuments.destination(view),rows.get(Binding).map(row => RootBinding.decode(RootDocuments.binding(row))),
-      view.in(Artifacts).first(Query.all).isEmpty,receipt.map(RootDocuments.receipt))
+    val receipt = view.in(Root).get(Receipt)
+    val state = RootDocuments.observe(view,receipt)
     observed.set(Some(receipt))
     state
   }})
