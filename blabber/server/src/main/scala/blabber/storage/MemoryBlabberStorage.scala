@@ -10,9 +10,9 @@ import ponygirls.retrieval.{AdoptedManifest, CandidatePolicy, EmbeddingSpace, In
 import ponygirls.storage.StorageFailure
 
 /** The hand-written in-memory [[BlabberStorage]]: the in-memory chat store, the shared module's in-memory account
-  * storage and the record of declared ids as one store. Tests and local experiments only: nothing survives the process,
-  * and production wiring never names it. Its index is the chat store's own, by words ([[MemorySearchIndex]]): it has no
-  * embedding profile, so there is nothing for a worker, and there is no layout to bring anywhere.
+  * storage and the record of declared ids as one store. Nothing survives the process; a server selects it by
+  * `storage: memory` (`StoreModules.memory`). Its index is the shared library's in-memory one (below), and there is no
+  * layout to bring anywhere.
   *
   * '''One lock.''' Every unit of work of the chat store and of the account storage runs under the one lock of this
   * composition, one at a time, those that only read too, as the units of a store with one writer do. A chat unit that
