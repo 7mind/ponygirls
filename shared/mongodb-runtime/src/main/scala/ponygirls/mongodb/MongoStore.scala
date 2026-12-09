@@ -132,6 +132,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
       val answer = try {
         session.startTransaction(options)
         val answer = work(open)
+        open.check()
         if (open.wrote) { open.expire(); open.fence() }
         answer
       } catch { case NonFatal(error) =>

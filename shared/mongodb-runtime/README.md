@@ -27,6 +27,12 @@ was measured.
   `updated`, `delete`, `deleteAll`); `now` is the server's clock, read once a unit; `head` counts the writing units
   the store had committed in the unit's state; `wrote` (of a `WriteUnit`) says whether the unit has sent a write. A
   unit that only reads cannot write: its view has no call that does.
+- `WriteUnit.attempt(step)(refusal)` is a logical savepoint within the same transaction. Reads see the step's
+  writes; a successful step keeps them. For a failure the caller names, the unit undoes every write since entry,
+  newest first, before invoking `refusal`. This restores document ids and fields and frees unique keys, including
+  for writes made by another adapter through the same unit. Earlier writes stay. Attempts nest; an unnamed failure
+  propagates and nothing commits if it escapes the unit. Driver and runtime failures are not refusals. If undo
+  fails, the unit cannot commit. An undone write still counts for `wrote` and for the head at commit.
 - `Doc` and `Stored`: the values of a stored document with explicit BSON types, and their reads, which fail
   `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds. A vector of
   single-precision numbers is BSON's binary vector (`Doc.vector`), which the server's `$similarityCosine` reads.
@@ -121,7 +127,15 @@ A store on this runtime therefore bounds its units by what it puts into them, an
 `MongoStore.UnitDocuments`, `UnitIndexEntries`), and some tens of MiB**; what is larger is several units. A store
 declares what it is about to write to the unit (`WriteUnit.admit(documents, indexEntries)`); the unit adds up what
 its stores declare and fails `unit-too-large` beyond the bound of the store's limits, before the write is sent. The
-runtime counts nothing by itself.
+runtime counts nothing by itself outside an attempt.
+
+Inside an attempt, declare the step's writes there, including secondary and multikey index entries as usual. Even
+without a declaration, the journal counts at least one document and its `_id` entry per document it inserts,
+replaces, updates or deletes. It holds at most `min(unitDocuments, unitIndexEntries)` preimages or inserted ids
+across all active steps, each at most one BSON document (16 MiB). Undo charges the same counts again against the
+remaining unit budget, including declarations made for those writes: it does not refund the forward charges. A
+refused inner step that was already undone is not replayed or charged again by the outer step. These limits can
+therefore refuse undo even when the forward write fit; the transaction then aborts.
 
 ## What was measured
 
