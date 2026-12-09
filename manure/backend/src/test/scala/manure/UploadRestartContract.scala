@@ -4,9 +4,8 @@ import cats.effect.{IO,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Files
-import ponygirls.storage.StorageFailure
 
-abstract class UploadRestartContract(leg: StoreLeg,refusesResume: Boolean) extends munit.FunSuite:
+abstract class UploadRestartContract(leg: StoreLeg) extends munit.FunSuite:
   protected val ChunkBytes = 262144
   protected val ChunkCount = 24
   protected def deployment: Resource[IO,Deployment] = leg.deployment
@@ -26,32 +25,29 @@ abstract class UploadRestartContract(leg: StoreLeg,refusesResume: Boolean) exten
         a <- d.start(original).use(_.artifacts.init(identity,upload)).map(_.artifact)
         _ <- d.start(resumed).use { server =>
           val service = server.artifacts
-          service.putChunk(identity,a.id,path,0L,chunk,sha).attempt.flatMap {
-            case Left(DomainError(Artifacts.RestartUploadRequired,_)) if refusesResume =>
-              for
-                status <- service.status(identity,a.id).attempt
-                unchanged <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path)))
-                _ <- IO {
-                  assertEquals(status.left.toOption,Some(DomainError(Artifacts.RestartUploadRequired)))
-                  assertEquals(unchanged,(Some(a),Vector.empty[Receipt]))
-                  assert(!Files.exists(resumed.dataDir.resolve(s"staging/${a.id}/tree/$path")))
-                }
-              yield ()
-            case Right(_) =>
-              (1 until ChunkCount).toList.traverse_(i => service.putChunk(identity,a.id,path,i.toLong*ChunkBytes,chunk,sha)) *>
-                service.finish(identity,a.id).attempt.flatMap {
-                  case Right(ready) => IO {
-                    assert(!refusesResume,"store admitted an upload beyond its receipt capacity")
-                    assertEquals(ready.state,UploadState.Ready)
-                  }
-                  case Left(error) => IO(fail(s"resume accepted chunks but could not finish: ${StorageFailure.classOf(error)}",error))
-                }
-            case Left(error) => IO.raiseError(error)
-          }
+          val accepted = server.metadata.uploadReceiptCapacity.filter(_ < ChunkCount).fold(ChunkCount)(_.toInt)
+          def put(i: Int): IO[Long] = service.putChunk(identity,a.id,path,i.toLong*ChunkBytes,chunk,sha)
+          for
+            status <- service.status(identity,a.id)
+            _ <- IO(assertEquals(status.files.map(_.receivedBytes),Vector(0L)))
+            _ <- (0 until accepted).toList.traverse_(put)
+            _ <- if accepted == ChunkCount then service.finish(identity,a.id).map(a => assertEquals(a.state,UploadState.Ready))
+                 else for
+                   prior <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path)))
+                   refused <- put(accepted).attempt
+                   after <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path)))
+                   _ <- IO.blocking {
+                     assertEquals(refused.left.toOption,Some(DomainError(Artifacts.RestartUploadRequired)))
+                     assertEquals(prior._2.size,accepted)
+                     assertEquals(after,prior)
+                     assertEquals(Files.size(resumed.dataDir.resolve(s"staging/${a.id}/tree/$path")),accepted.toLong*ChunkBytes)
+                   }
+                 yield ()
+          yield ()
         }
       yield ()
     }.unsafeRunSync()
   }
 
-final class UploadRestartMemorySuite extends UploadRestartContract(MemoryLeg,false)
-final class UploadRestartPostgresSuite extends UploadRestartContract(PostgresLeg,false)
+final class UploadRestartMemorySuite extends UploadRestartContract(MemoryLeg)
+final class UploadRestartPostgresSuite extends UploadRestartContract(PostgresLeg)

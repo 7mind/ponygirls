@@ -174,7 +174,7 @@ final class RootBindingMongoSuite extends RootBindingContract(MongoLeg)
 final class RootBindingPolicyMongoSuite extends RootBindingPolicyContract(MongoLeg)
 final class RootMigrationMongoSuite extends RootMigrationContract(MongoLeg)
 
-final class UploadRestartMongoSuite extends UploadRestartContract(MongoLeg,true):
+final class UploadRestartMongoSuite extends UploadRestartContract(MongoLeg):
   private val DocumentLimit = 16
   private val FinishReserve = 8
   override protected def deployment: Resource[IO,Deployment] =
@@ -222,67 +222,91 @@ final class UploadRestartMongoSuite extends UploadRestartContract(MongoLeg,true)
     }.unsafeRunSync()
   }
 
-  test("a mixed grid is refused before writing when retained receipts and missing chunks exceed capacity") {
+  test("a mixed-grid upload refuses only the first excess receipt and can be deleted and uploaded again") {
     deployment.use { d =>
-      val whole = Array.fill(7 * ChunkBytes)(1.toByte)
+      val GridChunks = 7
+      val StoredBeforeRestart = 3
+      val capacity = DocumentLimit - FinishReserve
+      val whole = Array.fill(GridChunks * ChunkBytes)(1.toByte)
       val identity = new Auth(d.config.users).authenticate(d.ownerToken).get
       val path = "mixed"
       val original = d.config.copy(limits=d.config.limits.copy(chunkBytes=ChunkBytes,
         maxArtifactBytes=whole.length,maxFileBytes=whole.length,maxFilesPerArtifact=1))
       val resumed = original.copy(limits=original.limits.copy(chunkBytes=ChunkBytes+1))
       val upload = InitUpload("mixed",ArtifactKind.File,Visibility.Internal,Vector(ManifestEntry(path,false,whole.length,SecretCodec.sha256(whole))),None,Vector.empty,None,None)
-      val before = whole.take(ChunkBytes)
-      val after = whole.take(resumed.limits.chunkBytes)
+      def put(server: Started,a: Artifact,chunkBytes: Int,i: Int): IO[Long] =
+        val offset = i*chunkBytes
+        val bytes = whole.slice(offset,offset+chunkBytes)
+        server.artifacts.putChunk(identity,a.id,path,offset.toLong,bytes,SecretCodec.sha256(bytes))
       for
         a <- d.start(original).use { server => for
           a <- server.artifacts.init(identity,upload).map(_.artifact)
-          _ <- List(1,3,5).traverse_(i => server.artifacts.putChunk(identity,a.id,path,i.toLong*ChunkBytes,before,SecretCodec.sha256(before)))
+          _ <- (0 until StoredBeforeRestart).toList.traverse_(put(server,a,ChunkBytes,_))
         yield a }
         _ <- d.start(resumed).use { server =>
           val staged = resumed.dataDir.resolve(s"staging/${a.id}/tree/$path")
+          // Slot 1 overlaps bytes already acknowledged. Slots 1–5 fill the receipt budget;
+          // slot 6 would extend the file and require a ninth receipt.
+          val excess = 1 + capacity - StoredBeforeRestart
           for
-            prior <- IO.blocking(Files.readAllBytes(staged).toVector)
+            status <- server.artifacts.status(identity,a.id)
+            _ <- IO(assertEquals(status.files.map(_.receivedBytes),Vector(StoredBeforeRestart.toLong*ChunkBytes)))
+            _ <- (1 until excess).toList.traverse_(put(server,a,resumed.limits.chunkBytes,_))
+            payload <- IO.blocking(Files.readAllBytes(staged))
             before <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path)))
-            status <- server.artifacts.status(identity,a.id).attempt
-            put <- server.artifacts.putChunk(identity,a.id,path,0L,after,SecretCodec.sha256(after)).attempt
+            refused <- put(server,a,resumed.limits.chunkBytes,excess).attempt
             after <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path)))
             _ <- IO.blocking {
-              assertEquals(before._2.size,3)
-              assertEquals(status.left.toOption,Some(DomainError(Artifacts.RestartUploadRequired)))
-              assertEquals(put.left.toOption,Some(DomainError(Artifacts.RestartUploadRequired)))
+              assertEquals(before._2.size,capacity)
+              assertEquals(refused.left.toOption,Some(DomainError(Artifacts.RestartUploadRequired)))
               assertEquals(after,before)
-              assertEquals(Files.readAllBytes(staged).toVector,prior)
+              assert(java.util.Arrays.equals(Files.readAllBytes(staged),payload))
             }
+            _ <- server.artifacts.delete(identity,a.id)
+            deleted <- server.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path)))
+            _ <- IO.blocking {
+              assertEquals(deleted,(None,Vector.empty[Receipt]))
+              assert(!Files.exists(staged))
+            }
+            fresh <- server.artifacts.init(identity,upload).map(_.artifact)
+            _ <- (0 until GridChunks).toList.traverse_(put(server,fresh,resumed.limits.chunkBytes,_))
+            ready <- server.artifacts.finish(identity,fresh.id)
+            _ <- IO(assertEquals(ready.state,UploadState.Ready))
           yield ()
         }
       yield ()
     }.unsafeRunSync()
   }
 
-  test("a complete staged file with only an EOF receipt does not prevent resuming the other file") {
+  test("four smaller chunks fill a retained file's hole and finish within the receipt limit") {
     deployment.use { d =>
       val whole = Array.fill(ChunkCount * ChunkBytes + 1)(1.toByte)
-      val tail = whole.takeRight(1)
-      val sha = SecretCodec.sha256(tail)
       val identity = new Auth(d.config.users).authenticate(d.ownerToken).get
-      val original = d.config.copy(limits=d.config.limits.copy(chunkBytes=4*ChunkBytes,
-        maxArtifactBytes=whole.length+1,maxFileBytes=whole.length,maxFilesPerArtifact=2))
-      val resumed = original.copy(limits=original.limits.copy(chunkBytes=ChunkBytes,maxArtifactBytes=2,maxFileBytes=1))
-      val upload = InitUpload("complete file",ArtifactKind.Directory,Visibility.Internal,Vector(
-        ManifestEntry("large",false,whole.length,SecretCodec.sha256(whole)),ManifestEntry("small",false,1,sha)),None,Vector.empty,None,None)
+      val path = "hole"
+      val ChunksPerOldBlock = 4
+      val MissingBlock = 1
+      val original = d.config.copy(limits=d.config.limits.copy(chunkBytes=ChunksPerOldBlock*ChunkBytes,
+        maxArtifactBytes=whole.length,maxFileBytes=whole.length,maxFilesPerArtifact=1))
+      val resumed = original.copy(limits=original.limits.copy(chunkBytes=ChunkBytes,maxArtifactBytes=ChunkBytes,maxFileBytes=ChunkBytes))
+      val upload = InitUpload("hole",ArtifactKind.File,Visibility.Internal,Vector(
+        ManifestEntry(path,false,whole.length,SecretCodec.sha256(whole))),None,Vector.empty,None,None)
       for
         a <- d.start(original).use { server => for
           a <- server.artifacts.init(identity,upload).map(_.artifact)
-          _ <- whole.grouped(original.limits.chunkBytes).zipWithIndex.toList.traverse_ { (bytes,i) =>
-            server.artifacts.putChunk(identity,a.id,"large",i.toLong*original.limits.chunkBytes,bytes,SecretCodec.sha256(bytes))
+          _ <- whole.grouped(original.limits.chunkBytes).zipWithIndex.filter(_._2 != MissingBlock).toList.traverse_ { (bytes,i) =>
+            server.artifacts.putChunk(identity,a.id,path,i.toLong*original.limits.chunkBytes,bytes,SecretCodec.sha256(bytes))
           }
         yield a }
         _ <- d.start(resumed).use { server => for
-          retained <- server.metadata.read(_.receipts(a.id,"large"))
-          _ <- IO(assertEquals(retained.map(_.length),Vector(1L)))
+          retained <- server.metadata.read(_.receipts(a.id,path))
+          _ <- IO(assertEquals(retained.map(r => (r.offset,r.length)),Vector((whole.length.toLong-1L,1L))))
           status <- server.artifacts.status(identity,a.id)
-          _ <- IO(assertEquals(status.files.map(p => p.path -> p.receivedBytes),Vector("large" -> whole.length.toLong,"small" -> 0L)))
-          _ <- server.artifacts.putChunk(identity,a.id,"small",0L,tail,sha)
+          _ <- IO(assertEquals(status.files.map(_.receivedBytes),Vector(1L)))
+          _ <- (MissingBlock*ChunksPerOldBlock until (MissingBlock+1)*ChunksPerOldBlock).toList.traverse_ { i =>
+            val offset = i*ChunkBytes
+            val bytes = whole.slice(offset,offset+ChunkBytes)
+            server.artifacts.putChunk(identity,a.id,path,offset.toLong,bytes,SecretCodec.sha256(bytes))
+          }
           ready <- server.artifacts.finish(identity,a.id)
           _ <- IO(assertEquals(ready.state,UploadState.Ready))
         yield () }
