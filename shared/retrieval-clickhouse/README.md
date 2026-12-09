@@ -44,7 +44,7 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
 - **A publication is all or nothing.** It is one row that names the stage of the head's chunks and the stages of the
   job's `accepted` rows. Nothing is copied, so a lease cannot end inside a publication.
 - **Scope before every limit, count and `pending`.** Scope (eligibility, archive, exact expiry, audience, filters,
-  and in an account-controlled index the owners' preferences) is evaluated in the statement that ranks, over the
+  and in an account-controlled index the owners' preferences) is evaluated in the statement that selects candidates, over the
   sources' rows at the unit's head: those of the namespace, or those under the id prefixes a query gives ("A
   query's id prefixes").
 - **Durable when the unit ends**, against a crash of the server process (the engine; power loss was not tested).
@@ -54,8 +54,8 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
 Rows of the service's `control` table. Every kind begins with `retrieval.`; every key begins with the base64url form
 (no padding) of the namespace and `/`, then the base64url form of the source's id. That form holds no `/`: two
 namespaces never share a key, a namespace whose name begins with another's included, and keys of one namespace order
-as the port orders ids. An adapter that shares the table takes another beginning for its kinds. The six kinds below
-are the index's (`ClickHouseRetrieval.Kinds`); the ledger of adopted manifests has a seventh under the same beginning,
+as the port orders ids. An adapter that shares the table takes another beginning for its kinds. The seven kinds below
+are the index's (`ClickHouseRetrieval.Kinds`); the ledger of adopted manifests has an eighth under the same beginning,
 `retrieval.manifest`, with keys of its own form ("The ledger of adopted manifests").
 
 | Kind | Key after the namespace | Body (JSON) | Typed columns |
@@ -63,6 +63,7 @@ are the index's (`ClickHouseRetrieval.Kinds`); the ledger of adopted manifests h
 | `retrieval.source` | `<id>` | `version`, `digest` (of the chunks), `target` (profile), `generation` (of the head), `count`, `indexed`, `indexedCount` | `s1` the stage of the head's chunks; `s2` the expiry as text that orders as the number; `n1` bits: 1 eligible, 2 archived, 4 parked; `n2` epoch; `a1` scope terms: `p` + digest of an audience label, `f` + digest of `key=value` of an attribute; `a2` the owners' keys |
 | `retrieval.job` | `<id>` | `id`, `run`, `fence`, `attempts`, `lease` (ms, server clock), `retry` (µs, caller's clock), `preference`, `queue` (where the job's row of the queue is, or `null`) | `s1` profile; `s2` `queued`, `running`, `complete`, `superseded`; `n1` the instant from which it is due, in µs (a queued job's retry, a running job's lease); `n2` epoch |
 | `retrieval.due` | `<profile>/<48 binary digits>/<id>` | empty | `s1` `queued` or `running`; `s2` the source's expiry; `n1` the job's `n1`; `n2` the fence of the owners' preferences a running job was claimed under; `a2` the source's owners' keys |
+| `retrieval.lex-rule` | namespace alone | `LexicalRule.id.specSha256` | `n1` chunk layout version (3) |
 | `retrieval.layout` | nothing: the namespace alone, without the `/` | the layout's number | none |
 | `retrieval.accepted` | `<id>/<job>/<stage>` | `stage`, `ordinals`, `digests`: what one `accept` added | none |
 | `retrieval.publication` | `<id>` | `id`, `version`, `space` | `s1` the stage of its chunks; `s2` profile; `n1` chunks; `a1` the stages of its vectors; `a2` the keys of the owners of its version |
@@ -77,13 +78,13 @@ in the forms above:
 
 | Table | Columns beside `namespace, source, stage, ordinal` | Read through |
 |---|---|---|
-| `retrieval_chunks` | `chunk_id`, `body`, `provenance`, `words` (with the server's text index) | a source's `s1` (not parked) or `indexed`; a publication's `s1` |
-| `retrieval_parked` | the same, no index | a parked source's `s1` |
+| `retrieval_chunks_v3` | `chunk_id`, `body`, `provenance`, ordered `segments`, `rule`, exact dictionary `terms`, `posting_data`, `term_keys` (bloom filter) | a source's `s1` (not parked) or `indexed`; a publication's `s1` |
+| `retrieval_parked_v3` | the same, no index | a parked source's `s1` |
 | `retrieval_vectors_<dimensions>` | `embedding Array(Float32)`, no vector index | an `accepted` row's stage; a publication's `a1` |
 
-A head projected while an owner refuses is parked: its chunks go to `retrieval_parked`, which has no index, and the
-table the text index is over gets no row of it. Once every owner allows, queries by words find it there by a scan; its
-publication, or the next projection of the same version, copies its chunks to `retrieval_chunks` under a new stage.
+A head projected while an owner refuses is parked: its chunks go to `retrieval_parked_v3`, which has no index, and the
+indexed table gets no row of it. Once every owner allows, queries by words find it there by a scan; its
+publication, or the next projection of the same version, copies its chunks to `retrieval_chunks_v3` under a new stage.
 
 ## The queue of the jobs that can be claimed
 
@@ -225,44 +226,17 @@ was due. `ClickHousePollSuite` holds what follows.
 
 ### The layout, and a store that an earlier binary wrote
 
-The index's rows have a layout with a number, `ClickHouseRetrieval.Layout`: 2. Layout 1 was the four kinds without
-the queue, and no row recorded it. A job of layout 1 is known by its body, which does not have the field `queue`.
+Layout 3 requires a `retrieval.lex-rule` control row for each nonempty namespace, even without an embedding
+profile. `put` binds it in the unit that first projects data; `migrate` may bind an empty namespace at startup.
+A view checks the layout and digest at its own snapshot, not just when opening a store. If the marker is missing,
+it checks for existing retrieval rows. Existing data without the marker, an incompatible digest, or another chunk
+layout is `config`: stop the old processes and rebuild the retrieval namespace from authoritative projections.
+There is no conversion of earlier lexical stages: no deployment has data on this store that must survive this change.
+An abandoned stage that no control row names is not a namespace's data.
 
-- **`index.migrate(engine)`**, at every start of a service, after `createTables`: where the namespace's layout row
-  (`retrieval.layout`) has the number 2, one read. Otherwise it reads the namespace's jobs in units of 1 000,
-  gives each unfinished job of layout 1 its row of the queue from its own row and its source's (a queued job, a
-  claimed one, one returned with a back-off; a finished or superseded job needs none and is left as it is), and
-  writes the layout row in the last unit: 2 000 row versions a unit at the most. Interrupted, it begins again and
-  passes over the jobs that have their rows. `index.migrate(view, beyond)` is one such unit inside a unit of the
-  caller, for a service that records a layout of its own in it, as Haystack does.
-- **A start without it, on a namespace of layout 1.** Queries, projections and the units of a held claim work as
-  before (a claim that a worker of the earlier binary held stays current until its lease ends). The first claim of
-  the index's object reads the layout row, finds none, reads the namespace's jobs once and is refused: `config`,
-  "the retrieval index holds jobs of an earlier layout, which no claim would find: run migrate with this binary
-  first". So is every claim after it, and nothing is claimed. A namespace that this binary began has no layout row
-  either, until `migrate` is asked: its first claim reads its jobs once, finds none of layout 1 and goes on.
-- **A later layout.** A layout row with another number refuses `migrate` and every claim (`config`).
-- **Beside an earlier binary: the rule.** Every process of the earlier binary is stopped before this binary's
-  first `migrate`, and none is started afterwards. The managed units keep the rule: the unit that serves requires
-  the unit that migrates and is ordered after it, so the serving process of the earlier binary is stopped before
-  this binary's `migrate` runs. Where a service is run by hand, it is the operator's rule. A service's own layout
-  number refuses an earlier binary at its start (Haystack's is 3 with this layout of the index, and a Haystack
-  binary of layout 2 ends at `migrate` with `unknown database migration`); nothing refuses a process that was
-  started before the step and keeps writing.
-- **What such a process leaves.** *Jobs without a row of the queue*: every job it queues. No claim finds them and
-  no call reports them: the layout's row is recorded, so no claim looks for jobs of layout 1, and `migrate` finds
-  the row and reads no job; `outstanding` does not name their sources, since `put` would change nothing of them.
-  They show only as `pending` in the pages of semantic and hybrid queries that have them in scope, for as long as
-  they stay. A new head of the source, or a projection of the same head with another eligibility, expiry or
-  owners, gives the job its row; nothing else does. *Rows of the queue that no job names*: the row of every job
-  that the earlier process claims, renews, returns, publishes, replaces by a new head, removes or purges, since it
-  writes the job's row without the field that names the row, and never the row. A claim whose statement takes such
-  a row fails with `retrieval invariant: a row of the queue is not its job's` and writes nothing, and so does every
-  claim after it: once the row is the first due one by id, no job of the profile is claimed. No call of this
-  binary removes it: `purge`, `purgeAll`, `remove` and a new head delete the row that the job's own row names, and
-  this job's row names none.
-- **Nothing in the adapter repairs such a store**, and no pass looks for either kind of row. The check that fails
-  the claim stays as it is: a row of the queue that is not its job's is a store that this code did not write.
+`retrieval.layout` records the queue's completed layout separately. Within a compatible lexical namespace,
+`migrate(view, beyond)` retains the queue repair in pages of 1,000 jobs, with `migrate(engine)` running the units.
+This does not make old lexical data compatible. Do not mix binaries writing different layouts.
 
 ## The ledger of adopted manifests
 
@@ -313,24 +287,14 @@ ledger.units(engine): ManifestLedgerStore                     // for code with u
 
 ### The ledger and the index's layout
 
-The ledger's rows are no part of the index's layout: its number stays 2 (`ClickHouseRetrieval.Layout`), `migrate`
-neither reads nor writes these rows, and the ledger reads no row of the index, the layout's among them.
-
-- **A namespace that a binary before the ledger wrote** (layout 2, or layout 1) takes the ledger as it is: it holds no
-  row of the kind, which is a ledger without an adoption, and the first start with this release makes the first one.
-  Nothing has to be migrated for it. Where the adopted manifest's space is the one the index was built under, the
-  profile's id is the same and nothing is embedded again.
-- **A binary before the ledger** does not read these rows and neither changes nor removes them: started again after
-  this release it serves by its configuration as before, and the next start of this release finds the adoptions it
-  made.
-- **A namespace of a later layout** is refused by `migrate` and by every claim (`config`), not by the ledger. A start
-  in the order below asks `migrate` first, so nothing of it is written there, an adoption included.
+The manifest ledger does not bind or migrate the lexical rule. Its rows alone do not constitute a retrieval
+namespace. At startup validate the retrieval layout before adopting a manifest; an incompatible namespace is
+refused even if it would otherwise use the same embedding space.
 
 ### What a start calls, and in which order
 
 A service learns the profile of its index from the manifest it adopts, so it reads the ledger and adopts before it
-constructs the index it serves with. `ClickHouseManifestLedgerSuite` makes a start in this order on a namespace of
-layout 1.
+constructs the index it serves with. `ClickHouseManifestLedgerSuite` makes a start in this order with a queue to lay out in a compatible lexical namespace.
 
 1. `engine.createTables(...)`: the engine's own tables are all the ledger needs (`createTables(Nil)`); with the
    tables of an index of the namespace without a profile (`new ClickHouseRetrieval(namespace, None, ...).tables`:
@@ -338,7 +302,7 @@ layout 1.
 2. The layout, before anything else is written, as before this release: the service's unit that records its own
    layout with `index.migrate(view, None)` and the units that follow it, or `index.migrate(engine)`. An index
    without a profile is enough for it: `migrate` reads the namespace's jobs and writes their rows of the queue by the
-   profile each job names. A namespace of an earlier layout is laid out here and one of a later layout refused.
+   profile each job names. An incompatible lexical namespace is refused here.
 3. `engine.read(ledger.current)`: the adoption made last, or none.
 4. The embedding service is asked what it serves, with no unit open: a unit is bounded (60 s) and one that may write
    holds the process's queue of such units.
@@ -426,46 +390,43 @@ is what the store does with them.
   (512), and a semantic or hybrid query, which declares two kinds, under 256. A query whose prefixes do not fit
   sends the statement of the query without them: it reads the namespace, which is always right and costs what the
   namespace holds. Nothing is refused, and a hint never fails a query that would be answered without it.
-- **Statements and fields.** A query is one statement beside its unit's opening read, whatever the number of its
-  prefixes, and the engine's read of the recorded floor after it (three statements on the wire for a query in a unit
-  of its own, where they were two). Its request has the fields of the query without prefixes (today 51 for a query by one word in an index
-  without account control and 54 with it; 54 and 57 for a semantic query; 56 and 59 for a hybrid one of one word)
-  and, for each kind it reads under P prefixes in T tables, P + T - 2 more. The largest: 568 fields by words under
-  512 prefixes, 571 for a hybrid query under 256; in a unit that wrote rows of those kinds, where each table reads the
-  unit's rows beside it, 9 to 11 more, and 15 more for a text of the most words. That is at most about 600 of the
-  1 000 fields the server takes of a request, which the engine counts before it sends one.
+- **Statements and fields.** A page is one candidate statement beside the namespace identity check, the unit's
+  opening read and the engine's read of the recorded floor. For each kind it declares under P prefixes in T tables,
+  the request takes P + T - 2 more fields than a query without prefixes. Long lexical disjunctions travel as one
+  nested array parameter so a valid word plan fits beside the scope hints.
 - **`visible` and `outstanding`.** `visible` reads the one source it is given by its key and takes no part in the
   prefixes; `outstanding` takes no query.
 
 ## Search rules of this store
 
-The port leaves the lexical query language and ranking to the store (owner decision Q254); these are this store's.
+`ponygirls.retrieval.lexical.LexicalRule` is the analyzer, query compiler and exact evaluator. ClickHouse has no
+word tokenizer, parser, stemmer or word scorer. Each indexed or parked chunk keeps its ordered raw segments
+separately from the embedding body and provenance. The source content digest includes `segmentsDigest` (raw order,
+case and boundaries). A publication names the immutable indexed stage, never the current head in its place.
 
-- **Words, rule `words-v1`** (`Words`). A word is a longest run of letters and digits (Unicode categories L and N) of
-  the text after `toLowerCase(Locale.ROOT)`; everything else separates words, NUL and a lone surrogate included. No
-  stemming (`run` does not find `running`), no stop words, no query syntax (quotes, `or`, `-` are separators or
-  words). A chunk matches when it holds every word of the text; its score is the number of its words that are words
-  of the text. An empty text matches every chunk with score 0; a text without a word matches none. The JVM applies
-  the rule, when a chunk is written and when a query is asked: a chunk's words are stored beside its text, joined by
-  spaces, and the server's text index (`splitByNonAlpha`, `lower`) splits them at those spaces only. It is the rule
-  of the in-memory index, and `ClickHouseSearchSuite` holds the two equal, query by query. It is not PostgreSQL's
-  (English stemming, stop words, `websearch` syntax, cover-density ranks). A text has as many words as its 2048
-  characters allow. ClickHouse documents the function that asks the text index (`hasAllTokens`) as taking at most 64
-  words, so a longer text is asked in several calls of at most 64 words each, joined by AND
-  (`RetrievalStatements.WordsPerCall`); the pinned server took 400 words in one call, so the bound was not met there.
-- **The semantic leg is exact** (P9 of the design): the cosine distance of every vector that the publications in
-  scope name, computed in double precision over the single-precision components, each source by its nearest chunk,
-  the nearest `candidatesPerLeg` sources. No approximate index: under a scope the server would not use one [2.6].
-  Nothing is missed; the cost is that of reading those vectors.
-- **Hybrid** adds the `candidatesPerLeg` chunks that match the text best and fuses both ranks as `Fusion.rank` does
-  (reciprocal ranks with `CandidatePolicy.reciprocalRankConstant`), in the statement.
-- **Order.** By score, then by the source's id in the port's order. Of one source's chunks with equal scores the first
-  in the source's order is the hit (the in-memory index and PostgreSQL take the first by chunk id), and equal
-  candidates of a hybrid query are ranked in the order of their sources and then of their chunks.
-- **Settings.** A statement of the index adds one setting to those the engine sends with every statement:
-  `join_use_nulls = 0` on the ranked queries, whose join leaves a source without a publication its row. The engine's
-  settings table has the rest; `max_limit_for_vector_search_queries` and `vector_search_filter_strategy` do not
-  matter while no vector index exists.
+- **Representation.** `terms Array(String)` stores complete library terms, `term_keys Array(String)` their complete
+  SHA-256 prefilter keys in unpadded base64url. For each term, `posting_data Array(UInt64)` keeps its distinct-origin
+  frequency, plain position count and positions, then parts count and positions. A position is `(segment << 32) |
+  ordinal`. Index size grows with term bytes and occurrences; nothing clips a term or the position lists. Chunk
+  inserts are grouped by row count and weight, including UTF-8 bytes of all strings and 8 bytes per packed integer.
+- **Lexical.** Scope selects immutable stages. For each positive clause `hasAll(term_keys, necessaryKeys)` narrows
+  the chunks to read, OR across clauses. More than 16 branches are passed as one array disjunction. An empty positive
+  requirement means no safe narrowing. On indexed chunks the pinned server supports the bloom skip index for direct
+  `hasAll` (in `EXPLAIN indexes=1` on 100,000 distinct single-key rows, one of 12 granules survived). Parked chunks
+  use a scoped scan. A key match, even an exact key-array match, never decides membership or credit. The process
+  runs `LexicalRule.evaluate` against the stored postings: a nonmatch and a zero-credit match are distinct. A listing
+  or negative-only search can read every scoped chunk. `total` counts matching sources before paging.
+- **Semantic and hybrid.** Exact cosine distances over the scoped publication vectors, double arithmetic over the
+  stored single-precision components. The semantic window is the nearest source representatives, the lexical window
+  the highest positive-credit chunks. A typed minus cannot veto a nearest candidate. `Fusion.rank` orders the union
+  by credit and distance, breaks ties by encoded source id then ordinal, and keeps one best chunk per source. Scope,
+  publication and pending refer to the same snapshot. `visible` tests delivery eligibility, not textual membership.
+- **Read refusal.** At most 8,192 candidate chunks and 8 MiB of escaped JSON candidate strings (including one
+  separator byte per row) may travel to the process per search. Both bounds are inclusive and apply before exact
+  matching and paging; the extra row detects overflow. Beyond either bound the adapter refuses the whole search
+  with `unavailable`, never a partial page or total. This bounds transfer, not server work: scope scans versions,
+  broad keys can select most chunks and the nearest leg can scan every served vector. The engine's own statement
+  deadline, memory/transport limits and failure codes still apply.
 
 ## Account-controlled indexing
 
@@ -510,7 +471,7 @@ JSON body.
   most 8 192 bytes by the port's bound, `RetrievalChecks.MaxSourceIdBytes`: its key is the namespace's key, `/` and
   at most 10 923 letters, about 11 KiB of the 131 072 bytes the engine takes of a key in a read, so the engine refuses
   no key of an id the port admits; a longer id is `invalid` before anything is sent, where before the bound its key
-  travelled, and from about 98 000 bytes of id on the engine refused it with a bare argument error), the words of a
+  travelled, and from about 98 000 bytes of id on the engine refused it with a bare argument error), the positive digest keys of a
   query, its vector, the terms of its principals and
   filters (44 characters each, whatever the labels' length), the keys of the owners one statement of `putAll` or
   `outstanding` asks the preferences of (1 000 at the most, 64 characters each with the account adapter's keys).
@@ -524,8 +485,8 @@ JSON body.
 - **`accepted` of a claim of another profile's job** is `unavailable` ("no profile for the claim"), as `accept` is in
   every store: the vectors are in the table of the profile's dimension, which an index of another profile does not
   read. The in-memory index and PostgreSQL return them.
-- **A version's chunks are known by a digest of their UTF-8 bytes**, as in PostgreSQL: chunks that differ only in text
-  that cannot be encoded are the same version here and a `conflict` in the in-memory index.
+- **Immutable contents.** A version pins the original id, body and provenance of each chunk plus the digest of its
+  ordered raw lexical segments. A lexical rebuild is not a new source version.
 - **P8, P9** of the design (ranking, the semantic leg): stated above. **P14**: the lease is on the one server's clock.
 - **`purge` deletes every live row of the source, not its bytes.** The port says it "deletes everything the index
   holds of the source". Here no query, claim or later projection can reach anything of a purged source, but the
@@ -551,6 +512,9 @@ JSON body.
   unit, which holds the queue as a claim did ("The poll as the store's own claim").
 
 ## Measured
+
+Historical measurements below predate lexical layout 3. They do not measure key narrowing, posting transfer or
+in-process exact evaluation, and statement counts predate the rule check.
 
 On the runner's owned server (nixpkgs ClickHouse 26.10.4.207, a process on this host, 128 cores, data on the root
 disk, ext4 on a virtual disk), through `index.units(engine)` with the engine's production bounds, by
@@ -942,10 +906,9 @@ they fail without its environment.
   opening read and nothing else, for an id of 8 193 bytes and for one of 200 000, beyond what a read of the engine
   takes of a key; `putAll` of such a source among two others reads the rows of the two by one range before `put`'s
   refusal; `outstanding` of a held source and such a source sends what it sends for the held source alone.
-- **The search rules** (`ClickHouseSearchSuite`): `words-v1` and the ranking of a corpus held against the in-memory
-  index query by query (hits, totals, `pending`, scores); texts of 63 to 409 words, by words and in a hybrid query,
-  held against it the same way; account control over preference rows of both shapes. `RetrievalStatementsTest` reads
-  the statements' text, without a server: a text of any number of words is asked in calls of at most 64.
+- **The search rules** (`ClickHouseSearchSuite`): corpus comparisons with the in-memory index, including scoped
+  hybrid rankings, long queries and terms, and the row/byte refusals. `RetrievalStatementsTest` checks the clause
+  key predicates; the ordinary port contract runs on the owned server.
 - **The account adapter's rows** (`ClickHouseAccountLayoutSuite`, one case, the only one that knows that adapter): an
   account that opted out is not found and is found again once it opts in, at the snapshot of the unit that asks and
   inside one unit; its job is due and its claim fenced by the same rows.
