@@ -1,4 +1,6 @@
-package ponygirls.retrieval
+package ponygirls.retrieval.postgres
+
+import ponygirls.retrieval.*
 
 /** Whether every candidate of a fusion has a stored vector. `Required`: each has one, as every caller's candidates
   * had before the value. `Optional`: a candidate may have none (`embedding` is NULL): it has no distance, takes no
@@ -17,7 +19,7 @@ object CandidateSql {
     value
   }
   def annDistance(dimensions: Int,embeddingColumn: String): String = {
-    Vectors.dimensions(dimensions)
+    ponygirls.retrieval.Vectors.dimensions(dimensions)
     s"l2_normalize(${column(embeddingColumn)})::halfvec($dimensions) <=> l2_normalize(?::vector)::halfvec($dimensions)"
   }
   def score(mode: RetrievalMode): String = mode match {
@@ -67,7 +69,7 @@ object CandidateSql {
   }
   val configureStatements: List[String] = List(
     "SET LOCAL hnsw.iterative_scan = strict_order",
-    s"SET LOCAL hnsw.ef_search = ${CandidatePolicy.efSearch}",
-    s"SET LOCAL hnsw.max_scan_tuples = ${CandidatePolicy.maxScanTuples}",
-    s"SET LOCAL hnsw.scan_mem_multiplier = ${CandidatePolicy.scanMemoryMultiplier}")
+    s"SET LOCAL hnsw.ef_search = ${PostgresCandidatePolicy.efSearch}",
+    s"SET LOCAL hnsw.max_scan_tuples = ${PostgresCandidatePolicy.maxScanTuples}",
+    s"SET LOCAL hnsw.scan_mem_multiplier = ${PostgresCandidatePolicy.scanMemoryMultiplier}")
 }

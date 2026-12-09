@@ -46,7 +46,7 @@ class HeldStatementTest extends munit.FunSuite {
     read(c)
   }
 
-  for((scan,threshold) <- List("exact" -> CandidatePolicy.exactScanChunks,"approximate" -> 0); mode <- List(RetrievalMode.Semantic,RetrievalMode.Hybrid))
+  for((scan,threshold) <- List("exact" -> PostgresCandidatePolicy.exactScanChunks,"approximate" -> 0); mode <- List(RetrievalMode.Semantic,RetrievalMode.Hybrid))
     test(s"the query vector of a $mode page by the $scan scan is a parameter of type vector") {
       val f=published(threshold)
       asked(f,mode) { c =>
