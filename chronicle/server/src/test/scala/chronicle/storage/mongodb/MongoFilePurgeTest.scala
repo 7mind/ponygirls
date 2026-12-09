@@ -165,4 +165,35 @@ final class MongoFilePurgeTest extends munit.FunSuite {
     assert(lookups.forall(probe => probe.getNumber("keysExamined").intValue <= 1 && probe.getNumber("docsExamined").intValue <= 1), lookups.map(_.toJson).mkString("\n"))
     assertEquals(storage.reading(unit => UploadRows.uncleaned(unit, "a", Uploads.sourceKey(identity))), None)
   }}
+
+  test("the removal keeps the unit's documents and index entries as it keeps its bytes: a purge under bounds of a few documents") { MongoFixture { fixture =>
+    val bounds = UnitBounds(documents = 16, indexEntries = 64)
+    val small = limits.copy(unit = bounds)
+    val all = owned.filterNot(_ == Ingests.collection)
+    var held = Vector.empty[(Int, Int)]
+    def counts: (Int, Int) = {
+      val rows = all.map(collection => fixture.db.rows(collection.name).size -> collection.entries)
+      (rows.map(_._1).sum, rows.map((count, entries) => count * entries).sum)
+    }
+    val seam = new UnitSeam {
+      def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = work
+      def part(part: StagedPart): Unit = ()
+      def left(name: String): Unit = if (name == "deletePurged") held :+= counts
+    }
+    val storage = started(fixture, seam, small)
+    val uploads = storage.uploads(config, UploadPolicy.production)
+    val identity = source()
+    val created = uploads.open("a", declaration(identity, 0, first, None)).uploadId
+    send(uploads, "a", created, part(0, first))
+    val receipt = uploads.commit("a", created)
+    val open = uploads.open("a", declaration(identity, 1, first ++ delta, Some(first))).uploadId
+    send(uploads, "a", open, part(0, delta))
+    assert(storage.mutations.mutate("a")(_.purge(receipt.sessionId)))
+    val start = counts
+    assert(start._1 > bounds.documents, s"more documents than a unit may delete: $start")
+    storage.maintenance.deletePurged.unsafeRunSync()
+    nothing(fixture)
+    val removed = (start +: held).zip(held).map((before, after) => (before._1 - after._1, before._2 - after._2))
+    assert(removed.size > 1 && removed.forall((documents, entries) => documents <= bounds.documents && entries <= bounds.indexEntries), s"documents and index entries removed by each unit: $removed")
+  }}
 }
