@@ -17,10 +17,10 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
   private val sources = unit.in(MongoRetrieval.Sources)
   private val queries = index.queries
 
-  /** For one batch, server execution is bounded by the smaller of caller time remaining and `statementLimit`,
-    * also clipped by the unit's remaining time. For several batches MongoDB spends that first command's allowance
-    * cumulatively across continuations, excluding wire time. A multi-batch read can finish after the caller's
-    * deadline, with at most the initial allowance of server execution past it. A stalled socket is bounded by the
+  /** Every read asks the server for the smaller of the caller's remaining time and `statementLimit` as its execution
+    * allowance, also clipped by the unit's remaining time. MongoDB counts the allowance cumulatively across a
+    * cursor's continuations, without wire time, and enforces it at its interrupt points only, so a read can finish
+    * after the caller's deadline and no ceiling is stated for how long after. A stalled socket is bounded by the
     * store's socket timeout. Check the caller's time after each read and refuse `deadline-exceeded` if it is over. */
   private final class Deadline(budget: ValuesBudget) {
     private val started = System.nanoTime()

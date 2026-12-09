@@ -338,11 +338,12 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
   selection. Rejection fetches no page. Hydration uses the selected revision and ordinal in the same unit: an
   accepting callback may write unrelated data, but if an adapter write replaces a selected revision, the page
   refuses `invalid`. A missing revision without such a write is corruption. Unrestricted reads skip measurement.
-  A single-batch read asks for the smaller of the caller's remaining time and `ReadUnit.statementLimit` for
-  server execution; the runtime also clips this allowance to the remaining unit time. For a multi-batch read,
-  MongoDB applies the first command's allowance cumulatively across continuations, excluding time the batches
-  spend on the wire. The read can finish after the caller's deadline, with at most that first allowance of
-  server execution past it. A stalled socket ends at the store's socket bound, not at the caller's time.
+  Every read, of one batch or of several, asks the server for the smaller of the caller's remaining time and
+  `ReadUnit.statementLimit` as its execution allowance; the runtime also clips this allowance to the remaining unit
+  time. MongoDB counts that allowance cumulatively across a cursor's continuations, without the time the batches
+  spend on the wire, and enforces it at its interrupt points only: a read can therefore finish after the caller's
+  deadline, and this adapter states no ceiling for how long after. A stalled socket ends at the store's socket
+  bound, not at the caller's time.
   The caller's time is checked after every read: a read that arrives late, successful or not, refuses
   `unavailable/deadline-exceeded` and returns no page.
 
