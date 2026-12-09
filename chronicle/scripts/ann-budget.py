@@ -349,20 +349,25 @@ class Browser:
 
 class ServerLog:
     """The server log of the script's cluster, read forward. A backend writes the line of a statement itself, before it
-    runs the statement. A read ends the run where the log cannot be what was written: it is shorter than what was
-    read of it, a line is neither a line of the prefix nor the continuation of one, or a backend's lines are not
-    numbered one after another (lines were lost). A line that has no end yet is left for the next read."""
+    runs the statement. A read ends the run where the log cannot be what was written: it is missing or cannot be
+    read or decoded, it is shorter than what was read of it, a line is neither a line of the prefix nor the
+    continuation of one, or a backend's lines are not numbered one after another (lines were lost). A line that has
+    no end yet is left for the next read."""
     def __init__(self):
         self.path, self.offset, self.numbers, self.last = DATA / 'postgres.log', 0, {}, None
 
     def read(self, where):
         """The statements that the service's role sent since the last read, in the log's order: (backend, text).
         `where`: what the read is for, which begins the message of a log that cannot be read."""
-        assert self.path.stat().st_size >= self.offset, f'{where}: {self.path} is shorter than the {self.offset} bytes read of it'
-        with self.path.open('rb') as log:
-            log.seek(self.offset); data = log.read()
-        data = data[:data.rfind(b'\n') + 1]; self.offset += len(data); records = []
-        for line in data.decode().split('\n')[:-1]:
+        try:
+            assert self.path.stat().st_size >= self.offset, f'{where}: {self.path} is shorter than the {self.offset} bytes read of it'
+            with self.path.open('rb') as log:
+                log.seek(self.offset); data = log.read()
+            data = data[:data.rfind(b'\n') + 1]; lines = data.decode().split('\n')[:-1]
+        except (OSError, UnicodeDecodeError) as error:
+            raise RuntimeError(f'{where}: {self.path} cannot be read: {error}') from error
+        self.offset += len(data); records = []
+        for line in lines:
             if line.startswith('\t'):
                 assert self.last is not None, f'{where}: {self.path} begins with the continuation of a line'
                 self.last[2] += '\n' + line[1:]; continue
