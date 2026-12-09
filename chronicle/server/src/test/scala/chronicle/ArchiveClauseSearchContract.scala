@@ -89,6 +89,12 @@ private[chronicle] trait ClauseSearchFixtures { self: munit.FunSuite =>
     result.page
   }
   protected def ids(result: ArchiveSearchResult): List[UUID] = page(result).rows.map(_.head.id)
+  /** What a request answered, or how it was refused: the page's sessions, its total and whether a page follows; or
+    * the refusal's code and detail. A case that expects an answer without a hidden session compares this, so that
+    * its failure says which of the two the hidden session came to: a row or a count, or a refusal. */
+  protected type Answer=Either[(String,String),(List[UUID],Long,Boolean)]
+  protected def answer(read: => ArchiveSearchResult): Answer =
+    try { val result=read; Right((ids(result),result.page.total,result.page.nextCursor.nonEmpty)) } catch { case refused: DomainError => Left((refused.code,refused.detail)) }
   protected def row(result: ArchiveSearchResult,session: UUID): ArchiveRow = result.page.rows.find(_.head.id==session).getOrElse(fail(s"the session $session is no row"))
   protected def places(result: ArchiveSearchResult,session: UUID): List[ArchiveSourceMatch] = result.evidence.find(_.sessionId==session).getOrElse(fail(s"the session $session is no row")).matches
   protected def cursorJson(value: String): Json = Wire.parse(new String(Base64.getUrlDecoder.decode(value),UTF_8))
@@ -391,6 +397,23 @@ abstract class ArchiveClauseSearchContract(adapter: StoreAdapter,ranking: String
     assertEquals(found("harbour OR (project:elsewhere AND absent)"),(Set(own,elsewhere,shared),3L),"a field of another clause does not restrict this one")
     s.chooseIndexing("b",false)
     assertEquals(found("harbour"),(Set(own,elsewhere),2L),"an owner whose indexing is off")
+  }}
+
+  test("ruling 6 of the unit (who may be found): a member of one group finds nothing of an owner who is a member of another group alone: reader a, in a group with owner b, finds b's session by a word and by meaning, and neither the session of owner c with the word in a piece nor the one with the word in its title alone, as a row or in a count, where c is in a group with d and a is not; d finds both of c's") { adapter.store(ClaimOrderFixtures.withUsers(Fixtures.config(),"d")) { s =>
+    // On PostgreSQL `share` makes a group of the two: a and b are the members of one, c and d of another, and no
+    // group holds a and c. (The in-memory archive's `share` is a relation of pairs: there d reads c's and a reads b's.)
+    s.share("b","a"); s.share("c","d")
+    val shared=publish(s,"b",head("lamp notes",List("a copper lamp")),_ => east)
+    val pieced=publish(s,"c",head("coin notes",List("a copper coin")),_ => at(0.1))
+    val titled=publish(s,"c",head("copper ledger",List("an iron gate")),_ => at(0.2))
+    // Reader a: b's session alone, in a page of one row (which a count of a hidden session would give a next page),
+    // in a whole page and by meaning.
+    assertEquals((answer(search(s,card("copper",limit=1))),answer(search(s,card("copper"))),answer(search(s,card("mode:semantic copper")))),
+      (Right((List(shared),1L,false)),Right((List(shared),1L,false)),Right((List(shared),1L,false))): (Answer,Answer,Answer))
+    // The control, and the same rule from the other group: the member of c's group finds both of c's, in the default
+    // mode (the one by its piece, the other by its title and by its piece in the window) and by meaning, and
+    // nothing of b's.
+    for(mode <- List("","mode:semantic ")) assertEquals(answer(search(s,card(s"${mode}copper"),reader="d")).map((found,total,more) => (found.toSet,total,more)),Right((Set(pieced,titled),2L,false)),mode)
   }}
 
   test("OR.R40: an expression whose every clause is dropped is answered with no row and a total of zero, by relevance and over candidate sets, and asks for no vector") { withStore { s =>
