@@ -44,7 +44,7 @@ private[postgres] object SchemaSnapshot {
         array_to_string(array(SELECT a.attname FROM unnest(k.conkey) WITH ORDINALITY u(n,i) JOIN pg_attribute a ON a.attrelid=k.conrelid AND a.attnum=u.n ORDER BY u.i),','),
         array_to_string(array(SELECT a.attname FROM unnest(k.confkey) WITH ORDINALITY u(n,i) JOIN pg_attribute a ON a.attrelid=k.confrelid AND a.attnum=u.n ORDER BY u.i),',')
       FROM pg_constraint k JOIN pg_class child ON child.oid=k.conrelid JOIN pg_class parent ON parent.oid=k.confrelid JOIN pg_namespace n ON n.oid=child.relnamespace
-      WHERE k.contype='f' AND n.nspname=current_schema() AND child.relname LIKE 'pony\_retrieval\_%'""")(r => ForeignKey(r.getString(1),r.getString(2),r.getString(3).split(',').toList.zip(r.getString(4).split(',').toList)))
+      WHERE k.contype='f' AND n.nspname=current_schema() AND child.relname LIKE 'pony\_retrieval\_%' ORDER BY 1,2,3,4""")(r => ForeignKey(r.getString(1),r.getString(2),r.getString(3).split(',').toList.zip(r.getString(4).split(',').toList)))
     assert(rows.contains(SourcesTable) && foreignKeys.forall(fk => rows.contains(fk.child) && rows.contains(fk.parent)),"retrieval schema not found")
     SchemaSnapshot(rows,foreignKeys)
   }
