@@ -3,7 +3,7 @@ package manure
 import cats.effect.{IO, Resource}
 import cats.effect.std.Semaphore
 import cats.syntax.all.*
-import manure.storage.{ConfinedDirectory, ConfinedFile, RootLease}
+import manure.storage.RootLease
 import java.io.IOException
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 
@@ -470,13 +470,13 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   })
   def contentInfo(id: String,grant: Option[String],password: Option[String],identity: Option[Identity]): IO[Artifact] =
     reading(read(tx => authorized(tx,id,grant,password,identity)))
-  def openContent(id: String,path: String,grant: Option[String],password: Option[String],identity: Option[Identity]): Resource[IO,(Artifact,ConfinedFile)] =
+  def openContent(id: String,path: String,grant: Option[String],password: Option[String],identity: Option[Identity]): Resource[IO,(Artifact,OpenedPayload)] =
     // The pinned file keeps ownership after the process gate is released for
     // streaming. The enclosing service lease outlives HTTP resource drainage.
     // Authorization is checked at each new open.
-    Resource.eval(IO(new java.util.concurrent.atomic.AtomicReference[ConfinedFile](null))).flatMap { acquired =>
+    Resource.eval(IO(new java.util.concurrent.atomic.AtomicReference[OpenedPayload](null))).flatMap { acquired =>
       def cleanup: IO[Unit] = IO.blocking(Option(acquired.getAndSet(null)).foreach(_.close()))
-      Resource.makeFull[IO,(Artifact,ConfinedFile)] { poll =>
+      Resource.makeFull[IO,(Artifact,OpenedPayload)] { poll =>
         val acquire = reading(read { tx =>
           val a = authorized(tx,id,grant,password,identity)
           val file = payloads.open(a,path)
