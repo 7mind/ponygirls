@@ -41,12 +41,12 @@ final class MongoStorage(store: MongoStore, policy: ProjectionPolicy, retrieval:
         if (activity != activityProjectId) throw Fault("config", "activity namespace mismatch")
       }
     }
-    // Shared layouts have their own units; validate the service binding before preparing them and again at commit.
-    store.read(check)
-    MongoAccounts.initialize(store)
-    MongoRetrieval.prepare(store)
+    MongoAccounts.prepareCollections(store)
+    MongoRetrieval.prepareCollections(store)
     store.write { unit =>
       check(unit)
+      MongoAccounts.initializeLayout(unit)
+      MongoRetrieval.initialize(unit)
       if (value(unit, LayoutKey).isEmpty) set(unit, LayoutKey, LayoutVersion.toString)
       if (value(unit, ActivityKey).isEmpty) set(unit, ActivityKey, activityProjectId)
     }

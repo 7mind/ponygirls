@@ -5,7 +5,8 @@ import haystack.domain.QualifiedId
 import haystack.storage.{ImportProgress, ImportRules, ImportSource, ImportState, RecordedWrite, RevisionSnapshot, StoreImport, TransferRefusal, TransferRefused}
 import ponygirls.auth.AccountRecord
 import ponygirls.auth.mongodb.MongoAccounts
-import ponygirls.mongodb.{Doc, MongoStore, ReadUnit, Stored, WriteUnit}
+import ponygirls.mongodb.{Doc, MongoStore, Query, ReadUnit, Stored, WriteUnit}
+import ponygirls.retrieval.mongodb.MongoRetrieval
 
 /** A piece and its progress are one transaction. The target's own retirement marker is not a source retirement. */
 private[mongodb] final class MongoImport(store: MongoStore, items: MongoItemRepository) extends StoreImport {
@@ -26,8 +27,8 @@ private[mongodb] final class MongoImport(store: MongoStore, items: MongoItemRepo
     "item" -> Doc.optional(marker.open)(open => text(open.key.qualified)), "revision" -> Doc.optional(marker.open)(open => Doc.long(open.revision)),
     "createdAt" -> Doc.optional(marker.open)(open => text(open.createdAt.toString)), "createdBy" -> Doc.optional(marker.open)(open => text(open.createdBy))))
 
-  // On this dedicated database only adapter units write data: a prepared head at zero is still empty.
-  private def empty(unit: ReadUnit): Boolean = unit.head == 0L
+  private def empty(unit: ReadUnit): Boolean =
+    !Collections.exists(name => unit.in(name).first(Query.all).nonEmpty) && !MongoAccounts.hasData(unit) && !MongoRetrieval.hasData(unit)
   private def number(layout: Option[String]): Option[Int] = layout.collect { case Numbered(n, _) => n.toInt }
   private def importing(unit: ReadUnit): Marker = {
     if (!value(unit, LayoutKey).contains(ImportingLayout)) refuse(TransferRefusal.NotImporting)
@@ -51,6 +52,7 @@ private[mongodb] final class MongoImport(store: MongoStore, items: MongoItemRepo
   def beginImport(activityProjectId: String, source: ImportSource, resume: String): IO[Unit] = IO.blocking {
     QualifiedId.encodeComponent(activityProjectId)
     prepare(store)
+    MongoAccounts.prepareCollections(store)
     store.write { unit =>
       if (!empty(unit)) refuse(TransferRefusal.TargetOccupied)
       set(unit, LayoutKey, ImportingLayout)
@@ -87,10 +89,7 @@ private[mongodb] final class MongoImport(store: MongoStore, items: MongoItemRepo
     marker
   }
   def importAccounts(sequence: Long, records: Vector[AccountRecord], resume: String): IO[Unit] =
-    IO.blocking {
-      store.read(unit => next(unit, sequence))
-      MongoAccounts.initialize(store)
-    } *> piece(sequence, resume) { (unit, marker) =>
+    piece(sequence, resume) { (unit, marker) =>
       TransferRefused.accounts(MongoAccounts.imported(unit, records))
       marker
     }

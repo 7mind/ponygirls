@@ -813,8 +813,8 @@ this bounds combined projection work without changing the item or its history. T
 and the configured time limits. A projection or import piece beyond a bound leaves no partial writes.
 
 The import port takes the PostgreSQL store's revisions, recorded writes and accounts, with the progress
-marker committed together with each piece. Only a fresh database is an import target. An unfinished
-or retired target refuses startup. There is no MongoDB transfer source or models readings store.
+marker committed together with each piece. Only a database without service data or a service binding is an import
+target. Shared layout markers are not data. An unfinished or retired target refuses startup. There is no MongoDB transfer source or models readings store.
 
 Run `nix develop .#chronicle --command bash haystack/scripts/test-mongodb.sh` for the MongoDB contract
 legs, including imports from memory and PostgreSQL. The runner owns both the MongoDB replica set and

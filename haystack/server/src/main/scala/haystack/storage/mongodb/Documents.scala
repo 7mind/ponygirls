@@ -46,7 +46,8 @@ private[storage] object Documents {
     "document" -> text(value.documentCanonical), "metadata" -> metadata(value.metadata))
   def storedItem(key: ItemKey, held: Stored): StoredItem = {
     val canonical = held.text("document")
-    StoredItem(key, held.long("revision"), DocumentCodec.decodeStored(canonical), canonical, metadata(held))
+    val document = try DocumentCodec.decodeStored(canonical) catch { case f: Fault if f.code == "invalid-document" => broken("item document") }
+    StoredItem(key, held.long("revision"), document, canonical, metadata(held))
   }
   def ledger(key: String, value: RecordedWrite): BsonDocument = {
     val outcome = value.outcome.fold(

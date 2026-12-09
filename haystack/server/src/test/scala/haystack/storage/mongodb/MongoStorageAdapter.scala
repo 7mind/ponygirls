@@ -47,6 +47,8 @@ object MongoStorageAdapter extends StorageAdapter {
     private val ledger = new MongoManifestLedger(HaystackStorage.IndexNamespace)
     def open(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MongoStorage = MongoStorage(store, policy, profile, indexing)
     override def serving(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): MongoStorage = open(policy, profile, indexing)
+    override def source(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage & StoreExport =
+      new ObservedImport(open(policy, profile, indexing), store)
     override def target(policy: ProjectionPolicy, profile: Option[RetrievalProfile], indexing: IndexingPolicy): HaystackStorage & StoreImport & StoreExport =
       new ObservedImport(open(policy, profile, indexing), store)
     def unbound(profile: Option[RetrievalProfile]): IO[(ItemRepository, RetrievalStore)] = IO.blocking {

@@ -26,6 +26,7 @@ final class MongoLoginAttemptsHttpTest extends LoginAttemptsHttpContract(MongoSt
 final class MongoQueryRequestHttpTest extends QueryRequestHttpContract(MongoStorageAdapter)
 final class MongoStaticAssetsHttpTest extends StaticAssetsHttpContract(MongoStorageAdapter)
 final class MongoStoreFailureHttpTest extends StoreFailureHttpContract(MongoStorageAdapter)
+final class MongoStoreExportTest extends StoreExportContract(MongoStorageAdapter)
 final class MongoStoreImportTest extends StoreImportContract(MongoStorageAdapter)
 final class MongoFromMemoryTransferTest extends StoreTransferContract(MemoryStorageAdapter, MongoStorageAdapter)
 final class MongoFromPostgresTransferTest extends StoreTransferContract(PostgresStorageAdapter, MongoStorageAdapter)
