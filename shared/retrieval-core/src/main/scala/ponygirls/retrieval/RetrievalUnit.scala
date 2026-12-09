@@ -28,7 +28,7 @@ trait RetrievalReads {
   def requireCurrent(claim: WorkClaim): Unit
   /** One page of the query's results, the count and `pending`, all of one state of the index. A source is found once,
     * by its best chunk; hits are ordered by score, then source id. `limit` at least 1, `offset` at least 0, at most
-    * [[RetrievalUnit.MaxQueryLength]] UTF-16 code units of query text and [[RetrievalUnit.MaxFilters]] filters, `now` within
+    * [[RetrievalUnit.MaxQueryLength]] UTF-16 code units of query text and [[RetrievalUnit.MaxFilters]] filter leaves, `now` within
     * [[EpochSeconds]]' bounds, else `invalid`.
     *
     * Lexical searches the heads in scope. [[lexical.LexicalRule.compileWeb]] compiles the original query text;
@@ -57,7 +57,7 @@ trait RetrievalReads {
     * and embedding space, never a relabeled head. NUL in any search text is `invalid`; malformed surrogate code units
     * separate lexical words. A semantic mode's profile and vector checks precede the NUL refusal.
     *
-    * '''A query that gives id prefixes''' ([[RetrievalQuery.under]]). The prefixes are a hint and never a filter of
+    * '''A query that gives id prefixes without `among`''' ([[RetrievalQuery.under]]). The prefixes are a hint and never a filter of
     * their own. When they hold every source in the query's scope, the query answers exactly what the same query
     * without them answers, on every store: the same hits, count and `pending`. When they do not, it answers what the
     * query without them would answer if some of the sources in its scope that lie under none of the prefixes were not
@@ -107,6 +107,11 @@ trait RetrievalReads {
     * sources it asks about. What the answer costs is each store's own: reads of many sources at a time (the
     * in-memory index, ClickHouse) or statements for each source (PostgreSQL). */
   def outstanding(sources: Seq[SourceProjection]): Outstanding
+  /** A bounded page of raw attribute values and distinct-source counts; selection, admission charge and
+    * delivery share the unit's snapshot. See `shared/retrieval-core/T2.md` for the order, budgets and scope. */
+  def values(query: ValuesQuery): List[ValueCount]
+  /** One bounded selection across all facet fields; admit the combined row charge before delivering any field. */
+  def facets(query: FacetsQuery): List[FacetValueCount]
 }
 /** The retrieval index of one namespace inside one unit of work of its caller, whatever stores it. An index has at most
   * one profile (embedding space and corpus policy); without one it serves lexical queries only.
@@ -127,7 +132,7 @@ trait RetrievalReads {
   * stores' common vocabulary (`ponygirls.storage.StorageFailureClass`); they are no [[RetrievalError]].
   *
   * '''Units that only read.''' [[RetrievalReads]] holds the calls that write nothing: `accepted`, `requireCurrent`,
-  * `search`, both `visible` and `outstanding`. A unit of work that makes no other call only reads; an index offers such units an
+  * `search`, both `visible`, `outstanding`, `values` and `facets`. A unit of work that makes no other call only reads; an index offers such units an
   * entry of their own (`RetrievalStore.read`, [[MemoryRetrieval.read]]), whose view is [[RetrievalReads]] alone.
   *
   * '''Lexical identity.''' The first data of a namespace binds [[lexical.LexicalRule.id]] independently of its
@@ -145,7 +150,7 @@ trait RetrievalReads {
   * '''The bound of a source id.''' The UTF-8 form of a source's id has at most [[RetrievalChecks.MaxSourceIdBytes]]
   * bytes (8 192: bytes, not characters). A longer text is no id of the port, on every store: a call that looks a
   * source up or writes one by an id refuses a longer one as `invalid`, before it reads or writes anything by it:
-  * `put` and `putAll` (the projection's id), `remove`, `purge`, `purgeAll`, both `visible` (the hit's id), and
+  * `put` and `putAll` (the projection's id), `describe`, `remove`, `purge`, `purgeAll`, both `visible` (the hit's id), and
   * every call with a claim, `fail` among them (the claim's source). That holds also where the call does nothing for
   * an id the index does not hold. Where a call does not look at the id, it does not measure it either, as it does not
   * ask whether it can be encoded: `backfillPublishedOwners` in an index without account control does nothing
@@ -157,9 +162,10 @@ trait RetrievalReads {
   *
   * '''Scope.''' A source is in a query's scope when it is eligible, not archived unless the query includes archived
   * sources, not expired at the query's own `now` (compared exactly, no rounding: [[EpochSeconds]] bounds the digits
-  * of an expiry and of `now`), its audience holds at least one of the query's principals, and it has an attribute
-  * equal to each filter. The audience and the other conditions are those the units of work that ended before have
-  * written: nothing is cached. Scope is applied before every candidate limit, count and `pending`.
+  * of an expiry and of `now`), passes the query's admission and every filter, and belongs to `among` when present.
+  * Principal admission uses the audience; reader admission uses live enablement and group membership, independently
+  * of the audience and indexing preference. See `shared/retrieval-core/T2.md`. Scope is applied before every
+  * candidate limit, count and `pending`; a vector leg under `among` is exact.
   *
   * '''Account-controlled indexing.''' An index may be bound to the indexing preferences of the accounts that own
   * sources. Then a head is found by words, counted as `pending` and claimed only while it has owners and each of them
@@ -201,7 +207,7 @@ trait RetrievalUnit extends RetrievalReads {
     * with a profile, a job for the head is queued; the publication of the earlier version keeps serving semantic and
     * hybrid queries until the new one is published. The same version again changes no head and queues nothing.
     * An id of at most [[RetrievalChecks.MaxSourceIdBytes]] bytes, at most [[RetrievalUnit.MaxSourceChunks]] chunks
-    * with distinct ids, attributes with distinct keys and an expiry within [[EpochSeconds]]' bounds, else `invalid`;
+    * with distinct ids, attributes with distinct raw pairs and an expiry within [[EpochSeconds]]' bounds, else `invalid`;
     * the same version with other chunks, or in an account-controlled index with other owners than the version
     * already has, is a `conflict`. */
   def put(source: SourceProjection): Unit
@@ -212,6 +218,13 @@ trait RetrievalUnit extends RetrievalReads {
     * in-memory index and PostgreSQL, which measure an id at its turn), or before it projects any (ClickHouse, for
     * sources each given once): the refusal is the same, and nothing of an abandoned unit exists either way. */
   def putAll(sources: Seq[SourceProjection]): Unit
+  /** Replaces only the named head metadata, without changing its indexing progress. Nothing for a missing or removed
+    * head; `conflict` for a different version. The arguments are validated before looking up the head. */
+  def describe(id: String,expectedVersion: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit
+  /** Sets one namespace-local account fact (unknown accounts are disabled), without rewriting sources. */
+  def setAdmissionEnabled(account: String,enabled: Boolean): Unit
+  /** Sets one namespace-local group edge, without rewriting sources. */
+  def setAdmissionMembership(account: String,group: String,member: Boolean): Unit
   /** Account-controlled indexes only (nothing otherwise, whatever the id): attributes the source's publication when
     * it has no owners, as one written before the index was bound to preferences. `ownersForVersion` gets the version
     * the publication was built from and returns the accounts of exactly that version. A non-empty answer is stored

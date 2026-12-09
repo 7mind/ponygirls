@@ -294,7 +294,11 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   protected def projecting(source: SourceProjection, held: String => Option[SourceRow]): Projecting = {
     RetrievalChecks.sourceId(source.id)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
-    RetrievalChecks(source.attributes.map(_.key).distinct.size == source.attributes.size, "invalid", "duplicate projection attribute")
+    if (source.attributes.map(_.key).distinct.size != source.attributes.size) {
+      RetrievalChecks(source.attributes.distinct.size == source.attributes.size, "invalid", "duplicate projection attribute pair")
+      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+    }
+    if (source.admissionOwner.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     val expires = source.expiresAt.fold("")(Moment.code)
     val owners = if (controls) source.owners else Set.empty[String]
     (List(source.id, source.version) ++ owners).foreach(encodable)
@@ -316,11 +320,17 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     Projecting(source, key, keys, target, digest, old, changed, projected)
   }
 
+  def values(query: ValuesQuery): List[ValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def facets(query: FacetsQuery): List[FacetValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+
   /** The sources' rows by ranges of keys ([[held]]) and `put`'s own checks over them ([[projecting]]); then, for the
     * sources that have a row, their publications by ranges of keys. The owners' preferences are read only where a
     * head that is kept is parked, in one statement for all of them. */
   def outstanding(sources: Seq[SourceProjection]): Outstanding = {
     RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
+    if (sources.exists(source => source.admissionOwner.nonEmpty ||
+      (source.attributes.distinct.size == source.attributes.size && source.attributes.distinctBy(_.key).size != source.attributes.size)))
+      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     // A text that can name no source (beyond the bound of an id, or not encodable) has no key: `put` would refuse it,
     // so it is outstanding, and nothing is read for it.
     checkRule()
@@ -359,11 +369,12 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   /** The checks of a query's principals, time and filters that precede every read, and its scope as the statements
     * take it. */
   private def scopeOf(query: RetrievalQuery): Scope = {
-    Principals.check(query.principals)
+    val (principals,filters)=query.legacyScope
+    Principals.check(principals)
     val now = Moment.code(query.now)
-    query.principals.values.foreach(encodable)
-    query.filters.foreach { case AttributeFilter.Equal(_, value) => encodable(value.value) }
-    Scope(query.principals.values.toVector.map(SourceRow.principal).sorted, query.filters.map { case AttributeFilter.Equal(key, value) => SourceRow.attribute(key.value, value.value) }.distinct.sorted,
+    principals.values.foreach(encodable)
+    filters.foreach { case AttributeFilter.Equal(_, value) => encodable(value.value) }
+    Scope(principals.values.toVector.map(SourceRow.principal).sorted, filters.map { case AttributeFilter.Equal(key, value) => SourceRow.attribute(key.value, value.value) }.distinct.sorted,
       query.includeArchived, now)
   }
   private def inScope(scope: Scope, held: SourceRow): Boolean =
@@ -371,7 +382,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       held.terms.exists(scope.principals.contains) && scope.filters.forall(held.terms.contains)
 
   def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
-    Principals.check(query.principals)
+    Principals.check(query.principalsForLegacyScope)
     RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1 && query.filters.size <= RetrievalUnit.MaxFilters, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
@@ -447,6 +458,10 @@ private[clickhouse] object RetrievalViews {
 
 /** The whole index over a view of the engine that may write. */
 private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view: WriteView) extends RetrievalViews(index, view) with RetrievalUnit {
+  def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit =
+    throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
   private def newId(): String = UUID.randomUUID().toString
 
   /** Stages `rows` under a stage of their own and records it for the row that will name it. */

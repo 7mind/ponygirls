@@ -54,7 +54,7 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
         interrupted = (c: Connection) => {
           val reads = index.reads(c)
           new RetrievalReads {
-            export reads.{accepted, requireCurrent, visible, outstanding}
+            export reads.{accepted, requireCurrent, visible, outstanding, values, facets}
             def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
               val page = reads.search(query, vector)
               if (searches.incrementAndGet() == 1)
@@ -103,6 +103,8 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
       def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = called
       def visible(query: RetrievalQuery, id: String): Boolean = called
       def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = called
+      def values(query: ValuesQuery): List[ValueCount] = called
+      def facets(query: FacetsQuery): List[FacetValueCount] = called
       def outstanding(sources: Seq[SourceProjection]): Outstanding = called
     }
     val asked = Vector("type:fact", "", "mode:semantic type:fact", "mode:lexical deploy").map(input(_, evidence = true))

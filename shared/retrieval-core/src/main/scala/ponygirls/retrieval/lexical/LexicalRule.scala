@@ -3,6 +3,7 @@ package ponygirls.retrieval.lexical
 /** Pure release rule. Port admission, authorization, generation selection and embedding stay with the caller. */
 object LexicalRule {
   lazy val id: RuleId = RuleIdentity.id
+  private[retrieval] def fold(text: String): String = Words.fold(text)
   def analyze(segments: IndexedSeq[String]): LexDoc = Analysis.analyze(segments,id)
   def compileWeb(text: String): LexPlan = Compiler.web(text)
   def compileTerm(items: IndexedSeq[String]): TermPlan = Compiler.term(items)

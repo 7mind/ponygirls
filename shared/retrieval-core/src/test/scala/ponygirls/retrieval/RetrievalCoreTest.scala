@@ -48,6 +48,22 @@ class RetrievalCoreTest extends munit.FunSuite {
     assertEquals(Principals.of(Set("a","b")).hashCode,Principals.of(Set("b","a")).hashCode)
     assertNotEquals(Principals.one("a"),Principals.one("b"))
   }
+  test("T2: reader admission discards principals without producing an invalid Principals value") {
+    val original=Principals.one("legacy")
+    val changed=Principals.one("changed")
+    val q: RetrievalQuery=RetrievalQuery(principals=original,text="",mode=RetrievalMode.Lexical,
+      filters=Vector.empty,includeArchived=false,offset=0,limit=1,now=EpochSeconds(BigDecimal(0)))
+    assertEquals(q,new RetrievalQuery(principals=original,text="",mode=RetrievalMode.Lexical,
+      filters=Vector.empty,includeArchived=false,offset=0,limit=1,now=EpochSeconds(BigDecimal(0))))
+    assertEquals(q.principals,original)
+    assertEquals(q.copy(principals=changed).admission,changed)
+    val reader=q.withReader("reader")
+    val expected=SourceAdmission.Reader("reader")
+    assertEquals(reader.admission,expected)
+    assertEquals(reader.copy(limit=2).scope.admission,expected)
+    assertEquals(intercept[RetrievalError](reader.principals).code,"invalid")
+    assertEquals(intercept[RetrievalError](reader.copy(principals=changed)).code,"invalid")
+  }
   test("BA: a query's id prefixes are a non-empty set of non-empty texts, at most 512, one for each room of the largest query; a source lies under them when its id begins with one, and a query gives none unless it names some") {
     assertEquals(IdPrefixes.Max,512)
     val prefixes=(0 until IdPrefixes.Max).map(i => s"room-$i/").toSet

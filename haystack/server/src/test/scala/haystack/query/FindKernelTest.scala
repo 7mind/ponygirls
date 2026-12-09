@@ -3,7 +3,7 @@ package haystack.query
 import munit.FunSuite
 import java.time.Instant
 import ponygirls.losslessjson.LosslessJson as J
-import ponygirls.retrieval.{Outstanding, RetrievalError, RetrievalHit, RetrievalMode, RetrievalPage, RetrievalQuery, RetrievalReads, SourceProjection, UnavailableReason, WorkClaim}
+import ponygirls.retrieval.{FacetsQuery, FacetValueCount, Outstanding, RetrievalError, RetrievalHit, RetrievalMode, RetrievalPage, RetrievalQuery, RetrievalReads, SourceProjection, UnavailableReason, ValueCount, ValuesQuery, WorkClaim}
 import haystack.domain.*
 
 /** Blackbox-Atomic: the invariants of a find's input, which no store is asked to answer when they are broken, and the
@@ -59,6 +59,8 @@ class FindKernelTest extends FunSuite {
       def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = called
       def visible(query: RetrievalQuery, id: String): Boolean = called
       def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = called
+      def values(query: ValuesQuery): List[ValueCount] = called
+      def facets(query: FacetsQuery): List[FacetValueCount] = called
       def outstanding(sources: Seq[SourceProjection]): Outstanding = called
     }
     val items = Vector(item("p:a", "deploy one", 1), item("p:b", "other", 2))
