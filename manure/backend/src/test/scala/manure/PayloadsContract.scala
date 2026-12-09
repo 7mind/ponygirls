@@ -1,0 +1,340 @@
+package manure
+
+import cats.effect.{IO,Resource}
+import cats.effect.unsafe.implicits.global
+import io.circe.parser.parse
+import java.io.IOException
+import java.nio.file.{Files,Path}
+import scala.util.Using
+
+object PayloadsContract:
+  val limits = Limits()
+
+  trait Leg:
+    def resource: Resource[IO,Payloads]
+
+  /** A leg with physical namespace entries and the file-system publication fault windows. */
+  trait Filesystem extends Leg:
+    def directory: Resource[IO,Path]
+    def at(root: Path): Resource[IO,Payloads]
+    final def resource: Resource[IO,Payloads] = directory.flatMap(at)
+
+abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuite:
+  import PayloadsContract.*
+
+  private val directory = "資料"
+  private val filePath = s"$directory/nested/file.txt"
+  private val emptyPath = s"$directory/empty/file.txt"
+  private val emptyDirectory = s"$directory/empty-directory"
+  private val first = Exact.utf8("start")
+  private val last = Exact.utf8("end")
+  private val bytes = first ++ last
+  private val middle = 1L
+  private val block = 3
+  private val replace = Exact.utf8("ar")
+  private val badBytes = Exact.utf8("bad")
+  private val now = 1700000000.125
+
+  private def artifact(entries: Vector[ManifestEntry]): Artifact =
+    val total = Manifest.validate(entries,ArtifactKind.Directory,limits)
+    Artifact(SecretCodec.artifactId(),"payload-contract",ArtifactKind.Directory,Visibility.Public,"owner","token-id",
+      Exact.displayTime(now),now,None,None,UploadState.Uploading,total,entries.size,total,None,now,
+      Manifest.encode(entries),Vector.empty,None,None)
+  private def file(path: String, data: Array[Byte]): ManifestEntry =
+    ManifestEntry(path,false,data.length,SecretCodec.sha256(data))
+  private def specimen(): Artifact = artifact(Vector(file(filePath,bytes)))
+  private def emptyTree(): Artifact = artifact(Vector(ManifestEntry(emptyDirectory,true),file(emptyPath,Array.emptyByteArray)))
+  private def receipt(a: Artifact, offset: Long, data: Array[Byte]): Receipt =
+    Receipt(a.id,filePath,offset,data.length,SecretCodec.sha256(data))
+  private def run(body: Payloads => Unit): Unit =
+    leg.resource.use(p => IO.blocking { p.initialize(); body(p) }).unsafeRunSync()
+  private def stageFull(p: Payloads, a: Artifact): Unit =
+    p.stage(a); p.sidecar(a); p.write(a,filePath,0,bytes)
+  private def publish(p: Payloads, a: Artifact): Artifact =
+    p.publish(a.copy(state=UploadState.Publishing),NoFaults.apply)
+    a.copy(state=UploadState.Ready)
+  private def contents(p: Payloads, a: Artifact): Vector[Byte] =
+    Using.resource(p.open(a,filePath))(_.read(0,bytes.length).toVector)
+  private def refusesOpen(p: Payloads, a: Artifact, path: String): Unit =
+    intercept[Exception](Using.resource(p.open(a,path))(_ => ()))
+
+  test("initialize prepares namespaces and preserves staged and live content when repeated") { run { p =>
+    val staged = specimen()
+    val live = specimen()
+    stageFull(p,staged); stageFull(p,live); publish(p,live)
+    p.initialize()
+    assert(p.complete(staged,false))
+    assert(p.complete(live,true))
+  }}
+  test("stage supplies nested directories and empty files but does not publish them") { run { p =>
+    val a = emptyTree()
+    assert(!p.structureComplete(a,false))
+    p.stage(a)
+    assert(p.structureComplete(a,false))
+    assert(p.complete(a,false))
+    assert(!p.complete(a,true))
+    refusesOpen(p,a,emptyPath)
+    val ready = publish(p,a)
+    Using.resource(p.open(ready,emptyPath)) { opened =>
+      assertEquals(opened.size(),0L)
+      assertEquals(opened.read(0,block).toVector,Vector.empty[Byte])
+    }
+  }}
+  test("stage and sidecar can be repeated without resetting staged bytes or touching live bytes") { run { p =>
+    val staged = specimen()
+    val live = specimen()
+    stageFull(p,staged); stageFull(p,live)
+    val ready = publish(p,live)
+    p.stage(staged); p.sidecar(staged)
+    assert(p.complete(staged,false))
+    p.stage(ready); p.sidecar(ready)
+    assertEquals(contents(p,ready),bytes.toVector)
+  }}
+  test("out-of-order writes use offsets, preserve adjacent bytes and zero-fill a gap") { run { p =>
+    val a = specimen()
+    p.stage(a)
+    p.write(a,filePath,first.length,last)
+    assert(p.receiptValid(a,receipt(a,0,new Array[Byte](first.length))))
+    assert(p.receiptValid(a,receipt(a,first.length,last)))
+    assert(p.structureComplete(a,false))
+    assert(!p.complete(a,false))
+    p.write(a,filePath,0,first)
+    p.write(a,filePath,middle,badBytes.take(replace.length))
+    assert(!p.receiptValid(a,receipt(a,0,first)))
+    p.write(a,filePath,middle,replace)
+    assert(p.complete(a,false))
+    assertEquals(contents(p,publish(p,a)),bytes.toVector)
+  }}
+  test("receipt validity requires staged bytes at the exact offset, length and digest") { run { p =>
+    val a = specimen()
+    val r = receipt(a,first.length,last)
+    p.stage(a)
+    assert(!p.receiptValid(a,r))
+    p.write(a,filePath,first.length,last)
+    assert(p.receiptValid(a,r))
+    assert(!p.receiptValid(a,r.copy(offset=r.offset + 1)))
+    assert(!p.receiptValid(a,r.copy(offset=0)))
+    assert(!p.receiptValid(a,r.copy(sha256=SecretCodec.sha256(badBytes))))
+    assert(!p.receiptValid(a,r.copy(offset = -1)))
+    assert(!p.receiptValid(a,r.copy(length=0)))
+    assert(!p.receiptValid(a,r.copy(length=limits.chunkBytes.toLong + 1)))
+    val other = specimen()
+    p.stage(other); p.write(other,filePath,first.length,badBytes)
+    assert(!p.receiptValid(other,r.copy(artifactId=other.id)))
+    p.write(a,filePath,0,first)
+    publish(p,a)
+    assert(!p.receiptValid(a,r),"a live file is not a staged receipt")
+  }}
+  test("truncate preserves the receipted prefix, removes the tail, and never creates or extends a file") { run { p =>
+    val a = specimen()
+    p.stage(a)
+    p.truncateTo(a,filePath,bytes.length)
+    assert(!p.structureComplete(a,false))
+    p.write(a,filePath,0,first)
+    p.truncateTo(a,filePath,bytes.length)
+    assert(!p.structureComplete(a,false))
+    val kept = receipt(a,0,first)
+    val tail = receipt(a,first.length,last)
+    p.write(a,filePath,first.length,last)
+    assert(p.receiptValid(a,tail))
+    p.truncateTo(a,filePath,first.length); p.truncateTo(a,filePath,first.length)
+    assert(p.receiptValid(a,kept))
+    assert(!p.receiptValid(a,tail))
+    assert(!p.structureComplete(a,false))
+    p.truncateTo(a,filePath,0)
+    assert(!p.receiptValid(a,kept))
+  }}
+  test("structure checks existence and exact length; completeness additionally checks digest") { run { p =>
+    val a = specimen()
+    p.stage(a)
+    assert(!p.structureComplete(a,false))
+    assert(!p.complete(a,false))
+    p.write(a,filePath,0,first)
+    assert(!p.structureComplete(a,false))
+    p.write(a,filePath,first.length,badBytes)
+    assert(p.structureComplete(a,false))
+    assert(!p.complete(a,false))
+    p.write(a,filePath,first.length,last)
+    assert(p.complete(a,false))
+    assert(!p.structureComplete(a,true))
+    assert(!p.complete(a,true))
+  }}
+  test("publication moves the complete tree from staged to readable live content") { run { p =>
+    val a = specimen()
+    stageFull(p,a)
+    refusesOpen(p,a,filePath)
+    val ready = publish(p,a)
+    assert(!p.structureComplete(a,false))
+    assert(!p.complete(a,false))
+    assert(p.structureComplete(a,true))
+    assert(p.complete(a,true))
+    assertEquals(contents(p,ready),bytes.toVector)
+  }}
+  test("forceLive preserves the verified live tree without recreating the stage") { run { p =>
+    val a = specimen()
+    stageFull(p,a)
+    val ready = publish(p,a)
+    p.forceLive(a,NoFaults.apply); p.forceLive(a,NoFaults.apply)
+    assert(!p.structureComplete(a,false))
+    assert(p.complete(a,true))
+    assertEquals(contents(p,ready),bytes.toVector)
+  }}
+  test("cleanupStage is repeatable and keeps the live tree") { run { p =>
+    val a = emptyTree()
+    p.stage(a); p.sidecar(a)
+    val ready = publish(p,a)
+    p.stage(a); p.sidecar(a)
+    assert(p.complete(a,false))
+    p.cleanupStage(ready); p.cleanupStage(ready)
+    assert(!p.complete(a,false))
+    assert(p.complete(a,true))
+  }}
+  test("cleanup is repeatable and removes both namespaces for only the deleted id") { run { p =>
+    val a = emptyTree()
+    val other = emptyTree()
+    p.stage(a); p.stage(other)
+    val ready = publish(p,a)
+    p.stage(a); p.sidecar(a)
+    p.cleanup(ready); p.cleanup(ready)
+    assert(!p.complete(a,false))
+    assert(!p.complete(a,true))
+    refusesOpen(p,ready,emptyPath)
+    assert(p.complete(other,false))
+  }}
+  test("orphan cleanup discards unknown live and staged ids, preserves known ids and can be repeated") { run { p =>
+    val keptStage = emptyTree(); val lostStage = emptyTree()
+    val keptLive = emptyTree(); val lostLive = emptyTree()
+    Vector(keptStage,lostStage,keptLive,lostLive).foreach { a => p.stage(a); p.sidecar(a) }
+    publish(p,keptLive); publish(p,lostLive)
+    val known = Set(keptStage.id,keptLive.id)
+    p.cleanupOrphans(known); p.cleanupOrphans(known)
+    assert(p.complete(keptStage,false))
+    assert(p.complete(keptLive,true))
+    assert(!p.complete(lostStage,false))
+    assert(!p.complete(lostLive,true))
+    refusesOpen(p,lostLive,emptyPath)
+  }}
+  test("open rejects invalid and unlisted paths and manifest directories") { run { p =>
+    val a = emptyTree()
+    p.stage(a)
+    val ready = publish(p,a)
+    assertEquals(intercept[DomainError](p.open(ready,"../escape")).code,"invalid-path")
+    assertEquals(intercept[DomainError](p.open(ready,filePath)).code,"not-found")
+    assertEquals(intercept[DomainError](p.open(ready,emptyDirectory)).code,"not-found")
+  }}
+  test("an open handle reads bounded byte ranges, including zero-length reads and EOF") { run { p =>
+    val a = specimen()
+    stageFull(p,a)
+    Using.resource(p.open(publish(p,a),filePath)) { opened =>
+      assertEquals(opened.size(),bytes.length.toLong)
+      assertEquals(opened.read(first.length,block + 1).toVector,last.toVector)
+      assertEquals(opened.read(middle,block).toVector,bytes.slice(middle.toInt,middle.toInt + block).toVector)
+      assertEquals(opened.read(0,0).toVector,Vector.empty[Byte])
+      assertEquals(opened.read(bytes.length,block).toVector,Vector.empty[Byte])
+      assertEquals(opened.read(bytes.length.toLong + 1,block).toVector,Vector.empty[Byte])
+    }
+  }}
+  test("an open handle keeps the opened bytes despite deletion, until its repeatable close") { run { p =>
+    val a = specimen()
+    stageFull(p,a)
+    val ready = publish(p,a)
+    val opened = p.open(ready,filePath)
+    try
+      p.cleanup(ready)
+      refusesOpen(p,ready,filePath)
+      assertEquals(opened.size(),bytes.length.toLong)
+      assertEquals(opened.read(0,bytes.length).toVector,bytes.toVector)
+    finally opened.close()
+    opened.close()
+    intercept[Exception](opened.size())
+    intercept[Exception](opened.read(0,block))
+  }}
+
+  leg match
+    case fs: Filesystem => filesystemCases(fs)
+    case _ => ()
+
+  private def filesystemCases(fs: Filesystem): Unit =
+    def onDisk(body: (Payloads,Path) => Unit): Unit = fs.directory.use { path =>
+      fs.at(path).use(p => IO.blocking { p.initialize(); body(p,path) })
+    }.unsafeRunSync()
+    test("file system: init record is private and staging cleanup removes its record and temp") { onDisk { (p,root) =>
+      val a = emptyTree()
+      val staging = root.resolve("staging")
+      val sidecar = staging.resolve(a.id + ".json")
+      val temporary = staging.resolve(a.id + ".tmp")
+      p.stage(a); p.sidecar(a)
+      Files.writeString(temporary,"interrupted record")
+      p.sidecar(a)
+      assert(!Files.exists(temporary))
+      val record = parse(Files.readString(sidecar)).fold(throw _,identity)
+      val manifest = parse(a.manifestJson).fold(throw _,identity)
+      assertEquals(record.asObject.get.keys.toSet,Set("artifact_id","owner","token","activity","manifest"))
+      assertEquals(record.hcursor.get[String]("artifact_id").toOption,Some(a.id))
+      assertEquals(record.hcursor.get[String]("owner").toOption,Some(a.createdByUser))
+      assertEquals(record.hcursor.get[String]("token").toOption,Some(a.createdByToken))
+      assertEquals(record.hcursor.get[Double]("activity").toOption,Some(a.lastActivityAt))
+      assertEquals(record.hcursor.downField("manifest").focus,Some(manifest))
+      val ready = publish(p,a)
+      assert(Files.exists(sidecar))
+      Files.writeString(temporary,"interrupted record")
+      p.cleanupStage(ready)
+      assert(!Files.exists(sidecar) && !Files.exists(temporary) && !Files.exists(staging.resolve(a.id)))
+      assert(p.complete(a,true))
+    }}
+    test("file system: orphan pass retains known records and removes abandoned records and temps") { onDisk { (p,root) =>
+      val known = emptyTree()
+      val orphan = emptyTree()
+      for a <- Vector(known,orphan) do
+        p.stage(a); p.sidecar(a)
+        Files.writeString(root.resolve(s"staging/${a.id}.tmp"),"interrupted record")
+      p.cleanupOrphans(Set(known.id))
+      for suffix <- Vector(".json",".tmp") do
+        assert(Files.exists(root.resolve(s"staging/${known.id}$suffix")))
+        assert(!Files.exists(root.resolve(s"staging/${orphan.id}$suffix")))
+    }}
+    for (window,renamed) <- Vector("after_tree_fsync" -> false,"after_rename" -> true,
+      "fsync_live_dir" -> true,"fsync_data_dir" -> true) do
+      test(s"file system: reopen and recover after interruption at $window") {
+        val a = specimen().copy(state=UploadState.Publishing)
+        // Stop at the production fault seam, then close and reacquire the root; this does not simulate power loss.
+        fs.directory.use { path =>
+          fs.at(path).use { p => IO.blocking {
+            p.initialize(); stageFull(p,a)
+            val interrupted = new IOException(window)
+            val caught = intercept[IOException](p.publish(a,point => if point == window then throw interrupted))
+            assert(caught eq interrupted)
+          }} *> fs.at(path).use { p => IO.blocking {
+            p.initialize()
+            assertEquals(p.complete(a,true),renamed)
+            assertEquals(p.complete(a,false),!renamed)
+            if renamed then p.forceLive(a,NoFaults.apply) else publish(p,a)
+            assertEquals(contents(p,a),bytes.toVector)
+            assert(!p.complete(a,false))
+          }}
+        }.unsafeRunSync()
+      }
+    test("file system: an altered live file is checked for size at open, not rehashed") { onDisk { (p,root) =>
+      val a = specimen()
+      stageFull(p,a)
+      val ready = publish(p,a)
+      val liveFile = root.resolve(s"live/${a.id}/$filePath")
+      Files.write(liveFile,first ++ badBytes)
+      assert(p.structureComplete(a,true))
+      assert(!p.complete(a,true))
+      assertEquals(contents(p,ready),(first ++ badBytes).toVector)
+      Files.write(liveFile,first)
+      assert(!p.structureComplete(a,true))
+      assertEquals(intercept[DomainError](Using.resource(p.open(ready,filePath))(_ => ())).code,"unavailable")
+    }}
+    test("file system: payload open never follows a link to another artifact") { onDisk { (p,root) =>
+      val a = specimen()
+      val other = specimen()
+      stageFull(p,a); stageFull(p,other)
+      val ready = publish(p,a); publish(p,other)
+      val liveFile = root.resolve(s"live/${a.id}/$filePath")
+      Files.delete(liveFile)
+      Files.createSymbolicLink(liveFile,root.resolve(s"live/${other.id}/$filePath"))
+      assert(!p.complete(a,true))
+      refusesOpen(p,ready,filePath)
+    }}
