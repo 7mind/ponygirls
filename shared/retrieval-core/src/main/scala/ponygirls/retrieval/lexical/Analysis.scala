@@ -1,7 +1,7 @@
 package ponygirls.retrieval.lexical
 
 import java.nio.charset.StandardCharsets.UTF_8
-import java.util.{Arrays, HexFormat}
+import java.util.HexFormat
 import java.security.MessageDigest
 import scala.collection.mutable
 import scala.util.Using
@@ -9,18 +9,37 @@ import ponygirls.retrieval.RetrievalChecks
 
 /** An exact scalar string; only its complete bytes, never the prefilter key, decide equality. */
 final case class Term(text: String) {
-  require(text.nonEmpty && UTF_8.newEncoder().canEncode(text))
+  require(text.nonEmpty && text.codePoints().noneMatch(cp => cp>=Character.MIN_SURROGATE && cp<=Character.MAX_SURROGATE))
   def bytes: Array[Byte] = text.getBytes(UTF_8)
   def prefilterKey: Array[Byte] = MessageDigest.getInstance("SHA-256").digest(bytes)
 }
 object Term {
-  given Ordering[Term] = Ordering.by[Term,Array[Byte]](_.bytes)(Arrays.compareUnsigned(_,_))
+  // For scalar text unsigned UTF-8 has exactly code-point order. Compare without re-encoding on every sort comparison.
+  given Ordering[Term] with {
+    def compare(a: Term, b: Term): Int = {
+      var i=0
+      while(i<a.text.length && i<b.text.length) {
+        val x=a.text.codePointAt(i); val y=b.text.codePointAt(i)
+        if(x!=y) return Integer.compare(x,y)
+        i+=Character.charCount(x)
+      }
+      Integer.compare(a.text.length,b.text.length)
+    }
+  }
 }
 final case class Position(segment: Int, ordinal: Int) { require(segment>=0 && ordinal>=0) }
 final case class Posting(term: Term, frequency: Long, plain: Vector[Position], parts: Vector[Position]) {
+  require(frequency>0 && frequency>=plain.size.max(parts.size) && frequency<=plain.size.toLong+parts.size,
+    "frequency outside posting bounds")
+  private def ordered(ps: Vector[Position]): Boolean = ps.iterator.zip(ps.iterator.drop(1)).forall { (a,b) =>
+    a.segment<b.segment || (a.segment==b.segment && a.ordinal<b.ordinal)
+  }
+  require(ordered(plain) && ordered(parts),"positions must be strictly increasing")
   def positions(stream: Stream): Vector[Position] = if(stream==Stream.Plain) plain else parts
 }
 final case class LexDoc(rule: RuleId, postings: Vector[Posting]) {
+  require(postings.iterator.zip(postings.iterator.drop(1)).forall((a,b) => summon[Ordering[Term]].lt(a.term,b.term)),
+    "posting terms must be strictly increasing")
   private[lexical] lazy val dictionary: Map[Term,Posting] = postings.iterator.map(p => p.term -> p).toMap
 }
 

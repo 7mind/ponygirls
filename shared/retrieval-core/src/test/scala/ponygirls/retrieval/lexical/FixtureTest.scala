@@ -59,6 +59,10 @@ class FixtureTest extends munit.FunSuite {
     assert(metadataExcluded(docs.map(x => analyze(Vector(x._2))),ex))
     assert(!metadataExcluded(Vector(analyze(Vector("copper"))),ex))
   }
+  test("equal vector distances are cut by source key before the one-row window") {
+    val docs=Vector(("aa","blue",1),("a","red",1))
+    assertEquals(hybrid("",WordCandidates.AllMatches,docs,Vector.empty),Vector("a"->(1d/61)))
+  }
   test("lexical evaluates the supplied version, not its predecessor or replacement") {
     val all=WordCandidates.AllMatches
     assertEquals(rank("run",chunks("A","z"->"blue")),Vector.empty)

@@ -41,6 +41,19 @@ class AnalysisTest extends munit.FunSuite {
       Posting(Term("runrun"),1,Vector(Position(0,0)),Vector.empty)))
     assertEquals(LexicalRule.analyze(Vector("𐐀 界")).postings.map(_.term.text),Vector("界","𐐨"))
   }
+  test("a persisted posting cannot turn corrupt frequency or unsorted positions into a valid answer") {
+    val doc=LexicalRule.analyze(Vector("red red")); val p=doc.postings.head
+    intercept[IllegalArgumentException](p.copy(frequency= -1L))
+    intercept[IllegalArgumentException](p.copy(frequency=5L))
+    intercept[IllegalArgumentException](p.copy(plain=p.plain.reverse))
+    intercept[IllegalArgumentException](p.copy(parts=Vector.fill(2)(Position(0,0))))
+    intercept[IllegalArgumentException](doc.copy(postings=Vector(p,p)))
+  }
+  test("complete pinned stop-list bytes") {
+    val bytes=scala.util.Using.resource(getClass.getResourceAsStream("english.stop"))(_.readAllBytes())
+    assertEquals(HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(bytes)),
+      "b3f772a000465cb76e23adb03b47073c591c156fad8f7af09c8b8e80d6bd8eac")
+  }
   test("ordered raw segments are framed even for empty fields, NUL or malformed UTF-16") {
     val forms=Vector(Vector.empty,Vector(""),Vector("",""),Vector("a","b"),Vector("ab"),Vector("b","a"),Vector("a\u0000b"),Vector("\ud800"),Vector("?"))
     assertEquals(forms.map(RuleIdentity.segmentsDigest).distinct.size,forms.size)
