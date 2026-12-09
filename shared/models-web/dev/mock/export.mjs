@@ -100,9 +100,30 @@ const DIFFERENT_ON_PURPOSE = [
     }
   },
   {
-    name: 'change-sentence', what: 'what a model change means for search in Chronicle, as its server decides it: a reader is refused a search for a text by its meaning while a session that the reader can read waits to be embedded again, and that refusal waits for no session that is counted as failed; the mockups\' "return when everything you can see is embedded again" was written before that was decided',
+    name: 'change-sentence', what: 'what a model change means for search in Chronicle, as its server decides it: a reader is refused a search for a text by its meaning while a session that the reader can read waits to be embedded again, and that refusal waits for no piece that is counted as found by words only; the mockups\' "return when everything you can see is embedded again" was written before that was decided',
     apply: items => text(items, 'paragraph', 'Semantic and hybrid search return when everything you can see is embedded again. Word search is not affected.',
-      'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.')
+      'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A piece counted as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.')
+  },
+  {
+    name: 'words-only', what: 'Chronicle\'s third figure counts the pieces of every session that is published under another embedding space and is not waited for, one whose indexing failed and one that a job is indexing again alike: it reads "found by words only" with the amber dot, in the figures and in the bar\'s text alternative, and while it is above 0 a line under the figures says what it counts (the owner\'s decision of 2026-12-09; the figure and its line are drawn in Manure artifact 981e8706030f4165d8c4f95cc84f3a67, and the line is that one with two clauses corrected for what the server counts). The mockups\' pages draw "failed" in red and no line',
+    apply(items, page) {
+      if (page.app !== 'chronicle') return 0;
+      const FIGURE = /^([\d,]+) failed$/, BAR = /, ([\d,]+) failed$/;
+      let count = 0, above = false;
+      for (const item of items) {
+        if (typeof item.kind === 'string' && item.kind.startsWith('count:') && FIGURE.test(item.text)) {
+          item.text = item.text.replace(FIGURE, '$1 found by words only'); count++;
+          // A count above 0 has the amber dot of a count that is no failure (the plain status), not the red one.
+          if (item.kind === 'count:status-danger') { item.kind = 'count:plain'; above = true; }
+        } else if (item.kind === 'bar' && BAR.test(item.label)) { item.label = item.label.replace(BAR, ', $1 found by words only'); count++; }
+      }
+      if (!above) return count;
+      // The line stands under the figures, whose last is the total.
+      const total = items.findIndex(item => item.kind === 'count:total');
+      if (total < 0) throw new Error('A page with a third figure above 0 has no total to put the line under');
+      items.splice(total + 1, 0, { kind: 'paragraph', text: 'Found by words only: conversations whose indexing failed or was not started for this model, and conversations that changed or were retried and are being indexed again. No search finds them by meaning until they are published; the refusal after a model change does not wait for them. Activity lists the failed jobs.' });
+      return count + 1;
+    }
   }
 ];
 
