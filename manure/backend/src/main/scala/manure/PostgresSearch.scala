@@ -48,12 +48,11 @@ final class PostgresSearch(ledger: PostgresManifestLedger,policy: IndexingPolicy
     IndexingPreferenceSql.initialize(c)
     PostgresRetrieval.migrate(c)
     ledger.on(c).current
-  /** Schema and offline lexical maintenance commit before the root binding and profile are opened. */
+  /** Offline lexical maintenance after schema migration and before the root binding and profile are opened. */
   private[manure] def rebuild(transactions: JdbcTransactions): IO[Unit] =
     val owner = new RetrievalTransactions:
       def transaction[A](run: Connection => A): IO[A] = transactions.transaction(run)
-    owner.transaction(PostgresRetrieval.migrate) *>
-      PostgresLexicalRebuild.atStartup(PostgresSearch.Namespace,owner,reportEmpty=true)(IO.println)
+    PostgresLexicalRebuild.atStartup(PostgresSearch.Namespace,owner,reportEmpty=true)(IO.println)
   /** What the next [[initialize]] opens the index under ([[SearchStore.opening]]). */
   def opening(opening: Option[IndexOpening]): Unit = told.set(Some(opening))
   /** The index's part of the start's unit of the payload root, after that unit's own work. For an opening a start

@@ -91,7 +91,7 @@ object ManureLegacyCutoverCorpus {
     def prepare: IO[List[List[String]]] = {
       val interrupted = new IllegalStateException("interrupted after a committed lexical batch")
       for {
-        _ <- db.transaction { c => layout(c); plant(c,index.namespace,profile) }
+        _ <- db.transaction { c => layout(c); plant(c,index.namespace,profile); ponygirls.auth.IndexingPreferenceSql.initialize(c) }
         old <- held
         _ <- db.transaction(PostgresRetrieval.migrate)
         failed <- PostgresLexicalRebuild.run(index.namespace,tx)(p => IO {
