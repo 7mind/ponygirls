@@ -285,7 +285,9 @@ object Config {
       val sound = MongoEndpoint("mongodb://127.0.0.1/?replicaSet=blabber", "blabber", None)
       def validate(member: String, probe: MongoEndpoint): Unit =
         try probe.validate() catch { case _: IllegalArgumentException => fail(member) }
-      try MongoStart.validateUri(sound.copy(uri = endpoint.uri)) catch { case _: IllegalArgumentException => fail("mongodb.uri") }
+      try MongoStart.validateUri(sound.copy(uri = endpoint.uri)) catch {
+        case _: IllegalArgumentException | _: IllegalStateException | _: com.mongodb.MongoConfigurationException => fail("mongodb.uri")
+      }
       validate("mongodb.database", sound.copy(database = endpoint.database))
       validate("mongodb.login", sound.copy(login = login))
       MongodbConfig(endpoint, m.optionalInt("startWaitMs", 1, hour).fold(DatabaseWait.defaultBound)(ms =>
