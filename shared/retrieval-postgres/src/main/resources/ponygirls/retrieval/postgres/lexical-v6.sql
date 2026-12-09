@@ -58,7 +58,7 @@ END $$;
 -- Exact byte lookups, position tests, booleans and checked bigint arithmetic. No user text or SQL fragments.
 CREATE FUNCTION pony_retrieval_lex_evaluate(terms bytea[], freq bigint[], ps int[], pp bigint[], ss int[], sp bigint[], asked bytea[], code bigint[])
 RETURNS bigint LANGUAGE plpgsql IMMUTABLE STRICT PARALLEL SAFE AS $$
-DECLARE slots int[] := '{}'; regs bigint[] := '{}'; ts int[]; ds int[]; pc int := 1; a int; lastarg int; i int;
+DECLARE slots int[] := '{}'; regs bigint[] := '{}'; ts int[]; ds int[]; pc int := 1; nwords int := cardinality(code); a int; lastarg int; i int;
         op int; lo int; hi int; mid int; t bytea; v bigint;
 BEGIN
   FOREACH t IN ARRAY asked LOOP
@@ -69,7 +69,8 @@ BEGIN
     END LOOP;
     slots:=array_append(slots,CASE WHEN terms[lo]=t THEN lo ELSE 0 END);
   END LOOP;
-  WHILE pc<=cardinality(code) LOOP
+  WHILE pc<=nwords LOOP
+    IF code[pc+1] IS NULL OR code[pc+1] NOT BETWEEN 0 AND nwords-pc-1 THEN RAISE EXCEPTION 'invalid lexical instruction length'; END IF;
     op:=code[pc]; a:=pc+2; lastarg:=a+code[pc+1]-1;
     CASE op
     WHEN 1 THEN v:=code[a];
