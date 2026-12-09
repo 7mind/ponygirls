@@ -229,6 +229,7 @@ profile. `put` binds it in the unit that first projects data; `migrate` may bind
 Each operation checks the layout and digest against its current view, including writes that survived a caller’s `attempt`. An overlay marker observed during an earlier call is not a binding. If the marker is missing,
 it checks for existing retrieval rows. Existing data without the marker, an incompatible digest, or another chunk
 layout is `config`: stop the old processes and rebuild the retrieval namespace from authoritative projections.
+An earlier layout-2 store is refused as `config` with a rebuild diagnostic; start empty or transfer from PostgreSQL.
 There is no conversion of earlier lexical stages: no deployment has data on this store that must survive this change.
 An abandoned stage that no control row names is not a namespace's data.
 

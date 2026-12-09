@@ -6,7 +6,7 @@ import haystack.domain.*
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.{CommitSuccess, ItemRepository, Mutation}
 import ponygirls.auth.IndexingPolicy
-import ponygirls.retrieval.postgres.PostgresRetrieval
+import ponygirls.retrieval.postgres.{PostgresLexicalRebuild, PostgresRetrieval, RetrievalTransactions}
 import ponygirls.runtime.JdbcDatabase
 import java.sql.{Connection, PreparedStatement, ResultSet, Timestamp}
 import java.time.Instant
@@ -94,7 +94,8 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
   }
 
   def initializeProjection():IO[Unit]=openProjection(_=>()).flatten
-  /** `initializeProjection` in two parts. The effect is the transaction that initializes the index. It first makes
+  /** `initializeProjection` in two parts. The effect rebuilds any legacy lexical evidence, then opens the index.
+    * Each of those transactions first makes
     * sure, under the schema lock, that the database is still a server's to write (`Migrations.serverOwned`: one that
     * was retired since `migrate` is refused as `migrate` refuses it, and nothing of the index is opened); then the
     * index is initialized; then `opened` runs, on the transaction's connection (the transaction holds the index
@@ -117,7 +118,12 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
         }
       }} *> (if(keys.isEmpty)IO.unit else loop(keys.lastOption))
     }
-    database.transaction { c=>Migrations.serverOwned(c);shared.index.initialize(c);opened(c) }.as(loop(None))
+    val startup = new RetrievalTransactions {
+      def transaction[A](run: Connection => A): IO[A] = database.transaction { c => Migrations.serverOwned(c); run(c) }
+    }
+    (startup.transaction(PostgresRetrieval.migrate) *>
+      PostgresLexicalRebuild.atStartup(shared.index.namespace,startup,reportEmpty=true)(IO.println) *>
+      startup.transaction { c => shared.index.initialize(c); opened(c) }).as(loop(None))
   }
 
   def commit(op: AcceptedOperation, principal: Principal, now: Instant): IO[CommitSuccess] = database.transaction { c =>

@@ -66,6 +66,7 @@ final class StoreFaults:
       def read[A](work: RetrievalReads => A): IO[A] = around("indexing","read")(inner.read(work))
       def claim(leaseSeconds: Int,now: java.time.Instant): IO[Option[WorkClaim]] = around("indexing","claim")(inner.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = inner.failureCode(error)
+    override def prepareIndex(): IO[Unit] = underlying.prepareIndex()
     def adopted(): IO[Option[ponygirls.retrieval.AdoptedManifest]] = around("manifests","adopted")(underlying.adopted())
     def opening(opening: Option[IndexOpening]): IO[Unit] = underlying.opening(opening)
     def reproject(): IO[Unit] = around("reproject","unit")(underlying.reproject())

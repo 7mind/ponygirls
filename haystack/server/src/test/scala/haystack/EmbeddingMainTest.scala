@@ -57,6 +57,8 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
     /** What the store holds of an opened index: the names of what the unit that opens one writes besides an
       * adoption. */
     def opened: IO[List[String]]
+    /** The lexical maintenance line before the index's opening transaction, or nothing on other stores. */
+    def lexicalSaid: List[String]
     /** What a server on this store says at its start of its Models view: nothing where the store keeps the models'
       * readings, and that it has none where the store keeps none. */
     def modelsViewSaid: List[String]
@@ -146,7 +148,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
     } } }.unsafeRunSync() }
   }
 
-  test(s"with a reported identity migrate lays the store out and asks nothing of the embedding service; serve: with nothing saved and the embedding service away the start ends in the stage embedding with model-identity-unknown and exit 1; with the service there it adopts the manifest and says so, embeds what is written and answers semantic queries under the manifest's space; the next start keeps the manifest and embeds nothing; when the service reports another manifest the running server says that it holds, refuses semantic queries and answers lexical ones; the start after that adopts the other manifest, says that the index is embedded again, and embeds it; a start during which another process adopts ends in the stage embedding with conflict and exit 1, having written and said nothing [$label]") {
+  test(s"with a reported identity migrate lays the store out and asks nothing of the embedding service; serve: with nothing saved and the embedding service away the start ends in the stage embedding with model-identity-unknown and exit 1; with the service there it adopts the manifest and says so, embeds what is written and answers semantic queries under the manifest's space; the next start keeps the manifest and embeds nothing; when the service reports another manifest the running server says that it holds, refuses semantic queries and answers lexical ones; the start after that adopts the other manifest, says that the index is embedded again, and embeds it; a start during which another process adopts ends in the stage embedding with conflict and exit 1, having written no adoption and said no manifest line [$label]") {
     directory { dir => held.use { store => IO.blocking { Using.resource(new ControlledEmbedding) { service =>
       def configuration(): (Path, Int) = configured(dir, store, service)
       val both = List("p:harbour", "p:meadow")
@@ -171,7 +173,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
       assertEquals(serving(dir, adopting) { _ =>
         assertEquals(both.map(key => put(first, key, key.drop(2) + " notes")), List(200, 200))
         eventually("both items are embedded and found")(Option.when(found(first, First))(()))
-      }, List("haystack: " + ManifestEvent.Adopted(None, First).line) ++ store.modelsViewSaid ++ List("haystack: ready"))
+      }, store.lexicalSaid ++ List("haystack: " + ManifestEvent.Adopted(None, First).line) ++ store.modelsViewSaid ++ List("haystack: ready"))
       assertEquals(service.documents.sorted, List("d", "d", "harbour notes", "meadow notes"))
       assertEquals(store.adoptions.unsafeRunSync(), List(First -> ManifestSource.Reported))
 
@@ -184,7 +186,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
         eventually("the server says that it holds")(Option.when(said(server).contains("haystack: " + ManifestEvent.Changed(First.id, Revised).line))(()))
         assertEquals(retrieve(second, api.RetrievalMode.Hybrid), (503, Left("query embedding failed")))
         assertEquals(retrieve(second, api.RetrievalMode.Lexical), (200, Right((List("p:harbour" -> None), 0L))))
-      }, List("haystack: " + ManifestEvent.Kept(First.id).line) ++ store.modelsViewSaid ++ List("haystack: ready", "haystack: " + ManifestEvent.Changed(First.id, Revised).line))
+      }, store.lexicalSaid ++ List("haystack: " + ManifestEvent.Kept(First.id).line) ++ store.modelsViewSaid ++ List("haystack: ready", "haystack: " + ManifestEvent.Changed(First.id, Revised).line))
       // Kept: no vector was computed by the second server.
       assertEquals(service.documents.sorted, List("d", "d", "harbour notes", "meadow notes"))
       assertEquals(store.adoptions.unsafeRunSync(), List(First -> ManifestSource.Reported))
@@ -192,7 +194,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
       val (again, third) = configuration()
       assertEquals(serving(dir, again) { _ =>
         eventually("both items are embedded again and found")(Option.when(found(third, Revised))(()))
-      }, List("haystack: " + ManifestEvent.Adopted(Some(First.id), Revised).line, "haystack: " + EmbeddingStart.EmbeddedAgain) ++ store.modelsViewSaid ++ List("haystack: ready"))
+      }, store.lexicalSaid ++ List("haystack: " + ManifestEvent.Adopted(Some(First.id), Revised).line, "haystack: " + EmbeddingStart.EmbeddedAgain) ++ store.modelsViewSaid ++ List("haystack: ready"))
       assertEquals(service.documents.sorted, List("d", "d", "d", "d", "harbour notes", "harbour notes", "meadow notes", "meadow notes"))
       assertEquals(store.adoptions.unsafeRunSync(), List(Revised -> ManifestSource.Reported, First -> ManifestSource.Reported))
 
@@ -201,7 +203,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
       service.beforeNextManifest(() => store.adopt(Third).unsafeRunSync())
       val overtaken = start(dir, Vector.empty, "serve", configuration()._1.toString)
       try assertEquals((overtaken.exited(ExitBound), overtaken.errors(Serving), overtaken.output),
-        (Some(1), List("haystack failure stage=embedding code=conflict error=RetrievalError message=\"conflict\""), ""))
+        (Some(1), List("haystack failure stage=embedding code=conflict error=RetrievalError message=\"conflict\""), store.lexicalSaid.map(_ + "\n").mkString))
       finally overtaken.close()
       assertEquals(store.adoptions.unsafeRunSync(), List(Third -> ManifestSource.Reported, Revised -> ManifestSource.Reported, First -> ManifestSource.Reported))
     } } }.unsafeRunSync() }
@@ -221,7 +223,7 @@ abstract class EmbeddingMain(label: String) extends munit.FunSuite {
         })
         assertEquals(List("/api/models/v1", "/api/models/v1/history/1h").map(unasked(port, _)).distinct, List(store.modelsViewUnasked))
       }
-      assertEquals(said, List("haystack: " + ManifestEvent.Adopted(None, First).line) ++ store.modelsViewSaid ++ List("haystack: ready"))
+      assertEquals(said, store.lexicalSaid ++ List("haystack: " + ManifestEvent.Adopted(None, First).line) ++ store.modelsViewSaid ++ List("haystack: ready"))
       store.readings.unsafeRunSync() match {
         case None => assertEquals(store.modelsViewUnasked, (404, "not-found"))
         case Some((writers, sums)) =>
@@ -260,6 +262,7 @@ final class PostgresEmbeddingMainTest extends EmbeddingMain("postgres") {
           Iterator.continually(rows).takeWhile(_.next()).map(_.getString(1)).toList })
         texts("SELECT 'profile ' || id FROM pony_retrieval_profiles") ++ texts("SELECT indexname::text FROM pg_indexes WHERE indexname LIKE 'pony_retrieval_hnsw_d%'")
       }
+      val lexicalSaid = List("haystack lexical rebuild: no chunks to rebuild")
       val modelsViewSaid: List[String] = Nil
       val modelsViewUnasked: (Int, String) = (401, "unauthorized")
       def readings: IO[Option[(Int, Map[String, Long])]] = database.transaction { c =>
@@ -300,6 +303,7 @@ final class ClickHouseEmbeddingMainTest extends EmbeddingMain("clickhouse") {
       // none before a first page committed, and none after one that was refused.
       def opened: IO[List[String]] = IO.blocking(db.rows(
         s"SELECT concat(kind, ' ', key) AS line FROM control WHERE kind IN (${ponygirls.retrieval.clickhouse.ClickHouseRetrieval.Kinds.filterNot(_ == LayoutKind).map("'" + _ + "'").mkString(", ")}) ORDER BY kind, key, seq").map(_.text("line")).toList)
+      val lexicalSaid: List[String] = Nil
       val modelsViewSaid: List[String] = List("haystack: " + Main.ModelsViewAbsent)
       val modelsViewUnasked: (Int, String) = (404, "not-found")
       val readings: IO[Option[(Int, Map[String, Long])]] = IO.pure(None)

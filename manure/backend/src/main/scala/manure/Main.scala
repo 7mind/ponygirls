@@ -151,7 +151,7 @@ object Main extends IOApp:
   yield services
   /** Start-up over the stores of a wired service, from its first use of the store to the last step before it serves,
     * in the order `buildResources` documents: the read-only observation, the verification of the payload root
-    * against it, the schema, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
+    * against it, the schema, offline index maintenance, the decision about the manifest of the embedding service ([[SearchEmbedding.decide]]),
     * the unit of the binding, which after its own check of the root records that decision and opens the index under
     * it, recovery, the projection. Every start goes through it, whichever store the wiring picked. Its answer is what
     * the index was opened under, with the decision about the manifest and its adoption as the unit of the binding
@@ -196,7 +196,7 @@ object Main extends IOApp:
             Require(!unexpected,"migration-required")
           case _ => ()
     }
-    _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate())
+    _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate() *> search.prepareIndex())
     // Decided before the unit of the binding and written by it: that unit opens the index under the decided
     // manifest's profile after its check of the root, so a start that is refused there records no adoption.
     opening <- stage("embedding",embedding.decide(search))

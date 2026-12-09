@@ -736,6 +736,20 @@ directories, so only a started `serve` shows the problem. A complete image confi
 
 **Upgrade to the release whose account tables gain three columns** (`shared/service-auth/README.md`, "A first start of this release on a database"): make the first start of this release with no other process of the service serving on the database (the previous release, a stand-by, a second host): beside one, a single request of that process or the start itself may fail once with a deadlock that PostgreSQL ends (`40P01`), and is made again; the previous release keeps starting and serving on the database afterwards.
 
+**PostgreSQL retrieval upgrade (v6).** Stop old readers and workers and take a tested pre-upgrade database
+backup. The first `migrate` or `serve` rebuilds the `manure` lexical index after schema migration, in a
+separate step before the root-binding transaction opens the profile. It logs the result, does not re-embed or replace publications, and resumes after
+interruption before the index can serve. Lexical and hybrid results change. An owned-server rehearsal with the legacy HNSW index took
+9.699 s for 10,000 chunks (1,031/s) and 81.273 s for 100,000 (1,230/s), excluding DDL and normal startup.
+Allow for the migration process timeout when planning the window. Restarting resumes committed progress,
+but a PostgreSQL timeout within the same batch can recur.
+
+The old binary reads only retained old `tsvector` and parked token values; the new server no longer writes
+those columns, and old chunk writes do not satisfy v6. Roll back with a pre-upgrade database restore plus
+replay of any newer authoritative changes under the old layout, or a separately rehearsed old-layout rebuild.
+Keep the database and payload root consistent across restore/replay. See the
+[adapter runbook](../shared/retrieval-postgres/README.md#offline-upgrade-from-v1v5).
+
 ## Tests (what runs where — and what does not count)
 
 - Full verification, the evidence for a finished change: `scripts/verify manure`

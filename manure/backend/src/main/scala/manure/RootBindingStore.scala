@@ -57,8 +57,8 @@ trait RootBindingStore:
     * after it returns. A store whose schema changes are not transactional may keep an empty table it prepared for
     * the profile: it holds no row, is no part of what the ports show, and the next start reuses it.
     *
-    * With a `work` that adopts nothing this is schema-only as well: that, after `migrate`, is the whole of a
-    * `migrate` run, which never adopts a payload root.
+    * With a `work` that adopts nothing this is schema-only as well: the `migrate` command calls it after
+    * schema migration and offline index maintenance, and never adopts a payload root.
     */
   def initialize(work: RootBindingUnit => Unit): IO[Unit]
 

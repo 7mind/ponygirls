@@ -30,13 +30,16 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
       raw <- req.as[String]
       json <- IO.fromEither(io.circe.parser.parse(raw))
       texts <- IO.fromEither(json.hcursor.get[List[String]]("input"))
-      _ <- submitted.update(_ ++ texts.collect { case text if text.startsWith("doc:") => text.stripPrefix("doc:") })
+      _ <- submitted.update(_ ++ texts)
       body = Json.obj("data" -> Json.fromValues(texts.indices.map { i =>
         Json.obj("index" -> Json.fromInt(i),"embedding" -> Json.arr(Json.fromInt(1),Json.fromInt(0),Json.fromInt(0)))
       }))
     yield Response[IO](Status.Ok).withEntity(body.noSpaces) }
     server <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(0).get).withHttpApp(app).build
   yield (s"http://127.0.0.1:${server.address.getPort}/embeddings",submitted)
+
+  private def documents(submitted: Ref[IO,Vector[String]]): IO[Vector[String]] =
+    submitted.get.map(_.collect { case text if text.startsWith("doc:") => text.stripPrefix("doc:") })
 
   /** The deployment's configuration with the scripted model and opt-in and opt-out allowed, its start, the two
     * managers and what the provider was sent. */
@@ -90,7 +93,7 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
         _ <- work(s,true) *> work(s,true)
         _ <- expectAll(s,config,reader,Set(old.id,other.id))
         oldSemantic <- search(s,config,reader,wire.SearchMode.Semantic,Some(producer.userId)).map(_.hits.head)
-        initialDocs <- submitted.get
+        initialDocs <- documents(submitted)
         before <- catalogue(s,config,reader)
         _ <- choose(s,config,producer,IndexingChoice.Disable)
         after <- catalogue(s,config,reader)
@@ -109,7 +112,7 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
         _ <- expectAll(s,config,reader,Set(other.id)) *> expectAll(s,config,producer,Set(other.id))
         _ <- expectAll(s,config,reader,Set.empty,Some(producer.userId))
         _ <- work(s,false)
-        _ <- submitted.get.map(assertEquals(_,initialDocs))
+        _ <- documents(submitted).map(assertEquals(_,initialDocs))
       yield (old,other,patched.artifact,oldSemantic,initialDocs) }
       (old,other,latest,oldSemantic,initialDocs) = saved
       _ <- start(config).use { s => for
@@ -128,13 +131,59 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
         }
         _ <- work(s,true) *> work(s,false)
         _ <- expectAll(s,config,reader,Set(old.id,latest.id),Some(producer.userId))
-        _ <- submitted.get.map(assertEquals(_,initialDocs ++ Vector(latest.name,filePath)))
+        _ <- documents(submitted).map(assertEquals(_,initialDocs ++ Vector(latest.name,filePath)))
       yield () }
     yield ()
   }}
 
 final class IndexingPreferenceSearchMemorySuite extends IndexingPreferenceSearchContract(MemoryLeg)
 final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSearchContract(PostgresLeg):
+  test("the PostgreSQL root start resumes the v5 index before opening the search profile") { fixture { (config,start,_,_,submitted) =>
+    JdbcDatabase.resource(config.database).use { db =>
+      val profile = BackendFixture.profile(config).get
+      val index = PostgresSearch.retrieval(config.indexingPolicy,Some(profile))
+      val rehearsal = new ponygirls.retrieval.postgres.ManureLegacyCutoverCorpus.Rehearsal(db,index,profile,this)
+      for
+        old <- rehearsal.prepare
+        _ <- start(config).use(_ => rehearsal.verify(old,rehearsal.store))
+        sent <- submitted.get
+        _ = assertEquals(sent,Vector.empty[String])
+      yield ()
+    }
+  }}
+
+  test("a throwing binding callback on a v5 database commits no index preparation") { fixture { (config,_,_,_,_) =>
+    import ponygirls.retrieval.postgres.ManureLegacyCutoverCorpus
+    JdbcDatabase.resource(config.database).use { db =>
+      val search = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
+      val binding = new PostgresRootBinding(db,new plugins.UnleasedTransactions(db),search)
+      val refused = new IllegalStateException("binding refused")
+      def oldLayout = db.transaction { c =>
+        val ledger = Jdbc.rows(c,"SELECT version FROM pony_retrieval_migrations ORDER BY version")(_.getInt(1))
+        val markerAbsent = Jdbc.rows(c,"SELECT to_regclass('pony_retrieval_lex_rules') IS NULL")(_.getBoolean(1)).head
+        (ledger,markerAbsent,ManureLegacyCutoverCorpus.snapshot(c,PostgresSearch.Namespace))
+      }
+      for
+        _ <- binding.migrate()
+        _ <- db.transaction { c =>
+          ManureLegacyCutoverCorpus.layout(c)
+          ManureLegacyCutoverCorpus.plant(c,PostgresSearch.Namespace,BackendFixture.profile(config).get)
+        }
+        before <- oldLayout
+        _ = assertEquals((before._1,before._2),(Vector(1,2,3,4,5),true))
+        result <- binding.initialize { unit =>
+          unit.adopt(PhysicalRootBinding(1L,1L))
+          throw refused
+        }.attempt
+        _ = assertEquals(result,Left(refused))
+        after <- oldLayout
+        _ = assertEquals(after,before)
+        state <- binding.observe()
+        _ = assertEquals(state.binding,None)
+      yield ()
+    }
+  }}
+
   // PostgreSQL only: the rows of a deployment from before attribution existed are written with SQL (legacy data).
   test("startup restores exact creator attribution to a historical semantic publication without replacing it") { fixture { (config,start,producer,reader,_) =>
     val disabled = config.copy(indexingPolicy=config.indexingPolicy.copy(defaultEnabled=false))
