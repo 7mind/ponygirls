@@ -30,6 +30,17 @@ final class ClickHouseRetrievalSuite extends ServerSuite {
   private def semantic(store: RetrievalStore, wanted: List[Double]): IO[RetrievalPage] = store.read(_.search(query(RetrievalMode.Semantic), Some(wanted)))
   private def lexical(store: RetrievalStore): IO[RetrievalPage] = store.read(_.search(query(RetrievalMode.Lexical), None))
 
+  store.test("dropping the attempt that bound an empty namespace does not leave the next projection unbound") { db =>
+    val shared = index("binding-in-attempt")
+    run(Engines.engine(db, Engines.Units).evalTap(_.createTables(shared.tables)).use { engine =>
+      engine.write { view =>
+        val unit = shared.on(view)
+        intercept[NoSuchElementException](view.attempt { unit.put(source("dropped", "alpha", Set("reader"))); throw new NoSuchElementException })
+        unit.put(source("kept", "alpha", Set("reader")))
+      } *> lexical(shared.units(engine)).map(page => assertEquals(page.hits.map(_.id), List("kept")))
+    })
+  }
+
   store.test("two engines on one database: of two units that read the same head the second to commit is refused conflict-with-writer, and nothing of it is visible although its chunks landed") { db =>
     val shared = index("two-writers")
     run(writers(db, shared).use { (first, second) =>

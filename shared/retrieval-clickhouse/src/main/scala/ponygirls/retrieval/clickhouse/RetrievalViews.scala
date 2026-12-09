@@ -54,7 +54,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
 
   // The lexical marker is independent of the job queue and of the embedding profile. Never reuse its verdict
   // across units: another committed head may have changed the rule even on a handle that is already open.
-  private var bound = false
+  private var needsBinding = false
   private var checkedRule = false
   protected def checkRule(): Unit = if (!checkedRule) {
     val digest = LexicalRule.id.specSha256
@@ -62,8 +62,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       case Some(row) =>
         RetrievalChecks(row.body == digest && row.columns.n1 == ClickHouseRetrieval.Layout, "config",
           s"incompatible lexical rule or chunk layout in ${index.namespace}: rebuild the retrieval namespace")
-        bound = true
       case None =>
+        needsBinding = true
         RetrievalChecks(view.get(Names.Layout, index.namespaceKey).isEmpty, "config", ClickHouseRetrieval.OtherLayout)
         val data = List(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due)
         RetrievalChecks(!data.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty),
@@ -73,10 +73,11 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   }
   protected def bindRule(write: WriteView): Unit = {
     checkRule()
-    if (!bound) {
+    // A caller may drop the attempt that held our first put. Until the binding is observed in the store,
+    // include the same marker in each write; the engine retains one row per key in the unit.
+    if (needsBinding) {
       write.put(ponygirls.clickhouse.Row(Names.Rule, index.namespaceKey, LexicalRule.id.specSha256,
         ponygirls.clickhouse.Columns.empty.copy(n1 = ClickHouseRetrieval.Layout)))
-      bound = true
     }
   }
 

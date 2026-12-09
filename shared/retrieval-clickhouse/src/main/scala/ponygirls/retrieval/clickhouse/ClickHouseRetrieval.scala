@@ -65,7 +65,7 @@ final case class PreferenceRows(kind: String, prefix: String, key: String => Str
   * (`retrieval.source`), the indexing job of its head (`retrieval.job`), one row for each `accept` of that job
   * (`retrieval.accepted`), its publication (`retrieval.publication`); and, while that job can be claimed, the job's
   * row of the queue (`retrieval.due`), which is all a claim reads to find its job. In staged tables: chunks
-  * (`retrieval_chunks`, with the server's text index over their words; `retrieval_parked` for parked heads, in no
+  * (`retrieval_chunks_v3`, with a bloom filter on the term keys; `retrieval_parked_v3` for parked heads, in no
   * index) and vectors (`retrieval_vectors_<dimensions>`). A staged row is read only through a row of `control` that
   * names its stage: a head names the stage of its chunks, an `accepted` row the stage of its vectors, a publication
   * the stage of the chunks it was built from and the stages of its `accepted` rows.
@@ -83,12 +83,11 @@ final case class PreferenceRows(kind: String, prefix: String, key: String => Str
   *    visible only through the `accepted` row the same unit commits; a unit that is refused leaves rows under a stage
   *    nothing names, which no read reaches (the design's 5.6).
   *  - ''A publication is all or nothing.'' It is one row that names stages; nothing is copied.
-  *  - ''Scope before every limit, count and `pending`.'' Scope is evaluated in the statement that ranks, over the
+  *  - ''Scope before every limit, count and `pending`.'' Scope is evaluated in the candidate statement, over the
   *    sources' rows at the unit's head, before any candidate is taken.
   *
-  * '''Search rules of this store''' (the port leaves them to the store, owner decision Q254).
-  *  - ''Words:'' [[Words]], rule `words-v1`: every word of the text, folded, no stemming, no query syntax; a chunk's
-  *    score is the number of its words that are words of the text.
+  * '''Search.''' The database selects candidate chunks by scope and necessary digest keys. In process,
+  * [[ponygirls.retrieval.lexical.LexicalRule]] evaluates the stored postings; [[ponygirls.retrieval.Fusion]] ranks the union.
   *  - ''The semantic leg is exact:'' a scan of every vector that the publications in the query's scope name, in double
   *    precision over the single-precision components. No approximate index is used and no source is missed; the cost
   *    is that of reading those vectors (the design's 2.6).
@@ -303,12 +302,9 @@ object ClickHouseRetrieval {
   /** Every kind the index writes in a service's `control` table: a store that holds no row of them holds nothing of
     * an index, whatever its staged tables hold (a staged row is read only through such a row). */
   val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Accepted, Names.Publication, Names.Due, Names.Layout, Names.Rule)
-  /** The layout of the index's rows in `control` that this code reads and writes, a number for each namespace
-    * (`retrieval.layout`, under the namespace's key). Layout 2: a job that can be claimed has a row of the queue
-    * (`retrieval.due`), which its own row names, and a claim reads the queue alone. Layout 1 was the four kinds
-    * without the queue; no row recorded it, and a job of it is known by its body, which names no row of the queue.
-    * [[ClickHouseRetrieval.migrate]] brings a namespace from 1 to 2. A namespace that this code began has no
-    * layout row until `migrate` is called for it, and needs none: it holds no job of layout 1. */
+  /** The first staged layout carrying the library postings. The namespace binds this number beside the rule
+    * digest (`retrieval.lex-rule`); `retrieval.layout` records the completed queue layout at `migrate`.
+    * Neither the first projection nor migration may bind existing data without its lexical marker. */
   val Layout: Int = 3
   /** What a claim is refused with (`config`) in a namespace that holds jobs of layout 1. */
   val EarlierLayout = "the retrieval index holds jobs of an earlier layout, which no claim would find: run migrate with this binary first"
