@@ -229,16 +229,12 @@ lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContr
   assembly / mainClass := Some("manure.Main"),
   assembly / assemblyJarName := "manure-server.jar"
 ).settings(manureTestGroupingSettings(manureIsolatedSuites, manureSerialSuites))
-// Its suites take the guard of the password derivations from the account module's test sources (test-to-test).
-// Blabber's storage on ClickHouse (blabber.storage.clickhouse) composes the engine and the two shared adapters; its suites take the engine's owned-server
-// fixtures by a test-to-test dependency. They are the classes of the server's test sources whose names hold "ClickHouse": the ClickHouse legs of the contract
-// suites, beside their in-memory, batching and Postgres legs, and what only that store has. They need a ClickHouse server the runner owns and run in
-// ClickHouseSuites (blabber/scripts/test-clickhouse.sh: blabberServer/ClickHouseSuites/testFull); every other suite runs in Test, as before
-// (blabber/scripts/test-postgres.sh). Each suite is in exactly one configuration; both write their JUnit XML to blabber/server/target/test-reports, which each
-// runner moves aside first.
-lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime, serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
-  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
+// The server's test sources hold the contract legs for both owned server fixtures (test->test).
+// ClickHouseSuites and MongoSuites select their database legs; Test runs the other suites. Each lane owns its reports.
+lazy val blabberServer = project.in(file("blabber/server")).dependsOn(blabberContracts, serviceRuntime, serviceAuth % "compile->compile;test->test", losslessJson, modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites, MongoSuites).settings(serviceSettings ++ baboonAssemblySettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks) ++ inConfig(MongoSuites)(Defaults.testTasks)).settings(
+  Test / testOptions += Tests.Filter(suite => !onClickHouse(suite) && !onMongo(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
+  MongoSuites / testOptions := Seq(Tests.Filter(onMongo)),
   name := "blabber-server",
   Compile / unmanagedResourceDirectories += baseDirectory.value.getParentFile / "migrations",
   Compile / mainClass := Some("blabber.Main"),
