@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{ClaimRule, IndexingStage, Jobs, ReadBudget}
 import chronicle.api.{IndexingFailureStage, JobInfo, JobState}
-import com.mongodb.client.model.Filters
+import com.mongodb.client.model.{Aggregates, Filters}
 import io.circe.Json
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -277,8 +277,17 @@ private[mongodb] object JobDocs {
     read(unit, Query(Filters.and(unfinishedStates, Filters.eq(Owned, owner), Filters.eq(Source, source.toString))).hinted(QueueToday.keys))
 
   /** The Running jobs of `profile` of the sources of `owners`, whole, at most `limit`: through [[QueueToday]]. */
-  def running(unit: ReadUnit, profile: String, owners: Seq[String], limit: Int): Vector[StoredJob] =
-    read(unit, Query(Filters.and(Filters.eq(State, JobState.Running.toString), Filters.eq(Profile, profile), Filters.in(Owned, owners*))).hinted(QueueToday.keys).limited(limit))
+  def running(unit: ReadUnit, profile: String, owners: Seq[String], purged: Boolean, limit: Int): Vector[StoredJob] =
+    queue(unit, Query(Filters.and(Filters.eq(State, JobState.Running.toString), Filters.eq(Profile, profile), Filters.in(Owned, owners*))).hinted(QueueToday.keys), purged, limit)
+
+  // Apply the server-side anti-join before the probe limit, without materializing a potentially large purge backlog.
+  private def queue(unit: ReadUnit, query: Query, purged: Boolean, limit: Int): Vector[StoredJob] = if (!purged) read(unit, query.limited(limit)) else {
+    val removed = "purgeMarker"
+    val pipeline = Vector(Aggregates.`match`(query.filter)) ++ query.sort.map(Aggregates.sort) ++ Vector(
+      Aggregates.lookup(PurgedSources.queue.name, Source, Id, removed), Aggregates.`match`(Filters.exists(s"$removed.0", false)),
+      Aggregates.limit(limit), Aggregates.unset(removed))
+    collection.in(unit).aggregate(pipeline, None).map(job)
+  }
   /** What a Queued job of `profile` must be for a claim that asks `owners` to be offered it, as far as its own
     * document tells: of one of the owners, with attempts left, not held at `judged` (no hold, or one whose end
     * `judged` has reached), and of none of the sources `blocked` (those with a Running job of the profile, for which
@@ -289,17 +298,17 @@ private[mongodb] object JobDocs {
   /** The first `limit` Queued candidates of `profile` in today's order, by owner and source: through
     * [[QueueToday]], whose order that is. `sized`: whether a job with a window count is offered (a claim without the
     * large-job permit passes such a job by, `ClaimRule.permitOnly`). */
-  def today(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], sized: Boolean, limit: Int): Vector[StoredJob] = {
+  def today(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], purged: Boolean, sized: Boolean, limit: Int): Vector[StoredJob] = {
     val permitted = if (sized) Nil else List(Filters.eq(Sized, Doc.flag(false)))
-    read(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ permitted)*)).sorted(ascending(Owned, Source)).hinted(QueueToday.keys).limited(limit))
+    queue(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ permitted)*)).sorted(ascending(Owned, Source)).hinted(QueueToday.keys), purged, limit)
   }
   /** The first `limit` Queued candidates of `profile` that `step` admits, in the waiting order, by the time since
     * which each waits and its source: through [[QueueWaiting]]. A step names its class and its size as equalities,
     * or as each of the values there are (a class: bulk, fresh, none), so that the server merges at most six ranges
     * of the index, each in the waiting order, and sorts nothing. */
-  def waiting(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], step: ClaimRule.Step, limit: Int): Vector[StoredJob] = {
+  def waiting(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], purged: Boolean, step: ClaimRule.Step, limit: Int): Vector[StoredJob] = {
     val sized = step.sized.fold(Filters.in(Sized, Doc.flag(true), Doc.flag(false)))(value => Filters.eq(Sized, Doc.flag(value)))
     val bulk = step.bulk.fold(Filters.in(Bulk, Doc.flag(true), Doc.flag(false), BsonNull.VALUE))(value => Filters.eq(Bulk, Doc.flag(value)))
-    read(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ List(sized, bulk))*)).sorted(ascending(Since, Source)).hinted(QueueWaiting.keys).limited(limit))
+    queue(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ List(sized, bulk))*)).sorted(ascending(Since, Source)).hinted(QueueWaiting.keys), purged, limit)
   }
 }

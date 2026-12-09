@@ -209,7 +209,7 @@ private[mongodb] object Retiring {
   * sweep, and no store tuning step; those steps succeed and change nothing. */
 private[mongodb] final class MongoMaintenance(retiring: Retiring, purged: PurgedSources, ended: () => Boolean) extends StorageMaintenance {
   def pruneCandidates: IO[Unit] = IO.unit
-  def deletePurged: IO[Unit] = IO.blocking(purged.complete())
+  def deletePurged: IO[Unit] = purged.complete()
   def sweepUploads: IO[Unit] = IO.unit
   def tune: IO[Unit] = IO.unit
   def sweepStaged: IO[Unit] = IO.blocking(retiring.sweep())

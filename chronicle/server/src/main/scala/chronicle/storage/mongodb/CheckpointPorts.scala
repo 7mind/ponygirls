@@ -276,12 +276,13 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * A call that fails left what its unit left: nothing. Of two calls at once in two processes one may be refused
     * `conflict-with-writer`; the call made again does what is left. */
   private[mongodb] def clearEnded(): Boolean =
-    if (reading(unit => WindowLeftovers.first(unit, 1).isEmpty)) false
-    else unit(CheckpointPorts.ClearEnded) { unit =>
+    if (reading(unit => WindowLeftovers.first(unit, 1).nonEmpty)) unit(CheckpointPorts.ClearEnded) { unit =>
       val (writes, left) = Windows.clearing(unit, cleared)
       written(unit, writes)
-      left
+      left || EndedWindows.present(unit)
     }
+    else if (reading(EndedWindows.present)) unit(CheckpointPorts.ClearEnded)(EndedWindows.step(_, cleared, limits.unit))
+    else false
   /** The documents of windows that one step of [[clearEnded]] removes at the most: the storage's bound of what a
     * unit removes of ended jobs, and no more than the documents and the index entries of a unit less the one of the
     * list's write, a window's document and each chunk being a document and an index entry. */
@@ -291,7 +292,7 @@ private[mongodb] object CheckpointPorts {
   /** The collections of the ledger, of the windows' partial answers and of accepted work with its values, and the
     * lists of what ended jobs left, which a start makes with their indexes ([[Catalogue]], through
     * [[JobPorts.collections]]). */
-  val collections: Vector[Collection] = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, WindowLeftovers.collection)
+  val collections: Vector[Collection] = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, WindowLeftovers.collection, EndedWindows.collection)
   /** The name of the unit of [[CheckpointPorts.clearEnded]], as a case's seam is told it ([[UnitSeam]]). */
   val ClearEnded = "clearEnded"
   /** What a unit that ends `jobs` superseded does with what the store keeps for their windows, the partial answers

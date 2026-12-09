@@ -156,9 +156,7 @@ private[mongodb] object Windows {
     * first job that is beyond the bound on, the unit removes nothing of the jobs and inserts one document that lists
     * them ([[WindowLeftovers]]), from which later units remove what they kept ([[clearing]]). So the unit writes at
     * most `bound` + 1 documents and as many index entries here, however many jobs it ends and whatever they kept. */
-  def superseding(unit: ReadUnit, jobs: Seq[UUID], bound: Int): JobWrites = superseding(unit, jobs, bound, individually = false)
-
-  def superseding(unit: ReadUnit, jobs: Seq[UUID], bound: Int, individually: Boolean): JobWrites = {
+  def superseding(unit: ReadUnit, jobs: Seq[UUID], bound: Int): JobWrites = {
     val ordered = jobs.distinct.sortBy(_.toString)(using Keys.textOrder).toVector
     var within = bound.toLong
     var writes = JobWrites.none
@@ -178,10 +176,7 @@ private[mongodb] object Windows {
         if (cost > within) left = ordered.drop(from + index)
         else {
           within -= cost
-          if (held.nonEmpty) writes = writes.and(if (individually) JobWrites(cost, cost, writing => held.foreach { window =>
-            collection.in(writing).delete(window.key)
-            (0 until window.chunks).foreach(n => Values.collection.in(writing).delete(window.place.key(n)))
-          }) else JobWrites(cost, cost, writing => {
+          if (held.nonEmpty) writes = writes.and(JobWrites(cost, cost, writing => {
             collection.in(writing).deleteAll(Keys.under(Keys.id(job)))
             if (cost > held.size) Values.collection.in(writing).deleteAll(Values.keptOf(job))
             ()
@@ -221,7 +216,7 @@ private[mongodb] object Windows {
 }
 
 /** The jobs that one unit ended superseded and whose windows it left to remove: in the order of their keys, under
-  * the id of the job that was the first of them when the unit listed them. */
+  * the id of the job that was first when the unit listed them, or an opaque UUID if a purge erased that id. */
 private[mongodb] final case class StoredLeftover(first: UUID, jobs: Vector[UUID])
 
 /** What ended jobs kept for their windows and the unit that ended them did not remove (`ch_window_leftovers`): a

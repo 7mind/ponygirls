@@ -99,7 +99,7 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
       val nextIds = jobs.iterator.map(_.id).toSet
       val unfinished = selection.jobs.filter(_.unfinished)
       val ended = unfinished.filterNot(job => nextIds(job.id))
-      val removal = Windows.superseding(view, unfinished.map(_.id), storage.limits.jobs.checkpoints.superseded, individually = true)
+      val removal = EndedWindows.ending(view, unfinished, storage.limits.jobs.checkpoints.superseded)
       changes.admit(2L + jobs.size * 2L + ended.size + removal.documents,
         requests.entries + Targets.collection.entries + jobs.size.toLong * (members.entries + JobDocs.collection.entries) +
           ended.size.toLong * JobDocs.collection.entries + removal.indexEntries)
@@ -163,7 +163,7 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
     Check(current.epoch < Long.MaxValue, "unavailable", "owner target epoch overflow")
     val ending = JobDocs.read(view, JobDocs.owned(Seq(owner))).filter(job => job.unfinished && job.profile != plan.targetProfile &&
       Sources.get(view, job.source).exists(!_.tombstone))
-    val removal = Windows.superseding(view, ending.map(_.id), storage.limits.jobs.checkpoints.superseded, individually = true)
+    val removal = EndedWindows.ending(view, ending, storage.limits.jobs.checkpoints.superseded)
     changes.admit(1L + ending.size + removal.documents, Targets.collection.entries + ending.size.toLong * JobDocs.collection.entries + removal.indexEntries)
     Targets.put(view, owner, OwnerTarget(plan.targetProfile, current.epoch + 1))
     ending.foreach(job => JobDocs.put(view, job.superseded.copy(error = Some(OwnerProfileSwitch.superseded))))
@@ -173,7 +173,8 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
 
 private[mongodb] object Rebuilds {
   val requests = Collection("ch_rebuilds", Vector(Index("latest", Doc("owner" -> Doc.int(1), "created" -> Doc.int(-1), "request" -> Doc.int(-1)), unique = false)))
-  val members = Collection("ch_rebuild_members", Vector(Index("source_epoch", Doc("source" -> Doc.int(1), "epoch" -> Doc.int(1)), unique = false)))
+  val members = Collection("ch_rebuild_members", Vector(Index("source_epoch", Doc("source" -> Doc.int(1), "epoch" -> Doc.int(1)), unique = false),
+    Index("run", Doc("job" -> Doc.int(1), "run" -> Doc.int(1)), unique = true)))
   def requestKey(owner: String, request: UUID): String = Keys.of(Keys.text(owner), Keys.id(request))
   def memberKey(request: String, source: UUID): String = Keys.of(Keys.text(request), Keys.id(source))
   def uuid(collection: Collection, row: Stored, field: String): UUID = ContentRows.uuid(collection, field, row.text(field))
@@ -185,8 +186,10 @@ private[mongodb] object Rebuilds {
     member(view, job.source, target).exists(row => row.text("job") == job.id.toString && row.text("run") == job.run.toString)
   private def exact(row: Stored, claim: Claim): Boolean = row.text("job") == claim.jobId.toString && row.text("run") == claim.runId.toString
   private def retiring(row: Stored, claim: Claim): Boolean = !row.flag("retired") && row.int("revision") <= claim.revision
-  def exact(view: ReadUnit, claim: Claim): Boolean = member(view, claim).exists(exact(_, claim))
-  def requiresRoot(view: ReadUnit, claim: Claim): Boolean = member(view, claim).exists(row => exact(row, claim) || retiring(row, claim))
+  // Epoch zero predates every rebuild. At every later epoch, exact run identity is independent of the target epoch.
+  def exact(view: ReadUnit, claim: Claim): Boolean = claim.targetEpoch != 0L && members.in(view)
+    .first(Query(Filters.and(Filters.eq("job", claim.jobId.toString), Filters.eq("run", claim.runId.toString))).projected(ContentRows.only("_id"))).nonEmpty
+  def requiresRoot(view: ReadUnit, claim: Claim): Boolean = exact(view, claim) || member(view, claim).exists(retiring(_, claim))
 
   /** Keep aggregate rebuild history without retaining a purged source's cohort link. */
   def eraseSource(view: WriteUnit, source: UUID, bounds: UnitBounds): Boolean = members.in(view)

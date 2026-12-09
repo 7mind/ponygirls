@@ -1,6 +1,6 @@
 package chronicle.storage.mongodb
 
-import chronicle.{AccountReading, AccountUnit, OwnerMutations, OwnerProfileSwitch, OwnerReindexOutcome, OwnerReindexPreview, OwnerUnit, Receipted}
+import chronicle.{Check, AccountReading, AccountUnit, OwnerMutations, OwnerProfileSwitch, OwnerReindexOutcome, OwnerReindexPreview, OwnerUnit, Receipted}
 import chronicle.api.*
 import java.util.UUID
 import ponygirls.mongodb.WriteUnit
@@ -51,6 +51,7 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
     }
     def invitation(invitation: UUID): Option[UUID] = Sharing.openInvitation(view, invitation, owner)
     def accepted(invitation: UUID, group: UUID): Unit = {
+      Check(Sharing.openInvitation(view, invitation, owner).contains(group), "not-found", "invitation not found")
       changes.admit(1, Sharing.invites.entries)
       if (!Sharing.isMember(view, group, owner)) {
         changes.admit(1, Sharing.members.entries)
@@ -65,9 +66,8 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
     }
     def deleted(group: UUID): Unit = if (Sharing.group(view, group).nonEmpty) {
       val members = Sharing.memberIds(view, group, storage.limits.unit.documents)
-      val invites = Sharing.inviteIds(view, group, storage.limits.unit.documents)
-      changes.admit(1L + members.size + invites.size, Sharing.groups.entries + members.size.toLong * Sharing.members.entries + invites.size.toLong * Sharing.invites.entries)
-      Sharing.delete(view, group, members, invites)
+      changes.admit(2L + members.size, Sharing.groups.entries + Sharing.deletedGroups.entries + members.size.toLong * Sharing.members.entries)
+      Sharing.delete(view, group, members)
       secure(members.size)
     }
     private def addMember(group: UUID): Unit = {

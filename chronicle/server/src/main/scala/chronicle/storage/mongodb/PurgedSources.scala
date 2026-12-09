@@ -1,5 +1,6 @@
 package chronicle.storage.mongodb
 
+import cats.effect.IO
 import com.mongodb.client.model.Filters
 import java.util.UUID
 import org.bson.conversions.Bson
@@ -30,7 +31,8 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
     }
   }
 
-  def complete(): Unit = while (storage.unit(Step)(step)) {}
+  def complete(): IO[Unit] = IO.blocking(storage.unit(Step)(step)).iterateWhile(identity).void *>
+    IO.blocking(storage.unit(SharingStep)(view => Sharing.clearDeleted(view, storage.limits.publications.maintenanceRows, storage.limits.unit))).iterateWhile(identity).void
 
   private def step(view: WriteUnit): Boolean = first(view, queue, Query.all).exists { marker =>
     val source = ContentRows.uuid(queue, "_id", marker.id)
@@ -66,12 +68,14 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
   }
 
   private def eraseWindowReferences(view: WriteUnit, job: String): Boolean =
-    WindowLeftovers.collection.in(view).first(Query(Filters.eq("jobs", job)).sorted(ContentRows.ascending)).exists { doc =>
+    WindowLeftovers.collection.in(view).first(Query(Filters.or(Filters.eq("_id", job), Filters.eq("jobs", job))).sorted(ContentRows.ascending)).exists { doc =>
       val entry = WindowLeftovers.leftover(doc)
       val jobs = entry.jobs.filterNot(_.toString == job)
-      storage.limits.unit.admit(1, WindowLeftovers.collection.entries)
-      if (jobs.isEmpty) WindowLeftovers.removing(entry).write(view)
-      else WindowLeftovers.putting(entry.copy(jobs = jobs)).write(view)
+      val rewritten = if (jobs.isEmpty) WindowLeftovers.removing(entry)
+        else if (entry.first.toString == job) WindowLeftovers.removing(entry).and(WindowLeftovers.inserting(StoredLeftover(UUID.randomUUID(), jobs)))
+        else WindowLeftovers.putting(entry.copy(jobs = jobs))
+      storage.limits.unit.admit(rewritten.documents, rewritten.indexEntries)
+      rewritten.write(view)
       true
     }
 
@@ -91,11 +95,14 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
 
 private[mongodb] object PurgedSources {
   val queue = Collection("ch_purged_sources", Vector(Index("owner", Doc("owner" -> Doc.int(1)), unique = false)))
+  def hasPending(view: ReadUnit, owners: Seq[String]): Boolean =
+    queue.in(view).first(Query(Filters.in("owner", owners*)).projected(ContentRows.only("_id"))).nonEmpty
   def pending(view: ReadUnit, owners: Vector[String], within: Option[FiniteDuration]): Vector[String] = queue.in(view)
     .all(ContentRows.bounded(Query(Filters.in("owner", owners*)).projected(ContentRows.only("_id")), within)).map(Stored(queue.name, _).id)
   private val Step = "deletePurged"
+  private val SharingStep = "deletePurgedGroups"
   val sourceRows = Vector(Receipts.collection, Revisions.collection, Heads.collection, Pieces.collection, RawStrides.collection)
-  private val jobRows = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection)
+  private val jobRows = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, EndedWindows.collection)
   private val generationRows = Vector(SearchDocs.vectors, PieceDocs.collection, PassageDocs.collection, SpanDocs.collection,
     TagCounts.deltas.collection, TagCounts.counts.collection)
 }
