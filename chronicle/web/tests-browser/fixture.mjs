@@ -84,7 +84,7 @@ export class ChronicleFixture {
   claimEntry(item) { return this.claimEntries.get(item.job.id) ?? new api.ActivityJobClaimOrder(item.job.id, undefined, false, undefined, undefined); }
   holdSessions = false; sessionHeadSnapshot = undefined; pendingSessions = [];
   holdCollectorCursor = false; holdJobCursor = false; pendingCollectors = []; pendingJobs = [];
-  targetProfile = 'target-profile'; jobFences = new Map(); bulkPayloads = new Map(); bulkApplyExecutions = 0; bulkDropBeforeCommit = false; bulkDropReply = false; bulkConflictOnce = false; bulkPreviewDenied = false; bulkApplyDenied = false; retryCountsOverride = undefined; massRetryExecutions = 0; massCountsOverride = undefined; messageCount = 87; lateMessageId = 'm65'; holdLocators = false; pendingLocators = [];
+  targetProfile = 'target-profile'; jobFences = new Map(); bulkPayloads = new Map(); bulkApplyExecutions = 0; bulkDropBeforeCommit = false; bulkDropReply = false; bulkConflictOnce = false; bulkPreviewDenied = false; bulkApplyDenied = false; retryCountsOverride = undefined; massRetryExecutions = 0; massCountsOverride = undefined; holdMassPreview = false; pendingMassPreviews = []; messageCount = 87; lateMessageId = 'm65'; holdLocators = false; pendingLocators = [];
   annotationCount = 2; winnerBeyondFirstPage = false; resumedSource = false; headRevision = 2; publishedRevision = 1; messageViewOverride = undefined; chunksViewOverride = undefined; rawRevisionOverride = undefined;
   holdMessages = false; pendingMessages = [];
   mode = 'normal'; signedIn = true; mintUncertain = false; dropLogout = false; rawDenied = true; searchCount = 0;
@@ -401,7 +401,11 @@ export class ChronicleFixture {
           this.bulkApplyExecutions++; const receipt = new api.Result_RetryFailed(new api.RetryFailedResult(envelope.requestId, plan.targetProfile, BigInt(ids.size), plan.counts));
           this.receipts.set(envelope.requestId, receipt); this.bulkPayloads.set(envelope.requestId, payload); if (!this.bulkDropReply) send(receipt); return;
         }
-        if (operation instanceof api.Operation_PreviewMassRetry) { send(this.bulkPreviewDenied ? new api.Result_Error(new api.Failure('forbidden', 'scope required')) : new api.Result_MassRetryPreview(this.massRetryPlan())); return; }
+        if (operation instanceof api.Operation_PreviewMassRetry) {
+          // `holdMassPreview` keeps the plan's reply back until a case releases it (pendingMassPreviews).
+          const reply = () => send(this.bulkPreviewDenied ? new api.Result_Error(new api.Failure('forbidden', 'scope required')) : new api.Result_MassRetryPreview(this.massRetryPlan()));
+          if (this.holdMassPreview) this.pendingMassPreviews.push(reply); else reply(); return;
+        }
         if (operation instanceof api.Operation_ApplyMassRetry) {
           if (this.bulkApplyDenied) { send(new api.Result_Error(new api.Failure('forbidden', 'scope required'))); return; }
           if (this.bulkDropBeforeCommit) return;

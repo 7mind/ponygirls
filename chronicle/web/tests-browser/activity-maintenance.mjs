@@ -667,6 +667,11 @@ try {
   await rig.run('a lost mass retry reply is uncertain at the request deadline, blocks another preview, and is reconciled by its receipt without replay; the receipt starts the progress of its own request', async () => {
     const { context, page, fixture } = await massScene(fixture => { unmatched(fixture, () => true); fixture.statusCounts = [0n, 0n, 0n, 1n]; fixture.bulkDropReply = true; });
     await applyMass(page); await fixture.waitUntil(() => calls(fixture, api.Operation_ApplyMassRetry).length === 1, 'the mass retry apply was not sent');
+    // While the apply is unanswered the dialog and the card say that it is being applied, and nothing can be confirmed.
+    await massDialog(page).getByText('Applying the confirmed mass retry…', { exact: true }).waitFor();
+    assert.deepEqual(await massDialog(page).locator('.dialog-body p').allInnerTexts(), ['Applying the confirmed mass retry…']); assert.equal(await massDialog(page).getByRole('checkbox').count(), 0);
+    assert.equal(await button(massDialog(page), 'Mass retry jobs').isDisabled(), true);
+    assert.deepEqual(await massCard(page).locator('.card-body p').allInnerTexts(), [`Applying the confirmed mass retry… ${CARD_TEXT}`]);
     await advanceClock(page, connectionConfig.requestTimeout - 1); assert.equal(await uncertain(page).count(), 0, 'a lost reply is not uncertain before the request deadline');
     await advanceClock(page, 1); await uncertain(page).waitFor(); await live(page);
     assert.equal(await massDialog(page).count(), 0, 'the reconnect closed the preview; nothing is resubmitted');
@@ -707,6 +712,10 @@ try {
       await massTrigger(page).click(); const dialog = massDialog(page);
       if (stage === 'apply') { await dialog.getByRole('checkbox').check(); await confirmMass(dialog).click(); }
       await page.getByRole('alert').filter({ hasText: 'scope required' }).first().waitFor();
+      // A refused plan is the dialog's own alert; after a refused apply the dialog asks for a new preview.
+      if (stage === 'apply') await dialog.getByText('Request a new preview before confirming another mass retry.', { exact: true }).waitFor();
+      assert.deepEqual(await dialog.locator('.dialog-body p').allInnerTexts(), stage === 'apply' ? ['Request a new preview before confirming another mass retry.'] : [], stage);
+      assert.equal(await dialog.getByRole('alert').count(), stage === 'preview' ? 1 : 0, stage); assert.equal(await button(dialog, 'Mass retry jobs').isDisabled(), true, stage);
       assert.equal(await dialog.getByRole('checkbox').count(), 0, stage); assert.equal(fixture.massRetryExecutions, 0); assert.equal(fixture.receipts.size, 0);
       assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, stage === 'apply' ? 1 : 0); assert.equal(await massResult(page).count(), 0); assert.equal(await massProgress(page).count(), 0);
       await context.close();
@@ -721,6 +730,51 @@ try {
     await page.keyboard.press('Escape'); await dialog.waitFor({ state: 'detached' }); assert.equal(await massTrigger(page).evaluate(element => element === document.activeElement), true);
     assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 0); assert.equal(fixture.massRetryExecutions, 0);
     await context.close();
+  });
+
+  await rig.run('while its plan is read the mass retry says so on the card and in the dialog, and offers nothing to confirm before the plan', async () => {
+    const { context, page, fixture } = await massScene(fixture => { fixture.holdMassPreview = true; });
+    await massTrigger(page).click();
+    const reading = page.getByRole('dialog', { name: 'Mass retry failed indexing jobs?', exact: true }); await reading.getByText('Loading read-only mass retry preview…', { exact: true }).waitFor();
+    assert.deepEqual(await reading.locator('.dialog-body p').allInnerTexts(), ['Loading read-only mass retry preview…']); assert.equal(await reading.getByRole('status').count(), 1);
+    assert.equal(await reading.getByRole('checkbox').count(), 0); assert.equal(await reading.locator('dl').count(), 0); assert.equal(await button(reading, 'Mass retry jobs').isDisabled(), true);
+    assert.deepEqual(await massCard(page).locator('.card-body p').allInnerTexts(), [`Loading read-only mass retry preview… ${CARD_TEXT}`]); assert.equal(await massTrigger(page).isDisabled(), true);
+    await fixture.waitCall(api.Operation_PreviewMassRetry, 1); assert.equal(fixture.pendingMassPreviews.length, 1); fixture.holdMassPreview = false; fixture.pendingMassPreviews.shift()();
+    const plan = fixture.massRetryPlan(), read = page.getByRole('dialog', { name: `Mass retry ${n(plan.counts.retry.eligibleCurrentFailed)} failed indexing jobs?`, exact: true }); await read.getByRole('checkbox').waitFor();
+    assert.deepEqual(await read.locator('.dialog-body p').allInnerTexts(), [lead(plan.counts)]); assert.deepEqual(await massCard(page).locator('.card-body p').allInnerTexts(), [CARD_TEXT]);
+    assert.equal(calls(fixture, api.Operation_PreviewMassRetry).length, 1); assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 0);
+    await context.close();
+  });
+
+  await rig.run('a mass retry plan that selects no job says so and cannot be confirmed', async () => {
+    // The owner's summary still counts a failed job; the plan, read later, selects none.
+    const none = MOCKUP.with({ requeued: 0n, renewed: 0n, renewedWindows: 0n, retry: MOCKUP.retry.with({ eligibleCurrentFailed: 0n }) });
+    const { context, page, fixture } = await massScene(fixture => { fixture.massCountsOverride = none; });
+    await massTrigger(page).click();
+    const dialog = page.getByRole('dialog', { name: 'Mass retry 0 failed indexing jobs?', exact: true }); await dialog.getByRole('checkbox').waitFor();
+    assert.deepEqual(await dialog.locator('.dialog-body p').allInnerTexts(), [lead(none), 'No current failed jobs are eligible in this preview. Historical failures are excluded.']);
+    assert.equal(await dialog.locator('.notice-warn').count(), 0); assert.equal(await dialog.getByRole('checkbox').isDisabled(), true); assert.equal(await button(dialog, 'Mass retry 0 jobs').isDisabled(), true);
+    await button(dialog, 'Cancel').click(); await dialog.waitFor({ state: 'detached' });
+    assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 0); assert.equal(fixture.massRetryExecutions, 0);
+    await context.close();
+  });
+
+  await rig.run('the mass retry is blocked with its reason while another account operation is pending, and while the failed count is unknown', async () => {
+    // Another account operation: the retry of failed jobs, confirmed and not yet answered.
+    const pending = await massScene(fixture => { fixture.bulkDropReply = true; });
+    await applyRetry(pending.page); await pending.fixture.waitUntil(() => calls(pending.fixture, api.Operation_ApplyRetryFailed).length === 1, 'the retry apply was not sent');
+    await massCard(pending.page).getByText('Another account operation is pending.', { exact: true }).waitFor();
+    assert.deepEqual(await massCard(pending.page).locator('.card-body p').allInnerTexts(), [`Another account operation is pending. ${CARD_TEXT}`]); assert.equal(await massTrigger(pending.page).isDisabled(), true);
+    assert.equal(calls(pending.fixture, api.Operation_PreviewMassRetry).length, 0);
+    await pending.context.close();
+    // The owner's summary cannot be read: the count of the current failed jobs is unknown, which is not zero.
+    const unknown = await massScene(fixture => { fixture.activityFailure = 'synthetic summary failure'; });
+    const card = massCard(unknown.page), chip = card.getByText('count unknown', { exact: true }); await chip.waitFor();
+    assert.doesNotMatch(await chip.getAttribute('class'), /chip-danger/);
+    assert.deepEqual(await card.locator('.card-body p').allInnerTexts(), [`The unfiltered current failed job count is unknown. Refresh your owner summary before retrying. ${CARD_TEXT}`]);
+    assert.deepEqual(await card.getByRole('definition').allTextContents(), ['unknown', 'counted in the preview']); assert.equal(await massTrigger(unknown.page).isDisabled(), true); assert.equal(await card.getByRole('link').count(), 0);
+    assert.equal(calls(unknown.fixture, api.Operation_PreviewMassRetry).length, 0);
+    await unknown.context.close();
   });
 
   rig.finish();
