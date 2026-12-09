@@ -276,15 +276,22 @@ object MongoRetrieval {
     * document: of two processes that lay one database out for the first time at once, one can fail
     * `conflict-with-writer`, and finds the number when it calls again. */
   def prepare(store: MongoStore): Unit = {
+    prepareCollections(store)
+    store.write(initialize)
+  }
+
+  /** Ensures the index and ledger collections and indexes without writing the layout marker. */
+  def prepareCollections(store: MongoStore): Unit =
     Collections.foreach((name, indexes) => store.direct.ensure(name, indexes))
-    store.write { unit =>
-      val layouts = unit.in(Layouts)
-      layouts.get(LayoutId) match {
-        case Some(held) => if (Stored(Layouts, held).int("n") != Layout) throw RetrievalError("config", OtherLayout)
-        case None =>
-          UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
-          layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
-      }
+
+  /** Checks or records the layout in the caller's transaction, after collection preparation. */
+  def initialize(unit: WriteUnit): Unit = {
+    val layouts = unit.in(Layouts)
+    layouts.get(LayoutId) match {
+      case Some(held) => if (Stored(Layouts, held).int("n") != Layout) throw RetrievalError("config", OtherLayout)
+      case None =>
+        UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
+        layouts.insert(Doc("_id" -> Doc.text(LayoutId), "n" -> Doc.int(Layout)))
     }
   }
 }
