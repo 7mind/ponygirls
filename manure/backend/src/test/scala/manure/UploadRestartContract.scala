@@ -34,7 +34,7 @@ abstract class UploadRestartContract(leg: StoreLeg,refusesResume: Boolean) exten
                 _ <- IO {
                   assertEquals(status.left.toOption,Some(DomainError(Artifacts.RestartUploadRequired)))
                   assertEquals(unchanged,(Some(a),Vector.empty[Receipt]))
-                  assert(!Files.exists(resumed.dataDir.resolve(s"staging/${a.id}/$path")))
+                  assert(!Files.exists(resumed.dataDir.resolve(s"staging/${a.id}/tree/$path")))
                 }
               yield ()
             case Right(_) =>
