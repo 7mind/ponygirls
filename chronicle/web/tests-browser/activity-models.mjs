@@ -25,7 +25,10 @@ const WEB_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MODELS_API = '/api/models/v1', OUTLET = '[data-models-outlet]';
 const STEADY = 'chronicle-models', CHANGE = 'chronicle-models-change';
 const SUB = 'The models this service calls, what its index holds of the embedding model and how the calls went. The figures cover the whole service, not only your conversations.';
-const CHANGE_SENTENCE = 'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.';
+const CHANGE_SENTENCE = 'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A piece counted as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.';
+// The line under the index's figures while the third of them, the pieces found by words only, is above 0.
+const WORDS_ONLY_LINE = 'Found by words only: conversations whose indexing failed or was not started for this model, and conversations that changed or were retried and are being indexed again. '
+  + 'No search finds them by meaning until they are published; the refusal after a model change does not wait for them. Activity lists the failed jobs.';
 // The shared tokens of the distances the section keeps (tokens.css): the gap of a stack, and a page head's margin under it.
 const STACK_GAP = 24, PAGE_HEAD_MARGIN = 24;
 // Page time in which a drawn view must show: the view draws its plots in an animation frame, which a paused clock holds.
@@ -45,6 +48,7 @@ const tabLabels = page => sections(page).locator('a.tab').evaluateAll(tabs => ta
 const currentTab = page => sections(page).locator('a[aria-current="page"]').evaluateAll(tabs => tabs.map(item => item.firstChild.textContent));
 const modelName = (page, role) => outlet(page).locator(`[data-role="${role}"] .model-name`);
 const indexLine = page => outlet(page).locator('.models-index .index-figures > span').allInnerTexts();
+const indexHint = page => outlet(page).locator('.models-index .index-figures + .index-hint').allInnerTexts();
 const usageTable = scope => scope.getByRole('table', { name: 'Completed model call usage', exact: true });
 /** The view has drawn: its plots are drawn in an animation frame of the page's clock, which the scene holds. */
 async function drawn(page) {
@@ -77,7 +81,8 @@ try {
       assert.equal(await modelName(page, 'annotation').innerText(), 'DeepSeek-V4.1-Flash-1017');
       assert.deepEqual(await models.getByRole('heading', { level: 1 }).allInnerTexts(), ['Models']);
       assert.equal(await outlet(page).locator(':scope > .page-head .page-sub').innerText(), SUB);
-      assert.deepEqual(await indexLine(page), ['5,812,440 pieces embedded with this model', '0 waiting', '3 failed', 'of 5,812,443 pieces']);
+      assert.deepEqual(await indexLine(page), ['5,812,440 pieces embedded with this model', '0 waiting', '3 found by words only', 'of 5,812,443 pieces']);
+      assert.deepEqual(await indexHint(page), [WORDS_ONLY_LINE]);
       assert.deepEqual(await outlet(page).getByRole('group', { name: 'Model', exact: true }).getByRole('button').allInnerTexts(), ['Embedding', 'Annotation']);
       await drawn(page);
       assert.equal(await outlet(page).locator('.models-tiles > .tile').count(), 6);
@@ -141,7 +146,8 @@ try {
     // The rate is read from the hour's history, which the view asks beside the day's.
     await notice.locator('.models-progress-line > .muted').getByText('1,880 pieces per minute over the last hour · about 36 h left at this rate', { exact: true }).waitFor();
     assert.equal(await notice.locator('.models-notice-body > p').last().innerText(), CHANGE_SENTENCE);
-    assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with this model', '4,010,583 waiting', '3 failed', 'of 5,812,443 pieces']);
+    assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with this model', '4,010,583 waiting', '3 found by words only', 'of 5,812,443 pieces']);
+    assert.deepEqual(await indexHint(page), [WORDS_ONLY_LINE]);
     assert.deepEqual([...fixture.modelsRequests].sort(), ['history/1h', 'history/24h', 'summary', 'summary']);
     await usageTable(region(page, 'Models')).waitFor();
     await context.close();
@@ -168,7 +174,7 @@ try {
     assert.equal(await change.locator('.models-notice-body > p').last().innerText(), CHANGE_SENTENCE);
     const card = outlet(page).locator('[data-role="embedding"]');
     assert.deepEqual([await card.getAttribute('data-state'), await card.locator('.card-head .chip').innerText(), await card.locator('.model-name').innerText()], ['other', 'Service reports another model', 'EmbeddingGemma 2']);
-    assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with the model the index was built with', '4,010,583 waiting', '3 failed', 'of 5,812,443 pieces']);
+    assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with the model the index was built with', '4,010,583 waiting', '3 found by words only', 'of 5,812,443 pieces']);
     await drawn(page);
     assert.equal(await outlet(page).locator('.models-tiles > .tile').count(), 6);
     await usageTable(region(page, 'Models')).waitFor();

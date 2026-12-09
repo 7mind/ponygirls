@@ -32,6 +32,9 @@ const OUTLET = '[data-models-outlet]';
 const PERFORMANCE = '[aria-labelledby="models-performance"]';
 const UNAUTHORIZED = 'Your session is no longer authorized. Sign in again.';
 const VERSION_2 = 'This page does not know version 2 of the server’s answer. Reload the page.';
+// The line under Chronicle's figures while its third figure is above 0.
+const WORDS_ONLY_LINE = 'Found by words only: conversations whose indexing failed or was not started for this model, and conversations that changed or were retried and are being indexed again. '
+  + 'No search finds them by meaning until they are published; the refusal after a model change does not wait for them. Activity lists the failed jobs.';
 
 const examples = JSON.parse(readFileSync(EXAMPLES_FILE, 'utf8'));
 const mock = name => JSON.parse(readFileSync(new URL(`../dev/mock/${name}.json`, import.meta.url), 'utf8'));
@@ -96,6 +99,9 @@ const tiles = page => view(page).locator('.models-tiles > .tile').evaluateAll(no
 const fact = (page, role, term) => view(page).locator(`[data-role="${role}"] dt`).getByText(term, { exact: true }).locator('xpath=following-sibling::dd[1]');
 const hasFact = async (page, role, term) => (await view(page).locator(`[data-role="${role}"] dt`).getByText(term, { exact: true }).count()) === 1;
 const parts = page => texts(view(page).locator('h2'));
+// Of the index card: its blocks in the page's order, by their classes, and each figure's class with its text.
+const indexBlocks = page => view(page).locator('.models-index > .card-body > *').evaluateAll(nodes => nodes.map(node => node.getAttribute('class')));
+const indexFigures = page => view(page).locator('.index-figures > span').evaluateAll(nodes => nodes.map(node => [node.getAttribute('class'), node.textContent]));
 // What the fake has been asked, with what became of each request.
 const asked = page => page.evaluate(() => window.__modelsFake.calls.map(call => ({ resource: call.resource, aborted: call.aborted, answered: call.answered })));
 const made = async (page, resource) => (await asked(page)).filter(call => call.resource === resource).length;
@@ -269,8 +275,29 @@ try {
     assert.match(await status.locator('.models-progress-line > span').first().textContent(), /^[\d,]+ of [\d,]+ pieces embedded again · \d+ %$/);
     assert.match(await status.locator('.models-progress-line > .muted').textContent(), /^[\d,.]+ pieces? per minute over the last (hour|\d+ minutes)( · about .+ left at this rate)?$/);
     assert.deepEqual(await view(page).locator('.models-index svg.models-bar rect').evaluateAll(nodes => nodes.map(node => node.getAttribute('class'))), ['bar-track', 'bar-again']);
-    assert.match(await status.textContent(), /A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected\. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again\.$/);
+    assert.match(await status.textContent(), /A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected\. A piece counted as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again\.$/);
+    // Under the notice the figures, and under them the line of the third figure, which is above 0 in the example.
+    assert.deepEqual(await indexBlocks(page), ['notice', 'index-figures', 'index-hint']);
+    assert.deepEqual([(await indexFigures(page))[2], await texts(view(page).locator('.models-index .index-hint'))], [['status', '3 found by words only'], [WORDS_ONLY_LINE]]);
     assert.deepEqual([await pressed(page, 'Range'), await made(page, 'history/24h'), await made(page, 'history/1h')], [['24 h'], 1, 1]);
+  });
+  await run('Chronicle\'s third figure is "found by words only" with the amber dot, and a line under the figures says what it counts while it is above 0; at 0 the figure is idle and the line is not in the page; another dashboard\'s figure is "failed" in red, without a line', async ({ page, open }) => {
+    await page.clock.install({ time: START });
+    await open('chronicle-models', AS_DRAWN);
+    const line = view(page).locator('.models-index .index-hint');
+    assert.deepEqual([(await indexFigures(page))[2], await texts(line), await texts(line.locator('strong'))], [['status', '3 found by words only'], [WORDS_ONLY_LINE], ['Found by words only:']]);
+    assert.deepEqual(await indexBlocks(page), ['index-figures', 'index-hint', 'models-bar'], 'the line stands under the figures, above their bar');
+    // The next answer counts nothing there.
+    const summary = mock('chronicle-models').summary;
+    await answer(page, 'summary', { answer: { ...summary, index: { ...summary.index, embedded: summary.index.sources, failed: 0 } } });
+    await page.clock.runFor(SUMMARY_REFRESH_MS);
+    await page.waitForFunction(selector => document.querySelectorAll(`${selector} .index-figures > span`)[2].textContent === '0 found by words only', OUTLET);
+    assert.deepEqual([(await indexFigures(page))[2], await indexBlocks(page)], [['status status-idle', '0 found by words only'], ['index-figures', 'models-bar']]);
+    // Manure's page counts two failed artifacts: the red figure, and no line.
+    await open('manure-models', AS_OPENED);
+    await view(page).locator('.index-figures').waitFor();
+    assert.deepEqual([(await indexFigures(page))[2], await indexBlocks(page)], [['status status-danger', '2 failed'], ['index-figures', 'models-bar']]);
+    assert.deepEqual(await view(page).locator('svg.models-bar').evaluateAll(nodes => nodes.map(node => node.getAttribute('aria-label'))), ['18,262 of 18,264 artifacts embedded, 0 waiting, 2 failed']);
   });
   await run('another process took another manifest into use: a neutral notice, and no "In use since" that is not this model\'s', async ({ page, open }) => {
     await open('state-elsewhere', AS_DRAWN);
@@ -849,7 +876,7 @@ try {
     const charts = await view(page).locator('svg.chart').evaluateAll(nodes => nodes.map(node => [node.getAttribute('role'), node.getAttribute('aria-label').endsWith('The same figures are in the table Data below.'), node.querySelectorAll('[tabindex], a, button').length]));
     assert.deepEqual(charts, Array.from({ length: 4 }, () => ['img', true, 0]));
     assert.equal(await view(page).locator('.chart-legend svg:not([aria-hidden="true"]), svg.icon:not([aria-hidden="true"])').count(), 0);
-    assert.deepEqual(await view(page).locator('svg.models-bar').evaluateAll(nodes => nodes.map(node => [node.getAttribute('role'), node.getAttribute('aria-label')])), [['img', '5,812,440 of 5,812,443 pieces embedded, 0 waiting, 3 failed']]);
+    assert.deepEqual(await view(page).locator('svg.models-bar').evaluateAll(nodes => nodes.map(node => [node.getAttribute('role'), node.getAttribute('aria-label')])), [['img', '5,812,440 of 5,812,443 pieces embedded, 0 waiting, 3 found by words only']]);
     assert.deepEqual(await view(page).locator('[role="group"]').evaluateAll(nodes => nodes.map(node => [node.getAttribute('aria-label'), node.previousElementSibling.textContent, node.previousElementSibling.getAttribute('aria-hidden')])), [['Range', 'Range', 'true'], ['Calls', 'Calls', 'true'], ['Model', 'Model', 'true']]);
     // Opening the view moved no focus; Tab then walks the view in the document's order.
     assert.equal(await page.evaluate(() => document.activeElement === document.body), true);
