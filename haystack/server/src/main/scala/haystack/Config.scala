@@ -5,6 +5,8 @@ import haystack.domain.Fault
 import haystack.retrieval.ProjectionPolicy
 import ponygirls.auth.IndexingPolicy
 import ponygirls.clickhouse.{ClickHouseWait,Endpoint}
+import ponygirls.mongodb.{MongoEndpoint,MongoLogin}
+import ponygirls.storage.Store
 import ponygirls.runtime.{DatabaseWait,JdbcConfig,JdbcLimits,JdbcPoolSizing}
 import ponygirls.retrieval.{EmbeddingEndpoint,EmbeddingManifest,EmbeddingSpace,EmbeddingTransport,HttpEmbeddingService}
 import io.circe.{Json,HCursor}
@@ -35,21 +37,24 @@ final case class PostgresqlConfig(database:JdbcConfig,startWait:FiniteDuration,p
 /** The section `clickhouse`: the HTTP interface of a ClickHouse server, the database on it, which must exist, who asks,
   * and how long a start waits for it. The engine's bounds are not configured: they are its production values. */
 final case class ClickHouseConfig(endpoint:Endpoint,startWait:FiniteDuration)
+final case class MongoConfig(endpoint:MongoEndpoint,startWait:FiniteDuration)
 /** The store a server keeps its state in, by the key `storage`, with that store's section. */
 enum StoreConfig {
   case Postgresql(section:PostgresqlConfig)
   case ClickHouse(section:ClickHouseConfig)
+  case Mongo(section:MongoConfig)
 }
 /** `store`: the selected store. `postgresql` and `clickhouse`: the two sections as the file has them, each validated
   * when it is present whichever store is selected (a tool that reads both stores takes them from one file); the
   * selected store's section is always present. */
-final case class Config(listenHost:String,listenPort:Int,webRoot:Option[Path],authReloadMs:Int,auth:AuthConfig,store:StoreConfig,postgresql:Option[PostgresqlConfig],clickhouse:Option[ClickHouseConfig],retrieval:RetrievalConfig,indexingPolicy:IndexingPolicy)
+final case class Config(listenHost:String,listenPort:Int,webRoot:Option[Path],authReloadMs:Int,auth:AuthConfig,store:StoreConfig,postgresql:Option[PostgresqlConfig],clickhouse:Option[ClickHouseConfig],mongodb:Option[MongoConfig],retrieval:RetrievalConfig,indexingPolicy:IndexingPolicy)
 object Config {
   /** The values of the key `storage`; without the key a server keeps its state in PostgreSQL. */
   val Postgresql="postgresql"
   val ClickHouse="clickhouse"
   /** The members of the section `clickhouse`: a member it does not have is refused, since a misspelt optional one
     * would otherwise be a server without its password or with another start wait than was written. */
+  private val MongoMembers=Set("url","database","user","passwordFile","authSource","startWaitMs")
   private val ClickHouseMembers=Set("url","database","user","passwordFile","startWaitMs")
   /** The keys of `retrieval.embedding` that state the identity of a declared embedding service: the members of the
     * embedding space. A block that has any of them is of the declared kind and has all of them. */
@@ -117,12 +122,27 @@ object Config {
       try endpoint.validate() catch { case _:IllegalArgumentException=>fail() }
       ClickHouseConfig(endpoint,numeric[Long](h,"startWaitMs").fold(ClickHouseWait.defaultBound)(ClickHouseWait.startWait(_).getOrElse(fail())))
     }
+    def mongoSection(h:HCursor):MongoConfig={
+      if(!h.keys.exists(_.forall(MongoMembers)))fail()
+      val login=(member[String](h,"user"),member[String](h,"passwordFile"),member[String](h,"authSource")) match {
+        case (None,None,None)=>None
+        case (Some(user),Some(file),Some(source))=>
+          val path=Path.of(expand(file));if(!path.isAbsolute)fail()
+          Some(MongoLogin(user,path,source))
+        case _=>fail()
+      }
+      val endpoint=MongoEndpoint(get[String](h,"url"),get[String](h,"database"),login)
+      try endpoint.validate() catch { case _:IllegalArgumentException=>fail() }
+      MongoConfig(endpoint,numeric[Long](h,"startWaitMs").fold(DatabaseWait.defaultBound)(DatabaseWait.startWait(_).getOrElse(fail())))
+    }
     // A section that is present is read and validated, whichever store is selected.
     def section[A](key:String)(read:HCursor=>A):Option[A]=c.downField(key).success.map(read)
     val postgresql=section("database")(postgresqlSection);val clickhouse=section("clickhouse")(clickhouseSection)
-    val store=member[String](c,"storage").getOrElse(Postgresql) match {
-      case Postgresql=>StoreConfig.Postgresql(postgresql.getOrElse(fail()))
-      case ClickHouse=>StoreConfig.ClickHouse(clickhouse.getOrElse(fail()))
+    val mongodb=section("mongodb")(mongoSection)
+    val store=Store.choice(member[String](c,"storage").getOrElse(Postgresql)).getOrElse(fail()) match {
+      case Store.Postgres=>StoreConfig.Postgresql(postgresql.getOrElse(fail()))
+      case Store.ClickHouse=>StoreConfig.ClickHouse(clickhouse.getOrElse(fail()))
+      case Store.Mongo=>StoreConfig.Mongo(mongodb.getOrElse(fail()))
       case _=>fail()
     }
     val r=child(c,"retrieval")
@@ -152,6 +172,6 @@ object Config {
     val host=get[String](c,"listenHost");val port=number[Int](c,"listenPort");val reload=number[Int](c,"authReloadMs")
     if(host.isEmpty||port<1||port>65535||reload<100||reload>60000)fail()
     val indexingPolicy=IndexingPolicy.decode(c).fold(_=>fail(),identity)
-    Config(host,port,get[Option[String]](c,"webRoot").map(Path.of(_)),reload,auth,store,postgresql,clickhouse,retrieval,indexingPolicy)
+    Config(host,port,get[Option[String]](c,"webRoot").map(Path.of(_)),reload,auth,store,postgresql,clickhouse,mongodb,retrieval,indexingPolicy)
   }
 }

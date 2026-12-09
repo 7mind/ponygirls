@@ -11,6 +11,7 @@ import haystack.auth.{Auth,AccountService,ImperativeRuntime}
 import ponygirls.auth.{AccountFailure,PasswordHasher}
 import haystack.storage.{ItemRepository,StoreMigrationRefused,TransferRefused}
 import haystack.storage.postgres.MigrationRefused
+import haystack.storage.mongodb.MongoReadiness
 import haystack.application.ItemService
 import haystack.http.{Http,LiveHub}
 import haystack.retrieval.HaystackRetrieval
@@ -63,7 +64,7 @@ object Main extends IOApp {
     * ClickHouse engine's own failures and its start wait's are named by the engine's module. A refusal of the index
     * or of the embedding client (`RetrievalError`) is named by its code, as a refusal of the accounts is, never by its
     * text, which may hold a value: a start that the index refuses says `conflict`, `invalid` or `config`. */
-  private val known:StartFailure.Known=ClickHouseStart.known.orElse {
+  private val known:StartFailure.Known=ClickHouseStart.known.orElse(MongoReadiness.known).orElse {
     case refused:MigrationRefused=>("migration-refused",refused.getMessage)
     case refused:TransferRefused=>(refused.refusal.code,refused.refusal.text)
     case refused:StoreMigrationRefused=>(refused.refusal.code,refused.refusal.text)

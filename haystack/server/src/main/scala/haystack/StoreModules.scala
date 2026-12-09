@@ -6,6 +6,8 @@ import distage.*
 import haystack.storage.{HaystackStorage,IndexManifests,ModelMeasurements}
 import haystack.storage.clickhouse.ClickHouseStorage
 import haystack.storage.postgres.PostgresStorage
+import haystack.storage.mongodb.{MongoReadiness,MongoStorage}
+import ponygirls.mongodb.{MongoLimits,MongoStore}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseWait,EngineConfig}
 import ponygirls.retrieval.RetrievalProfile
 import ponygirls.runtime.{CatsIOInjector,DatabaseWait,JdbcDatabase,JdbcPoolSizing}
@@ -49,9 +51,22 @@ private[haystack] object StoreModules {
       new StoreBackend(await,opened)
     }
   }
+  private val mongodb=new ModuleDef {
+    tag(Store.Mongo)
+    make[StoreBackend].from { (inputs:Inputs)=>
+      val config=inputs.config
+      val section=config.mongodb.getOrElse(throw new IllegalStateException("missing selected MongoDB section"))
+      val await=stage("database-wait",MongoReadiness.await(section,waitLine))
+      val opened=MongoStore.resource(section.endpoint,MongoLimits.production,"haystack").adaptError(staged("database")).map { store=>
+        new Opened(MongoStorage(store,config.retrieval.policy,_,config.indexingPolicy),_=>None,IO.never)
+      }
+      new StoreBackend(await,opened)
+    }
+  }
   private val stores=new ModuleDef {
     include(postgres)
     include(clickhouse)
+    include(mongodb)
   }
   def selected(config:Config,serving:Boolean):Resource[IO,StoreBackend]={
     val graph=new ModuleDef {
@@ -61,6 +76,7 @@ private[haystack] object StoreModules {
     val choice=config.store match {
       case _:StoreConfig.Postgresql=>Store.Postgres
       case _:StoreConfig.ClickHouse=>Store.ClickHouse
+      case _:StoreConfig.Mongo=>Store.Mongo
     }
     CatsIOInjector().produceGet[StoreBackend](graph,Store.activation(choice)).toCats
   }
