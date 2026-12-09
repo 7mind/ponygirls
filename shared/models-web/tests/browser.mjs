@@ -32,9 +32,11 @@ const OUTLET = '[data-models-outlet]';
 const PERFORMANCE = '[aria-labelledby="models-performance"]';
 const UNAUTHORIZED = 'Your session is no longer authorized. Sign in again.';
 const VERSION_2 = 'This page does not know version 2 of the server’s answer. Reload the page.';
-// The line under Chronicle's figures while its third figure is above 0.
-const WORDS_ONLY_LINE = 'Found by words only: conversations whose indexing failed or was not started for this model, and conversations that changed or were retried and are being indexed again. '
-  + 'No search finds them by meaning until they are published; the refusal after a model change does not wait for them. Activity lists the failed jobs.';
+// The line under Chronicle's figures while its third figure is above 0. It names the model at two places, by the words
+// of the first figure: "this model", and during a hold "the model the index was built with".
+const wordsOnlyLine = model => `Found by words only: these conversations' published pieces are not embedded with ${model}, and the refusal after a model change does not wait for them, `
+  + `for example because their indexing failed, or because they changed or were retried and are queued or running again. Search here does not find them by meaning until they are published with ${model}. For your own failed jobs, see Activity.`;
+const WORDS_ONLY_LINE = wordsOnlyLine('this model');
 
 const examples = JSON.parse(readFileSync(EXAMPLES_FILE, 'utf8'));
 const mock = name => JSON.parse(readFileSync(new URL(`../dev/mock/${name}.json`, import.meta.url), 'utf8'));
@@ -266,6 +268,8 @@ try {
     assert.deepEqual([await card.getAttribute('data-state'), await texts(card.locator('.card-head .chip-warn'))], ['other', ['Service reports another model']]);
     assert.match(await fact(page, 'embedding', 'Identity').textContent(), /another model since \d{4}-\d\d-\d\d \d\d:\d\d UTC$/);
     assert.match(await view(page).locator('.index-figures').textContent(), /embedded with the model the index was built with/);
+    // The example counts 12 pieces in the third figure: the line under the figures names the model as the first figure does.
+    assert.deepEqual([(await indexFigures(page))[2], await texts(view(page).locator('.models-index .index-hint'))], [['status', '12 found by words only'], [wordsOnlyLine('the model the index was built with')]]);
   });
   await run('a model change being worked off: the notice in "Index" with its one bar; the hour\'s history is asked for the rate while another range is shown', async ({ page, open }) => {
     await open('state-rebuilding', AS_DRAWN);

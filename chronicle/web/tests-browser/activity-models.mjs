@@ -26,9 +26,11 @@ const MODELS_API = '/api/models/v1', OUTLET = '[data-models-outlet]';
 const STEADY = 'chronicle-models', CHANGE = 'chronicle-models-change';
 const SUB = 'The models this service calls, what its index holds of the embedding model and how the calls went. The figures cover the whole service, not only your conversations.';
 const CHANGE_SENTENCE = 'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A piece counted as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.';
-// The line under the index's figures while the third of them, the pieces found by words only, is above 0.
-const WORDS_ONLY_LINE = 'Found by words only: conversations whose indexing failed or was not started for this model, and conversations that changed or were retried and are being indexed again. '
-  + 'No search finds them by meaning until they are published; the refusal after a model change does not wait for them. Activity lists the failed jobs.';
+// The line under the index's figures while the third of them, the pieces found by words only, is above 0. It names the
+// model at two places, by the words of the first figure: "this model", and during a hold "the model the index was built with".
+const wordsOnlyLine = model => `Found by words only: these conversations' published pieces are not embedded with ${model}, and the refusal after a model change does not wait for them, `
+  + `for example because their indexing failed, or because they changed or were retried and are queued or running again. Search here does not find them by meaning until they are published with ${model}. For your own failed jobs, see Activity.`;
+const WORDS_ONLY_LINE = wordsOnlyLine('this model');
 // The shared tokens of the distances the section keeps (tokens.css): the gap of a stack, and a page head's margin under it.
 const STACK_GAP = 24, PAGE_HEAD_MARGIN = 24;
 // Page time in which a drawn view must show: the view draws its plots in an animation frame, which a paused clock holds.
@@ -175,6 +177,7 @@ try {
     const card = outlet(page).locator('[data-role="embedding"]');
     assert.deepEqual([await card.getAttribute('data-state'), await card.locator('.card-head .chip').innerText(), await card.locator('.model-name').innerText()], ['other', 'Service reports another model', 'EmbeddingGemma 2']);
     assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with the model the index was built with', '4,010,583 waiting', '3 found by words only', 'of 5,812,443 pieces']);
+    assert.deepEqual(await indexHint(page), [wordsOnlyLine('the model the index was built with')]);
     await drawn(page);
     assert.equal(await outlet(page).locator('.models-tiles > .tile').count(), 6);
     await usageTable(region(page, 'Models')).waitFor();
