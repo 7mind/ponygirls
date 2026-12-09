@@ -425,13 +425,12 @@ What the ports say of a store that is not PostgreSQL, which PostgreSQL keeps as 
   with the SQL of Haystack's retained identities) and `PostgresRetrieval` over one `JdbcDatabase`; `Migrations` is its
   `migrate`. An item commit writes its projection on its own connection, an account transaction reads the items'
   identities on its own connection, queries run on the request admission of the pool and the worker on the background
-  admission. Only this package and `Main` name these classes; `Main` is the one place that chooses the backend.
-- **In memory**, `haystack.storage.MemoryStorage` over a `MemoryState` (test sources; tests only): `MemoryItemRepository`
-  (main sources, beside the port), the shared `MemoryRetrieval` and the shared `MemoryAccountStorage` (main sources of
-  `shared/retrieval-core` and `shared/service-auth`). It keeps of a revision what the other two keep, the canonical
-  text, and returns the item as that text reads. Its Scaladoc and those of its parts say where it differs from
-  PostgreSQL: word matching without stemming and the lexical scores, the order among nearly equal semantic distances,
-  no lock waits and no unknown outcomes, one capacity for queries and worker, nothing durable.
+  admission. The PostgreSQL store module opens the pool and binds the ports behind the store axis.
+- **In memory**, package `haystack.storage.memory`: `MemoryStorage` composes the item repository, shared accounts,
+  retrieval, manifest ledger and model readings over one process-local state. It serves the same HTTP API, including
+  semantic retrieval with an embedding endpoint. Use it for simulations, not storage: a new process starts empty.
+- **MongoDB**, package `haystack.storage.mongodb`: the item repository, shared accounts, retrieval and manifests on
+  one replica-set database. See [Storage on MongoDB](#storage-on-mongodb).
 
 - **ClickHouse**, package `haystack.storage.clickhouse` (main sources): `ClickHouseStorage(engine, policy, profile,
   indexingPolicy)` builds `ClickHouseItemRepository`, the account storage (`ClickHouseAccountStorage` with the
@@ -796,7 +795,35 @@ embeddings; concurrent requests; a store above 20 000 records.
 Raw output with the load beside each figure, and the harnesses (not part of the suites):
 `.local/search-followups-20261205/evidence/S7/` of the main checkout (`tables.md`), outside git.
 
+## Selecting a store
+
+`storage` selects a distage store module. Omit it or use `postgresql` for the PostgreSQL default and its `database`
+section. Use `clickhouse` with the `clickhouse` section for ClickHouse, or `mongodb` with the `mongodb` section
+for a MongoDB replica set. `memory` needs no store section and keeps nothing across a restart. Sections that are
+present are validated even when not selected. `check-config` checks the same configuration as `serve` without
+contacting the database. Start waits for durable stores are bounded and cancelable before the serving resource opens.
+
 ## Storage on MongoDB
+
+In the executable's JSON configuration:
+
+```json
+{
+  "storage": "mongodb",
+  "mongodb": {
+    "url": "mongodb://mongo.example:27017/?replicaSet=haystack-rs",
+    "database": "haystack",
+    "user": "haystack",
+    "passwordFile": "/run/credentials/haystack/mongodb-password",
+    "authSource": "admin"
+  }
+}
+```
+
+The URL names no database or credentials. `user`, `passwordFile` and `authSource` are all required together or
+all omitted for a replica set without access control. `passwordFile` is absolute (or uses `$CREDENTIALS_DIRECTORY/`).
+`startWaitMs` is optional and has the usual database start-wait bounds. This selection is in the executable settings;
+Nix deployment modules have not been changed to render it.
 
 `haystack.storage.mongodb.MongoStorage` composes the item repository, shared accounts, retrieval and
 manifest ledger in a dedicated database on a MongoDB replica set. It stores current items and immutable
@@ -814,7 +841,11 @@ and the configured time limits. A projection or import piece beyond a bound leav
 
 The import port takes the PostgreSQL store's revisions, recorded writes and accounts, with the progress
 marker committed together with each piece. Only a database without service data or a service binding is an import
-target. Shared layout markers are not data. An unfinished or retired target refuses startup. There is no MongoDB transfer source or models readings store.
+target. Shared layout markers are not data. An unfinished or retired target refuses startup. `migrate-store` reads the
+MongoDB records back at a single store head before retiring PostgreSQL; the first successful server start rebuilds the
+index. `revert-store` retires the target and restores PostgreSQL without copying later target writes back. The target's
+retirement identity includes the database and a credential-free server address (a hash of the canonical seed list and
+replica set for multiple seeds). There is no MongoDB transfer source or model readings store. See [operations](../docs/operations.md#selecting-or-moving-storage).
 
 Run `nix develop .#chronicle --command bash haystack/scripts/test-mongodb.sh` for the MongoDB contract
 legs, including imports from memory and PostgreSQL. The runner owns both the MongoDB replica set and
@@ -824,8 +855,8 @@ the PostgreSQL cluster and requires a nonempty JUnit run with no failures or ski
 
 `haystack.storage.clickhouse` is `HaystackStorage` on one ClickHouse server (owner decisions Q252, Q261: the services
 are to run on ClickHouse behind the same ports, Haystack first). It is a package of the server and not a module of its
-own, because `Main` is where a backend is chosen and it lives here: a module that held the storage would have to depend
-on the server for the ports, the domain and `Mutation.decide`, and `Main` could then not name it. Its code names no
+own, because it implements the server's ports and uses the server's domain and `Mutation.decide`. Its store module
+selects it through the distage axis. Its code names no
 PostgreSQL class, `java.sql` type or SQL of PostgreSQL, and uses no reflection. The server's configuration selects it
 ("Selecting it"), and so do the Nix modules ("From the Nix modules"); the native executable, built from the same
 `Main`, serves on it ("The native executable").
