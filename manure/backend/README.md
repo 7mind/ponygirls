@@ -914,9 +914,13 @@ that can require more than 20,904 receipts per artifact (`mongo-upload-capacity`
 publication work. The shared retrieval adapter also bounds the bytes it writes in one unit. MongoDB and ClickHouse
 limit the number of receipts actually stored. An upload resumed with a different chunk size may be refused part-way:
 a chunk that would exceed the limit writes nothing and returns `restart-upload-required`. Finish and recovery use the
-same refusal for older uploads already beyond the limit. Delete the artifact and start again with the current settings;
-deletion can clear an oversized receipt set in parts. Grant and snapshot cleanup also runs in bounded parts. Deleting
-an artifact's values and edit history still has to fit in one unit. The cleaner pages over artifact IDs without reading manifests.
+same refusal for older uploads already beyond the limit. Delete the artifact and start again with the current settings.
+MongoDB checks the combined deletion budget for documents and index entries, not just the receipts. When the
+combined removal will not fit, it deletes receipts in separate pages. An interruption can leave the artifact with
+fewer or no receipts; repeating the delete removes it. After grant, search and snapshot cleanup, deleting the
+rest costs at most 20,259 documents and 40,516 index entries (20,000 edit rows and 256 value rows at two entries
+each, plus the artifact, password and editing rows at four entries total), below the production unit's 25,000
+and 100,000 limits. The cleaner pages over artifact IDs without reading manifests.
 A catalogue page scans metadata without manifests, retains a bounded top page using the shared catalogue policy,
 and hydrates only the selected artifacts. Search costs depend on the audience-scoped candidates and their pages of
 chunks or vectors, and on the preference documents scanned by the shared retrieval adapter; semantic ranking uses

@@ -4,14 +4,15 @@ import cats.effect.IO
 import com.mongodb.client.model.{Filters,Projections,Sorts}
 import manure.*
 import org.bson.conversions.Bson
-import ponygirls.mongodb.{Query,ReadUnit,Stored}
+import ponygirls.mongodb.{MongoLimits,Query,ReadUnit,Stored}
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.util.control.NonFatal
 
 private[mongodb] final class MongoMetadata(units: MongoUnits,search: WritingUnit => SearchTxn,projection: SearchProjection,
-    capacity: Long) extends Metadata:
+    capacity: Long,limits: MongoLimits) extends Metadata:
   override val uploadReceiptCapacity: Option[Long] = Some(capacity)
   def transaction[A](body: MetadataTxn => A): IO[A] = units.transaction { unit =>
-    val tx = new MongoMetadataTxn(unit,search(unit),projection,capacity)
+    val tx = new MongoMetadataTxn(unit,search(unit),projection,limits)
     val result = body(tx)
     tx.verify()
     result
@@ -71,7 +72,7 @@ private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extend
     val filter = before.fold(forArtifact(id))(revision => Filters.and(forArtifact(id),Filters.lt(Revision,revision)))
     all(Edits,Query(filter).sorted(Sorts.descending(Revision)).limited(limit))(edit)
 
-private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,projection: SearchProjection,capacity: Long)
+private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,projection: SearchProjection,limits: MongoLimits)
     extends MongoMetadataReads(unit.view,unit.accounts),MetadataTxn:
   import MetadataDocuments.*
   override val accounts: AuthTxn = unit.accounts
@@ -102,17 +103,35 @@ private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,proj
       else
         projection.remove(searchTxn,id)
         if Snapshots.removePart(writer,Query(forArtifact(id)),Part) then true
-        else if countReceipts(id) > capacity &&
-          Receipts.removePart(writer,Query(forArtifact(id)),math.min(Part.toLong,math.max(1L,capacity)).toInt) then true
-        else
-          clearReceipts(id)
-          Passwords.delete(writer,exact(id))
-          EditingRows.delete(writer,exact(id))
-          Values.clear(writer,forArtifact(id))
-          Edits.clear(writer,forArtifact(id))
-          Artifacts.delete(writer,exact(id))
-          false
+        else deleteTail(id)
     }
+  private def deleteTail(id: String): Boolean =
+    val filter = forArtifact(id)
+    val receipts = countReceipts(id)
+    val children = Vector(Receipts -> receipts) ++ Vector(Values,Edits).map(d => d -> writer.in(d.collection).count(filter,None))
+    val key = exact(id)
+    val singles = Artifacts +: Vector(Passwords,EditingRows).filter(d => writer.in(d.collection).get(key).nonEmpty)
+    val documents = children.iterator.map(_._2).sum + singles.size
+    val entries = children.iterator.map((d,count) => d.entries * count).sum + singles.iterator.map(_.entries).sum
+    val earlierWrites = writer.wrote
+    val page = math.min(Part.toLong,math.min(limits.unitDocuments.toLong,limits.unitIndexEntries / Receipts.entries)).toInt
+    // Reserve the entire tail in the runtime's remaining budget, including earlier grant, search and snapshot work.
+    // Without receipts, 20,000 edits, 256 values and three single documents account for at most 20,259 documents
+    // and 40,516 index entries: below MongoLimits.production (25,000 and 100,000).
+    val fits = try
+      writer.admit(documents,entries)
+      true
+    catch
+      case e: StorageFailure if e.failureClass == StorageFailureClass.UnitTooLarge && (earlierWrites || receipts > 0 && page > 0) => false
+    if fits then
+      children.foreach { (d,count) => if count > 0 then writer.in(d.collection).deleteAll(filter) }
+      singles.foreach(d => writer.in(d.collection).delete(key))
+      false
+    else
+      // End earlier cleanup before paging receipts in a unit of their own. Even the last page leaves the
+      // artifact in place; a repeated delete after interruption still removes the remaining rows.
+      if !earlierWrites then Receipts.removePart(writer,Query(filter),page)
+      true
   def putExternalPassword(id: String,secret: Option[ExternalPasswordSecret]): Unit = secret match
     case Some(found) => requireArtifact(id); Passwords.put(writer,password(id,found))
     case None => Passwords.delete(writer,exact(id))

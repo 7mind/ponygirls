@@ -14,7 +14,7 @@ final class MongoStorage private[mongodb] (store: MongoStore,root: RootLease,con
   private val units = new MongoUnits(store,root,fence,clock)
   private val projection = new SearchProjection(config)
   private val searching = new MongoSearch(store,root,units,config.indexingPolicy,projection)
-  val metadata: Metadata = new MongoMetadata(units,searching.on,projection,MongoStorage.uploadReceiptCapacity(store.limits,finishDocumentReserve))
+  val metadata: Metadata = new MongoMetadata(units,searching.on,projection,MongoStorage.uploadReceiptCapacity(store.limits,finishDocumentReserve),store.limits)
   val search: SearchStore = searching
   val binding: RootBindingStore = new MongoRootBinding(store,root,fence,() => MetadataDocuments.prepare(store),searching.initialize)
   /** Serving should end when a writing unit discovers that its root binding or migration receipt changed. */
