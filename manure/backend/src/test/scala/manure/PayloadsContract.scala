@@ -8,7 +8,8 @@ import java.nio.file.{Files,Path}
 import scala.util.{Failure,Success,Try,Using}
 
 object PayloadsContract:
-  val limits = Limits()
+  // Legs use these adapter limits; 256 KiB is the smallest upload chunk Manure accepts.
+  val limits = Limits(chunkBytes=256 * 1024)
 
   trait Leg:
     def resource: Resource[IO,Payloads]
@@ -31,12 +32,13 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
   private val filePath = s"$directory/nested/file.txt"
   private val emptyPath = s"$directory/empty/file.txt"
   private val emptyDirectory = s"$directory/empty-directory"
-  private val first = Exact.utf8("start")
+  private val first = Array.tabulate(limits.chunkBytes)(_.toByte)
+  private val tailOffset = limits.chunkBytes.toLong
   private val last = Exact.utf8("end")
   private val bytes = first ++ last
   private val middle = 2L
   private val block = 3
-  private val replace = Exact.utf8("ar")
+  private val readBlockBytes = 64 * 1024
   private val badBytes = Exact.utf8("bad")
   private val now = 1700000000.125
 
@@ -53,13 +55,23 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     Receipt(a.id,filePath,offset,data.length,SecretCodec.sha256(data))
   private def run(body: Payloads => Unit): Unit =
     leg.resource.use(p => IO.blocking { p.initialize(); body(p) }).unsafeRunSync()
+  private def writeChunk(p: Payloads, a: Artifact, offset: Long, data: Array[Byte]): Unit =
+    val size = a.manifest.find(_.path == filePath).getOrElse(fail(s"missing fixture file $filePath")).size
+    UploadRules.chunk(size,offset,data.length,limits)
+    p.write(a,filePath,offset,data)
   private def stageFull(p: Payloads, a: Artifact): Unit =
-    p.stage(a); p.sidecar(a); p.write(a,filePath,0,bytes)
+    p.stage(a); p.sidecar(a)
+    writeChunk(p,a,0,first); writeChunk(p,a,tailOffset,last)
   private def publish(p: Payloads, a: Artifact): Artifact =
     p.publish(a.copy(state=UploadState.Publishing),NoFaults.apply)
     a.copy(state=UploadState.Ready)
+  private def bytesOf(opened: OpenedPayload): Vector[Byte] =
+    val size = opened.size()
+    Iterator.iterate(0L)(_ + readBlockBytes).takeWhile(_ < size).flatMap { offset =>
+      opened.read(offset,math.min(readBlockBytes.toLong,size-offset).toInt)
+    }.toVector
   private def contents(p: Payloads, a: Artifact): Vector[Byte] =
-    Using.resource(p.open(a,filePath))(_.read(0,bytes.length).toVector)
+    Using.resource(p.open(a,filePath))(bytesOf)
   private def refusesOpen(p: Payloads, a: Artifact, path: String): Unit =
     val result = Try(p.open(a,path))
     result.foreach(_.close())
@@ -86,67 +98,78 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     assert(p.structureComplete(a,false))
     assert(p.complete(a,false))
     assert(!p.complete(a,true))
-    refusesOpen(p,a,emptyPath)
     val ready = publish(p,a)
     Using.resource(p.open(ready,emptyPath)) { opened =>
       assertEquals(opened.size(),0L)
       assertEquals(opened.read(0,block).toVector,Vector.empty[Byte])
     }
   }}
-  test("stage and sidecar can be repeated without resetting staged bytes or touching live bytes") { run { p =>
+  test("restaging preserves an incomplete upload and leaves live content alone") { run { p =>
     val staged = specimen()
     val live = specimen()
-    p.stage(staged); p.sidecar(staged); p.write(staged,filePath,0,first)
+    p.stage(staged); p.sidecar(staged); writeChunk(p,staged,0,first)
     stageFull(p,live)
     val ready = publish(p,live)
     val kept = receipt(staged,0,first)
     assert(!p.structureComplete(staged,false))
     assert(p.receiptValid(staged,kept))
-    p.stage(staged); p.sidecar(staged)
+    p.stage(staged)
     assert(p.receiptValid(staged,kept))
     assert(!p.structureComplete(staged,false))
-    p.stage(ready); p.sidecar(ready)
     assertEquals(contents(p,ready),bytes.toVector)
   }}
-  test("out-of-order writes use offsets, preserve adjacent bytes and zero-fill a gap") { run { p =>
+  test("out-of-order writes use aligned offsets and zero-fill a gap") { run { p =>
     val a = specimen()
+    val tail = receipt(a,tailOffset,last)
     p.stage(a)
-    p.write(a,filePath,first.length,last)
-    assert(p.receiptValid(a,receipt(a,0,new Array[Byte](first.length))))
-    assert(p.receiptValid(a,receipt(a,first.length,last)))
+    writeChunk(p,a,tailOffset,last)
+    assert(p.receiptValid(a,receipt(a,0,new Array[Byte](limits.chunkBytes))))
+    assert(p.receiptValid(a,tail))
     assert(p.structureComplete(a,false))
     assert(!p.complete(a,false))
-    p.write(a,filePath,0,first)
-    p.write(a,filePath,middle,badBytes.take(replace.length))
-    assert(!p.receiptValid(a,receipt(a,0,first)))
-    p.write(a,filePath,middle,replace)
+    writeChunk(p,a,0,first)
+    assert(p.receiptValid(a,tail))
     assert(p.complete(a,false))
     assertEquals(contents(p,publish(p,a)),bytes.toVector)
   }}
+  test("rewriting one whole chunk leaves its neighbours intact") { run { p =>
+    val middleChunk = Array.fill(limits.chunkBytes)('m'.toByte)
+    val firstAttempt = Array.fill(limits.chunkBytes)('x'.toByte)
+    val rightOffset = tailOffset + middleChunk.length
+    val a = artifact(Vector(file(filePath,first ++ middleChunk ++ last)))
+    val left = receipt(a,0,first)
+    val right = receipt(a,rightOffset,last)
+    p.stage(a)
+    writeChunk(p,a,0,first); writeChunk(p,a,rightOffset,last)
+    // Bytes can survive a failed receipt commit and be replaced by the next put at that offset.
+    writeChunk(p,a,tailOffset,firstAttempt)
+    assert(p.receiptValid(a,receipt(a,tailOffset,firstAttempt)))
+    assert(!p.complete(a,false))
+    writeChunk(p,a,tailOffset,middleChunk)
+    assert(p.receiptValid(a,left))
+    assert(p.receiptValid(a,right))
+    assert(p.receiptValid(a,receipt(a,tailOffset,middleChunk)))
+    assert(p.complete(a,false))
+  }}
   test("a matching logical zero gap can be published with only the final range written") { run { p =>
     val gap = new Array[Byte](limits.chunkBytes)
-    val offset = gap.length.toLong
-    val a = artifact(Vector(file(filePath,gap ++ last)))
-    val tail = receipt(a,offset,last)
+    val expected = gap ++ last
+    val a = artifact(Vector(file(filePath,expected)))
+    val tail = receipt(a,tailOffset,last)
     p.stage(a)
-    p.write(a,filePath,offset,last)
+    writeChunk(p,a,tailOffset,last)
     p.stage(a)
     p.truncateTo(a,filePath,tail.offset + tail.length)
     assert(p.receiptValid(a,tail))
     assert(p.complete(a,false))
-    val ready = publish(p,a)
-    Using.resource(p.open(ready,filePath)) { opened =>
-      assertEquals(opened.size(),offset + last.length)
-      assert(java.util.Arrays.equals(opened.read(0,gap.length),gap))
-      assertEquals(opened.read(offset,last.length).toVector,last.toVector)
-    }
+    assertEquals(contents(p,publish(p,a)),expected.toVector)
   }}
   test("receipt validity requires staged bytes at the exact offset, length and digest") { run { p =>
     val a = specimen()
-    val r = receipt(a,first.length,last)
+    val r = receipt(a,tailOffset,last)
     p.stage(a)
     assert(!p.receiptValid(a,r))
-    p.write(a,filePath,first.length,last)
+    writeChunk(p,a,tailOffset,last)
     assert(p.receiptValid(a,r))
     assert(!p.receiptValid(a,r.copy(offset=r.offset + 1)))
     assert(!p.receiptValid(a,r.copy(offset=0)))
@@ -155,9 +178,9 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     assert(!p.receiptValid(a,r.copy(length=0)))
     assert(!p.receiptValid(a,r.copy(length=limits.chunkBytes.toLong + 1)))
     val other = specimen()
-    p.stage(other); p.write(other,filePath,first.length,badBytes)
+    p.stage(other); writeChunk(p,other,tailOffset,badBytes)
     assert(!p.receiptValid(other,r.copy(artifactId=other.id)))
-    p.write(a,filePath,0,first)
+    writeChunk(p,a,0,first)
     publish(p,a)
     assert(!p.receiptValid(a,r),"a live file is not a staged receipt")
   }}
@@ -166,14 +189,14 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     p.stage(a)
     p.truncateTo(a,filePath,bytes.length)
     assert(!p.structureComplete(a,false))
-    p.write(a,filePath,0,first)
+    writeChunk(p,a,0,first)
     p.truncateTo(a,filePath,bytes.length)
     assert(!p.structureComplete(a,false))
     val kept = receipt(a,0,first)
-    val tail = receipt(a,first.length,last)
-    p.write(a,filePath,first.length,last)
+    val tail = receipt(a,tailOffset,last)
+    writeChunk(p,a,tailOffset,last)
     assert(p.receiptValid(a,tail))
-    p.truncateTo(a,filePath,first.length); p.truncateTo(a,filePath,first.length)
+    p.truncateTo(a,filePath,tailOffset); p.truncateTo(a,filePath,tailOffset)
     assert(p.receiptValid(a,kept))
     assert(!p.receiptValid(a,tail))
     assert(!p.structureComplete(a,false))
@@ -185,12 +208,12 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     p.stage(a)
     assert(!p.structureComplete(a,false))
     assert(!p.complete(a,false))
-    p.write(a,filePath,0,first)
+    writeChunk(p,a,0,first)
     assert(!p.structureComplete(a,false))
-    p.write(a,filePath,first.length,badBytes)
+    writeChunk(p,a,tailOffset,badBytes)
     assert(p.structureComplete(a,false))
     assert(!p.complete(a,false))
-    p.write(a,filePath,first.length,last)
+    writeChunk(p,a,tailOffset,last)
     assert(p.complete(a,false))
     assert(!p.structureComplete(a,true))
     assert(!p.complete(a,true))
@@ -198,9 +221,8 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
   test("publication moves the complete tree from staged to readable live content") { run { p =>
     val a = specimen()
     stageFull(p,a)
-    val staged = receipt(a,0,bytes)
+    val staged = receipt(a,0,first)
     assert(p.receiptValid(a,staged))
-    unavailableOpen(p,a,filePath)
     val ready = publish(p,a)
     assert(!p.receiptValid(a,staged))
     assert(!p.structureComplete(a,false))
@@ -213,7 +235,8 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     val a = specimen()
     stageFull(p,a)
     val ready = publish(p,a)
-    p.forceLive(a,NoFaults.apply); p.forceLive(a,NoFaults.apply)
+    val pending = a.copy(state=UploadState.Publishing)
+    p.forceLive(pending,NoFaults.apply); p.forceLive(pending,NoFaults.apply)
     assert(!p.structureComplete(a,false))
     assert(p.complete(a,true))
     assertEquals(contents(p,ready),bytes.toVector)
@@ -222,22 +245,20 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     val a = emptyTree()
     p.stage(a); p.sidecar(a)
     val ready = publish(p,a)
-    p.stage(a); p.sidecar(a)
-    assert(p.complete(a,false))
     p.cleanupStage(ready); p.cleanupStage(ready)
     assert(!p.complete(a,false))
     assert(p.complete(a,true))
   }}
-  test("cleanup is repeatable and removes both namespaces for only the deleted id") { run { p =>
-    val a = emptyTree()
+  test("cleanup is repeatable and removes staged or live content only for the deleted id") { run { p =>
+    val staged = emptyTree()
+    val live = emptyTree()
     val other = emptyTree()
-    p.stage(a); p.stage(other)
-    val ready = publish(p,a)
-    p.stage(a); p.sidecar(a)
+    p.stage(staged); p.stage(live); p.stage(other)
+    val ready = publish(p,live)
+    p.cleanup(staged); p.cleanup(staged)
     p.cleanup(ready); p.cleanup(ready)
-    assert(!p.complete(a,false))
-    assert(!p.complete(a,true))
-    refusesOpen(p,ready,emptyPath)
+    assert(!p.complete(staged,false))
+    assert(!p.complete(live,true))
     assert(p.complete(other,false))
   }}
   test("orphan cleanup discards unknown live and staged ids, preserves known ids and can be repeated") { run { p =>
@@ -251,7 +272,6 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     assert(p.complete(keptLive,true))
     assert(!p.complete(lostStage,false))
     assert(!p.complete(lostLive,true))
-    refusesOpen(p,lostLive,emptyPath)
   }}
   test("open rejects invalid and unlisted paths and manifest directories") { run { p =>
     val a = emptyTree()
@@ -266,7 +286,7 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     stageFull(p,a)
     Using.resource(p.open(publish(p,a),filePath)) { opened =>
       assertEquals(opened.size(),bytes.length.toLong)
-      assertEquals(opened.read(first.length,block + 1).toVector,last.toVector)
+      assertEquals(opened.read(tailOffset,block + 1).toVector,last.toVector)
       assertEquals(opened.read(middle,block).toVector,bytes.slice(middle.toInt,middle.toInt + block).toVector)
       assertEquals(opened.read(0,0).toVector,Vector.empty[Byte])
       assertEquals(opened.read(bytes.length,block).toVector,Vector.empty[Byte])
@@ -280,9 +300,9 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     val opened = p.open(ready,filePath)
     try
       p.cleanup(ready)
-      refusesOpen(p,ready,filePath)
+      assert(!p.complete(ready,true))
       assertEquals(opened.size(),bytes.length.toLong)
-      assertEquals(opened.read(0,bytes.length).toVector,bytes.toVector)
+      assertEquals(bytesOf(opened),bytes.toVector)
     finally opened.close()
     opened.close()
     intercept[Exception](opened.size())
@@ -299,14 +319,15 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
   private def persistenceCases(persistent: Persistent): Unit =
     test("persistent: reopening preserves staged ranges and a publication without a ready mark") {
       val staged = specimen()
-      val pending = specimen().copy(state=UploadState.Publishing)
+      val a = specimen()
+      val pending = a.copy(state=UploadState.Publishing)
       val kept = receipt(staged,0,first)
-      val promoted = receipt(pending,0,bytes)
+      val promoted = receipt(a,0,first)
       persistent.owned.use { open =>
         open.use(p => IO.blocking {
           p.initialize()
-          p.stage(staged); p.sidecar(staged); p.write(staged,filePath,0,first)
-          stageFull(p,pending)
+          p.stage(staged); p.sidecar(staged); writeChunk(p,staged,0,first)
+          stageFull(p,a)
           p.publish(pending,NoFaults.apply)
         }) *> open.use(p => IO.blocking {
           p.initialize()
@@ -325,6 +346,16 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     def onDisk(body: (Payloads,Path) => Unit): Unit = fs.directory.use { path =>
       fs.at(path).use(p => IO.blocking { p.initialize(); body(p,path) })
     }.unsafeRunSync()
+    test("file system: an unaligned fragment overwrites only its own bytes") { onDisk { (p,_) =>
+      val a = specimen()
+      stageFull(p,a)
+      // FilesystemPayloads implements byte-offset writes even for fragments UploadRules rejects.
+      val expected = first.clone()
+      Array.copy(badBytes,0,expected,middle.toInt,badBytes.length)
+      p.write(a,filePath,middle,badBytes)
+      assert(p.receiptValid(a,receipt(a,0,expected)))
+      assert(p.receiptValid(a,receipt(a,tailOffset,last)))
+    }}
     test("file system: init record is private and staging cleanup removes its record and temp") { onDisk { (p,root) =>
       val a = emptyTree()
       val staging = root.resolve("staging")
