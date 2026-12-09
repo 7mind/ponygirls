@@ -1,0 +1,159 @@
+package manure.plugins
+
+import cats.effect.{IO,Resource}
+import cats.effect.std.Semaphore
+import distage.*
+import izumi.distage.model.definition.Lifecycle
+import java.time.Clock
+import manure.*
+import manure.storage.{RootLease,RootLeaseKind}
+import manure.storage.clickhouse.{ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
+import manure.storage.mongodb.{MongoRootMigration,MongoStorage,RootBindingChanged}
+import manure.storage.memory.{MemoryMetadata,MemoryRootBinding,MemoryRootMigration,MemoryStore}
+import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
+import ponygirls.mongodb.{MongoEndpoint,MongoFailure,MongoLimits,MongoStore}
+import ponygirls.retrieval.postgres.PostgresManifestLedger
+import ponygirls.runtime.{CatsIOInjector,DatabaseWait,JdbcDatabase,JdbcFailure,JdbcPoolSizing,StartFailure}
+import ponygirls.storage.Store
+
+final class StoreProcess(val lease: RootLeaseKind,val await: IO[Unit],val connect: Resource[IO,ModuleDef],
+  val persistent: Boolean)
+final class StoreFault(val signal: IO[Nothing])
+/** The PostgreSQL-specific diagnostics used by the PostgreSQL integration suites. */
+final class PostgresDiagnostics(val database: JdbcTransactions,val search: PostgresSearch)
+private final class StoreInputs(val config: Config,val serving: Boolean)
+
+object StoreModules:
+  private def line(text: String): Unit = System.err.println("manure " + text)
+  private def connected[A: Tag](choice: Store.AxisChoiceDef,value: A): ModuleDef = new ModuleDef {
+    tag(choice)
+    make[A].fromValue(value)
+  }
+  private def resource[A](value: Resource[IO,A]): Lifecycle[IO,A] = Lifecycle.makePair(value.allocated)
+  private val noFault = new StoreFault(IO.never)
+  private def fault(code: String): IO[Nothing] = IO.raiseError(DomainError(code))
+  private def clickhouseConfig(config: Config): StoreConfig.ClickHouse = config.store match
+    case section: StoreConfig.ClickHouse => section
+    case _ => throw new IllegalStateException("manure invariant: expected ClickHouse configuration")
+
+  val postgres: ModuleDef = new ModuleDef {
+    tag(Store.Postgres)
+    make[StoreProcess].from { (inputs: StoreInputs) =>
+      val config = inputs.config
+      val sizing = if inputs.serving then config.databasePool else JdbcPoolSizing.compatible(config.database.limits)
+      new StoreProcess(RootLeaseKind.Exclusive,IO.interruptibleMany(DatabaseWait.await(config.database,config.databaseStartWait,line)),
+        JdbcDatabase.service(config.database,sizing).map(connected(Store.Postgres,_)),persistent = true)
+    }
+    make[RootMigrationStore].fromResource((config: Config) => resource(PostgresRootMigration.resource(config)))
+    make[JdbcTransactions].from[RuntimeTransactions]
+    make[PostgresManifestLedger].from(() => PostgresSearch.ledger)
+    make[PostgresSearch].from((ledger: PostgresManifestLedger,config: Config,projection: SearchProjection) => new PostgresSearch(ledger,config.indexingPolicy,projection))
+    make[PostgresSearchStore].from { (database: JdbcTransactions,root: RootLease,search: PostgresSearch,pool: JdbcDatabase) =>
+      new PostgresSearchStore(database,root,search,new UnleasedTransactions(pool))
+    }
+    make[Metadata].from[PostgresMetadata]
+    make[SearchStore].using[PostgresSearchStore]
+    make[RootBindingStore].from[PostgresRootBinding]
+    make[Option[ModelMeasurements]].from((store: PostgresSearchStore) => Some(store): Option[ModelMeasurements])
+    make[Option[PostgresDiagnostics]].from((database: JdbcTransactions,search: PostgresSearch) => Some(new PostgresDiagnostics(database,search)): Option[PostgresDiagnostics])
+    make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
+    make[StoreFault].fromValue(noFault)
+  }
+
+  val clickhouse: ModuleDef = new ModuleDef {
+    tag(Store.ClickHouse)
+    make[StoreProcess].from { (inputs: StoreInputs) =>
+      val section = clickhouseConfig(inputs.config)
+      val engine = ClickHouseEngine.resource(EngineConfig.production(section.endpoint))
+      new StoreProcess(RootLeaseKind.Shared,IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,line)),
+        engine.map(connected(Store.ClickHouse,_)),persistent = true)
+    }
+    make[RootMigrationStore].fromResource { (config: Config) =>
+      val endpoint = clickhouseConfig(config).endpoint
+      resource(ClickHouseEngine.resource(EngineConfig.production(endpoint)).map(engine => new ClickHouseRootMigration(engine,endpoint): RootMigrationStore))
+    }
+    make[ClickHouseStorage].from((engine: ClickHouseEngine,root: RootLease,config: Config) => new ClickHouseStorage(engine,root,config,Clock.systemUTC()))
+    make[Metadata].from((store: ClickHouseStorage) => store.metadata)
+    make[SearchStore].from((store: ClickHouseStorage) => store.search)
+    make[RootBindingStore].from((store: ClickHouseStorage) => store.binding)
+    make[Option[ModelMeasurements]].fromValue(None)
+    make[Option[PostgresDiagnostics]].fromValue(None)
+    make[Gate].fromEffect(() => Gate.shared)
+    make[StoreFault].from { (engine: ClickHouseEngine,storage: ClickHouseStorage) =>
+      new StoreFault((engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault))).race(
+        storage.fenced *> IO.raiseError[Nothing](StoreRefusal(StoreRefusal.Reason.RootBindingChanged))).map(_.fold(identity,identity)))
+    }
+  }
+
+  private def mongoConfig(config: Config): StoreConfig.Mongo = config.store match
+    case section: StoreConfig.Mongo => section
+    case _ => throw new IllegalStateException("manure invariant: expected MongoDB configuration")
+
+  val mongo: ModuleDef = new ModuleDef {
+    tag(Store.Mongo)
+    make[StoreProcess].from { (inputs: StoreInputs) =>
+      val section = mongoConfig(inputs.config)
+      val store = MongoStore.resource(section.endpoint,MongoLimits.production,"manure")
+      new StoreProcess(RootLeaseKind.Shared,MongoReadiness.await(section.endpoint,section.startWait),
+        store.map(connected(Store.Mongo,_)),persistent = true)
+    }
+    make[RootMigrationStore].fromResource { (config: Config) =>
+      val endpoint = mongoConfig(config).endpoint
+      resource(MongoStore.resource(endpoint,MongoLimits.production,"manure").map(store => new MongoRootMigration(store,endpoint): RootMigrationStore))
+    }
+    make[MongoStorage].from((store: MongoStore,root: RootLease,config: Config) => new MongoStorage(store,root,config,Clock.systemUTC()))
+    make[Metadata].from((store: MongoStorage) => store.metadata)
+    make[SearchStore].from((store: MongoStorage) => store.search)
+    make[RootBindingStore].from((store: MongoStorage) => store.binding)
+    make[Option[ModelMeasurements]].fromValue(None)
+    make[Option[PostgresDiagnostics]].fromValue(None)
+    make[Gate].fromEffect(() => Gate.shared)
+    make[StoreFault].from((store: MongoStorage) => new StoreFault(store.fenced *> fault("root-binding-changed")))
+  }
+
+  val memory: ModuleDef = new ModuleDef {
+    tag(Store.Memory)
+    make[StoreProcess].from { (_: StoreInputs) =>
+      new StoreProcess(RootLeaseKind.Exclusive,IO.unit,Resource.pure(new ModuleDef {}),persistent = false)
+    }
+    make[MemoryStore].from(() => new MemoryStore(manure.storage.memory.MemoryChoices.asPostgres))
+    make[MemoryMetadata]
+    make[RootMigrationStore].fromResource((store: MemoryStore,config: Config) => resource(MemoryRootMigration.resource(store,config)))
+    make[Metadata].using[MemoryMetadata]
+    make[SearchStore].from((store: MemoryMetadata) => store.search)
+    make[RootBindingStore].from[MemoryRootBinding]
+    make[Option[ModelMeasurements]].from((store: MemoryMetadata) => Some(store.measurements): Option[ModelMeasurements])
+    make[Option[PostgresDiagnostics]].fromValue(None)
+    make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
+    make[StoreFault].fromValue(noFault)
+  }
+
+  val stores: ModuleDef = new ModuleDef {
+    include(postgres)
+    include(clickhouse)
+    include(mongo)
+    include(memory)
+  }
+  def process(config: Config,serving: Boolean,activation: Activation): IO[StoreProcess] =
+    CatsIOInjector().produceGet[StoreProcess](new ModuleDef {
+      include(stores)
+      make[StoreInputs].fromValue(new StoreInputs(config,serving))
+    },activation).use(IO.pure)
+
+  def migration(config: Config,activation: Activation): Resource[IO,RootMigrationStore] =
+    val graph = CatsIOInjector().produceGet[RootMigrationStore](new ModuleDef {
+      include(stores)
+      make[Config].fromValue(config)
+    },activation)
+    Resource.make(graph.acquire)(graph.release).evalMap(inner => graph.extract(inner).fold(identity,IO.pure))
+
+/** Fixed storage error categories; never log a driver error, credential, or server statement. */
+object StorageWiring:
+  val known: StartFailure.Known = ClickHouseStart.known.orElse {
+    case failure: MongoFailure => (failure.code,failure.code)
+    case failure: StoreRefusal => (failure.code,failure.code)
+    case _: RootBindingChanged => ("root-binding-changed","root-binding-changed")
+  }
+  def failure(error: Throwable): Boolean = error.isInstanceOf[JdbcFailure] || known.isDefinedAt(error)
+  def laterParts(write: String => Unit): LaterParts = new LaterParts(
+    error => ponygirls.storage.StorageFailure.code(error).orElse(Option.when(failure(error))(StartFailure.classify(error,known).code)),write)

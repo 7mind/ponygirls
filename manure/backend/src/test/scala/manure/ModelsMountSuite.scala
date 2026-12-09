@@ -160,7 +160,7 @@ final class ModelsMountPostgresSuite extends FunSuite:
     private lazy val unadmitted = models.plane(ModelsPlaneSettings(_ => IO.unit,(status,body) => Response[IO](status).withEntity(body.noSpaces),
       code => Response[IO](Status.InternalServerError).withEntity(code),_ => IO.unit))
     /** The rows of the minutes' table. */
-    def minutes: IO[Long] = services.database.transaction(c => Jdbc.rows(c,s"SELECT count(*) FROM $MinutesTable")(_.getLong(1)).head)
+    def minutes: IO[Long] = services.postgresDiagnostics.get.database.transaction(c => Jdbc.rows(c,s"SELECT count(*) FROM $MinutesTable")(_.getLong(1)).head)
 
   /** `metadata` with every unit of work it runs counted. */
   private def counted(metadata: Metadata,units: AtomicInteger): Metadata = new Metadata:
@@ -174,7 +174,7 @@ final class ModelsMountPostgresSuite extends FunSuite:
     services <- Main.resourcesWatching(config,watch,_ => IO.unit)
     reads = new AtomicInteger
     lookups = new AtomicInteger
-    models = new ServingModels(new Observed(services.measurements,reads,before),services.embedding,world.time.clock,world.time.sleep,_ => IO.unit)
+    models = new ServingModels(new Observed(services.measurements.get,reads,before),services.embedding,world.time.clock,world.time.sleep,_ => IO.unit)
     served = config.copy(apiOrigin=ApiOrigin.parse(Origin),port=47329)
     auth = new Auth(served.users,served.accounts)
     metadata = counted(services.metadata,lookups)
@@ -235,7 +235,7 @@ final class ModelsMountPostgresSuite extends FunSuite:
 
   test("an embedding call of the worker and one of a query are counted by the recorder the client was given, the loop writes them as the minute that ended when the clock passes its boundary, and the routes answer them to the signed-in user: one completed call of each purpose with its text, in that minute and in no other; the summary names the bound manifest, verified, its adoption as the ledger holds it, and the one artifact embedded") { world { world =>
     world.service.serve(First) *> serving(world,world.reported).use { server => for
-      adopted <- server.services.database.transaction(c => PostgresSearch.ledger.on(c).current)
+      adopted <- server.services.postgresDiagnostics.get.database.transaction(c => PostgresSearch.ledger.on(c).current)
       _ <- IO {
         assertEquals(server.services.embedding.measured.map(_.adoption),adopted.map(AdoptionKey.of),"the adoption the loop writes under is the ledger's")
         assertEquals(adopted.map(_.manifest.id),Some(First.id))
@@ -404,7 +404,7 @@ final class ModelsMountPostgresSuite extends FunSuite:
       _ <- waiting(world.time)
       entered <- IO(new CountDownLatch(1))
       // A unit of work of the process, as a request or the worker runs one: its body is inside the lease until let go.
-      _ <- holding(release => server.services.database.transaction { _ => entered.countDown(); release.await() }) { for
+      _ <- holding(release => server.services.postgresDiagnostics.get.database.transaction { _ => entered.countDown(); release.await() }) { for
         _ <- reached("a body inside the root's lease")(IO.interruptible(entered.await()))
         before <- reached("the view's reads while the root's lease is held")((server.view(Summary),server.view(Hour)).tupled)
         _ <- IO(assertEquals((index(before._1),covered(before._2).sum),(None,0),"nothing is written before the boundary"))

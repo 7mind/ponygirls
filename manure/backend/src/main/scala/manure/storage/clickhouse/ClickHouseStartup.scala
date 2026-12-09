@@ -12,7 +12,7 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger,ClickHouseRetrie
 /** [[RootBindingStore]] of a serving storage on ClickHouse: the start-up port over the root's rows
   * ([[ClickHouseRootBinding]], whose sentences on the binding, the layout and the mark of a start hold here as they
   * are written there), with what the store's other parts need of a start and with what the start accepted, which the
-  * fence of the units goes by ([[RootFence]]). No configuration selects this storage yet.
+  * fence of the units goes by ([[RootFence]]).
   *
   * What it adds to each operation:
   *
