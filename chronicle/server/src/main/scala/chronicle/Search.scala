@@ -164,11 +164,13 @@ trait SearchIndex {
     *    revision, the session's owner targets this deployment's profile, and the job of the head revision under that
     *    profile is Queued or Running (held and deferred ones included) and no retry took it since a start or a
     *    rebuild last queued it: the session waits to be embedded again as it stands;
-    *  - `waiting`: it is of a profile of another embedding space and the session is not pending. Its head is newer
-    *    than its published revision, or a retry took the job of its head (the owner's retry of one job, whatever
-    *    that job's state was, or of every failed one): such a session is embedded again once the job of its head
-    *    has published. Or that job failed, or the head has none under this deployment's profile, or the owner
-    *    targets another profile: such a session is embedded again only after a person acts.
+    *  - `waiting`: it is of a profile of another embedding space and the session is not pending. Where its head is
+    *    newer than its published revision, or a retry took the job of its head (the owner's retry of one job,
+    *    whatever that job's state was, or of every failed one), the job of its head embeds the session again while
+    *    that job is Queued or Running under this deployment's profile and the owner targets that profile. No Queued
+    *    or Running job of their head under this deployment's profile embeds the other waiting sessions: for example
+    *    one whose head's job failed (a retried job that failed again among them), one whose head has no job under
+    *    this deployment's profile, and one whose owner targets another profile.
     *
     * A session that is not published, and one published under a profile that is not registered, is in none. A
     * semantic or hybrid [[search]] is refused while `pending` is above 0. Fails `unauthorized` for a reader that is

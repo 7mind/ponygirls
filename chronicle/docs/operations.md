@@ -2603,12 +2603,14 @@ retargeting's own statement and with a job's own read of a published decision, o
     head revision (nothing of the session is newer); its owner targets the deployment's profile; the job of its
     head revision under that profile is Queued or Running (held and deferred ones included); and that job was not
     retried since a start or a rebuild last queued it. The session waits to be embedded again as it stands;
-  - *waiting*: published under a profile of another embedding space, and not pending. Two kinds are embedded again
-    with nobody acting, once a job of theirs has published: a session that got a newer revision since it was
-    published, and a session whose job its owner retried (**Retry indexing job**, **Retry failed**), while that job
-    is queued or running. The others are embedded again only after a person acts: the job of the head failed (with
-    `annotation-decision-unmatched`, with a carried failure or with any other error), or the head has no job under
-    the deployment's profile, or the owner targets another profile.
+  - *waiting*: published under a profile of another embedding space, and not pending. A session that got a newer
+    revision since it was published, and a session whose job its owner retried (**Retry indexing job**, **Retry
+    failed**), is embedded again by the job of its head while that job is queued or running under the deployment's
+    profile and its owner targets that profile: once the job has published, the session is embedded. No queued or
+    running job of their head under the deployment's profile embeds the other waiting sessions, for example where
+    the job of the head failed (with `annotation-decision-unmatched`, with a carried failure or with any other
+    error; a retried job that failed again among them), where the head has no job under the deployment's profile,
+    or where the owner targets another profile.
 
   The owner decided on 2026-12-09 that a session refuses its readers' search by meaning only while it waits to be
   embedded again as it stands: a session that got new text since it was last indexed, or whose indexing job failed
@@ -2907,14 +2909,15 @@ Nothing above is of a first change alone: a start decides on stored rows.
   and the start that adopts it retargets the owners again. A session that the change had not yet replaced is not
   embedded again: it is published under the earlier profile at its head, gets no job, and counts as embedded from
   that start on. A reader is answered semantic and hybrid searches again only once no session that it can read is
-  pending, under a scope of sessions as without one. A session that the change had replaced is pending while its
-  job is queued or running, also where that job, a row of the earlier profile that the start writes again, had
-  been retried in the profile's earlier life, and is embedded again from its decisions: its generation of the
-  earlier space lost its search rows and its vectors when it was replaced (of a `text` space its search rows and
-  its references). A
-  session whose head moved during the change gets the job of its head under the earlier profile. In which form a
-  return writes, and what it finds of a `text` space: "A return, and a change into a `text` space" under "Vectors
-  of a `text` space" below.
+  pending, under a scope of sessions as without one. A session that the change had replaced is embedded again from
+  its decisions: its generation of the earlier space lost its search rows and its vectors when it was replaced (of
+  a `text` space its search rows and its references). While its job is queued or running it is pending only where
+  it is published at its head and no retry took that job since the return's start, or a rebuild after it, queued
+  it. A retry in the profile's earlier life does not count, whether it took that job (a row of the earlier profile
+  that the start writes again) or the job of an earlier revision under that profile. A session whose head moved
+  during the change gets the job of its head under the earlier profile; where the change had replaced it and that
+  head is not published, it waits and refuses nobody. In which form a return writes, and what it finds of a `text`
+  space: "A return, and a change into a `text` space" under "Vectors of a `text` space" below.
   So a return costs nothing before any session was replaced, costs a change again for exactly the sessions that
   were, and is a whole change once the change had ended. While a process only holds and has not been started again,
   nothing was replaced: putting the earlier model back ends the hold.
