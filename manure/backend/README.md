@@ -912,8 +912,9 @@ The runtime requires a replica set. Its production limits include a 45-second un
 index entries per unit, and a 16 MiB BSON document limit. `check-config` and `serve` reject an upload configuration
 that can require more than 20,904 receipts per artifact (`mongo-upload-capacity`), leaving 4,096 document slots for
 publication work. The shared retrieval adapter also bounds the bytes it writes in one unit. MongoDB and ClickHouse
-check a saved manifest against the current chunk size at upload status and chunk submission. They refuse an upload
-that would exceed the store's receipt capacity with `restart-upload-required`. Finish and recovery check the stored
+check the retained receipts plus the missing chunks on the current grid at upload status and chunk submission.
+If that estimate is too high, they check whether any file is already complete by verifying its size and hash.
+They refuse an upload that would exceed the store's receipt capacity with `restart-upload-required`. Finish and recovery check the stored
 receipt count before changing the payload or publication state. To recover an oversized upload, delete the artifact
 and upload again with the current settings; deletion can clear an oversized receipt set in parts. Grant and snapshot
 cleanup also runs in bounded parts. Deleting an artifact's values and edit history still has to fit in one unit. The cleaner pages over artifact IDs without reading manifests.

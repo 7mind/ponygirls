@@ -29,10 +29,9 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     * choices, and goes with the fixture for three stores. */
   def this(metadata: Metadata, payloads: Payloads, limits: Limits, clock: DomainClock, auth: Auth, root: RootLease, gate: Semaphore[IO], faults: Faults) =
     this(metadata,payloads,limits,clock,auth,root,Gate.single(gate),faults,LaterParts.classified)
-  /** The gate's side of an operation that only reads: held from before its unit until its file, if any, is open. */
+  /** The gate's side of an operation that only reads: held from before its unit until its file work, if any, is done. */
   private def reading[A](work: IO[A]): IO[A] = gate.reading(work)
-  /** The gate's side of every other operation: held through its units and its file work. Every call of `payloads`
-    * but `open`, and but `initialize` at a start, is made inside it. */
+  /** The gate's side of every other operation: held through its units and its file work. */
   private def mutating[A](work: IO[A]): IO[A] = gate.mutating(work)
   private def blocking[A](work: => A): IO[A] = IO.blocking(root.run(work))
   /** A unit of work that judges a credential and writes nothing: one that only reads, and again as one that may
@@ -45,17 +44,42 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     val a = get(tx,id); a.requireLive(clock.now); a
   private def owned(tx: MetadataReads, user: String, id: String): Artifact =
     val a = live(tx,id); a.requireOwner(user); a
-  private def checkManifestCapacity(entries: => Vector[ManifestEntry]): Unit = metadata.uploadReceiptCapacity.foreach { capacity =>
-    val needed = entries.iterator.filter(e => !e.directory && e.size > 0).map(e => 1L + (e.size - 1L) / limits.chunkBytes).sum
+  private def freshReceiptCount(entries: Vector[ManifestEntry]): Long =
+    entries.iterator.filterNot(_.directory).map(e => UploadRules.chunkCount(e.size,limits.chunkBytes)).sum
+  private def fileProgress(e: ManifestEntry,ranges: Vector[(Long,Long)]): FileProgress =
+    FileProgress(e.path,e.size,ranges.map((start,end) => end-start).sum,ranges)
+  private def resumeProgress(tx: MetadataReads,a: Artifact,capacity: Long): Vector[FileProgress] =
+    val receipts = tx.uploadReceipts(a)
+    val byPath = receipts.groupBy(_.path)
+    val files = a.manifest.filterNot(_.directory).map { e =>
+      val ranges = UploadRules.ranges(byPath.getOrElse(e.path,Vector.empty),e.size)
+      (e,ranges,UploadRules.missingChunks(e.size,limits.chunkBytes,ranges))
+    }
+    var needed = receipts.size.toLong + files.iterator.map(_._3).sum
+    val progress = files.map { (e,ranges,missing) =>
+      // Repair may have discarded old oversized receipts without truncating a complete file.
+      // Only a full hash lets us report bytes that are no longer covered by receipts.
+      if needed > capacity && missing > 0 && payloads.stagedFileComplete(a,e) then
+        needed -= missing
+        fileProgress(e,Vector(0L -> e.size))
+      else fileProgress(e,ranges)
+    }
     Require(needed <= capacity, Artifacts.RestartUploadRequired)
-  }
-  private def checkStoredReceipts(tx: MetadataReads,a: Artifact,additional: Int): Unit =
+    progress
+  private def checkChunkCapacity(tx: MetadataReads,a: Artifact,additional: Int): Unit =
     metadata.uploadReceiptCapacity.foreach { capacity =>
-      Require(tx.receiptCount(a) <= capacity - additional, Artifacts.RestartUploadRequired)
+      val stored = tx.receiptCount(a)
+      Require(stored <= capacity - additional, Artifacts.RestartUploadRequired)
+      if freshReceiptCount(a.manifest) > capacity - stored then
+        val _ = resumeProgress(tx,a,capacity)
+    }
+  private def checkStoredReceipts(tx: MetadataReads,a: Artifact): Unit =
+    metadata.uploadReceiptCapacity.foreach { capacity =>
+      Require(tx.receiptCount(a) <= capacity, Artifacts.RestartUploadRequired)
     }
   private def checkRecoveryCapacity(a: Artifact): IO[Unit] =
     if metadata.uploadReceiptCapacity.isEmpty then IO.unit
-    else metadata.read(tx => checkStoredReceipts(tx,a,0))
+    else metadata.read(tx => checkStoredReceipts(tx,a))
   /** A start's recovery: the root's own directories, then [[reconcile]], whose answer it hands on. */
   def initialize(): IO[Int] = blocking(payloads.initialize()) *> reconcile()
   def init(identity: Identity, request: InitUpload): IO[Initialized] = mutating {
@@ -63,7 +87,9 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       UploadRules.name(request.name); UploadRules.ttl(request.expiresInSeconds)
       MetadataRules.validate(request.tags,request.hostname,request.projectPath)
       val total = Manifest.validate(request.files,request.kind,limits)
-      checkManifestCapacity(request.files)
+      metadata.uploadReceiptCapacity.foreach { capacity =>
+        Require(freshReceiptCount(request.files) <= capacity, Artifacts.RestartUploadRequired)
+      }
       total
     }.flatMap { total =>
       val password = if request.visibility == Visibility.External then Some(SecretCodec.token()) else None
@@ -185,12 +211,11 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     read { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val a = live(tx,id)
-      if a.state == UploadState.Uploading then checkManifestCapacity(a.manifest)
-      if a.state != UploadState.Ready then checkStoredReceipts(tx,a,0)
-      UploadProgress(id,a.state,a.manifest.filterNot(_.directory).map { e =>
-        val ranges = UploadRules.ranges(tx.receipts(id,e.path),e.size)
-        FileProgress(e.path,e.size,ranges.map((s,e) => e-s).sum,ranges)
-      })
+      if a.state != UploadState.Ready then checkStoredReceipts(tx,a)
+      val progress = metadata.uploadReceiptCapacity match
+        case Some(capacity) if a.state == UploadState.Uploading => resumeProgress(tx,a,capacity)
+        case _ => a.manifest.filterNot(_.directory).map(e => fileProgress(e,UploadRules.ranges(tx.receipts(id,e.path),e.size)))
+      UploadProgress(id,a.state,progress)
     }
   }
   def putChunk(identity: Identity,id: String,path: String,offset: Long,bytes: Array[Byte],sha: String): IO[Long] = mutating {
@@ -201,13 +226,12 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       Require(auth.live(tx,identity), "unauthorized")
       val a = owned(tx,identity.userId,id)
       Require(a.state == UploadState.Uploading, "state-conflict")
-      checkManifestCapacity(a.manifest)
       val e = a.manifest.find(e => !e.directory && e.path == path).getOrElse(throw DomainError("not-found"))
       UploadRules.chunk(e.size,offset,bytes.length,limits)
       val receipt = Receipt(id,path,offset,bytes.length,SecretCodec.sha256(bytes))
       val existing = tx.receipts(id,path).find(_.offset == offset)
       existing.foreach(r => Require(r.length == receipt.length && r.sha256 == receipt.sha256, "chunk-conflict"))
-      checkStoredReceipts(tx,a,if existing.isEmpty then 1 else 0)
+      checkChunkCapacity(tx,a,if existing.isEmpty then 1 else 0)
       if !existing.exists(payloads.receiptValid(a,_)) then
         payloads.write(a,path,offset,bytes)
         faults("after_chunk_fsync")
@@ -282,7 +306,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     read { tx =>
       Require(auth.live(tx,identity), "unauthorized")
       val current = owned(tx,identity.userId,id)
-      if current.state == UploadState.Publishing then checkStoredReceipts(tx,current,0)
+      if current.state == UploadState.Publishing then checkStoredReceipts(tx,current)
       current
     }.flatMap { a =>
       a.state match
@@ -295,7 +319,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
           metadata.transaction { tx =>
             Require(auth.live(tx,identity), "unauthorized")
             val current = owned(tx,identity.userId,id)
-            checkStoredReceipts(tx,current,0)
+            checkStoredReceipts(tx,current)
             if !payloads.complete(current,false) then
               // Repair commits before reporting failure, not rolled back by it.
               val code = if payloads.structureComplete(current,false) then "hash-mismatch" else "incomplete-upload"
@@ -333,7 +357,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
               if completeLive then checkRecoveryCapacity(a) *> blocking(payloads.forceLive(a,faults.apply)) *> ready(a).void
               else metadata.transaction { tx =>
                 val current = get(tx,a.id)
-                checkStoredReceipts(tx,current,0)
+                checkStoredReceipts(tx,current)
                 repair(tx,current)
               }
             }

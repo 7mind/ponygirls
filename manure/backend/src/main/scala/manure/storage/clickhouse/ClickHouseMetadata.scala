@@ -67,6 +67,8 @@ private[clickhouse] class MetadataReading(protected val rows: UnitRows,held: => 
           .collectFirst { case (`owner`,count) => count }.getOrElse(0L)
   def receipts(id: String,path: String): Vector[Receipt] =
     scan(Receipts,receiptPathPrefix(id,path)).map(decode[Receipt]).filter(r => r.artifactId == id && r.path == path).toVector
+  override def uploadReceipts(a: Artifact): Vector[Receipt] =
+    scan(Receipts,receiptArtifactPrefix(a.id)).map(decode[Receipt]).toVector
   override def receiptCount(a: Artifact): Long = countReceipts(a.id)
   protected def countReceipts(id: String): Long =
     select(Receipts,receiptArtifactPrefix(id),"SELECT count() AS receipts FROM current_rows",Nil)(_.whole("receipts")).head
