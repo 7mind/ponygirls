@@ -663,18 +663,21 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     assertEquals(owned(storage).map(_.jobId), Some(waiting.job), "the head that the older job held up is claimed now")
   }}
 
-  test("a start whose jobs' step would write more than a unit may write is refused unit-too-large before it writes, and the start made under bounds that hold it does all of it") { MongoFixture { fixture =>
+  test("a start fills a queue larger than one unit in batches, and a repeated start keeps all the repairs") { MongoFixture { fixture =>
     val storage = started(fixture); val view = hooks(storage)
     val jobs = (0 until 4).map(_ => ingested(storage, "a").job).toList
     jobs.foreach(job => view.plant(job)(_.copy(waitingSince = None, bulk = None)))
-    val before = (jobs.map(jobOf(storage, _)), head(storage))
-    val failure = intercept[StorageFailure](beside(fixture, Limits.production.copy(unit = UnitBounds(3, 100))).start(declared(), line => fail(s"a refused start reported $line")))
-    assertEquals((failure.failureClass, failure.state, failure.origin.getMessage), (StorageFailureClass.UnitTooLarge, Some("unit-bounds"),
-      "a unit would write 4 documents and 20 index entries, and one unit of this store writes at most 3 and 100"))
-    assertEquals((jobs.map(jobOf(storage, _)), head(storage)), before)
-    val lines = mutable.ListBuffer.empty[String]
-    beside(fixture, Limits.production.copy(unit = UnitBounds(4, 20))).start(declared(), line => { lines += line; () })
-    assertEquals((lines.toList, jobs.map(jobOf(storage, _).bulk).distinct, head(storage)), (List("claim order start fill rows=4"), List(Some(false)), before._2 + 1))
+    val narrow = beside(fixture, Limits.production.copy(unit = UnitBounds(3, 100)))
+    val before = head(storage)
+    def start(): List[String] = {
+      val lines = mutable.ListBuffer.empty[String]
+      narrow.start(declared(), line => { lines += line; () })
+      lines.toList
+    }
+    assertEquals((start(), jobs.map(jobOf(storage, _).bulk).distinct, head(storage)), (List("claim order start fill rows=4"), List(Some(false)), before + 2))
+    val repaired = jobs.map(jobOf(storage, _))
+    assert(repaired.forall(_.waitingSince.nonEmpty))
+    assertEquals((start(), jobs.map(jobOf(storage, _)), head(storage)), (List("claim order start fill rows=0"), repaired, before + 2))
   }}
 
   test("reseedClaimOrder gives every unfinished job one time, the unit's, and files it as fresh work unless it was retried; it changes no state, fence, run or attempt, finished jobs stay, and a second call changes the time alone; beyond the bounds of a unit it is refused before it writes; an unfinished job whose document the storage did not write so fails it, stored-row, before it writes; a store that no start laid out is refused") { MongoFixture { fixture =>

@@ -1,42 +1,51 @@
 package chronicle.storage.mongodb
 
 import chronicle.ClaimOrderReseed
+import java.time.Instant
+import java.util.UUID
 import ponygirls.mongodb.{ReadUnit, WriteUnit}
 
 /** What a start and the operator's renewal of the claim order do to the queue (`ArchiveLifecycle`). */
 private[mongodb] object QueueStart {
   /** Retries and jobs in the current rebuild are bulk. A rebuild whose target has since moved is no longer current. */
-  private def rebuilds(unit: ReadUnit, jobs: Vector[StoredJob]): Set[java.util.UUID] = {
+  private def rebuilds(unit: ReadUnit, jobs: Vector[StoredJob]): Set[UUID] = {
     val targets = jobs.iterator.map(_.owner).toSet.toVector.flatMap(owner => Targets.get(unit, owner).map(owner -> _)).toMap
     jobs.iterator.filter(job => targets.get(job.owner).exists(Rebuilds.currentMember(unit, _, job))).map(_.id).toSet
   }
-  /** The jobs' step of a start's first phase (`ArchiveLifecycle`, ''The first phase''), decided of the unit's state
-    * and before the phase writes ([[JobPorts.startJobs]]): the unfinished jobs of revisions older than their source's
-    * head end superseded as every supersession of this store ends a job ([[JobDocs.superseding]]: whatever lease they
-    * had, without the stage of a last failure, and without what the store kept for their windows, within
-    * `checkpoints`); every other
-    * unfinished job without a time since which it waits, or without a class, is given the missing one, the phase's
-    * one time and the classification above. A value a job has is not changed.
-    *
-    * It reads every live unfinished job of the store, whole, and the heads of their sources. It writes a document and [[Collection.entries]] index entries for each job it ends or
-    * fills, and what the supersessions remove; the phase admits them with everything else of its unit, so a start
-    * that would end or fill more jobs than a unit may write is refused, `UnitTooLarge`, before it writes. A process
-    * that starts ends the jobs that the previous process had in work under an older revision, which are few, and
-    * fills none on a store that this release wrote: every job is queued with both values. */
-  def start(unit: ReadUnit, checkpoints: CheckpointLimits): JobStart = {
-    val unfinished = JobDocs.read(unit, JobDocs.Unfinished)
-    if (unfinished.isEmpty) JobStart.none else {
-      val sources = Sources.all(unit, unfinished.map(_.source).distinct)
-      val (older, current) = unfinished.partition(job => sources.get(job.source).exists(_.head > job.revision))
-      val ended = JobDocs.superseding(unit, older, checkpoints)
-      val missing = current.filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
-      val cohort = rebuilds(unit, missing.filter(_.bulk.isEmpty))
-      val at = unit.now
-      JobStart(ended.documents + missing.size, ended.indexEntries + missing.size.toLong * JobDocs.collection.entries, missing.size, writing => {
-        ended.write(writing)
-        missing.foreach(job => JobDocs.put(writing, job.copy(waitingSince = job.waitingSince.orElse(Some(at)), bulk = job.bulk.orElse(Some(job.retryEpoch > 0L || cohort(job.id))))))
-      })
+  private val Page = 500
+
+  /** Each batch owns its decisions. A subsequent start begins the scan again: jobs repaired by previous
+    * batches are no longer unfinished or have both values, so it leaves them alone. */
+  def start(storage: StorageUnits, at: Instant): Int = {
+    var after = Option.empty[UUID]
+    var more = true
+    var filled = 0
+    while (more) {
+      val (last, repaired) = storage.writing(repair(_, after, at, storage.limits))
+      after = last
+      more = last.nonEmpty
+      filled = Math.addExact(filled, repaired)
     }
+    filled
+  }
+
+  private def repair(unit: WriteUnit, after: Option[UUID], at: Instant, limits: Limits): (Option[UUID], Int) = {
+    val bounds = limits.unit
+    val entries = JobDocs.collection.entries
+    // Reserve room for the durable cleanup list; excess window cleanup is not part of startup.
+    val room = math.min(bounds.documents - 1, (bounds.indexEntries - WindowLeftovers.collection.entries) / entries)
+    val jobs = JobDocs.read(unit, JobDocs.unfinishedAfter(after, math.max(1, math.min(Page, room))))
+    val sources = Sources.all(unit, jobs.map(_.source).distinct)
+    val (older, current) = jobs.partition(job => sources.get(job.source).exists(_.head > job.revision))
+    val missing = current.filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
+    val cohort = rebuilds(unit, missing.filter(_.bulk.isEmpty))
+    val changed = older.size + missing.size
+    val cleanup = math.min(bounds.documents - changed - 1, bounds.indexEntries - changed * entries - WindowLeftovers.collection.entries)
+    val ended = JobDocs.superseding(unit, older, math.max(0, math.min(limits.jobs.checkpoints.superseded, cleanup)))
+    bounds.admit(ended.documents + missing.size, ended.indexEntries + missing.size.toLong * entries)
+    ended.write(unit)
+    missing.foreach(job => JobDocs.put(unit, job.copy(waitingSince = job.waitingSince.orElse(Some(at)), bulk = job.bulk.orElse(Some(job.retryEpoch > 0L || cohort(job.id))))))
+    (jobs.lastOption.map(_.id), missing.size)
   }
   /** `reseedClaimOrder`, one unit: every unfinished job waits from the unit's reading of the store's clock and is
     * filed by the classification above; no state, fence, run or attempt changes, and a second call changes the time alone.

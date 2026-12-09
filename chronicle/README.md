@@ -1510,24 +1510,21 @@ has a part of its own below):
   indexing changes. Effective Chronicle preference changes advance the indexing counter in that same unit. On a database
   that no start laid out a reading is a `StorageFailure` of the class `Fault` (state `store-layout`), and
   `security-state` on a laid-out store without the counter.
-- **`ArchiveLifecycle.start`, its first phase.** The database is laid out as a store of units; a store of another
-  layout number is refused, `migration-required`, before anything of it is made; the catalogue's collections and
-  indexes and the shared accounts' collections are made where missing; then one transaction. A store without the layout's document is laid out (the document, both counters at 0); the
-  declaration's profiles and spaces are registered or compared (`config` when one is described otherwise); every user
-  the store knows is disabled and each declared user written, in the declaration's order (a login another user holds
-  at that point is the store's own refusal, a `StorageFailure` of the class `Fault`, state `login-held`). Active
-  imperative users are enabled exactly while the master switch is on. The shared store installs the fingerprints
-  and configured tokens and sweeps sessions under Chronicle's account rules. Both imperative-account counts read
-  the shared adapter in a snapshot. Every user without a target gets the preferred profile at epoch 0. What a start does with jobs is a step
-  of the same unit (`JobPorts.startJobs`: the jobs' part below). The unit writes only the documents that differ from
-  what it read, and the security epoch advances by one for each user whose login, credential or `enabled` differs in
-  the end; a new user advances nothing. A start whose declaration the store already holds writes nothing and moves no
-  head if it has no sessions to sweep; a refused start commits nothing. There is no later phase. A start does not
-  retarget owners. **What the phase's unit admits** (the port leaves it to the backend to
-  state): it writes two documents and three index entries for a user the store did not know, one document and two
-  entries for a user that differs, the counter where a user changed, a document for each profile and space it
-  registers, three where it lays the store out, and what the jobs' step writes; beyond the unit's bounds it is
-  refused `UnitTooLarge`. The runtime also counts the account adapter's writes in the same unit. **A collection that exists with a collation of its own** is refused
+- **`ArchiveLifecycle.start`.** The database is laid out as a store of units; a store of another layout number is
+  refused, `migration-required`, before anything of it is made. The catalogue's collections and indexes and the
+  shared accounts' collections are made where missing. The directory installation and the authorization projection
+  commit together: a serving process may still hold the previous declaration, but reads the live projection to gate
+  tokens, claims and sharing. Each new user gets its target in that commit, so no enabled user can lack a target.
+  Existing users keep their targets. A changed login, credential or enabled flag advances the security epoch; a new
+  user does not. Active imperative accounts are enabled exactly while the master switch is on. The preferred profile
+  and space, at most one of each, are registered or compared (`config` on a descriptor mismatch).
+  Only this installation is limited by the size of the directory. It does not write jobs or sources. A size refusal
+  leaves the installation unchanged and the server reports `stage=migrate code=unit-too-large` without account data.
+  After installation, queue repair scans unfinished jobs by ID in batches of at most 500, fewer under small unit
+  limits. It ends jobs of older revisions and queues their excess window cleanup; it fills missing claim-order
+  values without changing existing ones. After an interrupted pass, the next start scans again and skips jobs already
+  repaired. A repeated start without account changes, invalid sessions or repairs does not move the head.
+  **A collection that exists with a collation of its own** is refused
   where the start makes the catalogue's collections, a `StorageFailure` of the class `Fault` (state `store-layout`),
   and the unit does not run: the keys of this storage compare as their bytes, and under another collation two ids
   that differ can be one key (the runtime's `Direct.ensure`).
@@ -1542,11 +1539,53 @@ has a part of its own below):
   `MongoOwnerReindex` captures a fixed cohort in its receipt's unit. Its runs start from a root and do not reuse
   another run's work. Publication completes the exact member; it fulfills source-level retirement once even if a
   newer revision superseded the member. A same-space profile switch moves the target without queueing backfill.
-  **Accounts is not enabled in `MongoAdapter.parts`.** A rebuild that cannot capture its cohort and change the
-  target in one unit, a profile switch with too many unfinished jobs for one unit, and a rebuild publication
-  that cannot retire all earlier generations in its switch unit are unfinished. They can refuse `UnitTooLarge`
-  indefinitely; no staged or resumable decision is implemented for them. The same unit bound applies to a bulk
-  failed-job retry. See `MongoOwnerReindex.scala`, `OwnerRetry.scala` and `Publication.scala`.
+  **Accounts is not enabled in `MongoAdapter.parts` yet.** The owner-wide write inventory is:
+
+| Operation | Class and deciding write | Production size ceiling | Owner/operator answer if refused |
+|---|---|---|---|
+| Rebuild | (c) `MongoOwnerReindex.rebuild`: target, rebuild record and receipt (3 documents/5 entries); each head adds a job and a member (2 documents, 8–10 entries), each additional obsolete unfinished job 1 document/7 entries, plus actual ended-window work. | 12,498 sessions with new job rows (documents first); 11,110 replacing fresh queued rows (one changed waiting key); 9,999 replacing rows whose state changes (both queue keys); the latter two hit index entries first. Obsolete jobs or window work reduce these ceilings. | Browser `too-large`. |
+| Same-space profile switch | (c) `MongoOwnerReindex.switch`: target and receipt (2 documents/3 entries), 1 document/7 entries per obsolete unfinished job, plus ended-window work. No backfill or pin retirement. | 14,285 obsolete jobs without window work (index entries first). | REST 413 `too-large`. |
+| Mark old publications retired | (c) `Publication.admitRetirement`, before any staging: reserve 7 documents and the index entries of a root switch including its member and lineage marker, plus 2 documents/2 entries per allowed tag. `Rebuilds.published` adds 2 documents/4 entries per old pin in the switch. | 496 old publications of one source (documents first, with 12,000 tags reserved); not a limit on the owner's total pins across independent sources. | Publication fails `unit-too-large` and the old publication remains current. |
+| Remove retired rows | (b) `Retiring.step`: up to 500 keys per unit, further cut by both bounds; its marker moves in the removal's commit. Ordinary replacement keeps the old pins readable. | No archive-wide size ceiling. | A later pass picks up remaining markers. |
+| Bulk failed-job retry | (c) `OwnerRetry.failed`: receipt (1 document/2 entries), one replacement (1 document/7 entries) per eligible job. Keeps accepted and partial work. | 14,285 jobs (index entries first). | REST 413 or browser `too-large`. |
+| One job retry | (c) `OwnerRetry.one`: the job and receipt plus all kept window and kept-chunk rows (1 document/1 entry each). | 24,998 window and chunk rows (documents first), e.g. 12,499 windows with one chunk each, or 1,470 with 16 each. | REST 413 or browser `too-large`. |
+| Revoke every session | (c) `Accounts.revokeSessions` and `AccountWrites.effects`: 2 documents/4 entries per session (deletion plus epoch advance). | 12,500 browser sessions (documents first) for revocation alone, fewer alongside other writes in the same unit. | Storage refusal `unit-too-large`; the account operation does not take effect. |
+| Revoke every token | (a) `Accounts.revokeTokens` under `OwnerTokens.Gated`: no writes; current owner eligibility gates each token. | No size ceiling for this operation. | No size refusal. |
+| Delete group | (c) at the port: `MongoOwnerMutations.Owning.deleted` removes members (1 document/3 entries each) and writes group deletion, marker, epoch and receipt (4 documents/5 entries). (b) `Sharing.clearDeleted` removes up to 500 retained invitations per unit on the durable marker after they are already hidden. | 24,996 members at the port (documents first). Browser rules admit at most 199 members: fewer than 100 at invite creation and at most 100 more open invitations. | Beyond the port ceiling, browser `too-large`; invitation history does not count towards it. |
+| Shared start installation | (c) `LifecyclePorts.install` and shared `Accounts.install`: see cost below. | E.g. 8,331 newly declared users on an empty store; 25,000 configured token row changes alone; 12,500 swept sessions alone (documents first). | `stage=migrate code=unit-too-large` (no account data); startup ends. |
+| Queue repair at start | (b) `QueueStart.repair`: up to 500 unfinished jobs' keys and 4,096 deleted window/chunk rows plus a cleanup list per unit, smaller under scaled bounds. Restarts traverse again, skipping already repaired jobs. | No archive-wide size ceiling. | A later start can resume after interruption. |
+| Purge one session | (b) `PurgedSources.mark`: tombstone, optional scope and ingest exclusion, cleanup marker, epoch and receipt, at most six documents; `PurgedSources.step` removes dependent rows with the cursor retained until they are gone. | No archive-wide size ceiling. | Logical purge takes effect first; maintenance resumes erasure. |
+
+These are size budgets, not timing guarantees. MongoDB's unit budget is 25,000 documents and 100,000 index entries;
+32 MiB is the ingest adapter's batching budget, not an aggregate runtime limit. Individual documents and concerns
+such as publication tags can have separate byte bounds. Journaled job replacements include old index keys that
+change as well as the new keys. Rebuild and switch window work counts removed windows/chunks and one cleanup entry
+per ended run with work left; the limits quoted for jobs with no window work do not include that extra work.
+
+**Shared installation cost.** When fingerprints change, the shared adapter writes one fingerprint per declared or
+retained declarative identity, including unchanged ones (one document/entry each); otherwise none. Each configured
+token inserted, rewritten or deleted is one document/three entries (100 active tokens per owner, configured and
+issued together); unchanged tokens and issued tokens are untouched, except pruning any excess retained revoked
+issued rows when fingerprints change. Each swept session costs two documents/four entries including the Chronicle
+security epoch. Disabling/removing an owner, making it ineligible for a browser session, changing its password
+identity, or turning off imperative accounts invalidates all matching sessions; expired sessions are swept even with
+an unchanged declaration. A login change by itself does not invalidate sessions whose owner and password identity
+remain the same. Chronicle adds one projection document/two entries per changed user, one target document/entry per
+new user and one epoch document/entry if an existing user's security state changes. Keeping these changes in the
+same commit prevents stale serving processes from granting access against an out-of-sync projection. A first start
+has up to six more documents/entries for both layouts, epochs, profile and space. The limits combine; for example with
+five fixed document writes, at most 12,497 sessions fit. The small-limit cases exercise new users, token changes and a
+session sweep at and beyond their boundary. If the desired declaration is refused, start with the previous directory
+if it still fits. That does not help if expired sessions alone exceed the bound: there is no batched installation or
+operator command here. An offline, authorized database repair must remove enough invalid session rows before trying
+again. Large declaration changes can be split only where intermediate declarations are valid and preserve the desired
+access rules; the surviving fingerprint set must fit every changed declaration.
+
+A refusal aborts the transaction including its receipt; no earlier owner mutation unit exists. For an oversized
+rebuild retirement the start's size check runs before it writes or changes the epoch, and physical cleanup begins
+only after the atomic switch. REST `too-large` is HTTP 413 with detail
+`the request changes more than the store takes in one unit of work`. The browser socket sends a request-correlated
+error with the same code and detail (no HTTP status on a socket frame).
 
 Statement counts and timings below that predate account integration are baseline measurements: authorization and
 owner preferences add indexed lookups. The profiler suites check the actual statement sequences.
@@ -1722,15 +1761,13 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   record. A hold's end is the unit's reading of the store's clock and the delay. A hold is a try that its deadline
   bounds (`within`): refused `Unavailable` before it begins, or answered, or cut with `OutcomeUnknown` while its
   unit goes on; the same call made again runs after it.
-- **A start and the renewal of the claim order.** The jobs' step of a start reads every unfinished job with its
-  source's head, ends those of older revisions superseded and gives the others a missing time and class; it is
-  decided before the first phase writes and counted with the phase's unit. `reseedClaimOrder` counts and admits
+- **A start and the renewal of the claim order.** After installing the directory, a start repairs unfinished jobs
+  with their source's heads in bounded keyset pages. `reseedClaimOrder` counts and admits
   live unfinished jobs, reads them whole for classification, then updates those IDs in batches of at most 1 000,
   still in one unit. Malformed job documents fail it before any update.
 - **Bounds.** Every unit that can write many documents counts them before its first write and is refused
   `UnitTooLarge` beyond the bounds of a unit: a job written is one document and five index entries, so production's
-  bounds admit a renewal of the claim order of 20 000 unfinished jobs, and a start that ends or fills that many less
-  what the rest of its unit writes. A claim judges at most `JobLimits.running` Running jobs of the owners it asks
+  bounds admit a renewal of the claim order of 20 000 unfinished jobs. A claim judges at most `JobLimits.running` Running jobs of the owners it asks
   (4096; `internal` beyond, because each decides what the rule may take), so its largest unit writes 4097 jobs,
   and of what the jobs it ends kept for their windows what the ledger's bound of a supersession lets it remove
   (`CheckpointLimits.superseded`, passed by every unit that ends a job); it names at most `JobLimits.asked` owners
@@ -2412,7 +2449,7 @@ a refused start nothing either; a start on a database in which a collection exis
 a reading answers on a database that no start laid out; two stores on one database, as two processes, on an empty
 database and on one that is laid out; the users' reconciliation, with a login that passes from one user to another,
 and the security epoch's advances, which no reader finds without the change they count; who may read a source; a
-start at and beyond the bounds of a unit, with production's two numbers, and a storage whose bounds are beyond its
+directory installation at and beyond the bounds of a unit, with production's two numbers, and a storage whose bounds are beyond its
 store's, refused where it is made; how each failure of the store reaches a caller; a case's place around a named
 unit; the three answers of a try with a deadline; and that what this storage does not have says so and names no
 unit. `MongoKeysTest`: that a key of several components has one reading, that a number of a key is its ASCII digits

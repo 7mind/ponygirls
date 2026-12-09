@@ -51,8 +51,9 @@ private[mongodb] final class OwnerRetry(storage: StorageUnits, profiles: IndexPr
     Check(request != null && hash != null && hash.matches("[0-9a-f]{64}") && confirm, "invalid", "valid retry hash and explicit confirmation required")
     val (plan, jobs) = selection(view, owner)
     Check(plan.targetProfile == profile && plan.selectionHash == hash, "conflict", "retry selection changed; preview again")
-    changes.admit(jobs.size, jobs.size.toLong * JobDocs.collection.entries)
-    jobs.foreach(job => JobDocs.put(view, reset(view, job, bulk = true)))
+    val queued = jobs.map(job => job -> reset(view, job, bulk = true))
+    changes.admit(queued.size, queued.iterator.map((before, after) => JobDocs.changeEntries(before, after).toLong).sum)
+    queued.foreach((_, job) => JobDocs.put(view, job))
     RetryFailedResult(request, profile, jobs.size.toLong, plan.counts)
   }
   def one(view: WriteUnit, changes: AccountWrites, owner: String, id: UUID): Unit = {
@@ -66,9 +67,10 @@ private[mongodb] final class OwnerRetry(storage: StorageUnits, profiles: IndexPr
     Check(job.profile == target.profile, "conflict", "job superseded by the target model profile")
     val windows = ids(view, Windows.collection, Windows.ofJob(job.id))
     val values = ids(view, Values.collection, Query(Values.keptOf(job.id)))
+    val queued = reset(view, job, bulk = false)
     changes.admit(1L + windows.size + values.size,
-      JobDocs.collection.entries + windows.size.toLong * Windows.collection.entries + values.size.toLong * Values.collection.entries)
-    JobDocs.put(view, reset(view, job, bulk = false))
+      JobDocs.changeEntries(job, queued) + windows.size.toLong * Windows.collection.entries + values.size.toLong * Values.collection.entries)
+    JobDocs.put(view, queued)
     windows.foreach(Windows.collection.in(view).delete)
     values.foreach(Values.collection.in(view).delete)
   }

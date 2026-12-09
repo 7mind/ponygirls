@@ -1,7 +1,8 @@
 package chronicle.storage.mongodb
 
+import cats.effect.unsafe.implicits.global
 import chronicle.*
-import chronicle.api.Scope
+import chronicle.api.{LoginRequest, Scope}
 import com.mongodb.client.model.{Collation, CollationStrength}
 import java.nio.file.Files
 import java.util.UUID
@@ -431,6 +432,53 @@ final class MongoStartTest extends munit.FunSuite {
     assertEquals((state(fixture), head(refused)), (Map.empty[(String, String), BsonDocument], 0L))
     assertEquals(started(made(store(15, 18), UnitBounds(11, 14)), base), filled)
     assertEquals(started(made(store(15, 18), UnitBounds(3, 5)), users(user => if (user.id == "a") user else user.copy(enabled = false))), filled)
+  }}
+
+  test("a shared installation refused for sweeping one session too many reports the sanitized start failure and commits nothing") { MongoFixture { fixture =>
+    val original = fixture.storage(config)
+    started(original, base)
+    val auth = Auth.over(original.accounts, original.mutations, config, new JobBudget(JobLimits.production, original.accountClock), original.accountClock)
+    val sessions = List.fill(3)(Fixtures.signIn(auth, LoginRequest("a", "synthetic"))._2)
+    val limit = 9 // Three fingerprints, one user, one epoch, and two (session, epoch) pairs.
+    val narrow = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unitDocuments = limit)), config,
+      Limits.production.copy(unit = UnitBounds(limit, Limits.production.unit.indexEntries)), UnitSeam.none)
+    val before = (state(fixture), head(original))
+    val failure = Main.start(narrow, disabled("a"), line => fail(s"a refused start reported $line"), StoreUnits.Repeats.production)
+      .attempt.unsafeRunSync().left.toOption.get
+    assertEquals(Main.failureLine(failure), "chronicle failure stage=migrate code=unit-too-large error=StorageFailure message=\"unit-too-large\"")
+    assertEquals((state(fixture), head(original)), before)
+    assert(sessions.forall(secret => auth.browser(secret).user.id == "a"))
+    auth.logout(auth.browser(sessions.head))
+    val epoch = original.security()
+    assertEquals(started(narrow, disabled("a")), filled)
+    assertEquals((enabled(original)("a"), original.security()), (false, epoch + 3L))
+    sessions.tail.foreach(secret => intercept[DomainError](auth.browser(secret)))
+  }}
+
+  test("configured tokens share the installation's write limit; the refused installation writes no prefix") { MongoFixture { fixture =>
+    val original = fixture.storage(config)
+    started(original, base)
+    val tokens = List.tabulate(3)(n => ConfiguredToken(UUID.randomUUID(), "a", s"synthetic-$n", List(Scope.Read), false, Wire.hash(s"synthetic-$n")))
+    def declaration(configured: List[ConfiguredToken]): ArchiveDeclaration = new ArchiveDeclaration {
+      def profiles: IndexProfileCatalog = base.profiles
+      def users: List[DeclaredUser] = base.users
+      def accountsEnabled: Boolean = base.accountsEnabled
+      def tokens: List[ConfiguredToken] = configured
+    }
+    val bounds = UnitBounds(6, 6)
+    val narrow = fixture.storage(fixture.db.store(ServerSuite.Limits.copy(unitDocuments = bounds.documents, unitIndexEntries = bounds.indexEntries)),
+      config, Limits.production.copy(unit = bounds), UnitSeam.none)
+    val before = (state(fixture), head(original))
+    val failure = intercept[CommonFailure](started(narrow, declaration(tokens)))
+    assertEquals(failure.failureClass, CommonClass.UnitTooLarge)
+    assertEquals((state(fixture), head(original)), before)
+    val within = tokens.take(2)
+    assertEquals(started(narrow, declaration(within)), filled)
+    val after = (state(fixture), head(original))
+    assertEquals((after._1.keySet -- before._1.keySet).map(_._2), within.map(_.id.toString).toSet)
+    assertEquals(after._2, before._2 + 1)
+    assertEquals(started(narrow, declaration(within)), filled)
+    assertEquals((state(fixture), head(original)), after)
   }}
 
   test("the production bounds of a unit: 25 000 documents and 100 000 index entries") {

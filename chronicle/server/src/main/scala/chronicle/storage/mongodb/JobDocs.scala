@@ -149,6 +149,14 @@ private[mongodb] object JobDocs {
     * number for a job without one. */
   private def sized(job: StoredJob): Boolean = ClaimRule.sized(job.ruled)
   private def since(job: StoredJob): Long = job.waitingSince.fold(Long.MaxValue)(Doc.micros)
+
+  /** A replacement accounts for the union of old and new index keys, just as an owner's journaled attempt does.
+    * The job identity, source, owner, revision and profile do not change in these replacements. */
+  def changeEntries(before: StoredJob, after: StoredJob): Int = {
+    val stateChanged = before.state != after.state
+    val waitingChanged = stateChanged || sized(before) != sized(after) || before.bulk != after.bulk || since(before) != since(after)
+    collection.entries + (if (stateChanged) 1 else 0) + (if (waitingChanged) 1 else 0)
+  }
   private def document(job: StoredJob): BsonDocument = {
     require(job.error.forall(_.length <= ErrorChars), s"a job's error code has at most $ErrorChars characters")
     Doc(Id -> Doc.text(job.id.toString), Source -> Doc.text(job.source.toString), Owned -> Doc.text(job.owner), Profile -> Doc.text(job.profile), Run -> Doc.text(job.run.toString),
@@ -220,8 +228,10 @@ private[mongodb] object JobDocs {
     * ([[CheckpointPorts.superseding]], [[CheckpointLimits.superseded]]). A document and [[Collection.entries]] index
     * entries for each job, and what the removal counts. A unit that can end many jobs admits these with everything
     * else it writes ([[UnitBounds.admit]]) and then runs them. */
-  def superseding(unit: ReadUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): JobWrites = if (jobs.isEmpty) JobWrites.none else
-    JobWrites(jobs.size.toLong, jobs.size.toLong * collection.entries, writing => jobs.foreach(job => put(writing, job.superseded))).and(CheckpointPorts.superseding(unit, jobs.map(_.id), bounds))
+  def superseding(unit: ReadUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): JobWrites = superseding(unit, jobs, bounds.superseded)
+
+  def superseding(unit: ReadUnit, jobs: Seq[StoredJob], cleanup: Int): JobWrites = if (jobs.isEmpty) JobWrites.none else
+    JobWrites(jobs.size.toLong, jobs.size.toLong * collection.entries, writing => jobs.foreach(job => put(writing, job.superseded))).and(Windows.superseding(unit, jobs.map(_.id), cleanup))
   /** Ends `jobs` superseded ([[superseding]]) in a unit that is bounded otherwise: the few unfinished jobs of one
     * source, or the job of one claim. */
   def superseded(unit: WriteUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): Unit = superseding(unit, jobs, bounds).write(unit)
@@ -285,6 +295,11 @@ private[mongodb] object JobDocs {
   private val unfinishedStates: Bson = Filters.in(State, JobState.Queued.toString, JobState.Running.toString)
   /** Every unfinished job of the store, Queued or Running, of every owner: through [[QueueToday]]. */
   val Unfinished: Query = Query(unfinishedStates).hinted(QueueToday.keys)
+  /** A keyset page for startup: the cursor never depends on a job's state after repair. */
+  def unfinishedAfter(after: Option[UUID], limit: Int): Query = {
+    val filter = after.fold(unfinishedStates)(id => Filters.and(unfinishedStates, Filters.gt(Id, id.toString)))
+    Query(filter).sorted(ascending(Id)).hinted(ascending(Id)).limited(limit)
+  }
   /** The jobs of the sources of `owners`, of every state, in the order of their ids. */
   def owned(owners: Seq[String]): Query = Query(Filters.in(Owned, owners*)).sorted(ascending(Id)).hinted(Owner.keys)
   /** The unfinished jobs of the source `source`, whose owner is `owner`, of every revision and profile, even a
