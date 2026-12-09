@@ -40,7 +40,7 @@ final class MongoBlabberStorage(store: MongoStore, retrieval: MongoRetrieval, st
   }
 }
 object MongoBlabberStorage {
-  import ChatDocuments.{Layouts, ParticipantCounter}
+  import ChatDocuments.{Layouts, Messages, ParticipantCounter, Participants, Rooms}
   private val Declared = "blabber_declared_ids"
   private val LayoutId = "layout"
   private val LayoutVersion = 1
@@ -70,6 +70,8 @@ object MongoBlabberStorage {
     val layouts = view.in(Layouts)
     layouts.get(LayoutId) match {
       case None =>
+        if (layouts.get(ParticipantCounter).nonEmpty || List(Rooms, Participants, Messages).exists(name => view.in(name).first(Query.all).nonEmpty))
+          throw ConfigFault("the chat layout is missing for existing chat data")
         view.admit(2, 2)
         layouts.insert(Doc("_id" -> Doc.text(LayoutId), "version" -> Doc.int(LayoutVersion)))
         layouts.insert(Doc("_id" -> Doc.text(ParticipantCounter), "next" -> Doc.long(FirstParticipant)))

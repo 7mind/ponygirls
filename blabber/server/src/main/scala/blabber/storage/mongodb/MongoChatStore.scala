@@ -10,12 +10,13 @@ import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, MongoStore, Query, ReadUnit, Stored, WriteUnit}
 import ponygirls.retrieval.{RetrievalHit, RetrievalPage, RetrievalQuery, RetrievalReads, RetrievalUnit, SourceProjection}
 import ponygirls.retrieval.mongodb.MongoRetrieval
+import scala.util.control.NonFatal
 
 /** Chat and its search projections in the same MongoDB transaction. Account standing uses the same snapshot. */
 final class MongoChatStore(store: MongoStore, retrieval: MongoRetrieval, standingIn: ReadUnit => CallerStanding) extends ChatStore {
   import MongoChatStore.*
   def transaction[A](work: ChatTransaction => A): IO[A] = IO.blocking(store.write { view =>
-    work(new Transaction(view, retrieval.on(view), standingIn(view)))
+    new Transaction(view, retrieval.on(view), standingIn(view)).run(work)
   })
   def read[A](work: ChatReads => A): IO[A] = IO.blocking(store.read { view =>
     work(new Reads(view, retrieval.reads(view), standingIn(view)))
@@ -122,6 +123,17 @@ object MongoChatStore {
   }
 
   private final class Transaction(view: WriteUnit, retrieval: RetrievalUnit, standing: CallerStanding) extends Reads(view, retrieval, standing) with ChatTransaction {
+    private var failed: Option[Throwable] = None
+    // A local refusal does not necessarily abort the server transaction. Never let a callback that catches it commit.
+    def run[A](work: ChatTransaction => A): A = {
+      val result = work(this)
+      failed.foreach(throw _)
+      result
+    }
+    private def writing[A](work: => A): A = {
+      failed.foreach(throw _)
+      try work catch { case NonFatal(error) => failed = Some(error); throw error }
+    }
     private def existingParticipant(id: Long): Participant = participant(id).getOrElse(refuse("unknown participant"))
     private def put(collection: String, entries: Long, document: BsonDocument): Unit = {
       view.admit(1, entries)
@@ -131,70 +143,89 @@ object MongoChatStore {
     private val ParticipantEntries = 1L + ParticipantIndexes.size
     private val MessageEntries = 1L + MessageIndexes.size
     private def putRoom(room: Room): Unit = put(Rooms, RoomEntries, ChatDocuments.room(room))
-    private def update(p: Participant): Unit = {
+    private def validate(p: Participant): Unit = {
       RowChecks.participant(p).foreach(refuse)
       val others = and(forAccount(p.room, p.owner), notEqual("id", p.id))
       def taken(filter: Bson): Boolean = view.in(Participants).first(Query(and(others, filter)).projected(IdOnly)).nonEmpty
       if (p.active && taken(and(equal("state", ParticipantState.Active.toString), equal("nick", p.nick)))) refuse("active handle taken")
       if (p.kind == ParticipantKind.Human && taken(equal("kind", ParticipantKind.Human.toString))) refuse("second person")
+    }
+    private def update(p: Participant): Unit = {
+      validate(p)
       put(Participants, ParticipantEntries, ChatDocuments.participant(p))
     }
     // The runtime queues writing units before taking their snapshot, and checks its head at commit across processes.
-    def lockRoom(id: String): Option[Room] = room(id)
+    def lockRoom(id: String): Option[Room] = writing(room(id))
     def lockParticipants(ids: Vector[Long]): Unit = ()
-    def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = room(id).getOrElse {
-      RowChecks.room(id, retentionDays).foreach(refuse)
-      val created = Room(id, "", retentionDays, 0, createdBy, createdAt, None)
-      putRoom(created)
-      created
+    def lockOrCreateRoom(id: String, retentionDays: Int, createdBy: String, createdAt: Instant): Room = writing {
+      room(id).getOrElse {
+        RowChecks.room(id, retentionDays).foreach(refuse)
+        val created = Room(id, "", retentionDays, 0, createdBy, createdAt, None)
+        putRoom(created)
+        created
+      }
     }
-    def setTopic(room: String, topic: String): Unit = putRoom(existingRoom(room).copy(topic = topic))
-    def setArchived(room: String, archived: Option[Archive]): Unit = putRoom(existingRoom(room).copy(archived = archived))
+    def setTopic(room: String, topic: String): Unit = writing(putRoom(existingRoom(room).copy(topic = topic)))
+    def setArchived(room: String, archived: Option[Archive]): Unit = writing(putRoom(existingRoom(room).copy(archived = archived)))
 
-    def insertParticipant(input: NewParticipant): Participant = {
+    def insertParticipant(input: NewParticipant): Participant = writing {
       existingRoom(input.room)
       if (input.sessionKey.exists(key => participantBySession(input.room, input.owner, key).nonEmpty)) refuse("session key taken")
       val counter = view.in(Layouts).get(ParticipantCounter).getOrElse(refuse("missing participant counter"))
       val id = Stored(Layouts, counter).long("next")
       val created = Participant(id, input.room, input.owner, input.nick, input.kind, input.displayName, input.agent, input.sessionKey,
         input.about, ParticipantState.Active, input.accept, input.ackedSeq, input.lastSeenAt, input.activeSince, Activity.Unknown, None, None)
-      update(created)
-      put(Layouts, 1, Doc("_id" -> Doc.text(ParticipantCounter), "next" -> Doc.long(Math.incrementExact(id))))
+      validate(created)
+      val participants = view.in(Participants)
+      if (participants.get(id.toString).nonEmpty) refuse("participant counter names an occupied id")
+      val next = Math.incrementExact(id)
+      view.admit(2, ParticipantEntries + 1)
+      participants.insert(ChatDocuments.participant(created))
+      view.in(Layouts).put(Doc("_id" -> Doc.text(ParticipantCounter), "next" -> Doc.long(next)))
       created
     }
-    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant = {
+    def reattach(id: Long, nick: String, agent: AgentInfo, about: String, accept: Accept, activity: Option[Activity], seenAt: Instant): Participant = writing {
       val before = existingParticipant(id)
       val after = before.copy(nick = nick, agent = Some(agent), about = about, accept = accept, activity = activity.getOrElse(before.activity),
         lastSeenAt = Some(seenAt), activeSince = seenAt, state = ParticipantState.Active, leftAt = None)
       update(after)
       after
     }
-    def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant = {
-      val after = existingParticipant(id).copy(displayName = displayName, about = about, activeSince = at, state = ParticipantState.Active, leftAt = None)
+    def rejoin(id: Long, displayName: String, about: String, at: Instant): Participant = writing {
+      val before = existingParticipant(id)
+      if (before.kind != ParticipantKind.Human) refuse("rejoin requires a person")
+      val after = before.copy(displayName = displayName, about = about, activeSince = at, state = ParticipantState.Active, leftAt = None)
       update(after)
       after
     }
-    def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] =
+    def touch(id: Long, at: Instant, unlessAfter: Instant): Option[Int] = writing {
       participant(id).filter(p => p.active && p.kind == ParticipantKind.Human && !p.reportedAt.exists(_.isAfter(unlessAfter))).map { p =>
         update(p.copy(lastSeenAt = Some(at), reportedAt = Some(at)))
         existingRoom(p.room).lastSeq
       }
-    def withdraw(id: Long): Option[Int] = participant(id).filter(_.reportedAt.nonEmpty).map { p =>
-      update(p.copy(reportedAt = None))
-      existingRoom(p.room).lastSeq
     }
-    def leave(id: Long, at: Instant): Unit = update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at)))
-    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = participant(id).flatMap { p =>
-      val seen = Acknowledgement(id, after, at, activity).recorded(p, existingRoom(p.room).lastSeq)
-      seen.foreach(recorded => update(recorded.participant))
-      seen
+    def withdraw(id: Long): Option[Int] = writing {
+      participant(id).filter(_.reportedAt.nonEmpty).map { p =>
+        update(p.copy(reportedAt = None))
+        existingRoom(p.room).lastSeq
+      }
     }
-    def markRead(id: Long, seq: Int): Option[Int] = participant(id).filter(_.active).map { p =>
-      val marked = Acknowledgement.sequence[Acknowledgement.Read](p.ackedSeq, seq, existingRoom(p.room).lastSeq)
-      update(p.copy(ackedSeq = marked))
-      marked
+    def leave(id: Long, at: Instant): Unit = writing(update(existingParticipant(id).copy(state = ParticipantState.Left, leftAt = Some(at))))
+    def seen(id: Long, after: Int, at: Instant, activity: Option[Activity]): Option[Seen] = writing {
+      participant(id).flatMap { p =>
+        val seen = Acknowledgement(id, after, at, activity).recorded(p, existingRoom(p.room).lastSeq)
+        seen.foreach(recorded => update(recorded.participant))
+        seen
+      }
     }
-    def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = {
+    def markRead(id: Long, seq: Int): Option[Int] = writing {
+      participant(id).filter(_.active).map { p =>
+        val marked = Acknowledgement.sequence[Acknowledgement.Read](p.ackedSeq, seq, existingRoom(p.room).lastSeq)
+        update(p.copy(ackedSeq = marked))
+        marked
+      }
+    }
+    def appendMessage(message: Message, requestId: Option[String], outlooks: Vector[RecipientOutlook]): Unit = writing {
       val room = existingRoom(message.room)
       if (room.lastSeq == Int.MaxValue || message.seq != room.lastSeq + 1) refuse("sequence is not the head plus one")
       (message.sender.map(_.participantId).toVector ++ message.to.map(_.participantId)).foreach { id =>
@@ -202,14 +233,14 @@ object MongoChatStore {
       }
       RowChecks.message(message, requestId).foreach(refuse)
       if (requestId.exists(id => message.sender.exists(sender => postByRequest(sender.participantId, id).nonEmpty))) refuse("request id taken")
-      view.admit(1, MessageEntries)
+      view.admit(2, MessageEntries + RoomEntries)
       view.in(Messages).insert(post(message, requestId, outlooks))
-      putRoom(room.copy(lastSeq = message.seq))
+      view.in(Rooms).put(ChatDocuments.room(room.copy(lastSeq = message.seq)))
     }
-    def indexSource(source: SourceProjection): Unit = retrieval.put(source)
-    def indexSources(sources: Vector[SourceProjection]): Unit = retrieval.putAll(sources)
-    def purgeSource(id: String): Unit = retrieval.purge(id)
-    def absent(room: String, seenBefore: Instant, at: Instant): Int = {
+    def indexSource(source: SourceProjection): Unit = writing(retrieval.put(source))
+    def indexSources(sources: Vector[SourceProjection]): Unit = writing(retrieval.putAll(sources))
+    def purgeSource(id: String): Unit = writing(retrieval.purge(id))
+    def absent(room: String, seenBefore: Instant, at: Instant): Int = writing {
       val gone = participants(room).filter(p => p.active && p.activeSince.isBefore(seenBefore) && p.lastSeenAt.forall(_.isBefore(seenBefore)))
       gone.foreach(p => update(p.copy(state = ParticipantState.Left, leftAt = Some(at))))
       gone.size
@@ -217,7 +248,7 @@ object MongoChatStore {
     // A wide source may occupy many chunk and vector documents. Purge one source per retention unit.
     private val MessagePart = 1
     private val ParticipantPart = Limits.MaxParticipantsPerRoom
-    def expire(room: String, cutoff: Instant): ExpiredPart = {
+    def expire(room: String, cutoff: Instant): ExpiredPart = writing {
       val messages = view.in(Messages)
       val participants = view.in(Participants)
       val before = Doc.instant(cutoff)
