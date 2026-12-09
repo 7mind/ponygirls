@@ -1193,8 +1193,8 @@ kills and starts the suites' server under a serving process, unless it says othe
 - **No Models view.** The store for the models' readings is not built on this engine: a server here records nothing
   of its embedding calls, the dashboard offers no entry "Models", `/api/models/v1` is `not-found`, and the server
   says so at its start ("The Models view").
-- **The module, the native executable and a migration** are other slices ("By hand only" above). The Scala lane
-  shows `Main` on this store in a JVM; nothing shows the native image on it.
+- **The module and native runtime validation** are other slices ("By hand only" above). The Scala lane shows `Main`
+  and the PostgreSQL transfer on this store in a JVM; it does not exercise the native image on ClickHouse.
 
 **Measured at a start, and what the accounts' reload costs** (the server as `Main` runs it in a JVM, from a
 configuration that selects ClickHouse, on a server of the suites' build on this host, 128 cores, shared; the 1-minute
@@ -1267,6 +1267,10 @@ installing unit.
 | `blabber.request`, `blabber.due` | sender id and request id; room, creation time, sequence | where a post is; what retention deletes first |
 | `blabber.identity` | the SHA-256 of an account id | chat data has named the account |
 | `blabber.declared-id` | the id | the record of declared ids |
+| `blabber.import` | `migration` | the source identity and content digest, progress and completion marker for `migrate-store` |
+
+A transfer records the maximum supported message size (1 MiB) in the ClickHouse layout, regardless of the
+current request limit, so imported messages admitted under an earlier, higher PostgreSQL limit remain readable.
 
 The store's own values (`StoreShape`): a bucket of 1 024 sequences (written with the layout by `migrate` and read from
 it by every process: a store keeps the bucket it was laid out with), pages of at most 256 participants and 256
