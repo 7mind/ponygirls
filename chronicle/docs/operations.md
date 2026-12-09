@@ -3606,7 +3606,9 @@ run" or "a run" without one of the two names is of an earlier run.
     This is the release before the one retrieval of pieces, and its figures are that release's. `search_sessions`
     under a filter without a scope now counts the pieces of the sessions that pass the filter first: to 125,001
     where the filter admits at most 1,000 sessions, and to 20,001 where it admits more, so that the count of a wide
-    filter, which every such request sends, stays as short as it was. Where the pieces are at most 125,000, or at
+    filter, which every such request sends, stops where it stopped before (to tell the two the statement counts
+    the admitted sessions, and so makes their whole relation, as the statement after it does; what that adds to a
+    count was not measured). Where the pieces are at most 125,000, or at
     most 20,000 under a filter of more sessions, it sends no pass through the index and ranks them exactly, reading
     the search rows of those sessions alone; where they are more, it goes through the index, and a leg that comes
     back short there is run again under the wider budget and then counted once more and ranked exactly as above
