@@ -395,7 +395,9 @@ final class StartLockOrderTest extends munit.FunSuite {
   // the transactions that it is made of: the browser credential's reads, as the rebuild's plan and apply make them
   // in their unit; then, for the apply, the receipt; then the tables of the plan and of the apply of Retry failed,
   // in their order; and last, for an apply that renews a job, the cohort's two tables, the request's before the
-  // members', after the jobs as a rebuild has them. Neither names a generation, a chunk, a search row or a revision.
+  // members', after the jobs. (A rebuild's apply writes both after the jobs too, but first names the requests'
+  // table before them, by its read of an earlier request under the id; no start locks that table.) Neither names a
+  // generation, a chunk, a search row or a revision.
   // Each case records the admitted operation, by a browser session through `Auth`, with the imperative accounts
   // off and with them on, beside today's Retry failed and rebuild by the same recording.
   private val relation="\\b(?:ch|ponygirls)_[a-z0-9_]+".r
