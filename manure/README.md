@@ -710,6 +710,12 @@ AGENTS.md section of `nix/hm/manure/context.md`, the skill
 where the composition has that option, which `nix/hm/pi.nix` declares). Other tunables mirror the
 §3.1 closed set — nothing outside it without amendment.
 
+**Storage:** `storage` defaults to `postgresql`. For `clickhouse`, `mongodb` or `memory`, supply a server JSON
+with that choice and its [storage section](backend/README.md#storage-selection). The NixOS and Home Manager
+modules still generate PostgreSQL configurations; use an operator-supplied JSON to run a different adapter.
+Always use a fresh, disposable payload root for memory. For a durable store, back up its metadata and the payload
+root together; changing the setting does not move data.
+
 **Asset layout (release-critical):** UI sources live at `manure/web/{dashboard,unlock}/`
 and the viewer at `manure/web/viewer/`; the package copies them into
 `share/manure/web/{dashboard,unlock,viewer}` and fails the build if `dashboard` or
