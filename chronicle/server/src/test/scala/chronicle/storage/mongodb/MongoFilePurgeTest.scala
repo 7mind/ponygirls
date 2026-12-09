@@ -106,19 +106,23 @@ final class MongoFilePurgeTest extends munit.FunSuite {
     nothing(fixture)
   }}
 
-  test("one byte cap holds for a whole unit of the purge's maintenance: raw strides, staged bytes, pieces, heads and revision rows together") { MongoFixture { fixture =>
-    val capped = ContentLimits.production.copy(pieceBytes = 1024, foldBytes = 2048, rawBytes = 1024, unitBytes = 200000L)
+  private final case class Held(documents: Int, bytes: Long, revisions: Int, strides: Int, staged: Int) {
+    def -(after: Held): Held = Held(documents - after.documents, bytes - after.bytes, revisions - after.revisions, strides - after.strides, staged - after.staged)
+  }
+  /** What each unit of the purge's maintenance removed of a source with raw strides, staged bytes, pieces, a head and a
+    * revision row, the bytes counted as the clean-up counts them, at their largest. */
+  private def removedBy(fixture: MongoFixture, capped: ContentLimits, text: Int): Vector[Held] = {
     val small = Limits.production.copy(content = capped)
-    var weights = Vector.empty[(Long, Long)]
-    def weight: (Long, Long) = {
+    def weight: Held = {
       def rows(collection: Collection): Vector[org.bson.BsonDocument] = fixture.db.rows(collection.name).toVector
-      def each(collection: Collection, size: Long): (Long, Long) = (rows(collection).size.toLong, rows(collection).size * size)
+      def each(collection: Collection, size: Long): (Int, Long) = (rows(collection).size, rows(collection).size * size)
       val parts = Vector(each(RawStrides.collection, capped.strideDocument), each(UploadRows.bytes.collection, capped.strideDocument),
         each(Pieces.collection, math.max(capped.pieceDocument, UploadCommit.RestPieceDocument)), each(Revisions.collection, ponygirls.mongodb.MongoStore.DocumentBytes),
         each(UploadRows.parts, UploadRows.NameBytes), each(UploadRows.messageIds, UploadRows.NameBytes))
       val heads = rows(Heads.collection).map(head => Stored(Heads.collection.name, head).long(Heads.Bytes))
-      (parts.map(_._1).sum + heads.size, parts.map(_._2).sum + heads.sum)
+      Held(parts.map(_._1).sum + heads.size, parts.map(_._2).sum + heads.sum, rows(Revisions.collection).size, rows(RawStrides.collection).size, rows(UploadRows.bytes.collection).size)
     }
+    var weights = Vector.empty[Held]
     val seam = new UnitSeam {
       def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = work
       def part(part: StagedPart): Unit = ()
@@ -127,7 +131,7 @@ final class MongoFilePurgeTest extends munit.FunSuite {
     val storage = started(fixture, seam, small)
     val uploads = storage.uploads(config, UploadPolicy.production)
     val identity = source()
-    val big = header(1) ++ pi("m1", "s", "user", "q" * (5 * 1024), 1)
+    val big = header(1) ++ pi("m1", "s", "user", "q" * text, 1)
     val created = uploads.open("a", declaration(identity, 0, big, None)).uploadId
     send(uploads, "a", created, part(0, big))
     val receipt = uploads.commit("a", created)
@@ -136,12 +140,29 @@ final class MongoFilePurgeTest extends munit.FunSuite {
     send(uploads, "a", open, part(0, more))
     assert(storage.mutations.mutate("a")(_.purge(receipt.sessionId)))
     val start = weight
-    assert(start._2 > 6L * capped.strideDocument, s"raw and staging together exceed a unit's cap several times: $start")
+    assert(start.bytes > 6L * capped.strideDocument, s"raw and staging together exceed a unit's cap several times: $start")
     storage.maintenance.deletePurged.unsafeRunSync()
     nothing(fixture)
-    val sizes = (start +: weights).zip(weights).map((before, after) => (before._1 - after._1, before._2 - after._2)).filter(_._1 > 0)
-    assert(sizes.size > 5 && sizes.forall((documents, bytes) => bytes <= capped.unitBytes || documents == 1),
-      s"no unit of the purge removes more than the unit's bytes (documents, bytes counted at their largest): $sizes")
+    (start +: weights).zip(weights).map((before, after) => before - after).filter(_.documents > 0)
+  }
+
+  test("no unit of the purge's maintenance removes more than the unit's bytes: pieces fill units exactly, raw strides and staged bytes share one") { MongoFixture { fixture =>
+    val largest = math.max(ContentLimits.production.copy(pieceBytes = 1024, foldBytes = 2048).pieceDocument, UploadCommit.RestPieceDocument)
+    val cap = 128L * largest
+    assertEquals(cap, ponygirls.mongodb.MongoStore.DocumentBytes.toLong, "a whole multiple of the largest counted piece, which holds a revision row exactly")
+    val capped = ContentLimits.production.copy(pieceBytes = 1024, foldBytes = 2048, rawBytes = 1024, unitBytes = cap)
+    val units = removedBy(fixture, capped, 2 * 128 * 1024)
+    assert(units.forall(_.bytes <= cap), s"no unit removes more than the unit's bytes (documents, bytes counted at their largest, revision rows): $units")
+    assert(units.count(_.bytes == cap) >= 2, s"a batch of the largest pieces fills a unit exactly: $units")
+    assert(units.exists(unit => unit.strides > 0 && unit.staged > 0), s"raw strides and staged bytes in one unit: $units")
+  }}
+
+  test("a row whose counted size alone exceeds the cap is deleted alone, as its unit's only deletion, and no other unit exceeds the cap") { MongoFixture { fixture =>
+    val capped = ContentLimits.production.copy(pieceBytes = 1024, foldBytes = 2048, rawBytes = 1024, unitBytes = 200000L)
+    val units = removedBy(fixture, capped, 5 * 1024)
+    val over = units.filter(_.bytes > capped.unitBytes)
+    assertEquals(over, Vector(Held(1, ponygirls.mongodb.MongoStore.DocumentBytes.toLong, 1, 0, 0)), s"the revision row alone, whose counted size is a document's 16 MiB: $units")
+    assert(units.size > 5, s"the rest took several units: $units")
   }}
 
   test("the lookup of an attempt that is not cleaned examines no more of the index than one entry, however long the cleaned history of the key is") { MongoFixture { fixture =>
@@ -195,5 +216,79 @@ final class MongoFilePurgeTest extends munit.FunSuite {
     nothing(fixture)
     val removed = (start +: held).zip(held).map((before, after) => (before._1 - after._1, before._2 - after._2))
     assert(removed.size > 1 && removed.forall((documents, entries) => documents <= bounds.documents && entries <= bounds.indexEntries), s"documents and index entries removed by each unit: $removed")
+  }}
+
+  private def marked(fixture: MongoFixture): Int = fixture.db.rows(PurgedSources.queue.name).size
+
+  private def purgedAlone(fixture: MongoFixture): Unit = {
+    val setup = started(fixture, UnitSeam.none, limits)
+    val receipt = setup.ingest("a", UploadFixtures.request(source(), 0, first))
+    assert(setup.mutations.mutate("a")(_.purge(receipt.sessionId)))
+    assert(Vector(Heads.collection, Pieces.collection, Revisions.collection, RawStrides.collection).map(_.name).forall(left(fixture)(_) > 0), s"heads, strides, pieces and the revision are there: ${left(fixture)}")
+  }
+
+  test("under bounds that take a head and a stride (and no attempt's mark is held back for an attempt that is not there) the purge removes every row of the source and then its marker") { MongoFixture { fixture =>
+    purgedAlone(fixture)
+    val scaled = fixture.storage(fixture.store(), config, limits.copy(unit = UnitBounds(documents = 16, indexEntries = 7)), UnitSeam.none)
+    scaled.maintenance.deletePurged.unsafeRunSync()
+    nothing(fixture)
+    assertEquals(marked(fixture), 0)
+  }}
+
+  test("under bounds that take no row of what is left the pass fails as a fault of the configuration and the marker stays with the rows") { MongoFixture { fixture =>
+    purgedAlone(fixture)
+    val refused = fixture.storage(fixture.store(), config, limits.copy(unit = UnitBounds(documents = 16, indexEntries = 2)), UnitSeam.none)
+    val failure = intercept[StorageFailure](refused.maintenance.deletePurged.unsafeRunSync())
+    assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some(UnitBounds.State)))
+    assertEquals(marked(fixture), 1, "the purge is not done: its marker stays")
+    assert(left(fixture).values.sum > 0)
+  }}
+
+  /** The index entries of what the purge of a source with an upload begun removes of its files and staging. */
+  private def entriesLeft(fixture: MongoFixture): Long =
+    (owned.filterNot(_ == Ingests.collection)).map(collection => fixture.db.rows(collection.name).size.toLong * collection.entries).sum
+
+  /** The purge's maintenance of a source with an upload begun, under a bound of `entriesLeft + over` index entries a unit,
+    * and what each unit wrote counted as the storage counts a write: the entries of the rows it deleted, and the entries
+    * of the attempt's mark `cleaned` where the unit made it. */
+  private def tightly(fixture: MongoFixture, over: Long): (Long, Vector[Long]) = {
+    val setup = started(fixture, UnitSeam.none, Limits.production)
+    val uploads = setup.uploads(config, UploadPolicy.production)
+    val identity = source()
+    val created = uploads.open("a", declaration(identity, 0, first, None)).uploadId
+    send(uploads, "a", created, part(0, first))
+    val receipt = uploads.commit("a", created)
+    val open = uploads.open("a", declaration(identity, 1, first ++ delta, Some(first))).uploadId
+    send(uploads, "a", open, part(0, delta))
+    assert(setup.mutations.mutate("a")(_.purge(receipt.sessionId)))
+    val bound = entriesLeft(fixture) + over
+    var held = entriesLeft(fixture)
+    var cleaned = false
+    var written = Vector.empty[Long]
+    val seam = new UnitSeam {
+      def unit[A](name: String, work: WriteUnit => A): WriteUnit => A = work
+      def part(part: StagedPart): Unit = ()
+      def left(name: String): Unit = if (name == "deletePurged") {
+        val now = entriesLeft(fixture)
+        val marked = !cleaned && setup.reading(unit => UploadRows.get(unit, open).exists(_.cleaned))
+        cleaned ||= marked
+        written :+= held - now + (if (marked) UploadRows.CleanedWrite else 0L)
+        held = now
+      }
+    }
+    val storage = fixture.storage(fixture.store(), config, Limits.production.copy(unit = UnitBounds(documents = 64, indexEntries = Math.toIntExact(bound))), seam)
+    storage.maintenance.deletePurged.unsafeRunSync()
+    nothing(fixture)
+    (bound, written.filter(_ > 0))
+  }
+
+  test("a unit filled exactly to the index-entry bound, with the update of the attempt's mark counted as both values of its changed key, is not over it") { MongoFixture { fixture =>
+    val (bound, written) = tightly(fixture, UploadRows.CleanedWrite)
+    assertEquals(written.head, bound, s"one unit took every row and made the mark: $written")
+  }}
+
+  test("a unit whose bound is one entry short of the rows and the attempt's mark takes one row less, and no unit writes more index entries than its bound") { MongoFixture { fixture =>
+    val (bound, written) = tightly(fixture, UploadRows.CleanedWrite - 1)
+    assert(written.size > 1 && written.forall(_ <= bound), s"entries written by each unit under a bound of $bound: $written")
   }}
 }

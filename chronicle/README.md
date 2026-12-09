@@ -1556,7 +1556,7 @@ has a part of its own below):
 | Shared start installation | (c) `LifecyclePorts.install` and shared `Accounts.install`: see cost below. | E.g. 8,331 newly declared users on an empty store; 25,000 configured token row changes alone; 12,500 swept sessions alone (documents first). | `stage=migrate code=unit-too-large` (no account data); startup ends. |
 | Queue repair at start | (b) `QueueStart.repair`: up to 500 job keys and 4,096 deleted window/chunk rows plus a cleanup list per unit, smaller under scaled bounds. Restarts traverse again, skipping already repaired jobs. | No archive-wide size ceiling. | A later start can resume after interruption. |
 | Sweep expired enrollments | (c) Shared `ImperativeRows.deleteExpiredEnrollments`: one document/four entries per expired row, in the same unit as every request that runs the sweep: a valid signup, enrollment inspect and redeem, and the directory-scoped administration (the lists of users and of enrollments, approve, reject, enable or disable, reset, invite, revoke an enrollment). | 25,000 expired rows when sweeping alone (both limits); less when the request also writes. The store holds at most one enrollment a username, only an administrator creates one, and each of these requests sweeps what has expired, so the limit is met only when more than that many invitations expire between two of them. | Account REST 413 `too-large`; no sweep prefix commits, so repeating the request does not clear the backlog: that needs an authorized offline clean-up of the expired rows. The seven boundary cases do not cover this sweep at scaled limits. |
-| Purge one session | (b) `PurgedSources.mark`: tombstone, optional scope and ingest exclusion, cleanup marker, epoch and receipt, at most six documents; `PurgedSources.step` removes dependent rows with the cursor retained until they are gone. | No archive-wide size ceiling. | Logical purge takes effect first; maintenance resumes erasure. |
+| Purge one session | (b) `PurgedSources.mark`: the source's tombstone, the cleanup marker and the security epoch (three documents), and, where there are such, the published scope, the ingest's ownership document and the open upload attempt ended `Aborted` (one each, three more), so at most six documents, and the receipt of the owner's request is the seventh; the unit's admission counts those six; `PurgedSources.step` removes dependent rows with the cursor retained until they are gone. | No archive-wide size ceiling. | Logical purge takes effect first; maintenance resumes erasure. |
 
 These are size budgets, not timing guarantees. MongoDB's unit budget is 25,000 documents and 100,000 index entries;
 32 MiB is the ingest adapter's batching budget, not an aggregate runtime limit. Individual documents and concerns
@@ -1714,9 +1714,17 @@ its revision (`Content.claimed`).
   that attempt cleaned (one document more) when its staging is gone. A unit that wrote something ends there, the batch
   that took the last of the files included, so no unit removes more than `unitBytes` of files and content together,
   nor more documents and index entries than a unit may write (`UnitBounds`), and a stopped pass is resumed by the next
-  with nothing repeated. The attempt is found by the index `uncleaned` (owner, source key, cleaned), which examines
+  with nothing repeated. Nothing is held back for an attempt that is not there; where there is one, the mark costs
+  `UploadRows.CleanedWrite` index entries (the document's, and one more for the changed key of `uncleaned`: both its
+  old and its new value, as the storage counts a changed key), and ending it in the purge's unit `UploadRows.EndedWrite`
+  (`source_phase` and `owner_lease` change). A unit that wrote nothing and still finds a row of the files left, because its
+  bounds take none, fails as a fault of the configuration (`unit-bounds`), and the marker stays: it is removed only when
+  no row of the source is left. One row cannot be split, so a row whose counted size alone exceeds the cap is deleted
+  alone, as its unit's only deletion; at production's limits it cannot occur: the cap is 32 MiB (33 554 432 bytes) and
+  the largest counted size is 16 MiB (16 777 216: a revision row or a head, one document), against 320 KiB for a piece
+  (`2 * 65 536 + 131 072 + 65 536`), 1 088 KiB for a stride and 4 096 for a name. The attempt is found by the index `uncleaned` (owner, source key, cleaned), which examines
   one entry whatever the cleaned history of the key holds. What stays is the attempt's document, its receipt and
-  digests (see above). `MongoFilePurgeTest` (5 cases) holds each sentence.
+  digests (see above). `MongoFilePurgeTest` (10 cases) holds each sentence.
 - **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
   of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
@@ -2503,7 +2511,7 @@ is several cases.
 | `MongoContentRowsTest` | 10 |
 | `MongoDecisionsTest` | 8 |
 | `MongoFileCommitTest` | 13 |
-| `MongoFilePurgeTest` | 5 |
+| `MongoFilePurgeTest` | 10 |
 | `MongoFindTest` | 9 |
 | `MongoIngestTest` | 19 |
 | `MongoJobCostsTest` | 4 |
@@ -2528,8 +2536,8 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 76 suites and 876 cases with the parts Accounts, Uploads and Raw on: 38 suites that are
-legs of contracts with 548 cases, and 38 suites of the storage with 328 (five of these, `MongoIndexingReadPolicyTest`,
+The MongoDB lane registers 76 suites and 881 cases with the parts Accounts, Uploads and Raw on: 38 suites that are
+legs of contracts with 548 cases, and 38 suites of the storage with 333 (five of these, `MongoIndexingReadPolicyTest`,
 `MongoOwnerOperationBoundTest`, `MongoOwnerProfilesTest`, `MongoRebuildRetirementTest` and `MongoRunAuthorizationTest`,
 are counted with their contracts above). Counted from the JUnit XML of a
 run that the gate passed. The cases that still wait depend on parts this store lacks:

@@ -20,7 +20,7 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
         val scope = Published.get(view, id)
         val upload = UploadRows.open(view, owner, source.key).size
         changes.admit(3L + ingest.size + scope.size + upload, Sources.collection.entries + Epochs.collection.entries + queue.entries +
-          ingest.size * Ingests.collection.entries + scope.size * Published.collection.entries + upload * UploadRows.attempts.entries)
+          ingest.size * Ingests.collection.entries + scope.size * Published.collection.entries + upload * UploadRows.EndedWrite)
         MongoFilePurge.abortUploads(view, source, storage.limits.unit)
         Sources.collection.in(view).put(Sources.document(source.copy(tombstone = true, published = None, producer = "", subagent = None)))
         if (scope.nonEmpty) Published.collection.in(view).delete(id.toString)

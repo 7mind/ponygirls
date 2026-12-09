@@ -1,10 +1,10 @@
 package chronicle.storage.mongodb
 
-import chronicle.{Check, Uploads}
+import chronicle.{Check, StorageFailure, StorageFailureClass, Uploads}
 import chronicle.api.UploadPhase
 import java.util.UUID
 import org.bson.conversions.Bson
-import ponygirls.mongodb.WriteUnit
+import ponygirls.mongodb.{Query, WriteUnit}
 
 /** Purge joins the owner's transaction, then its bounded physical deletion. Receipts and ended attempt states stay.
   *
@@ -20,28 +20,35 @@ private[mongodb] object MongoFilePurge {
   def abortUploads(unit: WriteUnit, source: StoredSource, bounds: UnitBounds): Unit =
     UploadRows.open(unit, source.owner, source.key).foreach { a =>
       Check(a.source == source.id, "internal", "upload source identity does not match the source being purged")
-      bounds.admit(1, UploadRows.attempts.entries)
+      bounds.admit(1, UploadRows.EndedWrite)
       UploadRows.put(unit, a.end(unit.now, UploadPhase.Aborted, Some(Uploads.purged)))
     }
 
   /** A step of the purge's maintenance after the tombstone, which removes the source's revision rows, message pieces,
     * heads and raw strides, and the staged parts, bytes and names of the first attempt of its key that is not cleaned,
     * all by one call of the clean-up of uploads ([[Ingest.clear]]): so one budget of documents, index entries and bytes
-    * (`limits.unitBytes`) holds for the whole unit, whatever it takes from which collection. The unit writes one more
-    * document, the attempt's mark `cleaned`, once its staging is gone, and the deletions leave room for it. Answers
-    * whether the unit wrote anything: a step that did ends there, the batch that took the last of the files included,
-    * and the steps that follow do the rest; one that wrote nothing found nothing of the files, and each step that
-    * wrote removed a document or marked an attempt, so the steps end. */
+    * (`limits.unitBytes`) holds for the whole unit, whatever it takes from which collection. Where there is such an
+    * attempt, the unit writes one more document, its mark `cleaned` ([[UploadRows.CleanedWrite]] index entries), once its
+    * staging is gone, and the deletions leave room for it; where there is none, nothing is held back. Answers whether the
+    * unit wrote anything: a step that did ends there, the batch that took the last of the files included, and the steps
+    * that follow do the rest. One that wrote nothing found nothing of the files: `false` means that no row of the
+    * source's files is left, and the caller may go on, and only that. A unit whose bounds take nothing of what is left
+    * fails, a fault of the configuration, and the purge stays queued. Each step that wrote removed a document or marked
+    * an attempt, so the steps end. */
   def deleteContent(unit: WriteUnit, source: UUID, known: Option[StoredSource], bounds: UnitBounds, limits: ContentLimits): Boolean = {
     Check(known.forall(_.tombstone), "internal", "content purge requires a tombstoned source")
     Check(!unit.wrote, "internal", "the removal of a purged source's files is the first work of its unit")
     val staged = known.flatMap(found => UploadRows.uncleaned(unit, found.owner, found.key))
     val ranges = Vector(Revisions.collection, Pieces.collection, Heads.collection, RawStrides.collection).map(_ -> MongoFileBytes.source(source)) ++
       staged.fold(Vector.empty[(Collection, Bson)])(a => UploadRows.staged(a.id))
-    val left = Ingest.clear(unit, ranges, bounds.documents.toLong - 1, bounds.indexEntries.toLong - UploadRows.attempts.entries, limits)
+    val (heldDocuments, heldEntries) = staged.fold((0L, 0L))(_ => (1L, UploadRows.CleanedWrite))
+    val left = Ingest.clear(unit, ranges, bounds.documents.toLong - heldDocuments, bounds.indexEntries.toLong - heldEntries, limits)
     if (left.isEmpty) staged.foreach { a =>
-      bounds.admit(1, UploadRows.attempts.entries)
+      bounds.admit(heldDocuments, heldEntries)
       UploadRows.put(unit, a.copy(cleaned = true, writer = None))
+    } else if (!unit.wrote && left.exists((collection, range) => collection.in(unit).first(Query(range).projected(ContentRows.keyAlone)).nonEmpty)) {
+      throw StorageFailure(StorageFailureClass.Fault, Some(UnitBounds.State), new IllegalStateException(
+        s"a unit of this store may write ${bounds.documents} documents and ${bounds.indexEntries} index entries, and cannot take one row of the files of a purged source"))
     }
     unit.wrote
   }

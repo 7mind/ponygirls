@@ -31,6 +31,12 @@ private[mongodb] object UploadRows {
     * history of the key holds. */
   private val ByCleaned = Index("uncleaned", Doc("owner" -> Doc.int(1), "key" -> Doc.int(1), "cleaned" -> Doc.int(1)), unique = false)
   val attempts = Collection("ch_uploads", Vector(ByIntent, ByOwner, BySource, ByCleaned))
+  /** What a write of an attempt costs in index entries where it changes the key of some of its indexes: the entries of a
+    * document, and one more for each such index, as the storage counts a changed key (`JobDocs.changeEntries`: the old
+    * and the new value). Marking an attempt cleaned changes the key of `uncleaned`; ending it changes that of `source_phase`
+    * and of `owner_lease`, which both hold its phase. */
+  val CleanedWrite: Long = attempts.entries + 1L
+  val EndedWrite: Long = attempts.entries + 2L
   val parts = Collection("ch_upload_parts", Vector.empty)
   val bytes = new MongoFileBytes(Collection("ch_upload_bytes", Vector.empty))
   private val NamedMessage = Index("message", Doc("upload" -> Doc.int(1), "message" -> Doc.int(1), "ordinal" -> Doc.int(1)), unique = false)
