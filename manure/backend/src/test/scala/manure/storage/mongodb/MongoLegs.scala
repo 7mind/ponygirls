@@ -7,7 +7,7 @@ import java.nio.file.{Files,Path}
 import java.time.{Clock,Instant}
 import manure.*
 import manure.storage.*
-import ponygirls.mongodb.{Doc,MongoStore,OwnedMongo,ServerSuite,Stored,TestDatabase,WriteUnit}
+import ponygirls.mongodb.{Doc,MongoLimits,MongoStore,OwnedMongo,ServerSuite,Stored,TestDatabase,WriteUnit}
 import ponygirls.retrieval.{AdoptedManifest,Adoption,EmbeddingManifest,EmbeddingService,ManifestLedger,ManifestSource}
 import ponygirls.retrieval.mongodb.{MongoManifestLedger,MongoRetrieval}
 import ponygirls.runtime.StartFailure.staged
@@ -57,9 +57,11 @@ object MongoLeg extends StoreLeg:
   yield BackendFixture(config,config.dataDir,root,lease,auth,auth.authenticate(token).get,auth.authenticate(other).get,now,faults,
     stores.metadata,artifacts,payloads,token,None,None,stores.search,backend)
 
-  def deployment: Resource[IO,Deployment] = for
+  def deployment: Resource[IO,Deployment] = deployment(ServerSuite.Limits)
+
+  private[mongodb] def deployment(limits: MongoLimits): Resource[IO,Deployment] = for
     (config,token,other,db) <- base
-    own <- open(db)
+    own <- MongoStore.resource(db.endpoint,limits,"manure-test")
   yield Deployment(config,token,other,new MongoDeployment(db,own))
 
   private final class MongoBackend(store: MongoStore,lease: RootLease) extends StoreBackend:
@@ -81,6 +83,7 @@ object MongoLeg extends StoreLeg:
 
   private[mongodb] final class MongoDeployment(db: TestDatabase,own: MongoStore) extends DeploymentStore:
     private val ledger = new MongoManifestLedger(MongoStorage.Namespace)
+    private def open(db: TestDatabase): Resource[IO,MongoStore] = MongoStore.resource(db.endpoint,own.limits,"manure-test")
     private def service(config: Config,recover: Boolean,authority: Option[RootAuthorityProvider],around: StartStores => StartStores,
         lines: String => IO[Unit],watch: SearchEmbedding.Watch): Resource[IO,Started] = for
       files <- RootDirectories.resource(config,recover,process.lease)
@@ -170,3 +173,6 @@ final class RuntimeMongoSuite extends RuntimeContract(MongoLeg)
 final class RootBindingMongoSuite extends RootBindingContract(MongoLeg)
 final class RootBindingPolicyMongoSuite extends RootBindingPolicyContract(MongoLeg)
 final class RootMigrationMongoSuite extends RootMigrationContract(MongoLeg)
+
+final class UploadRestartMongoSuite extends UploadRestartContract(MongoLeg):
+  override protected def deployment: Resource[IO,Deployment] = MongoLeg.deployment(ServerSuite.Limits.copy(unitDocuments=16))
