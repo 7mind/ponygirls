@@ -6,7 +6,7 @@ final class StoreAxisSuite extends munit.FunSuite {
   test("every choice has one configuration word and the word selects that choice") {
     assertEquals(choices.map(Store.word), Vector("memory", "postgresql", "mongodb", "clickhouse"))
     assertEquals(choices.map(choice => Store.choice(Store.word(choice))), choices.map(Some(_)))
-    assertEquals(Store.Words.size, choices.size)
+    assertEquals(Store.words.size, choices.size)
   }
 
   test("a word that names no store selects no choice") {
