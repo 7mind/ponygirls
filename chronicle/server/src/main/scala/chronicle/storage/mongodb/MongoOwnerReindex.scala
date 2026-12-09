@@ -52,7 +52,8 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
     sources.foreach { source =>
       val head = Revisions.collection.in(view).first(Query.id(Revisions.key(source.id, source.head)).projected(ContentRows.only("binding")))
         .getOrElse(throw DomainError("internal", "head revision of a live source is missing"))
-      val published = source.published.flatMap(p => GenerationDocs.get(view, p.generation, None))
+      val published = source.published.map(p => GenerationDocs.get(view, p.generation, None)
+        .getOrElse(throw DomainError("internal", "a published source has no generation")))
       add(Json.arr(Json.fromString(source.id.toString), Json.fromInt(source.head), Json.fromString(Stored(Revisions.collection.name, head).text("binding")),
         published.fold(Json.Null)(p => Json.arr(Json.fromString(p.id.toString), Json.fromString(p.profile), Json.fromInt(p.revision), Json.fromBoolean(p.retired), Json.fromString(p.run.toString)))).noSpaces)
     }
@@ -107,13 +108,13 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
       removal.write(view)
       jobs.foreach { job =>
         JobDocs.put(view, job)
-        members.in(view).insert(Doc("_id" -> Doc.text(memberKey(key, job.source)), "source" -> Doc.text(job.source.toString), "job" -> Doc.text(job.id.toString),
+        members.in(view).insert(Doc("_id" -> Doc.text(memberKey(key, job.source)), "source" -> Doc.text(job.source.toString), "requestKey" -> Doc.text(key), "job" -> Doc.text(job.id.toString),
           "revision" -> Doc.int(job.revision), "run" -> Doc.text(job.run.toString), "epoch" -> Doc.long(epoch), "profile" -> Doc.text(profile),
           "completed" -> Doc.flag(false), "retired" -> Doc.flag(false)))
       }
       val invalidated = unfinished.count(_.state == JobState.Running).toLong
       requests.in(view).insert(Doc("_id" -> Doc.text(key), "owner" -> Doc.text(owner), "request" -> Doc.text(request.toString), "profile" -> Doc.text(profile),
-        "hash" -> Doc.text(hash), "created" -> Doc.instant(view.now), "heads" -> Doc.long(plan.heads), "invalidated" -> Doc.long(invalidated)))
+        "hash" -> Doc.text(hash), "created" -> Doc.instant(view.now), "heads" -> Doc.long(plan.heads), "invalidated" -> Doc.long(invalidated), "purgedComplete" -> Doc.long(0L), "purgedSuperseded" -> Doc.long(0L)))
       OwnerReindexOutcome(request, profile, plan.heads, plan.heads, 0L, invalidated)
     }
   }
@@ -138,8 +139,8 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
         else "pending"
       }
     }
-    ReindexStatusResult(request, profile, outcomes.size.toLong, outcomes.count(_ == "complete").toLong, outcomes.count(_ == "superseded").toLong,
-      outcomes.count(_ == "failed").toLong, outcomes.count(_ == "pending").toLong)
+    ReindexStatusResult(request, profile, row.long("heads"), row.long("purgedComplete") + outcomes.count(_ == "complete"),
+      row.long("purgedSuperseded") + outcomes.count(_ == "superseded"), outcomes.count(_ == "failed").toLong, outcomes.count(_ == "pending").toLong)
   }
 
   def switchPlan(view: ReadUnit, owner: String): OwnerProfileSwitch.Preview = {
@@ -176,12 +177,28 @@ private[mongodb] object Rebuilds {
   def requestKey(owner: String, request: UUID): String = Keys.of(Keys.text(owner), Keys.id(request))
   def memberKey(request: String, source: UUID): String = Keys.of(Keys.text(request), Keys.id(source))
   def uuid(collection: Collection, row: Stored, field: String): UUID = ContentRows.uuid(collection, field, row.text(field))
-  private def member(view: ReadUnit, claim: Claim): Option[Stored] = members.in(view).first(Query(Filters.and(Filters.eq("source", claim.sessionId.toString),
-    Filters.eq("epoch", Doc.long(claim.targetEpoch))))).map(Stored(members.name, _)).filter(_.text("profile") == claim.profile)
+  private def member(view: ReadUnit, source: UUID, target: OwnerTarget): Option[Stored] = if (target.epoch == 0L) None
+    else members.in(view).first(Query(Filters.and(Filters.eq("source", source.toString), Filters.eq("epoch", Doc.long(target.epoch)))))
+      .map(Stored(members.name, _)).filter(_.text("profile") == target.profile)
+  private def member(view: ReadUnit, claim: Claim): Option[Stored] = member(view, claim.sessionId, OwnerTarget(claim.profile, claim.targetEpoch))
+  def currentMember(view: ReadUnit, target: OwnerTarget, job: StoredJob): Boolean = target.profile == job.profile &&
+    member(view, job.source, target).exists(row => row.text("job") == job.id.toString && row.text("run") == job.run.toString)
   private def exact(row: Stored, claim: Claim): Boolean = row.text("job") == claim.jobId.toString && row.text("run") == claim.runId.toString
   private def retiring(row: Stored, claim: Claim): Boolean = !row.flag("retired") && row.int("revision") <= claim.revision
   def exact(view: ReadUnit, claim: Claim): Boolean = member(view, claim).exists(exact(_, claim))
   def requiresRoot(view: ReadUnit, claim: Claim): Boolean = member(view, claim).exists(row => exact(row, claim) || retiring(row, claim))
+
+  /** Keep aggregate rebuild history without retaining a purged source's cohort link. */
+  def eraseSource(view: WriteUnit, source: UUID, bounds: UnitBounds): Boolean = members.in(view)
+    .first(Query(Filters.eq("source", source.toString))).exists { doc =>
+      val member = Stored(members.name, doc)
+      val bucket = if (member.flag("completed")) "purgedComplete" else "purgedSuperseded"
+      bounds.admit(2, requests.entries + members.entries)
+      Check(requests.in(view).update(Filters.eq("_id", member.text("requestKey")), Doc("$inc" -> Doc(bucket -> Doc.long(1L)))),
+        "internal", "a cohort member has no rebuild request")
+      members.in(view).delete(member.id)
+      true
+    }
 
   def published(view: ReadUnit, claim: Claim, generation: UUID, root: Boolean): JobWrites = member(view, claim).fold(JobWrites.none) { row =>
     val complete = exact(row, claim) && !row.flag("completed")

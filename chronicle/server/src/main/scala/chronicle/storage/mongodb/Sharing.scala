@@ -46,8 +46,8 @@ private[mongodb] object Sharing {
   def memberCount(unit: ReadUnit, group: UUID): Int = Math.toIntExact(members.in(unit).count(ofGroup(group), None))
   def invitationCount(unit: ReadUnit, group: UUID): Int = Math.toIntExact(invites.in(unit).count(Filters.and(ofGroup(group), open(unit)), None))
   def isMember(unit: ReadUnit, group: UUID, user: String): Boolean = members.in(unit).get(memberKey(group, user)).nonEmpty
-  def memberIds(unit: ReadUnit, group: UUID): Vector[String] = members.in(unit).all(Query(ofGroup(group))).map(Stored(members.name, _).id)
-  def inviteIds(unit: ReadUnit, group: UUID): Vector[String] = invites.in(unit).all(Query(ofGroup(group))).map(Stored(invites.name, _).id)
+  def memberIds(unit: ReadUnit, group: UUID, limit: Int): Vector[String] = members.in(unit).all(Query(ofGroup(group)).projected(ContentRows.only("_id")).limited(limit)).map(Stored(members.name, _).id)
+  def inviteIds(unit: ReadUnit, group: UUID, limit: Int): Vector[String] = invites.in(unit).all(Query(ofGroup(group)).projected(ContentRows.only("_id")).limited(limit)).map(Stored(invites.name, _).id)
 
   def create(unit: WriteUnit, group: UUID, owner: String, name: String): Unit =
     groups.in(unit).insert(Doc("_id" -> Doc.text(group.toString), "owner" -> Doc.text(owner), "name" -> Doc.text(name)))

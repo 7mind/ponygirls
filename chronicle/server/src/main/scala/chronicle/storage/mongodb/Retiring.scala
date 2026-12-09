@@ -126,7 +126,7 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
 
   /** One unit of the entry that `named` names, as the unit's state holds it: whether another is to follow. An entry
     * that is gone has no work. */
-  def step(unit: WriteUnit, named: Leftover): Boolean = Leftovers.get(unit, named.key).filterNot(entry => Sources.get(unit, entry.source).exists(_.tombstone)).exists { entry =>
+  def step(unit: WriteUnit, named: Leftover): Boolean = Leftovers.get(unit, named.key).exists { entry =>
     val rows = storage.limits.publications.maintenanceRows
     val removal = new Removal(unit, rows, storage.limits.unit, 1L, Leftovers.collection.entries.toLong)
     val more = entry match {

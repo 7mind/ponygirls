@@ -81,7 +81,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       assertEquals(superseding.map(_.named).toList, judging ++ judging ++ written ++ List(revisions) ++ oneOwner ++ poll ++ List(sources) ++ written)
       assertEquals((claim.jobId, jobOf(storage, queued.job).error), (next.job, Some(Jobs.supersededRevision)))
       // The layout, the count that is admitted, the jobs read whole, the two updates.
-      cost("reseedClaimOrder", List("ch_layout query", "ch_jobs aggregate", jobs, "ch_jobs update", "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
+      cost("reseedClaimOrder", List("ch_layout query", "ch_jobs aggregate", jobs, targets, "ch_jobs update", "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
     } finally log.close()
   }}
 

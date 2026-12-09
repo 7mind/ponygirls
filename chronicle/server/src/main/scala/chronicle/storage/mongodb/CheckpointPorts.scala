@@ -213,13 +213,12 @@ private[mongodb] trait CheckpointPorts extends IndexCheckpoints with StorageUnit
     * messages), and not otherwise.
     *
     * It answers the same where a second embedding space of the claim's annotation identity is registered: the rule
-    * does not ask on which space the generation's profile is. No run of this storage is a confirmed owner rebuild's,
-    * so the port's None for such a run has nothing to read. */
+    * does not ask on which space the generation's profile is. A confirmed rebuild's own run sees no prior publication. */
   def publishedContent(claim: Claim): Option[PublishedContent] = reading { unit =>
     val claimed = standing(unit, claim)
     authorized(claimed, prefix = false)
     for {
-      published <- claimed.source.flatMap(_.published)
+      published <- claimed.source.flatMap(_.published) if !Rebuilds.exact(unit, claim)
       own <- Registry.get(unit, claim.profile)
       generation <- Generations.get(unit, published.generation)
       held <- if (generation.profile == claim.profile) Some(own) else Registry.get(unit, generation.profile)

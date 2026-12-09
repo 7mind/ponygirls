@@ -53,12 +53,12 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
   }
   private def write(storage: MongoStorage, generation: UUID, pieces: Seq[ProblemRows.Piece]): Unit = storage.writing(PieceWrite.insert(_, pieces.map(PieceWrite.of("a", session, generation, _))))
 
-  test("the catalogue holds the eleven collections of publications, each under its name and with its indexes: the generations by a lineage's versions, the passages by a passage's id, the words by an owner's words, the scope documents by their owner") {
+  test("the catalogue holds the eleven collections of publications, each under its name and with its indexes: the generations by a lineage's versions and by source, the passages by a passage's id, the words by an owner's words, the scope documents by their owner") {
     assertEquals(PublicationPorts.collections.map(_.name), Vector("ch_staged", "ch_generations", "ch_passages", "ch_spans", "ch_pieces", "ch_tag_deltas", "ch_tag_counts", "ch_leftovers", "ch_words",
       "ch_vectors", "ch_published"))
     assert(PublicationPorts.collections.forall(Catalogue.all.contains))
     assertEquals(PublicationPorts.collections.map(_.indexes.map(index => (index.name, index.keys.toBsonDocument, index.unique))), Vector(Vector.empty,
-      Vector(("lineage", Doc("lineage" -> Doc.int(1), "version" -> Doc.int(1)), false)), Vector(("byId", Doc("pid" -> Doc.int(1)), false)), Vector.empty, Vector.empty, Vector.empty, Vector.empty, Vector.empty,
+      Vector(("lineage", Doc("lineage" -> Doc.int(1), "version" -> Doc.int(1)), false), ("source", Doc("source" -> Doc.int(1), "_id" -> Doc.int(1)), false)), Vector(("byId", Doc("pid" -> Doc.int(1)), false)), Vector.empty, Vector.empty, Vector.empty, Vector.empty, Vector.empty,
       Vector(("owned", Doc("owner" -> Doc.int(1), "w" -> Doc.int(1)), false)), Vector.empty, Vector(("owner", Doc("owner" -> Doc.int(1)), false))))
     assertEquals(PublicationLimits.production, PublicationLimits(maintenanceRows = 500, runs = 16384, tags = 12000, tagBytes = 8388608L, cutBytes = 4194304L))
     intercept[IllegalArgumentException](PublicationLimits.production.copy(maintenanceRows = 0))

@@ -3,7 +3,8 @@ package chronicle.storage.mongodb
 import com.mongodb.client.model.Filters
 import java.util.UUID
 import org.bson.conversions.Bson
-import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored, WriteUnit}
+import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
+import scala.concurrent.duration.FiniteDuration
 
 /** A tombstone removes admission to the source in the receipt's unit. A separate durable queue keeps the source
   * discoverable to maintenance until all its dependent rows have gone. Maintenance retains each job, generation
@@ -22,7 +23,7 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
         Sources.collection.in(view).put(Sources.document(source.copy(tombstone = true, published = None, producer = "", subagent = None)))
         if (scope.nonEmpty) Published.collection.in(view).delete(id.toString)
         if (ingest.nonEmpty) Ingests.delete(view, owner, source.key)
-        queue.in(view).insert(Doc("_id" -> Doc.text(id.toString)))
+        queue.in(view).insert(Doc("_id" -> Doc.text(id.toString), "owner" -> Doc.text(owner)))
         Epochs.secure(view, 1)
       }
       true
@@ -34,7 +35,7 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
   private def step(view: WriteUnit): Boolean = first(view, queue, Query.all).exists { marker =>
     val source = ContentRows.uuid(queue, "_id", marker.id)
     val range = Keys.under(Keys.id(source))
-    val erased = sourceRows.exists(remove(view, _, range)) ||
+    val erased = sourceRows.exists(remove(view, _, range)) || Rebuilds.eraseSource(view, source, storage.limits.unit) ||
       first(view, GenerationDocs.collection, Query(Filters.eq("source", source.toString))).exists { generation =>
         val id = ContentRows.uuid(GenerationDocs.collection, "_id", generation.id)
         eraseGeneration(view, id) || remove(view, GenerationDocs.collection, Filters.eq("_id", generation.id))
@@ -89,7 +90,9 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
 }
 
 private[mongodb] object PurgedSources {
-  val queue = Collection("ch_purged_sources", Vector.empty)
+  val queue = Collection("ch_purged_sources", Vector(Index("owner", Doc("owner" -> Doc.int(1)), unique = false)))
+  def pending(view: ReadUnit, owners: Vector[String], within: Option[FiniteDuration]): Vector[String] = queue.in(view)
+    .all(ContentRows.bounded(Query(Filters.in("owner", owners*)).projected(ContentRows.only("_id")), within)).map(Stored(queue.name, _).id)
   private val Step = "deletePurged"
   val sourceRows = Vector(Receipts.collection, Revisions.collection, Heads.collection, Pieces.collection, RawStrides.collection)
   private val jobRows = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection)

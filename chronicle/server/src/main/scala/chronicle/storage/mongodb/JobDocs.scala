@@ -227,9 +227,13 @@ private[mongodb] object JobDocs {
     * updates, which change nothing else of a job; returns how many jobs were written and how many of them were
     * filed bulk. Its unit has counted the unfinished jobs, admitted them and read each ([[Unfinished]], [[count]],
     * [[QueueStart.reseed]]): the updates select by a job's fields, and would pass over a job without them. */
-  def reseed(unit: WriteUnit, at: Instant): (Long, Long) = {
+  def reseed(unit: WriteUnit, at: Instant, rebuilds: Vector[String]): (Long, Long) = {
+    val retried = Filters.gt(RetryEpoch, Doc.long(0L))
+    val fresh = Filters.lte(RetryEpoch, Doc.long(0L))
+    val bulkWork = if (rebuilds.isEmpty) retried else Filters.or(retried, Filters.in(Id, rebuilds*))
+    val freshWork = if (rebuilds.isEmpty) fresh else Filters.and(fresh, Filters.nin(Id, rebuilds*))
     def filed(bulk: Boolean): Long = collection.in(unit).updateAll(
-      Filters.and(Unfinished.filter, if (bulk) Filters.gt(RetryEpoch, Doc.long(0L)) else Filters.lte(RetryEpoch, Doc.long(0L))),
+      Filters.and(Unfinished.filter, if (bulk) bulkWork else freshWork),
       Doc("$set" -> Doc(WaitingSince -> Doc.instant(at), Since -> Doc.long(Doc.micros(at)), Bulk -> Doc.flag(bulk))))
     val bulk = filed(true)
     (bulk + filed(false), bulk)
@@ -258,6 +262,10 @@ private[mongodb] object JobDocs {
   val Unfinished: Query = Query(unfinishedStates).hinted(QueueToday.keys)
   /** The jobs of the sources of `owners`, of every state, in the order of their ids: through [[Owner]]. */
   def owned(owners: Seq[String]): Query = Query(Filters.in(Owned, owners*)).sorted(ascending(Id)).hinted(Owner.keys)
+  def readable(owners: Vector[String], purged: Vector[String]): Query = {
+    val query = owned(owners)
+    if (purged.isEmpty) query else query.copy(filter = Filters.and(query.filter, Filters.nin(Source, purged*)))
+  }
   /** The unfinished jobs of the source `source`, whose owner is `owner`, of every revision and profile: through
     * [[QueueToday]], the index that leads with a job's state, by the two unfinished states, the owner and the
     * source. So the read examines none of the source's finished jobs, however long the source's history is. A job

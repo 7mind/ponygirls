@@ -14,7 +14,7 @@ private[mongodb] object MutationReceipts {
   def count(view: ReadUnit, owner: String): Long = collection.in(view).count(Filters.eq("owner", owner), None)
   def get(view: ReadUnit, owner: String, request: UUID): Option[StoredMutationReceipt] = collection.in(view).get(key(owner, request)).map { doc =>
     val stored = Stored(collection.name, doc)
-    StoredMutationReceipt(stored.text("digest"), Wire.decode(Result.codecJson, Wire.parse(stored.text("result"))),
+    StoredMutationReceipt(stored.text("digest"), PublicationRows.value(collection, Result.codecJson, stored.text("result")),
       stored.textOption("token").map(StoredKeys.id(collection, "token", _)))
   }
   def insert(view: WriteUnit, owner: String, request: UUID, receipt: StoredMutationReceipt): Unit = collection.in(view).insert(Doc(

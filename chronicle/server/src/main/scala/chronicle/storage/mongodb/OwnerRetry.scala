@@ -73,7 +73,7 @@ private[mongodb] final class OwnerRetry(storage: StorageUnits, profiles: IndexPr
     values.foreach(Values.collection.in(view).delete)
   }
   private def ids(view: ReadUnit, collection: Collection, query: Query): Vector[String] =
-    collection.in(view).all(query.limited(storage.limits.unit.documents).projected(ContentRows.ascending)).map(Stored(collection.name, _).id)
+    collection.in(view).all(query.limited(storage.limits.unit.documents).projected(ContentRows.only("_id"))).map(Stored(collection.name, _).id)
 
   private def reset(view: ReadUnit, job: StoredJob, bulk: Boolean): StoredJob = {
     val complete = job.state == JobState.Complete

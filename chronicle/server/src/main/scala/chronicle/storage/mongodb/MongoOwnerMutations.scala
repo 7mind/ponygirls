@@ -64,8 +64,8 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
       secure(1)
     }
     def deleted(group: UUID): Unit = if (Sharing.group(view, group).nonEmpty) {
-      val members = Sharing.memberIds(view, group)
-      val invites = Sharing.inviteIds(view, group)
+      val members = Sharing.memberIds(view, group, storage.limits.unit.documents)
+      val invites = Sharing.inviteIds(view, group, storage.limits.unit.documents)
       changes.admit(1L + members.size + invites.size, Sharing.groups.entries + members.size.toLong * Sharing.members.entries + invites.size.toLong * Sharing.invites.entries)
       Sharing.delete(view, group, members, invites)
       secure(members.size)

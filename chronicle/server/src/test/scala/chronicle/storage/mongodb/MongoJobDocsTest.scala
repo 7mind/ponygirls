@@ -200,12 +200,12 @@ final class MongoJobDocsTest extends munit.FunSuite {
     put(storage, fresh, retried, marked, complete, failed)
     assertEquals(storage.reading(JobDocs.count(_, JobDocs.Unfinished)), 3L)
     val first = at.plusSeconds(3600)
-    assertEquals(storage.writing(JobDocs.reseed(_, first)), (3L, 1L))
+    assertEquals(storage.writing(JobDocs.reseed(_, first, Vector.empty)), (3L, 1L))
     def seeded(job: StoredJob, time: Instant, bulk: Boolean): Option[StoredJob] = Some(job.copy(waitingSince = Some(time), bulk = Some(bulk)))
     assertEquals(List(fresh, retried, marked, complete, failed).map(job => kept(storage, job.id)), List(seeded(fresh, first, false), seeded(retried, first, true), seeded(marked, first, false), Some(complete), Some(failed)))
     assertEquals(List(fresh, retried).map(job => document(fixture, job.id).getInt64("since").getValue), List.fill(2)(Doc.micros(first)), "the order key follows")
     val second = first.plusSeconds(1)
-    assertEquals(storage.writing(JobDocs.reseed(_, second)), (3L, 1L))
+    assertEquals(storage.writing(JobDocs.reseed(_, second, Vector.empty)), (3L, 1L))
     assertEquals(List(fresh, retried, marked, complete, failed).map(job => kept(storage, job.id)), List(seeded(fresh, second, false), seeded(retried, second, true), seeded(marked, second, false), Some(complete), Some(failed)))
   }}
 

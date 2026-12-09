@@ -77,11 +77,10 @@ private[mongodb] object Publication {
     * exists, and the same publication made again is refused again. */
   def tooLarge(state: String, what: String): Nothing = throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(state), new IllegalStateException(what))
 
-  /** What a part's rows are read under: the run's staged generation `generation`, while the owner's indexing admits
-    * the claim, its job is Running under its fence and run with the lease not ended, and the staged generation is
+  /** What a part's rows are read under: the run's staged generation `generation`, while the claim is current and the staged generation is
     * not abandoned. */
   def owned(standing: Standing, staged: Option[StoredStaging], generation: UUID): StoredStaging =
-    (for { _ <- standing.leased if standing.admitted && standing.head.nonEmpty; staging <- staged if staging.generation == generation && !staging.abandoned } yield staging).getOrElse(throw new Stale)
+    (for { _ <- standing.current; staging <- staged if staging.generation == generation && !staging.abandoned } yield staging).getOrElse(throw new Stale)
   /** What a unit of a call writes under: [[owned]], while the document in the unit's state is the one that the call
     * holds, `call`, by its generation and its revision. */
   def held(standing: Standing, staged: Option[StoredStaging], call: StoredStaging): StoredStaging = {
