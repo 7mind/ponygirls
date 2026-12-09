@@ -203,11 +203,14 @@ index was built with (a hold, which lasts until the server is restarted or the
 service serves the earlier model again). `embedding-change`: the archive is
 embedded again after a change of the embedding model, and a session that the
 caller may read waits to be embedded again as it stands (one with a newer
-revision than its publication, or whose job was retried, refuses nobody and is
-found by words until it is published); the server's message says how far that
-is, in two numbers (the caller's embedded sessions, of those and the ones that
-wait so), and the refusal lasts for that caller for as long as one session
-waits so. The CLI decides by the code alone
+revision than its publication, or whose job was retried, refuses nobody; until
+it is published `--mode lexical` finds it by its words, and so does the
+fallback of a search without `--mode` while another session refuses the
+caller; a search without `--mode` that the server answers, which is hybrid and
+is not refused for it, does not find it); the server's message says how far
+that is, in two numbers (the caller's embedded sessions, of those and the ones
+that wait so), and the refusal lasts for that caller for as long as one
+session waits so. The CLI decides by the code alone
 and reads nothing out of the server's text. `REASON` is then the server's own
 message and the code, `MESSAGE [embedding-held]` or
 `MESSAGE [embedding-change]`: the message as the CLI shows every server text,

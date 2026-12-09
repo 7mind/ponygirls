@@ -2240,7 +2240,8 @@ retargeting's own statement and with a job's own read of a published decision, o
 - **What is counted apart.** The owner decided that the published sessions which a change leaves waiting are
   counted apart from the others: the sessions that it does not embed again without a person. A published session
   whose head is ahead of its publication, and whose job the start queues, is a waiting session too after the start,
-  until that job has published ("What a reader is answered" below), and is not among them. They are four numbers:
+  until that job has published ("What a reader is answered" below), and is among them only where the count classes
+  it `unmatched`. They are four numbers:
   `unmatched`, `carriedFailedPublished` and `noJobPublished` of the line `total indexing=on`, and
   `otherIdentityPublished` of the line `unselected`. Their
   sum is of the owners that the start retargets and of the owners of another annotation identity. It does not hold
@@ -2618,11 +2619,12 @@ retargeting's own statement and with a job's own read of a published decision, o
   embedded again as it stands: a session that got new text since it was last indexed, or whose indexing job failed
   and was retried, is found by words only until it is published, and nobody is refused for it. What the server
   takes for "retried": a job's row counts its retries (`ch_jobs.annotation_retry_epoch`), and a job whose count is
-  above 0 is a retried one. **Retry indexing job** advances the count whatever the job's state was: it queues a
-  queued or a running job again too, so an owner who retries the change's own unfinished job makes that session a
-  waiting one. **Retry failed** advances it for every failed job that it queues. A start that retargets and an
-  owner's rebuild write the count 0 on a row that they write again, and nothing else writes it: an attempt that
-  fails and is queued again by the server, a deferral, a hold and a reclaimed lease are no retries.
+  above 0 is a retried one. `RetryJob` advances the count whatever the job's state was (the dashboard offers
+  **Retry indexing** on a failed job only; the command-line client's `jobs retry` sends it for the job that it is
+  given): it queues a queued or a running job again too, so an owner who retries the change's own unfinished job
+  makes that session a waiting one. **Retry failed** advances it for every failed job that it queues. A start that
+  retargets and an owner's rebuild write the count 0 on a row that they write again, and nothing else writes it: an
+  attempt that fails and is queued again by the server, a deferral, a hold and a reclaimed lease are no retries.
 
   While one of them is pending, that reader's semantic and hybrid search (the dashboard's search, the MCP tool
   `search_sessions`, the command-line client's `search`) and its archive search with a text operand in the Semantic
