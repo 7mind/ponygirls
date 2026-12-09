@@ -32,7 +32,8 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   *    it adopted. A start verifies its payload root against its observation, outside the store; a root-identity
   *    migration that began or ended since is one it has not verified. Then the layout of the account kinds is
   *    recorded, or found recorded (`ClickHouseAccounts.initialize`), and the layout of the index's rows
-  *    (`ClickHouseRetrieval.migrate`, the part of one unit): the binding, both rows and the mark are one block. In
+  *    (`ClickHouseRetrieval.migrate`) and any manifest adoption: the binding, the layouts, the adoption and the
+  *    mark are one block. In
   *    a store whose rows this build wrote each is one read, and nothing but the mark is written. When the unit has
   *    committed, the fence is given what the start accepted: that receipt's row; and the binding's row as `work`
   *    last saw it, read or adopted, where `work` asked for the binding at all (a start in a mode that enforces none
@@ -61,9 +62,10 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   * tables of the index and of the accounts inside the transaction of `initialize`.
   *
   * `engine`: the engine of the process. `root`: the lease of the payload root under which the service's units run.
-  * `index`: the retrieval index of the store. `fence`: what the units of this storage are judged by.
+  * `index`: the unprofiled index, for staging tables. `opening`: the start’s profile and manifest decision.
+  * `fence`: what the units of this storage are judged by.
   */
-final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root: RootLease,index: ClickHouseRetrieval,fence: RootFence) extends RootBindingStore:
+final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root: RootLease,index: ClickHouseRetrieval,opening: SearchOpening,fence: RootFence) extends RootBindingStore:
   import ManureKinds.*
   private val port = new ClickHouseRootBinding(engine,root)
   /** What this port's last observation found of the receipt: its plan's hash and its status, or that there was
@@ -71,13 +73,18 @@ final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root
   private val observed = new AtomicReference(Option.empty[Option[(String,String)]])
   def observe(): IO[RootOwnershipState] = port.observe().flatTap(state => IO(observed.set(Some(state.migration.map(found => (found.plan.sha256,found.status))))))
   def migrate(): IO[Unit] = port.migrate() *> engine.createTables(index.tables)
-  def initialize(work: RootBindingUnit => Unit): IO[Unit] = port.unit(work,holding = true) { (view,binding) =>
-    val receipt = view.get(Root,ReceiptKey)
-    val held = receipt.map(ManureRows.receipt).map(found => (found.plan.sha256,found.status))
-    if observed.get.exists(_ != held) then throw StoreRefusal(StoreRefusal.Reason.RootBindingChanged)
-    ClickHouseAccounts.initialize(view)
-    // The index lays out a page of jobs in a unit and asks for another unit where there are more: jobs that no build
-    // of this storage wrote, since each wrote the layout's row in its first start's unit.
-    if index.migrate(view,None).nonEmpty then throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
-    RootAccepted(receipt,binding.accepted)
-  }.flatMap(accepted => IO(fence.accept(accepted)))
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = IO(opening.pending).flatMap { (decision,prepared) =>
+    // The chosen dimension is not known at migrate. Its staging table is infrastructure, not an adopted profile.
+    val tables = if prepared.profile.nonEmpty then engine.createTables(prepared.tables.filterNot(index.tables.contains)) else IO.unit
+    tables *> port.unit(work,holding = true) { (view,binding) =>
+      val receipt = view.get(Root,ReceiptKey)
+      val held = receipt.map(ManureRows.receipt).map(found => (found.plan.sha256,found.status))
+      if observed.get.exists(_ != held) then throw StoreRefusal(StoreRefusal.Reason.RootBindingChanged)
+      ClickHouseAccounts.initialize(view)
+      opening.prepare(view,decision,prepared)
+      RootAccepted(receipt,binding.accepted)
+    }.flatMap { accepted => IO {
+      fence.accept(accepted)
+      opening.accept(prepared)
+    }}
+  }

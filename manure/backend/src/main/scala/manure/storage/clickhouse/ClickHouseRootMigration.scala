@@ -58,8 +58,8 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
   *
   *  - '''No sample of the connected clients.''' ClickHouse shows a service's user no other client, so no unit of
   *    this port refuses `migration-active-clients`. The port's other guard, the fence of the units of `Metadata`
-  *    and of `SearchStore` by the receipt, comes with those units (slice S2-M2). Until then nothing but the
-  *    operator's rule keeps a server away from the store while a command runs: stop every server of the store
+  *    and of `SearchStore` by the receipt, prevents further writes once a command has changed the receipt. The
+  *    operator must still stop every server of the store
   *    before a root command (owner decision Q301; `manure/backend/README.md`).
   *  - '''The receipt has no guard of the store's own''' (owner decision Q303): where PostgreSQL's trigger refuses
   *    every change of the row but `pending` to `applied`, and its absence refuses every unit, this store keeps the

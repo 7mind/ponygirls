@@ -10,9 +10,7 @@ import ponygirls.clickhouse.{ClickHouseEngine,Parameter,SnapshotQuery,SnapshotTa
 
 /** The units of work of Manure's storage on ClickHouse: the unit in which every member of [[manure.Metadata]] runs on
   * this store. It is the port's `transaction` and `read` over the storage's own view of a unit ([[WritingUnit]],
-  * [[ReadingUnit]]); the members of the port are views of those by groups of members, of which the accounts are
-  * built and the artifacts' rows come next. Nothing extends `Metadata` yet, and no configuration selects this
-  * storage.
+  * [[ReadingUnit]]); the metadata and search adapters build their port views over those units.
   *
   * What keeps each sentence of the port about a unit:
   *
@@ -136,8 +134,7 @@ private[clickhouse] final class WritingUnit(val rows: UnitRows,held: AuthTxn):
   *
   * The creator of an artifact is the fifth element of `a1` of its row of `manure.listed`, whose elements are, by the
   * design's 3.2: name, visibility, state, kind, creator, hostname or empty, project path or empty, reserved bytes,
-  * then the tags. The row's codec comes with the storage of the artifacts and writes the creator there; no row of
-  * the kind exists before. The name travels as a parameter and is compared byte for byte, U+0000 included; a name
+  * then the tags. [[MetadataRows]] writes the creator there. The name travels as a parameter and is compared byte for byte, U+0000 included; a name
   * that UTF-8 cannot encode is refused as PostgreSQL's adapter refuses it, by the encoding's own failure, before
   * anything is sent.
   */

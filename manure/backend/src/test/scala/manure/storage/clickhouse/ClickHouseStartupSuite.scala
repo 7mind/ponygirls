@@ -28,7 +28,7 @@ final class ClickHouseStartupSuite extends munit.FunSuite:
   private final case class Serving(config: Config,files: RootDirectories,store: ClickHouseDeployment,engine: ClickHouseEngine,storage: ClickHouseStorage):
     def own: PhysicalRootBinding = RootBinding.physical(files.payload)
   private def storage(config: Config,files: RootDirectories,engine: ClickHouseEngine): ClickHouseStorage =
-    new ClickHouseStorage(engine,files.lease,ClickHouseStorage.index(config,None),java.time.Clock.systemUTC())
+    new ClickHouseStorage(engine,files.lease,config,java.time.Clock.systemUTC())
   private val serving: Resource[IO,Serving] = for
     owned <- ClickHouseLeg.owned
     files <- RootDirectories.resource(owned._1.config,true,RootLeaseKind.Shared)
