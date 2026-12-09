@@ -2,7 +2,9 @@
 
 `MongoAccountStorage` implements `AccountStorage` on one `MongoStore`. Initialize once before serving traffic:
 `MongoAccounts.initialize(store)` prepares the store and ensures its collections and indexes, then records or
-checks the layout in a writing unit. `MongoAccounts.reading` and `writing` instead use a service's existing unit;
+checks the layout in a writing unit. A service whose startup must commit the marker with its own writes calls
+`store.direct.prepare()` and `MongoAccounts.prepareCollections(store)` outside the unit, then
+`MongoAccounts.initializeLayout(view)` inside its startup unit. `MongoAccounts.reading` and `writing` use a service's existing unit;
 accounts, the service's own writes and its `AccountEffects` then commit or roll back together. The same applies to
 an installation through `MongoAccountStorage.checked`.
 
@@ -30,7 +32,10 @@ The account lane owns its MongoDB replica set and PostgreSQL cluster; PostgreSQL
 It runs the shared contracts unchanged, plus MongoDB row, concurrency and fault suites. The retrieval lane checks
 visibility, due work and claim invalidation on this adapter's own documents.
 
-The ClickHouse races, lost-commit cases and declared-refusal suite have MongoDB counterparts. ClickHouse's
+`MongoAccountRaceSuite` covers overlapping declared sign-ins and installations, same-name sign-up, races on session,
+token, enrollment and user keys, competing session pins and sign-outs, rollback of a losing `sessionEnded` write,
+and both orders of imperative sign-in versus disabling. It also races two inserts of the layout document. The fault
+and row suites cover lost commit replies and refused declared passwords, respectively. ClickHouse's
 block, row-mirror, history compaction and ClickHouse HTTP refusal cases have no MongoDB equivalents: this adapter
 writes BSON documents in server transactions, not blocks through HTTP. The ClickHouse-to-memory and
 ClickHouse-to-ClickHouse transfer legs likewise have no equivalents because MongoDB is not a transfer source.

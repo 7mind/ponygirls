@@ -30,7 +30,7 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     SnapshotValidation.validate(judged, deployment)
     val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
-    def decide(unit: ReadUnit): Ingested = Ingest.decide(unit, executable, ownersIndexing, owner, key, request, digest)
+    def decide(unit: ReadUnit): Ingested = Ingest.decide(unit, executable, ownerIndexing(unit, owner, None), owner, key, request, digest)
     val admitted = reading { unit =>
       decide(unit) match {
         case Ingested.Replayed(receipt) => Left(receipt)
@@ -50,8 +50,8 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
   /** The session as its default view shows it. After the frame of a read of a session ([[Reads.viewed]]): the
     * description of the view's revision, by a statement that answers the envelope and nothing else of the document. */
   def session(reader: String, id: UUID): SessionInfo = Reads.answered(this, indexed = true, None) { unit =>
-    val (source, selected, _) = Reads.viewed(unit, ownersIndexing, reader, id, None, ReadBudget.unrestricted, None)
-    Reads.info(source, selected, Content.description(unit, id, selected.revision, None).getOrElse(Reads.noView).request, ownersIndexing)
+    val (source, selected, _, indexing) = Reads.viewed(unit, ownerIndexing(unit, _, None), reader, id, None, ReadBudget.unrestricted, None)
+    Reads.info(source, selected, Content.description(unit, id, selected.revision, None).getOrElse(Reads.noView).request, indexing)
   }
   /** The description of the view and the first page of its chunks. The envelope and the chunks are fetched last: once
     * the reader may read the source and, in an admitted read, once the description, by its stored cost, and the
@@ -59,12 +59,12 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
   def readSession(reader: String, id: UUID, selector: Option[ContentView], budget: ReadBudget): SessionResult = {
     val within = Reads.bound(this, budget)
     Reads.answered(this, indexed = true, within) { unit =>
-      val (source, selected, generation) = Reads.viewed(unit, ownersIndexing, reader, id, selector, budget, within)
+      val (source, selected, generation, indexing) = Reads.viewed(unit, ownerIndexing(unit, _, within), reader, id, selector, budget, within)
       val (charge, _, chunks) = Reads.chunkPage(unit, generation, 0, ContentPorts.FirstChunks, within)
       if (budget != ReadBudget.Unrestricted) budget.admit(Math.addExact(charge,
-        Revisions.description(Content.described(unit, id, selected.revision, within).getOrElse(Reads.noView), source.owner, source.head, Reads.published(source, ownersIndexing).map(_.revision))))
+        Revisions.description(Content.described(unit, id, selected.revision, within).getOrElse(Reads.noView), source.owner, source.head, Reads.published(source, indexing).map(_.revision))))
       val described = Content.description(unit, id, selected.revision, within).getOrElse(Reads.noView)
-      SessionResult(Reads.info(source, selected, described.request, ownersIndexing), chunks())
+      SessionResult(Reads.info(source, selected, described.request, indexing), chunks())
     }
   }
   def messages(reader: String, id: UUID, offset: Int, limit: Int, selector: Option[ContentView], budget: ReadBudget): MessagesResult =
@@ -78,7 +78,7 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     Check.contentPage(offset, limit)
     val within = Reads.bound(this, budget)
     Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
-      val (_, selected, _, extent) = Reads.paged(unit, ownersIndexing, reader, id, selector, budget, within)
+      val (_, selected, _, extent) = Reads.paged(unit, ownerIndexing(unit, _, within), reader, id, selector, budget, within)
       val asked = if (offset >= extent.messages) Vector.empty else Content.sizes(unit, extent, offset, math.min(extent.messages.toLong, offset.toLong + limit).toInt, within)
       // The longest run from the first whose rows cost at most the bound together, and never fewer than one.
       val page = asked.take(math.max(1, asked.iterator.map(_.cost).scanLeft(0L)(Math.addExact).drop(1).count(_ <= pageBytes)))
@@ -92,7 +92,7 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     Check.contentPage(offset, limit)
     val within = Reads.bound(this, budget)
     Reads.answered(this, selector.forall(_.generationId.nonEmpty), within) { unit =>
-      val (_, selected, generation, _) = Reads.paged(unit, ownersIndexing, reader, id, selector, budget, within)
+      val (_, selected, generation, _) = Reads.paged(unit, ownerIndexing(unit, _, within), reader, id, selector, budget, within)
       val (charge, total, chunks) = Reads.chunkPage(unit, generation, offset, limit, within)
       budget.admit(charge)
       ChunksResult(chunks(), total, offset, selected)
@@ -103,13 +103,12 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
   def locateMessage(reader: String, id: UUID, selector: ContentView, messageId: String): MessageLocation = {
     Check.text(messageId, 256)
     Reads.answered(this, selector.generationId.nonEmpty, None) { unit =>
-      val (_, selected, _, extent) = Reads.paged(unit, ownersIndexing, reader, id, Some(selector), ReadBudget.unrestricted, None)
+      val (_, selected, _, extent) = Reads.paged(unit, ownerIndexing(unit, _, None), reader, id, Some(selector), ReadBudget.unrestricted, None)
       val found = Content.locate(unit, extent, messageId, None).getOrElse(throw DomainError("not-found", "message not found"))
       MessageLocation(selected, found.position, extent.messages)
     }
   }
-  /** The jobs of the reader's own sources, while the reader is an enabled user (a source is read by its owner alone:
-    * groups are the account plane's), each as the store keeps it, but a Running job that its owner's indexing no
+  /** The jobs of sources visible to the reader, each as the store keeps it, but a Running job that its owner's indexing no
     * longer admits, which is shown parked ([[StoredJob.shown]]). Count and page are of the unit's one state, by the
     * jobs' index of their owners, in the order of their ids. An admitted read takes the costs of the page's jobs
     * first, each of the job as the page shows it, by a statement that fetches no job ([[JobDocs.costs]]); charges
@@ -119,13 +118,14 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     val within = Reads.bound(this, budget)
     Reads.answered(this, indexed = true, within) { unit =>
       val readable = Users.readable(unit, reader, within)
+      val indexing = readable.iterator.map(owner => owner -> ownerIndexing(unit, owner, within)).toMap
       if (readable.isEmpty) { budget.admit(Reads.count("count", 0)); StatusResult(Nil, 0) } else {
         val owned = ContentRows.bounded(JobDocs.owned(readable), within)
         val total = Math.toIntExact(JobDocs.count(unit, owned))
         // A page from a position past the last job charges the count alone and fetches nothing.
         val page = Option.when(offset < total)(owned.skipping(offset).limited(limit))
-        if (budget != ReadBudget.Unrestricted) budget.admit(page.fold(Vector.empty[Long])(JobDocs.costs(unit, _, ownersIndexing)).foldLeft(Reads.count("count", total))(Math.addExact))
-        StatusResult(page.fold(List.empty[JobInfo])(JobDocs.read(unit, _).map(_.shown(ownersIndexing)).toList), total)
+        if (budget != ReadBudget.Unrestricted) budget.admit(page.fold(Vector.empty[Long])(JobDocs.costs(unit, _, indexing)).foldLeft(Reads.count("count", total))(Math.addExact))
+        StatusResult(page.fold(List.empty[JobInfo])(JobDocs.read(unit, _).map(job => job.shown(indexing(job.owner))).toList), total)
       }
     }
   }

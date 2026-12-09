@@ -247,9 +247,10 @@ private[mongodb] object JobDocs {
   /** What each job of `query` costs a status page under its owner's `indexing`, in the query's order: `parkedCost`
     * of a job that the page shows parked ([[StoredJob.parkedUnder]]), `cost` of every other. A projection: no job
     * is fetched, so a page charges what it shows before it fetches. */
-  def costs(unit: ReadUnit, query: Query, indexing: Indexing): Vector[Long] =
-    collection.in(unit).all(query.projected(Doc(State -> Doc.int(1), IndexingEpoch -> Doc.int(1), Cost -> Doc.int(1), ParkedCost -> Doc.int(1)))).map { document =>
+  def costs(unit: ReadUnit, query: Query, policy: String => Indexing): Vector[Long] =
+    collection.in(unit).all(query.projected(Doc(Owned -> Doc.int(1), State -> Doc.int(1), IndexingEpoch -> Doc.int(1), Cost -> Doc.int(1), ParkedCost -> Doc.int(1)))).map { document =>
       val stored = Stored(collection.name, document)
+      val indexing = policy(stored.text(Owned))
       val parked = stored.text(State) == JobState.Running.toString && (!indexing.allowed || stored.long(IndexingEpoch) != indexing.epoch)
       stored.long(if (parked) ParkedCost else Cost)
     }

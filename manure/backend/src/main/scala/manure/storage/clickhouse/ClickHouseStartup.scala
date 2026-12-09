@@ -5,8 +5,9 @@ import java.util.concurrent.atomic.AtomicReference
 import manure.{RootBindingStore,RootBindingUnit,RootOwnershipState}
 import manure.storage.RootLease
 import ponygirls.auth.clickhouse.ClickHouseAccounts
-import ponygirls.clickhouse.ClickHouseEngine
-import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+import ponygirls.clickhouse.{ClickHouseEngine,Row,WriteView}
+import ponygirls.retrieval.AdoptedManifest
+import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger,ClickHouseRetrieval}
 
 /** [[RootBindingStore]] of a serving storage on ClickHouse: the start-up port over the root's rows
   * ([[ClickHouseRootBinding]], whose sentences on the binding, the layout and the mark of a start hold here as they
@@ -32,7 +33,8 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   *    it adopted. A start verifies its payload root against its observation, outside the store; a root-identity
   *    migration that began or ended since is one it has not verified. Then the layout of the account kinds is
   *    recorded, or found recorded (`ClickHouseAccounts.initialize`), and the layout of the index's rows
-  *    (`ClickHouseRetrieval.migrate`, the part of one unit): the binding, both rows and the mark are one block. In
+  *    (`ClickHouseRetrieval.migrate`) and any manifest adoption: the binding, the layouts, the adoption and the
+  *    mark are one block. In
   *    a store whose rows this build wrote each is one read, and nothing but the mark is written. When the unit has
   *    committed, the fence is given what the start accepted: that receipt's row; and the binding's row as `work`
   *    last saw it, read or adopted, where `work` asked for the binding at all (a start in a mode that enforces none
@@ -56,14 +58,15 @@ import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
   * rows, each wrote the layout's row in its first start's unit, so the unit is refused `store-layout-unknown`
   * ([[StoreRefusal]]) and wrote nothing.
   *
-  * Where it cannot equal PostgreSQL: the bootstrap of the index is not in the unit of the binding as a whole. Its
-  * tables are made by `migrate`, outside any unit, and only its layout's row is in the unit; PostgreSQL makes the
-  * tables of the index and of the accounts inside the transaction of `initialize`.
+  * Physical schema is repeatable and outside units: `migrate` makes the lexical staging tables, and a profiled
+  * opening can make its dimension's vector table before the binding unit. A refusal of that unit may leave an
+  * empty table; it leaves no adoption, layout change or open index from the refused unit.
   *
   * `engine`: the engine of the process. `root`: the lease of the payload root under which the service's units run.
-  * `index`: the retrieval index of the store. `fence`: what the units of this storage are judged by.
+  * `index`: the unprofiled index, for staging tables. `opening`: the start’s profile and manifest decision.
+  * `fence`: what the units of this storage are judged by.
   */
-final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root: RootLease,index: ClickHouseRetrieval,fence: RootFence) extends RootBindingStore:
+final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root: RootLease,index: ClickHouseRetrieval,opening: SearchOpening,fence: RootFence) extends RootBindingStore:
   import ManureKinds.*
   private val port = new ClickHouseRootBinding(engine,root)
   /** What this port's last observation found of the receipt: its plan's hash and its status, or that there was
@@ -71,13 +74,32 @@ final class ClickHouseStartup private[clickhouse] (engine: ClickHouseEngine,root
   private val observed = new AtomicReference(Option.empty[Option[(String,String)]])
   def observe(): IO[RootOwnershipState] = port.observe().flatTap(state => IO(observed.set(Some(state.migration.map(found => (found.plan.sha256,found.status))))))
   def migrate(): IO[Unit] = port.migrate() *> engine.createTables(index.tables)
-  def initialize(work: RootBindingUnit => Unit): IO[Unit] = port.unit(work,holding = true) { (view,binding) =>
+  private def checkReceipt(view: WriteView): Option[Row] =
     val receipt = view.get(Root,ReceiptKey)
     val held = receipt.map(ManureRows.receipt).map(found => (found.plan.sha256,found.status))
     if observed.get.exists(_ != held) then throw StoreRefusal(StoreRefusal.Reason.RootBindingChanged)
-    ClickHouseAccounts.initialize(view)
-    // The index lays out a page of jobs in a unit and asks for another unit where there are more: jobs that no build
-    // of this storage wrote, since each wrote the layout's row in its first start's unit.
-    if index.migrate(view,None).nonEmpty then throw StoreRefusal(StoreRefusal.Reason.OtherLayout)
-    RootAccepted(receipt,binding.accepted)
-  }.flatMap(accepted => IO(fence.accept(accepted)))
+    receipt
+  /** Pre-opening preparation can still write the retrieval layout, so hold the same lease and receipt check as
+    * initialize. A concurrent receipt write either precedes our check or wins the commit slot. */
+  private[clickhouse] def adopted(ledger: ClickHouseManifestLedger): IO[Option[AdoptedManifest]] = engine.writeHolding { view =>
+    val adopted = root.run {
+      checkReceipt(view)
+      opening.migrate(view,index)
+      ledger.current(view)
+    }
+    root.validate()
+    adopted
+  }
+  def initialize(work: RootBindingUnit => Unit): IO[Unit] = IO.defer {
+    val prepared = opening.pending
+    val schema = if prepared.request.flatten.nonEmpty then engine.createTables(prepared.index.tables.filterNot(index.tables.contains)) else IO.unit
+    schema *> port.unit(work,holding = true) { (view,binding) =>
+      val receipt = checkReceipt(view)
+      ClickHouseAccounts.initialize(view)
+      opening.prepare(view,prepared)
+      RootAccepted(receipt,binding.accepted)
+    }.flatMap { accepted => IO {
+      fence.accept(accepted)
+      opening.accept(prepared)
+    }}
+  }

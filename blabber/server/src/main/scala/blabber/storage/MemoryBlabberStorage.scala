@@ -3,8 +3,8 @@ package blabber.storage
 import blabber.auth.{BlabberAuth, DeclaredIdRecords, Standing}
 import cats.effect.IO
 import java.time.Clock
-import ponygirls.auth.{DeclaredInstallation, MemoryAccountStorage, MemoryMonitor}
-import ponygirls.retrieval.RetrievalStore
+import ponygirls.auth.{DeclaredInstallation, IndexingPolicy, IndexingService, MemoryAccountStorage, MemoryMonitor}
+import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalStore}
 
 /** The hand-written in-memory [[BlabberStorage]]: the in-memory chat store, the shared module's in-memory account
   * storage and the record of declared ids as one store. Tests and local experiments only: nothing survives the process,
@@ -28,9 +28,9 @@ import ponygirls.retrieval.RetrievalStore
   * after such a wait is stated there only (`PostgresAccountRacesSuite`); a unit of the accounts cannot end while a
   * chat unit is open, where a service's database lets one transaction commit beside another.
   *
-  * `clock` stamps what the account storage creates. `indexed`: whether an account's messages are found now
-  * ([[MemoryChatStore]]). `standing`: the rule by which a chat unit judges its caller. */
-final class MemoryBlabberStorage(clock: Clock, indexed: String => Boolean, standing: Standing) extends BlabberStorage {
+  * `clock` stamps what the account storage creates. `indexedBy`: whether an account's messages are found now
+  * ([[MemoryChatStore]]), given the composition's account storage. `standing`: the rule by which a chat unit judges its caller. */
+final class MemoryBlabberStorage(clock: Clock, indexedBy: MemoryAccountStorage => String => Boolean, standing: Standing) extends BlabberStorage {
   /** The record of declared ids as the installations that ended left it. */
   private var declaredRecord = Map.empty[String, Boolean]
   /** The record as the unit of work that is running leaves it, once that unit wrote it. */
@@ -54,7 +54,7 @@ final class MemoryBlabberStorage(clock: Clock, indexed: String => Boolean, stand
     }
     def held: Boolean = Thread.holdsLock(this)
   }
-  private val store = new MemoryChatStore(monitor, indexed, captured => judgement.of(captured))
+  private val store = new MemoryChatStore(monitor, owner => indexedBy(accounts)(owner), captured => judgement.of(captured))
   val accounts: MemoryAccountStorage =
     new MemoryAccountStorage(clock, fingerprints => username => fingerprints.retained(username) || store.owns(username), monitor)
   /** The rule over the account rows as a holder of the lock reads them. */
@@ -85,4 +85,18 @@ final class MemoryBlabberStorage(clock: Clock, indexed: String => Boolean, stand
   }
   def declared(check: (DeclaredIdRecords, BlabberAuth) => Unit): DeclaredInstallation[BlabberAuth] = accounts.checked[BlabberAuth](s => check(records, s))
   def declaredIds: IO[Map[String, Boolean]] = IO.blocking(monitor.unit(declaredRecord))
+}
+
+object MemoryBlabberStorage {
+  /** The composition as a server selects it (`storage: memory`): an account's messages are found while its indexing
+    * preference, under the configured `indexing` policy, enables them, as the other stores' account-controlled index
+    * has it. */
+  def opening(clock: Clock, standing: Standing, indexing: IndexingPolicy): StoreOpening = {
+    val built = new MemoryBlabberStorage(clock, accounts => owner => accounts.preference(IndexingService.Blabber, owner).enabled(indexing), standing)
+    new StoreOpening {
+      def unprofiled: IO[BlabberStorage] = IO.pure(built)
+      def saved: IO[Option[AdoptedManifest]] = IO.pure(None)
+      def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = IO.pure(built)
+    }
+  }
 }

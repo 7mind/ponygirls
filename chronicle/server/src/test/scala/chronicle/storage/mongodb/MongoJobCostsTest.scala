@@ -18,16 +18,17 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
   override val munitTimeout: Duration = 3.minutes
   private val (users, targets, jobs, sources, revisions) = ("ch_users query", "ch_targets query", "ch_jobs query", "ch_sources query", "ch_revisions query")
   private val written = List("ch_jobs update", "ponygirls_store findAndModify")
-  /** The authority of a claim: its job, its source, its owner's user and target. */
-  private val authority = List(jobs, sources, users, targets)
+  /** The authority of a claim: its job, its source, its owner's user, target and preference. */
+  private val authority = "ponygirls_indexing_preferences query" :: List(jobs, sources, users, targets)
   /** The owners that a claim asks: every user with its target, each collection read whole, or one owner's two documents. */
-  private val everyOwner = List(targets, users)
-  private val oneOwner = List(users, targets)
+  private val preference = "ponygirls_indexing_preferences query"
+  private val everyOwner = List(targets, users) ++ List.fill(Fixtures.config().users.size)(preference)
+  private val oneOwner = List(users, targets, preference)
   private val today = "IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"
   private val waiting = "IXSCAN { state: 1, profile: 1, sized: 1, bulk: 1, since: 1, source: 1 }"
   private def owned(storage: MongoStorage, owner: String = "a"): Option[Claim] = storage.claim(profiles, ClaimScope.Owner(owner), 300)
 
-  test("what a claim and the operations of a claimed job cost: a poll that finds no job is a unit that only reads, the owners it asks and the queue by its index; a claim that takes a job is that read with the job's source and its revision, and one unit that reads the same again and writes the job; every operation of a claim reads its authority by four ids and writes the job's one document") { MongoFixture { fixture =>
+  test("what a claim and the operations of a claimed job cost: a poll that finds no job is a unit that only reads, the owners it asks and the queue by its index; a claim that takes a job is that read with the job's source and its revision, and one unit that reads the same again and writes the job; every operation of a claim reads its authority by five ids and writes the job's one document") { MongoFixture { fixture =>
     val storage = started(fixture); val log = new StatementLog(fixture)
     try {
       def cost(what: String, expected: List[String])(work: => Unit): Vector[Statement] = {
@@ -35,7 +36,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
         println(s"chronicle-mongodb cost: $what: ${sent.size}: ${sent.mkString("; ")}")
         assertEquals(sent.map(_.named).toList, expected, what)
         // The users and their targets are read whole by a claim that asks all owners; every other read is by an index.
-        assert(!sent.exists(statement => statement.scanned && !everyOwner.contains(statement.named)), s"$what: no statement reads the queue, a source or a revision without an index")
+        assert(!sent.exists(statement => statement.scanned && !List(users, targets).contains(statement.named)), s"$what: no statement reads the queue, a source or a revision without an index")
         sent
       }
       // What a claim reads of the queue when it finds no job: the Running jobs of the owners it asks, and the
@@ -69,7 +70,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       claim = owned(storage).get
       val next = revised(storage, queued)
       hooks(storage).advance(301.seconds)
-      val queue = Set("ch_users", "ch_targets", "ch_jobs", "ch_sources", "ch_revisions", "ponygirls_store")
+      val queue = Set("ch_users", "ch_targets", "ch_jobs", "ch_sources", "ch_revisions", "ponygirls_store", "ponygirls_indexing_preferences")
       val superseding = log.during { claim = owned(storage).get }.filter(statement => queue(statement.collection))
       println(s"chronicle-mongodb cost: claim, an older revision's job ended superseded and the head's job taken: ${superseding.size}: ${superseding.mkString("; ")}")
       // The read finds the older job Running with its lease ended and reads its source, by which the rule ends it;
@@ -110,7 +111,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       /** The statements on the queue of a poll: a claim that takes nothing because its lease would be refused is no
         * poll, so the queue is read as a claim reads it, by the storage's own read. */
       def candidates(order: Claims.Order): Vector[Statement] =
-        log.during { storage.reading(Claims.read(_, profiles, scope, order, storage.ownersIndexing, storage.limits.jobs)); () }.filter(_.named == "ch_jobs query")
+        log.during { storage.reading(unit => Claims.read(unit, profiles, scope, order, storage.ownerIndexing(unit, _, None), storage.limits.jobs)); () }.filter(_.named == "ch_jobs query")
       /** The Queued jobs that the index of an order holds in front of the last one a read answers, in that order,
         * and that the read passes by: every job of `kept`, the jobs of the store, that the index names there and
         * that is no candidate. */
@@ -183,7 +184,8 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       val page = JobDocs.owned(List("a")).skipping(10).limited(5)
       val read = one("a page of an owner's jobs")(storage.reading(JobDocs.read(_, page)))
       assertEquals((read.named, read.plan, read.answered, read.keys, read.documents), ("ch_jobs query", byOwner, 5L, 15L, 5L))
-      val costs = one("what a page of an owner's jobs costs")(storage.reading(JobDocs.costs(_, page, storage.ownersIndexing)))
+      val indexing = storage.reading(storage.ownerIndexing(_, "a", None))
+      val costs = one("what a page of an owner's jobs costs")(storage.reading(JobDocs.costs(_, page, _ => indexing)))
       assertEquals((costs.named, costs.plan, costs.answered, costs.keys, costs.documents), ("ch_jobs query", byOwner, 5L, 15L, 5L))
       val count = one("the count of an owner's jobs")(assertEquals(storage.reading(JobDocs.count(_, JobDocs.owned(List("a")))), 40L))
       assertEquals((count.named, count.scanned, count.documents), ("ch_jobs aggregate", false, 0L), "counted from the index's keys")

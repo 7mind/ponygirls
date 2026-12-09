@@ -291,18 +291,34 @@ object MongoRetrieval {
     * beside the calls that make nothing. The number is written in a unit of the store, which is told of the one
     * document: of two processes that lay one database out for the first time at once, one can fail
     * `conflict-with-writer`, and finds the number when it calls again. */
-  def prepare(store: MongoStore): Unit = {
+  def prepare(store: MongoStore): Unit = initialize(store)
+
+  def initialize(store: MongoStore): Unit = {
+    prepareCollections(store)
+    store.write(unit => initialize(unit))
+  }
+
+  /** Ensures the index and ledger collections and indexes without writing the layout marker. */
+  def prepareCollections(store: MongoStore): Unit =
     Collections.foreach((name, indexes) => store.direct.ensure(name, indexes))
-    store.write { unit =>
-      val layouts = unit.in(Layouts)
-      layouts.get(LayoutId) match {
-        case Some(held) => RetrievalChecks(Doc.int(Layout) == held.get(LayoutField), "config", OtherLayout)
-        case None =>
-          val identity = Query.all.projected(Doc("_id" -> Doc.int(1)))
-          RetrievalChecks(Collections.forall((name, _) => unit.in(name).first(identity).isEmpty), "config", OtherLayout)
-          UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
-          layouts.insert(Doc("_id" -> Doc.text(LayoutId), LayoutField -> Doc.int(Layout)))
-      }
+
+  private val IdentityOnly = Query.all.projected(Doc("_id" -> Doc.int(1)))
+
+  /** Whether this snapshot contains any sources, chunks, vectors or manifest adoptions. Layout and rule markers
+    * are not data. */
+  def hasData(unit: ReadUnit): Boolean =
+    Collections.iterator.map(_._1).filterNot(_ == Layouts).exists(name => unit.in(name).first(IdentityOnly).nonEmpty)
+
+  /** Checks or records the layout in the caller's transaction, after collection preparation. The first projection
+    * binds its namespace's rule in its own caller's transaction, not during collection preparation. */
+  def initialize(unit: WriteUnit): Unit = {
+    val layouts = unit.in(Layouts)
+    layouts.get(LayoutId) match {
+      case Some(held) => RetrievalChecks(Doc.int(Layout) == held.get(LayoutField), "config", OtherLayout)
+      case None =>
+        RetrievalChecks(!hasData(unit) && layouts.first(IdentityOnly).isEmpty, "config", OtherLayout)
+        UnitCounts.declare(unit, 1L, 1L, (0L, 0L))
+        layouts.insert(Doc("_id" -> Doc.text(LayoutId), LayoutField -> Doc.int(Layout)))
     }
   }
 }

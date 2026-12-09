@@ -572,14 +572,12 @@ does not refuse a command, and fencing every other writer stays the operator's. 
 picks PostgreSQL: the wait for the database, the pool, the store of the commands and which failures are the store's
 own.
 
-On ClickHouse, not selectable (`manure.storage.clickhouse` in `src/main`; `StorageWiring` does not name it and nothing
-of `Main` reaches it): the first parts of a second store, on the shared storage engine (`shared/clickhouse-runtime`).
-They are the two root ports, and the unit of work in which the members of `Metadata` will run, with the fence and the
-accounts (below, "The storage of a process that serves"). `ClickHouseRootBinding` and `ClickHouseRootMigration` keep
+On ClickHouse (`manure.storage.clickhouse` in `src/main`), the adapter supplies metadata, search and the
+root ports on the shared storage engine (`shared/clickhouse-runtime`). `ClickHouseRootBinding` and `ClickHouseRootMigration` keep
 the binding, the receipt of a
 root-identity migration and the record of an offline import as three rows of the engine's `control` table
 (`manure.root`), beside the layout's row and the number the store has for itself (`manure.layout`, `manure.store`);
-`ManureKinds` names every kind the store will have, `ManureRows` is the codec of the rows that are used, read
+`ManureKinds` names the store’s own kinds. `ManureRows` is the codec of the root and layout rows, read
 strictly: by their bodies, and by their typed columns, of which a row holds nothing in those its kind does not use.
 Every unit of work of the two ports is one unit of the engine, whose reads are one statement at one state; the two
 ports send no statement of the storage's own. Every operation of the two ports first asks the engine which of its
@@ -599,19 +597,38 @@ ends with a second read of the binding's row and the receipt's, and fails `confl
 between its first read and that one. The Scaladoc of the two classes says what keeps each sentence of the ports and
 where the store cannot equal PostgreSQL.
 
-**The storage of a process that serves** (`ClickHouseStorage`, slice S2-M2a) composes, on one engine and under one
-lease of the payload root, the start-up port of a serving storage and the units of work of `Metadata`. Nothing
-extends `Metadata` yet: its members come as views of the unit, by groups of members, with the slices that build them.
-The accounts are built; an artifact's rows are next (S2-M2b).
+**The storage of a process that serves** (`ClickHouseStorage`) composes the start-up port, `Metadata` and
+`SearchStore` on one engine and under one payload-root lease.
 
+- **Metadata and catalogue.** Artifact headers, manifests, recoverable passwords, receipts, grants, values and
+  edit history are separate rows. A catalogue page reads the current listing rows in batches, applies
+  `CataloguePolicy` and sorts the eligible entries in the process, and hydrates only the page and its lookahead.
+  Work is not bounded by the requested page size: the scan grows with the store and with retained row versions.
+- **Search.** Each artifact write makes its projection and version snapshot durable in the same unit. The
+  retrieval adapter reads the query’s source scope, scans its matching chunks or exact vectors, and bounds the
+  candidate window per leg; a small hit limit does not bound the scan. The result uses each confirmed hit’s
+  version snapshot. The indexing worker’s units are fenced too; a poll takes a writer slot even if no job is due.
+- **Bounds.** Production’s engine bounds one write block at 1,048,448 rows and just under 256 MiB, and bounds
+  reads and commits by the unit’s deadline (60 s from its opening read). It does not preempt the synchronous
+  callback. Receipt keys use a digest of the path, retaining the exact path in the body and sorting offsets within
+  each path. For a 32-byte artifact ID, a receipt tombstone accounts for at most 651 bytes, so 400,000 tombstones
+  cost at most 260,400,000 bytes, below the block bound. Session-owner and grant-credential lookups also use
+  bounded digest keys and compare the stored identifiers exactly. Unbounded grant revocations and snapshot
+  deletions take parts of at most 1,000 per kind of work; the artifact is removed in the final unit. The engine
+  can still refuse a unit that exceeds its bounds.
 - **The start** (`ClickHouseStartup`, the storage's `binding`) is `RootBindingStore` over `ClickHouseRootBinding`,
   with what the other parts of the store need of a start. `migrate` lays the store out and then makes the staged
-  tables of the search index. `initialize` is the same unit of the binding, the same code, with three things more in
-  it when the start's work has returned, inside the same entry of the root lease: the receipt's row is read and is the
+  tables used by the lexical index. The pre-opening ledger read checks the observed receipt and validates the
+  root lease because it can still write the retrieval layout. `initialize` runs the same unit of the binding,
+  with three additions after the start's work returns, inside the same entry of the root lease: the receipt's row is read and is the
   one this port observed, or the unit fails `root-binding-changed`; the layout of the account kinds is recorded, or
-  found recorded; and the layout of the index's rows. The root is validated after them, and the binding, both
-  layouts and the mark of the start are one block. The unit holds its caller (below). When it has committed, the
-  storage has what the start accepted: the receipt's row, and the binding's row where the start's work asked for the
+  found recorded; and the index layout and any adoption of an embedding manifest are prepared. The root is validated
+  after them. The binding, index and account changes, and the mark of the start are one block. The index is usable
+  only once that block succeeds. With a profiled opening, `initialize` prepares the dimension’s vector staging
+  table before the binding unit, repeatably and outside any unit. The engine cannot commit schema DDL with the
+  binding rows. A refused start may keep an empty table it prepared for the profile: it holds no row, is no part
+  of what the ports show, and the next start reuses it. Metadata and search operations never create tables.
+  The unit holds its caller (below). When it has committed, the storage has what the start accepted: the receipt's row, and the binding's row where the start's work asked for the
   binding, by `adopt` or by `stored`; a start in a mode that enforces no binding asks for none and has none compared.
   `ClickHouseRootBinding` by itself stays the port over the root's rows alone: it prepares neither the accounts nor
   the index, and its unit lets a cancelled caller go.
@@ -758,15 +775,11 @@ earlier-schema cases of `RuntimePostgresSuite`, `PostgresAdmissionSuite`, `Acqui
 `PoolWiringSuite`, `WideAudienceAuditSuite`, `LegacyFreeCheckSuite` and `WiringDiagnosticSuite`. A PostgreSQL leg
 needs the owned clusters of `manure/scripts/test-backend.sh` and fails without them; none skips.
 
-The third leg, on ClickHouse, as far as that storage is built (`ClickHouseLeg.scala`): `ClickHouseLeg` gives a
-deployment whose store is a database of its own on an owned ClickHouse server, with the two root ports over engines of
-their own, the observation, and the fixture's arrangements as rows it writes by hand; every other member of the
-fixture, and the fixture of a backend, fails by naming the slice that builds it (`NotOnClickHouseYet`). The leg offers
-nothing of `LegOffer`, so `RootBindingClickHouseSuite` runs twelve of the contract's fifteen cases: those that use the
-two ports and a deployment's store and nothing else. The other three need the fixture of a backend (S2-M2), a start of
-the service (S2-M3) and the sample of connected clients, which this store does not have: the fence's cases stand in
-its place. No bound of a case is declared for the leg: the slowest of the twelve took 1.4 s at a 1-minute load of 70,
-against munit's 30 s. `ClickHouseRootPortsSuite` (`src/test/scala/manure/storage/clickhouse`) holds what only this
+The ClickHouse leg (`ClickHouseLeg`, with suites in `storage/clickhouse/ClickHouseLegs.scala`) uses one database
+per case on the runner’s owned ClickHouse server. `RootMigrationContract` exercises the post-receipt write fence
+rather than client sampling; ClickHouse does not provide that sample to the service role. The sampling case in
+`RootBindingContract` is not registered.
+`ClickHouseRootPortsSuite` (`src/test/scala/manure/storage/clickhouse`) holds what only this
 store has: a database that was never laid out, or not to its end, or that holds one of the engine's two tables;
 another layout; the store's number, and a store that lost it; rows the storage did not write, by their bodies and by
 their typed columns; two engines at one head; an exclusive unit that writes nothing beside another engine's commit;
@@ -782,8 +795,7 @@ unit's bound on a clock the case moves, a refusal of the engine's queue), `Click
 (what `migrate` and `initialize` prepare, the fence by what each kind of start accepted, the root replaced while
 the unit prepares, the lease held at each statement of the preparations, a start cancelled inside its unit, an index
 it cannot lay out) and `ClickHouseUnitAccountsSuite`
-the accounts in the unit and the creator check. `RootBindingClickHouseServingSuite` runs the contract's twelve cases
-on the start-up port of a serving storage as well (`ClickHouseServingLeg`). In these no case is decided by real
+the accounts in the unit and the creator check. In these no case is decided by real
 time: a wait for the other side of a case has a guard of 20 s, as the engine's suites' waits have, which fails a
 case whose other side never comes. `ClickHouseUnitMeasurements` is no suite either: it prints the statements and the
 time of a start and of each kind of unit.
@@ -852,3 +864,32 @@ uses the **separate owned fixture administrator**, then transfers imported table
 ownership to the runtime role and grants only SELECT on migration control state.
 Helper failures never fall back to administrator-as-runtime or reset an arbitrary DB.
 `core`/`focused` scopes are iterative diagnostics, not release acceptance.
+
+### MongoDB storage
+
+`manure.storage.mongodb.MongoStorage` exposes metadata, search and startup over one `MongoStore` database and a
+payload-root lease; `MongoRootMigration` is the companion for root-identity commands. It stores artifact metadata,
+receipts, grants, recoverable external passwords, values and edits, per-version search snapshots, and the root
+binding and migration receipt. File bytes still belong to `Payloads`. Model measurements are not stored here.
+
+Every read uses a MongoDB snapshot. A writer runs once: the artifact, its index projection, and any account changes
+commit together, or none do. Collections and indexes are prepared outside transactions; the root binding, account
+and retrieval layout markers, and manifest adoption commit together in startup's binding unit. A stale serving
+process's next writing unit refuses `root-binding-changed` when a migration has changed the binding or receipt;
+serving wiring must observe `MongoStorage.fenced`. The migration adapter does not sample connected clients. Stop
+all servers before a root-identity command; the database fence does not fence filesystem work already in progress.
+Migration plans identify the MongoDB address and replica set without copying driver options.
+
+The runtime requires a replica set. Its production limits include a 45-second unit, 25,000 documents and 100,000
+index entries per unit, and a 16 MiB BSON document limit. The shared retrieval adapter also bounds the bytes it
+writes in one unit. Grant and snapshot cleanup runs in bounded parts; clearing receipts or deleting an artifact's
+values and edit history still has to fit in one unit. The cleaner pages over artifact IDs without reading manifests.
+A catalogue page scans metadata without manifests, retains a bounded top page using the shared catalogue policy,
+and hydrates only the selected artifacts. Search costs depend on the audience-scoped candidates and their pages of
+chunks or vectors, and on the preference documents scanned by the shared retrieval adapter; semantic ranking uses
+exact cosine scoring, not an approximate index.
+
+Run `nix develop .#chronicle --command bash manure/scripts/test-mongodb.sh` or the `mongodb` part of `test.sh`.
+The runner owns its replica set, each case uses a disposable database, and JUnit rejects failures, skips and empty
+runs. The fourteen contract legs are under `src/test/scala/manure/storage/mongodb/`. The cases specifically about
+sampling connected clients apply to the stores that offer that guard; MongoDB exercises its write fence instead.

@@ -17,14 +17,14 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
   private def put(collection: String): String = s"$collection update"
   private def insert(collection: String): String = s"$collection insert"
   private def remove(collection: String): String = s"$collection remove"
-  /** The authority of a claim: its job, its source, its owner's user and target, each by its id. */
-  private val authority = List(read(jobs), read("ch_sources"), read("ch_users"), read("ch_targets"))
+  /** The authority of a claim: its job, its source, its owner's user, target and preference, each by its id. */
+  private val authority = "ponygirls_indexing_preferences query" :: List(read(jobs), read("ch_sources"), read("ch_users"), read("ch_targets"))
   private val head = "ponygirls_store findAndModify"
   private val candidates = "IXSCAN { content: 1, source: 1, _id: 1 }"
   private def partial(stops: Vector[Int], chain: UUID): AnnotationPartial =
     AnnotationPartial(ProblemPassages.Decision(Vector(ProblemPassages.Part(ProblemPassages.Point(0, 0), ProblemPassages.Point(stops.last, 0), false, "synthetic goal", Nil))), 8, stops.last, stops.size, stops, chain)
 
-  test("what the operations of the ledger and of accepted work cost: each reads the claim's authority by four ids and then what its rule compares, by the keys of the window's ledger, of the window, of the run's coordinates and of a value's chunks, and writes the documents it changes with the store's head; an operation that finds nothing to change writes nothing; no statement reads the ledger, a window, accepted work or a value without an index") { MongoFixture { fixture =>
+  test("what the operations of the ledger and of accepted work cost: each reads the claim's authority by five ids and then what its rule compares, by the keys of the window's ledger, of the window, of the run's coordinates and of a value's chunks, and writes the documents it changes with the store's head; an operation that finds nothing to change writes nothing; no statement reads the ledger, a window, accepted work or a value without an index") { MongoFixture { fixture =>
     val storage = started(fixture); val log = new StatementLog(fixture)
     try {
       def cost(what: String, expected: List[String])(work: => Unit): Vector[Statement] = {
@@ -81,7 +81,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
       assertEquals((miss.last.plan, miss.last.documents, miss.last.answered), (Some(candidates), 0L, 0L))
       val reuse = cost("windowWork, another run's decision taken", authority ++ List(read(work), read(work), read(values)) ++ authority ++ List(read(work), read(work), insert(work), head))(
         assertEquals(storage.windowWork(next, decision(next, 0)), Some(WindowWork.Reused(value("decision 0")))))
-      List(reuse(5), reuse(12)).foreach(found => assertEquals((found.plan, found.keys, found.documents, found.answered), (Some(candidates), 1L, 1L, 1L), found.toString))
+      List(reuse(authority.size + 1), reuse(2 * authority.size + 4)).foreach(found => assertEquals((found.plan, found.keys, found.documents, found.answered), (Some(candidates), 1L, 1L, 1L), found.toString))
       cost("windowWork, the run's reference read", authority ++ List(read(work), read(work), read(values)))(assertEquals(storage.windowWork(next, decision(next, 0)), Some(WindowWork.Accepted(value("decision 0")))))
       cost("checkpoint, the run's reference read", authority ++ List(read(work), read(work), read(values)))(assertEquals(storage.checkpoint(next, decision(next, 0)), Some(value("decision 0"))))
       cost("windowDecision, nothing to take", authority ++ List(read(registry), read(work), read(work)))(assertEquals(storage.windowDecision(next, decision(next, 7), true), WindowDecision.Undecided))

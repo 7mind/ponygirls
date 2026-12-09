@@ -66,21 +66,24 @@ private[mongodb] object Claims {
   /** The owners a claim asks (`JobClaims`, ''Whom a claim asks''), in the store's order of their ids
     * ([[JobDocs.textOrder]]): enabled, indexing on, the target profile one of `profiles`. Two reads by id for one
     * owner, the users and the targets for all. */
-  def pairs(unit: ReadUnit, profiles: Set[String], scope: ClaimScope, indexing: Indexing): List[ClaimRule.Pair] = if (!indexing.allowed) Nil else {
+  def pairs(unit: ReadUnit, profiles: Set[String], scope: ClaimScope, indexing: String => Indexing): List[ClaimRule.Pair] = {
     val owners: Vector[(StoredUser, OwnerTarget)] = scope match {
       case ClaimScope.Owner(owner) => Users.get(unit, owner).zip(Targets.get(unit, owner)).toVector
       case ClaimScope.AllOwners =>
         val targets = Targets.all(unit)
         Users.all(unit).flatMap(user => targets.get(user.id).map(user -> _))
     }
-    owners.filter((user, target) => user.enabled && profiles(target.profile)).map((user, target) => ClaimRule.Pair(user.id, target.profile, target.epoch, indexing.epoch))
+    owners.filter((user, target) => user.enabled && profiles(target.profile)).flatMap { (user, target) =>
+      val policy = indexing(user.id)
+      Option.when(policy.allowed)(ClaimRule.Pair(user.id, target.profile, target.epoch, policy.epoch))
+    }
       .sortBy(_.owner)(using JobDocs.textOrder).toList
   }
 
   /** What a claim of `order` finds in the unit's state ([[Claims]]). `limits`: how many owners one statement names,
     * and how many Running jobs a claim judges: with more of them Running the claim is refused, `internal`, because
     * each decides what the rule may take. */
-  def read(unit: ReadUnit, profiles: Set[String], scope: ClaimScope, order: Order, indexing: Indexing, limits: JobLimits): Reading = {
+  def read(unit: ReadUnit, profiles: Set[String], scope: ClaimScope, order: Order, indexing: String => Indexing, limits: JobLimits): Reading = {
     val asking = pairs(unit, profiles, scope, indexing)
     if (asking.isEmpty) Reading(Nil, Map.empty, ClaimRule.Plan(Nil, Nil, None, false)) else {
       val judged = JobDocs.judged(unit)
@@ -172,7 +175,7 @@ private[mongodb] trait ClaimPorts extends JobClaims with StorageUnits {
   private def claimed(profiles: Set[String], scope: ClaimScope, leaseSeconds: Int, order: Claims.Order): Option[Claim] = {
     Check(profiles.nonEmpty && leaseSeconds >= 0, "invalid", "invalid claim profiles or lease")
     Check(profiles.subsetOf(executable.knownProfiles), "unavailable", "index policy is not executable; explicit rebuild required")
-    def found(unit: ReadUnit): Claims.Reading = Claims.read(unit, profiles, scope, order, ownersIndexing, limits.jobs)
+    def found(unit: ReadUnit): Claims.Reading = Claims.read(unit, profiles, scope, order, ownerIndexing(unit, _, None), limits.jobs)
     val (idle, superseding, taking, opened) = reading { unit =>
       val first = found(unit)
       val taking = first.plan.taken.map(taken => taken.job.source -> taken.job.revision)

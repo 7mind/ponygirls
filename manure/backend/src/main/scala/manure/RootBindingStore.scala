@@ -54,7 +54,8 @@ trait RootBindingStore:
     * embedding manifest is recorded and the index opened under that manifest's profile. All of it takes effect
     * together when the effect succeeds, or not at all: a failure of `work` leaves the store without the binding it
     * adopted, without that record and without that preparation. `work` is synchronous and its argument is not used
-    * after it returns.
+    * after it returns. A store whose schema changes are not transactional may keep an empty table it prepared for
+    * the profile: it holds no row, is no part of what the ports show, and the next start reuses it.
     *
     * With a `work` that adopts nothing this is schema-only as well: that, after `migrate`, is the whole of a
     * `migrate` run, which never adopts a payload root.

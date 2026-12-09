@@ -5,27 +5,26 @@ import blabber.auth.{AccountLayer, BlabberAuth, DeclaredIds, PublishedAuth, Stan
 import blabber.domain.ConfigFault
 import blabber.http.{Connections, Http, LiveCommits, LiveHub, LiveTiming, WebRoot}
 import blabber.retrieval.{MessageIndexer, PartBounds}
-import blabber.storage.{BlabberStorage, PostgresBlabberStorage, StoreOpening}
-import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StepHook, StoreAdmissions, StoreShape}
-import cats.effect.{ExitCode, IO, IOApp, Resource}
+import cats.effect.{ExitCode, IO, IOApp}
 import cats.syntax.all.*
 import com.comcast.ip4s.{Host, Port}
 import distage.*
+import izumi.distage.model.definition.Lifecycle
+import izumi.distage.model.exceptions.runtime.ProvisioningException
 import fs2.io.net.Network
 import java.nio.file.Path
 import java.time.{Clock, Duration}
 import org.http4s.ember.server.EmberServerBuilder
-import ponygirls.auth.{AccountFailure, ImperativeRuntime, PasswordHasher}
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ClickHouseStart, ClickHouseWait, EngineConfig}
-import ponygirls.retrieval.{AdoptedManifest, CandidatePolicy, EmbeddingSpace, ManifestLedger, RetrievalError}
-import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
-import ponygirls.runtime.{CatsIOInjector, DatabaseWait, JdbcDatabase, JdbcPoolSizing, StartFailure}
+import ponygirls.auth.{ImperativeRuntime, PasswordHasher}
+import ponygirls.clickhouse.ClickHouseStart
+import ponygirls.retrieval.{CandidatePolicy, RetrievalError}
+import ponygirls.runtime.{CatsIOInjector, StartFailure}
 import scala.concurrent.duration.*
 
 final class Services(val http: Http, val sweeper: Sweeper, val search: SearchService)
 
 object Main extends IOApp {
-  private val Service = "blabber"
+  private[blabber] val Service = "blabber"
   private val Commands = Set("serve", "migrate", "check-config")
 
   def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
@@ -38,11 +37,12 @@ object Main extends IOApp {
           // What every caller is judged against, from the start on: the storage's chat units judge under it, and the
           // account layer publishes every reload into it.
           val published = new PublishedAuth(auth)
-          opened(config, new Standing(() => published.current), address.nonEmpty).use { store =>
+          val standing = new Standing(() => published.current)
+          (awaited(config, standing, address.nonEmpty) *> opened(config, standing, address.nonEmpty).use { store =>
             // The layout needs no identity of the embedding endpoint and is the whole of `migrate`; `serve` then opens
             // the index of the store it laid out.
             indexStart(config, store).layout.flatMap(laid => address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, laid, store.fault, _)))
-          }
+          }).adaptError { case error: ProvisioningException => unprovisioned(error) }
         }
         }
       }.as(ExitCode.Success)
@@ -51,64 +51,26 @@ object Main extends IOApp {
 
   private final case class StageFailure(stage: String, port: Option[Int], error: Throwable) extends RuntimeException(stage, error)
   /** Names the start step that failed; the innermost stage wins, a failure outside every stage is `start`. */
-  private def staged(name: String, port: Option[Int] = None): PartialFunction[Throwable, Throwable] = { case error if !error.isInstanceOf[StageFailure] => StageFailure(name, port, error) }
-  private def stage[A](name: String, work: => IO[A], port: Option[Int] = None): IO[A] = IO.defer(work).adaptError(staged(name, port))
-  /** The selected store, opened for the process before its index has a profile: the store as a start opens its
-    * index (its storages, each laid out as a start lays it out, and its record of the embedding manifests its index
-    * was built with); and what ends a serving process from below the ports. A storage's layout is the storage's
-    * `migrate`, and on ClickHouse it names two refusals that the shared adapters
-    * make by failures of their own. `fault` fails when the store can no longer be continued from. The ClickHouse engine
-    * says so when its log contradicts itself or when it cannot tell what became of a unit whose block it sent
-    * (`store-fault`: every unit fails from then on, and the service must stop); PostgreSQL has no such state, and its
-    * `fault` never ends. */
-  private final class Opened(val opening: StoreOpening, val fault: IO[Nothing])
-  /** What a start on ClickHouse says of a store whose account rows, and whose index, are of a layout this binary does
-    * not know: fixed text, nothing of a row. */
-  private val AccountsOfAnotherLayout = "the account rows are of another layout"
-  private val IndexOfAnotherLayout = "the index is of another layout"
-  /** The one place that names a backend: the storage of the store the configuration selects, opened for the process;
-    * everything after it knows the storage's ports only. Either store is first waited for, bounded (stage
-    * `database-wait`), and then opened (stage `database`): PostgreSQL as the process's one pool, ClickHouse as the
-    * process's one engine with its production bounds and the storage's own admissions, derived from `maxConnections`
-    * ([[StoreAdmissions.production]]), which sends nothing before its first statement. The report lines
-    * of the wait and the stages are the same for both; the codes are each store's. `standing`: the rule by which a chat
-    * unit of work judges its caller, from the account reads of its own unit (on PostgreSQL the shared tables are in
-    * the chat database, on the chat transaction's connection; on ClickHouse the account rows are in the engine's
-    * table, read through the unit's view). */
-  private def opened(config: Config, standing: Standing, serving: Boolean): Resource[IO, Opened] = {
-    def waitLine(line: String): Unit = System.err.println(s"$Service $line")
-    config.store match {
-      case StoreConfig.Postgresql(section) =>
-        Resource.eval(stage("database-wait", IO.interruptibleMany(DatabaseWait.await(section.database, section.startWait, waitLine)))) *>
-          JdbcDatabase.service(section.database, poolSizing(section, serving)).adaptError(staged("database"))
-            .map(database => new Opened(PostgresBlabberStorage.opening(database, config.retrieval.policy, config.indexing, standing), IO.never))
-      case StoreConfig.ClickHouse(section) =>
-        // The engine's bounds are its production values but for its two admissions, which are the storage's: as many
-        // units that only read, units that may write and pulls may wait as the listener takes connections
-        // (`maxConnections`), since every attached session and every live socket holds one. The store's shape is
-        // production's for the engine's answer bound and the body limit. Nothing is put into the steps of the pulls.
-        val admissions = StoreAdmissions.production(config.maxConnections)
-        val bounds = admissions.over(EngineConfig.production(section.endpoint))
-        Resource.eval(stage("database-wait", IO.interruptibleMany(ClickHouseWait.await(section.endpoint, section.startWait, waitLine)))) *>
-          ClickHouseEngine.resource(bounds).adaptError(staged("database")).map { engine =>
-            val store = ClickHouseBlabberStorage.opening(engine, config.retrieval.policy, config.indexing, standing,
-              StoreShape.production(bounds.maxAnswerBytes, config.limits.bodyBytes), admissions, StepHook.None)
-            // The account adapter and the index refuse rows of a layout this binary does not know by failures of their
-            // own (`ClickHouseAccounts.initialize`; `ClickHouseRetrieval.OtherLayout`), which a start would call
-            // `internal`. Here each is named as chat rows of another layout are: a fault of the configuration. On this
-            // branch alone: no line of a start on PostgreSQL changes by it.
-            val named: PartialFunction[Throwable, Throwable] = {
-              case AccountFailure("config") => ConfigFault(AccountsOfAnotherLayout)
-              case RetrievalError("config", ClickHouseRetrieval.OtherLayout, _) => ConfigFault(IndexOfAnotherLayout)
-            }
-            val opening = new StoreOpening {
-              def unprofiled: IO[BlabberStorage] = store.unprofiled.adaptError(named)
-              def saved: IO[Option[AdoptedManifest]] = store.saved
-              def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = store.profiled(space, record).adaptError(named)
-            }
-            new Opened(opening, engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault)))
-          }
-    }
+  private[blabber] def staged(name: String, port: Option[Int] = None): PartialFunction[Throwable, Throwable] = { case error if !error.isInstanceOf[StageFailure] => StageFailure(name, port, error) }
+  private[blabber] def stage[A](name: String, work: => IO[A], port: Option[Int] = None): IO[A] = IO.defer(work).adaptError(staged(name, port))
+  /** The selected store, opened for the process before its index has a profile ([[Opened]]): the graph of the store
+    * modules ([[StoreModules]]) under the activation of the store the configuration selects. The only thing `Main`
+    * knows of a store is that activation. */
+  private def opened(config: Config, standing: Standing, serving: Boolean): Lifecycle[IO, Opened] =
+    CatsIOInjector().produceGet[Opened](storeGraph(config, standing, serving), StoreModules.activation(config))
+  /** The wait for the selected store to answer, run before anything of the store is acquired and cancelable. */
+  private def awaited(config: Config, standing: Standing, serving: Boolean): IO[Unit] =
+    CatsIOInjector().produceGet[StoreReadiness](storeGraph(config, standing, serving), StoreModules.activation(config)).use(_.await)
+  private def storeGraph(config: Config, standing: Standing, serving: Boolean): ModuleDef = new ModuleDef {
+    include(StoreModules.stores)
+    make[StoreInputs].fromValue(new StoreInputs(config, standing, serving))
+  }
+  /** The injector reports the failure of a binding as its own exception around the binding's: a start reports the
+    * binding's failure, as it did before the stores were bindings. */
+  private def unprovisioned(error: Throwable): Throwable = error match {
+    case provisioning: ProvisioningException =>
+      (Option(provisioning.getCause).toList ++ provisioning.getSuppressed.toList).map(unprovisioned).headOption.getOrElse(provisioning)
+    case other => other
   }
   /** A configuration fault's text is fixed text and member names. The ClickHouse engine's own failures and its start
     * wait's are named by the engine's module, by their codes. */
@@ -131,9 +93,6 @@ object Main extends IOApp {
   private val unobserved = new StartFailure.Unobserved(error => System.err.println(StartFailure.line(Service, "background", StartFailure.classify(error, known), None)))
   override protected def reportFailure(error: Throwable): IO[Unit] = IO(unobserved.report(error))
 
-  /** The process's one pool: serving, the configured sizing; `migrate`, the compatible pool opened on use. */
-  private def poolSizing(section: PostgresqlConfig, serving: Boolean): JdbcPoolSizing =
-    if (serving) section.pool else JdbcPoolSizing.compatible(section.database.limits)
   private def listener(config: Config): (Host, Port) =
     (Host.fromString(config.listenHost).getOrElse(throw ConfigFault("invalid configuration: listenHost")), Port.fromInt(config.listenPort).getOrElse(throw ConfigFault("invalid configuration: listenPort")))
 

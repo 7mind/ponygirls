@@ -71,10 +71,12 @@ final class MongoActivityTest extends munit.FunSuite {
     * user, of its target and of its target's profile, each by its id; of the owner's collectors, sources and jobs; of
     * the revisions' descriptions; and of the queue, which are every target, every user, every unfinished job and the
     * sources of the other owners' unfinished jobs. */
-  private val Viewer = List("ch_users query", "ch_targets query", "ch_profiles query")
+  private val Preference = "ponygirls_indexing_preferences query"
+  private val Viewer = List("ch_users query", "ch_targets query", "ch_profiles query", Preference)
   private val Owned = List("ch_collectors query", "ch_sources query", "ch_jobs query")
   private val Described = "ch_revisions query"
-  private val Queue = List("ch_targets query", "ch_users query", "ch_jobs query", "ch_sources query")
+  private val Epoch = List.fill(2)("ch_epochs query")
+  private val Queue = List("ch_targets query", "ch_users query") ++ List.fill(config.users.size)(Preference) ++ List("ch_jobs query", "ch_sources query")
 
   test("a read names at most a thousand revisions a statement and reads the others by further statements of its unit: an owner of 1,100 jobs of 110 sources, a job a revision, is read by one statement of its sources, one of its jobs and two of its revisions, each by an index, and the list with its total holds every job") { MongoFixture { fixture =>
     val storage = started(fixture)
@@ -85,7 +87,7 @@ final class MongoActivityTest extends munit.FunSuite {
     try {
       var first = Option.empty[ActivityJobsResult]
       val statements = log.during { first = Some(index.jobs("a", jobs(100, None))) }
-      assertEquals(statements.filterNot(_.further).map(_.named).toList, Viewer ++ Owned ++ List(Described, Described))
+      assertEquals(statements.filterNot(_.further).map(_.named).toList, Viewer ++ Owned ++ List(Described, Described) ++ Epoch)
       assert(!statements.exists(_.scanned), statements.toString)
       def answered(collection: String): Long = statements.filter(_.collection == collection).map(_.answered).sum
       assertEquals((answered("ch_sources"), answered("ch_jobs"), answered("ch_revisions")), (110L, 1100L, 1100L))
@@ -119,17 +121,23 @@ final class MongoActivityTest extends munit.FunSuite {
         assertEquals(statements.filter(_.scanned).map(_.named).toList, scans, what)
       }
       val ordinary = Viewer ++ Owned ++ List(Described)
-      cost("ActivityIndex.jobs, a page of an owner's 5 jobs", ordinary, Nil)(assertEquals(index.jobs("a", jobs(50, None)).total, 5L))
-      cost("ActivityIndex.summary, an owner's collectors", ordinary, Nil)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
-      cost("ActivityIndex.claimOrderSummary", ordinary ++ Queue, whole)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
-      cost("ActivityIndex.claimOrderJobs", ordinary ++ Queue, whole)(assertEquals(index.claimOrderJobs("a", claimed(50)).jobs.size, 5))
+      cost("ActivityIndex.jobs, a page of an owner's 5 jobs", ordinary ++ Epoch, Nil)(assertEquals(index.jobs("a", jobs(50, None)).total, 5L))
+      cost("ActivityIndex.summary, an owner's collectors", ordinary ++ Epoch, Nil)(assertEquals(index.summary(user, collectors).collectors.map(_.current.total).sum, 5L))
+      cost("ActivityIndex.claimOrderSummary", ordinary ++ Queue ++ Epoch, whole)(assertEquals(index.claimOrderSummary(user).queue.fresh.claimable, 5L))
+      cost("ActivityIndex.claimOrderJobs", ordinary ++ Queue ++ Epoch, whole)(assertEquals(index.claimOrderJobs("a", claimed(50)).jobs.size, 5))
+      val badCursor = jobs(50, Some("not an encoded cursor"))
+      val refused = log.during {
+        assertEquals(intercept[DomainError](index.jobs("a", badCursor)).code, "invalid")
+        assertEquals(intercept[DomainError](index.claimOrderJobs("a", ActivityClaimOrderJobsQuery(badCursor, None))).code, "invalid")
+      }
+      assert(!refused.exists(_.collection == "ch_epochs"), "a page that failed materialization did not reach its epoch check")
       // What the hints of an expression read: no profile is asked, and every statement of the read travels under its
       // bound, the reads of the viewer by its id among them.
       val hinted = log.during(assertEquals(index.read("a", at, 5.seconds).jobs.size, 5))
-      assertEquals(hinted.map(_.named).toList, Viewer.take(2) ++ Owned ++ List(Described))
+      assertEquals(hinted.map(_.named).toList, Viewer.take(2) ++ List(Preference) ++ Owned ++ List(Described))
       val store = ServerSuite.Limits.statement.toMillis
-      assertEquals(hinted.map(_.bound).toList, List.fill(6)(Some(5000L)))
-      assertEquals(log.during { index.jobs("a", jobs(50, None)); () }.map(_.bound).toList, List.fill(7)(Some(store)), "Activity's own reads have the store's bound of a statement")
+      assertEquals(hinted.map(_.bound).toList, List.fill(7)(Some(5000L)))
+      assertEquals(log.during { index.jobs("a", jobs(50, None)); () }.map(_.bound).toList, List.fill(10)(Some(store)), "Activity's own reads have the store's bound of a statement")
     } finally log.close()
   }}
 
