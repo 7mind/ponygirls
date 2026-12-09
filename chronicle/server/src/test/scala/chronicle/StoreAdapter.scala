@@ -385,7 +385,7 @@ enum StorePart {
     * steps over them (A3). */
   case Publications
   /** The account plane and the owner's mutations: sharing, an owner's indexing choice, sessions and tokens, purge,
-    * retry, rebuild and the profile switch (A5). */
+    * retry, the mass retry, rebuild and the profile switch (A5). */
   case Accounts
   /** Part uploads: the uploads' port with its hooks (ContractStore.uploads, uploadRecord, stagedMessages, held) and
     * the maintenance's sweep of ended attempts (A6). */

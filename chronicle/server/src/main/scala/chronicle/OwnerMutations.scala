@@ -75,7 +75,16 @@ import java.util.UUID
   * credential and the plan are of that one state too.
   *
   * '''The views of a unit''', '''no unit inside a unit''', '''the order of what a unit takes''' and '''the failures
-  * of the store''' are as [[AccountUnits]] states them: a unit of this port is a unit of those. */
+  * of the store''' are as [[AccountUnits]] states them: a unit of this port is a unit of those.
+  *
+  * '''The stores.''' PostgreSQL has the port ([[PostgresOwnerMutations]]), and so has the in-memory archive of the
+  * contract suites: every member, with its contract cases on both. Chronicle's storage on ClickHouse and its storage
+  * on MongoDB build no owner's mutations at all, so they have none of the members: of the two that the mass retry
+  * added, neither its plan ([[massRetryPlan]]) nor its apply ([[OwnerUnit.massRetry]]), as they have neither the plan
+  * nor the apply of the retry of failed jobs. On ClickHouse the port comes with the account plane (slice A5 of that
+  * storage's design); the storage on MongoDB answers `NotBuilt` for the port and names no unit that would build it
+  * (`storage.mongodb.UnbuiltPorts.mutations`). The contract cases of the port are cases of the stores that have the
+  * account plane, and no case of those two stores. */
 trait OwnerMutations {
   /** One unit of work of `owner` that may write. It has taken the owner's mutation mutex when `work` begins. */
   def mutate[A](owner: String)(work: OwnerUnit => A): A
