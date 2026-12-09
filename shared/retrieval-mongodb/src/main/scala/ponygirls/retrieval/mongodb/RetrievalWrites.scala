@@ -87,10 +87,48 @@ private[mongodb] object UnitCounts {
   * exist (a job names the pages of the vectors it may yet be given): it counts against the bound as a deleted
   * document all the same, since the count is taken before anything is read of it. */
 private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteUnit) extends RetrievalViews(index, unit) with RetrievalUnit {
-  def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit =
-    throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit = {
+    sourceId(id)
+    RetrievalChecks(id.nonEmpty && expectedVersion.nonEmpty, "invalid", "invalid source description")
+    encodable(expectedVersion)
+    val pairs = ProjectionAttribute.canonical(attributes)
+    audience.foreach(encodable)
+    val expires = expiresAt.map(Moment.code)
+    checkRule()
+    val key = keyOf(id)
+    source(key).filter(_.head.nonEmpty).foreach { old =>
+      RetrievalChecks(old.version == expectedVersion, "conflict", "source head version changed")
+      val next = old.copy(attributes = pairs, audience = audience.toVector.sorted, eligible = eligible, archived = archived, expires = expires)
+      make(Vector(left(key, old, next)), projection = true)
+    }
+  }
+
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = {
+    SourceAdmission.checkKey(account)
+    val key = keyOf(account)
+    admission(MongoRetrieval.AdmissionAccounts, Doc("_id" -> Doc.text(key)), key, enabled, 1L)
+  }
+
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = {
+    SourceAdmission.checkKey(account)
+    SourceAdmission.checkKey(group)
+    val owner = keyOf(account)
+    val encodedGroup = Keys.base64(group)
+    val key = s"$owner/$encodedGroup"
+    val edge = Doc("_id" -> Doc.text(key), "account" -> Doc.text(owner), "group" -> Doc.text(encodedGroup))
+    admission(MongoRetrieval.AdmissionEdges, edge, key, member, 2L)
+  }
+
+  private def admission(collection: String, document: BsonDocument, key: String, present: Boolean, entries: Long): Unit = {
+    checkRule()
+    val facts = unit.in(collection)
+    val held = facts.get(key)
+    if (held.nonEmpty != present) {
+      admit(1L, entries, if (present) Encoded.bytes(document).toLong else 0L, (0L, 0L))
+      if (present) facts.insert(document)
+      else if (!facts.delete(key)) throw MongoFailure.stored(collection, "_id")
+    }
+  }
   import MongoRetrieval.{Chunks, Layouts, Sources, Vectors}
   private val limits = index.limits
   private def newId(): String = UUID.randomUUID().toString

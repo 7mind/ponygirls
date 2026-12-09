@@ -49,7 +49,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   protected val queries: RetrievalQueries = index.queries
   protected val controls: Boolean = index.controlsIndexing
   private def sources: Reads = unit.in(Sources)
-  protected def checkRule(): Boolean = MongoRetrieval.checkRule(unit, index.namespace, index.ns)
+  private[mongodb] def checkRule(): Boolean = MongoRetrieval.checkRule(unit, index.namespace, index.ns)
 
   protected def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value), "invalid", "invalid Unicode retrieval value")
   /** A source id that a caller names: within its bound ([[RetrievalChecks.sourceId]]) and encodable, else `invalid`,
@@ -106,7 +106,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     * ([[Preference.of]]). So a document that is not what [[PreferenceDocuments]] states fails the statement
     * `stored-row`, whoever's it is: none is passed over, and none decides by a value it does not hold. */
   protected def allowance(): Allowance = allowance(None)
-  private def allowance(budget: Option[SearchBudget]): Allowance = index.preferences match {
+  private[mongodb] def allowance(budget: Option[SearchBudget], check: () => Unit = () => ()): Allowance = index.preferences match {
     case None => Allowance.Everyone
     case Some(documents) =>
       val range = Doc("_id" -> Doc("$gte" -> Doc.text(documents.prefix), "$lt" -> Doc.text(documents.prefix + RetrievalViews.AfterKeys)))
@@ -114,7 +114,9 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
       val fields = RetrievalViews.PreferenceFields
       budget.foreach(_.admit(rows, Seq(Doc("$match" -> range), Doc("$project" -> fields)), None))
       val marked = Vector.newBuilder[String]
+      check()
       rows.foreach(Query(range).projected(fields)) { raw =>
+        check()
         val found = Stored(documents.collection, raw)
         if (Preference.of(found).allows(documents.defaultEnabled) != documents.defaultEnabled) marked += found.id
       }
@@ -235,11 +237,8 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   protected def projecting(source: SourceProjection, held: String => Option[SourceDoc]): Projecting = {
     RetrievalChecks.sourceId(source.id)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
-    if (source.attributes.map(_.key).distinct.size != source.attributes.size) {
-      RetrievalChecks(source.attributes.distinct.size == source.attributes.size, "invalid", "duplicate projection attribute pair")
-      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-    }
-    if (source.admissionOwner.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+    val pairs = ProjectionAttribute.canonical(source.attributes)
+    source.admissionOwner.foreach(SourceAdmission.checkKey)
     val expires = source.expiresAt.map(Moment.code)
     val owners = if (controls) source.owners else Set.empty[String]
     (List(source.id, source.version) ++ owners).foreach(encodable)
@@ -253,16 +252,16 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
       RetrievalChecks(!controls || document.version != source.version || document.owners.isEmpty || document.owners == keys, "conflict", "source version reused with different indexing owners")
     }
     val changed = old.forall(document => document.version != source.version || document.target != target || document.head.isEmpty)
-    (source.attributes.map(_.value.value) ++ source.audience).foreach(encodable)
+    source.audience.foreach(encodable)
     if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer ++ chunk.segments).foreach(encodable))
-    val projected = old.getOrElse(SourceDoc(source.version, digest, target, 0L, None, parked = false, None, eligible = true, archived = false, None, Vector.empty, Vector.empty, Vector.empty, None, None))
+    val projected = old.getOrElse(SourceDoc(source.version, digest, target, 0L, None, parked = false, None, eligible = true, archived = false, None, Vector.empty, Vector.empty, Vector.empty, None, None, None))
       .copy(eligible = source.eligible, archived = source.archived, expires = expires, owners = keys, audience = source.audience.toVector.sorted,
-        attributes = source.attributes.map(attribute => SourceDoc.attribute(attribute.key.value, attribute.value.value)).sorted)
+        attributes = pairs, admissionOwner = source.admissionOwner.map(keyOf))
     Projecting(source, key, keys, target, digest, old, changed, projected)
   }
 
-  def values(query: ValuesQuery): List[ValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-  def facets(query: FacetsQuery): List[FacetValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def values(query: ValuesQuery): List[ValueCount] = new RetrievalValues(index, unit, this).values(query)
+  def facets(query: FacetsQuery): List[FacetValueCount] = new RetrievalValues(index, unit, this).facets(query)
 
   /** The sources' documents read together ([[held]]) and `put`'s own checks over them ([[projecting]]). The owners'
     * preferences are read only where a head that is kept is parked, together for all of them. A publication is in
@@ -270,9 +269,6 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   def outstanding(sources: Seq[SourceProjection]): Outstanding = {
     checkRule()
     RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
-    if (sources.exists(source => source.admissionOwner.nonEmpty ||
-      (source.attributes.distinct.size == source.attributes.size && source.attributes.distinctBy(_.key).size != source.attributes.size)))
-      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     // A text that can name no source (beyond the bound of an id, or not encodable) has no key: `put` would refuse it,
     // so it is outstanding, and nothing is read for it.
     val keys = sources.map(source => Option.when(names(source.id))(keyOf(source.id)))
@@ -341,24 +337,50 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     }
   }
 
-  /** The checks of a query's principals, time and filters that precede every read, and its scope as the statements
-    * take it. */
-  private def scopeOf(query: RetrievalQuery): Scope = {
-    val (principals,filters)=query.legacyScope
-    Principals.check(principals)
-    val now = Moment.code(query.now)
-    principals.values.foreach(encodable)
-    filters.foreach { case AttributeFilter.Equal(_, value) => encodable(value.value) }
-    Scope(principals.values.toVector.sorted, filters.map { case AttributeFilter.Equal(key, value) => SourceDoc.attribute(key.value, value.value) }.distinct.sorted, query.includeArchived, now)
+  private def scopeOf(scope: RetrievalScope): RetrievalScopePlan = new RetrievalScopePlan(queries, index.ns, scope, unit, () => None)
+
+  /** Seek pages of identities, not payload. The continuation is independent of whether the local predicates match. */
+  private[mongodb] def keysIn(scope: RetrievalScopePlan, clauses: Seq[BsonDocument], within: () => Option[FiniteDuration]): Iterator[Vector[String]] = {
+    import RetrievalScopePlan.keep
+    Iterator.unfold(Option.empty[String]) { after =>
+      val seek = after.map(key => Doc("_id" -> Doc("$gt" -> Doc.text(key))))
+      val page = sources.aggregate(scope.pipeline(clauses ++ seek) ++ Vector(keep("_id"), Doc("$sort" -> queries.byKey),
+        Doc("$limit" -> Doc.int(RetrievalViews.ScopeKeysPerRead))), within()).map(Stored(Sources, _).id)
+      page.lastOption.map(key => (page, Some(key)))
+    }
+  }
+
+  private case class LocalSelection(fields: Vector[String], accepts: Stored => Boolean)
+  private final class Selection(scope: RetrievalScopePlan, clauses: Seq[BsonDocument], local: Option[LocalSelection]) {
+    import RetrievalScopePlan.matching
+    val scans: Boolean = scope.local || local.nonEmpty
+    def batches: Iterator[Seq[BsonDocument]] = {
+      if (!scans) Iterator.single(scope.pipeline(clauses))
+      else keysIn(scope, clauses, () => None).flatMap { keys =>
+        val admitted = Vector.newBuilder[String]
+        val fields = (scope.localFields ++ local.toVector.flatMap(_.fields)).distinct
+        sources.foreach(Query(queries.keyed(keys)).projected(Doc(fields.map(_ -> Doc.int(1))*))) { raw =>
+          val stored = Stored(Sources, raw)
+          if (scope.accepts(stored) && local.forall(_.accepts(stored))) admitted += stored.id
+        }
+        val batch = admitted.result()
+        Option.when(batch.nonEmpty)(Vector(matching(queries.keyed(batch))))
+      }
+    }
+  }
+
+  private def allowedSelection(scope: RetrievalScopePlan, clauses: Vector[BsonDocument], field: String, allowance: Allowance): Selection = {
+    if (allowance.embedded) new Selection(scope, clauses ++ queries.allowed(field, allowance), None)
+    else if (field == "owners") new Selection(scope, clauses, Some(LocalSelection(Vector("owners"), row => allowance.allows(row.texts("owners")))))
+    else new Selection(scope, clauses, Some(LocalSelection(Vector("pub.owners"), row => allowance.allows(row.nested("pub").texts("owners")))))
   }
 
   def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
     checkRule()
-    Principals.check(query.principalsForLegacyScope)
-    RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1 && query.filters.size <= RetrievalUnit.MaxFilters, "invalid", "invalid retrieval query")
+    RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
-    val scope = scopeOf(query)
+    val scope = scopeOf(query.scope)
     def checkText(): Unit = RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
     val budget = new SearchBudget(index.searchLimits)
     if (!semantic) {
@@ -387,13 +409,19 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
       }
     case _ => Vector.empty
   }
-  private def references(filter: BsonDocument, path: String, clauses: Vector[Vector[BsonBinary]], budget: SearchBudget): Vector[Ref] = {
-    val rows = queries.wordCandidates(filter, path, clauses, budget.probe)
-    budget.fetch(sources, rows, Some(Doc("$size" -> Doc.text("$ordinals")))).flatMap { raw =>
+  private def references(selection: Selection, path: String, words: Vector[Vector[BsonBinary]], budget: SearchBudget): Vector[Ref] = {
+    var count = 0L
+    selection.batches.flatMap { selected =>
+      val rows = queries.wordCandidates(selected, path, words, budget.probe)
+      budget.fetch(sources, rows, Some(Doc("$size" -> Doc.text("$ordinals"))))
+    }.flatMap { raw =>
       val stored = Stored(Sources, raw)
       val id = stored.id
-      Fields.ints(stored, "ordinals").map(Ref(id, _))
-    }.sortBy(_.key)
+      val ordinals = Fields.ints(stored, "ordinals")
+      count += ordinals.size
+      budget.check(count)
+      ordinals.map(Ref(id, _))
+    }.toVector.sortBy(_.key)
   }
   private def metadata(refs: Vector[Ref], path: String, budget: SearchBudget): Map[String, Stored] = {
     val projection = if (path == "pub.chunks") Doc("pub.chunks" -> Doc.int(1), "pub.id" -> Doc.int(1), "pub.job" -> Doc.int(1),
@@ -437,13 +465,13 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     }.toList
   }
 
-  private def lexical(scope: Scope, plan: LexPlan, query: RetrievalQuery, budget: SearchBudget): RetrievalPage = {
+  private def lexical(scope: RetrievalScopePlan, plan: LexPlan, query: RetrievalQuery, budget: SearchBudget): RetrievalPage = {
     val head = if (controls) "head" else "indexed"
-    val filter = queries.all(queries.scope(scope) ++ queries.allowed("owners", allowance(Some(budget))) :+ Doc(s"$head.count" -> Doc("$gt" -> Doc.int(0))))
+    val selection = allowedSelection(scope, Vector(Doc(s"$head.count" -> Doc("$gt" -> Doc.int(0)))), "owners", allowance(Some(budget)))
     val found = plan.predicate match {
       case Predicate.NoChunks => Vector.empty
       case _ =>
-        val refs = references(filter, head, requiredKeys(plan, positiveOnly = false), budget)
+        val refs = references(selection, head, requiredKeys(plan, positiveOnly = false), budget)
         evaluate(refs, head, plan, budget).flatMap((ref, score) => score.map(ref -> _)).groupBy(_._1.source).valuesIterator
           .map(_.minBy((ref, score) => (-score, ref.n))).toVector.sortBy((ref, score) => (-score, ref.key))
     }
@@ -464,16 +492,38 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
       pages.map((ref, page) => ref -> distances.getOrElse((page, ref.n), throw MongoFailure.stored(Vectors, "held")))
     }.toMap
 
-  private def ranked(scope: Scope, configured: RetrievalProfile, wanted: Array[Float], plan: Option[LexPlan], query: RetrievalQuery, budget: SearchBudget): RetrievalPage = {
+  private def ranked(scope: RetrievalScopePlan, configured: RetrievalProfile, wanted: Array[Float], plan: Option[LexPlan], query: RetrievalQuery, budget: SearchBudget): RetrievalPage = {
     val allowance = this.allowance(Some(budget))
-    val pending = sources.count(queries.pending(scope, configured.id, allowance), None)
-    val served = queries.all(queries.scope(scope) ++ queries.served(configured.id, allowance))
-    val nearestRows = queries.nearest(served, wanted, index.candidatesPerLeg.min(budget.probe))
-    val nearest = budget.fetch(sources, nearestRows, Some(Doc.int(1))).map { raw =>
+    val counted = Doc("$count" -> Doc.text("n"))
+    val pendingSelection = if (allowance.embedded) new Selection(scope, Vector(queries.pending(configured.id, allowance)), None)
+      else new Selection(scope, Vector.empty, Some(LocalSelection(Vector("owners", "version", "pub.profile", "pub.version", "pub.owners"), row =>
+        allowance.allows(row.texts("owners")) && !Fields.nested(row, "pub").exists(pub =>
+          pub.text("version") == row.text("version") && pub.text("profile") == configured.id && allowance.allows(pub.texts("owners"))))))
+    val pending = pendingSelection.batches.flatMap { selected =>
+      sources.aggregate(selected :+ counted, None).map(raw => Fields.number(Stored(Sources, raw), "n").longValue)
+    }.sum
+    val served = allowedSelection(scope, queries.served(configured.id, Allowance.Everyone), "pub.owners", allowance)
+    val windowSize = index.candidatesPerLeg.min(budget.probe)
+    def candidate(raw: BsonDocument): (Ref, Double) = {
       val stored = Stored(Sources, raw)
       val best = stored.nested("best")
       Ref(stored.id, best.int("n")) -> Fields.number(best, "d").doubleValue
-    }.toMap
+    }
+    val nearest = if (!served.scans) {
+      val rows = queries.nearestWindow(queries.nearest(served.batches.next(), wanted), windowSize)
+      budget.fetch(sources, rows, Some(Doc.int(1))).map(candidate).toMap
+    } else {
+      val order = Ordering.by[(Ref, Double), (Double, (String, Int))]((ref, distance) => (distance, ref.key))
+      val top = mutable.PriorityQueue.empty[(Ref, Double)](using order)
+      served.batches.foreach { selected =>
+        budget.fetch(sources, queries.nearest(selected, wanted), None).iterator.map(candidate).foreach { one =>
+          top.enqueue(one)
+          if (top.size > windowSize) top.dequeue()
+        }
+      }
+      budget.check(top.size)
+      top.iterator.toMap
+    }
     val (matching, credits) = plan.fold((Vector.empty[Ref], Map.empty[Ref, Long])) { compiled =>
       val clauses = requiredKeys(compiled, positiveOnly = true)
       val words = if (clauses.isEmpty) Vector.empty else references(served, "pub.chunks", clauses, budget)
@@ -498,10 +548,12 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = visibleSource(query, hit.id, Some(hit))
   private def visibleSource(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = {
     checkRule()
-    val scope = scopeOf(query)
+    val scope = scopeOf(query.scope)
     def scoped(found: SourceDoc => Boolean): Boolean = {
       sourceId(id)
-      source(keyOf(id)).filter(scope.holds).exists(found)
+      val key = keyOf(id)
+      val selected = sources.aggregate(scope.pipeline(Vector(queries.keyed(Vector(key)))) :+ RetrievalScopePlan.keep(("_id" +: scope.localFields)*), None)
+      selected.exists(raw => scope.accepts(Stored(Sources, raw))) && source(key).exists(found)
     }
     def pinned(): Unit = hit.foreach(named => encodable(named.version))
     if (!controls) scoped(_ => true)
@@ -525,6 +577,7 @@ private[mongodb] object RetrievalViews {
   val AfterKeys = "{"
   /** What a preference document is read for. */
   val PreferenceFields: BsonDocument = Doc("choice" -> Doc.int(1), "override" -> Doc.int(1), "epoch" -> Doc.int(1))
+  val ScopeKeysPerRead = 128
   val SearchChunksPerRead = 256
   val SearchPagesPerRead = 8
   val NanosPerMicro = 1000

@@ -3,17 +3,6 @@ package ponygirls.retrieval.mongodb
 import org.bson.{BsonBinary, BsonDocument, BsonNull, BsonValue}
 import ponygirls.mongodb.Doc
 
-/** The scope of a query as the statements take it: its principals, its filters as elements of a source's `attributes`
-  * ([[SourceDoc.attribute]]) and its time ([[Moment.code]]). */
-private[mongodb] final case class Scope(principals: Vector[String], filters: Vector[String], includeArchived: Boolean, now: String) {
-  private val labels = principals.toSet
-  /** Whether the source is in the scope: eligible, not archived unless the query includes archived sources, not
-    * expired at the query's time, with a principal of the query in its audience and an attribute equal to each
-    * filter. What [[RetrievalQueries.scope]] asks of the server, for one document that was read. */
-  def holds(source: SourceDoc): Boolean =
-    source.eligible && (includeArchived || !source.archived) && source.expires.forall(_ > now) && source.audience.exists(labels) && filters.forall(source.attributes.contains)
-}
-
 /** Which sets of owners allow indexing, at the state of one unit: the accounts whose preference documents decide
   * against the service's default, read once for a call that asks about many sources. */
 private[mongodb] enum Allowance {
@@ -23,19 +12,31 @@ private[mongodb] enum Allowance {
   case Unless(refusing: Vector[String])
   /** The service's default refuses: a set is allowed when it has an owner and every one of them is of `allowing`. */
   case Only(allowing: Vector[String])
+  private lazy val marked: Set[String] = this match {
+    case Everyone => Set.empty
+    case Unless(refusing) => refusing.toSet
+    case Only(allowing) => allowing.toSet
+  }
+  /** Reserve space for two copies in pending, the explicit set, predicate operands and the ranking pipeline. */
+  def embedded: Boolean = marked.iterator.map(key => Encoded.utf8(key).toLong + Allowance.EntryOverhead).sum <= Allowance.CommandBytes
   def allows(owners: Vector[String]): Boolean = this match {
     case Everyone => true
-    case Unless(refusing) => owners.nonEmpty && !owners.exists(refusing.contains)
-    case Only(allowing) => owners.nonEmpty && owners.forall(allowing.contains)
+    case Unless(_) => owners.nonEmpty && !owners.exists(marked)
+    case Only(_) => owners.nonEmpty && owners.forall(marked)
   }
+
+}
+
+private[mongodb] object Allowance {
+  private val EntryOverhead = 16
+  private val CommandBytes = 256L * 1024
 }
 
 /** The filters and pipelines of the index's statements over one namespace (`ns`: its key).
   *
-  * Every statement that selects sources begins with the namespace and reads the collection through one of its two
-  * indexes: `audience` for a scope, `queue` for a claim. A page of chunks or of vectors is read by its `_id` alone,
-  * which a stage computes from the source's document ([[chunkPages]], [[vectorPages]]). Scope and the owners'
-  * preferences are in the first stage of each statement, before any candidate is taken, counted or limited.
+  * Source queries begin with the namespace: principal queries can use `audience`, and claims use `queue`.
+  * A page of chunks or vectors is read by its `_id`, which a stage computes from the source
+  * ([[chunkPages]], [[vectorPages]]). Scope and indexing consent precede all ranking and counting.
   *
   * A filter is a list of clauses, joined by `$and` where it is sent: no two clauses share a document, so none can
   * replace another's operator. */
@@ -50,11 +51,6 @@ private[mongodb] final class RetrievalQueries(ns: String) {
 
   /** No expiry, or one after `now`: both are [[Moment.code]]s, which order as their numbers do. */
   def unexpired(now: String): BsonDocument = any(Doc("expires" -> BsonNull.VALUE), Doc("expires" -> Doc("$gt" -> Doc.text(now))))
-  /** The sources in a query's scope ([[Scope.holds]]). */
-  def scope(scope: Scope): Vector[BsonDocument] =
-    Vector(namespace, Doc("eligible" -> Doc.flag(true))) ++ Option.when(!scope.includeArchived)(Doc("archived" -> Doc.flag(false))) ++
-      Vector(Doc("audience" -> Doc("$in" -> Doc.texts(scope.principals)))) ++ Option.when(scope.filters.nonEmpty)(Doc("attributes" -> Doc("$all" -> Doc.texts(scope.filters)))) :+
-      unexpired(scope.now)
   /** The owners under `field` allow indexing ([[Allowance.allows]]): there is one, and each of them allows. */
   def allowed(field: String, allowance: Allowance): Vector[BsonDocument] = allowance match {
     case Allowance.Everyone => Vector.empty
@@ -67,8 +63,8 @@ private[mongodb] final class RetrievalQueries(ns: String) {
   val current: BsonDocument = Doc("$expr" -> op("$eq", Doc.text("$pub.version"), Doc.text("$version")))
   /** The sources in scope, allowed by their owners, whose head has no publication of its own version that `served`
     * would read: a semantic query's `pending`. */
-  def pending(scope: Scope, profile: String, allowance: Allowance): BsonDocument =
-    all(this.scope(scope) ++ allowed("owners", allowance) :+ Doc("$nor" -> Doc.array(List(all(served(profile, allowance) :+ current)))))
+  def pending(profile: String, allowance: Allowance): BsonDocument =
+    all(allowed("owners", allowance) :+ Doc("$nor" -> Doc.array(List(all(served(profile, allowance) :+ current)))))
 
   /** The jobs of `profile`'s queue that a claim may take, by the documents of their sources: not expired at `expiry`
     * (the caller's clock), allowed by their owners, and due. A queued job is due when its earliest retry is not after
@@ -113,7 +109,7 @@ private[mongodb] final class RetrievalQueries(ns: String) {
 
   /** Candidate identities only. For split keys, intersect each slice with the query's keys before collecting the
     * union by ordinal. No negative predicate or final rank ever uses these digests. */
-  def wordCandidates(filter: BsonDocument, head: String, clauses: Vector[Vector[BsonBinary]], maximum: Int): Seq[BsonDocument] = {
+  def wordCandidates(scope: Seq[BsonDocument], head: String, clauses: Vector[Vector[BsonBinary]], maximum: Int): Seq[BsonDocument] = {
     val keyField = s"pieces.${LexicalPages.KeysField}"
     val ordinal = "pieces.n"
     val selected = if (clauses.isEmpty || clauses.exists(_.isEmpty)) List(
@@ -130,8 +126,7 @@ private[mongodb] final class RetrievalQueries(ns: String) {
     }
     val pageCandidates = List(keep(Seq(ordinal, if (clauses.isEmpty || clauses.exists(_.isEmpty)) "pieces.id" else keyField)), unwind("$pieces")) ++
       selected :+ limit(maximum)
-    Seq(
-      Doc("$match" -> filter),
+    scope ++ Seq(
       set("pages", chunkPages(head)),
       keep(Seq("pages")),
       lookup(MongoRetrieval.Chunks, "pages", "found", None, pageCandidates),
@@ -139,16 +134,16 @@ private[mongodb] final class RetrievalQueries(ns: String) {
   }
 
   /** The nearest sources, each by its nearest chunk, with ties by source key and ordinal. */
-  def nearest(filter: BsonDocument, vector: Array[Float], window: Int): Seq[BsonDocument] = Seq(
-    Doc("$match" -> filter),
+  def nearest(scope: Seq[BsonDocument], vector: Array[Float]): Seq[BsonDocument] = scope ++ Seq(
     set("pages", vectorPages),
     lookup(MongoRetrieval.Vectors, "pages", "best", None, List(
       unwind("$held"),
       Doc("$project" -> Doc("_id" -> Doc.int(0), "n" -> Doc.text("$held.n"), "d" -> distance(vector))),
       sort("d" -> 1, "n" -> 1), limit(1))),
     unwind("$best"),
-    sort("best.d" -> 1, "_id" -> 1), limit(window), keep(Seq("best")))
+    keep(Seq("best")))
 
+  def nearestWindow(rows: Seq[BsonDocument], window: Int): Seq[BsonDocument] = rows ++ Seq(sort("best.d" -> 1, "_id" -> 1), limit(window))
   /** The distances of word-window candidates use the same cosine as the nearest leg. */
   def distances(pages: Iterable[String], ordinals: Iterable[Int], vector: Array[Float]): Seq[BsonDocument] = Seq(
     Doc("$match" -> keyed(pages)), unwind("$held"),
