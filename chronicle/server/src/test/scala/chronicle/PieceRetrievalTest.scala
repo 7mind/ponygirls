@@ -343,6 +343,29 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       try assertEquals((sessions("a"),sessions("b")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
       assertEquals(sessions("a"),f.admitted)
     },
+    "specified: unit AL (the admitted list), C1: the sessions that the statement of way Index has in admitted, without a filter and without a scope, are the sessions of the relation and of today's corpus, one row a session: by meaning, in hybrid mode without a word and with one; for each reader, with an owner's indexing off, with an owner disabled and with the reader disabled" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      /** The sessions `reader` is admitted to by the relation: those of today's corpus and, one row a session,
+        * those of `admitted` in the statement of way Index of each text. */
+      def sessions(reader: String): Set[UUID] = {
+        val built=admission(s,reader)
+        val rows=admittedRows(s,built).keySet
+        assertEquals(rows,corpus(s,reader,none,None)._2,s"$reader: today's corpus")
+        for(text <- List(semantic,wordless,hybrid("needle"))) {
+          val listed=ids(s,module.candidates(built,text,form,VectorWay.Index),"admitted")
+          assertEquals((listed.distinct.size,listed.toSet),(listed.size,rows),s"$reader, ${text.mode}, ${text.words.fold("no word")(_ => "a word")}: one row a session, and the relation's sessions")
+        }
+        rows
+      }
+      assertEquals((sessions("a"),sessions("b"),sessions("c")),(f.admitted,f.admitted,Set(f.unread)))
+      s.chooseIndexing("b",false)
+      try assertEquals((sessions("a"),sessions("b")),(f.own,f.own)) finally s.chooseIndexing("b",true)
+      s.disable("b")
+      try assertEquals((sessions("a"),sessions("b")),(f.own,Set.empty[UUID])) finally s.enable("b")
+      s.disable("a")
+      try assertEquals((sessions("a"),sessions("b")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
+      assertEquals(sessions("a"),f.admitted)
+    },
     "specified: OR.R6, OR.R7 (authorization): in each way, in each mode and under each filter and scope the vector leg and the count have the reader's admitted pieces and no other, each at its distance, where every row of a session the reader may not read and of a tombstone holds the word and lies nearer the query than every admitted piece, and rows of a session without a published generation, of a replaced generation and superseded rows are stored beside them" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       val nearest=oracle(s,"a").head.distance
@@ -380,6 +403,11 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       compared("c, a scope of every session","c",none,Some(everything),Set(f.unread))
       s.chooseIndexing("b",false)
       try { compared("a, b's indexing off","a",none,None,f.own); compared("a, b's indexing off, a scope","a",none,Some(everything),f.own) } finally s.chooseIndexing("b",true)
+      // An owner disabled, and the reader disabled (unit AL, C2).
+      s.disable("b")
+      try { compared("a, b disabled","a",none,None,f.own); compared("b, b disabled","b",none,None,Set.empty) } finally s.enable("b")
+      s.disable("a")
+      try { compared("a, a disabled","a",none,None,Set.empty); compared("b, a disabled","b",none,None,Set(f.shared,f.sharedRare)) } finally s.enable("a")
     },
     "specified: OR.R8, OR.R9 (authorization): in each form the word leg reads the reader's admitted pieces that hold the words and no other, where rows of sessions the reader may not read, of a tombstone, of a session without a published generation, of a replaced generation and superseded rows hold them too; and no such row is a candidate" -> { (s,f) =>
       // Enough admitted pieces for a window, so that the word leg reads; and sessions of the other owner, so that
