@@ -59,8 +59,9 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
       RetrievalChecks.encodable(pair._1.value)
       pair
     }
-    val needle = deadline.read(query.contains.map { raw => RetrievalChecks.encodable(raw); LexicalRule.fold(raw) }.filter(_.nonEmpty))
+    query.contains.foreach(RetrievalChecks.encodable)
     val selection = new Selection(query.scope, query.corpus, deadline)
+    val needle = deadline.read(query.contains.map(LexicalRule.fold).filter(_.nonEmpty))
     val chosen = selection.buckets(query.key, query.order, after, needle, query.limit).map(pointer => Result(pointer, None))
     deadline.deliver(measure(chosen, deadline)) {
       chosen.iterator.map(row => ValueCount(hydrate(row.pointer, deadline), row.pointer.count)).toList
@@ -109,8 +110,8 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
       if (local) {
         val counts = mutable.HashMap.empty[AttributeValue, Pointer]
         val fields = (plan.localFields ++ Vector("attributes", "attributeRevision")) ++ Option.when(localConsent)("pub.owners")
-        views.keysIn(plan, base, () => { deadline.check(); None }).foreach { keys =>
-          deadline.read {
+        deadline.read {
+          views.keysIn(plan, base, () => { deadline.check(); None }).foreach { keys =>
             sources.foreach(Query(queries.keyed(keys)).projected(Doc(fields.distinct.map(_ -> Doc.int(1))*))) { raw =>
               deadline.check()
               val row = Stored(sources.name, raw)
@@ -200,7 +201,8 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
 }
 
 private[mongodb] object RetrievalValues {
-  private val CursorLiteralBytes = 1024 * 1024
+  // A full explicit set can use 11.5 MB. Leave room for both 2 MiB operand budgets, consent and pipeline overhead.
+  private val CursorLiteralBytes = 512 * 1024
   private val BucketScanRows = 8
   private final case class Pointer(source: String, revision: String, ordinal: Int, count: Long)
   private final case class Result(pointer: Pointer, facet: Option[(Int, Int)])

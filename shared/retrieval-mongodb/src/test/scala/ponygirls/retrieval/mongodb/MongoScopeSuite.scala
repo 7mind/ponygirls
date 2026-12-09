@@ -1,6 +1,7 @@
 package ponygirls.retrieval.mongodb
 
-import ponygirls.mongodb.{MongoFailure, ServerSuite}
+import org.bson.BsonNull
+import ponygirls.mongodb.{Doc, MongoFailure, ServerSuite}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{ControlledFixtures, IndexUnderTest}
 import scala.concurrent.duration.*
@@ -76,6 +77,33 @@ final class MongoScopeSuite extends ServerSuite {
       budget = ValuesBudget.Admitted(10.seconds, bytes => charged = Some(bytes)))
     assertEquals(index.read(_.values(selected)), List(ValueCount(wide, 1L)))
     assertEquals(charged, Some(ValueCount.bytes(wide, 1L)))
+  }
+
+  database.test("a large cursor seeks correctly even beside maximal explicit scope and wide selection operands") { db =>
+    val backend = new MongoBackend(db, db.store())
+    backend.adapter("setup", None, 1, None)
+    val kib = 1024
+    val preferences = PreferenceDocuments(TestPreferences.Collection, "p" * (250 * kib) + "/", TestPreferences.key, defaultEnabled = true)
+    val adapter = new MongoRetrieval("馬" * 128, Some(ControlledFixtures.profile), 1, Some(preferences), RetrievalLimits.production)
+    val index = new IndexUnderTest(adapter.units(backend.store))
+    val stem = "x" * (RetrievalChecks.MaxSourceIdBytes - 4)
+    val ids = Vector.tabulate(SourceIds.Max)(i => stem + f"$i%04d")
+    val label = "wide-" + "a" * (2 * kib * kib - kib)
+    val other = AttributeValue("z" * (2 * kib * kib - kib))
+    val cursor = ValueCursor.ByValue(AttributeValue("a" * (1000 * kib)))
+    val value = AttributeValue("wanted")
+    val item = source(ids.head, "", Set("reader")).copy(chunks = Nil, owners = Set("publisher"), attributes = Vector(ProjectionAttribute(field, value)))
+    backend.store.write { unit =>
+      unit.admit(1L, 1L)
+      unit.in(preferences.collection).insert(Doc("_id" -> Doc.text(preferences.prefix + preferences.key("other account")),
+        "choice" -> Doc.flag(false), "override" -> BsonNull.VALUE, "epoch" -> Doc.long(1L)))
+      adapter.on(unit).put(item)
+    }
+    index.publishAll()
+    val scoped = query(RetrievalMode.Lexical).copy(principals = Principals.of(Set("reader", label)),
+      filters = Vector(AttributeFilter.Not(AttributeFilter.Equal(field, other))), among = Some(SourceIds.of(ids.toSet)))
+    val page = ValuesQuery(scoped.scope, ValueCorpus.Publications, field, ValueOrder.ByValue, Some(cursor), None, 1, ValuesBudget.Unrestricted)
+    assertEquals(index.read(_.values(page)), List(ValueCount(value, 1L)))
   }
 
   database.test("hydration never returns a value substituted by a reentrant charge") { db =>
