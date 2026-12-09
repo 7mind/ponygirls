@@ -169,16 +169,17 @@ private[mongodb] final class Retiring(storage: StorageUnits) {
 
   /** No run continues it: it is abandoned, or its job is not Queued or Running with the run that staged it. */
   private def gone(staging: StoredStaging, job: Option[StoredJob]): Boolean = staging.abandoned || !job.exists(of => of.unfinished && of.run == staging.run)
-  /** `sweepStaged`: every staged generation that no run continues is deleted, each in a unit that reads it and its
-    * job again and advances the security epoch by one; then what the deleted staged generations of every source
-    * left is removed. A staged generation whose job is Queued or Running with the run that staged it stays. A unit
-    * of the sweep writes four documents at the most. */
+  /** `sweepStaged`: delete staged generations of unpurged sources that no run continues, each in a unit that reads
+    * it and its job again and advances the security epoch by one; then remove what those generations left.
+    * The scan leaves purged cursors to `deletePurged` before reading any jobs. A unit of the sweep writes four
+    * documents at the most. */
   def sweep(): Unit = {
     val stale = storage.reading { unit =>
-      val staged = paged[StoredStaging](last => StagedDocs.page(unit, last.map(found => StagedDocs.key(found.job, found.run)), Page))
+      val staged = paged[StoredStaging](last => StagedDocs.sweepPage(unit, last.map(found => StagedDocs.key(found.job, found.run)), Page))
       val jobs = JobDocs.all(unit, staged.map(_.job).distinct).map(job => job.id -> job).toMap
-      staged.filter(staging => gone(staging, jobs.get(staging.job)) && !Sources.get(unit, staging.source).exists(_.tombstone))
+      staged.filter(staging => gone(staging, jobs.get(staging.job)))
     }
+    // Recheck the tombstone in case the source was purged after the sweep snapshot.
     stale.foreach(staging => storage.unit(Units.SweepStaged) { unit =>
       StagedDocs.get(unit, staging.job, staging.run).filter(current => current.generation == staging.generation && gone(current, JobDocs.get(unit, staging.job)) && !Sources.get(unit, current.source).exists(_.tombstone)).foreach { current =>
         storage.limits.unit.admit(Publication.DeletedDocuments + 1L, Publication.DeletedEntries + Epochs.collection.entries)

@@ -1562,7 +1562,7 @@ its revision (`Content.claimed`).
   unique, and `produced` on owner and producer), `ch_revisions` (`<source>/<revision>`: binding, the revision that
   began its epoch, the count of messages, the files, the message chain, the latest time of its messages, what its
   description costs a read, and the request without messages and files as its JSON text; written once),
-  `ch_receipts` (`<source>/<request id>`), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
+  `ch_receipts` (`<source>/<request id>`: canonical request digest, revision and job id), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
   its id and its role also as fields of their own, with what a read charges and cuts by; the index `named` on epoch
   and message id), `ch_message_pieces`
   (`<source>/<base>/<position>/<n>`: the text), `ch_raw` (`<source>/<base>/<file>/<byte>`: strides of 1 MiB) and
@@ -1589,7 +1589,7 @@ its revision (`Content.claimed`).
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
   of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
   A page of messages reads the numbers of its positions, is cut and charged by them, and then reads the heads and
-  the pieces by two ranges of keys. A status page counts and pages by the jobs' index of their owners. Find is
+  the pieces by two ranges of keys. A status page admits owners before counting, paging and charging live jobs. Find is
   statements over the pieces' folds that the server matches by bytes, in the order of the keys. The context of a
   message is computed in the process from numbers: whether a byte continues a scalar, and what a part of a text
   measures; of a message it fetches the parts of the text that it charged, the id and the role (which the rules of
@@ -1673,6 +1673,11 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   as it is shown parked. Four indexes, each over every job (the runtime has no partial index): `key` (source,
   revision, profile; unique), `queue_today` (state, profile, owner, source), `queue_waiting` (state, profile, sized,
   bulk, since, source) and `owner` (owner, `_id`). A renewal and a progress report change no key of any.
+- **Job visibility.** Every job selection uses the same snapshot anti-join on `ch_purged_sources._id`. It costs
+  one indexed probe per candidate examined; no statement names the purge backlog, nor scans unrelated markers.
+  A single indexed existence probe allows a batch of reads to use the ordinary hinted cursors when the queue
+  is empty. With pending markers, the server chooses the aggregation plan and filters out purged jobs before
+  counting, paging or applying claim probe limits. Only `deletePurged` visits hidden job rows as cleanup cursors.
 - **The judging instant** (`JobDocs.judged`). The store's clock has whole milliseconds, and so has every stored end
   of a lease or a hold. A unit judges them a microsecond after its reading of the clock, and counts a new end from
   the reading itself: an end that equals the reading has been reached and passed, so a lease of no seconds has ended
@@ -1719,9 +1724,9 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   unit goes on; the same call made again runs after it.
 - **A start and the renewal of the claim order.** The jobs' step of a start reads every unfinished job with its
   source's head, ends those of older revisions superseded and gives the others a missing time and class; it is
-  decided before the first phase writes and counted with the phase's unit. `reseedClaimOrder` is one unit of two
-  uniform updates over the unfinished jobs, which it counts first, admits, and then reads whole: a job whose
-  document the storage did not write so fails it, `stored-row`, where the updates would pass it over.
+  decided before the first phase writes and counted with the phase's unit. `reseedClaimOrder` counts and admits
+  live unfinished jobs, reads them whole for classification, then updates those IDs in batches of at most 1 000,
+  still in one unit. Malformed job documents fail it before any update.
 - **Bounds.** Every unit that can write many documents counts them before its first write and is refused
   `UnitTooLarge` beyond the bounds of a unit: a job written is one document and five index entries, so production's
   bounds admit a renewal of the claim order of 20 000 unfinished jobs, and a start that ends or fills that many less
@@ -1744,14 +1749,13 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   statement for each of its two steps); a claim that takes a job 13 (the poll's four with the job's source and its
   revision, then the unit: the same reads again, the job's document, the store's head); `renew`, `progress`, `defer`,
   `fail` and a hold 6 (the authority's four reads, the job's document, the store's head), and 4 where nothing
-  changes; `authorizeModelDispatch` 4; `reseedClaimOrder` 6 (the layout, the count, the jobs, two updates, the
-  head). A claim that finds a Running job whose lease has ended, or of another indexing epoch, reads that job's
-  source by a statement of its own, before the candidates. The candidates are read by an `IXSCAN` of their index in
-  its order: a read examines the keys it answers, those it passes by (held jobs, jobs without attempts left, jobs of
-  owners that are not asked) and at most one more for each range, whatever the queue holds behind. The other reads
-  of jobs go by an index too: an owner's jobs by `owner` in the order of their ids (a page examines the keys it
-  skips and answers, also where it reads only what the jobs cost a status page, and a count reads keys alone), a
-  source's unfinished jobs by `key`, every unfinished job by `queue_today`.
+  changes; `authorizeModelDispatch` 4, before account and preference integration. A poll and a reseed each add
+  one marker probe. A reseed reads the layout, the live count, the jobs and their owners' targets, then writes its
+  nonempty batches and the store head. A claim that finds a Running job whose lease has ended, or of another indexing epoch, reads that job's
+  source by a statement of its own, before the candidates. With no pending markers the candidates are read by an
+  `IXSCAN` of their index in its order: a read examines the keys it answers, those it passes by (held jobs, jobs
+  without attempts left, jobs of owners that are not asked) and at most one more for each range. In that case the
+  status count reads only keys; with pending markers the count must read the candidates' source IDs for the join.
 - Tests: `MongoJobDocsTest` (the document and its types, the keys and costs a write derives, the writes, the reads,
   and the candidates of both orders against the rule's order and conditions over generated jobs), `MongoAuthorityTest`
   (what each of the four documents must say for a claim to be current), `MongoJobsTest` (two workers of a process and
@@ -1957,12 +1961,14 @@ spans of a publication, which no member of a port reads.
   nothing of a retired lineage, stops its parts, and its switch abandons what it staged. Rebuild retirement erases
   prior generations' payload and search rows; the old pins still answer `indexed-view-retired`. Deferred rebuild
   cleanup keys windows by the ended run and budget, not by the replacement run's reused job ID.
-  A purge commits its tombstone, search exclusion, receipt and security epoch together. It fences unfinished
-  ingest and publication, new claim-content fetches and replay of job holds. Job polls exclude purged sources
-  before limiting the queue. `deletePurged` drains the durable queue in bounded units, cancellable between
-  commits, deleting content, ingest receipts, derived rows, vectors and job data. The tombstone remains to refuse
-  reuse of the source key: an exact ingest replay after purge answers `gone`, unlike PostgreSQL's receipt-first
-  replay. Owner-mutation receipts remain replayable and can retain source or job IDs. Group deletion removes
+  A purge commits its tombstone, job and search exclusion, receipt and security epoch together. It fences unfinished
+  ingest and publication and new claim-content fetches. `deletePurged` drains the durable queue in bounded units,
+  cancellable between commits, deleting content, derived rows, vectors and job data. `sweepStaged` uses the same
+  server-side exclusion before paging staged generations, leaving purged cursors to `deletePurged`. As on PostgreSQL, ingest
+  checks the receipt before the tombstone: an exact replay returns the identifiers of the original receipt, the same
+  request ID with another payload conflicts, and a new request for the purged source is `gone`. Only the receipt's
+  identifiers and digest survive, not the payload. Receipt rows already erased by older code cannot be replayed.
+  Owner-mutation receipts also remain replayable and can retain source or job IDs. Group deletion removes
   sharing and makes invitations unusable in its unit; `deletePurged` removes the invitation history afterwards.
   `pruneCandidates`, `sweepUploads` and `tune` have no work on this store and succeed.
 - **Other than on ClickHouse.** There are no stage tables: a part's rows and its record are one unit, so no rows
@@ -2373,7 +2379,7 @@ is several cases.
 | `MongoPublicationCostsTest` | 4 |
 | `MongoPublicationDocsTest` | 14 |
 | `MongoPublicationTest` | 26 |
-| `MongoPurgeTest` | 3 |
+| `MongoPurgeTest` | 10 |
 | `MongoReferenceSequencesTest` | 3 |
 | `MongoRunsTest` | 5 |
 | `MongoSearchCostsTest` | 3 |
@@ -2385,7 +2391,7 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 69 suites and 644 cases with Accounts-gated registrations off. Besides Accounts,
+The MongoDB lane registers 69 suites and 651 cases with Accounts-gated registrations off. Besides Accounts,
 these cases depend on other parts:
 
 - Raw: all 14 cases in `RawStoreContract`.

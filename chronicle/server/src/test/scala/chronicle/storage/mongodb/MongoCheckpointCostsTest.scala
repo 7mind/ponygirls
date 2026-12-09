@@ -18,7 +18,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
   private def insert(collection: String): String = s"$collection insert"
   private def remove(collection: String): String = s"$collection remove"
   /** The authority of a claim: its job, its source, its owner's user, target and preference, each by its id. */
-  private val authority = "ponygirls_indexing_preferences query" :: List(read(jobs), read("ch_sources"), read("ch_users"), read("ch_targets"))
+  private val authority = "ponygirls_indexing_preferences query" :: List("ch_jobs aggregate", read("ch_sources"), read("ch_users"), read("ch_targets"))
   private val head = "ponygirls_store findAndModify"
   private val candidates = "IXSCAN { content: 1, source: 1, _id: 1 }"
   private def partial(stops: Vector[Int], chain: UUID): AnnotationPartial =

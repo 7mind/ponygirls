@@ -1,11 +1,10 @@
 package chronicle.storage.mongodb
 
 import cats.effect.IO
-import com.mongodb.client.model.Filters
+import com.mongodb.client.model.{Aggregates, Filters}
 import java.util.UUID
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
-import scala.concurrent.duration.FiniteDuration
 
 /** A tombstone removes admission to the source in the receipt's unit. A separate durable queue keeps the source
   * discoverable to maintenance until all its dependent rows have gone. Maintenance retains each job, generation
@@ -95,13 +94,14 @@ private[mongodb] final class PurgedSources(storage: StorageUnits) {
 
 private[mongodb] object PurgedSources {
   val queue = Collection("ch_purged_sources", Vector(Index("owner", Doc("owner" -> Doc.int(1)), unique = false)))
-  def hasPending(view: ReadUnit, owners: Seq[String]): Boolean =
-    queue.in(view).first(Query(Filters.in("owner", owners*)).projected(ContentRows.only("_id"))).nonEmpty
-  def pending(view: ReadUnit, owners: Vector[String], within: Option[FiniteDuration]): Vector[String] = queue.in(view)
-    .all(ContentRows.bounded(Query(Filters.in("owner", owners*)).projected(ContentRows.only("_id")), within)).map(Stored(queue.name, _).id)
+  private val Marker = "purgeMarker"
+  /** Keep only unmarked sources in the unit's snapshot, without bringing marker IDs to the caller. */
+  def excludingMarked(sourceField: String): Vector[Bson] = Vector(
+    Aggregates.lookup(queue.name, sourceField, "_id", Marker), Aggregates.`match`(Filters.exists(s"$Marker.0", false)), Aggregates.unset(Marker))
   private val Step = "deletePurged"
   private val SharingStep = "deletePurgedGroups"
-  val sourceRows = Vector(Receipts.collection, Revisions.collection, Heads.collection, Pieces.collection, RawStrides.collection)
+  // Ingest receipts retain only IDs and the digest and still decide replay after cleanup.
+  val sourceRows = Vector(Revisions.collection, Heads.collection, Pieces.collection, RawStrides.collection)
   private val jobRows = Vector(Attempts.collection, Windows.collection, Work.collection, Values.collection, EndedWindows.collection)
   private val generationRows = Vector(SearchDocs.vectors, PieceDocs.collection, PassageDocs.collection, SpanDocs.collection,
     TagCounts.deltas.collection, TagCounts.counts.collection)
