@@ -39,8 +39,8 @@ private[mongodb] final class Attempts(charge: (Long, Long) => Unit) {
 
   /** Spend the nearest available declarations, including those of enclosing steps, then charge any shortfall.
     * Replay belongs to the step that actually wrote, not the one that supplied its forward credit. */
-  def observe(documents: Long, entries: Long): Unit = {
-    var docsDue = documents
+  def record(entries: Long)(work: => Unit): Unit = {
+    var docsDue = 1L
     var entriesDue = entries
     val ancestors = frames.iterator
     while ((docsDue > 0 || entriesDue > 0) && ancestors.hasNext) {
@@ -50,11 +50,9 @@ private[mongodb] final class Attempts(charge: (Long, Long) => Unit) {
       entriesDue -= keys; frame.entryCredit -= keys
     }
     charge(docsDue, entriesDue)
-    frames.head.documents += documents; frames.head.entries += entries
+    frames.head.documents += 1; frames.head.entries += entries
+    undo = (() => work) :: undo
   }
-
-  def inverse(work: => Unit): Unit = undo = (() => work) :: undo
-  def record(entries: Long)(work: => Unit): Unit = { observe(1, entries); inverse(work) }
 
   private def domain(error: Throwable): Boolean = error match {
     case _: MongoException | _: BSONException | _: StorageFailure | _: MongoFailure | _: RuntimeFailure | _: ReentrantUnit => false

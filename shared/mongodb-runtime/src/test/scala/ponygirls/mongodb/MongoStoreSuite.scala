@@ -258,6 +258,18 @@ class MongoStoreSuite extends ServerSuite {
     }
   }
 
+  database.test("both declared and installed index paths reject a numeric component") { db =>
+    val store = db.store(); store.direct.ensure("t", Nil)
+    val key = Indexes.ascending("group", "a.0.value")
+    val declared = intercept[IllegalArgumentException] { store.direct.ensure("t", Seq(Index("positional", key, false))) }
+    assert(declared.getMessage.contains("a.0.value")); assertEquals(db.indexes("t"), Set("_id_"))
+    scala.util.Using.resource(com.mongodb.client.MongoClients.create(db.server.uri)) { client => client.getDatabase(db.name).getCollection("t").createIndex(key) }
+    val installed = intercept[IllegalArgumentException] { store.write { unit =>
+      unit.attempt(unit.in("t").insert(row("a", 1))) { case _ => fail("unsupported installed index treated as refusal") }
+    } }
+    assertEquals(installed.getMessage, declared.getMessage); assertEquals(db.rows("t"), Vector.empty)
+  }
+
   database.test("a collection that was made with a collation of its own is refused store-layout where it is ensured, and no index of it is made: the keys of a store compare as their bytes; a collection that a store made costs no listing") { db =>
     val store = db.store()
     def listings(work: => Any): Long = { val before = db.ran("listCollections"); work; db.ran("listCollections") - before }

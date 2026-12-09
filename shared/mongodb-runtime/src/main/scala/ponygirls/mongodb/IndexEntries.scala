@@ -27,14 +27,12 @@ private[mongodb] final class IndexEntries(specs: Vector[BsonDocument], limit: In
       }
     }
   }
-  private val secondary = specs.filterNot(_.getString("name").getValue == "_id_")
-  private val indexes = secondary.map { spec =>
+  private val indexes = specs.filterNot(_.getString("name").getValue == "_id_").map { spec =>
     val key = spec.getDocument("key")
     IndexEntries.requireSupported(key)
     new Paths(key.keySet.asScala.toVector.map(_.split("\\.", -1).toList))
   }
   val hasSecondary: Boolean = indexes.nonEmpty
-  val hasUniqueSecondary: Boolean = secondary.exists(_.getBoolean("unique", org.bson.BsonBoolean.FALSE).getValue)
 
   /** A replacement writes the new entries and removes the old entries not among them. This union has the same
     * cost in either direction. Count every occurrence in an indexed array, even if its value is repeated. */
@@ -73,6 +71,7 @@ private[mongodb] object IndexEntries {
       s"unsupported MongoDB index kind: ${if (direction.isString) direction.asString.getValue else direction.getBsonType}")
     val path = field.getKey
     require(path != "$**" && !path.endsWith(".$**"), "unsupported MongoDB index kind: wildcard")
+    require(!path.split("\\.", -1).exists(_.matches("[0-9]+")), s"unsupported numeric component in MongoDB index path: $path")
   }
 
   /** A BSON document used as an indexed value (or id) compares in field order, unlike BsonDocument.equals. */

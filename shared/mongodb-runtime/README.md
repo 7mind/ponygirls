@@ -21,8 +21,9 @@ was measured.
   - `direct`: calls outside any unit, for the layout alone. `prepare()` lays a database out as a store (its head,
     where it has none) and `ensure(collection, indexes)` makes collections and indexes where they are missing, and
     refuses a collection that exists with a collation of its own: a store's keys compare as their bytes. Supported
-    indexes are ascending and descending field indexes, including compound, unique and multikey indexes. Other
-    kinds (including text, wildcard, hashed and geospatial) are refused by name. No other document is written
+    indexes have ascending or descending keys on non-positional paths, single or compound, unique or not, over
+    scalars and arrays. Paths with a numeric component (such as `a.0`) are refused, as are other index kinds
+    (including text, wildcard, hashed and geospatial). No other document is written
     outside a unit.
 - `ReadUnit`, `WriteUnit`: `in(collection)` gives the collection as the unit sees it (`Reads`: `get`, `all`, `first`,
   `foreach`, `count`, `aggregate`; `Writes` adds `insert`, `insertAll`, `put`, `update`, `updateAll`, `upsert`,
@@ -36,6 +37,10 @@ was measured.
   propagates out of `attempt`; its writes stay in the unit and join the journal of any enclosing attempt, which
   may undo them. As usual, the unit can commit only if its work returns. Driver and runtime failures are never
   refusals, and a failed undo prevents commit. An undone write still counts for `wrote` and for the head at commit.
+  An attempt supports `insert`, `insertAll`, `put`, `update`, `updated`, `upsert` and `delete`, journaling each
+  document’s preimage or inserted id. To change several documents, name them and write each. `updateAll` and
+  `deleteAll` fail the unit with `batch-write-not-supported-in-attempt` before sending a command; a refusal handler
+  cannot recover from that failure. Both remain ordinary batch writes outside attempts.
 - `Doc` and `Stored`: the values of a stored document with explicit BSON types, and their reads, which fail
   `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds. A vector of
   single-precision numbers is BSON's binary vector (`Doc.vector`), which the server's `$similarityCosine` reads.
@@ -141,13 +146,7 @@ against the remaining unit budget; it does not refund the forward charges. A ref
 undone is not replayed or charged again by the outer step.
 
 The journal holds at most `min(unitDocuments, unitIndexEntries)` preimages or inserted ids across all active steps,
-each at most one BSON document (16 MiB). In an attempt, `updateAll` and `deleteAll` first read the documents the
-caller’s filter selects. One batch write then applies that same filter restricted to the captured ids; the filter
-still binds positional updates. A filter that reads the statement clock or randomness selects candidates when the
-write begins; the batch statement can change only documents among them. Indexed replacements can also require
-reads by id for accounting, not for selection. When several rows may exchange unique keys, undo deletes those rows
-before reinserting their preimages, and counts both writes. Undo can exceed a bound even when the step fit; the
-transaction then aborts.
+each at most one BSON document (16 MiB). Undo can exceed a bound even when the step fit; the transaction then aborts.
 
 ## What was measured
 

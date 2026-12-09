@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit
 import org.bson.{BsonArray, BsonDocument, BsonInt64, BsonString, BsonValue, RawBsonDocument}
 import org.bson.codecs.BsonDocumentCodec
 import org.bson.conversions.Bson
+import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.collection.mutable
 import scala.concurrent.duration.*
@@ -104,9 +105,10 @@ sealed trait WriteUnit extends ReadUnit {
     * by `refusal`, first undo every write through this unit since entry, newest first, then return `refusal`'s
     * answer. Documents (including ids and fields) and unique keys are as at entry. Earlier and later writes stay.
     * An unnamed failure propagates out of this attempt. Its writes stay in the unit and join the journal of any
-    * enclosing attempt, which may undo them. As usual, the unit can commit only if its work returns. A batch
-    * update or delete selects its candidate documents at entry. Its one write rechecks the caller's filter only
-    * among those ids: even a filter on the statement clock or randomness cannot add a new candidate.
+    * enclosing attempt, which may undo them. As usual, the unit can commit only if its work returns.
+    * Supported writes are `insert`, `insertAll`, `put`, `update`, `updated`, `upsert` and `delete`. To change several
+    * documents, name them and write each. While an attempt is open, `updateAll` and `deleteAll` fail the unit
+    * `batch-write-not-supported-in-attempt` before sending anything; no handler can take this as a refusal.
     * Store, driver and runtime failures are never refusals. A failed undo precludes commit. Even undone writes set [[wrote]] and
     * move the head at commit. Both directions count against the unit's limits: declared room is used once across nested
     * steps; each document and its indexed values (including multikey entries) count even without a declaration,
@@ -272,47 +274,12 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     def update(filter: Bson, update: Bson): Boolean = sent(collection.updateOne(session, filter, update).getMatchedCount > 0) {
       changed(filter, update, new FindOneAndUpdateOptions()).isDefined
     }
-    private def batch(filter: Bson)(write: (Bson, Vector[(BsonDocument, Long)]) => Long): Long = {
-      val predicate = filter.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry)
-      val images = Vector.newBuilder[(BsonDocument, Long)]
-      foreach(Query(predicate)) { before =>
-        val cost = layout.cost(Some(before), None)
-        attempts.observe(1, cost); images += ((before, cost))
-      }
-      val selected = images.result()
-      val ids = Doc("$literal" -> Doc.array(selected.map(_._1.get("_id"))))
-      val member = Doc("$in" -> Doc.array(List(Doc.text("$_id"), ids)))
-      // A residual boolean test, not an _id index scan: preserve the caller's traversal order (a unique key may
-      // be freed before it is taken). Only the caller's matcher supplies the positional array binding.
-      val guard = Filters.expr(Doc("$eq" -> Doc.array(List(member, Doc.flag(true)))))
+    private def batchWrite(work: => Long): Long = attempts.call {
+      if (attempts.active) throw RuntimeFailure("batch-write-not-supported-in-attempt")
       writes()
-      write(Filters.and(predicate, guard), selected)
+      work
     }
-    def updateAll(filter: Bson, update: Bson): Long = sent(collection.updateMany(session, filter, update).getMatchedCount) {
-      batch(filter) { (restricted, images) =>
-        val matched = collection.updateMany(session, restricted, update).getMatchedCount
-        if (matched > 0) {
-          val clearFirst = images.size > 1 && layout.hasUniqueSecondary
-          var extraEntries = 0L
-          if (layout.hasSecondary) images.foreach { (before, oldCost) =>
-            val next = after(before.get("_id"))
-            val cost = layout.cost(Some(before), Some(next))
-            attempts.observe(0, cost - oldCost)
-            if (clearFirst) extraEntries += oldCost + layout.cost(None, Some(next)) - cost
-          }
-          attempts.inverse {
-            if (clearFirst) {
-              // The preimage read need not visit these rows in the batch update's order. Release all their
-              // unique keys before restoring any and count the extra writes.
-              charge(images.size.toLong, extraEntries)
-              images.reverseIterator.foreach { (doc, _) => writes(); require(collection.deleteOne(session, key(doc)).getDeletedCount == 1, "batch document missing at undo") }
-              images.iterator.foreach { (doc, _) => writes(); collection.insertOne(session, doc) }
-            } else images.reverseIterator.foreach((doc, _) => replace(doc))
-          }
-        }
-        matched
-      }
-    }
+    def updateAll(filter: Bson, update: Bson): Long = batchWrite(collection.updateMany(session, filter, update).getMatchedCount)
     def upsert(filter: Bson, update: Bson): Unit = sent { collection.updateOne(session, filter, update, new UpdateOptions().upsert(true)); () } {
       // The driver's findOneAndUpdate returns only `value`; an upsert also needs the server-generated id when
       // there was no preimage. Both come from the *same* findAndModify, never from a second evaluation of filter.
@@ -334,17 +301,7 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
       before
     }
     def delete(id: String): Boolean = sent(collection.deleteOne(session, Filters.eq("_id", id)).getDeletedCount > 0)(remove(Filters.eq("_id", id), new FindOneAndDeleteOptions()).isDefined)
-    def deleteAll(filter: Bson): Long = sent(collection.deleteMany(session, filter).getDeletedCount) {
-      batch(filter) { (restricted, images) =>
-        val deleted = collection.deleteMany(session, restricted).getDeletedCount
-        // The second evaluation need not delete every candidate. Insert missing preimages and leave existing
-        // ones as at entry, without assuming that a count identifies the deleted ids.
-        if (deleted > 0) attempts.inverse { images.reverseIterator.foreach { (doc, _) =>
-          writes(); collection.replaceOne(session, key(doc), doc, new ReplaceOptions().upsert(true))
-        } }
-        deleted
-      }
-    }
+    def deleteAll(filter: Bson): Long = batchWrite(collection.deleteMany(session, filter).getDeletedCount)
   }
 }
 
