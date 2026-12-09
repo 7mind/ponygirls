@@ -342,6 +342,8 @@ object Config {
         EmbeddingConfig.Declared(endpoint)
       }
     }
+    // The in-memory store has no index profile yet, so no embedding endpoint can be served on it.
+    if (store == StoreConfig.Memory && embedding.nonEmpty) fail("retrieval.embedding")
     val retrieval = RetrievalConfig(policy, embedding, q.int("maxConcurrent", 1, MaxEmbeddingConcurrent), q.int("maxQueued", 0, MaxEmbeddingQueued), batchSize,
       q.int("leaseSeconds", MinLeaseSeconds, MaxLeaseSeconds), q.millis("pollIntervalMs", 1, hour))
     Config(host, root.int("listenPort", 1, 65535), root.int("maxConnections", 1, 65536), webRoot, store, postgresql, clickhouse, auth,

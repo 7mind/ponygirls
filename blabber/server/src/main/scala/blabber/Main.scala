@@ -37,11 +37,12 @@ object Main extends IOApp {
           // What every caller is judged against, from the start on: the storage's chat units judge under it, and the
           // account layer publishes every reload into it.
           val published = new PublishedAuth(auth)
-          opened(config, new Standing(() => published.current), address.nonEmpty).use { store =>
+          val standing = new Standing(() => published.current)
+          (awaited(config, standing, address.nonEmpty) *> opened(config, standing, address.nonEmpty).use { store =>
             // The layout needs no identity of the embedding endpoint and is the whole of `migrate`; `serve` then opens
             // the index of the store it laid out.
             indexStart(config, store).layout.flatMap(laid => address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, laid, store.fault, _)))
-          }.adaptError { case error: ProvisioningException => unprovisioned(error) }
+          }).adaptError { case error: ProvisioningException => unprovisioned(error) }
         }
         }
       }.as(ExitCode.Success)
@@ -55,9 +56,14 @@ object Main extends IOApp {
   /** The selected store, opened for the process before its index has a profile ([[Opened]]): the graph of the store
     * modules ([[StoreModules]]) under the activation of the store the configuration selects. The only thing `Main`
     * knows of a store is that activation. */
-  private def opened(config: Config, standing: Standing, serving: Boolean): Lifecycle[IO, Opened] = {
-    val inputs = new ModuleDef { make[StoreInputs].fromValue(new StoreInputs(config, standing, serving)) }
-    CatsIOInjector().produceGet[Opened](StoreModules.stores ++ inputs, StoreModules.activation(config))
+  private def opened(config: Config, standing: Standing, serving: Boolean): Lifecycle[IO, Opened] =
+    CatsIOInjector().produceGet[Opened](storeGraph(config, standing, serving), StoreModules.activation(config))
+  /** The wait for the selected store to answer, run before anything of the store is acquired and cancelable. */
+  private def awaited(config: Config, standing: Standing, serving: Boolean): IO[Unit] =
+    CatsIOInjector().produceGet[StoreReadiness](storeGraph(config, standing, serving), StoreModules.activation(config)).use(_.await)
+  private def storeGraph(config: Config, standing: Standing, serving: Boolean): ModuleDef = new ModuleDef {
+    include(StoreModules.stores)
+    make[StoreInputs].fromValue(new StoreInputs(config, standing, serving))
   }
   /** The injector reports the failure of a binding as its own exception around the binding's: a start reports the
     * binding's failure, as it did before the stores were bindings. */

@@ -210,7 +210,10 @@ of the embedding service").
 Every member of `docs/config.example.json` is required and no other member is accepted, except the three optional
 ones of the shared database runtime under `database.limits` (`startWaitMs`, `requestConnections`,
 `backgroundConnections`), and except what selects a store: the key `storage` and the section `clickhouse` ("The
-storage on ClickHouse", "Selecting it"; with ClickHouse selected `database` is the optional one). A configuration
+storage on ClickHouse", "Selecting it"; with ClickHouse selected `database` is the optional one). `storage: memory` keeps the state in the
+process: neither `database` nor `clickhouse` is required (each is read if present), `retrieval.embedding` must be null
+(lexical search only; the in-memory store has no index profile, and a configuration that names an endpoint is refused
+naming `retrieval.embedding`), and nothing survives the process. A configuration
 without `storage` is a PostgreSQL configuration, as every configuration was before the key existed. Credential files
 are named by absolute paths. A refusal names the member, never its value.
 

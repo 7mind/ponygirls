@@ -28,6 +28,10 @@ final class StoreInputs(val config: Config, val standing: Standing, val serving:
   * state, and their signal never ends. */
 final class StoreFault(val signal: IO[Nothing])
 
+/** The wait for the store to answer, bounded (stage `database-wait`): a value of its own, run by `Main` before the
+  * store's pool or engine is acquired, so that cancelling a start cancels the wait. */
+final class StoreReadiness(val await: IO[Unit])
+
 /** The selected store, opened for the process before its index has a profile: the store as a start opens its index
   * (its storages, each laid out as a start lays it out, and its record of the embedding manifests its index was built
   * with), and what ends a serving process from below the ports. */
@@ -59,10 +63,13 @@ object StoreModules {
 
   val postgres: ModuleDef = new ModuleDef {
     tag(Store.Postgres)
+    make[StoreReadiness].from { (inputs: StoreInputs) =>
+      val postgresql = section(inputs) { case StoreConfig.Postgresql(found) => found }
+      new StoreReadiness(Main.stage("database-wait", IO.interruptibleMany(DatabaseWait.await(postgresql.database, postgresql.startWait, waitLine))))
+    }
     make[JdbcDatabase].fromResource { (inputs: StoreInputs) =>
       val postgresql = section(inputs) { case StoreConfig.Postgresql(found) => found }
-      resource(Resource.eval(Main.stage("database-wait", IO.interruptibleMany(DatabaseWait.await(postgresql.database, postgresql.startWait, waitLine)))) *>
-        JdbcDatabase.service(postgresql.database, poolSizing(postgresql, inputs.serving)).adaptError(Main.staged("database")))
+      resource(JdbcDatabase.service(postgresql.database, poolSizing(postgresql, inputs.serving)).adaptError(Main.staged("database")))
     }
     make[StoreOpening].from((database: JdbcDatabase, inputs: StoreInputs) =>
       PostgresBlabberStorage.opening(database, inputs.config.retrieval.policy, inputs.config.indexing, inputs.standing))
@@ -77,10 +84,12 @@ object StoreModules {
     make[StoreAdmissions].from((inputs: StoreInputs) => StoreAdmissions.production(inputs.config.maxConnections))
     make[EngineConfig].from((inputs: StoreInputs, admissions: StoreAdmissions) =>
       admissions.over(EngineConfig.production(section(inputs) { case StoreConfig.ClickHouse(found) => found }.endpoint)))
-    make[ClickHouseEngine].fromResource { (inputs: StoreInputs, bounds: EngineConfig) =>
+    make[StoreReadiness].from { (inputs: StoreInputs) =>
       val found = section(inputs) { case StoreConfig.ClickHouse(found) => found }
-      resource(Resource.eval(Main.stage("database-wait", IO.interruptibleMany(ClickHouseWait.await(found.endpoint, found.startWait, waitLine)))) *>
-        ClickHouseEngine.resource(bounds).adaptError(Main.staged("database")))
+      new StoreReadiness(Main.stage("database-wait", IO.interruptibleMany(ClickHouseWait.await(found.endpoint, found.startWait, waitLine))))
+    }
+    make[ClickHouseEngine].fromResource { (bounds: EngineConfig) =>
+      resource(ClickHouseEngine.resource(bounds).adaptError(Main.staged("database")))
     }
     make[StoreOpening].from { (engine: ClickHouseEngine, inputs: StoreInputs, bounds: EngineConfig, admissions: StoreAdmissions) =>
       val config = inputs.config
@@ -107,6 +116,7 @@ object StoreModules {
   val memory: ModuleDef = new ModuleDef {
     tag(Store.Memory)
     make[StoreOpening].from((inputs: StoreInputs) => MemoryBlabberStorage.opening(Clock.systemUTC(), inputs.standing, inputs.config.indexing))
+    make[StoreReadiness].fromValue(new StoreReadiness(IO.unit))
     make[StoreFault].fromValue(new StoreFault(IO.never))
   }
 
