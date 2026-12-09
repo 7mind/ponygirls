@@ -45,6 +45,13 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     val a = get(tx,id); a.requireLive(clock.now); a
   private def owned(tx: MetadataReads, user: String, id: String): Artifact =
     val a = live(tx,id); a.requireOwner(user); a
+  private def checkStoredReceipts(tx: MetadataReads,a: Artifact,additional: Int): Unit =
+    metadata.uploadReceiptCapacity.foreach { capacity =>
+      Require(tx.receiptCount(a) <= capacity - additional, Artifacts.RestartUploadRequired)
+    }
+  private def checkRecoveryCapacity(a: Artifact): IO[Unit] =
+    if metadata.uploadReceiptCapacity.isEmpty then IO.unit
+    else metadata.read(tx => checkStoredReceipts(tx,a,0))
   /** A start's recovery: the root's own directories, then [[reconcile]], whose answer it hands on. */
   def initialize(): IO[Int] = blocking(payloads.initialize()) *> reconcile()
   def init(identity: Identity, request: InitUpload): IO[Initialized] = mutating {
@@ -191,6 +198,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       val receipt = Receipt(id,path,offset,bytes.length,SecretCodec.sha256(bytes))
       val existing = tx.receipts(id,path).find(_.offset == offset)
       existing.foreach(r => Require(r.length == receipt.length && r.sha256 == receipt.sha256, "chunk-conflict"))
+      checkStoredReceipts(tx,a,if existing.isEmpty then 1 else 0)
       if !existing.exists(payloads.receiptValid(a,_)) then
         payloads.write(a,path,offset,bytes)
         faults("after_chunk_fsync")
@@ -244,6 +252,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     * between its two units of work. This finish recovers it and does not answer it. What it answers says what became
     * of the recovery:
     *
+    *  - `restart-upload-required` before recovery, if the store cannot clear the existing receipts in one unit.
     *  - `state-conflict` when the recovery succeeded. The conflict is real: this finish found another publication's
     *    work and completed it (or, where no tree of the artifact was whole, took it back to `uploading`). The finish
     *    made again answers the artifact as it is then.
@@ -262,7 +271,10 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     */
   def finish(identity: Identity,id: String): IO[Artifact] = mutating {
     read { tx =>
-      Require(auth.live(tx,identity), "unauthorized"); owned(tx,identity.userId,id)
+      Require(auth.live(tx,identity), "unauthorized")
+      val current = owned(tx,identity.userId,id)
+      if current.state == UploadState.Publishing then checkStoredReceipts(tx,current,0)
+      current
     }.flatMap { a =>
       a.state match
         case UploadState.Ready => IO.pure(a)
@@ -274,6 +286,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
           metadata.transaction { tx =>
             Require(auth.live(tx,identity), "unauthorized")
             val current = owned(tx,identity.userId,id)
+            checkStoredReceipts(tx,current,0)
             if !payloads.complete(current,false) then
               // Repair commits before reporting failure, not rolled back by it.
               val code = if payloads.structureComplete(current,false) then "hash-mismatch" else "incomplete-upload"
@@ -305,11 +318,15 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     def batch(after: Option[String],left: Int): IO[Int] = metadata.read(_.artifacts(after,limits.sweepBatch)).flatMap { rows =>
       rows.traverse { a => mutating {
         (a.state match
-          case UploadState.Publishing => recover(a).void
+          case UploadState.Publishing => checkRecoveryCapacity(a) *> recover(a).void
           case UploadState.Uploading =>
             blocking(payloads.complete(a,true)).flatMap { completeLive =>
-              if completeLive then blocking(payloads.forceLive(a,faults.apply)) *> ready(a).void
-              else metadata.transaction { tx => repair(tx,get(tx,a.id)) }
+              if completeLive then checkRecoveryCapacity(a) *> blocking(payloads.forceLive(a,faults.apply)) *> ready(a).void
+              else metadata.transaction { tx =>
+                val current = get(tx,a.id)
+                checkStoredReceipts(tx,current,0)
+                repair(tx,current)
+              }
             }
           case UploadState.Ready => blocking(payloads.cleanupStage(a))
         ).as(0).handleErrorWith {
@@ -559,6 +576,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
     }
   }
 object Artifacts:
+  private[manure] val RestartUploadRequired = "restart-upload-required"
   /** The refusals of a store's admission, by their codes (`ponygirls.runtime.RuntimeFailure`): the queue of its
     * units was full, a unit waited for its turn too long, or the store is closing. The unit did not begin, and
     * nothing of it exists. PostgreSQL's pool raises them, and so do the writers' queue and the readers' admission

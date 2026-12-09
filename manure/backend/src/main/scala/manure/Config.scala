@@ -163,7 +163,7 @@ final case class Config(
     store match
       case _: StoreConfig.ClickHouse => limits.within(UnitBound.Engine)
       case _: StoreConfig.Mongo =>
-        Require(limits.receiptsPerArtifact <= manure.storage.mongodb.MongoStorage.MaxUploadReceipts,"mongo-upload-capacity")
+        Require(limits.receiptsPerArtifact <= manure.storage.mongodb.MongoStorage.uploadReceiptCapacity,"mongo-upload-capacity")
       case StoreConfig.Memory => Require(rootAuthority.isEmpty,"memory-root-authority-unsupported")
       case StoreConfig.Postgresql => ()
     migrationReceiptDir.foreach(p => Require(p.isAbsolute && dataDir == p.resolve("data"), "bad-envelope"))
