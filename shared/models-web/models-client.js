@@ -55,56 +55,61 @@ const FAILURE_NAMES = FAILURE_KINDS.flatMap(kind => kind.names);
 // these are (only where the confirmed mockups have one), what a model change means for search (only where known), and
 // of the index's third figure, the one that the answer calls `failed`, its words (`apart`), its status above 0
 // (`apartStatus`) and the line under the figures while it is above 0 (`apartHint`, which follows the figure's words set
-// strong; only where the dashboard has one). Chronicle's index counts the pieces of its published sessions, and the
-// page's word for one is "piece", not the mockups' "passage", which is that dashboard's word for another thing.
+// strong; only where the dashboard has one). The line names the model by the words that the first figure has for it,
+// which `indexPart` chooses once for both: "this model", and during a hold, where the page names two models, "the
+// model the index was built with". Chronicle's index counts the pieces of its published sessions, and the page's word
+// for one is "piece", not the mockups' "passage", which is that dashboard's word for another thing.
 //
 // Chronicle's words for the second and the third figure, its line and its sentence of a change say what its server
 // does (chronicle/server, IndexProfiles: `archive` counts the classes, `Archive.index` gives them to the answer,
 // `semantic` refuses). The index counts the sessions that are not purged, of an enabled owner whose indexing is on,
 // and published under a registered profile. Of those that are published under another embedding space than the
 // deployment's:
-//  - "waiting" (the answer's `pending`) is the server's class pending: the session is published at its head revision,
-//    its owner targets the deployment's profile, and the job of its head under that profile is queued or running and
-//    was not retried since a start or a rebuild last queued it. It waits to be embedded again as it stands. A reader's
-//    search for a text by its meaning (the search in the Semantic or the Hybrid mode; the archive search with a text
-//    operand in such a mode) is refused, with the change's refusal, while a session that the reader may read is of
-//    this class. An archive search in such a mode without a text operand asks for no meaning and is not refused.
+//  - "waiting" (the answer's `pending`) is the server's class pending, a session of which all of this holds: its
+//    owner targets the deployment's profile; its head has a job under that profile, and that job is queued or running;
+//    what is published is its head revision; and no retry took that job since a start or a rebuild last queued it. It
+//    waits to be embedded again as it stands. A reader's search for a text by its meaning (the search in the Semantic
+//    or the Hybrid mode; the archive search with a text operand in such a mode) is refused, with the change's
+//    refusal, while a session that the reader may read is of this class. An archive search in such a mode without a
+//    text operand asks for no meaning and is not refused.
 //  - "found by words only" (the answer's `failed`; the owner's word of 2026-12-09) is every other one, the server's
-//    class waiting. By the first condition of pending that such a session does not meet, it is one of six kinds:
-//     1. the job of its head under the deployment's profile failed;
-//     2. that job is queued or running, and the head is ahead of what is published: the session got a newer revision;
-//     3. that job is queued or running, the session is published at its head, and a retry took the job;
-//     4. its owner's target is another profile than the deployment's, or none. A start retargets only the owners whose
-//        target is a registered profile of the deployment's annotation identity (EmbeddingSpaceChange.selection): an
-//        owner of another annotation identity, and one whose target is no registered profile, keeps its target, and
-//        no job of the deployment's profile embeds its sessions until the owner rebuilds;
-//     5. its owner targets the deployment's profile and its head has no job under it. A start queues a job only for a
-//        head that has a job under its owner's earlier target (EmbeddingSpaceChange.heads; `rowHeads` leaves out a
-//        head whose job there is Complete while the head is not published under the destination's annotation
-//        identity), and a profile switch moves the target and writes no job (OwnerProfileSwitch.apply). So after a
-//        switch and then a change of the model a session without a newer revision has none, until its owner rebuilds
-//        or it gets a revision;
-//     6. the job of its head under the deployment's profile is Complete. The statement counts such a session here and
-//        the line does not word it: no sequence of the server's writes was found that leaves one. A job becomes
-//        Complete only in the transaction that publishes its generation (PostgresArchive.switch, Database.scala:
-//        `UPDATE ch_sources SET published` and `UPDATE ch_jobs SET state='Complete'`), the one other write of a
-//        source's publication is a purge, and a start that retargets and a rebuild write the head's row again
-//        (`made` of EmbeddingSpaceChange.statement, ReindexCohort.apply).
-//    The line names 1 ("indexing failed"), 4 and 5 ("was not started for this model"), 2 and 3 ("changed or were
-//    retried and are being indexed again"). No leg by meaning of a search holds a session of this class, and the
-//    change's refusal waits for none: it is of pending sessions alone, and `visible`, which counts them for a reader,
-//    states that class by the conditions of `archive`. The line does not say that nobody is refused for them: a
-//    session whose owner's target is no registered profile is of kind 4 where it is published under another space, and
-//    the server refuses its readers as it did before a change (`unavailable`). The figure's words hold of the search
-//    in its lexical mode and of the archive search in its Lexical and its Hybrid mode: neither the line nor the
-//    sentence says that the search's hybrid mode finds no such session, by its words either.
+//    class waiting: a session of which one of those conditions does not hold. The owner's target is asked first.
+//    Under an owner who targets another profile, or none, a session is counted here whatever job its head has under
+//    the deployment's profile: a job there that failed or completed at an earlier time says nothing of work now.
+//    The deployment embeds no such session while its owner targets another profile: it runs the jobs of its own
+//    profile, for the owners who target it. That ends, for example, with the owner's rebuild (ReindexCohort.apply),
+//    or, where both profiles are of one embedding space, with a profile switch (OwnerProfileSwitch), after which a
+//    new revision of the session is indexed under the new target.
+//    The usual cases are of an owner who targets the deployment's profile: the head's job failed; or that job is
+//    queued or running, and the head is ahead of what is published (the session got a newer revision) or a retry took
+//    the job. The condition counts others too, these among them:
+//     - a head that has no job under the deployment's profile. A start queues one only for a head that has a job
+//       under its owner's earlier target (EmbeddingSpaceChange.heads; `rowHeads` leaves out a head whose job there is
+//       Complete while the head is not published under the destination's annotation identity), and a profile switch
+//       moves the target and writes no job. A rebuild, and a later revision of the session, give the head a job;
+//     - a head whose job under the deployment's profile is Complete, while what is published is of another space.
+//       That job completed with a publication under the deployment's profile (PostgresArchive.switch writes both in
+//       one transaction), and the session was published under another space after it. The job is queued again by a
+//       single retry of it, which takes a job in any state (Jobs.retry), and by a rebuild; a later revision of the
+//       session has a job of its own. Retry failed takes failed jobs alone (RetryFailedJobs), and no failed job
+//       shows such a session.
+//    The line states what holds of every session of this class, and gives the usual cases as examples: it does not
+//    define the class, and it lists no kinds as all of them. What is published of such a session is of another
+//    embedding space, so no leg by meaning of a search holds it; and the change's refusal waits for none, since it is
+//    of pending sessions alone, and `visible`, which counts them for a reader, states that class by the conditions of
+//    `archive`. The line does not say that nobody is refused for them: a session whose owner's target is no
+//    registered profile is counted here where it is published under another space, and the server refuses its
+//    readers as it did before a change (`unavailable`). Its last sentence points to Activity, which shows a signed-in
+//    user that user's own jobs, where the answering process executes the user's target. The figure's words hold of
+//    the search in its lexical mode and of the archive search in its Lexical and its Hybrid mode: neither the line
+//    nor the sentence says that the search's hybrid mode finds no such session, by its words either.
 export const APP_TEXT = Object.freeze({
   chronicle: Object.freeze({ unit: 'pieces', one: 'piece', scope: 'The figures cover the whole service, not only your conversations.',
     change: 'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. '
       + 'A piece counted as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.',
     apart: 'found by words only', apartStatus: 'neutral',
-    apartHint: 'conversations whose indexing failed or was not started for this model, and conversations that changed or were retried and are being indexed again. '
-      + 'No search finds them by meaning until they are published; the refusal after a model change does not wait for them. Activity lists the failed jobs.' }),
+    apartHint: model => `these conversations' published pieces are not embedded with ${model}, and the refusal after a model change does not wait for them, `
+      + `for example because their indexing failed, or because they changed or were retried and are queued or running again. Search here does not find them by meaning until they are published with ${model}. For your own failed jobs, see Activity.` }),
   haystack: Object.freeze({ unit: 'records', one: 'record', scope: null, change: null, apart: 'failed', apartStatus: 'danger', apartHint: null }),
   manure: Object.freeze({ unit: 'artifacts', one: 'artifact', scope: null, change: null, apart: 'failed', apartStatus: 'danger', apartHint: null }),
   blabber: Object.freeze({ unit: 'messages', one: 'message', scope: null, change: null, apart: 'failed', apartStatus: 'danger', apartHint: null })
@@ -559,17 +564,19 @@ function changeNotice(embedding, index, rateHistory, words, ages, at) {
 function indexPart(embedding, index, rateHistory, words, ages, at) {
   const notice = embedding.rebuilding === true ? changeNotice(embedding, index, rateHistory, words, ages, at) : null;
   if (index === null) return { notice, missing: 'The index has not been read yet.', figures: null, hint: null, bar: null };
-  const phrase = embedding.identity.state === 'changed' ? 'embedded with the model the index was built with' : 'embedded with this model';
+  // The model that the index counts by, in the page's words: during a hold the page names two models. The first
+  // figure and the line under the figures take the same words.
+  const model = embedding.identity.state === 'changed' ? 'the model the index was built with' : 'this model';
   const unitOf = count => (count === 1 ? words.one : words.unit);
   return {
     notice, missing: null,
     figures: [
-      { status: 'ok', count: formatCount(index.embedded), text: ` ${unitOf(index.embedded)} ${phrase}` },
+      { status: 'ok', count: formatCount(index.embedded), text: ` ${unitOf(index.embedded)} embedded with ${model}` },
       { status: index.pending > 0 ? 'neutral' : 'idle', count: formatCount(index.pending), text: ' waiting' },
       { status: index.failed > 0 ? words.apartStatus : 'idle', count: formatCount(index.failed), text: ` ${words.apart}` },
       { status: 'total', count: null, text: `of ${formatCount(index.sources)} ${unitOf(index.sources)}` }
     ],
-    hint: words.apartHint === null || index.failed === 0 ? null : [strong(`${capitalized(words.apart)}:`), ` ${words.apartHint}`],
+    hint: words.apartHint === null || index.failed === 0 ? null : [strong(`${capitalized(words.apart)}:`), ` ${words.apartHint(model)}`],
     bar: notice !== null ? null : {
       label: `${formatCount(index.embedded)} of ${formatCount(index.sources)} ${unitOf(index.sources)} embedded, ${formatCount(index.pending)} waiting, ${formatCount(index.failed)} ${words.apart}`,
       share: index.sources === 0 ? 0 : Math.min(1, index.embedded / index.sources), done: 'bar-done'
