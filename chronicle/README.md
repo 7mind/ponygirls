@@ -1554,7 +1554,7 @@ has a part of its own below):
 | Delete group | (c) at the port: `MongoOwnerMutations.Owning.deleted` removes members (1 document/3 entries each) and writes group deletion, marker, epoch and receipt (4 documents/5 entries). (b) `Sharing.clearDeleted` removes up to 500 retained invitations per unit on the durable marker after they are already hidden. | 24,996 members at the port (documents first). Browser rules admit at most 199 members: fewer than 100 at invite creation and at most 100 more open invitations. | Beyond the port ceiling, browser `too-large`; invitation history does not count towards it. |
 | Shared start installation | (c) `LifecyclePorts.install` and shared `Accounts.install`: see cost below. | E.g. 8,331 newly declared users on an empty store; 25,000 configured token row changes alone; 12,500 swept sessions alone (documents first). | `stage=migrate code=unit-too-large` (no account data); startup ends. |
 | Queue repair at start | (b) `QueueStart.repair`: up to 500 job keys and 4,096 deleted window/chunk rows plus a cleanup list per unit, smaller under scaled bounds. Restarts traverse again, skipping already repaired jobs. | No archive-wide size ceiling. | A later start can resume after interruption. |
-| Sweep expired enrollments | (c) Shared `ImperativeRows.deleteExpiredEnrollments`: one document/four entries per row, in the same unit as enrollment inspect or redeem. | 25,000 expired rows when sweeping alone (both limits); less when redeeming also writes. | Account REST 413 `too-large`; no sweep prefix commits. |
+| Sweep expired enrollments | (c) Shared `ImperativeRows.deleteExpiredEnrollments`: one document/four entries per expired row, in the same unit as every request that runs the sweep: a valid signup, enrollment inspect and redeem, and the directory-scoped administration (the lists of users and of enrollments, approve, reject, enable or disable, reset, invite, revoke an enrollment). | 25,000 expired rows when sweeping alone (both limits); less when the request also writes. The store holds at most one enrollment a username, only an administrator creates one, and each of these requests sweeps what has expired, so the limit is met only when more than that many invitations expire between two of them. | Account REST 413 `too-large`; no sweep prefix commits, so repeating the request does not clear the backlog: that needs an authorized offline clean-up of the expired rows. The seven boundary cases do not cover this sweep at scaled limits. |
 | Purge one session | (b) `PurgedSources.mark`: tombstone, optional scope and ingest exclusion, cleanup marker, epoch and receipt, at most six documents; `PurgedSources.step` removes dependent rows with the cursor retained until they are gone. | No archive-wide size ceiling. | Logical purge takes effect first; maintenance resumes erasure. |
 
 These are size budgets, not timing guarantees. MongoDB's unit budget is 25,000 documents and 100,000 index entries;
@@ -1613,12 +1613,17 @@ The account HTTP handler gives that same 413 to a storage size refusal. Under pr
   `/api/account/v1/indexing` and `/api/account/v1/admin/indexing`) cannot: reads or a single owner's choice and epochs.
 - Under `/api/account/v1`, the imperative `POST /recover`, `/profile/password`, `/profile/totp-required` (turning
   it on), `/admin/users/{username}/enabled` (disabling), and `/enrollments/redeem` (reset) can reach it when revoking
-  sessions. `/enrollments/inspect` and `/enrollments/redeem` can also reach it during the shared expiry sweep
-  (one document/four entries per expired enrollment; at most 25,000 in the sweep alone, both limits). The sweep and
-  the rest of the operation share the unit: a refusal aborts both.
-- The remaining imperative routes cannot reach it: `GET /policy`, `/profile`, `/admin/users`, `/admin/enrollments`;
-  `POST /signup`, `/profile/email`, `/profile/totp`, `/admin/users/{username}/approve`, `/reject`, `/admin`, `/reset`,
-  `/admin/enrollments`, and `/admin/enrollments/{enrollment}/revoke`. They read or change a bounded number of rows.
+  sessions.
+- Every imperative route that runs the shared sweep of expired enrollments can reach it during that sweep (one
+  document/four entries per expired enrollment; at most 25,000 in the sweep alone, both limits): a valid
+  `POST /signup`, `/enrollments/inspect` and `/enrollments/redeem`, and the directory-scoped administration:
+  `GET /admin/users` and `/admin/enrollments`, `POST /admin/users/{username}/approve`, `/reject`, `/enabled` and
+  `/reset`, `POST /admin/enrollments` and `/admin/enrollments/{enrollment}/revoke`. The sweep and the rest of the
+  operation share the unit: a refusal aborts both, no deletion commits, and repeating the request does not clear
+  the backlog (an authorized offline clean-up of the expired rows does). The limit is met only when more than
+  25,000 invitations expire between two of these requests.
+- The remaining imperative routes cannot reach it: `GET /policy` and `/profile`; `POST /profile/email`,
+  `/profile/totp` and `/admin/users/{username}/admin`. They read or change a bounded number of rows.
   PostgreSQL's failure classifier never raises `unit-too-large`, so this branch leaves that backend's answers unchanged.
 
 Statement counts and timings below that predate account integration are baseline measurements: authorization and
