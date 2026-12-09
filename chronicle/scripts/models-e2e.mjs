@@ -368,7 +368,7 @@ try {
   await check(`the view read again on the real server until it lists a new recorded point: the card of the declared model; then, after the check's baseline reading of the view and one search by meaning of its own, a later reading lists in the hour's history a recorded point with a call that the baseline reading did not list, with a higher Calls figure, a Latency chart of the hour that is drawn and not empty, and the index line of an archive without a session, within one bound of ${RECORDED_POINT_MS / 1000} s from the page's opening (on a host whose clock does not step back between the readings this is taken as a row that the server's loop wrote after the server had read the store for the baseline; which call the point counts, whether its boundary came before or after the search, and that the write came after the page had shown the baseline are not established)`, async () => {
     const { page, done } = await open(false);
     // The bound begins here: the server is ready and the page is open.
-    const empty = ['0 pieces embedded with this model', '0 waiting', '0 failed', 'of 0 pieces'];
+    const empty = ['0 pieces embedded with this model', '0 waiting', '0 found by words only', 'of 0 pieces'];
     const indexed = reading => JSON.stringify(reading.index) === JSON.stringify(empty);
     /** What the check notes as it goes, for the failure at its bound: the step under way and when it began, the steps
      * that ended with what each took and when it ended, when the search ended, and what the page listed at the baseline

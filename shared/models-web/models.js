@@ -179,6 +179,7 @@ export function installModelsUI(environment) {
         body.push(h('p', { class: 'index-figures' }, ...index.figures.map(figure => (figure.status === 'total' ? h('span', { class: 'muted' }, figure.text)
           : h('span', { class: STATUS_CLASS[figure.status] }, h('span', {}, h('strong', {}, figure.count), figure.text))))));
       }
+      if (index.hint !== null) body.push(h('p', { class: 'index-hint' }, ...inline(index.hint, ages, false)));
       if (index.bar !== null) body.push(bar(index.bar));
       return h('section', { class: 'card models-index', 'aria-label': 'What the index holds' }, h('div', { class: 'card-body' }, ...body));
     }
