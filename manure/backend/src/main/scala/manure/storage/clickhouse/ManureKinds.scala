@@ -4,18 +4,7 @@ package manure.storage.clickhouse
   * 3.2). Each is one logical table and begins with `manure.`; the account adapter's kinds begin with `account.` and
   * the retrieval adapter's with `retrieval.`.
   *
-  * Every kind of the store has its name here from the first build that lays a store out. This build reads and writes
-  * the rows of three of them, whose keys are below and whose bodies are [[ManureRows]]'s:
-  *
-  *  - `manure.layout`, key `version`: the number of the layout.
-  *  - `manure.store`, key `identity`: the number the store has for itself. Key `start`: the mark of a start.
-  *  - `manure.root`, key `binding`: the binding of the payload root. Key `receipt`: the receipt of a root-identity
-  *    migration. Key `destination`: the record an offline import left.
-  *
-  * Of `manure.artifact` this build asks one thing, whether a row exists; and of `manure.listed` one, whether a row
-  * records a name as its creator, at the place the design's 3.2 gives the creator ([[CreatorCheck]]). It writes
-  * neither. The keys and the bodies of those kinds and of the ones after them come with the storage of the
-  * artifacts (slice S2-M2b).
+  * The layout, store identity and root binding rows use [[ManureRows]]; artifact metadata uses [[MetadataRows]].
   */
 private[manure] object ManureKinds:
   /** What every kind of Manure's own begins with, and no kind of another adapter. */
@@ -34,10 +23,13 @@ private[manure] object ManureKinds:
   val ContentOf = "manure.content-of"
   val OnetimeBy = "manure.onetime-by"
   val ContentBy = "manure.content-by"
+  val Editing = "manure.editing"
+  val Value = "manure.value"
+  val Edit = "manure.edit"
   val SearchVersion = "manure.search-version"
   /** Every kind of Manure's own. */
   val All: Vector[String] = Vector(Layout,Store,Root,Artifact,Manifest,Listed,Password,Receipt,Onetime,Content,OnetimeOf,ContentOf,
-    OnetimeBy,ContentBy,SearchVersion)
+    OnetimeBy,ContentBy,SearchVersion,Editing,Value,Edit)
 
   val LayoutKey = "version"
   val IdentityKey = "identity"
