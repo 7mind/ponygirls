@@ -49,6 +49,13 @@ limitation: the Chromium suites fail intermittently under heavy host load; repor
   order to obtain a pass. A test whose subject is real elapsed time against a value we do not control (for
   example a third-party default timeout, or a database-clock lease) keeps real time and runs in parallel.
 
+## Storage ports
+
+A change that adds or changes a member of a persistence port implements it on every store the port has (in-memory,
+PostgreSQL, MongoDB, ClickHouse) and registers its contract cases on each. Where a store cannot have it yet, the
+change says so in the port's contract and tells the owner; it does not leave the case out silently. Search reaches a
+store through the shared retrieval port only.
+
 ## Search-quality experiments
 
 Use isolated real server instances and controlled, versioned content for
