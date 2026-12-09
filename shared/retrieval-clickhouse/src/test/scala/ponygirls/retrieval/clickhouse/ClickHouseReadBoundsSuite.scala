@@ -31,8 +31,9 @@ final class ClickHouseReadBoundsSuite extends ServerSuite {
     val index = new ClickHouseRetrieval("escaped", Some(profile), 1, Some(TestPreferences.rows(policy)))
     val most = 4L * 1024 * 1024
     val body = "\u0000" * 1000
-    val chunks = List.tabulate(500)(n => InputChunk(s"c$n", body, provenance))
-    assert(chunks.size * body.length * 2L * 6 > most) // body and [body], each NUL as \\u0000 in JSONEachRow
+    val jumbo = InputChunk.withSegments("jumbo", body * 2000, provenance, Vector("independent segment"))
+    val chunks = List.tabulate(500)(n => if (n == 232) jumbo else InputChunk(s"c$n", body, provenance))
+    assert((chunks.size - 1) * body.length * 2L * 6 > most) // body and [body], each NUL as \\u0000 in JSONEachRow
     val projected = source("head", "", Set("reader")).copy(chunks = chunks, owners = Set("owner"))
     run(ClickHouseEngine.resource(Engines.config(db, Engines.Units).copy(maxAnswerBytes = most)).evalTap(_.createTables(index.tables)).use { engine => IO.blocking {
       val store = new IndexUnderTest(index.units(engine))
@@ -41,6 +42,7 @@ final class ClickHouseReadBoundsSuite extends ServerSuite {
       store.put(projected)
       if (park) { choose(IndexingChoice.Enable); store.put(projected) }
       assertEquals(store.unit(_.claim(60, Instant.now())).map(_.chunks), Some(chunks))
+      assertEquals(store.search(query(RetrievalMode.Lexical).copy(text = "independent")).hits.map(h => h.chunk.id -> h.score), List("jumbo" -> 1.0))
       assertEquals(db.rows(s"SELECT count() AS n FROM ${Names.Chunks.name}").head.whole("n"), chunks.size.toLong)
     } })
   }

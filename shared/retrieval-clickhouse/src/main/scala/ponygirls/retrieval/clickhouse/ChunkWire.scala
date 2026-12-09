@@ -33,9 +33,14 @@ private[clickhouse] object ChunkWire {
   final class Reader(bytes: Array[Byte]) {
     private val in = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
     private def count(): Int = {
-      var n = 0L; var shift = 0; var b = 0
-      while ({ require(shift < Integer.SIZE, "invalid stored length"); b = in.get() & 255; n |= (b & 127).toLong << shift; shift += 7; (b & 128) != 0 }) ()
-      Math.toIntExact(n)
+      @scala.annotation.tailrec
+      def read(n: Long, shift: Int): Int = {
+        require(shift < Integer.SIZE, "invalid stored length")
+        val b = in.get() & 255
+        val next = n | ((b & 127).toLong << shift)
+        if (b < 128) Math.toIntExact(next) else read(next, shift + 7)
+      }
+      read(0L, 0)
     }
     def text(): String = {
       val length = count()

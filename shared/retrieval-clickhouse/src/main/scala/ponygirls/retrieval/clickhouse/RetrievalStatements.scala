@@ -148,6 +148,24 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   }
   private val Fields = "source, ordinal, chunk_id, body, provenance, segments, rule, terms, posting_data"
 
+  /** A page of a stage named by the head in this view. Only widths enter the ordinal probe. A single row
+    * above the frame travels in slices; no escape expansion of a user string enters the wire size. */
+  def chunkPage(table: StagedTable, source: String, stage: String, from: Long, offset: Int): SnapshotQuery = {
+    val frame = RetrievalStatements.ChunkFrameBytes
+    val staged = s"namespace = {namespace:String} AND source = {source:String} AND stage = {stage:String}"
+    val columns = table.columns.map(_.name).mkString(", ")
+    val text = s"""SELECT * FROM (WITH
+      |  (SELECT arraySort(groupArray((ordinal, width))) FROM (SELECT ordinal, read_sizes[3] AS width FROM ${table.name}
+      |   WHERE $staged AND ordinal >= {from:UInt32} ORDER BY ordinal LIMIT ${RetrievalViews.ChunksPerStatement})) AS sized,
+      |  arrayFilter((entry, total) -> total <= $frame OR entry.1 = {from:UInt32}, sized, arrayCumSum(sized.2)) AS page
+      |SELECT ordinal, read_sizes[3] AS width,
+      |  base64URLEncode(substring(formatRow('RowBinary', tuple($columns)), {offset:UInt64} + 1, $frame)) AS fragment FROM ${table.name}
+      |WHERE $staged AND ordinal IN (SELECT arrayJoin(page.1)) AND
+      |  (SELECT count() FROM binding WHERE key = {namespace:String} AND body = {rule:String} AND n1 = ${ClickHouseRetrieval.Layout}) = 1 ORDER BY ordinal)""".stripMargin
+    SnapshotQuery(text, List(SnapshotTable("binding", Names.Rule, namespace)), List("namespace" -> Parameter.Text(namespace), "rule" -> Parameter.Text(LexicalRule.id.specSha256),
+      "source" -> Parameter.Text(source), "stage" -> Parameter.Text(stage), "from" -> Parameter.Whole(from), "offset" -> Parameter.Whole(offset.toLong)))
+  }
+
   /** A bounded answer, not a bounded (and hence possibly incorrect) ranking. The extra row detects overflow;
     * the server omits the entire payload if it would not fit. There is still one answer for an empty scope. */
   private def candidates(steps: List[String], from: String, pending: String, tables: List[SnapshotTable], params: List[(String, Parameter)],
@@ -155,9 +173,9 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     // Two passes at the same snapshot. The first projects only persisted byte counts and the dynamic names;
     // the second cannot contribute even one tuple to serialization unless the entire set fits. The two String
     // length prefixes need at most five bytes each, the ordinal, distance and nearby flag thirteen together.
-    val binary = "(packed_width + length(source) + length(named) + 2 * 5 + 13)"
+    val binary = "(packed_width + length(source) + name_width + 2 * 5 + 13)"
     val charge = s"(intDiv(4 * $binary + 2, 3) + 3)" // unpadded base64, quotes and separator
-    val guard = s"(SELECT (count(), sum($charge)) FROM (SELECT source, named, packed_width FROM ($from) LIMIT ${RetrievalStatements.SearchRows + 1})) AS measured"
+    val guard = s"(SELECT (count(), sum($charge)) FROM (SELECT source, name_width, packed_width FROM ($from) LIMIT ${RetrievalStatements.SearchRows + 1})) AS measured"
     val text = s"""SELECT * FROM (WITH ${(steps :+ guard).mkString(",\n")}
       |SELECT $pending AS pending, measured.1 AS n, measured.2 AS bytes,
       |  (SELECT arrayMap(t -> base64URLEncode(formatRow('RowBinary', t)), groupArray(tuple($Fields, named, d, nearby))) FROM ($from)
@@ -190,7 +208,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val origin = if (controlled) s"toUInt8($IsParked)" else "toUInt8(0)"
     val (holds, parameters) = filter(plan, positiveOnly = false)
     def matching(table: StagedTable, parked: Int): String =
-      s"SELECT $Fields, read_sizes[2] AS packed_width, transform(source, scoped.1, scoped.3, '') AS named, toFloat64(0) AS d, toUInt8(0) AS nearby FROM ${table.name} " +
+      s"SELECT $Fields, read_sizes[2] AS packed_width, transform(source, scoped.1, arrayMap(x -> length(x), scoped.3), toUInt64(0)) AS name_width, transform(source, scoped.1, scoped.3, '') AS named, toFloat64(0) AS d, toUInt8(0) AS nearby FROM ${table.name} " +
         s"WHERE namespace = {namespace:String} AND (source, stage) IN (SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.2, scoped.4)) AS z) WHERE z.3 = $parked) AND $holds"
     val read = matching(Names.Chunks, 0) :: Option.when(controlled)(matching(Names.Parked, 1)).toList
     val steps = marked :+ s"""(SELECT (groupArray(id), groupArray(stage), groupArray(head), groupArray(origin)) FROM (
@@ -218,7 +236,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val selected = if (plan.isDefined) Fields else "source, ordinal, chunk_id, body, provenance, segments, '' AS rule, emptyArrayString() AS terms, emptyArrayUInt64() AS posting_data"
     val chunks = s"SELECT $selected, read_sizes[${if (plan.isDefined) 2 else 1}] AS packed_width, has(nearest, (source, ordinal)) AS nearby FROM ${Names.Chunks.name} " +
       s"WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND (nearby OR $holds)"
-    val read = s"SELECT $Fields, packed_width, transform(source, scoped.1, scoped.4, '') AS named, d, nearby FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
+    val read = s"SELECT $Fields, packed_width, transform(source, scoped.1, arrayMap(x -> length(x), scoped.4), toUInt64(0)) AS name_width, transform(source, scoped.1, scoped.4, '') AS named, d, nearby FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
     val params = common ++ scoped(scope) ++ parameters ++ List("profile" -> Parameter.Text(profile.get),
       "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong))
     candidates(steps, read, "toUInt64(scoped.5)", sourceTables ++ publicationTables, params, plan,
@@ -317,6 +335,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
 }
 private[clickhouse] object RetrievalStatements {
   val DirectBranches = 16
+  val ChunkFrameBytes = 1024 * 1024
   val SearchRows = 8192
   val SearchBytes = 8L * 1024 * 1024
   /** The most terms on the beginnings of keys that the tables of one statement are declared with, all its tables

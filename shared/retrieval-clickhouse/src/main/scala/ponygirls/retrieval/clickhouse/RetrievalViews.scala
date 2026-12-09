@@ -482,17 +482,29 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   /** The rows of a head's chunks under their stage, in the order of the source. */
   private def stagedChunks(table: StagedTable, source: String, staged: Option[Staged]): Vector[StagedRow] = staged.fold(Vector.empty[StagedRow]) { held =>
     val found = Vector.newBuilder[StagedRow]
-    var from = 0L
-    var more = true
-    while (more) {
-      val page = view.staged(table, index.namespaceKey, source, held.stage, from, RetrievalViews.ChunksPerStatement)
-      found ++= page
-      from = page.lastOption.fold(from)(_.ordinal + 1)
-      more = page.size == RetrievalViews.ChunksPerStatement
+    var ordinal = 0L
+    var offset = 0
+    var partial = Array.emptyByteArray
+    val frame = RetrievalStatements.ChunkFrameBytes
+    while (ordinal < held.count) {
+      val query = statements.chunkPage(table, source, held.stage, ordinal, offset)
+      val page = view.select(query)(r => (r.whole("ordinal"), Math.toIntExact(r.whole("width")), ChunkWire.bytes(r.text("fragment"))))
+      if (page.isEmpty) throw Bodies.unreadable(table.name)
+      page.foreach { (n, width, fragment) =>
+        if (n != ordinal || n >= held.count || width <= offset || fragment.length != frame.min(width - offset)) throw Bodies.unreadable(table.name)
+        if (offset > 0 || fragment.length < width) {
+          if (offset == 0) partial = new Array[Byte](width)
+          if (partial.length != width) throw Bodies.unreadable(table.name)
+          System.arraycopy(fragment, 0, partial, offset, fragment.length)
+        }
+        offset += fragment.length
+        if (offset == width) {
+          found += new ChunkWire.Reader(if (partial.isEmpty) fragment else partial).staged(ordinal)
+          ordinal += 1; offset = 0; partial = Array.emptyByteArray
+        }
+      }
     }
-    val rows = found.result()
-    if (rows.size != held.count) throw new IllegalStateException("retrieval invariant: a stage holds another number of chunks than its row names")
-    rows
+    found.result()
   }
   private def chunksOf(rows: Vector[StagedRow]): List[InputChunk] = rows.toList.map {
     case StagedRow(_, List(StagedValue.Text(id), StagedValue.Text(text), StagedValue.Text(provenance), StagedValue.Texts(segments), _, _, _, _, _)) => ChunkRows.chunk(id, text, provenance, segments)

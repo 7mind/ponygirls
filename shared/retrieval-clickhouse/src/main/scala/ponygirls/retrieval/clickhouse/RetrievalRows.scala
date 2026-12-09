@@ -275,7 +275,7 @@ private[clickhouse] object ChunkRows {
     val data = doc.postings.flatMap(p => Iterator.single(p.frequency) ++ positions(p.plain) ++ positions(p.parts))
     val raw = List(StagedValue.Text(chunk.id), StagedValue.Text(chunk.text), StagedValue.Text(provenance(chunk.provenance)), StagedValue.Texts(chunk.segments))
     val analysis = List(StagedValue.Text(doc.rule.specSha256), StagedValue.Texts(doc.postings.map(_.term.text)), StagedValue.Wholes(data))
-    val keys = StagedValue.Texts(doc.postings.map(p => key(p.term)))
+    val keys: StagedValue.Texts = StagedValue.Texts(doc.postings.map(p => key(p.term)))
     raw ++ analysis ++ List(keys, ChunkWire.widths(raw, analysis, keys))
   }
   def key(term: Term): String = Base64.getUrlEncoder.withoutPadding.encodeToString(term.prefilterKey)

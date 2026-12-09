@@ -78,7 +78,7 @@ in the forms above:
 
 | Table | Columns beside `namespace, source, stage, ordinal` | Read through |
 |---|---|---|
-| `retrieval_chunks_v3` | `chunk_id`, `body`, `provenance`, ordered `segments`, `rule`, exact dictionary `terms`, `posting_data`, `term_keys` (bloom filter) | a source's `s1` (not parked) or `indexed`; a publication's `s1` |
+| `retrieval_chunks_v3` | `chunk_id`, `body`, `provenance`, ordered `segments`, `rule`, exact dictionary `terms`, `posting_data`, `term_keys` (bloom filter), `read_sizes` | a source's `s1` (not parked) or `indexed`; a publication's `s1` |
 | `retrieval_parked_v3` | the same, no index | a parked source's `s1` |
 | `retrieval_vectors_<dimensions>` | `embedding Array(Float32)`, no vector index | an `accepted` row's stage; a publication's `a1` |
 
@@ -174,8 +174,6 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
     of attempts is final, and the job keeps its row and the row's key through every claim and return. It can be
     claimed, and is, each five minutes; it holds the bound all the same. It ends with a publication, a new head, a
     `remove` or a `purge`.
-  - *A job whose claim fails every time* (a head whose page of 500 chunks does not fit the engine's answer bound,
-    "Limits"): it stays queued and holds the bound, until a new head, a `remove` or a `purge`.
   - *A head without owners*, in an account-controlled index: no account's choice can allow it, the head is parked,
     its job is queued and the statement never lets it be claimed. It ends with a projection that names owners who
     allow (the same version is accepted while the row's owners are empty), a new head with owners, a `remove` or
@@ -228,7 +226,7 @@ was due. `ClickHousePollSuite` holds what follows.
 
 Layout 3 requires a `retrieval.lex-rule` control row for each nonempty namespace, even without an embedding
 profile. `put` binds it in the unit that first projects data; `migrate` may bind an empty namespace at startup.
-A view checks the layout and digest at its own snapshot, not just when opening a store. If the marker is missing,
+Each operation checks the layout and digest against its current view, including writes that survived a caller’s `attempt`. An overlay marker observed during an earlier call is not a binding. If the marker is missing,
 it checks for existing retrieval rows. Existing data without the marker, an incompatible digest, or another chunk
 layout is `config`: stop the old processes and rebuild the retrieval namespace from authoritative projections.
 There is no conversion of earlier lexical stages: no deployment has data on this store that must survive this change.
@@ -421,12 +419,16 @@ case and boundaries). A publication names the immutable indexed stage, never the
   the highest positive-credit chunks. A typed minus cannot veto a nearest candidate. `Fusion.rank` orders the union
   by credit and distance, breaks ties by encoded source id then ordinal, and keeps one best chunk per source. Scope,
   publication and pending refer to the same snapshot. `visible` tests delivery eligibility, not textual membership.
-- **Read refusal.** At most 8,192 candidate chunks and 8 MiB of escaped JSON candidate strings (including one
-  separator byte per row) may travel to the process per search. Both bounds are inclusive and apply before exact
-  matching and paging; the extra row detects overflow. Beyond either bound the adapter refuses the whole search
-  with `unavailable`, never a partial page or total. This bounds transfer, not server work: scope scans versions,
-  broad keys can select most chunks and the nearest leg can scan every served vector. The engine's own statement
-  deadline, memory/transport limits and failure codes still apply.
+- **Read refusal.** `read_sizes Array(UInt64)` keeps the exact RowBinary lengths of the chunk fields for semantic
+  search, search with postings, and full staged replay. A size probe in the candidate statement reads at most 8,193
+  candidate widths, without serializing their bodies. It adds the lengths of the dynamic source and head/publication
+  names, reserving five bytes for each length prefix, and the 13 bytes for ordinal, distance and nearest flag. Each
+  resulting width is charged at its unpadded base64url length plus three bytes for quotes and a separator.
+  At most 8,192 candidates and 8 MiB of these charges are admitted, before exact matching and paging. Above either
+  bound the entire search is `unavailable`; no candidate tuple enters serialization. Otherwise the payload pass in
+  the same snapshot reads the scoped candidates, encodes the binary tuples, and returns them for exact evaluation.
+  These limits bound transfer, not all server work: scope scans versions, wide key disjunctions can select most
+  chunks, and finding the nearest window can scan every served vector.
 
 ## Account-controlled indexing
 
@@ -476,7 +478,7 @@ JSON body.
   filters (44 characters each, whatever the labels' length), the keys of the owners one statement of `putAll` or
   `outstanding` asks the preferences of (1 000 at the most, 64 characters each with the account adapter's keys).
 - **One answer is bounded** by the engine's answer bound (64 MiB in production): a page of hits with its chunks, a page
-  of 500 chunks of a claim, and a range of `purgeAll`'s accepted rows. That range is 1 000 rows from the first named
+  of a claim’s chunks, and a range of `purgeAll`'s accepted rows. That range is 1 000 rows from the first named
   source on, whatever they weigh and whichever sources they belong to (`acceptedOf`), where `purge` of each id reads
   only its own source's rows. An accepted row holds a digest of 64 characters for each vector of its accept, about
   75 bytes a vector: with accepts near the 1 024 vectors the worker admits, a row is about 75 KB and one range about
@@ -496,10 +498,11 @@ JSON body.
 - **Nothing is collected** [5.8]: replaced chunks, the vectors of refused or superseded work and earlier versions of
   rows stay. Every statement of the index reads every version of the namespace's rows of the kinds it uses, so its
   cost grows with the history until the engine collects.
-- **A claim reads the head's chunks in pages of 500 rows**, whatever their size. A source whose 500 chunks do not fit
-  the engine's answer bound fails its claim each time, and because the first due source by id is always tried first,
-  every job behind it waits: no size-aware paging is built. Haystack bounds a chunk (`maxChunkBytes`), which keeps a
-  page far below the bound.
+- **Claim and parked promotion** inspect the next 500 stored replay widths and read a prefix of at most 1 MiB
+  of RowBinary data. A single larger row travels in 1 MiB slices and is reassembled before decoding. Each answer
+  carries base64url plus at most 500 row headers (under 1.5 MiB); the UTF-8 bytes of a body or segment are not
+  JSON-escaped again. The engine must admit these frames and, for search, the 8 MiB candidate payload plus its
+  envelope. Claim still holds the whole returned input in process, and the engine's unit deadline still applies.
 - **A worker's poll reads the queue's history at each `pollIntervalMs`, outside the queue of writing units.** It is
   the store's own claim ("The worker's poll"): a unit that only reads, its opening read and one statement over the
   queue of the jobs that can be claimed. It holds the writers' queue for nothing; it costs the server its read, and
