@@ -20,8 +20,8 @@ class HeldStatementTest extends munit.FunSuite {
   import ControlledFixtures.*
   /** One more than the server plans with the values of a named statement before it may take a generic plan. */
   private val Executions = 6
-  private val Page = "WITH ann_scan AS MATERIALIZED("
-  private val Count = "SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks"
+  private val Page = "WITH wanted AS MATERIALIZED("
+  private val Count = "WITH gate AS MATERIALIZED("
   private val Insert = "INSERT INTO pony_retrieval_accepted"
   private val CastToVector = """\$(\d+)::vector""".r
   private final case class Held(text: String,parameters: Vector[String]) {
@@ -52,8 +52,8 @@ class HeldStatementTest extends munit.FunSuite {
       asked(f,mode) { c =>
         val page=held(c,Page)
         assertEquals(page.text.contains("l2_normalize(ch.embedding)::halfvec"),scan=="approximate")
-        // The scan's distance and the ranking's.
-        assertEquals(page.vectors,List("vector","vector"))
+        // Original-vector distances share a typed parameter. Only the halfvec retrieval order has another.
+        assertEquals(page.vectors,if(scan=="approximate") List("vector","vector") else List("vector"))
       }
     }
 
@@ -77,6 +77,7 @@ class HeldStatementTest extends munit.FunSuite {
       val pages=List.fill(Executions)(controlled.search(c,query(RetrievalMode.Semantic),Some(vector)))
       assertEquals(pages.map(_.hits.map(_.id)),List.fill(Executions)(List("first")))
       val count=held(c,Count).text
+      assert(count.contains("SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks"),count)
       assert(!count.contains("embedding"),count)
       val page=held(c,Page).text
       assert(page.contains(s"vector_dims(ch.embedding)=${profile.space.dimensions} AND") && page.contains("l2_normalize(ch.embedding)::halfvec"),page)

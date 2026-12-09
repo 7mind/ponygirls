@@ -23,18 +23,25 @@ class PostgresPublicationFenceTest extends PublicationFenceTest with OnPostgres 
         Using.resource(c.createStatement())(_.execute(Schema.v1))
         Jdbc.exec(c,"INSERT INTO pony_retrieval_migrations VALUES(1,?)",RetrievalChecks.hash(Schema.v1))
         val ns=Jdbc.key(index.namespace); val id=Jdbc.key("one")
-        Jdbc.exec(c,"INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,epoch,head_generation) VALUES(?,?,?,?,?,1,?)",ns,id,Jdbc.key("version-1"),"legacy-digest",profile.id,"legacy-head")
+        Jdbc.exec(c,"INSERT INTO pony_retrieval_sources(namespace,id,version,input_digest,target_profile,epoch,head_generation) VALUES(?,?,?,?,?,1,?)",ns,id,Jdbc.key("version-1"),RetrievalChecks.hash("[]"),profile.id,"legacy-head")
         Jdbc.exec(c,"INSERT INTO pony_retrieval_jobs(namespace,id,source_id,epoch,profile,run_id,state,attempts) VALUES(?,?,?,1,?,?,'Failed',5)",ns,"legacy-job",id,profile.id,"legacy-run")
       }
       def state: (List[(Int,String)],List[(String,Long)]) = v1 { c =>
         (Jdbc.rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => (r.getInt(1),r.getString(2))),
           Jdbc.rows(c,"SELECT state,fence FROM pony_retrieval_jobs")(r => (r.getString(1),r.getLong(2))))
       }
-      v1(index.initialize)
+      v1(PostgresRetrieval.migrate)
       val migrated=state
-      assertEquals(migrated,(List(1 -> RetrievalChecks.hash(Schema.v1),2 -> RetrievalChecks.hash(Schema.v2),3 -> RetrievalChecks.hash(Schema.v3),4 -> RetrievalChecks.hash(Schema.v4),5 -> RetrievalChecks.hash(Schema.v5)),List("Queued" -> 1L)))
-      v1(index.initialize)
+      assertEquals(migrated,(List(1 -> RetrievalChecks.hash(Schema.v1),2 -> RetrievalChecks.hash(Schema.v2),3 -> RetrievalChecks.hash(Schema.v3),4 -> RetrievalChecks.hash(Schema.v4),5 -> RetrievalChecks.hash(Schema.v5),6 -> RetrievalChecks.hash(Schema.v6)),List("Queued" -> 1L)))
+      v1(PostgresRetrieval.migrate)
       assertEquals(state,migrated)
+      assertEquals(intercept[RetrievalError](v1(index.initialize)).code,"config")
+      assertEquals(intercept[RetrievalError](v1(c => index.claim(c,30,Instant.now()))).code,"config")
+      // There are no chunks in this legacy fixture: its entire offline rebuild is binding the empty dictionary
+      // generation. The old requeued job, its epoch and attempt history survive that conversion.
+      val rule=ponygirls.retrieval.lexical.LexicalRule.id
+      v1(c => Jdbc.exec(c,"INSERT INTO pony_retrieval_lex_rules(namespace,name,revision,spec_sha256) VALUES(?,?,?,?)",Jdbc.key(index.namespace),rule.name,rule.revision,rule.specSha256))
+      v1(index.initialize)
       assertEquals(v1(c => index.claim(c,30,Instant.now())).map(claim => (claim.sourceId,claim.attempt)),Some(("one",6)))
     } finally f.tx(c => Jdbc.exec(c,s"DROP SCHEMA $schema CASCADE"))
   }
