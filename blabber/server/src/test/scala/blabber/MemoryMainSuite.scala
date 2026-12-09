@@ -1,7 +1,7 @@
 package blabber
 
 import blabber.http.Wire
-import blabber.support.{ChatSuite, MainChild}
+import blabber.support.{ChatSuite, MainChild, ManifestServer}
 import io.circe.Json
 import java.net.URI
 import java.net.http.{HttpClient, HttpRequest, HttpResponse}
@@ -24,7 +24,8 @@ final class MemoryMainSuite extends munit.FunSuite {
   private val Session = "pi:m1"
   private val Body = "kestrel over the harbour"
 
-  private def configuration(dir: Path, port: Int): String = {
+  private def configuration(dir: Path, port: Int): String = configuration(dir, port, identity)
+  private def configuration(dir: Path, port: Int, change: Json => Json): String = {
     def file(name: String, content: String): Json = Json.fromString(Files.writeString(dir.resolve(name), content).toString)
     val example = io.circe.parser.parse(Files.readString(Path.of("..", "docs", "config.example.json"))).fold(throw _, identity)
     val credentialed = example.hcursor.downField("auth").downField("users").downArray.downField("passwordHashFile")
@@ -32,7 +33,7 @@ final class MemoryMainSuite extends munit.FunSuite {
       .downN(1).downField("tokens").downArray.downField("hashFile").set(file("ci.sha256", ponygirls.auth.Secrets.digest(token) + "\n")).top.get
     val hosted = credentialed.hcursor.downField("auth").withFocus(_.mapObject(_.add("allowedHosts", Json.arr(Json.fromString("127.0.0.1"))))).top.get
     val memory = hosted.mapObject(_.remove("database").add("storage", Json.fromString("memory")).add("listenPort", Json.fromInt(port)))
-    Files.writeString(dir.resolve("blabber.json"), memory.noSpaces).toString
+    Files.writeString(dir.resolve("blabber.json"), change(memory).noSpaces).toString
   }
   private def post(port: Int, operation: String, body: Json): (Int, Json) = {
     val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(30))
@@ -63,5 +64,47 @@ final class MemoryMainSuite extends munit.FunSuite {
       assertEquals(server.exited(left), Some(0))
       assertEquals(server.output.linesIterator.filterNot(_.startsWith("{")).toList, List("blabber: " + Main.ModelsViewAbsent, "blabber: ready"))
     } finally server.close()
+  }
+
+  /** The member `retrieval.embedding` that declares the identity of the controlled service's model. */
+  private def declared(dir: Path, operationUrl: String): Json = {
+    val space = ManifestServer.manifest("checkpoint-1", ManifestServer.NativeDimensions).space
+    val bounds = ManifestServer.transport(operationUrl, Files.writeString(dir.resolve("embedding.credential"), ""))
+    Json.obj("operationUrl" -> Json.fromString(operationUrl), "model" -> Json.fromString(space.model), "revision" -> Json.fromString(space.revision),
+      "dimensions" -> Json.fromInt(space.dimensions), "sendDimensions" -> Json.fromBoolean(space.sendDimensions), "documentPrefix" -> Json.fromString(space.documentPrefix),
+      "queryPrefix" -> Json.fromString(space.queryPrefix), "normalization" -> Json.fromString(space.normalization), "credentialFile" -> Json.fromString(bounds.credentialFile),
+      "deadlineMs" -> Json.fromLong(bounds.deadline.toMillis), "maxResponseBytes" -> Json.fromInt(bounds.maxResponseBytes), "maxBatch" -> Json.fromInt(bounds.maxBatch),
+      "maxInputBytes" -> Json.fromInt(bounds.maxInputBytes), "maxRequestBytes" -> Json.fromInt(bounds.maxRequestBytes))
+  }
+
+  test("a server on storage memory with a declared embedding endpoint embeds a posted message under the declared prefix by the worker of the process and answers a semantic search with it, counting nothing as pending") {
+    import cats.effect.unsafe.implicits.global
+    val deadline = System.nanoTime() + ChatSuite.Bound.toNanos
+    def left: FiniteDuration = (deadline - System.nanoTime()).max(0L).nanos
+    val dir = temp.directory("blabber-memory-main")
+    val port = freePort()
+    val (service, release) = ManifestServer.resource.allocated.unsafeRunSync()
+    try {
+      service.serve(ManifestServer.manifest("checkpoint-1", ManifestServer.NativeDimensions)).unsafeRunSync()
+      val path = configuration(dir, port, ManifestServer.configured(declared(dir, service.operationUrl)))
+      assertEquals(MainChild.run(dir, left, "check-config", path), (0, Nil, ""))
+      val server = MainChild.start(dir, "serve", path)
+      try {
+        while (server.alive && !server.output.linesIterator.contains("blabber: ready") && System.nanoTime() < deadline) Thread.sleep(50)
+        assert(server.alive && server.output.linesIterator.contains("blabber: ready"), "the server did not come to its ready line: " + server.errors.mkString(" | "))
+        assertEquals(post(port, "attach", Wire.encode(api.AttachRequest.codecJson, api.AttachRequest(Room, Session, api.AgentInfo("tester", "host-1.example", "pi", "m1",
+          "anthropic/claude-sonnet-4-5", "medium"), "main", "", api.Accept.Room, None)))._1, 200)
+        assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, Body, None, "request-1")))._1, 200)
+        def found: (Int, List[String], Long) = {
+          val (status, answer) = post(port, "search", Wire.encode(api.SearchRequest.codecJson, api.SearchRequest("harbour", api.SearchMode.Semantic, Some(Room), None, None, false, false, 0, 10)))
+          if (status != 200) (status, Nil, 0L) else { val result = Wire.decode(api.SearchResult.codecJson, answer); (200, result.hits.map(_.message.body), result.pending) }
+        }
+        while (found != (200, List(Body), 0L) && System.nanoTime() < deadline) Thread.sleep(50)
+        assertEquals(found, (200, List(Body), 0L))
+        server.terminate()
+        assertEquals(server.exited(left), Some(0))
+      } finally server.close()
+      assertEquals(service.received(ManifestServer.DocumentPrefix).unsafeRunSync(), Vector(Body))
+    } finally release.unsafeRunSync()
   }
 }

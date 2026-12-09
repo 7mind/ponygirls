@@ -34,6 +34,11 @@ abstract class IndexStartContract extends ChatSuite {
   override def afterEach(context: AfterEach): Unit = try temp.release() finally super.afterEach(context)
   /** An empty credential file: the controlled service asks for no authentication. */
   private def credential(): Path = temp.file("blabber-embedding-credential", "")
+  /** Whether the store lets a case read what its index holds (jobs, publications, profiles) and refuse a profile
+    * ([[Store.jobs]] and the members beside it). The in-memory store does not: the shared in-memory index keeps its
+    * rows to itself, so the cases that [[inspected]] states are not registered on that leg. */
+  protected def inspects: Boolean = true
+  private def inspected(name: String)(body: (Store, ManifestServer) => IO[Unit]): Unit = if (inspects) check(name)(body)
   private def check(name: String)(body: (Store, ManifestServer) => IO[Unit]): Unit =
     test(s"$name [$label]")(run(store.use(held => ManifestServer.resource.use(server => body(held, server)))))
 
@@ -104,7 +109,7 @@ abstract class IndexStartContract extends ChatSuite {
   private def attached(serving: Serving): IO[Unit] = serving.world.attach(Alice, Session, "api").void
   private def posted(serving: Serving, body: String): IO[Unit] = serving.world.post(Alice, Session, body).void
 
-  check("a first start with a reported identity adopts the manifest the service reports, embeds every message the store holds under it, and semantic and hybrid search find them; a second start under the same manifest keeps it, queues no job and asks the service for no vector") { (held, server) =>
+  inspected("a first start with a reported identity adopts the manifest the service reports, embeds every message the store holds under it, and semantic and hybrid search find them; a second start under the same manifest keeps it, queues no job and asks the service for no vector") { (held, server) =>
     for {
       // A run without an endpoint: two messages, found by words, and nothing of an identity.
       _ <- serving(held, None) { s => for {
@@ -146,7 +151,7 @@ abstract class IndexStartContract extends ChatSuite {
     } yield ()
   }
 
-  check("a start after the service's manifest changed, in its revision and then in its dimensions, adopts the reported one and embeds every source again: until a source is embedded again semantic and hybrid search count it as pending and the index ranks no vector of the earlier manifest; the record holds every adoption") { (held, server) =>
+  inspected("a start after the service's manifest changed, in its revision and then in its dimensions, adopts the reported one and embeds every source again: until a source is embedded again semantic and hybrid search count it as pending and the index ranks no vector of the earlier manifest; the record holds every adoption") { (held, server) =>
     def changed(next: EmbeddingManifest, earlier: List[EmbeddingManifest]): IO[Unit] = server.serve(next) *> held.jobs.flatMap(jobsBefore => serving(held, reported(server)) { s => for {
       said <- s.said
       saved <- held.history
@@ -181,7 +186,7 @@ abstract class IndexStartContract extends ChatSuite {
     } yield ()
   }
 
-  check("the switch of a deployment from a declared identity to a reported one with the same seven values, while the service answers, embeds nothing again: the declared start records its adoption; the reported start keeps it, queues no job and supersedes none, so that a job which a failed attempt had returned is the same job after the start (its id, its profile, its state and its count of attempts), and it alone is then embedded") { (held, server) =>
+  inspected("the switch of a deployment from a declared identity to a reported one with the same seven values, while the service answers, embeds nothing again: the declared start records its adoption; the reported start keeps it, queues no job and supersedes none, so that a job which a failed attempt had returned is the same job after the start (its id, its profile, its state and its count of attempts), and it alone is then embedded") { (held, server) =>
     val profile = RetrievalProfile(First.space, Projection.id).id
     for {
       _ <- server.serve(First)
@@ -234,7 +239,7 @@ abstract class IndexStartContract extends ChatSuite {
     } yield ()
   }
 
-  check("the same switch while the embedding service cannot be asked: the saved manifest stays bound, unverified, no job is superseded and none is queued, lexical search answers; once the service answers the binding is verified and the job that was waiting is embedded under the saved manifest") { (held, server) =>
+  inspected("the same switch while the embedding service cannot be asked: the saved manifest stays bound, unverified, no job is superseded and none is queued, lexical search answers; once the service answers the binding is verified and the job that was waiting is embedded under the saved manifest") { (held, server) =>
     for {
       _ <- server.serve(First)
       // Two messages embedded, a third stored and not embedded yet: its job waits.
@@ -300,7 +305,7 @@ abstract class IndexStartContract extends ChatSuite {
     } yield ()
   }
 
-  check("while a server runs and its embedding service starts to report another manifest and to stamp its answers with it: an indexing attempt fails and is returned with its back-off, semantic and hybrid search are unavailable as for any failed query embedding, lexical search answers, the binding holds without asking the service for a vector, and what was published stays; when the service reports the bound manifest again, indexing and search go on without a restart; a restart instead adopts the other manifest") { (held, server) =>
+  inspected("while a server runs and its embedding service starts to report another manifest and to stamp its answers with it: an indexing attempt fails and is returned with its back-off, semantic and hybrid search are unavailable as for any failed query embedding, lexical search answers, the binding holds without asking the service for a vector, and what was published stays; when the service reports the bound manifest again, indexing and search go on without a restart; a restart instead adopts the other manifest") { (held, server) =>
     for {
       _ <- server.serve(First)
       _ <- serving(held, reported(server)) { s =>
@@ -381,7 +386,7 @@ abstract class IndexStartContract extends ChatSuite {
     } yield (outcome, said)
   }
 
-  check("the order of a start: a layout that fails ends the start before the embedding service is asked and before anything is adopted; the service is asked while no unit of work of the store is open; the adoption is written in the unit of work that initialises the index under the manifest's profile, so a start that fails in that unit after the record leaves neither an adoption nor a registered profile and says nothing of a decision, and the next start adopts") { (held, server) =>
+  inspected("the order of a start: a layout that fails ends the start before the embedding service is asked and before anything is adopted; the service is asked while no unit of work of the store is open; the adoption is written in the unit of work that initialises the index under the manifest's profile, so a start that fails in that unit after the record leaves neither an adoption nor a registered profile and says nothing of a decision, and the next start adopts") { (held, server) =>
     val failure = new IllegalStateException("synthetic failure of a start")
     /** The store with a layout without a profile that fails once the store is laid out. */
     def unlaid(opening: StoreOpening): StoreOpening = new StoreOpening {
@@ -412,7 +417,7 @@ abstract class IndexStartContract extends ChatSuite {
     } yield ()
   }
 
-  check("a start that its store refuses in the unit that initialises the index under the adopted manifest's profile, for what the store came to hold while the embedding service was asked, fails in its second migrate stage and leaves no adoption, and its log names no decision") { (held, server) =>
+  inspected("a start that its store refuses in the unit that initialises the index under the adopted manifest's profile, for what the store came to hold while the embedding service was asked, fails in its second migrate stage and leaves no adoption, and its log names no decision") { (held, server) =>
     for {
       _ <- server.serve(First)
       // After the layout without a profile, and before the storage with the profile is laid out.
@@ -441,7 +446,7 @@ abstract class IndexStartContract extends ChatSuite {
     } yield ()
   }
 
-  check("a store that a release before the record of manifests indexed under a declared space: the first start of this release adopts the declared manifest as the first adoption and embeds nothing again") { (held, server) =>
+  inspected("a store that a release before the record of manifests indexed under a declared space: the first start of this release adopts the declared manifest as the first adoption and embeds nothing again") { (held, server) =>
     val endpoint = ManifestServer.declared(server.operationUrl, credential(), First.space)
     for {
       _ <- server.serve(First)

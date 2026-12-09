@@ -71,7 +71,7 @@ final class MemoryBlabberStorage(clock: Clock, allowance: MemoryAccountStorage =
   /** The one store: nothing in memory separates capacity. */
   val background: ChatStore = store
   private val rows = new MemoryRetrieval.Rows
-  private val ledger = new MemoryManifestLedger(SearchIndex.Namespace, new MemoryManifestLedger.Rows)
+  private[blabber] val ledger = new MemoryManifestLedger(SearchIndex.Namespace, new MemoryManifestLedger.Rows)
   private def indexOf(profile: Option[RetrievalProfile]): MemoryRetrieval =
     new MemoryRetrieval(SearchIndex.Namespace, profile, CandidatePolicy.candidatesPerLeg, Some(allowance(accounts)), rows, () => clock.instant())
   @volatile private var retrieval: MemoryRetrieval = indexOf(None)

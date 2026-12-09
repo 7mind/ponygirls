@@ -211,9 +211,12 @@ Every member of `docs/config.example.json` is required and no other member is ac
 ones of the shared database runtime under `database.limits` (`startWaitMs`, `requestConnections`,
 `backgroundConnections`), and except what selects a store: the key `storage` and the section `clickhouse` ("The
 storage on ClickHouse", "Selecting it"; with ClickHouse selected `database` is the optional one). `storage: memory` keeps the state in the
-process: neither `database` nor `clickhouse` is required (each is read if present), `retrieval.embedding` must be null
-(lexical search only; the in-memory store has no index profile, and a configuration that names an endpoint is refused
-naming `retrieval.embedding`), and nothing survives the process. A configuration
+process: neither `database` nor `clickhouse` is required (each is read if present), and nothing survives the process,
+a restart included. It is a whole Blabber for quick simulations: the chat, the accounts and the search index are in
+memory, and `retrieval.embedding` (declared or reported) works as on every store: the start records the adopted
+manifest in the shared in-memory ledger, and the process's worker embeds through the shared in-memory index. What it is
+not: durable, shared between processes, or bounded (no store limit, no admission, no lock waits); the models' readings
+are not kept, so there is no Models view (the start says so). A configuration
 without `storage` is a PostgreSQL configuration, as every configuration was before the key existed. Credential files
 are named by absolute paths. A refusal names the member, never its value.
 
@@ -847,7 +850,7 @@ replica), like the pull signals.
   must change together is one unit of work of the store (a message with its source in the index; a chat unit with its
   judgement of the caller; an account unit with its reading of chat data; an installation with the record of declared
   ids). `PostgresBlabberStorage` is one database for all of it (with `PostgresChatStore`, the only classes that name
-  JDBC outside `Main` and `Config`); `MemoryBlabberStorage`, in main code and for tests and experiments only, runs
+  JDBC outside `Main` and `Config`); `MemoryBlabberStorage`, in main code, selected by `storage: memory`, runs
   every unit of its chat store and of its account storage under one lock, as a store with one writer does, so that a
   chat unit reads the account rows and an account unit the chat state without a unit of the other store. What the
   schema refuses of a room, a participant or a message by the row alone (a room out of shape, columns that do not
@@ -2048,8 +2051,8 @@ nix develop .#backend --command blabber/scripts/test-postgres.sh
 ```
 
 `domain.OutlookRuleSuite` is the table of ruling R25 over `Outlook.of`, every row and the precedence between rows.
-Search: `application.SearchContract` (both stores, by words; the in-memory store's index, `storage.MemorySearchIndex`, is
-a second implementation of the library's guarantees without an embedding profile) holds the visibility table (every
+Search: `application.SearchContract` (both stores, by words; the in-memory store's index is the library's own
+`MemoryRetrieval`, which every chat unit of that store writes as one unit of it) holds the visibility table (every
 kind of caller against every kind of message, direct messages in an archived room included, with the service's
 `othersDirect` setting on and off, `total` and `pending` included), the comparison of every answer a non-party gets with
 and without a direct message between others, the order of the refusals (R38), the scope limit, paging, expiry and
@@ -2058,8 +2061,10 @@ of the index each makes for its messages (and the calls of a batch heavier than 
 those two cases give their indexer small bounds, `PartBounds(1024, 10)`, which a few short messages cross; that a
 server's indexer has `PartBounds.Production` is `ConfigSuite`'s, and what holds at those values, 1 MiB and 100,000
 chunks, is `retrieval.MessageIndexerPartSuite`'s, without a store), and equal scores across a digit
-boundary with and without a hidden message before them (F5); `storage.PostgresSearchSuite` holds the same table (both settings) and
-comparison for Semantic and Hybrid with a scripted endpoint (before and after the worker), hidden sources nearer to the
+boundary with and without a hidden message before them (F5); `storage.SearchPortContract` holds the same table (both settings) and
+comparison for Semantic and Hybrid with a scripted endpoint (before and after the worker) as one contract with a leg on the
+in-memory store, PostgreSQL and ClickHouse (`MemorySearchContractSuite`, `PostgresSearchContractSuite`,
+`ClickHouseSearchContractSuite`); `storage.PostgresSearchSuite` holds, of PostgreSQL's own, hidden sources nearer to the
 query than every visible one and more than a small ranking window, the statements of a semantic query (no count of the
 namespace, no index walk), the transaction of a post, the purge by retention inspected in every table of the library,
 the worker's back-off on the service's clock, a server without an endpoint, the two admissions of the endpoint with the
