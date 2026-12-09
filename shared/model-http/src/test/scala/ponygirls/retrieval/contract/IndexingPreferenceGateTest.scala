@@ -109,7 +109,7 @@ abstract class IndexingPreferenceGateTest extends BackendSuite {
     assertEquals(f.search(RetrievalMode.Lexical).total,0L)
     f.choice(f.editor,Enable)
     val lexical=f.search(RetrievalMode.Lexical)
-    assertEquals(lexical.hits.map(_.id),List("cold"))
+    assertEquals(lexical.hits.map(hit => (hit.id,hit.score)),List(("cold",1.0)))
     assertEquals(f.search(RetrievalMode.Lexical,"").hits,lexical.hits.map(_.copy(score=0.0)))
     assert(f.index.unit(_.visible(query(RetrievalMode.Lexical),lexical.hits.head)))
     f.choice(f.owner,Disable)

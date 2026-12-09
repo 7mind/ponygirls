@@ -37,6 +37,10 @@ private[postgres] object PostgresBackend extends Backend {
     new PostgresRetrieval(namespace,profile,CandidatePolicy.candidatesPerLeg,SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks),policy.map(service -> _))
   def probe(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe =
     adapter(namespace,profile,policy).probe(transactions,clock,deadline)
+  def replaceRuleDigest(namespace: String,from: String,to: String): Boolean = tx { c =>
+    Jdbc.one(c,"SELECT to_regclass('pony_retrieval_lex_rules') IS NOT NULL")(_.getBoolean(1)).contains(true) &&
+      Jdbc.exec(c,"UPDATE pony_retrieval_lex_rules SET spec_sha256=? WHERE namespace=? AND spec_sha256=?",to,Jdbc.key(namespace),from)==1
+  }
   /** The rows of the namespace in every table of the library, read from the catalogue ([[SchemaSnapshot]]). */
   def held(namespace: String): AnyRef = tx(c => SchemaSnapshot.read(c,Set(namespace)).rows)
   def choose(policy: IndexingPolicy,owner: String,choice: IndexingChoice): Unit = tx(c => { IndexingPreferenceSql.store(c,service,policy).setChoice(owner,choice); () })

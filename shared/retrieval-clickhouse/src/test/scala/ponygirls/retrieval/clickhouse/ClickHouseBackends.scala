@@ -52,6 +52,9 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   def choose(policy: IndexingPolicy, owner: String, choice: IndexingChoice): Unit = engine.write(TestPreferences.choose(_, policy, owner, choice)).unsafeRunSync()
   def probe(namespace: String, profile: Option[RetrievalProfile], policy: Option[IndexingPolicy], clock: IO[Instant], deadline: FiniteDuration): IndexProbe =
     adapter(namespace, profile, CandidatePolicy.candidatesPerLeg, policy).probe(engine, clock, deadline)
+  def replaceRuleDigest(namespace: String,from: String,to: String): Boolean = engine.write { view =>
+    view.get("retrieval.lex-rule",Names.base64(namespace)).filter(_.body==from).exists { row => view.put(row.copy(body=to)); true }
+  }.unsafeRunSync()
   /** The head of the log and, at that state, every live row of the index's kinds under the namespace's keys: a unit
     * that wrote anything took a slot, and one that wrote a row of the namespace changed a row here. */
   def held(namespace: String): AnyRef = read(view => (view.head, ClickHouseRetrieval.Kinds.map(kind => ClickHouseBackend.all(view, kind, Names.base64(namespace) + "/"))))

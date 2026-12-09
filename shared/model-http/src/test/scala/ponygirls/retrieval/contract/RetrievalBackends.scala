@@ -48,6 +48,9 @@ private[retrieval] trait Backend {
     * own ([[IndexProbe.memory]], `PostgresRetrieval.probe`, `ClickHouseRetrieval.probe`), at the instants of `clock`,
     * its statement ended by the store at `deadline` where the store has a statement to end. */
   def probe(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe
+  /** Replace the digest in the namespace's existing lexical identity row, only if it holds `from`.
+    * False if the namespace has no such marker. Used to exercise a live handle across a rule change. */
+  def replaceRuleDigest(namespace: String,from: String,to: String): Boolean
   /** What the backend holds of the namespace, as one value: two answers are equal exactly while nothing of the
     * namespace was written between them. */
   def held(namespace: String): AnyRef
@@ -70,6 +73,11 @@ private[retrieval] final class MemoryBackend extends Backend {
   /** Nothing bounds the in-memory probe: `deadline` has nothing to end. */
   def probe(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe =
     IndexProbe.memory(memory(namespace,profile,CandidatePolicy.candidatesPerLeg,policy),clock)
+  def replaceRuleDigest(namespace: String,from: String,to: String): Boolean = rows.synchronized {
+    rows.lexicalRules.get(namespace).filter(_.specSha256==from).exists { id =>
+      rows.lexicalRules.update(namespace,id.copy(specSha256=to)); true
+    }
+  }
   def held(namespace: String): AnyRef = rows.held(namespace)
   /** As `IndexingPreferenceSql` changes a row: the epoch advances when the effective setting changes. */
   def choose(policy: IndexingPolicy,owner: String,choice: IndexingChoice): Unit = synchronized {

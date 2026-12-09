@@ -64,6 +64,14 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
   def choose(policy: IndexingPolicy, owner: String, choice: IndexingChoice): Unit = store.write(TestPreferences.choose(_, policy, owner, choice))
   def probe(namespace: String, profile: Option[RetrievalProfile], policy: Option[IndexingPolicy], clock: IO[Instant], deadline: FiniteDuration): IndexProbe =
     adapter(namespace, profile, CandidatePolicy.candidatesPerLeg, policy).probe(store, clock, deadline)
+  def replaceRuleDigest(namespace: String,from: String,to: String): Boolean = store.write { unit =>
+    val id="rule/" + Keys.base64(namespace)
+    val layouts=unit.in(MongoRetrieval.Layouts)
+    if(layouts.get(id).isEmpty) false else {
+      unit.admit(1L,1L)
+      layouts.updateAll(Doc("_id" -> Doc.text(id),"spec_sha256" -> Doc.text(from)),Doc("$set" -> Doc("spec_sha256" -> Doc.text(to))))==1L
+    }
+  }
   /** One unit that sets the lease of every claimed job of the namespace a second into the past of the store's clock.
     * A claimed job stays in its queue, so no document's `queue` changes. */
   def endLeases(namespace: String): Unit = store.write { unit =>
