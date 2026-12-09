@@ -302,18 +302,18 @@ object ClickHouseRetrieval {
   val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg
   /** Every kind the index writes in a service's `control` table: a store that holds no row of them holds nothing of
     * an index, whatever its staged tables hold (a staged row is read only through such a row). */
-  val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Accepted, Names.Publication, Names.Due, Names.Layout)
+  val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Accepted, Names.Publication, Names.Due, Names.Layout, Names.Rule)
   /** The layout of the index's rows in `control` that this code reads and writes, a number for each namespace
     * (`retrieval.layout`, under the namespace's key). Layout 2: a job that can be claimed has a row of the queue
     * (`retrieval.due`), which its own row names, and a claim reads the queue alone. Layout 1 was the four kinds
     * without the queue; no row recorded it, and a job of it is known by its body, which names no row of the queue.
     * [[ClickHouseRetrieval.migrate]] brings a namespace from 1 to 2. A namespace that this code began has no
     * layout row until `migrate` is called for it, and needs none: it holds no job of layout 1. */
-  val Layout: Int = 2
+  val Layout: Int = 3
   /** What a claim is refused with (`config`) in a namespace that holds jobs of layout 1. */
   val EarlierLayout = "the retrieval index holds jobs of an earlier layout, which no claim would find: run migrate with this binary first"
   /** What `migrate` and a claim are refused with (`config`) in a namespace of another layout than this binary's. */
-  val OtherLayout = "the retrieval index is laid out by a version this binary does not know"
+  val OtherLayout = "incompatible retrieval layout: rebuild the retrieval namespace from authoritative projections"
   /** What the engine's refusal of a block whose lease had ended is to a caller of the port. */
   private val refused: PartialFunction[Throwable, Throwable] = {
     case ClickHouseFailure(ClickHouseFailure.Kind.LeaseEnded, _) => RetrievalError("stale-claim", "retrieval claim no longer current")

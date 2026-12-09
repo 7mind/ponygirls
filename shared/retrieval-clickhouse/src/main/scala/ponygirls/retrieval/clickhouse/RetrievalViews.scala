@@ -52,6 +52,34 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   protected val statements: RetrievalStatements = index.statements
   protected val controls: Boolean = index.controlsIndexing
 
+  // The lexical marker is independent of the job queue and of the embedding profile. Never reuse its verdict
+  // across units: another committed head may have changed the rule even on a handle that is already open.
+  private var bound = false
+  private var checkedRule = false
+  protected def checkRule(): Unit = if (!checkedRule) {
+    val digest = LexicalRule.id.specSha256
+    view.get(Names.Rule, index.namespaceKey) match {
+      case Some(row) =>
+        RetrievalChecks(row.body == digest && row.columns.n1 == ClickHouseRetrieval.Layout, "config",
+          s"incompatible lexical rule or chunk layout in ${index.namespace}: rebuild the retrieval namespace")
+        bound = true
+      case None =>
+        RetrievalChecks(view.get(Names.Layout, index.namespaceKey).isEmpty, "config", ClickHouseRetrieval.OtherLayout)
+        val data = List(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due)
+        RetrievalChecks(!data.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty),
+          "config", s"missing lexical rule in ${index.namespace}: rebuild the retrieval namespace")
+    }
+    checkedRule = true
+  }
+  protected def bindRule(write: WriteView): Unit = {
+    checkRule()
+    if (!bound) {
+      write.put(ponygirls.clickhouse.Row(Names.Rule, index.namespaceKey, LexicalRule.id.specSha256,
+        ponygirls.clickhouse.Columns.empty.copy(n1 = ClickHouseRetrieval.Layout)))
+      bound = true
+    }
+  }
+
   protected def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value), "invalid", "invalid Unicode retrieval value")
   /** A source id that a caller names: within its bound ([[RetrievalChecks.sourceId]]) and encodable, else `invalid`,
     * before anything is read or written under its key. */
@@ -165,6 +193,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     * lease has not ended on the server's clock, nor has the source expired there. */
   protected def current(claim: WorkClaim): Option[(String, SourceRow, JobRow)] = {
     sourceId(claim.sourceId); encodable(claim.version)
+    checkRule()
     val key = keyOf(claim.sourceId)
     current(claim, source(key), job(key)).map((held, taken) => (key, held, taken))
   }
@@ -234,6 +263,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     * is kept for the index ([[learned]]). */
   protected def queueHead(leaseSeconds: Int, now: Instant): Option[QueueHead] = {
     lease(leaseSeconds)
+    checkRule()
     index.profile.map { _ =>
       // Back-off is kept to the microsecond and `now` read to the nearest one; the source's expiry is compared exactly.
       val retry = micros(if (now.getNano % RetrievalWrites.NanosPerMicro >= RetrievalWrites.NanosPerMicro / 2) now.plusNanos(RetrievalWrites.NanosPerMicro.toLong) else now)
@@ -256,6 +286,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     * without a profile. Nothing is written. */
   private[clickhouse] def indexState(now: Instant, within: Option[FiniteDuration]): IndexState = {
     RetrievalChecks(index.profile.nonEmpty, "config", IndexState.NoProfile)
+    checkRule()
     val (statement, decode) = statements.state(Moment.code(EpochSeconds.fromInstant(now)), within)
     val (sources, embedded, failed) = statements.answer(view.select(statement)(decode))
     IndexState(sources, embedded, sources - embedded - failed, failed)
@@ -280,6 +311,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     val target = index.profile.fold("")(_.id)
     val key = keyOf(source.id)
     val digest = ChunkRows.digest(source.chunks)
+    checkRule()
     val old = held(key)
     old.foreach { row =>
       RetrievalChecks(row.version != source.version || row.digest == digest, "conflict", "source version reused with different retrieval content")
@@ -301,6 +333,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
     // A text that can name no source (beyond the bound of an id, or not encodable) has no key: `put` would refuse it,
     // so it is outstanding, and nothing is read for it.
+    checkRule()
     val keys = sources.map(source => Option.when(names(source.id))(keyOf(source.id)))
     val rows = held(Names.Source, keys.flatten)
     val asked = sources.map(source => try Some(projecting(source, key => rows.get(key).map(SourceRow.of))) catch { case _: RetrievalError => None })
@@ -357,6 +390,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     def checkText(): Unit = RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
     if (!semantic) {
       checkText()
+      checkRule()
       val plan = LexicalRule.compileWeb(query.text)
       // A text without a word matches no chunk; an empty text matches every chunk, with score 0.
       if (plan.predicate == Predicate.NoChunks) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
@@ -373,6 +407,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       val configured = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
       val wanted = Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), configured.space.dimensions)
       checkText()
+      checkRule()
       val hybrid = query.mode == RetrievalMode.Hybrid
       // The sources' rows and the publications, two kinds, are read under the query's id prefixes.
       val (statement, decode) = statements.ranked(scope, wanted.toList, Option.when(hybrid)(LexicalRule.compileWeb(query.text)), query.offset, query.limit, statements.beginnings(query.under, kinds = 2))
@@ -390,6 +425,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     val scope = scopeOf(query)
     def scoped(found: (String, SourceRow) => Boolean): Boolean = {
       sourceId(id)
+      checkRule()
       val key = keyOf(id)
       source(key).filter(inScope(scope, _)).exists(found(key, _))
     }
@@ -524,6 +560,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
   /** What `put` writes for a projection that passed its checks. `allowed`: whether the owners under these keys each
     * allow indexing; `job`: the job under a source's key. */
   private def write(asked: Projecting, allowed: Vector[String] => Boolean, job: String => Option[JobRow]): Unit = {
+    bindRule(view)
     val (source, key, projected, old) = (asked.source, asked.key, asked.projected, asked.old)
     if (asked.changed) {
       // A head whose owners do not all allow indexing is parked: its chunks go where no index holds them, and what was
@@ -551,6 +588,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
 
   def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = if (controls) {
     sourceId(id)
+    checkRule()
     val key = keyOf(id)
     for {
       held <- source(key)
@@ -575,6 +613,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
 
   def remove(id: String): Unit = {
     sourceId(id)
+    checkRule()
     val key = keyOf(id)
     source(key).foreach { held =>
       val removed = held.copy(eligible = false, epoch = held.epoch + 1, generation = "", parked = false, terms = held.terms.filter(SourceRow.isAttribute), input = None, indexed = None)
@@ -592,6 +631,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
 
   def purge(id: String): Unit = {
     sourceId(id)
+    checkRule()
     val key = keyOf(id)
     List(Names.Source, Names.Job, Names.Publication).foreach(kind => view.get(kind, key).foreach(row => purged(kind, key, row)))
     deleteAccepted(key)
@@ -607,6 +647,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     ids.foreach(sourceId)
     val keys = ids.map(keyOf).distinct
     if (keys.nonEmpty) {
+      checkRule()
       val rows = List(Names.Source, Names.Job, Names.Publication).map(kind => kind -> held(kind, keys))
       val accepted = acceptedOf(keys)
       keys.foreach { key =>
@@ -647,7 +688,11 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     * row. Returns the key the next unit goes on beyond; None once the namespace is laid out. A job that a unit of
     * this binary wrote has the field and is passed over, so the step may be made again from the beginning after
     * any interruption, beside units that write the namespace. */
-  private[clickhouse] def layOut(beyond: Option[String]): Option[String] = view.get(Names.Layout, index.namespaceKey).map(_.body) match {
+  private[clickhouse] def layOut(beyond: Option[String]): Option[String] = {
+    bindRule(view)
+    queueLayout(beyond)
+  }
+  private def queueLayout(beyond: Option[String]): Option[String] = view.get(Names.Layout, index.namespaceKey).map(_.body) match {
     case Some(number) => if (number == ClickHouseRetrieval.Layout.toString) None else throw RetrievalError("config", ClickHouseRetrieval.OtherLayout)
     case None =>
       val page = view.range(KeyRange(Names.Job, statements.prefix, beyond, RetrievalViews.RowsPerRead, reverse = false))
@@ -693,6 +738,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
 
   def publish(claim: WorkClaim): String = {
     sourceId(claim.sourceId); encodable(claim.version)
+    checkRule()
     val key = keyOf(claim.sourceId)
     val (read, queued) = (source(key), job(key))
     // The same claim again, while nothing has changed since its publication: the same id.

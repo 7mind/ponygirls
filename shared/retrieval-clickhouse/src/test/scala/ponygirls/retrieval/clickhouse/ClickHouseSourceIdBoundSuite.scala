@@ -60,8 +60,8 @@ final class ClickHouseSourceIdBoundSuite extends ServerSuite with SentStatements
       } yield {
         refused.foreach { case (call, (ended, sent)) => assertEquals((ended.map(_ => ()), sent), (Left("invalid"), List("opening read")), call) }
         assertEquals(refused.size, 2 * 18)
-        among.foreach((ended, sent) => assertEquals((ended, sent), (Left("invalid"), List("opening read", range(Names.Source, 2)))))
-        val reads = List("opening read", range(Names.Source, 1), range(Names.Publication, 1))
+        among.foreach((ended, sent) => assertEquals((ended, sent), (Left("invalid"), List("opening read", range(Names.Source, 2), key(Names.Rule)))))
+        val reads = List("opening read", key(Names.Rule), range(Names.Source, 1), range(Names.Publication, 1))
         assertEquals(alone, (Right(Outstanding(Set.empty, Set.empty)), reads))
         assertEquals(asked, beyond.map(id => (Right(Outstanding(Set(id), Set.empty)), reads)))
         assertEquals(left, (List("held-1", "held-2", "held-3"), Some(List(vector))))

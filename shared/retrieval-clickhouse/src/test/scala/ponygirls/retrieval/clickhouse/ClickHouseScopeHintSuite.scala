@@ -33,8 +33,8 @@ final class ClickHouseScopeHintSuite extends ServerSuite with SentStatements {
       page <- store.read(_.search(query, Option.when(query.mode != RetrievalMode.Lexical)(vector)))
       sent <- IO(wire.requests.drop(before))
     } yield {
-      assertEquals((sent.map(named).take(1), sent.map(named).drop(2)), (List("opening read"), List(Floor)), query.mode)
-      (page, sent(1))
+      assertEquals((sent.map(named).take(2), sent.map(named).drop(3)), (List("opening read", key(Names.Rule)), List(Floor)), query.mode)
+      (page, sent(2))
     }
   /** For each kind a statement declares tables of, the number of beginnings of keys of each table. */
   private def declared(request: WireRequest): Map[String, List[Int]] = {

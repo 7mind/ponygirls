@@ -39,13 +39,13 @@ final class ClickHousePurgedTogetherSuite extends ServerSuite with SentStatement
         left <- store.read(_.search(RetrievalQuery(Principals.one("reader"), "", RetrievalMode.Lexical, Vector.empty, includeArchived = false, 0, 100, EpochSeconds(BigDecimal("4102444800"))), None))
       } yield {
         val accepted = range(Names.Accepted, RetrievalViews.RowsPerRead)
-        assertEquals(together, List("opening read", range(Names.Source, 20), range(Names.Job, 20), range(Names.Publication, 20), accepted, "block", "read-back"))
+        assertEquals(together, List("opening read", key(Names.Rule), range(Names.Source, 20), range(Names.Job, 20), range(Names.Publication, 20), accepted, "block", "read-back"))
         // A read of five keys returns the first and the four rows after it, which are of other sources: the next begins
         // at the second key. Of the publications, one for every fourth source, the first read returns those of the
         // sources at 32, 36, 40, 44 and 48, and the last key is asked again.
-        assertEquals(apart, List("opening read") ++ List(5, 4, 3, 2, 1).map(range(Names.Source, _)) ++ List(5, 4, 3, 2, 1).map(range(Names.Job, _)) ++
+        assertEquals(apart, List("opening read", key(Names.Rule)) ++ List(5, 4, 3, 2, 1).map(range(Names.Source, _)) ++ List(5, 4, 3, 2, 1).map(range(Names.Job, _)) ++
           List(range(Names.Publication, 5), range(Names.Publication, 1), accepted, "block", "read-back"))
-        assertEquals(each, List("opening read") ++ List.fill(3)(List(key(Names.Source), key(Names.Job), key(Names.Publication), accepted)).flatten ++ List("block", "read-back"))
+        assertEquals(each, List("opening read", key(Names.Rule)) ++ List.fill(3)(List(key(Names.Source), key(Names.Job), key(Names.Publication), accepted)).flatten ++ List("block", "read-back"))
         assertEquals(nothing, List("opening read"))
         assertEquals(left.hits.map(_.id).toSet, ordered.toSet -- neighbours -- scattered -- singly)
       }

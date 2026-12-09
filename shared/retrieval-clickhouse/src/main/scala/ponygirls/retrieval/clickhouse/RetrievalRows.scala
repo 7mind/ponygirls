@@ -24,6 +24,7 @@ import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, Retrieval
   * stage, or copies it from a row it read in the same unit (a publication from the `accepted` rows and the source).
   */
 private[clickhouse] object Names {
+  val Rule = "retrieval.lex-rule"
   val Source = "retrieval.source"
   val Job = "retrieval.job"
   val Accepted = "retrieval.accepted"
