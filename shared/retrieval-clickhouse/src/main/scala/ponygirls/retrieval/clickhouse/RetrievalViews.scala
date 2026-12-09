@@ -449,8 +449,8 @@ private[clickhouse] object RetrievalViews {
   val OwnersPerStatement = 1000
   /** Rows of one read of a stage, and of one `INSERT` under one: chunks of any size up to the engine's answer bound. */
   val ChunksPerStatement = 500
-  /** The text one staged `INSERT` of chunks carries at the most, in UTF-16 units, unless one chunk alone has more. */
-  val ChunkTextPerStatement = 2 * 1024 * 1024
+  /** The text one staged `INSERT` of chunks carries at the most, in UTF-8 bytes plus the packed integers and array boundaries, unless one chunk alone has more. */
+  val ChunkBytesPerStatement = 2 * 1024 * 1024
   /** Components of the vectors one staged `INSERT` carries at the most, unless one vector alone has more. */
   val ComponentsPerStatement = 256 * 1024
 }
@@ -479,7 +479,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     if (count > 0) out += run.result()
     out.result()
   }
-  private def chunkRuns(rows: Vector[StagedRow]): Vector[Vector[StagedRow]] = runs(rows, RetrievalViews.ChunksPerStatement, RetrievalViews.ChunkTextPerStatement.toLong,
+  private def chunkRuns(rows: Vector[StagedRow]): Vector[Vector[StagedRow]] = runs(rows, RetrievalViews.ChunksPerStatement, RetrievalViews.ChunkBytesPerStatement.toLong,
     _.values.iterator.map {
       case StagedValue.Text(value) => value.getBytes(UTF_8).length.toLong
       case StagedValue.Texts(values) => values.iterator.map(v => v.getBytes(UTF_8).length.toLong + 1).sum

@@ -128,7 +128,12 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       }.distinct.map(ChunkRows.key)).distinct
       if (branches.isEmpty) ("0", Nil)
       else if (branches.exists(_.isEmpty)) ("1", Nil)
-      else {
+      else if (branches.size > RetrievalStatements.DirectBranches) {
+        // A maximum-length series of alternatives must still fit beside all the query's scope hints, even in a
+        // write unit (then the SQL text itself travels in a request field). Pass the long disjunction as one value.
+        val keys = branches.map(_.map(k => s"'$k'").mkString("[", ",", "]")).mkString("[", ",", "]")
+        ("arrayExists(ks -> hasAll(term_keys, ks), {clauses:Array(Array(String))})", List("clauses" -> Parameter.Text(keys)))
+      } else {
         val parameters = branches.zipWithIndex.map((keys, n) => s"keys_$n" -> array(keys, plain = true)).toList
         (parameters.map((name, _) => s"hasAll(term_keys, {$name:Array(String)})").mkString("(", " OR ", ")"), parameters)
       }
@@ -148,9 +153,10 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   private def candidates(steps: List[String], from: String, pending: String, tables: List[SnapshotTable], params: List[(String, Parameter)],
     plan: Option[LexPlan], mode: RetrievalMode, offset: Int, limit: Int): (SnapshotQuery, Record => FoundPage) = {
     val text = s"""SELECT * FROM (WITH ${steps.mkString(",\n")}
-      |SELECT $pending AS pending, count() AS n, sum(length(toJSONString(payload)) + 1) AS bytes,
-      |  if(n <= ${RetrievalStatements.SearchRows} AND bytes <= ${RetrievalStatements.SearchBytes}, groupArray(payload), []) AS candidates
-      |FROM (SELECT toJSONString(tuple($Fields, named, d, nearby)) AS payload FROM ($from) LIMIT ${RetrievalStatements.SearchRows + 1}))
+      |SELECT $pending AS pending, count() AS n, max(carried) AS bytes,
+      |  if(n <= ${RetrievalStatements.SearchRows} AND bytes <= ${RetrievalStatements.SearchBytes}, groupArrayIf(payload, carried <= ${RetrievalStatements.SearchBytes}), []) AS candidates
+      |FROM (SELECT payload, sum(length(toJSONString(payload)) + 1) OVER (ROWS UNBOUNDED PRECEDING) AS carried FROM
+      |  (SELECT toJSONString(tuple($Fields, named, d, nearby)) AS payload FROM ($from) LIMIT ${RetrievalStatements.SearchRows + 1})))
       |SETTINGS join_use_nulls = 0, output_format_json_named_tuples_as_objects = 0""".stripMargin
     (SnapshotQuery(text, tables ++ preferenceTable.toList, params), record => {
       RetrievalChecks(record.whole("n") <= RetrievalStatements.SearchRows && record.whole("bytes") <= RetrievalStatements.SearchBytes,
@@ -203,7 +209,8 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       s"""(SELECT groupArray((source, first)) FROM (SELECT source, min(d) AS best, argMin(ordinal, (d, ordinal)) AS first FROM ($distances)
          | GROUP BY source ORDER BY best ASC, source ASC LIMIT {window:UInt64})) AS nearest""".stripMargin)
     val (holds, parameters) = plan.fold(("0", List.empty[(String, Parameter)]))(filter(_, positiveOnly = true))
-    val chunks = s"SELECT $Fields, has(nearest, (source, ordinal)) AS nearby FROM ${Names.Chunks.name} " +
+    val selected = if (plan.isDefined) Fields else "source, ordinal, chunk_id, body, provenance, segments, '' AS rule, emptyArrayString() AS terms, emptyArrayUInt64() AS posting_data"
+    val chunks = s"SELECT $selected, has(nearest, (source, ordinal)) AS nearby FROM ${Names.Chunks.name} " +
       s"WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND (nearby OR $holds)"
     val read = s"SELECT $Fields, transform(source, scoped.1, scoped.4, '') AS named, d, nearby FROM ($chunks) INNER JOIN ($distances) USING (source, ordinal)"
     val params = common ++ scoped(scope) ++ parameters ++ List("profile" -> Parameter.Text(profile.get),
@@ -303,6 +310,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   }
 }
 private[clickhouse] object RetrievalStatements {
+  val DirectBranches = 16
   val SearchRows = 8192
   val SearchBytes = 8L * 1024 * 1024
   /** The most terms on the beginnings of keys that the tables of one statement are declared with, all its tables
