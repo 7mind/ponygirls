@@ -18,6 +18,7 @@ object MongoLeg extends StoreLeg:
   val name = "mongodb"
   val memory = false
   val offers: Set[LegOffer] = Set(LegOffer.Backend,LegOffer.Start)
+  override def expectedMigrationAddress(config: Config): (String,String) = (OwnedMongo.required.uri,"")
   private val process = ProcessKinds.shared
   private val clock = Clock.systemUTC()
   private val quota = 21474836480L
@@ -35,8 +36,7 @@ object MongoLeg extends StoreLeg:
     db <- database
     token <- Resource.eval(IO(SecretCodec.token()))
     other <- Resource.eval(IO(SecretCodec.token()))
-    unused <- Resource.eval(IO.blocking(BackendFixture.config(temp,unusedJdbc,token,other,quota)))
-    config = unused.copy(database=unused.database.copy(jdbcUrl=db.endpoint.uri,user=""))
+    config <- Resource.eval(IO.blocking(BackendFixture.config(temp,unusedJdbc,token,other,quota)))
   yield (config,token,other,db)
 
   def resource: Resource[IO,BackendFixture] = for
@@ -85,7 +85,8 @@ object MongoLeg extends StoreLeg:
         lines: String => IO[Unit],watch: SearchEmbedding.Watch): Resource[IO,Started] = for
       files <- RootDirectories.resource(config,recover,process.lease)
       store <- open(db)
-      models <- (if recover then config.embedding else None) match
+      settings = Option.when(recover)(config.embedding).flatten
+      models <- settings match
         case None => Resource.pure[IO,Option[EmbeddingService]](None)
         case Some(settings) => SearchEmbedding.service(settings,watch,event => lines("manure " + event.line)).map(Some(_)).adaptError(staged("embedding"))
       embedding = new SearchEmbedding(models,config.embedding)
@@ -168,20 +169,4 @@ final class EmbeddingIdentityMongoSuite extends EmbeddingIdentityContract(MongoL
 final class RuntimeMongoSuite extends RuntimeContract(MongoLeg)
 final class RootBindingMongoSuite extends RootBindingContract(MongoLeg)
 final class RootBindingPolicyMongoSuite extends RootBindingPolicyContract(MongoLeg)
-final class RootMigrationMongoSuite extends RootMigrationContract(MongoLeg):
-  test("commands use the write fence: a committed pending receipt blocks stale metadata writers") {
-    MongoLeg.deployment.use { deployment =>
-      deployment.start(deployment.config).use { service =>
-        deployment.store.migration(deployment.config).use { migration => for
-          held <- migration.snapshot(identity)
-          legacy <- IO(held.binding.asInstanceOf[PhysicalRootBinding])
-          witness = RootVolumeWitness(RootVolume("storage.example.test","owned-mongo-fixture"),"pod","claim","volume",deployment.config.dataDir)
-          plan = RootMigrationPlan(held.database,deployment.config.dataDir,None,legacy,legacy,witness,None,None,
-            Vector.fill(RootMarker.Bytes)(0.toByte),"owned MongoDB fence test")
-          _ <- migration.exclusive(_.begin(plan))
-          result <- service.metadata.transaction(_ => fail("the stale writer must not run")).attempt
-          _ <- IO(assert(result.left.toOption.exists(_.isInstanceOf[RootBindingChanged])))
-        yield () }
-      }
-    }.unsafeRunSync()
-  }
+final class RootMigrationMongoSuite extends RootMigrationContract(MongoLeg)
