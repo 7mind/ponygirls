@@ -6,6 +6,7 @@ import java.time.Instant
 /** The semantic leg's window of sources by their best chunk, stated against the port and run on every implementation. */
 abstract class SemanticWindowTest extends BackendSuite {
   import ControlledFixtures.*
+  protected def chunksPerCandidate: Int
   protected def profileOf(dimensions: Int): RetrievalProfile = RetrievalProfile(EmbeddingSpace("controlled-window","immutable-v1",dimensions,false,"","","cosine"),"controlled-metadata-v1")
   /** Unit vector along axis 0, leaning by the given offsets. */
   protected def lean(dimensions: Int,offsets: (Int,Double)*): List[Double] = {
@@ -28,8 +29,8 @@ abstract class SemanticWindowTest extends BackendSuite {
     val dimensions=4; val window=4
     val f=fixture(Some(profileOf(dimensions)),window)
     // window-1 sources with more chunks than the window, all nearer than the target; together with the target's chunk they
-    // still fit an approximate scan's window*annChunksPerCandidate chunks.
-    val crowdChunks=(window*CandidatePolicy.annChunksPerCandidate-1)/(window-1)
+    // still fit an approximate scan's window*chunksPerCandidate chunks.
+    val crowdChunks=(window*chunksPerCandidate-1)/(window-1)
     assert((window-1)*crowdChunks>window)
     publish(f.index,(0 until window-1).map(i => sourceWith(s"crowd-$i",crowdChunks)))(w => List.tabulate(w.chunks.size)(k => lean(dimensions,1 -> 0.01*(w.sourceId.last.asDigit*crowdChunks+k+1))))
     publish(f.index,List(sourceWith("target",1),sourceWith("far",1)))(w => List(lean(dimensions,1 -> (if(w.sourceId=="target") 0.01*((window-1)*crowdChunks+1) else 0.5))))

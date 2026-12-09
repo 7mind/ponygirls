@@ -587,7 +587,7 @@ What the figures show:
   vector so that the server's parameter is a `vector`: the server still takes the generic plan, and it no longer
   costs more ("Measured again after two corrections" below).
 - **Above the exact scan's bound the index answers approximately, and what it then returns depends on the vectors.**
-  A query whose scope holds more than 20 000 published chunks (`CandidatePolicy.exactScanChunks`) is answered by a
+  A query whose scope holds more than 20 000 published chunks (`PostgresCandidatePolicy.exactScanChunks`) is answered by a
   scan of the index's HNSW graph, which is asked for 4 000 rows. Established on 2026-12-05 (nothing of the index was
   changed; `shared/retrieval-postgres/README.md`, "Worker and queries", names the mechanism):
   - *The 45 hits of the first measurement, a short page where 20 000 records were published, were a property of its

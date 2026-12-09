@@ -1,7 +1,7 @@
 package chronicle
 
 import chronicle.api.*
-import ponygirls.retrieval.CandidateSql
+import ponygirls.retrieval.postgres.CandidateSql
 import ponygirls.runtime.ServerTimeout
 import io.circe.Json
 import java.nio.ByteBuffer

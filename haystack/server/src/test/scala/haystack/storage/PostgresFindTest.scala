@@ -8,7 +8,7 @@ import java.sql.Connection
 import java.util.concurrent.atomic.AtomicInteger
 import ponygirls.auth.{IndexingPolicy, IndexingService}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.postgres.{PostgresRetrieval, SemanticScan}
+import ponygirls.retrieval.postgres.{PostgresCandidatePolicy, PostgresRetrieval, SemanticScan}
 import ponygirls.runtime.JdbcFailure
 import scala.util.Try
 import TestSupport.*
@@ -41,7 +41,7 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
     val added = late.copy(rollback = (nearness(2) + nearness(3)) / 2, tags = Vector("ops"))
     run(postgres.use { store =>
       // The index of the storage, as `PostgresStorage` opens it over the same database.
-      val index = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(CandidatePolicy.exactScanChunks))
+      val index = new PostgresRetrieval(HaystackStorage.IndexNamespace, profile, IndexingService.Haystack, indexing, SemanticScan.Adaptive(PostgresCandidatePolicy.exactScanChunks))
       for {
         storage <- loaded(store, tagged)
         before <- storage.items.find(asked)

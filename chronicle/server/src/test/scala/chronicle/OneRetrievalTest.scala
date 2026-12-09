@@ -5,7 +5,8 @@ import chronicle.api.*
 import io.circe.Json
 import java.sql.ResultSet
 import java.util.UUID
-import ponygirls.retrieval.{CandidateSql,RetrievalMode}
+import ponygirls.retrieval.RetrievalMode
+import ponygirls.retrieval.postgres.CandidateSql
 import scala.concurrent.duration.*
 import scala.util.Try
 

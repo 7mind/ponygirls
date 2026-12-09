@@ -3,7 +3,7 @@ package chronicle
 import chronicle.api.*
 import java.util.UUID
 import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql,IndexingService}
-import ponygirls.retrieval.CandidatePolicy
+import ponygirls.retrieval.postgres.PostgresCandidatePolicy
 import scala.concurrent.duration.*
 
 /** Semantic legs whose scan budget is spent on index entries the reader may not see (spec D22). The fixture puts twice
@@ -12,7 +12,7 @@ import scala.concurrent.duration.*
   * 200,000-tuple / 16 MiB pass meets ≥ 200,000 staged, in-flight or unvacuumed rows, or the rows a narrow filter
   * rejects. With 400 hidden chunks (twice 200) and the constant at 1,000 the two cases that expect a short first pass
   * found none; the fixture therefore takes its size from the constant (two hidden sessions of
-  * `CandidatePolicy.efSearch` chunks each), with which the eight cases pass at 1,000 and at 200. Reader `a` sees
+  * `PostgresCandidatePolicy.efSearch` chunks each), with which the eight cases pass at 1,000 and at 200. Reader `a` sees
   * 13 sessions (230 chunks): ten of project `main` near the query and three of project `rare` far from it. */
 /** The cases of the budgets of a semantic leg, on a store whose configured embedding space is registered in `form`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R26): once for each form. */
@@ -25,7 +25,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
   private val exactLimit=50
   private val budget=SemanticLegBudget(1,exactLimit,10000,64,5000)
   /** The chunks of each of the two hidden sessions: one batch of the index scan, so that the two hold twice a batch. */
-  private val hiddenChunks=CandidatePolicy.efSearch
+  private val hiddenChunks=PostgresCandidatePolicy.efSearch
   private final case class Shared(config: Config,db: Database,archive: PostgresArchive,hidden: List[UUID],main: List[UUID],rare: List[UUID]) {
     def search(budget: SemanticLegBudget) = new PostgresSearch(db,archive,config,budget)
     def archiveIndex(budget: SemanticLegBudget) = new PostgresArchiveIndex(db,archive,config,budget)
@@ -169,7 +169,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
       unavailable(SemanticLeg.complete(c,deadline,List(()))(leg)(rows => Map(() -> rows))(_ => SemanticLeg.visibleCap(deadline).toLong))
       def completed(passes: Map[Unit,LegPass]): Long = if(passes.isEmpty) 0L else SearchPolicy.candidatesPerLeg.toLong
       assertEquals(SemanticLeg.complete(c,deadline,List(()))(completed)(rows => Map(() -> rows))(_ => SemanticLeg.visibleCap(deadline).toLong),SearchPolicy.candidatesPerLeg.toLong)
-      assertEquals(Sql.one(c,"SELECT current_setting('statement_timeout'),current_setting('hnsw.max_scan_tuples')")(r => (r.getString(1),r.getString(2))),Some(("7s",CandidatePolicy.maxScanTuples.toString)))
+      assertEquals(Sql.one(c,"SELECT current_setting('statement_timeout'),current_setting('hnsw.max_scan_tuples')")(r => (r.getString(1),r.getString(2))),Some(("7s",PostgresCandidatePolicy.maxScanTuples.toString)))
     }
   }
 
@@ -198,7 +198,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
 
   test("Effectual-GoodCommunication: production semantic leg budgets") {
     assertEquals(SemanticLegBudget.production,SemanticLegBudget(200000,20000,1000000,64,5000))
-    assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.exactScanChunks),(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks))
+    assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.exactScanChunks),(PostgresCandidatePolicy.maxScanTuples,PostgresCandidatePolicy.exactScanChunks))
   }
 }
 class SemanticLegBudgetTest extends SemanticLegBudgetCases(SpaceForm.Text)
