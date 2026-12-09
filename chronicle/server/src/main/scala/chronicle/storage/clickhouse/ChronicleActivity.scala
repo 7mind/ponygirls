@@ -140,12 +140,9 @@ final class ClickHouseActivity private[clickhouse] (storage: ClickHouseStorage, 
   }
   /** What the job list and the collectors' union are made of, for the hints of an expression ([[ClickHouseExpressionHints]]):
     * of an enabled owner whatever its target profile, as PostgreSQL's hints read their corpus. `within`: the time
-    * bound of a hint's own statements ([[found]]). */
+    * bound of a hint's own statements ([[found]]). These metadata hints need no final indexing-epoch check. */
   private[clickhouse] def read[A](owner: String, now: Instant, within: FiniteDuration)(evaluate: ActivityRows => A): A =
-    storage.indexed { view =>
-      val read = found(view, owner, registered = false, Some(within))
-      evaluate(corpus(read, now)) -> read.epoch
-    }
+    storage.reading(view => evaluate(corpus(found(view, owner, registered = false, Some(within)), now)))
   /** The ordinary reads: only of an owner whose target profile this deployment executes. Activity's own statements
     * have no bound of their own, as PostgreSQL's Activity gives its statements none: the engine's bound of every
     * statement ends one, and the unit's duration the read. */

@@ -46,8 +46,8 @@ private[clickhouse] enum Ingested {
   * that is there. Its answers decide nothing: the unit decides again at its own head. A head that moved in between is
   * no longer the request's expected revision, so the unit then refuses `conflict` (or answers the receipt that a
   * racing repeat of the request left), and what was staged stays unnamed; the design's "stages again" has no case
-  * here. An upload attempt of the source (`upload-busy`) and an owner's indexing choice are not read: this storage has
-  * neither yet (slices A6 and A5), and every owner's indexing is the configuration's default. */
+  * here. Both admission and commit read the owner's indexing preference. Upload attempts (`upload-busy`) are
+  * not built here (slice A6). */
 private[clickhouse] object Ingest {
   import ChronicleKinds.*
   import Ingested.*

@@ -1,6 +1,6 @@
 package chronicle.storage.clickhouse
 
-import chronicle.{Check, Config, DomainError, EmbeddingSpaceDescriptor, IndexProfileCatalog, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords, SessionScope, SessionScopePolicy,
+import chronicle.{Check, Config, DomainError, EmbeddingSpaceDescriptor, IndexPolicy, IndexProfiles, JsonUtf8Size, ReadBudget, SearchIndex, SearchPolicy, SearchWords, SessionScope, SessionScopePolicy,
   TagSearchPolicy, TagSearchQuery, TextFold, Wire}
 import chronicle.api.{Chunk, ContentView, Facet, FacetsResult, SearchCountScope, SearchFilter, SearchHit, SearchMode, SearchQuery, SearchResult}
 import io.circe.Json
@@ -297,7 +297,6 @@ private[clickhouse] trait SearchPorts extends SearchIndex with StorageUnits {
   import ChronicleKinds.*
   import SearchStatements.{Corpus, Facts, Found}
   protected def deployment: Config
-  protected def executable: IndexProfileCatalog
   protected def storageLimits: StorageLimits
   /** A read of indexed content: `work` in one unit, which answers with the indexing epoch of its state, and then the
     * port's last step, the epoch read again. */
@@ -305,22 +304,26 @@ private[clickhouse] trait SearchPorts extends SearchIndex with StorageUnits {
 
   private def statementBound(budget: ReadBudget): Option[FiniteDuration] = budget match { case ReadBudget.Unrestricted => None; case _ => Some(storageLimits.admittedStatement) }
   private def space: String = EmbeddingSpaceDescriptor.from(deployment.embedding).id
-  private def compatible(profile: String): Boolean = executable.profiles.exists(known => known.profile == profile && known.embedding.id == space)
+  private val readablePolicies = IndexPolicy.values.map(_.toString).toSet
   private def one[A](rows: Vector[A]): A = rows match { case Vector(row) => row; case _ => throw DomainError("projection", "search projection missing") }
 
   /** The reader as a read finds it in its first statement: whether it is an enabled user, the indexing epoch of the
     * unit's state and, for a semantic leg (`leg`), its target profile and whether it has a source. */
-  private final case class Reader(enabled: Boolean, epoch: Long, target: Option[String], sources: Boolean, access: OwnerAccess.Relation) {
+  private final case class Reader(enabled: Boolean, epoch: Long, target: Option[String], sources: Boolean, access: OwnerAccess.Relation,
+      profiles: Map[String, StoredProfile], embedding: Option[ponygirls.clickhouse.Row]) {
     def reads: Boolean = enabled && (access.own.allowed || access.shared)
   }
   private def reader(view: ReadView, id: String, leg: Boolean): Reader = if (!Keys.fits(id))
-    Reader(false, Epochs.indexing(view), None, false, OwnerAccess.Relation(id, false, OwnerAccess.indexing(None, indexingPolicy), indexingPolicy))
+    Reader(false, Epochs.indexing(view), None, false, OwnerAccess.Relation(id, false, OwnerAccess.indexing(None, indexingPolicy), indexingPolicy), Map.empty, None)
   else {
-    val found = Reads.all(view, Vector(User.name -> User.key(id), Epoch.name -> IndexingKey, OwnerAccess.preference(id)) ++ (if (leg) Vector(Target.name -> Target.key(id)) else Vector.empty),
-      Vector(OwnerAccess.firstGroups(id)) ++ (if (leg) Vector(SrcBy.page(id)(None, 1)) else Vector.empty))
+    val found = Reads.all(view, Vector(User.name -> User.key(id), Epoch.name -> IndexingKey, OwnerAccess.preference(id)) ++ (if (leg) Vector(Target.name -> Target.key(id), Space.name -> Space.key(space)) else Vector.empty),
+      Vector(OwnerAccess.firstGroups(id)) ++ (if (leg) Vector(SrcBy.page(id)(None, 1), Registry.page) else Vector.empty))
     val access = OwnerAccess.Relation(id, found.ranges(0).nonEmpty, OwnerAccess.indexing(found.rows(2), indexingPolicy), indexingPolicy)
-    Reader(found.rows(0).map(UserRow.value).exists(_.enabled), found.rows(1).map(EpochRow.value).getOrElse(Epochs.indexing(view)),
-      if (leg) found.rows(3).map(TargetRow.value(_)._2.profile) else None, leg && found.ranges(1).nonEmpty, access)
+    val enabled = found.rows(0).map(UserRow.value).exists(_.enabled)
+    val profiles = if (enabled && leg) Registry.read(view, found.ranges(2)).profiles.iterator
+      .filter(profile => readablePolicies(profile.policy)).map(profile => profile.profile -> profile).toMap else Map.empty
+    Reader(enabled, found.rows(1).map(EpochRow.value).getOrElse(Epochs.indexing(view)),
+      if (leg) found.rows(3).map(TargetRow.value(_)._2.profile) else None, leg && found.ranges(1).nonEmpty, access, profiles, found.rows.lift(4).flatten)
   }
   private def refusal(check: => Unit): Option[DomainError] = try { check; None } catch { case refused: DomainError => Some(refused) }
   /** Every eligible shared owner with a source has a registered target, even outside the requested scope. */
@@ -330,11 +333,15 @@ private[clickhouse] trait SearchPorts extends SearchIndex with StorageUnits {
       s"AND $owner NOT IN (SELECT key FROM targets WHERE replaceAll(replaceAll(s1, '%', '%25'), '/', '%2F') IN " +
       "(SELECT key FROM profiles WHERE has({policies:Array(String)}, JSONExtractString(body, 'policy'))))",
       List(access.table("heads", SrcBy), SnapshotTable("targets", Target.name, ""), SnapshotTable("profiles", Profile.name, "")) ++ access.tables(indexed = true),
-      access.parameters :+ ("policies" -> SearchStatements.plain(chronicle.IndexPolicy.values.toVector.map(_.toString))), bound)
+      access.parameters :+ ("policies" -> SearchStatements.plain(readablePolicies.toVector.sorted)), bound)
     Check(one(view.select(query)(_.whole("unknown"))) == 0L, "unavailable", "visible publications or owner targets have an unknown or incompatible embedding profile")
   }
-  private def legCorpus(of: Reader, facts: Facts): Unit = if (of.reads)
+  private def legCorpus(of: Reader, facts: Facts): Unit = if (of.reads) {
+    // A worker catalog may no longer execute a retained profile on the configured space. That does not make
+    // its published vectors incompatible with this query.
+    def compatible(profile: String): Boolean = of.profiles.get(profile).exists(_.space == space)
     Check((!of.access.own.allowed || !of.sources || of.target.exists(compatible)) && facts.profiles.forall(compatible), "unavailable", "visible publications or owner targets have an unknown or incompatible embedding profile")
+  }
   private def current(facts: Facts): Unit = Check(facts.stale == 0L, "unavailable", "a visible publication is not in the current passage format")
   /** The sessions of a scope, bounded: None for no scope. `facts`: what the read asks of the whole corpus is read by
     * the same statement and given to `check` before the scope is bounded, as the port orders a read's refusals. */
@@ -353,7 +360,9 @@ private[clickhouse] trait SearchPorts extends SearchIndex with StorageUnits {
       val of = this.reader(view, reader, leg)
       if (leg) {
         Check(of.enabled, "unauthorized", "owner disabled")
-        if (of.access.own.allowed) Check(of.target.exists(executable.knownProfiles), "unavailable", "index profile has no verified descriptor")
+        if (of.access.own.allowed) Check(of.target.exists(of.profiles.contains), "unavailable", "index profile has no verified descriptor")
+        val descriptor = of.embedding.getOrElse(throw DomainError("unavailable", "configured embedding space descriptor is unavailable"))
+        IndexProfiles.verifiedSpace(space, Wire.parse(descriptor.body))
         sharedTargets(view, of.access, bound)
       }
       // As the two other stores: a malformed scope, then a malformed filter, is refused before the scope is resolved

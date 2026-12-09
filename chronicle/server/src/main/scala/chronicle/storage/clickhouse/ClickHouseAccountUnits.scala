@@ -7,7 +7,7 @@ import ponygirls.auth.{AccountCredential, AccountEffects, AccountFailure, Accoun
   AccountUser, DeclaredDirectory, Derived, IdentityHistory, ImperativeAccounts, ImperativePolicy, ImperativeSettings, IndexingChoice, IndexingPolicy,
   IndexingPreference, IndexingPreferences, IndexingService, ManagedToken}
 import ponygirls.auth.clickhouse.ClickHouseAccounts
-import ponygirls.clickhouse.{Columns, Found, KeyRange, ReadView, Record, Row, SnapshotQuery, SnapshotTable, StagedTable, WriteView}
+import ponygirls.clickhouse.{Columns, Found, KeyRange, ReadView, Record, Row, SnapshotQuery, StagedTable, WriteView}
 import scala.util.control.NonFatal
 
 private[clickhouse] final class ClickHouseAccountUnits(storage: ClickHouseStorage, clock: Clock, profile: () => String) extends AccountUnits {
@@ -150,15 +150,11 @@ private[clickhouse] final class ClickHouseRunAuthorization(storage: ClickHouseSt
     identity.requireBrowser()
     identity.requireScope(chronicle.api.Scope.Read)
     storage.reading { view =>
-      // A session's expiry is judged when the credential asks for time, not when this read opened.
+      // The account library asks for a timestamp only for sessions with an end. The opening stamp cannot judge
+      // their expiry at re-check, and neither a raw SELECT nor another admitted read is a checked in-unit clock.
       val timed = new ReadView {
         export view.{stamp as _, *}
-        def stamp: Long = view.select(SnapshotQuery(
-          "SELECT toUnixTimestamp64Milli(now64(3)) AS stamp FROM (SELECT count() FROM clock_snapshot)",
-          List(SnapshotTable("clock_snapshot", ChronicleKinds.Layout.name, ChronicleKinds.LayoutKey)), Nil))(_.whole("stamp")) match {
-          case Vector(now) => now
-          case _ => throw chronicle.DomainError("security-state", "clock is unavailable")
-        }
+        def stamp: Long = throw chronicle.DomainError("unavailable", "run authorization for expiring sessions requires a checked in-unit clock")
       }
       storage.accountUnits.joinReading(timed)(unit => RunAuthority(judge(unit, identity), Epochs.security(view)))
     }

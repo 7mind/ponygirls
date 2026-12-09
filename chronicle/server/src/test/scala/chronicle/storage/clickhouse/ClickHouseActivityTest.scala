@@ -185,7 +185,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     }
     val page = "statement: a page of rows"
     cost("ExpressionHintStore.read, the archive's projects", List("opening read", "several reads", page, floor, "several reads"))(values("a", archive, HintField.Project))
-    cost("ExpressionHintStore.read, the job list's reasons", List("opening read", "several reads", "range of ch.collector", page, floor, page, floor, "several reads", "opening read"))(values("a", jobs(ActivityJobScope.All), HintField.Reason))
+    cost("ExpressionHintStore.read, the job list's reasons", List("opening read", "several reads", "range of ch.collector", page, floor, page, floor, "several reads"))(values("a", jobs(ActivityJobScope.All), HintField.Reason))
     cost("ExpressionHintStore.read, no field", List("opening read", "key of ch.user"))(assertEquals(hints.read("a", archive, None, "", 20), HintValues(at, Nil, false)))
     // A value too long to be offered is left out, and the read tells that it left one out.
     val long = of("gamma", "host/two")
@@ -196,6 +196,43 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     store(storage).disable("b")
     List[() => Any](() => hints.read("b", archive, Some(HintField.Project), "", 20), () => hints.read("b", archive, None, "", 20), () => hints.read("b", collectors, Some(HintField.Collector), "", 20),
       () => hints.read("nobody", jobs(ActivityJobScope.All), Some(HintField.Reason), "", 20)).foreach(read => assertEquals(intercept[DomainError](read()).code, "unauthorized"))
+  }}
+
+  test("Activity metadata hints survive an unrelated indexing change; indexed Activity and archive tags do not") { ClickHouseFixture { fixture =>
+    import ponygirls.auth.{IndexingChoice, IndexingService}
+    val writer = started(fixture)
+    @volatile var changeAt = Option.empty[String]
+    var enabled = true
+    val engine = fixture.over(inner => new Wire {
+      def send(request: WireRequest): WireAnswer = {
+        if (changeAt.contains(ClickHouseFixture.named(request))) {
+          changeAt = None
+          enabled = !enabled
+          writer.accounts.write(_.accounts.indexing(IndexingService.Chronicle, config.indexingPolicy).setChoice("b",
+            if (enabled) IndexingChoice.Enable else IndexingChoice.Disable))
+        }
+        inner.send(request)
+      }
+    })
+    val storage = fixture.storage(engine, config)
+    val clock = Clock.systemUTC()
+    val index = activity(storage, clock)
+    val hints = new ClickHouseExpressionHints(storage, index, clock)
+    writer.ingest("a", Fixtures.snapshot())
+    val collectorHints = ExpressionHintTarget.ActivityCollectors()
+    val jobHints = ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None)
+    def hint(target: ExpressionHintTarget, field: HintField) = hints.read("a", target, Some(field), "", 20).values
+    val collectorIds = hint(collectorHints, HintField.Collector)
+    assert(collectorIds.nonEmpty)
+    changeAt = Some("statement: a page of rows")
+    assertEquals(hint(collectorHints, HintField.Collector), collectorIds)
+    changeAt = Some("statement: a page of rows")
+    assertEquals(hint(jobHints, HintField.Profile), List(config.profile))
+    changeAt = Some("statement: a page of rows")
+    assertEquals(intercept[DomainError](index.jobs("a", jobs(10))).code, "unavailable")
+    changeAt = Some("statement: published tags")
+    assertEquals(intercept[DomainError](hint(ExpressionHintTarget.Archive(), HintField.Tag)).code, "unavailable")
+    assertEquals(changeAt, None)
   }}
 
   test("a hint's own statements end after 5 seconds, whatever else bounds the read: the pages of rows of a hint's read travel with the bound of an admitted read's statement and the engine's reads of it with the engine's 20 seconds, where the pages of an Activity read have no bound of their own; a hint whose page the server ended at its bound fails `DeadlineExceeded`, as PostgreSQL's hint store fails by its cancelled statement, and an Activity read whose page the server ended fails `Unavailable`") { ClickHouseFixture { fixture =>
@@ -217,7 +254,7 @@ final class ClickHouseActivityTest extends munit.FunSuite with ClickHouseContent
     val list: () => Any = () => index.jobs("a", jobs(10))
     // The engine's statement after each page travels under the engine's bound, whatever the page's own.
     bounds("ExpressionHintStore.read, a field of the archive", List("opening read" -> engines, "several reads" -> engines, page -> own, floor -> engines, "several reads" -> engines))(archive())
-    val ofActivity = List("opening read" -> engines, "several reads" -> engines, "range of ch.collector" -> engines, page -> own, floor -> engines, page -> own, floor -> engines, "several reads" -> engines, "opening read" -> engines)
+    val ofActivity = List("opening read" -> engines, "several reads" -> engines, "range of ch.collector" -> engines, page -> own, floor -> engines, page -> own, floor -> engines, "several reads" -> engines)
     bounds("ExpressionHintStore.read, a field of the job list", ofActivity)(listed())
     bounds("ExpressionHintStore.read, the collectors", ofActivity)(reported())
     // The same pages in an Activity read have the engine's bound, as every statement that states none.

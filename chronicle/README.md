@@ -701,7 +701,9 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     projection in one engine unit. Start reconciles the projection, fingerprints, sessions and managed tokens
     together, checking imperative login collisions before retained projection logins. The imperative account counts
     read the shared rows in their own snapshot. A successful pin participates in the commit fence even without other
-    writes. Capture and verification judge the credential and read the security epoch from one snapshot.
+    writes. Capture and verification judge the credential and read the security epoch from one snapshot. For a
+    session with an expiry, they fail closed with `unavailable`: the engine exposes a checked opening timestamp,
+    but not a fresh checked clock read inside that snapshot. Chronicle's sign-in issues sessions without an expiry.
   - **Owner mutations so far.** Sharing, invitations, indexing choice, sessions and tokens, and retrying one job
     write in one account unit with the operation's receipt. `OwnerUnit.attempt` drops the failed step's changes
     through the engine scope, before returning a named refusal. The combined unit can exceed the engine's limits:
@@ -1247,11 +1249,65 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
+The pre-account-plane ClickHouse census: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
-**The two tables and the three lines under them are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
+#### Partial Accounts handoff
+
+The adapter still omits `StorePart.Accounts`, so **all** registrations below wait, even when the product behavior is
+implemented. The remaining fixture work in `ClickHouseAdapter.scala` includes `accounts`, both `auth` overloads,
+`mutations`, `share`, `revokeSharing`, `indexing`, `chooseIndexing`, `retry`, `receipts`, `endInvitation` and
+`arriving` (for account/mutation contention as well as uploads). `retryFailed`, `purge`, `leftBehind` and `reindex`
+also need the deferred product operations. Standalone ClickHouse suites exercise the built members in the meantime.
+
+This inventory uses registration line numbers in `chronicle/server/src/test/scala/chronicle/`; each line means
+all its parameter variants and all applicable legs. The middle column needs the Accounts gate and fixture or leg
+wiring, but no additional deferred operation is identified. The last column needs that wiring **and** the reason
+shown: **P** purge/cleanup, **B** bulk retry, **R** rebuild/retirement, **A** Archive, **U** Uploads, **X** Raw,
+**V** StoredForm, **L** a last publication phase. A request rejected before dispatch does not by itself need the
+implementation of the rejected operation.
+
+| Test file | Accounts gate and wiring | Additional blockers |
+|---|---|---|
+| `AccessEpochsTest.scala` | 44, 68, 86, 125, 134, 155, 184, 207 | 59, 113 (P) |
+| `ActivityClaimOrderTest.scala` | 140, 207, 343, 416 | — |
+| `AnnotationAttemptsTest.scala` | 54 | — |
+| `AnnotationContinuationTest.scala` | 433, 489 | — |
+| `ArchiveLifecycleTest.scala` | 72, 312, 346, 368, 395, 426, 460, 496 | 144, 166 (R) |
+| `ClaimOrderColumnsTest.scala` | 93, 122, 152, 182 | 162 (B); 171 (R) |
+| `ClaimOrderLaneTest.scala` | 84 | — |
+| `ClaimOrderReplayTest.scala` | — | 48, 136, 141 (B) |
+| `ClaimOrderRerunTest.scala` | 75, 86 | — |
+| `ClaimOrderTest.scala` | 80, 101 | — |
+| `ClaimRuleContract.scala` | 104, 116 | — |
+| `CredentialsTest.scala` (no leg) | 33, 65, 89, 111, 124, 159, 177, 206, 215, 235, 259, 294, 305 | — |
+| `ExpressionHintsTest.scala` | 86, 124 | 108 (P) |
+| `IndexCheckpointsTest.scala` | 85 | — |
+| `JobHoldsTest.scala` | 89, 275 | 228 (R) |
+| `MessageContextTest.scala` | 212 | 220 (P) |
+| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 533, 565, 589 | 253 (P, B); 312, 360 (B); 389, 410, 423, 449 (R); 466 (P); 482 (P, U) |
+| `ProviderHoldTest.scala` | 366, 378, 436, 443 | 451 (B) |
+| `PublicationTest.scala` | 316, 449 | 346, 431 (R); 394 (R, L) |
+| `RawStoreTest.scala` (no leg) | — | 78, 111, 173, 193, 224, 244, 262, 282, 298, 320, 372, 437 (X); 134, 416 (X, P) |
+| `SearchIndexTest.scala` | 174, 259, 459, 475, 494, 511, 823 | 123, 321, 694, 799 (P); 849 (A); 958 (P, V) |
+| `SearchMaintenanceTest.scala` (no leg) | — | 114, 189 (A, P, L); 161 (A, R); 216 (A) |
+| `SessionMessageSearchTest.scala` | 123, 159 | 166 (P) |
+| `SessionReadsTest.scala` | 118, 147, 384, 470, 496, 565, 646, 662, 691 | 131 (P); 481 (R) |
+| `StorageMaintenanceTest.scala` | 185 | 115, 128, 145, 163 (P); 438, 465 (P, V); 482 (P, A, V) |
+| `StoreFailureTest.scala` | — | 540, 554, 559, 564, 575 (P) |
+| `TransientRecordTest.scala` | 168 | — |
+| `WindowReuseTest.scala` | 83 | 108, 149 (R) |
+
+Three requested legs also have cases **without** an Accounts gate and remain unregistered because the legs do not
+exist: `OwnerProfilesTest.scala:16,32,58,72` need rebuild; `:50` tests forged claims without a rebuild.
+`RunAuthorizationTest.scala:25,35,50,62,76` need a fixture including sharing or revocation; the source-purge
+variant at `:50` needs purge too. The checked-clock prerequisite applies to expiring sessions independently of that
+fixture. `IndexingReadPolicyTest.scala:50` needs Archive; `:82` can use the existing fixture's raw read and needs
+the account hooks. Profile-switch implementation remains deferred; the signed-out assertion at
+`OwnerMutationsTest.scala:253` tests its credential check, not a successful switch.
+
+**The two census tables and the census lines are the output of `python3 chronicle/scripts/clickhouse-legs.py`**
 over the JUnit XML of the PostgreSQL lane and of this lane (the script's head says where the lanes leave it; with
 `--waiting` it lists every registration that waits, with its parts). The script keeps no list: it reads the legs,
 the storage's own suites, the storage's parts and each case's parts from the test sources. A slice that adds a leg,

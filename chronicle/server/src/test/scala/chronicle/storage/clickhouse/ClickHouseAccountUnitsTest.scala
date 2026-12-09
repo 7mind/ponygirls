@@ -29,7 +29,7 @@ final class ClickHouseAccountUnitsTest extends munit.FunSuite {
     assertEquals(intercept[DomainError](auth.verify(stamp).unsafeRunSync()).code, "unauthorized")
   }}
 
-  test("run verification refuses an expired session even when the security epoch is unchanged") { ClickHouseFixture { fixture =>
+  test("run authority fails closed for expiring sessions until there is a checked clock inside the read") { ClickHouseFixture { fixture =>
     import io.circe.Json
     import java.time.{Duration, Instant}
     import ponygirls.auth.Secrets
@@ -45,13 +45,16 @@ final class ClickHouseAccountUnitsTest extends munit.FunSuite {
       view.put(body.copy(body = updated))
       view.put(owner.copy(body = updated))
     }
-    expires(Instant.ofEpochMilli(storage.reading(_.stamp)).plus(Duration.ofDays(1)))
     val credentials = new Credentials(storage.accounts, config, Clock.systemUTC())
     val auth = new ClickHouseRunAuthorization(storage, credentials.current)
-    val stamp = auth.capture(credentials.browser(session.secret)).unsafeRunSync()
+    val identity = credentials.browser(session.secret)
+    val stamp = auth.capture(identity).unsafeRunSync()
+    expires(Instant.ofEpochMilli(storage.reading(_.stamp)).plus(Duration.ofDays(1)))
+    assertEquals(intercept[DomainError](auth.capture(identity).unsafeRunSync()).code, "unavailable")
+    assertEquals(intercept[DomainError](auth.verify(stamp).unsafeRunSync()).code, "unavailable")
     expires(Instant.EPOCH)
     assertEquals(storage.security(), stamp.revision)
-    assertEquals(intercept[DomainError](auth.verify(stamp).unsafeRunSync()).code, "unauthorized")
+    assertEquals(intercept[DomainError](auth.verify(stamp).unsafeRunSync()).code, "unavailable")
   }}
 
   test("an activation refused on a retained login rolls back earlier effects and poisons a borrowed account view") { ClickHouseFixture { fixture =>
@@ -157,4 +160,51 @@ final class ClickHouseAccountUnitsTest extends munit.FunSuite {
     storage.writing(Users.enable(_, "b", false))
     hidden("a")
   }}
+
+  test("semantic and hybrid shared search accept a retained publication in the registered embedding space") { ClickHouseFixture { fixture =>
+    import chronicle.api.*
+    val storage = fixture.storage(fixture.engine(), config)
+    start(storage)
+    val original = Fixtures.snapshot()
+    val source = storage.ingest("b", original).sessionId
+    val claim = storage.claim(storage.knownProfiles, ClaimScope.Owner("b"), 300).get
+    val vector = List(1.0, 0.0, 0.0)
+    val chunk = Fragments.split(claim.messages.decoded).head.copy(sessionId = source)
+    assert(storage.publish(claim, List(IndexedChunk(chunk, vector))))
+    val group = UUID.randomUUID()
+    val invite = UUID.randomUUID()
+    storage.mutations.mutate("b") { unit => unit.created(group, "shared"); unit.invited(invite, group, "a") }
+    storage.mutations.mutate("a")(_.accepted(invite, group))
+    storage.accounts.write(_.accounts.indexing(IndexingService.Chronicle, config.indexingPolicy).setChoice("a", IndexingChoice.Disable))
+
+    val rotated = config.copy(annotation = config.annotation.copy(revision = "synthetic-rotation"))
+    assertNotEquals(rotated.profile, config.profile)
+    val next = fixture.storage(fixture.engine(), rotated)
+    next.start(ArchiveDeclaration.of(rotated, IndexProfileCatalog.current(rotated)), _ => ())
+    assert(!next.knownProfiles(config.profile))
+    val query = SearchQuery("", SearchMode.Semantic, SearchFilter(None, None, None, None, Nil), 10, 0)
+    val named = SessionScope(List(source), Nil)
+    def search(mode: SearchMode, scope: SessionScope) = next.search("a", query.copy(mode = mode), scope, Some(vector), ReadBudget.unrestricted)
+    for (mode <- List(SearchMode.Semantic, SearchMode.Hybrid); scope <- List(SessionScope.none, named)) {
+      val result = search(mode, scope)
+      assertEquals(result.total, 1)
+      assertEquals(result.hits.map(_.session.id), List(source))
+    }
+
+    val pub = ChronicleKinds.Pub
+    val key = pub.key("b", source)
+    val published = next.reading(_.get(pub.name, key)).get
+    next.writing(_.put(published.copy(columns = published.columns.copy(s2 = "unregistered-publication"))))
+    assertEquals(intercept[DomainError](search(SearchMode.Semantic, named)).code, "unavailable")
+    next.writing(_.put(published))
+
+    val otherGroup = UUID.randomUUID()
+    val otherInvite = UUID.randomUUID()
+    next.mutations.mutate("c") { unit => unit.created(otherGroup, "shared unpublished"); unit.invited(otherInvite, otherGroup, "a") }
+    next.mutations.mutate("a")(_.accepted(otherInvite, otherGroup))
+    storage.ingest("c", Fixtures.snapshot())
+    next.writing(_.put(TargetRow.row("c" -> OwnerTarget("unregistered-target", 0L))))
+    assertEquals(intercept[DomainError](search(SearchMode.Semantic, named)).code, "unavailable")
+  }}
+
 }
