@@ -20,8 +20,14 @@ private[postgres] object Jdbc {
     * statement and reads the text once for an execution. A `String` is declared character varying by the driver, and
     * the cast then converts it wherever the expression is evaluated: in a generic plan, for every row. */
   final case class VectorText(text: String)
-  type Value = String | Int | Long | Boolean | Array[Byte] | BigDecimal | Instant | VectorText
+  final case class BytesArray(values: Vector[Array[Byte]])
+  final case class Ints(values: Vector[Int])
+  final case class Longs(values: Vector[Long])
+  type Value = BytesArray | Ints | Longs | String | Int | Long | Boolean | Array[Byte] | BigDecimal | Instant | VectorText
   def bind(p: PreparedStatement,args: Seq[Value]): Unit = args.zipWithIndex.foreach { (value,i) => value match {
+    case BytesArray(xs) => p.setArray(i+1,p.getConnection.createArrayOf("bytea",xs.toArray.asInstanceOf[Array[Object]]))
+    case Ints(xs) => p.setArray(i+1,p.getConnection.createArrayOf("int4",xs.map(Int.box).toArray.asInstanceOf[Array[Object]]))
+    case Longs(xs) => p.setArray(i+1,p.getConnection.createArrayOf("int8",xs.map(Long.box).toArray.asInstanceOf[Array[Object]]))
     case x: String => p.setString(i+1,x)
     case x: Int => p.setInt(i+1,x)
     case x: Long => p.setLong(i+1,x)
@@ -116,11 +122,14 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   private def provenance(p: ChunkProvenance): String = Json.arr(Json.fromString(p.field),p.pointer.fold(Json.Null)(Json.fromString),p.start.fold(Json.Null)(Json.fromInt),p.end.fold(Json.Null)(Json.fromInt)).noSpaces
   private def readChunk(r: ResultSet): InputChunk = {
     val p=io.circe.parser.parse(new String(r.getBytes("provenance"),UTF_8)).toOption.get.asArray.get
-    InputChunk(unkey(r.getString("chunk_id")),new String(r.getBytes("body"),UTF_8),ChunkProvenance(p(0).asString.get,p(1).asString,p(2).asNumber.flatMap(_.toInt),p(3).asNumber.flatMap(_.toInt)))
+    val fields=Using.resource(r.getArray("segments").getResultSet) { rs =>
+      val out=Vector.newBuilder[String]; while(rs.next()) out+=new String(rs.getBytes(2),UTF_8); out.result()
+    }
+    InputChunk.withSegments(unkey(r.getString("chunk_id")),new String(r.getBytes("body"),UTF_8),ChunkProvenance(p(0).asString.get,p(1).asString,p(2).asNumber.flatMap(_.toInt),p(3).asNumber.flatMap(_.toInt)),fields)
   }
-  private def inputDigest(chunks: List[InputChunk]): String = RetrievalChecks.hash(Json.arr(chunks.map(ch => Json.arr(Json.fromString(ch.id),Json.fromString(ch.text),Json.fromString(provenance(ch.provenance))))*).noSpaces)
+  private def inputDigest(chunks: List[InputChunk]): String = RetrievalChecks.hash(Json.arr(chunks.map(ch => Json.arr(Json.fromString(ch.id),Json.fromString(ch.text),Json.fromString(provenance(ch.provenance)),Json.fromString(ch.segmentsDigest)))*).noSpaces)
   private def heads(c: Connection,id: String,parked: Boolean): List[InputChunk] =
-    rows(c,s"SELECT chunk_id,body,provenance FROM ${if(parked) "pony_retrieval_parked_chunks" else "pony_retrieval_head_chunks"} WHERE namespace=? AND source_id=? ORDER BY ordinal",ns,id)(readChunk)
+    rows(c,s"SELECT chunk_id,body,provenance,segments FROM ${if(parked) "pony_retrieval_parked_chunks" else "pony_retrieval_head_chunks"} WHERE namespace=? AND source_id=? ORDER BY ordinal",ns,id)(readChunk)
   private def enqueue(c: Connection,id: String,epoch: Long,target: String): Unit = {
     exec(c,"INSERT INTO pony_retrieval_jobs(namespace,id,source_id,epoch,profile,run_id) VALUES(?,?,?,?,?,?)",ns,UUID.randomUUID().toString,id,epoch,target,UUID.randomUUID().toString)
     ()
@@ -133,8 +142,8 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   private def materializeParked(c: Connection,id: String): Unit = {
     if(exec(c,"UPDATE pony_retrieval_sources SET head_parked=false WHERE namespace=? AND id=? AND head_parked",ns,id)>0) {
       exec(c,"DELETE FROM pony_retrieval_head_chunks WHERE namespace=? AND source_id=?",ns,id)
-      exec(c,"""INSERT INTO pony_retrieval_head_chunks(namespace,source_id,ordinal,chunk_id,body,provenance,document)
-        SELECT namespace,source_id,ordinal,chunk_id,body,provenance,to_tsvector('english',token_text) FROM pony_retrieval_parked_chunks WHERE namespace=? AND source_id=?""",ns,id)
+      exec(c,s"""INSERT INTO pony_retrieval_head_chunks(namespace,source_id,ordinal,chunk_id,body,provenance,${LexicalColumns.columns})
+        SELECT namespace,source_id,ordinal,chunk_id,body,provenance,${LexicalColumns.columns} FROM pony_retrieval_parked_chunks WHERE namespace=? AND source_id=?""",ns,id)
       clearParked(c,id)
     }
   }
@@ -164,10 +173,10 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       exec(c,"UPDATE pony_retrieval_jobs SET state='Superseded',fence=fence+1 WHERE namespace=? AND source_id=? AND state<>'Complete'",ns,id)
       if(controlsIndexing) clearParked(c,id)
       if(!parked) exec(c,"DELETE FROM pony_retrieval_head_chunks WHERE namespace=? AND source_id=?",ns,id)
-      val insert=if(parked) "INSERT INTO pony_retrieval_parked_chunks VALUES(?,?,?,?,?,?,?)" else "INSERT INTO pony_retrieval_head_chunks VALUES(?,?,?,?,?,?,to_tsvector('english',?))"
+      val table=if(parked) "pony_retrieval_parked_chunks" else "pony_retrieval_head_chunks"
+      val insert=s"INSERT INTO $table(namespace,source_id,ordinal,chunk_id,body,provenance,${LexicalColumns.columns}) VALUES(?,?,?,?,?,?,(SELECT build FROM pony_retrieval_lex_rules WHERE namespace=?),?,?,?,?,?,?,?,?)"
       source.chunks.zipWithIndex.foreach { (ch,i) =>
-        // NUL remains byte-for-byte in body; it is a token separator only in the FTS input.
-        exec(c,insert,ns,id,i,key(ch.id),bytes(ch.text),bytes(provenance(ch.provenance)),ch.text.replace('\u0000',' '))
+        exec(c,insert,(List[Value](ns,id,i,key(ch.id),bytes(ch.text),bytes(provenance(ch.provenance)),ns)++LexicalColumns.values(ch))*)
       }
       profile.foreach(p => enqueue(c,id,epoch,p.id))
     } else if(old._7 && lockedPreferenceEpoch(c,id,owners).isDefined) materializeParked(c,id)
@@ -326,8 +335,8 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         exec(c,"""INSERT INTO pony_retrieval_generations(namespace,id,source_id,version,profile,space,policy,owner_keys)
           SELECT namespace,?,id,version,?,?,?,owner_keys FROM pony_retrieval_sources WHERE namespace=? AND id=?""",generation,p.id,p.space.id,bytes(p.policy),ns,id)
         exec(c,"DELETE FROM pony_retrieval_chunks WHERE namespace=? AND source_id=?",ns,id)
-        exec(c,"""INSERT INTO pony_retrieval_chunks(namespace,generation,source_id,id,chunk_id,ordinal,body,provenance,document,embedding,profile)
-          SELECT h.namespace,?,h.source_id,h.source_id||':'||h.chunk_id,h.chunk_id,h.ordinal,h.body,h.provenance,h.document,a.embedding,?
+        exec(c,s"""INSERT INTO pony_retrieval_chunks(namespace,generation,source_id,id,chunk_id,ordinal,body,provenance,${LexicalColumns.columns},embedding,profile)
+          SELECT h.namespace,?,h.source_id,h.source_id||':'||h.chunk_id,h.chunk_id,h.ordinal,h.body,h.provenance,${LexicalColumns.qualified("h")},a.embedding,?
           FROM pony_retrieval_head_chunks h JOIN pony_retrieval_accepted a ON a.namespace=h.namespace AND a.job_id=? AND a.ordinal=h.ordinal WHERE h.namespace=? AND h.source_id=?""",generation,p.id,claim.jobId,ns,id)
         // Recheck deadline after potentially large insert. Roll back even if caller catches the error.
         RetrievalChecks(current(c,claim),"stale-claim","retrieval claim expired during publication")
@@ -625,7 +634,8 @@ CREATE TABLE pony_retrieval_model_minutes(namespace text NOT NULL,minute bigint 
 CREATE TABLE pony_retrieval_model_hours(namespace text NOT NULL,hour bigint NOT NULL,series text NOT NULL,value bigint NOT NULL,greatest bigint NOT NULL,minutes integer NOT NULL,total bigint NOT NULL,buckets bigint[] NOT NULL,PRIMARY KEY(namespace,hour,series));
 CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT NULL,adopted_at timestamptz NOT NULL,minute bigint NOT NULL,sources bigint NOT NULL,embedded bigint NOT NULL,pending bigint NOT NULL,failed bigint NOT NULL,PRIMARY KEY(namespace,id,adopted_at));
 """
-  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5)
+  val v6: String = Using.resource(scala.io.Source.fromResource("ponygirls/retrieval/postgres/lexical-v6.sql"))(_.mkString)
+  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6)
   /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
     * transaction ends, one ledger of checksummed migrations. */
   def migrate(c: Connection): Unit = {
