@@ -186,8 +186,8 @@ test('reported and verified: the manifest\'s name, the cut width, the prompts as
   assert.deepEqual(described.roles, ['embedding', 'annotation']);
   assert.deepEqual(described.sub, ['The models this service calls, what its index holds of the embedding model and how the calls went.', 'The figures cover the whole service, not only your conversations.']);
   assert.deepEqual(described.index.figures.map(figure => [figure.status, figure.count, figure.text]),
-    [['ok', '5,812,440', ' pieces embedded with this model'], ['idle', '0', ' waiting'], ['danger', '3', ' failed'], ['total', null, 'of 5,812,443 pieces']]);
-  assert.equal(described.index.bar.label, '5,812,440 of 5,812,443 pieces embedded, 0 waiting, 3 failed');
+    [['ok', '5,812,440', ' pieces embedded with this model'], ['idle', '0', ' waiting'], ['neutral', '3', ' found by words only'], ['total', null, 'of 5,812,443 pieces']]);
+  assert.equal(described.index.bar.label, '5,812,440 of 5,812,443 pieces embedded, 0 waiting, 3 found by words only');
   assert.equal(barWidth(described.index.bar.share), '1000', 'three of 5.8 million are less than a tenth of a unit of the bar');
   assert.equal(barWidth(0.31), '310');
 });
@@ -224,7 +224,7 @@ test('a model change being worked off: the notice needs `rebuilding`; its rate c
   assert.equal(texts(notice.progress.line), '1,801,857 of 5,812,443 pieces embedded again · 31 %');
   assert.equal(notice.progress.pace, '1,880 pieces per minute over the last hour · about 36 h left at this rate');
   assert.deepEqual([notice.progress.bar.label, barWidth(notice.progress.bar.share), notice.progress.bar.done], ['1,801,857 of 5,812,443 pieces embedded again, 31 per cent', '310', 'bar-again']);
-  assert.deepEqual(notice.after.map(texts), ['A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.']);
+  assert.deepEqual(notice.after.map(texts), ['A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A piece counted as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.']);
   assert.equal(described.index.bar, null, 'the one bar is the notice\'s');
   assert.deepEqual(described.earlier.rows.map(row => row.embedded), ['5,811,960', '5,204,118']);
   // Without the member the same answer shows no notice: nothing is derived in its place.
@@ -276,6 +276,43 @@ test('an index not read yet, earlier models without a count, and more than the a
   assert.deepEqual([bare.earlier.rows[0].embedded, bare.earlier.none, bare.earlier.truncated, bare.earlier.unit], [null, null, 'The 1 most recent are shown; the index has had more.', 'Pieces']);
   const empty = describeSummary(edited(HAYSTACK.summary, value => { value.index = { minute: value.index.minute, sources: 0, embedded: 0, pending: 0, failed: 0 }; }), null, 'haystack');
   assert.equal(barWidth(empty.index.bar.share), '0');
+});
+// The line under Chronicle's figures as the page shows it: the figure's words, set strong, and what the figure counts.
+const WORDS_ONLY_LINE = 'Found by words only: conversations whose indexing failed or was not started for this model, and conversations that changed or were retried and are being indexed again. '
+  + 'No search finds them by meaning until they are published; the refusal after a model change does not wait for them. Activity lists the failed jobs.';
+test('Chronicle\'s third figure is "found by words only": amber above 0 and idle at 0, with one line under the figures that says what it counts, only while it is above 0', () => {
+  const steady = describeSummary(CHRONICLE.summary, null, 'chronicle').index;
+  assert.deepEqual([steady.figures[2].status, steady.figures[2].count, steady.figures[2].text], ['neutral', '3', ' found by words only']);
+  assert.equal(steady.bar.label, '5,812,440 of 5,812,443 pieces embedded, 0 waiting, 3 found by words only');
+  assert.equal(texts(steady.hint), WORDS_ONLY_LINE);
+  assert.deepEqual(steady.hint[0], { t: 'strong', text: 'Found by words only:' }, 'the figure\'s words are set strong');
+  // During a change the one bar is the notice's; the figures stand under the notice, and the line under the figures.
+  const changing = describeSummary(CHANGE.summary, CHANGE.history['1h'], 'chronicle').index;
+  assert.deepEqual([changing.figures[2].status, changing.figures[2].count, changing.figures[2].text, changing.bar], ['neutral', '3', ' found by words only', null]);
+  assert.equal(texts(changing.hint), WORDS_ONLY_LINE);
+  // At 0 the figure is idle under the same words, and nothing stands for the line.
+  const none = describeSummary(edited(CHRONICLE.summary, value => { value.index.embedded = value.index.sources; value.index.failed = 0; }), null, 'chronicle').index;
+  assert.deepEqual([none.figures[2].status, none.figures[2].count, none.figures[2].text], ['idle', '0', ' found by words only']);
+  assert.equal(none.bar.label, '5,812,443 of 5,812,443 pieces embedded, 0 waiting, 0 found by words only');
+  assert.equal(none.hint, null);
+  // An index that was not read has no figures and no line.
+  const unread = describeSummary(edited(CHRONICLE.summary, value => { value.index = null; }), null, 'chronicle').index;
+  assert.deepEqual([unread.figures, unread.hint], [null, null]);
+});
+test('the other dashboards keep "failed": red above 0, idle at 0, and no line under the figures', () => {
+  const some = MANURE.summary, none = HAYSTACK.summary;
+  assert.deepEqual([some.index.failed, none.index.failed], [2, 0], 'the mockups\' pages: one with two failed, one with none');
+  for (const [app, unit] of [['haystack', 'records'], ['manure', 'artifacts'], ['blabber', 'messages']]) {
+    const above = describeSummary(some, null, app).index, zero = describeSummary(none, null, app).index;
+    assert.deepEqual([above.figures[2].status, above.figures[2].count, above.figures[2].text], ['danger', '2', ' failed'], app);
+    assert.equal(above.bar.label, `18,262 of 18,264 ${unit} embedded, 0 waiting, 2 failed`, app);
+    assert.deepEqual([zero.figures[2].status, zero.figures[2].count, zero.figures[2].text], ['idle', '0', ' failed'], app);
+    assert.equal(zero.bar.label, `412 of 412 ${unit} embedded, 0 waiting, 0 failed`, app);
+    assert.deepEqual([above.hint, zero.hint], [null, null], `${app}: no line`);
+  }
+  // Nor during a change, where the notice of such a dashboard has no sentence of its own either.
+  const changing = describeSummary(CHANGE.summary, CHANGE.history['1h'], 'haystack').index;
+  assert.deepEqual([changing.figures[2].status, changing.figures[2].count, changing.figures[2].text, changing.hint, changing.notice.after], ['danger', '3', ' failed', null, []]);
 });
 test('an answer that only aged has the structure of the one before; one whose index moved has not', () => {
   const first = describeSummary(CHRONICLE.summary, null, 'chronicle');
