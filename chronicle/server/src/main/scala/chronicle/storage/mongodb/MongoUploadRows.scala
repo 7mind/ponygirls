@@ -31,11 +31,14 @@ private[mongodb] object UploadRows {
   val parts = Collection("ch_upload_parts", Vector.empty)
   val bytes = new MongoFileBytes(Collection("ch_upload_bytes", Vector.empty))
   private val NamedMessage = Index("message", Doc("upload" -> Doc.int(1), "message" -> Doc.int(1), "ordinal" -> Doc.int(1)), unique = false)
-  private val messageIds = Collection("ch_upload_message_ids", Vector(NamedMessage))
+  val messageIds = Collection("ch_upload_message_ids", Vector(NamedMessage))
   val collections: Vector[Collection] = Vector(attempts, parts, bytes.collection, messageIds)
   val LookupIds = 512
   // UploadValidation bounds the ID of a message, unlike its parent reference or a raw record's ID.
   val MessageIdChars = 256
+  /** The most bytes of a document of `ch_upload_parts` and of `ch_upload_message_ids`: a message's id is of at most 256
+    * UTF-16 units, so at most 768 bytes, and the document holds it twice, with two UUIDs and a part's key. */
+  val NameBytes = 4096L
   val Page = 128
   val OwnerNotFound = DomainError("not-found", "upload not found")
   def owner(unit: ReadUnit, id: String): Unit =

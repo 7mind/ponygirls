@@ -18,9 +18,9 @@ private[mongodb] object MongoFilePurge {
 
   /** A deletion step after the tombstone: raw files (including any unnamed raw tail). True if more pages remain.
     * The upload sweep removes the attempt's private copies; it cannot remove another attempt's or a revision's bytes. */
-  def deleteRaw(unit: WriteUnit, source: UUID, documents: Long, entries: Long, bytes: Long): Boolean = {
+  def deleteRaw(unit: WriteUnit, source: UUID, documents: Long, entries: Long, limits: ContentLimits): Boolean = {
     Check(Sources.get(unit, source).exists(_.tombstone), "internal", "raw purge requires a tombstoned source")
-    Ingest.clear(unit, Vector(RawStrides.collection -> MongoFileBytes.source(source)), documents, entries, bytes).nonEmpty
+    Ingest.clear(unit, Vector(RawStrides.collection -> MongoFileBytes.source(source)), documents, entries, limits).nonEmpty
   }
 }
 
@@ -28,7 +28,7 @@ private[mongodb] final class UploadSweep(storage: StorageUnits) {
   import UploadRows.*
   private val bounds = storage.limits.unit
   private val docs = bounds.documents.toLong - 2
-  private val bytesBound = storage.limits.content.unitBytes
+  private val limits = storage.limits.content
   private val entries = bounds.indexEntries.toLong - attempts.entries - Ingests.collection.entries
 
   private def step(id: UUID): Boolean = storage.unit(UploadSweep.Unit) { unit =>
@@ -40,12 +40,12 @@ private[mongodb] final class UploadSweep(storage: StorageUnits) {
         // A purged source may already have lost its revisions: its full content is the purge's to remove.
         val head = known.filterNot(_.tombstone).map(source => Content.layout(unit, source.id, source.head).getOrElse(Reads.noView))
         val clearing = if (known.exists(_.tombstone)) Vector.empty else Ingest.unnamed(a.source, head)
-        if (Ingest.clear(unit, clearing, docs, entries, bytesBound).isEmpty) tail.foreach { lease =>
+        if (Ingest.clear(unit, clearing, docs, entries, limits).isEmpty) tail.foreach { lease =>
           if (lease.owner.attempt == a.id) Ingests.delete(unit, a.owner, a.key)
           else Ingests.put(unit, a.owner, a.key, lease.owner)
         }
         true
-      } else if (!a.cleaned && UploadSweep.cleanParts(unit, id, docs, entries, bytesBound).nonEmpty) true
+      } else if (!a.cleaned && UploadSweep.cleanParts(unit, id, docs, entries, limits).nonEmpty) true
       else {
         if (a.phase != UploadPhase.Committed && a.ended.exists(_.isBefore(unit.now.minusMillis(Uploads.retention.toMillis)))) attempts.in(unit).delete(id.toString)
         else if (!a.cleaned) put(unit, a.copy(cleaned = true, writer = None))
@@ -53,11 +53,13 @@ private[mongodb] final class UploadSweep(storage: StorageUnits) {
       }
     }
   }
+  /** The steps of one attempt, until none is left. */
+  def settle(id: UUID): Unit = while (step(id)) {}
   def run(): Unit = {
     var after = Option.empty[String]
     var page = storage.reading(sweepPage(_, after))
     while (page.nonEmpty) {
-      page.foreach { id => while (step(id)) {} }
+      page.foreach(settle)
       after = page.lastOption.map(_.toString)
       page = storage.reading(sweepPage(_, after))
     }
@@ -65,6 +67,6 @@ private[mongodb] final class UploadSweep(storage: StorageUnits) {
 }
 private[mongodb] object UploadSweep {
   val Unit = "uploadSweep"
-  def cleanParts(unit: WriteUnit, id: UUID, documents: Long, entries: Long, bytes: Long): Vector[(Collection, Bson)] =
-    Ingest.clear(unit, UploadRows.staged(id), documents, entries, bytes)
+  def cleanParts(unit: WriteUnit, id: UUID, documents: Long, entries: Long, limits: ContentLimits): Vector[(Collection, Bson)] =
+    Ingest.clear(unit, UploadRows.staged(id), documents, entries, limits)
 }

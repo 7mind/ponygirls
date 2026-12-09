@@ -2,10 +2,10 @@ package chronicle.storage.mongodb
 
 import chronicle.{Check, ClaimRule, DomainError, IndexProfileCatalog, Jobs, OwnerTarget, StorageFailure, StorageFailureClass}
 import chronicle.api.{IngestReceipt, IngestRequest, JobState}
-import com.mongodb.client.model.{Aggregates, Filters}
+import com.mongodb.client.model.Filters
 import java.util.UUID
 import org.bson.conversions.Bson
-import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored, WriteUnit}
+import ponygirls.mongodb.{MongoStore, Query, ReadUnit, Stored, WriteUnit}
 import scala.collection.mutable
 
 /** What an ingest finds of its request in one state of the store. */
@@ -138,21 +138,47 @@ private[mongodb] object Ingest {
     val next = ContentEpoch(source, head.fold(0)(_.extent.revision) + 1)
     beyond ++ Vector(Heads.collection, Pieces.collection, RawStrides.collection).map(_ -> next.all)
   }
-  /** Delete only the prefix that fits the three unit bounds. The server answers keys and BSON sizes, not content.
-    * As for an insert, a document larger than a test's byte bound is processed alone. */
-  def clear(unit: WriteUnit, ranges: Vector[(Collection, Bson)], documents: Long, indexEntries: Long, bytes: Long): Vector[(Collection, Bson)] = {
-    var (allowed, entries, remaining, left, full) = (documents, indexEntries, bytes, ranges, false)
+  /** The most bytes of one document of `collection` where the writer bounds it by the limits (a head carries its own size
+    * in its index entry instead). A collection that no clean-up knows is refused. */
+  private def largest(collection: Collection, limits: ContentLimits): Option[Long] = collection match {
+    case Heads.collection => None
+    case Pieces.collection => Some(math.max(limits.pieceDocument, UploadCommit.RestPieceDocument))
+    case RawStrides.collection | UploadRows.bytes.collection => Some(limits.strideDocument)
+    case UploadRows.parts | UploadRows.messageIds => Some(UploadRows.NameBytes)
+    case Revisions.collection => Some(MongoStore.DocumentBytes.toLong)
+    case other => throw new IllegalArgumentException(s"no bound of a document of ${other.name}")
+  }
+  /** The keys of the first `count` documents of `range`, each with its size, which no document is read for: the key
+    * from the collection's own index, the size from the maximum of its kind or, for a head, from the index `sizes`. At
+    * most `count` index entries are read. */
+  private def sized(unit: WriteUnit, collection: Collection, range: Bson, count: Int, fixed: Option[Long]): Vector[(String, Long)] = {
+    val query = Query(range).sorted(ContentRows.ascending).limited(count)
+    fixed match {
+      case Some(size) => collection.in(unit).all(query.projected(ContentRows.keyAlone)).map(row => Stored(collection.name, row).id -> size)
+      case None => collection.in(unit).all(query.hinted(Heads.Sizes.keys).projected(ContentRows.only(Heads.Bytes))).map { row =>
+        val head = Stored(collection.name, row)
+        head.id -> head.long(Heads.Bytes)
+      }
+    }
+  }
+  /** Deletes the first documents of `ranges`, in their order, that fit `documents` documents, `indexEntries` index
+    * entries and the unit's bytes together, and returns the ranges that are left. The bytes are the sum of the sizes
+    * that the selection counted ([[sized]]), so a unit holds no more; as for an insert, a document beyond the bound is
+    * selected alone, and only as the unit's first. One statement of a probe reads at most as many index entries as the
+    * unit may delete documents, one more (production: 25 001). */
+  def clear(unit: WriteUnit, ranges: Vector[(Collection, Bson)], documents: Long, indexEntries: Long, limits: ContentLimits): Vector[(Collection, Bson)] = {
+    var (allowed, entries, remaining, left, full) = (documents, indexEntries, limits.unitBytes, ranges, false)
     while (!full && left.nonEmpty) {
       val (collection, range) = left.head
       val most = math.min(allowed, entries / collection.entries)
       if (most < 1) full = true else {
-        val asked = collection.in(unit).aggregate(Seq(Aggregates.`match`(range), Aggregates.sort(ContentRows.ascending),
-          Aggregates.limit(Math.toIntExact(most + 1)), Doc("$project" -> Doc("bytes" -> Doc("$bsonSize" -> Doc.text("$$ROOT"))))), None)
-        val prefix = asked.iterator.take(math.toIntExact(most)).takeWhile { row =>
-          val size = Stored(collection.name, row).int("bytes")
+        val fixed = largest(collection, limits)
+        val reach = fixed.fold(most)(size => math.min(most, math.max(1L, remaining / size)))
+        val asked = sized(unit, collection, range, Math.toIntExact(reach + 1), fixed)
+        val prefix = asked.iterator.take(Math.toIntExact(reach)).takeWhile { (_, size) =>
           if (size <= remaining || allowed == documents) { allowed -= 1; remaining -= size; true } else false
         }.size
-        val beyond = asked.lift(prefix).map(Stored(collection.name, _).id)
+        val beyond = asked.lift(prefix).map(_._1)
         if (prefix > 0) {
           val deleted = collection.in(unit).deleteAll(beyond.fold(range)(key => Filters.and(range, Filters.lt("_id", key))))
           Check(deleted == prefix, "internal", "unnamed content changed within its deletion unit")
@@ -184,6 +210,7 @@ private[mongodb] object Ingest {
     val waiting = mutable.LinkedHashMap.empty[Collection, (mutable.ArrayBuffer[Written], Long)]
     def flush(collection: Collection): Unit = waiting.remove(collection).foreach((held, _) => collection.in(unit).insertAll(held.toSeq.map(_.document)))
     documents.foreach { document =>
+      Check(largest(document.collection, limits).forall(document.bytes <= _), "internal", s"a document of ${document.collection.name} is larger than a clean-up counts it")
       val (held, size) = waiting.getOrElse(document.collection, (mutable.ArrayBuffer.empty[Written], 0L))
       if (held.nonEmpty && (held.size >= limits.insertDocuments || size + document.bytes > limits.insertBytes)) {
         flush(document.collection)
@@ -326,7 +353,7 @@ private[mongodb] final class IngestAttempt(storage: StorageUnits, decide: ReadUn
         var left = clearing
         while (left.nonEmpty && answer.isEmpty) owning(Ingest.ClearingUnit) { (unit, _, _, _, lease) =>
           val note = lease.uploadTail.size
-          val remaining = Ingest.clear(unit, left, bounds.documents.toLong - note, bounds.indexEntries.toLong - note * Ingests.collection.entries, limits.unitBytes)
+          val remaining = Ingest.clear(unit, left, bounds.documents.toLong - note, bounds.indexEntries.toLong - note * Ingests.collection.entries, limits)
           if (remaining.isEmpty && lease.uploadTail.nonEmpty) Ingests.put(unit, owner, key, owned)
           remaining
         }.foreach(left = _)

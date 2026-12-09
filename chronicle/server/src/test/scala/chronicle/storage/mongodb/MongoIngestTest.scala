@@ -542,7 +542,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     def observe(): Unit = {
       val now = content(fixture).keySet
       val fresh = now -- known
-      wrote :+= (fresh.size, fresh.toList.map((collection, _) => if (collection == "ch_messages") 2 else 1).sum, fresh.exists(_._1 == "ch_messages"))
+      wrote :+= (fresh.size, fresh.toList.map((collection, _) => if (collection == "ch_messages") 3 else 1).sum, fresh.exists(_._1 == "ch_messages"))
       known = now
       owners += owner(storage, second)
       // The head is the first revision, whole, and what is being written beside it is no content of any revision.
@@ -625,7 +625,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
       case (Ingest.ClearingUnit | Ingest.ContentUnit | Ingest.NamingUnit, _) =>
         val now = content(fixture).keySet
         val gone = known -- now
-        if (gone.nonEmpty) deleted :+= (gone.size, gone.toList.map((collection, _) => if (collection == "ch_messages") 2 else 1).sum)
+        if (gone.nonEmpty) deleted :+= (gone.size, gone.toList.map((collection, _) => if (collection == "ch_messages") 3 else 1).sum)
         assert(gone.isEmpty || (now -- known).isEmpty, "a unit deletes or inserts")
         if ((now -- known).nonEmpty) inserted :+= (now -- known).size
         known = now
@@ -675,7 +675,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     var receipt = Option.empty[IngestReceipt]
     val statements = sent(fixture) { receipt = Some(storage.ingest("a", next)) }.map(_.named)
     val asked = statements.filter(name => contentCollections.exists(collection => name.startsWith(collection.name + " ")) && !name.endsWith(" insert"))
-    assertEquals(asked, Vector("ch_messages aggregate", "ch_messages remove", "ch_message_pieces aggregate", "ch_message_pieces remove", "ch_raw aggregate"), statements.mkString(", "))
+    assertEquals(asked, Vector("ch_messages query", "ch_messages remove", "ch_message_pieces query", "ch_message_pieces remove", "ch_raw query"), statements.mkString(", "))
     assertEquals((receipt.map(_.revision), content(fixture).keySet, fixture.db.rows("ch_ingests")), (Some(2), cut(id, small, List(first, next)), Vector.empty))
   }}
 

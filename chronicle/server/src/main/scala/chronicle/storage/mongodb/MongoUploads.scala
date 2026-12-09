@@ -154,23 +154,26 @@ private[mongodb] final class MongoUploads(storage: MongoStorage, config: Config,
           work(unit, a)
         }
       }
-      def discard(): Unit = {
+      /** Once: the units that remove this writer's staging, which stop at the first storage failure and leave what is
+        * left of it to the sweep. What is left is read by nothing: a piece is read only under the writer that the marker
+        * of an accepted part names (`payload`), and a name counts only where it is of that writer (`UploadRows.acceptedMessages`). */
+      def discard(): Unit = try {
         var ranges = candidate(id, sent.ordinal, writer)
         while (ranges.nonEmpty) ranges = storage.unit(PartClearUnit) { unit =>
           if (acceptedBy(unit, id, sent.ordinal, writer)) Vector.empty else {
             val a = get(unit, id).filter(_.partWriter.contains(writer))
-            val left = Ingest.clear(unit, ranges, bounds.documents.toLong - a.size, bounds.indexEntries.toLong - a.size * attempts.entries, content.unitBytes)
+            val left = Ingest.clear(unit, ranges, bounds.documents.toLong - a.size, bounds.indexEntries.toLong - a.size * attempts.entries, content)
             if (left.isEmpty) a.foreach(held => put(unit, held.copy(partWriter = None)))
             left
           }
         }
-      }
+      } catch { case failed: Throwable if StorageFailure.classOf(failed).nonEmpty => () }
       val result = try {
         var winner = Option.empty[UploadState]
         clearing.foreach { previous =>
           var ranges = candidate(id, sent.ordinal, previous)
           while (ranges.nonEmpty && winner.isEmpty) continuing(PartClearUnit) { (unit, _) =>
-            Ingest.clear(unit, ranges, bounds.documents.toLong, bounds.indexEntries.toLong, content.unitBytes)
+            Ingest.clear(unit, ranges, bounds.documents.toLong, bounds.indexEntries.toLong, content)
           }.fold(found => winner = Some(found), left => ranges = left)
         }
         var rows = first

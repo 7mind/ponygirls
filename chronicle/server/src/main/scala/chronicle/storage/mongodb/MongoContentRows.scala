@@ -331,7 +331,10 @@ private[mongodb] final case class StoredHead(position: Int, id: String, role: St
   * beside its text would measure more than `MongoStore.DocumentBytes` is refused. */
 private[mongodb] object Heads {
   val Named: Index = Index("named", Doc("epoch" -> Doc.int(1), "id" -> Doc.int(1)), unique = false)
-  val collection: Collection = Collection("ch_messages", Vector(Named))
+  /** The index `sizes` (`_id`, `bytes`) answers the key and the size of a head by itself, so that a clean-up counts the
+    * bytes of the heads it deletes without reading them. */
+  val Sizes: Index = Index("sizes", Doc("_id" -> Doc.int(1), "bytes" -> Doc.int(1)), unique = false)
+  val collection: Collection = Collection("ch_messages", Vector(Named, Sizes))
   def key(epoch: ContentEpoch, position: Int): String = epoch.key(Keys.number(position))
   /** The heads of the epoch at the positions from `from` to below `until`. */
   def between(epoch: ContentEpoch, from: Int, until: Int): Bson = ContentRows.between(key(epoch, from), key(epoch, until))
@@ -339,9 +342,13 @@ private[mongodb] object Heads {
   def from(epoch: ContentEpoch, from: Int): Bson = Filters.and(epoch.all, Filters.gte("_id", key(epoch, from)))
   /** The value of the field `epoch`: what the index `named` holds of the head's epoch. */
   def epochField(epoch: ContentEpoch): String = epoch.key()
-  def document(epoch: ContentEpoch, head: StoredHead): BsonDocument = Doc("_id" -> Doc.text(key(epoch, head.position)), "epoch" -> Doc.text(epochField(epoch)), "id" -> Doc.text(head.id),
+  def document(epoch: ContentEpoch, head: StoredHead): BsonDocument = measured(Doc("_id" -> Doc.text(key(epoch, head.position)), "epoch" -> Doc.text(epochField(epoch)), "id" -> Doc.text(head.id),
     "role" -> Doc.text(head.role), "rest" -> Doc.text(head.rest), "cost" -> Doc.long(head.cost), "size" -> Doc.long(head.size), "step" -> Doc.int(head.step), "idCost" -> Doc.int(head.idCost),
-    "roleCost" -> Doc.int(head.roleCost))
+    "roleCost" -> Doc.int(head.roleCost), Bytes -> Doc.long(0)))
+  /** The field `bytes`: the document's own size in BSON, written with the head. A document that a writer adds a field to
+    * is measured again. */
+  val Bytes = "bytes"
+  def measured(row: BsonDocument): BsonDocument = { row.put(Bytes, Doc.long(ContentRows.size(row))); row }
   /** The position that the key of a head names. */
   def position(id: String): Int = ContentRows.int(collection, ContentRows.parts(collection, id, 3)(2))
   /** The head that a whole document of the collection holds. */

@@ -136,7 +136,7 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, placement: File
     var replay = Option.empty[IngestReceipt]
     var left = clearing
     while (left.nonEmpty && replay.isEmpty) writing(Ingest.ClearingUnit) { (unit, _, _) =>
-      val remaining = Ingest.clear(unit, left, bounds.documents.toLong - 1, bounds.indexEntries.toLong - Ingests.collection.entries, limits.unitBytes)
+      val remaining = Ingest.clear(unit, left, bounds.documents.toLong - 1, bounds.indexEntries.toLong - Ingests.collection.entries, limits)
       if (remaining.isEmpty) Ingests.put(unit, owner, key, IngestLease(owned, Some(id)))
       remaining
     }.fold(receipt => replay = Some(receipt), ranges => left = ranges)
@@ -147,17 +147,20 @@ private[mongodb] final class UploadCommit(storage: MongoStorage, placement: File
         bounds.admit(rows.size.toLong, Ingest.entries(rows)); Ingest.insert(unit, rows, limits)
       }.left.foreach(found => replay = Some(found))
     }
-    replay.getOrElse(writing(MongoUploads.CommitUnit) { (unit, a, found) =>
-      val named = plan(unit, selected, found)
-      val requiredDocs = named.documents + 2L
-      val requiredEntries = named.indexEntries + attempts.entries + Ingests.collection.entries
-      bounds.admit(requiredDocs, requiredEntries)
-      val cleaned = UploadSweep.cleanParts(unit, id, bounds.documents - requiredDocs, bounds.indexEntries - requiredEntries, limits.unitBytes).isEmpty
-      named.write(unit)
-      Ingests.delete(unit, owner, key)
-      put(unit, a.end(unit.now, UploadPhase.Committed, None).copy(receipt = Some(named.receipt), cleaned = cleaned, writer = None, partWriter = None))
-      named.receipt
-    }.fold(identity, identity))
+    replay.getOrElse {
+      // This unit names the revision and deletes nothing: the attempt's private parts are removed afterwards, by the clearing that the sweep makes.
+      val receipt = writing(MongoUploads.CommitUnit) { (unit, a, found) =>
+        val named = plan(unit, selected, found)
+        bounds.admit(named.documents + 2L, named.indexEntries + attempts.entries + Ingests.collection.entries)
+        named.write(unit)
+        Ingests.delete(unit, owner, key)
+        put(unit, a.end(unit.now, UploadPhase.Committed, None).copy(receipt = Some(named.receipt), cleaned = false, writer = None, partWriter = None))
+        named.receipt
+      }.fold(identity, identity)
+      // Once, and no more: what a failure of the clearing leaves is the sweep's, and the receipt is the caller's.
+      try new UploadSweep(storage).settle(id) catch { case failed: Throwable if StorageFailure.classOf(failed).nonEmpty => () }
+      receipt
+    }
   }
 }
 
@@ -166,6 +169,8 @@ private[mongodb] object UploadCommit {
   val RestBytes = "restBytes"
   val RestPiece = "restPiece"
   private val RestPieceBytes = 64 * 1024
+  /** The most bytes of a document that holds a piece of a head's rest. */
+  val RestPieceDocument: Long = RestPieceBytes + ContentLimits.Frame
 
   /** Uploads can take one large record, including a message whose fields other than text do not fit in a head.
     * Such a head keeps the size of its JSON rest, whose bytes follow the text/fold pieces in the same key range. */
@@ -176,7 +181,7 @@ private[mongodb] object UploadCommit {
     val text = pieces.iterator.map(piece => written(Pieces.collection, Pieces.document(epoch, piece)))
     if (row.bytes <= MongoStore.DocumentBytes) Iterator.single(row) ++ text else {
       val rest = head.rest.getBytes(UTF_8)
-      val cut = Heads.document(epoch, head.copy(rest = "")).append(RestBytes, Doc.int(rest.length))
+      val cut = Heads.measured(Heads.document(epoch, head.copy(rest = "")).append(RestBytes, Doc.int(rest.length)))
       val extra = (0 until rest.length by RestPieceBytes).iterator.zipWithIndex.map { (offset, number) =>
         val data = java.util.Arrays.copyOfRange(rest, offset, math.min(rest.length, offset + RestPieceBytes))
         val fragment = Pieces.document(epoch, StoredPiece(position, pieces.size + number, "", "", head.idCost)).append(RestPiece, Doc.bytes(data))

@@ -1502,8 +1502,8 @@ its revision (`Content.claimed`).
   began its epoch, the count of messages, the files, the message chain, the latest time of its messages, what its
   description costs a read, and the request without messages and files as its JSON text; written once),
   `ch_receipts` (`<source>/<request id>`), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
-  its id and its role also as fields of their own, with what a read charges and cuts by; the index `named` on epoch
-  and message id), `ch_message_pieces`
+  its id and its role also as fields of their own, with what a read charges and cuts by, and `bytes`, its own size in BSON;
+  the index `named` on epoch and message id, and `sizes` on key and `bytes`, which a clean-up reads alone), `ch_message_pieces`
   (`<source>/<base>/<position>/<n>`: the text), `ch_raw` (`<source>/<base>/<file>/<byte>`: strides of 1 MiB) and
   `ch_ingests` (`<owner>/<source key>`: who owns the content that no revision holds). An epoch is the content of
   revisions that each extend the one before; it is named by its source and the revision that began it. A revision
@@ -1532,13 +1532,27 @@ its revision (`Content.claimed`).
   declaration, reserves the ingest's unnamed tail and copies the accepted parts to it in bounded units. Only its last
   transaction switches the head, queues work and records the receipt and Committed phase. Repeating an interrupted
   commit clears the unnamed tail and copies again; the upload sweep clears abandoned contents and forgets old
-  noncommitted attempts. Every deletion of unnamed content or of private parts is bounded by the unit's bytes as well
-  as its documents and index entries (it reads the documents' BSON sizes; a document beyond the bound goes alone), in
-  the sweep, a commit's replay and an ingest's takeover. The document of `ch_ingests` also names the upload whose
+  noncommitted attempts. Every deletion of unnamed content or of private parts (the sweep, a commit's replay, an ingest's takeover, the
+  clean-up of a refused part) is bounded by the unit's bytes as well as its documents and index entries, and counts
+  them without reading a document: a piece, a stride, a private part's piece and a name at the largest size their
+  writer allows (`ContentLimits.pieceDocument` and `strideDocument`, `UploadRows.NameBytes`), a head at its own `bytes`,
+  which the index `sizes` answers by itself. A probe reads at most as many index entries as the unit may delete
+  documents, one more (production: 25 001), and no document; the bytes of a unit are the sum of what it selected
+  (a document beyond the bound goes alone, as the unit's first), and the unit also writes at most the ownership
+  document and the attempt's. A piece counts as its maximum (production: 320 KiB), so a clean-up deletes about a
+  hundred pieces a unit, whatever they hold. Nothing of this storage is deployed, so a head without `bytes` is no
+  document of it and no path reads one. The unit that names a committed upload deletes nothing: the attempt's private
+  parts are removed in the units of the sweep's clearing that follow at once, and a storage failure of those leaves
+  the rest to the sweep. The document of `ch_ingests` also names the upload whose
   copied tail the source holds (`uploadTail`) until the clearing that removes it has ended, so that the sweep
   keeps that upload's maintenance, also when another writer took the ownership over and stopped. A part that is
-  refused after some of its units committed (a lease that ended, a lost race) removes the pieces of its own writer
-  token; an attempt that has ended keeps its receipt and digests, and no resumable hash state, which holds up to 63
+  refused after some of its units committed (a lease that ended, a lost race) answers the refusal that ended it,
+  whatever its clean-up meets: the clean-up of that writer's pieces and names is attempted once, in units of its own,
+  and a storage failure of one of them (a conflict with another writer included) ends it. What stays is read by
+  nothing: a piece is read only under the writer that the marker of an accepted part names, and a name counts only
+  where its writer is that one, so the copies of a writer that stopped, or whose clean-up failed, remain only until the
+  attempt's terminal clean-up (the sweep) and are never a part. An attempt that has ended keeps its receipt and
+  digests, and no resumable hash state, which holds up to 63
   bytes of the raw. A delta's parents that name base messages are looked up in batches of 512 ids a read unit; an id
   longer than a message's is looked up in the base's raw records only. A raw window seeks the piece covering its start and reads the following pieces up to its
   end, clipping both edges. Each window judges the session and visibility again in one snapshot.
@@ -2315,7 +2329,7 @@ is several cases.
 | `MongoCollectorsTest` | 5 |
 | `MongoContentRowsTest` | 10 |
 | `MongoDecisionsTest` | 8 |
-| `MongoFileCommitTest` | 10 |
+| `MongoFileCommitTest` | 13 |
 | `MongoFindTest` | 9 |
 | `MongoIngestTest` | 19 |
 | `MongoJobCostsTest` | 4 |
@@ -2337,7 +2351,7 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 65 suites and 677 cases: 36 legs of 34 contracts with 398 cases, and 29 suites of the storage alone with 279.
+The MongoDB lane registers 65 suites and 680 cases: 36 legs of 34 contracts with 398 cases, and 29 suites of the storage alone with 282.
 The MongoDB adapter also registers Uploads and Raw. The raw leg supplies its own account fixtures; the owner-mutation contract still waits for that port. The other parts are Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8.
 
 Contract suites without a leg on MongoDB: those that have none on ClickHouse (the list under its tables), except
