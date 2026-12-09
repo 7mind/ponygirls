@@ -119,7 +119,11 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     *
     * `listed`: the statement's `admitted` is the admission's list of ids ([[Admission.ids]]), which has no column
     * of a generation's lineage. The gate of the form counts its rows, and the word index form asks it whether a
-    * list row's session is one of it ([[admittedPiece]]): both read it as they read the relation. The read
+    * list row's session is one of it ([[admittedPiece]]): both read it as they read the relation. The list has
+    * the relation's sessions wherever each `published` that is set names a generation's row, which every writer
+    * of the server keeps; a source whose `published` names none is a row of the list alone
+    * ([[PostgresSearch.admittedIds]]). The gate counts such a source with the list, so the leg can read in the
+    * other form there than over the relation: the same rows in either form, and none of such a source. The read
     * through both indexes takes the sessions' ids from it and needs, of each session, the published generation's
     * lineage: `reached` then joins `lineages`, a relation before it that it alone reads, the list's sessions each
     * joined with its generation's row. `lineages` has a row for a session exactly where the relation has one, so

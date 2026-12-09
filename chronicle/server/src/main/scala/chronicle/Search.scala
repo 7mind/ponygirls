@@ -458,20 +458,25 @@ object PostgresSearch {
   private[chronicle] val pieceLocks = "LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_segments IN ACCESS SHARE MODE"
   /** The sessions that a search of `reader` admits where neither a filter nor a scope restricts, as the relation
     * `admitted` with the columns id and published alone ([[Admission.ids]]): the sources that are no tombstone and
-    * have a published generation, of the owners that the index shows the reader (PostgresArchive.indexedOwners).
-    * The owners are selected once a statement, as an array, and no generation's row is read: a statement that
-    * walks the vector index pays for one pass over the sources, where the relation with the generations' columns
-    * asks the owner's conditions and reads a generation once a session.
+    * whose published generation is set (`published` is not null), of the owners that the index shows the reader
+    * (PostgresArchive.indexedOwners). The owners are selected once a statement, as an array, and no generation's
+    * row is read: a statement that walks the vector index pays for one pass over the sources, where the relation
+    * with the generations' columns asks the owner's conditions and reads a generation once a session.
     *
-    * Its sessions are those of the relation that a door renders without a filter and a scope, in every state the
-    * server leaves. The two would differ by a source whose `published` names no generation's row, a row here and
-    * none there: the column references nothing, and the server clears it where it deletes a source's generations,
-    * in a purge. No search row of such a session is a piece of its published generation
+    * Its sessions are those of the relation that a door renders without a filter and a scope in every state in
+    * which each `published` that is set names a row of ch_generations. Every writer of the server keeps that, and
+    * no constraint does: the column references nothing; a publication sets it to the generation whose staged row
+    * it removes in the same transaction, and a purge clears it before it deletes the source's generations. In the
+    * other state a source whose `published` names no row is a row here and none there. No row of such a session
+    * is found with either relation: no search row of it is a piece of its published generation
     * ([[GenerationRows.publishedPiece]]: a search row's generation references a generation's row), and no list
     * row, which carries its search row's generation (the trigger that writes the lists and the two fills of them
-    * copy it; no constraint says so). So a statement that tests each row so finds with this relation what it
-    * finds with the other; and what reads a session's lineage joins the generations' rows to this relation
-    * itself ([[PieceRetrieval]], `lineages`). Arguments: the reader, three times. */
+    * copy it; no constraint says so); and what reads a session's lineage joins the generations' rows to this
+    * relation itself ([[PieceRetrieval]], `lineages`). But the count that chooses the form of the word leg
+    * (`form`) counts such a source with this relation and not with the other, so the leg can read in the other
+    * form there: the same rows in either form. A test of the generation's row here would make every statement
+    * that holds this relation read the generations, for a state that no writer leaves and in which no answer
+    * differs. Arguments: the reader, three times. */
   private[chronicle] def admittedIds(archive: PostgresArchive,reader: String): SearchStatement =
     SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published FROM ch_sources s WHERE s.published IS NOT NULL AND s.owner=ANY(ARRAY(${archive.indexedOwners})) AND NOT s.tombstone)",List(reader,reader,reader))
   /** The query, in SQL, that matches every word list holding together the words of the query whose tree is `tree`

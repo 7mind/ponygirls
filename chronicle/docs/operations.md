@@ -3614,19 +3614,28 @@ run" or "a run" without one of the two names is of an earlier run.
     relation", and section 4.3, "The vector leg, in three ways").
     Without a filter and without a scope `search_sessions` in the semantic and in the hybrid mode first walks the
     vector index, and the statement of that walk holds the sessions that the reader is admitted to as a list of
-    their ids: the sources that are no tombstone and have a published generation, of the owners whose sessions the
-    index shows the reader. Those owners are selected from the users, once a statement: the enabled users who are
-    the reader or members of a group of the reader's, where the reader is an enabled user, and whose indexing is on.
-    The list reads no generation's row. Each row that the walk is given is tested against the list's ids, and for a
-    session of the list the row's own test reads the session's row and, where the row is of another generation, the
-    published generation's. In the hybrid mode with a word the same statement reads the word lists in one of two
-    ways: through the word index, with the same test of each list row; or through both indexes of the lists for the
-    list's sessions, and then it joins those sessions with their generations in a relation of its own, which is not
-    executed where the word index is the way. The relation named above, which joins each admitted session's
-    generation and asks the owner's conditions once a session, is still what the count and the exact pass after a
-    short walk hold, and what every statement under a filter or a scope holds that has the admitted sessions; and
-    the check that precedes every search in those two modes (whether a session that the index shows the reader is
-    being embedded again after a change of the embedding model) still asks the owner's conditions once a source.
+    their ids: the sources that are no tombstone and whose published generation is set (the pointer is not null),
+    of the owners whose sessions the index shows the reader. Those owners are selected from the users, once a
+    statement: the enabled users who are the reader or members of a group of the reader's, where the reader is an
+    enabled user, and whose indexing is on. The list reads no generation's row. Each row that the walk is given is
+    tested against the list's ids, and for a session of the list the row's own test reads the session's row and,
+    where the row is of another generation, the published generation's. In the hybrid mode, where the typed text
+    still has a word after its normalization and the walk has filled its window of 1,000 rows, the same statement
+    reads the word lists by their words, in one of two ways: through the word index, with the same test of each
+    list row; or through both indexes of the lists for the list's sessions, and then it joins those sessions with
+    their generations in a relation of its own, which is not executed where the word index is the way. (In that
+    mode the statement reads in any case, by the row's id, the list of each row that the walk returns.) The
+    relation named above, which joins each admitted session's generation and asks the owner's conditions once a
+    session, is still what the count and the exact pass after a short walk hold, and what every statement under a
+    filter or a scope holds that has the admitted sessions; and the check that precedes every search in those two
+    modes (whether a session that the index shows the reader is being embedded again after a change of the
+    embedding model) still asks the owner's conditions once a source.
+    The list's sessions are that relation's in every state in which each published generation that is set names a
+    row of the generations, which every writer of the server keeps; the pointer itself has no constraint. In the
+    other state the list holds such a source and the relation does not. No row of it is found with either; but the
+    count that chooses between the two ways of reading the word lists (the word index where the search admits at
+    least half of the sources whose published generation is set) counts it with the list, so the other way can be
+    chosen there, for the same rows.
     Measured on production on 2026-12-09 for the reader who owns most sessions, as typed statements in three rounds
     and not through the server: that relation of 22,980 sessions took 97 to 119 ms, and the list of the same
     sessions' ids 4.9 to 5.2 ms.
