@@ -228,10 +228,11 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     * removed. A plan gives each as a whole number an execution. */
   private def removed(node: Json): Long = math.round((mean(node,"Rows Removed by Filter")+mean(node,"Rows Removed by Index Recheck"))*mean(node,"Actual Loops"))
   /** The executed plan of a statement as a read sent it, in a transaction of a list read
-    * (PostgresArchiveIndex.execute): under `memory` of `work_mem`, with the floor of the lists' working memory where
-    * the expression's mode reads lists, and the scan's settings; planned with its values, or (`generic`) prepared and
-    * executed under `plan_cache_mode = force_generic_plan`, the plan that serves every execution of a cached
-    * statement (PieceRetrievalTest's `plan`). */
+    * (PostgresArchiveIndex.execute): it begins under `memory` of `work_mem`, a role's, which is raised to the floor
+    * of the lists' working memory, 16 MB, where the expression's mode reads lists (`lists`: every mode but
+    * `mode:semantic`), as the product raises it before it plans; with the scan's settings; planned with its values,
+    * or (`generic`) prepared and executed under `plan_cache_mode = force_generic_plan`, the plan that serves every
+    * execution of a cached statement (PieceRetrievalTest's `plan`). */
   private def plan(s: PostgresStore,statement: SentStatements.Sent,lists: Boolean,generic: Boolean,memory: String): String = IndexedRead.transaction(s.db) { c =>
     Sql.exec(c,s"SET LOCAL work_mem='$memory'")
     if(lists) ArchiveSearchPolicy.configureLexical(c)
@@ -248,6 +249,10 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       } finally Sql.exec(c,"DEALLOCATE narrow_filter_leg_case")
     }
   }
+  /** The kinds of a plan: planned with its values or generic, in a transaction that begins under a role's working
+    * memory of 64 MB or of 4 MB. A plan of `mode:semantic` is planned under that memory. A plan of the default
+    * mode is planned under 64 MB or under 16 MB: the service raises 4 MB to its floor for a mode that reads lists
+    * ([[ArchiveSearchPolicy.configureLexical]]) before it sends a statement, and [[plan]] does the same. */
   private val kinds=for(generic <- List(false,true); memory <- List(roomy,tight)) yield (generic,memory)
   /** What decides whether a session is admitted: no part of a statement that runs once a search row may read
     * these (NF.R4). */
@@ -468,7 +473,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   }
 
   cases("the archive of a size",planted)(
-    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set and the term's exact leg, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone; nothing of a session is read outside corpus; a count above its cap ends at the cap; in the form text the leg reads a passing row's reference and its vector by their keys and the count reads neither; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, under 64 MB and 4 MB" -> { (s,made) =>
+    "NF.R4, NF.R5, NF.R7, NF.R8, NF.R10 (the specification's cases c4, c5, c6): the count of a term's visible set, and the term's exact leg where the read sends one, as a list request sends them, read the search rows through the sessions' index by the session's id, once for each admitted session, and those sessions' rows alone; nothing of a session is read outside corpus; a count above its cap ends at the cap, and no exact leg follows it; in the form text the leg reads a passing row's reference and its vector by their keys and the count reads neither; without a restriction, under a wide and a narrow project, a tag of the metadata and a generated tag, for a reader of few sessions and in the default mode; planned with values and generic, for a role's working memory of 64 MB and of 4 MB (in the default mode the service raises 4 MB to its floor of 16 MB before it plans)" -> { (s,made) =>
       val failures=List.newBuilder[String]
       var shown=Set.empty[String]
       /** Holds `holds`, or records what the plan showed; the first plan of each statement that fails a check is
@@ -483,7 +488,23 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       // sessions of `main`, and of the head without a published generation.
       val others=3L*archive.extraRows
       val cap=SemanticLeg.visibleCap(oneBatch).toLong
-      // Each request with the admitted sessions, their pieces, and their rows that are no pieces.
+      // Each request with the admitted sessions, their pieces, and their rows that are no pieces. What a read sends
+      // after its count, and so which plans the case holds, follows the size of the visible set against the exact
+      // bound of 20,000 pieces (SemanticLeg.complete):
+      //
+      //   request                         sessions  pieces  the case holds the plan of
+      //   no restriction (reader a)             96  28,800  the count alone: it stops at its cap of 20,001, and the
+      //                                                     read sends the leg through the index again, no exact leg
+      //   a wide project (main)                 60  18,000  the count and the exact leg
+      //   a rare project                        30   9,000  the count and the exact leg
+      //   a narrow project                       3     900  the count and the exact leg
+      //   a tag of the metadata                  3     900  the count and the exact leg
+      //   a generated tag                        4   1,200  the count and the exact leg
+      //   a reader of few sessions (reader c)   10   3,000  the count and the exact leg
+      //   the default mode (narrow)              3     900  the count and the exact leg
+      //
+      // In the first two the corpus admits one session more, the reader's head without a published generation, which
+      // has rows and no piece.
       val requests=List[(String,Request,Long,Long,Long)](
         ("no restriction",Request("a","mode:semantic needle",east,false),made.admitted.size+unpublished,made.admitted.size.toLong*each,others),
         ("a wide project",Request("a","mode:semantic project:main needle",east,false),made.main.size+unpublished,made.main.size.toLong*each,others),
@@ -503,7 +524,7 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
           assertEquals((counts.size,pages.size,pages.map(page => throughIndex(page.sql))),(1,2,List(true,!whole)),s"$name: the first pass, the count, and the leg once more")
           val lists=request.parsed.mode!=SearchMode.Semantic
           for((generic,memory) <- kinds) {
-            val label=s"$name, ${if(generic) "generic" else "planned with its values"}, $memory"
+            val label=s"$name, ${if(generic) "generic" else "planned with its values"}, begun under $memory"
             // The count.
             val counting=plan(s,counts.head,lists,generic,memory)
             val count=reached(legNodes(counting,page=false,label),label,counting)

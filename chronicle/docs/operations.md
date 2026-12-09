@@ -3628,13 +3628,18 @@ run" or "a run" without one of the two names is of an earlier run.
     of an operand now ask for the search rows of each session that their corpus admits (its owner's indexing on, the
     expression's required fields passed), by the session's id, in a subquery of its own, and nowhere else. On a suite's
     archive of 31,820 search rows, on which the statements of before, planned with their values, scanned the table of
-    the search rows without a restriction and under each that the suite tries, the plans of the rewritten ones read
-    rows of admitted sessions alone, through the index of the search rows by session, at most once a session (a count
-    that reaches its cap stops there), planned with their values and generic, under 64 MB and 4 MB of `work_mem`
-    (`NarrowFilterLegTest`); how a session's rows are reached stays PostgreSQL's choice by cost. What the two
-    statements take on an archive of a deployment's size is not in this text: the suite holds their plans, not their
-    time. The pass through the index that precedes them is as it was, so a list under a narrow restriction still pays
-    for that walk.
+    the search rows without a restriction and under each that the suite tries, the plans of the rewritten count, and of
+    the rewritten exact pass where it is sent, read rows of admitted sessions alone, through the index of the search
+    rows by session, at most once a session (a count that reaches its cap stops there), planned with their values and
+    generic, for a role's working memory of 64 MB and of 4 MB (`NarrowFilterLegTest`). The plans of `mode:semantic` are
+    planned under those; in the default mode the service first raises 4 MB to its floor of 16 MB, so those plans are of
+    64 MB and of 16 MB. The exact pass is sent where the count is within the exact bound of 20,000 pieces: in seven of
+    the suite's eight requests, the widest of them a project of 18,000 pieces in 60 sessions. Without a restriction the
+    reader who sees most has 28,800 pieces: the count reaches its cap, the second pass goes through the index, no exact
+    pass is sent, and the suite holds the count's plan alone. How a session's rows are reached stays PostgreSQL's
+    choice by cost. What the two statements take on an archive of a deployment's size is not in this text: the suite
+    holds their plans, not their time. The pass through the index that precedes them is as it was, so a list under a
+    narrow restriction still pays for that walk.
     The lexical mode has no such leg and sends neither statement (read in the code); the rehearsal
     asked no word search, and what a word search for a text of many matches does under a filter is in "Very frequent
     words in the MCP search" under [Word lists](#word-lists-migration-036). On the team's deployment on 2026-12-07,
