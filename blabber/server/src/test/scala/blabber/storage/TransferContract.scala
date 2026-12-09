@@ -8,6 +8,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import io.circe.Json
 import java.nio.file.{Files, Path}
+import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{AccountRecord, Secrets}
 import ponygirls.retrieval.ManifestSource
 import ponygirls.retrieval.postgres.PostgresManifestLedger
@@ -184,6 +185,25 @@ abstract class TransferContract extends munit.FunSuite {
         cannotServe <- to.storage.migrate.attempt
         _ = assertEquals(cannotServe, Left(TransferRefused.Unfinished))
         _ <- migration(source, to, _ => IO.unit)
+        _ <- to.storage.migrate
+      } yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a pull already in flight cannot record an acknowledgement after retirement") {
+    (TransferPostgres.source, target).tupled.use { case ((db, storage), to) =>
+      val source = new PostgresTransfer(db)
+      val (judging, release) = (new CountDownLatch(1), new CountDownLatch(1))
+      val unpark = IO(release.countDown())
+      for {
+        world <- World.create(storage.chat, limits)
+        _ <- world.attach(Bob, BobSession, "build")
+        pull = storage.chat.pull(Pull, _ => { judging.countDown(); ponygirls.clickhouse.Engines.await(release) }).attempt
+        _ <- Resource.make(pull.start)(fiber => unpark *> fiber.cancel).use { held =>
+          IO.blocking(ponygirls.clickhouse.Engines.await(judging)) *>
+            migration(source, to, step => IO.whenA(step == Step.Retired)(unpark)) *>
+            held.joinWithNever.map(result => assertEquals(result.left.toOption.collect { case j: JdbcFailure => j.sqlState }, Some(Some("25006"))))
+        }
         _ <- to.storage.migrate
       } yield ()
     }.unsafeToFuture()
