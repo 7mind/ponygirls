@@ -52,8 +52,8 @@
 # JSON, its summary, at its end, and one that an error ends (a server log that cannot be read) prints none; the script
 # fails if a run fails, and a run that fails does not keep the others from running.
 # The four runs with the native server on 2026-12-08
-# (N = 220,000; beside other work on the host; a run's directory by `du` at the run's end): under 64MB 443 s and
-# 11.7 GiB for the form piece, 456 s and 6.9 GiB for the form text; under 4MB 438 s and 11.7 GiB, 456 s and 6.9 GiB.
+# (N = 220,000; beside other work on the host; a run's directory by `du` at the run's end): under 64MB 440 s and
+# 11.7 GiB for the form piece, 448 s and 6.9 GiB for the form text; under 4MB 434 s and 11.7 GiB, 468 s and 6.9 GiB.
 # About 30 minutes and 37 GiB together. From the repository root:
 #
 #   nix develop .#chronicle --command bash -c '
