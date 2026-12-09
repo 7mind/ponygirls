@@ -7,6 +7,8 @@ import scala.concurrent.duration.*
 /** A value of a staged row, for the column at the same position in its table. */
 enum StagedValue {
   case Text(value: String)
+  case Texts(value: scala.collection.immutable.Vector[String])
+  case Wholes(value: scala.collection.immutable.Vector[Long])
   case Vector(value: scala.collection.immutable.Vector[Float])
 }
 
@@ -117,6 +119,10 @@ object Stage {
     val values = stage.table.columns.zip(row.values).map {
       case (StagedColumn.Text(name), StagedValue.Text(value)) => Rows.requireText(value); name -> Json.fromString(value)
       case (StagedColumn.SearchableText(name), StagedValue.Text(value)) => Rows.requireText(value); name -> Json.fromString(value)
+      case (StagedColumn.Texts(name, _), StagedValue.Texts(values)) =>
+        values.foreach(Rows.requireText); name -> Json.fromValues(values.map(Json.fromString))
+      case (StagedColumn.Wholes(name), StagedValue.Wholes(values)) =>
+        require(values.forall(_ >= 0), "negative value of an unsigned column"); name -> Json.fromValues(values.map(Json.fromLong))
       case (StagedColumn.Vector(name, dimension), StagedValue.Vector(value)) =>
         require(value.size == dimension, "a vector has the column's dimension")
         name -> Json.fromValues(value.map(item => Json.fromFloat(item).getOrElse(throw new IllegalArgumentException("a vector holds finite numbers"))))

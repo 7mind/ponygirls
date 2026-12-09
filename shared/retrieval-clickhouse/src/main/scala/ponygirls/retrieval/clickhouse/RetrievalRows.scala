@@ -4,7 +4,8 @@ import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.security.MessageDigest
 import java.util.{Base64, Locale}
-import ponygirls.clickhouse.{Columns, Row, StageNames, StagedColumn, StagedTable}
+import ponygirls.clickhouse.{Columns, Row, StageNames, StagedColumn, StagedTable, StagedValue}
+import ponygirls.retrieval.lexical.*
 import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, RetrievalChecks}
 
 /** The name space of the index in the service's one `control` table and in its database.
@@ -32,15 +33,12 @@ private[clickhouse] object Names {
   /** The layout of a namespace's rows: its number ([[ClickHouseRetrieval.Layout]]), under the namespace's key. */
   val Layout = "retrieval.layout"
 
-  /** A head's chunks as queries by words read them: the text index is over `words`. Named by a source that is not
-    * parked (`s1`), by a source's `indexed` (the chunks an index without account control reads by words) and by a
-    * publication (`s1`). A parked source's `s1` names a stage of [[Parked]]: declared here as well, which costs
-    * nothing, since a stage id is of one table. */
-  val Chunks: StagedTable = StagedTable("retrieval_chunks", List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"), StagedColumn.Text("provenance"),
-    StagedColumn.SearchableText("words")), List(StageNames.s1(Source), StageNames.bodyField(Source, "indexed"), StageNames.s1(Publication)))
-  /** The chunks of a head that is parked: kept, and in no index. Named by a parked source (`s1`). */
-  val Parked: StagedTable = StagedTable("retrieval_parked", List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"), StagedColumn.Text("provenance"),
-    StagedColumn.Text("words")), List(StageNames.s1(Source)))
+  private def chunkColumns(indexed: Boolean): List[StagedColumn] = List(StagedColumn.Text("chunk_id"), StagedColumn.Text("body"),
+    StagedColumn.Text("provenance"), StagedColumn.Texts("segments", false), StagedColumn.Text("rule"), StagedColumn.Texts("terms", false),
+    StagedColumn.Wholes("posting_data"), StagedColumn.Texts("term_keys", indexed))
+  val Chunks: StagedTable = StagedTable("retrieval_chunks_v3", chunkColumns(true),
+    List(StageNames.s1(Source), StageNames.bodyField(Source, "indexed"), StageNames.s1(Publication)))
+  val Parked: StagedTable = StagedTable("retrieval_parked_v3", chunkColumns(false), List(StageNames.s1(Source)))
   /** The accepted vectors of one dimension. No vector index: under a scope the server would not use it (design 2.6).
     * Named by the `accepted` row of the `accept` that staged them (the `stage` of its body) and by the publication
     * built from those rows (`a1`). */
@@ -298,13 +296,32 @@ private[clickhouse] object ChunkRows {
   private def provenance(value: ChunkProvenance): String = Json.arr(Json.fromString(value.field), value.pointer.fold(Json.Null)(Json.fromString),
     value.start.fold(Json.Null)(Json.fromInt), value.end.fold(Json.Null)(Json.fromInt)).noSpaces
   /** The values of a chunk's row, in the order of the tables' columns. */
-  def values(chunk: InputChunk): List[String] = List(chunk.id, chunk.text, provenance(chunk.provenance), Words.column(chunk.text))
-  def chunk(id: String, text: String, provenance: String): InputChunk = {
+  def values(chunk: InputChunk): List[StagedValue] = {
+    val doc = LexicalRule.analyze(chunk.segments)
+    def positions(ps: Vector[Position]): Iterator[Long] = Iterator.single(ps.size.toLong) ++ ps.iterator.map(p => (p.segment.toLong << 32) | p.ordinal.toLong)
+    val data = doc.postings.flatMap(p => Iterator.single(p.frequency) ++ positions(p.plain) ++ positions(p.parts))
+    List(StagedValue.Text(chunk.id), StagedValue.Text(chunk.text), StagedValue.Text(provenance(chunk.provenance)), StagedValue.Texts(chunk.segments),
+      StagedValue.Text(doc.rule.specSha256), StagedValue.Texts(doc.postings.map(_.term.text)), StagedValue.Wholes(data), StagedValue.Texts(doc.postings.map(p => key(p.term))))
+  }
+  def key(term: Term): String = Base64.getUrlEncoder.withoutPadding.encodeToString(term.prefilterKey)
+  def document(rule: String, terms: Vector[String], data: Vector[Long]): LexDoc = {
+    require(rule == LexicalRule.id.specSha256, "incompatible lexical payload: rebuild the retrieval namespace")
+    val input = data.iterator
+    def positions(): Vector[Position] = {
+      val count = Math.toIntExact(input.next())
+      require(count >= 0 && count <= input.knownSize, "invalid stored position count")
+      Vector.fill(count) { val packed = input.next(); Position((packed >>> 32).toInt, packed.toInt) }
+    }
+    val doc = LexDoc(LexicalRule.id, terms.map(t => Posting(Term(t), input.next(), positions(), positions())))
+    require(!input.hasNext, "unexpected trailing posting data")
+    doc
+  }
+  def chunk(id: String, text: String, provenance: String, segments: Vector[String]): InputChunk = {
     val fields = io.circe.parser.parse(provenance).toOption.flatMap(_.asArray).filter(_.size == 4).getOrElse(throw Bodies.unreadable(Names.Chunks.name))
     InputChunk(id, text, ChunkProvenance(fields(0).asString.getOrElse(throw Bodies.unreadable(Names.Chunks.name)), fields(1).asString,
-      fields(2).asNumber.flatMap(_.toInt), fields(3).asNumber.flatMap(_.toInt)))
+      fields(2).asNumber.flatMap(_.toInt), fields(3).asNumber.flatMap(_.toInt)), segments)
   }
   /** The name of the chunks of one version: what a claim's chunks are held against. */
   def digest(chunks: List[InputChunk]): String = RetrievalChecks.hash(Json.arr(chunks.map(chunk =>
-    Json.arr(Json.fromString(chunk.id), Json.fromString(chunk.text), Json.fromString(provenance(chunk.provenance))))*).noSpaces)
+    Json.arr(Json.fromString(chunk.id), Json.fromString(chunk.text), Json.fromString(provenance(chunk.provenance)), Json.fromString(chunk.segmentsDigest)))*).noSpaces)
 }

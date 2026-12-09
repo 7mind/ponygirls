@@ -124,6 +124,8 @@ object ControlTable {
 enum StagedColumn(val name: String) {
   /** `String`: any text, kept as written. */
   case Text(column: String) extends StagedColumn(column)
+  case Texts(column: String, bloom: Boolean) extends StagedColumn(column)
+  case Wholes(column: String) extends StagedColumn(column)
   /** `String` with ClickHouse's text index over its lower-cased tokens (design 2.5). */
   case SearchableText(column: String) extends StagedColumn(column)
   /** `Array(Float32)` of exactly `dimension` elements, which the table checks. No vector index (design 2.6). */
@@ -188,11 +190,14 @@ final case class StagedTable(name: String, columns: List[StagedColumn], named: L
   def create: String = {
     val declared = columns.map {
       case StagedColumn.Text(column) => s"$column String"
+      case StagedColumn.Texts(column, _) => s"$column Array(String)"
+      case StagedColumn.Wholes(column) => s"$column Array(UInt64)"
       case StagedColumn.SearchableText(column) => s"$column String"
       case StagedColumn.Vector(column, _) => s"$column Array(Float32)"
     }
     val indexes = columns.collect { case StagedColumn.SearchableText(column) =>
       s"INDEX ${column}_text $column TYPE text(tokenizer = splitByNonAlpha, preprocessor = lower($column))"
+      case StagedColumn.Texts(column, true) => s"INDEX ${column}_bloom $column TYPE bloom_filter GRANULARITY 1"
     }
     val constraints = columns.collect { case StagedColumn.Vector(column, dimension) => s"CONSTRAINT dimension CHECK length($column) = $dimension" }
     val body = ("namespace String, source String, stage String, ordinal UInt32" :: declared ++ indexes ++ constraints).mkString(", ")
@@ -206,11 +211,14 @@ final case class StagedTable(name: String, columns: List[StagedColumn], named: L
   private[clickhouse] def held(database: String): String = {
     val declared = columns.map {
       case StagedColumn.Text(column) => s"`$column` String"
+      case StagedColumn.Texts(column, _) => s"`$column` Array(String)"
+      case StagedColumn.Wholes(column) => s"`$column` Array(UInt64)"
       case StagedColumn.SearchableText(column) => s"`$column` String"
       case StagedColumn.Vector(column, _) => s"`$column` Array(Float32)"
     }
     val indexes = columns.collect { case StagedColumn.SearchableText(column) =>
       s"INDEX `${column}_text` `$column` TYPE text(`tokenizer` = `splitByNonAlpha`, `preprocessor` = lower(`$column`)) GRANULARITY 100000000"
+      case StagedColumn.Texts(column, true) => s"INDEX `${column}_bloom` `$column` TYPE bloom_filter GRANULARITY 1"
     }
     val constraints = columns.collect { case StagedColumn.Vector(column, dimension) => s"CONSTRAINT dimension CHECK length(`$column`) = $dimension" }
     val body = ("`namespace` String, `source` String, `stage` String, `ordinal` UInt32" :: declared ++ indexes ++ constraints).mkString(", ")

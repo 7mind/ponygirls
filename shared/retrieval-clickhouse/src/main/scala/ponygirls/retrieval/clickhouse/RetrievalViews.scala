@@ -286,7 +286,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     }
     val changed = old.forall(row => row.version != source.version || row.target != target || row.generation.isEmpty)
     (source.attributes.map(_.value.value) ++ source.audience).foreach(encodable)
-    if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer).foreach(encodable))
+    if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer ++ chunk.segments).foreach(encodable))
     val terms = (source.audience.toVector.map(SourceRow.principal) ++ source.attributes.map(attribute => SourceRow.attribute(attribute.key.value, attribute.value.value))).distinct.sorted
     val projected = old.getOrElse(SourceRow(source.version, digest, target, 0L, "", eligible = true, archived = false, "", Vector.empty, parked = false, Vector.empty, None, None))
       .copy(eligible = source.eligible, archived = source.archived, expires = expires, owners = keys, terms = terms)
@@ -357,7 +357,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
       Words.of(query.text).distinct
     }
-    def chunk(found: Found): InputChunk = ChunkRows.chunk(found.chunkId, found.text, found.provenance)
+    def chunk(found: Found): InputChunk = ChunkRows.chunk(found.chunkId, found.text, found.provenance, Vector(found.text))
     if (!semantic) {
       val needles = words
       // A text without a word matches no chunk; an empty text matches every chunk, with score 0.
@@ -446,9 +446,14 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     out.result()
   }
   private def chunkRuns(rows: Vector[StagedRow]): Vector[Vector[StagedRow]] = runs(rows, RetrievalViews.ChunksPerStatement, RetrievalViews.ChunkTextPerStatement.toLong,
-    _.values.map { case StagedValue.Text(value) => value.length.toLong; case StagedValue.Vector(value) => value.size.toLong }.sum)
+    _.values.iterator.map {
+      case StagedValue.Text(value) => value.getBytes(UTF_8).length.toLong
+      case StagedValue.Texts(values) => values.iterator.map(v => v.getBytes(UTF_8).length.toLong + 1).sum
+      case StagedValue.Wholes(values) => values.size.toLong * java.lang.Long.BYTES
+      case _ => throw Bodies.unreadable(Names.Chunks.name)
+    }.sum)
   private def vectorRuns(rows: Vector[StagedRow]): Vector[Vector[StagedRow]] = runs(rows, RetrievalViews.ComponentsPerStatement, RetrievalViews.ComponentsPerStatement.toLong,
-    _.values.map { case StagedValue.Vector(value) => value.size.toLong; case StagedValue.Text(value) => value.length.toLong }.sum)
+    _.values.map { case StagedValue.Vector(value) => value.size.toLong; case _ => throw Bodies.unreadable(vectorTable.name) }.sum)
 
   /** The rows of a head's chunks under their stage, in the order of the source. */
   private def stagedChunks(table: StagedTable, source: String, staged: Option[Staged]): Vector[StagedRow] = staged.fold(Vector.empty[StagedRow]) { held =>
@@ -466,7 +471,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     rows
   }
   private def chunksOf(rows: Vector[StagedRow]): List[InputChunk] = rows.toList.map {
-    case StagedRow(_, List(StagedValue.Text(id), StagedValue.Text(text), StagedValue.Text(provenance), StagedValue.Text(_))) => ChunkRows.chunk(id, text, provenance)
+    case StagedRow(_, List(StagedValue.Text(id), StagedValue.Text(text), StagedValue.Text(provenance), StagedValue.Texts(segments), _, _, _, _)) => ChunkRows.chunk(id, text, provenance, segments)
     case _ => throw Bodies.unreadable(Names.Chunks.name)
   }
   private def inputTable(held: SourceRow): StagedTable = if (held.parked) Names.Parked else Names.Chunks
@@ -526,7 +531,7 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
       // A head whose owners do not all allow indexing is parked: its chunks go where no index holds them, and what was
       // indexed before stays beside it.
       val parked = !allowed(asked.owners)
-      val rows = source.chunks.toVector.zipWithIndex.map((chunk, ordinal) => StagedRow(ordinal.toLong, ChunkRows.values(chunk).map(StagedValue.Text(_))))
+      val rows = source.chunks.toVector.zipWithIndex.map((chunk, ordinal) => StagedRow(ordinal.toLong, ChunkRows.values(chunk)))
       val staged = stage(if (parked) Names.Parked else Names.Chunks, statements.source(key), rows, chunkRuns)
       val head = projected.copy(version = source.version, digest = asked.digest, target = asked.target, epoch = projected.epoch + 1, generation = newId(), parked = parked, input = staged,
         indexed = if (parked) projected.indexed else staged)

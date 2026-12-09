@@ -1066,6 +1066,8 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
     require(limit >= 1, "a staged read is bounded")
     val found = followed(Statements.staged(at, table, namespace, source, stage, from, limit)) { record =>
       StagedRow(record.whole("ordinal"), table.columns.map {
+        case StagedColumn.Texts(name, _) => StagedValue.Texts(record.texts(name))
+        case StagedColumn.Wholes(name) => StagedValue.Wholes(record.wholes(name))
         case StagedColumn.Vector(name, _) => StagedValue.Vector(record.decimals(name))
         case column => StagedValue.Text(record.text(column.name))
       })
