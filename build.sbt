@@ -220,7 +220,7 @@ lazy val manureIsolatedSuites = manureSerialSuites ++ Seq(
 // ClickHouse server the runner owns and run in ClickHouseSuites (manure/scripts/test-clickhouse.sh: manureServer/ClickHouseSuites/testFull); every other suite
 // runs in Test, as before (manure/scripts/test-backend.sh), in its groups. Each suite is in exactly one configuration; both write their JUnit XML to
 // manure/backend/target/test-reports, which each runner moves aside first.
-lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse).configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
+lazy val manureServer = project.in(file("manure/backend")).dependsOn(manureContracts, manureStorage, serviceRuntime, serviceAuth % "compile->compile;test->test", modelHttp, retrievalCore, retrievalPostgres, clickhouseRuntime % "compile->compile;test->test", serviceAuthClickhouse, retrievalClickhouse, mongodbRuntime % "compile->compile;test->test", serviceAuthMongodb, retrievalMongodb).configs(ClickHouseSuites).settings(serviceSettings ++ baboonAssemblySettings ++ manureTestChildSettings ++ inConfig(ClickHouseSuites)(Defaults.testTasks)).settings(
   Test / testOptions += Tests.Filter(suite => !onClickHouse(suite)),
   ClickHouseSuites / testOptions := Seq(Tests.Filter(onClickHouse)),
   name := "manure-server",
