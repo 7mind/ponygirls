@@ -130,6 +130,69 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     assert(placed.exists((_,node) => str(node,"CTE Name")=="admitted"),s"$label: admitted is read\n$plan")
   }
 
+  /** How often `part` stands in `text`. */
+  private def times(text: String,part: String): Int = text.split(java.util.regex.Pattern.quote(part),-1).length-1
+  /** What a case over many plans found not to hold, as the case C0 of unit AL collects it: each finding with the
+    * kind of its check, its cell and what the plan showed; the first plan that fails a kind is kept whole, once a
+    * cell. */
+  private final class Findings {
+    private val found=List.newBuilder[String]
+    private var (failed,recorded)=(Set.empty[String],Set.empty[String])
+    /** Holds `holds`, or records `clue` for the check `kind` in the cell `label`, whose plan is `executed`. */
+    def check(holds: Boolean,kind: String,label: String,clue: => String,executed: => String): Unit = if(!holds) {
+      val whole= !failed(kind) && !recorded(label)
+      found+=s"$kind, $label: $clue"+(if(whole) s"\nthe plan:\n$executed" else "")
+      failed+=kind
+      if(whole) recorded+=label
+    }
+    /** Fails the case with every finding. */
+    def assertNone(): Unit = { val all=found.result(); assert(all.isEmpty,all.mkString(s"${all.size} of the plans' checks do not hold:\n","\n","")) }
+  }
+  /** The relations that say which owners' sessions the index shows a reader. */
+  private val ofOwners=Set("ch_users","ch_members","ponygirls_indexing_preferences")
+  /** Nodes of a plan, for a finding: the kind of each, what it reads and how often it ran. */
+  private def told(nodes: List[Json]): String = if(nodes.isEmpty) "none" else nodes.map(node => s"${str(node,"Node Type")} of ${List(str(node,"Relation Name"),str(node,"CTE Name"),str(node,"Index Name"),str(node,"Subplan Name")).filter(_.nonEmpty).mkString(" ")}, ${loops(node)} loops").mkString("; ")
+  /** Whether `node` reads a table by its primary key. */
+  private def byKey(node: Json): Boolean = Set("Index Scan","Index Only Scan")(str(node,"Node Type")) && str(node,"Index Name")==s"${str(node,"Relation Name")}_pkey"
+  /** What holds of the plan of the relation `relation` in `placed` where it tests each row itself, against the
+    * select of the admitted relation for the row's one session (unit WF of the campaign of the embedding models,
+    * the wide filter), `rows` being the rows that the plan gave the test at most; recorded in `found` where it does
+    * not hold. (a) No node of it reads `admitted`. (b) The users, the members and the indexing preferences are read
+    * there, each scan at most once a user, however many rows are tested: the owners are selected once. (c) A
+    * session's row and the row of its published revision are read there by their keys, at most once a tested row. */
+  private def testedItself(found: Findings,s: PostgresStore,placed: List[(String,Json)],relation: String,rows: Long,label: String,executed: => String): Unit = {
+    val nodes=of(placed,relation)
+    val readers=nodes.filter(node => str(node,"CTE Name")=="admitted" && loops(node)>0)
+    found.check(readers.isEmpty,"(a)",s"$label, $relation",s"the relation admitted is read: ${told(readers)}",executed)
+    val users=count(s,"SELECT count(*) FROM ch_users").toLong
+    val owners=nodes.filter(node => ofOwners(str(node,"Relation Name")))
+    found.check(Set("ch_users","ponygirls_indexing_preferences").subsetOf(owners.filter(loops(_)>0).map(str(_,"Relation Name")).toSet) && owners.forall(loops(_)<=users),"(b)",s"$label, $relation",
+      s"the users, the members and the indexing preferences are not each read at most once a user, of $users users: ${told(owners.filter(loops(_)>0))}",executed)
+    val keyed=nodes.filter(node => Set("ch_sources","ch_revision_info")(str(node,"Relation Name")))
+    found.check(keyed.filter(loops(_)>0).map(str(_,"Relation Name")).toSet==Set("ch_sources","ch_revision_info") && keyed.forall(node => byKey(node) && loops(node)<=rows),"(c)",s"$label, $relation",
+      s"a session's row and the row of its published revision are not both read by their keys, at most once a tested row, of $rows rows: ${told(keyed)}",executed)
+  }
+  /** The rows that the walk of the vector index gave its test at most, in the plan of `ann`: in the form `piece`
+    * the rows that the scan of the search rows returned or its filter removed; in the form `text` the search rows
+    * that the references of the entries gave, one a probe by its key. */
+  private def walkTested(s: PostgresStore,placed: List[(String,Json)]): Long = {
+    val rows=of(placed,"ann").filter(node => str(node,"Relation Name")=="ch_search_chunks")
+    stored(s) match { case StoredVector.Piece => rows.map(examined).sum; case _: StoredVector.Text => rows.map(loops).sum }
+  }
+  /** What the case of OR.R3 and OR.R6 holds of the walk itself in the plan of `ann`, by its assertions: the vector
+    * index (`index`, of `relation`) is the ordered access path under the limit, with no sort between, and the limit
+    * returns a window. */
+  private def orderedWalk(placed: List[(String,Json)],relation: String,index: String,described: => String): Unit = {
+    val leg=of(placed,"ann")
+    val root=leg.find(node => str(node,"Subplan Name")=="CTE ann").getOrElse(fail(described))
+    val scan=leg.filter(node => str(node,"Relation Name")==relation) match { case List(one) => one; case _ => fail(described) }
+    assertEquals((str(scan,"Node Type"),str(scan,"Index Name"),str(scan,"Order By").contains("<=>")),("Index Scan",index,true),described)
+    val down=path(root,scan)
+    val limit=down.lastIndexWhere(node => str(node,"Node Type")=="Limit")
+    assert(limit>=0 && !down.drop(limit).exists(node => str(node,"Node Type").contains("Sort")),s"the index scan under the limit, no sort between\n$described")
+    assertEquals(num(down(limit),"Actual Rows"),window.toLong,described)
+  }
+
   // ---- A fixture a suite, a case a check ----
 
   /** `work`, with a failure of the store told by its class and its SQLSTATE: the store's failure names neither in
@@ -259,6 +322,22 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private def hidden(s: PostgresStore,sessions: Iterable[UUID],distance: Double): (Int,Int) =
     (count(s,s"SELECT count(*) FROM ch_search_chunks sc WHERE sc.session_id=ANY(?::uuid[]) AND (${PostgresAdapter.vectorText(stored(s),"sc")})::vector <=> '[1,0,0]'::vector < $distance",literal(sessions)),
       count(s,"SELECT count(*) FROM ch_search_words w WHERE w.session_id=ANY(?::uuid[]) AND w.words @@ websearch_to_tsquery('english','needle')",literal(sessions)))
+
+  /** `work` while a fourth user, `d`, is in a group of owner `c`'s with `c`, and in no other: the user and the group
+    * are made before it and taken away after it. */
+  private def fourth(s: PostgresStore)(work: => Unit): Unit = {
+    val group=UUID.randomUUID()
+    s.db.transaction { c =>
+      Sql.exec(c,"INSERT INTO ch_users VALUES('d','d',true,'synthetic')")
+      Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'c','a group of the other owner')",group)
+      Sql.exec(c,"INSERT INTO ch_members VALUES(?,'c'),(?,'d')",group,group); ()
+    }
+    try work finally s.db.transaction { c =>
+      Sql.exec(c,"DELETE FROM ch_members WHERE group_id=?",group)
+      Sql.exec(c,"DELETE FROM ch_groups WHERE id=?",group)
+      Sql.exec(c,"DELETE FROM ch_users WHERE id='d'"); ()
+    }
+  }
 
   // ---- The archive ----
 
@@ -433,6 +512,27 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       try { compared("a, b disabled","a",none,None,f.own); compared("b, b disabled","b",none,None,Set.empty) } finally s.enable("b")
       s.disable("a")
       try { compared("a, a disabled","a",none,None,Set.empty); compared("b, a disabled","b",none,None,Set(f.shared,f.sharedRare)) } finally s.enable("a")
+      // Unit WF (the wide filter), N1: the same states under each filter, where the walk tests the piece itself: who
+      // may be found is decided for a walked piece as the relation decides it for a session.
+      /** [[compared]] under each of the three filters: of the sessions of `expected`, those that pass each. */
+      def filtered(label: String,reader: String,expected: Set[UUID]): Unit =
+        for((name,filter,passing) <- List(("project main",project("main"),Set(f.plain,f.again,f.shared,f.unread)),("project rare",project("rare"),Set(f.rare,f.sharedRare)),("a generated tag",none.copy(tags=List("wordtag")),Set(f.grown,f.rewritten))))
+          compared(s"$label, $name",reader,filter,None,expected.intersect(passing))
+      filtered("b","b",f.admitted)
+      filtered("c","c",Set(f.unread))
+      s.chooseIndexing("b",false)
+      try { filtered("a, b's indexing off","a",f.own); filtered("b, b's indexing off","b",f.own) } finally s.chooseIndexing("b",true)
+      s.disable("b")
+      try { filtered("a, b disabled","a",f.own); filtered("b, b disabled","b",Set.empty) } finally s.enable("b")
+      s.disable("a")
+      try { filtered("a, a disabled","a",Set.empty); filtered("b, a disabled","b",Set(f.shared,f.sharedRare)) } finally s.enable("a")
+      // The other owner in a group of its own with a fourth user: the reader is in no group with either, and reads
+      // neither; the fourth user reads the other owner's session.
+      fourth(s) {
+        filtered("a, the other owner in a group with a fourth user","a",f.admitted); filtered("c, in a group with a fourth user","c",Set(f.unread)); filtered("the fourth user","d",Set(f.unread))
+        compared("the fourth user","d",none,None,Set(f.unread))
+      }
+      filtered("a, as before","a",f.admitted)
     },
     "specified: OR.R8, OR.R9 (authorization): in each form the word leg reads the reader's admitted pieces that hold the words and no other, where rows of sessions the reader may not read, of a tombstone, of a session without a published generation, of a replaced generation and superseded rows hold them too; and no such row is a candidate" -> { (s,f) =>
       // Enough admitted pieces for a window, so that the word leg reads; and sessions of the other owner, so that
@@ -471,6 +571,63 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           assertEquals((wordIndexForm(s,statement,memory),rows("ann").size,rows("matched").toSet,rows("lexical").toSet),(byWords,window,truth.toSet,truth.take(window).toSet),s"b disabled, $memory")
         }
       } finally s.enable("b")
+    },
+    "specified: unit WF (the wide filter), N2, who may be found, the word leg: in way Index under a filter the word leg reads the reader's admitted pieces that hold the text and no other, and no other is a candidate, where rows of sessions the reader may not read, of a tombstone, of a session without a published generation, of a replaced generation and superseded rows hold it too: for each reader, with an owner's indexing off, with an owner disabled, with the reader disabled and with the other owner in a group of its own with a fourth user; under each filter; in each reach of the word leg; where at most the bound's lists hold the text and where more do, under 64 MB and 4 MB; for a word and for a phrase; where the vector leg is shorter than a window today's reach reads no list; and a list of a profile of another space is no piece of today's reach" -> { (s,f) =>
+      // A window of the reader's pieces under one filter, so that the word leg of today's reach reads there.
+      publish(s,"a","filler main","main",window,0.8,0.0005)
+      s.db.transaction { c => Sql.exec(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex); Sql.exec(c,"ANALYZE") }
+      val form=stored(s)
+      val filters=List("project main" -> project("main"),"project rare" -> project("rare"),"a generated tag" -> none.copy(tags=List("wordtag")))
+      val (word,phrase)=("needle","\"needle thread\"")
+      // What is hidden holds the words: the sessions of the owner the reader may not read, the tombstone, the session
+      // without a published generation, the replaced generation and the superseded rows.
+      def holds(condition: String,args: Sql.Param*): Int = count(s,s"SELECT count(*) FROM ch_search_words w WHERE w.words @@ to_tsquery('english','needle <-> thread') AND $condition",args*)
+      assert(List(holds("w.session_id=?",f.unread),holds("w.session_id=?",f.gone),holds("w.session_id=?",f.unpublished),holds("w.generation=?",f.replaced),holds("w.generation=?",f.origin)).forall(_>0),"each kind of hidden row holds the words")
+      // The reads: by the bounded read, where at most the bound's lists of the whole archive hold the words; and by
+      // each of today's forms, under a bound that fewer lists pass and that the reader's admitted pieces do.
+      val most=matching(s,"a",project("main"),word).size
+      val all=count(s,"SELECT count(*) FROM ch_search_words w WHERE w.words @@ to_tsquery('english','needle & thread')")
+      assert(most>=window && most<all && all<=LexicalRanking.production.hybridPieces,s"$most admitted pieces under the widest filter, $all lists that hold the words")
+      val reads=List(("at most the bound's lists",retrieval(s),roomy),("more lists than the bound, 64 MB",retrieval(s,bounded(most)),roomy),("more lists than the bound, 4 MB",retrieval(s,bounded(most)),tight))
+      /** The word leg of `reader` under each filter, for each text, reach and read: `relabelled` are admitted
+        * pieces whose search row and list are labelled with a profile of no registered space. */
+      def legs(label: String,reader: String,texts: List[String]=List(word),relabelled: Set[UUID]=Set.empty): Unit = for((name,filter) <- filters; text <- texts) {
+        val admitted=oracle(s,reader,filter).map(_.id).toSet
+        val truth=matching(s,reader,filter,text)
+        for(reach <- WordReach.values.toList; (kind,module,memory) <- reads) {
+          val clue=s"$label, $name, `$text`, $reach, $kind"
+          val rows=relations(s,module.candidates(admission(s,reader,filter),reaching(text,reach),form,VectorWay.Index),memory,"ann","matched","lexical","scored")
+          // The vector leg: admitted pieces of a compatible profile alone, at most a window of them.
+          assert(rows("ann").size<=math.min(window,(admitted--relabelled).size) && rows("ann").toSet.subsetOf(admitted--relabelled),s"$clue: the vector leg has ${rows("ann").size} rows, of ${(admitted--relabelled).size} admitted pieces")
+          // Today's reach reads the lists where the vector leg has a window, and those of a compatible profile.
+          val reading=reach==WordReach.Every || rows("ann").size>=window
+          if((admitted--relabelled).size>=window) assertEquals(rows("ann").size,window,s"$clue: the vector leg has no window, of ${(admitted--relabelled).size} admitted pieces")
+          val expected=if(!reading) Nil else if(reach==WordReach.Embedded) truth.filterNot(relabelled) else truth
+          assertEquals((rows("matched").toSet,rows("lexical").toSet),(expected.toSet,expected.take(window).toSet),clue)
+          assert(rows("scored").toSet.subsetOf(admitted),s"$clue: a candidate that is no admitted piece")
+        }
+      }
+      legs("a","a",List(word,phrase)); legs("b","b"); legs("c","c")
+      assertEquals((oracle(s,"a",project("main")).size>=window,matching(s,"c",project("main"),word).size,matching(s,"a",project("rare"),phrase).size),(true,52,20),"the pieces under the filters: a window and more of the reader's under one, where today's reach reads; fewer elsewhere")
+      s.chooseIndexing("b",false)
+      try { legs("a, b's indexing off","a"); legs("b, b's indexing off","b") } finally s.chooseIndexing("b",true)
+      s.disable("b")
+      try { legs("a, b disabled","a"); legs("b, b disabled","b") } finally s.enable("b")
+      s.disable("a")
+      try { legs("a, a disabled","a"); legs("b, a disabled","b") } finally s.enable("a")
+      fourth(s) { legs("a, the other owner in a group with a fourth user","a"); legs("c, in a group with a fourth user","c"); legs("the fourth user","d") }
+      // A list of a profile of another space: no piece of today's reach, in the vector leg or in the word leg; the
+      // wider reach, which tests no profile, has it by its words.
+      val victim=matching(s,"a",project("main"),word).head
+      val profile=s.config.profile
+      s.db.transaction { c =>
+        Sql.exec(c,"UPDATE ch_search_chunks SET profile='piece-plan-other-space' WHERE id=?",victim)
+        Sql.exec(c,"UPDATE ch_search_words SET profile='piece-plan-other-space' WHERE id=?",victim); ()
+      }
+      try legs("a, a list of another space's profile","a",List(word,phrase),Set(victim)) finally s.db.transaction { c =>
+        Sql.exec(c,"UPDATE ch_search_chunks SET profile=? WHERE id=?",profile,victim)
+        Sql.exec(c,"UPDATE ch_search_words SET profile=? WHERE id=?",profile,victim); ()
+      }
     }
   )
 
@@ -576,6 +733,149 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         val rows=relations(s,module.candidates(admission(s,"c"),hybrid("half"),form,VectorWay.Index),memory,"matched","lexical")
         assertEquals((rows("matched").toSet,rows("lexical").toSet),(truth.toSet,truth.take(window).toSet),s"a reader of few sessions, $memory")
       }
+    },
+    "specified: unit WF (the wide filter), P1: in way Index under a filter without a scope the walked piece is tested itself and no relation of the admitted sessions is built: the statement executes no plan of admitted and no node reads one; the users, the members and the indexing preferences are read at most once a user, however many pieces the walk tests; a session's row and the row of its published revision are read by their keys, at most once a piece that the walk tests, and nothing of the reader or of a session is read outside the walk; and what OR.R6 holds of the walk holds beside that: the vector index is the ordered access path under the limit, with no sort between, and the leg has a window; by meaning and in hybrid mode without a word; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      // What the plan of this statement showed on production on 2026-12-09 under a project of 7,047 sessions: before
+      // the unit the relation of those sessions was built and hashed before the walk's first row, 250 of the page's
+      // 421 ms, where the release before tested the walk's rows alone.
+      val form=stored(s); val module=retrieval(s); val (relation,index)=vectorAccess(s)
+      val found=new Findings
+      for(text <- List(semantic,wordless); (generic,memory) <- kinds) {
+        val executed=plan(s,module.candidates(admission(s,"a",project("rare")),text,form,VectorWay.Index),everything,generic,memory)
+        val label=s"${text.mode}, generic $generic, $memory"
+        val placed=RankedSearches.placed(executed)
+        // (a) No relation of the admitted sessions is built, and none is read, by the walk or by anything else.
+        val built=placed.map(_._2).filter(node => (str(node,"Subplan Name")=="CTE admitted" || str(node,"CTE Name")=="admitted") && loops(node)>0)
+        found.check(built.isEmpty,"(a)",label,s"the relation admitted is built or read: ${told(built)}",executed)
+        // (b), (c) The walk's own test of a piece.
+        testedItself(found,s,placed,"ann",walkTested(s,placed),label,executed)
+        val outside=placed.collect { case (where,node) if where!="ann" && ofSession(str(node,"Relation Name")) && loops(node)>0 => node }
+        found.check(outside.isEmpty,"(c)",label,s"a relation of the reader or of a session is read outside the walk: ${told(outside)}",executed)
+        // (d) What the case of OR.R3 and OR.R6 holds of the walk itself, by its own assertions.
+        found.check(Try(orderedWalk(placed,relation,index,label)).isSuccess,"(d)",label,"the vector index is not the ordered access path under the limit, with no sort between and a window of rows",executed)
+      }
+      found.assertNone()
+    },
+    "specified: unit WF (the wide filter), P2: in way Index under a filter without a scope the word leg first reads the lists that hold the text's words together through the word index, at most one more than its bound of them, and tests the piece of each itself: for a text that at most the bound's lists hold, the relation of the admitted sessions, the choice of the form and the read through both indexes are not executed, the bounded read is executed once, through the word index alone, the lists of the pieces that pass are read by their keys, and matched is the pieces that the exact search admits; a phrase's words are asked of the index together, so that no list is read to compare the words' places before the bound is known, and the phrase is tested on the lists of the admitted pieces alone; for a text without an indexable part the bounded read asks the word index nothing; for a text that more lists hold than the bound the read stops one past it and one of today's two forms reads, as before; the walk beside the leg tests the piece itself; in each reach of the word leg; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      // What the plan of this statement showed on production on 2026-12-09 under a project of 7,047 sessions, for a
+      // text that 2,578 lists of the archive hold: before the unit the word leg read the 3,457,469 entries of the
+      // index of a list's place for those sessions, 476 of the page's 968 ms, to keep 53 lists.
+      val form=stored(s); val module=retrieval(s)
+      val bound=LexicalRanking.production.hybridPieces
+      val key="ch_search_words_pkey"
+      /** The lists of the whole archive that satisfy `query`, whoever owns them. */
+      def holding(query: String): Long = count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ to_tsquery('english',?)",query).toLong
+      // The typed text; its words together, as the index is asked for them (none: no indexable part); whether at most
+      // the bound's lists of the archive hold them. The hidden owner's 3,000 pieces and the 20 extra rows hold `trio`
+      // and the phrase; of the three lists of the reader's that hold the phrase's two words, two hold the phrase.
+      val texts=List(("trio",Some("trio"),true),("\"amber lantern\"",Some("amber & lantern"),true),("half",Some("half"),false),("-needle",None,false))
+      assertEquals((holding("trio"),holding("amber & lantern"),holding("amber <-> lantern"),holding("half")>bound),(3023L,3023L,3022L,true),"the lists of the archive that hold the texts' words")
+      // The lists that hold each text's words together, and the reader's admitted pieces among them: the pieces whose
+      // lists the first branch of matched reads by their keys.
+      val held=texts.collect { case (text,Some(words),_) => text -> holding(words) }.toMap
+      val passing=Map("trio" -> matching(s,"a",project("rare"),"trio").size.toLong,"\"amber lantern\"" -> matching(s,"a",project("rare"),"amber lantern").size.toLong)
+      assertEquals(passing.values.toList,List(3L,3L),"the reader's pieces that hold the words together")
+      val found=new Findings
+      for((text,together,few) <- texts; reach <- WordReach.values.toList; (generic,memory) <- kinds) {
+        val executed=plan(s,module.candidates(admission(s,"a",project("rare")),reaching(text,reach),form,VectorWay.Index),everything,generic,memory)
+        val label=s"`$text`, $reach, generic $generic, $memory"
+        val placed=RankedSearches.placed(executed)
+        def root(relation: String): Option[Json] = placed.map(_._2).find(node => str(node,"Subplan Name")==s"CTE $relation")
+        def ran(relation: String): Option[Long] = root(relation).map(loops)
+        /** The indexes of the lists that the plan of `relation` names in a node that ran, or in one that did not. */
+        def listIndexes(relation: String,ran: Boolean): Set[String] = of(placed,relation).filter(node => str(node,"Index Name").startsWith("ch_search_words") && (loops(node)>0)==ran).map(str(_,"Index Name")).toSet
+        // The bounded read: through the word index alone, once, to one past the bound, with no list read again to
+        // compare the places of a phrase's words; for a text without an indexable part its scan never runs.
+        val scanned=of(placed,"lists").filter(node => str(node,"Relation Name")=="ch_search_words")
+        together match {
+          case Some(words) =>
+            found.check(ran("lists").contains(1L) && listIndexes("lists",true)==Set(Database.wordIndex) && listIndexes("lists",false).isEmpty && scanned.map(node => (str(node,"Node Type"),loops(node),num(node,"Rows Removed by Index Recheck")))==List(("Bitmap Heap Scan",1L,0L)),
+              "the bounded read",label,s"it is not one read through the word index alone, without a list removed by a recheck: executed ${ran("lists")} times; ${told(of(placed,"lists").filter(node => str(node,"Relation Name").nonEmpty || str(node,"Index Name").nonEmpty))}; removed by a recheck: ${scanned.map(num(_,"Rows Removed by Index Recheck"))}",executed)
+            found.check(root("lists").map(RankedSearches.returned).contains(math.min(held(text),bound+1L)),"the bounded read",label,s"its rows are ${root("lists").map(RankedSearches.returned)}, of ${held(text)} lists that hold the words `$words` together and a bound of $bound",executed)
+          case None =>
+            found.check(listIndexes("lists",true).isEmpty && listIndexes("lists",false)==Set(Database.wordIndex) && scanned.nonEmpty && scanned.forall(loops(_)==0),"the bounded read",label,s"it asks the word index for a text without an indexable part: ${told(of(placed,"lists").filter(node => str(node,"Relation Name").nonEmpty || str(node,"Index Name").nonEmpty))}",executed)
+        }
+        // Which read gives matched its rows. At most the bound's lists: the bounded read's rows, each tested itself,
+        // and the lists of those that pass by their keys; nothing of the relation's forms is executed. More, or no
+        // indexable part: one of today's forms, and the bounded read's rows are not read again.
+        val again=of(placed,"matched").filter(node => str(node,"CTE Name")=="lists").map(loops)
+        if(few) {
+          found.check((ran("admitted"),ran("form"),ran("reached"))==(Some(0L),Some(0L),Some(0L)),"the relation's forms",label,s"the relation admitted, the choice of the form and the read through both indexes are executed ${(ran("admitted"),ran("form"),ran("reached"))} times",executed)
+          val fetched=of(placed,"matched").filter(node => str(node,"Index Name")==key && loops(node)>0)
+          found.check(again==List(1L) && listIndexes("matched",true)==Set(key) && listIndexes("matched",false)==Set(Database.wordIndex,key) && fetched.map(node => (str(node,"Node Type"),loops(node)))==List(("Index Scan",passing(text))),
+            "matched",label,s"its rows are not the bounded read's, each list of a piece that passed read by its key, ${passing(text)} of them: the bounded read's rows read $again times; ${told(of(placed,"matched").filter(node => str(node,"Index Name").startsWith("ch_search_words")))}",executed)
+          testedItself(found,s,placed,"matched",root("lists").fold(0L)(RankedSearches.returned),label,executed)
+        } else {
+          val byWords=together.isEmpty || memory==tight
+          found.check((ran("admitted"),ran("form"),ran("reached"))==(Some(1L),Some(1L),Some(if(byWords) 0L else 1L)),"the relation's forms",label,s"the relation admitted, the choice of the form and the read through both indexes are executed ${(ran("admitted"),ran("form"),ran("reached"))} times, where the word index form reads: $byWords",executed)
+          found.check(again==List(0L) && listIndexes("matched",true)==Set(if(byWords) Database.wordIndex else key),"matched",label,s"it is not read in today's form alone (the word index form: $byWords): the bounded read's rows read $again times; ${told(of(placed,"matched").filter(node => str(node,"Index Name").startsWith("ch_search_words")))}",executed)
+        }
+        // The walk beside the leg tests the piece itself, whichever read the word leg takes.
+        testedItself(found,s,placed,"ann",walkTested(s,placed),label,executed)
+      }
+      found.assertNone()
+      // The rows: the pieces that the exact search admits and whose words satisfy the text, and the best of them.
+      for((text,sized) <- texts.map(_._1).zip(List(3,2,4500,2)); reach <- WordReach.values.toList; memory <- List(roomy,tight)) {
+        val truth=matching(s,"a",project("rare"),text)
+        val rows=relations(s,module.candidates(admission(s,"a",project("rare")),reaching(text,reach),form,VectorWay.Index),memory,"matched","lexical")
+        assertEquals((truth.size,rows("matched").toSet,rows("lexical").toSet),(sized,truth.toSet,truth.take(window).toSet),s"`$text`, $reach, $memory")
+      }
+    },
+    "specified: unit WF (the wide filter), P3, the bound of the bounded read is the word leg's own: with the bound 3, in way Index under a filter, a text that three lists of the whole archive hold, the reader's or not, is read by the bounded read, and the reader's pieces among them are the leg's candidates; a text that four lists hold is read by one of today's forms, as before, whose bound counts the reader's admitted pieces alone: three of them are its candidates, four give none outside the vector leg's rows; the bounded read gives at most four rows; under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s,bounded(3))
+      /** The piece at the place `ordinal` of the session `key` of the archive, and the word that it holds and no
+        * other piece does (PieceArchive: `u` and the piece's place in the archive). */
+      def unique(key: String,ordinal: Int): (UUID,String) = {
+        val (piece,word)=s.db.transaction(c => Sql.one(c,"SELECT ch.id,substring(ch.value->>'text' from 'u[0-9]+$') FROM ch_chunks ch JOIN ch_sources src ON src.published=ch.generation WHERE src.source_key=? AND ch.ordinal=?",key,ordinal)(r => (uuid(r,1),r.getString(2)))).getOrElse(fail(s"no piece $ordinal of $key"))
+        assertEquals(count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ websearch_to_tsquery('english',?)",word),1,s"the lists that hold $word")
+        (piece,word)
+      }
+      // Four pieces of the last session of `rare`, which lies outside every window, and one of the hidden owner's.
+      val own=List(100,101,102,104).map(unique("piece-plan-4-29",_))
+      val (_,foreign)=unique("piece-plan-0-0",5)
+      def either(words: List[String]): String = words.mkString(" or ")
+      val (trio,quad)=(matching(s,"a",project("rare"),"trio").toSet,matching(s,"a",project("rare"),"quad").toSet)
+      assertEquals((trio.size,quad.size),(3,4))
+      // (the text, the reader's admitted pieces that hold it, the lists of the whole archive that hold it)
+      val texts=List(("trio",trio,3023),("quad",quad,3024),(either(own.take(3).map(_._2)),own.take(3).map(_._1).toSet,3),(either(own.map(_._2)),own.map(_._1).toSet,4),
+        (either(own.take(2).map(_._2):+foreign),own.take(2).map(_._1).toSet,3),(either(own.take(3).map(_._2):+foreign),own.take(3).map(_._1).toSet,4))
+      val built=admission(s,"a",project("rare"))
+      // The answers, which the unit does not change: at most three admitted pieces are the leg's candidates.
+      for((text,admitted,lists) <- texts; memory <- List(roomy,tight)) {
+        assertEquals((matching(s,"a",project("rare"),text).toSet,count(s,"SELECT count(*) FROM ch_search_words WHERE words @@ websearch_to_tsquery('english',?)",WordRule.websearch(text))),(admitted,lists),s"`$text`: the fixture")
+        val rows=relations(s,module.candidates(built,hybrid(text),form,VectorWay.Index),memory,"ann","matched","lexical","scored")
+        val candidates=if(admitted.size<=3) admitted else Set.empty[UUID]
+        assertEquals((rows("ann").size,rows("matched").toSet,rows("lexical").toSet,rows("scored").toSet--rows("ann").toSet),(window,admitted,candidates,candidates),s"`$text`, $memory")
+      }
+      // The bounded read: at most one more row than the bound, and at most the bound's lists exactly where three hold the text.
+      for((text,_,lists) <- texts; memory <- List(roomy,tight)) {
+        val gave=read(s,module.candidates(built,hybrid(text),form,VectorWay.Index),"SELECT (SELECT count(*) FROM lists),(SELECT f.yes FROM few f)",memory)(r => (r.getInt(1),r.getBoolean(2)))
+        assertEquals(gave,List((math.min(lists,4),lists<=3)),s"`$text`, $memory: the rows of the bounded read, and whether they are at most the bound")
+      }
+    },
+    "specified: unit WF (the wide filter), P4: which way a search under a filter takes is decided once, by the count before the leg: a read whose filter leaves more pieces than the exact bound sends the count and then the walk, and no statement of it asks how many sessions are admitted but where the word leg chooses between today's two forms; by meaning, in hybrid mode without a word and with one, for a text of few lists, of many, a phrase and a text without an indexable part" -> { (s,f) =>
+      val form=stored(s)
+      val recorded=new RecordedStatements(Some(s"-c work_mem=$roomy"))
+      val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),recorded)
+      try {
+        val budget=SemanticLegBudget.production.copy(exactScanChunks=5000)
+        val module=retrieval(s,budget=budget)
+        val built=admission(s,"a",project("rare"))
+        val page=SearchQuery("",SearchMode.Semantic,none,10,0)
+        val (counts,chooses)=("count(*) FROM admitted","form AS MATERIALIZED(SELECT 2*(SELECT count(*) FROM admitted)>=")
+        for((label,text) <- List("by meaning" -> semantic,"hybrid, no word" -> wordless,"hybrid, a word of few lists" -> hybrid("trio"),"hybrid, a word of many lists" -> hybrid("half"),"hybrid, a phrase" -> hybrid("\"amber lantern\""),"hybrid, no indexable part" -> hybrid("-needle"))) {
+          val kinds=Map(module.count(built,form).sql -> "count")++List(VectorWay.Index,VectorWay.Sessions).map(way => s.search.pageStatement(module.candidates(built,text,form,way),page).sql -> way.toString)
+          recorded.taken()
+          val rows=IndexedRead.transaction(db) { c =>
+            SemanticLeg.configure(c,budget)
+            module.run(c,built,text,form)(s.search.pageStatement(_,page))(_.getLong("ann_rows"))(_.head)
+          }
+          val sent=recorded.taken().filter(_.contains("ch_search_chunks"))
+          assertEquals((sent.map(statement => kinds.getOrElse(statement,fail(s"$label: a statement of no way:\n$statement"))),rows.head),(List("count","Index"),window.toLong),label)
+          for(statement <- sent) assertEquals(times(statement,counts),times(statement,chooses),s"$label: the admitted sessions are counted outside the choice of the word leg's form:\n$statement")
+          assertEquals(sent.map(times(_,chooses)),List(0,if(text.words.isDefined) 1 else 0),s"$label: the count, and the walk")
+        }
+      } finally db.close()
     },
     "specified: OR.R7 ([NF] c3, c5, c6): the count and the leg of way Sessions name the search rows once, in a lateral that asks for a session's rows by its id through the sessions' index, once an admitted session, and read those rows alone; nothing of a session is read outside admitted; the count ends at its cap; in the form text a passing row's reference and vector are read by their keys and the count reads neither; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
