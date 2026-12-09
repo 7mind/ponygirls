@@ -6,10 +6,6 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{LexPlan, LexicalRule, Predicate}
 import scala.concurrent.duration.FiniteDuration
 
-/** The scope of a query as the statements take it: the terms of its principals and filters ([[SourceRow.principal]],
-  * [[SourceRow.attribute]]) and its time ([[Moment.code]]). */
-private[clickhouse] final case class Scope(principals: Vector[String], filters: Vector[String], includeArchived: Boolean, now: String)
-
 /** A found chunk as a statement returns it: the source (base64url form of its id), the chunk, its score, and the body
   * of the row a hit takes its names from (the source's for a query by words, the publication's otherwise). */
 private[clickhouse] final case class Found(source: String, ordinal: Int, named: String, chunk: InputChunk, distance: Double, nearest: Boolean, credit: Option[Long]) {
@@ -101,14 +97,18 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   private def after(beginning: String): Parameter = Parameter.Whole(beginning.getBytes(UTF_8).length + 1L)
   private def common: List[(String, Parameter)] = List("namespace" -> Parameter.Text(namespace), "skip" -> after(prefix)) ++
     preferences.map(rows => "preference_skip" -> after(rows.prefix))
-  private def scoped(scope: Scope): List[(String, Parameter)] = List("archived" -> Parameter.Whole(if (scope.includeArchived) 1L else 0L), "now" -> Parameter.Text(scope.now),
-    "principals" -> array(scope.principals, plain = true), "filters" -> array(scope.filters, plain = true))
-
   private val Id = "substring(key, {skip:UInt64})"
-  /** A source is in the query's scope: eligible, not archived unless the query includes archived sources, not expired at
-    * the query's time, with a principal of the query in its audience and an attribute equal to each filter. */
-  private val InScope = s"bitAnd(n1, ${SourceRow.Eligible}) = ${SourceRow.Eligible} AND ({archived:UInt8} = 1 OR bitAnd(n1, ${SourceRow.Archived}) = 0) AND (s2 = '' OR s2 > {now:String}) " +
-    "AND hasAny(a1, {principals:Array(String)}) AND hasAll(a1, {filters:Array(String)})"
+
+  def visible(scope: Scope, key: String): SnapshotQuery = {
+    val in = ScopeSql(scope, prefix)
+    SnapshotQuery(s"SELECT toUInt8(count() = 1) AS visible FROM sources WHERE key = {point:String} AND ${in.predicate}",
+      SnapshotTable("sources", Names.Source, key) :: in.tables, common ++ in.parameters ++ List("point" -> Parameter.Text(key)))
+  }
+  /** Resolve one transport batch of exact ids to compact live head identities. It selects no hits and makes no cut. */
+  def headNames(ids: Vector[String]): SnapshotQuery = SnapshotQuery(
+    s"SELECT JSONExtractString(body, 'generation') AS generation FROM sources WHERE $Id IN {ids:Array(String)} AND generation != ''",
+    List(SnapshotTable.under("sources", Names.Source, ids.map(key).toList)), common ++ List("ids" -> ScopeSql.plainArray(ids)))
+
   private val IsParked = s"bitAnd(n1, ${SourceRow.ParkedHead}) = ${SourceRow.ParkedHead}"
 
   /** The owners whose rows decide against the service's default: those that refuse where it allows, those that allow
@@ -120,6 +120,20 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   private def allowed(rows: PreferenceRows, owners: String): String =
     if (rows.defaultEnabled) s"(notEmpty($owners) AND NOT hasAny($owners, marked))" else s"(notEmpty($owners) AND hasAll(marked, $owners))"
   private def allowedOr(owners: String, otherwise: String): String = preferences.fold(otherwise)(allowed(_, owners))
+  def valuePage(scope: Scope, corpus: ValueCorpus, selection: ValueSelection): SnapshotQuery = {
+    val in = ScopeSql(scope, prefix)
+    val publications = corpus == ValueCorpus.Publications
+    val readers = if (publications) {
+      s" AND key IN (SELECT key FROM publications WHERE ${allowedOr("a2", "1")})"
+    } else ""
+    val heads = s"${ValueSelection.Heads} AS (SELECT a1 FROM sources WHERE ${in.predicate}$readers)"
+    val steps = (if (publications) marked else Nil) :+ heads
+    val tables = SnapshotTable("sources", Names.Source, prefix) :: in.tables ++
+      Option.when(publications)(SnapshotTable("publications", Names.Publication, prefix)).toList ++ (if (publications) preferenceTable.toList else Nil)
+    val text = s"SELECT * FROM (WITH ${steps.mkString(", ")} SELECT * FROM (${selection.sql}))"
+    SnapshotQuery(text, tables, common ++ in.parameters ++ selection.parameters)
+  }
+
   /** Web items have one spelling. Intersecting spelling terms keeps this only a necessary condition even for alternatives. */
   private def filter(plan: LexPlan, positiveOnly: Boolean): (String, List[(String, Parameter)]) = plan.predicate match {
     case Predicate.AnyOf(clauses) =>
@@ -204,6 +218,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
 
   def lexical(scope: Scope, plan: LexPlan, offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
     val (sourceTables, fromSources) = declared("sources", Names.Source, under)
+    val in = ScopeSql(scope, prefix)
     val stage = if (controlled) "s1" else s"if($IsParked, JSONExtractString(body, 'indexed'), s1)"
     val origin = if (controlled) s"toUInt8($IsParked)" else "toUInt8(0)"
     val (holds, parameters) = filter(plan, positiveOnly = false)
@@ -212,12 +227,13 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
         s"WHERE namespace = {namespace:String} AND (source, stage) IN (SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.2, scoped.4)) AS z) WHERE z.3 = $parked) AND $holds"
     val read = matching(Names.Chunks, 0) :: Option.when(controlled)(matching(Names.Parked, 1)).toList
     val steps = marked :+ s"""(SELECT (groupArray(id), groupArray(stage), groupArray(head), groupArray(origin)) FROM (
-      |SELECT $Id AS id, $stage AS stage, body AS head, $origin AS origin FROM $fromSources WHERE $InScope AND ${allowedOr("a2", "1")})) AS scoped""".stripMargin
-    candidates(steps, read.mkString(" UNION ALL "), "toUInt64(0)", sourceTables, common ++ scoped(scope) ++ parameters, Some(plan), RetrievalMode.Lexical, offset, limit)
+      |SELECT $Id AS id, $stage AS stage, body AS head, $origin AS origin FROM $fromSources WHERE ${in.predicate} AND ${allowedOr("a2", "1")})) AS scoped""".stripMargin
+    candidates(steps, read.mkString(" UNION ALL "), "toUInt64(0)", sourceTables ++ in.tables, common ++ in.parameters ++ parameters, Some(plan), RetrievalMode.Lexical, offset, limit)
   }
 
   def ranked(scope: Scope, vector: List[Float], plan: Option[LexPlan], offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
     val (sourceTables, fromSources) = declared("sources", Names.Source, under)
+    val in = ScopeSql(scope, prefix)
     val (publicationTables, fromPublications) = declared("publications", Names.Publication, under)
     val table = vectors.getOrElse(throw new IllegalStateException("retrieval invariant: a ranked query without a profile")).name
     val servedChunks = "(SELECT z.1, z.2 FROM (SELECT arrayJoin(arrayZip(scoped.1, scoped.3)) AS z))"
@@ -227,7 +243,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       s"""(SELECT (groupArrayIf(id, served), groupArrayIf(stages, served), groupArrayIf(chunks, served), groupArrayIf(publication, served), countIf(counted AND NOT (served AND current))) FROM (
          |  SELECT s.id AS id, p.stages AS stages, p.chunks AS chunks, p.publication AS publication, (p.present = 1 AND ${allowedOr("p.owners", "1")}) AS served,
          |    p.version = s.version AS current, ${allowedOr("s.owners", "1")} AS counted
-         |  FROM (SELECT key, $Id AS id, JSONExtractString(body, 'version') AS version, a2 AS owners FROM $fromSources WHERE $InScope) AS s
+         |  FROM (SELECT key, $Id AS id, JSONExtractString(body, 'version') AS version, a2 AS owners FROM $fromSources WHERE ${in.predicate}) AS s
          |  LEFT JOIN (SELECT key, 1 AS present, a1 AS stages, s1 AS chunks, body AS publication, JSONExtractString(body, 'version') AS version, a2 AS owners
          |    FROM $fromPublications WHERE s2 = {profile:String}) AS p ON p.key = s.key)) AS scoped""".stripMargin,
       s"""(SELECT groupArray((source, first)) FROM (SELECT source, min(d) AS best, argMin(ordinal, (d, ordinal)) AS first FROM ($distances)
@@ -237,9 +253,9 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val chunks = s"SELECT $selected, read_sizes[${if (plan.isDefined) 2 else 1}] AS packed_width, has(nearest, (source, ordinal)) AS nearby FROM ${Names.Chunks.name} " +
       s"WHERE namespace = {namespace:String} AND (source, stage) IN $servedChunks AND (nearby OR $holds)"
     val read = s"SELECT $Fields, packed_width, transform(source, scoped.1, arrayMap(x -> length(x), scoped.4), toUInt64(0)) AS name_width, transform(source, scoped.1, scoped.4, '') AS named, d, nearby FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
-    val params = common ++ scoped(scope) ++ parameters ++ List("profile" -> Parameter.Text(profile.get),
+    val params = common ++ in.parameters ++ parameters ++ List("profile" -> Parameter.Text(profile.get),
       "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong))
-    candidates(steps, read, "toUInt64(scoped.5)", sourceTables ++ publicationTables, params, plan,
+    candidates(steps, read, "toUInt64(scoped.5)", sourceTables ++ publicationTables ++ in.tables, params, plan,
       if (plan.isDefined) RetrievalMode.Hybrid else RetrievalMode.Semantic, offset, limit)
   }
 

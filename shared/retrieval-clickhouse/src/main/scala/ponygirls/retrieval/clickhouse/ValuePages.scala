@@ -1,0 +1,155 @@
+package ponygirls.retrieval.clickhouse
+
+import ponygirls.clickhouse.{ClickHouseFailure, Parameter, ReadView, Record, SnapshotQuery}
+import ponygirls.retrieval.*
+import ponygirls.retrieval.lexical.LexicalRule
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.concurrent.duration.*
+
+private[clickhouse] final case class ValueSelection(sql: String, parameters: List[(String, Parameter)], facets: Boolean)
+private[clickhouse] object ValueSelection {
+  val Heads = "admitted_heads"
+  private def order(by: ValueOrder): String = by match {
+    case ValueOrder.ByValue => "raw ASC"
+    case ValueOrder.ByCount => "n DESC, raw ASC"
+  }
+  def values(query: ValuesQuery): ValueSelection = {
+    RetrievalChecks(query.limit >= 1 && query.limit <= ValuesQuery.MaxLimit, "invalid", "invalid retrieval values limit")
+    val after = query.after.map {
+      case ValueCursor.ByValue(value) if query.order == ValueOrder.ByValue => (value, 0L)
+      case ValueCursor.ByCount(count, value) if query.order == ValueOrder.ByCount && count > 0L => (value, count)
+      case _ => throw RetrievalError("invalid", "invalid retrieval values cursor")
+    }
+    after.foreach(pair => RetrievalChecks.encodable(pair._1.value))
+    val needle = query.contains.map { raw => RetrievalChecks.encodable(raw); LexicalRule.fold(raw) }.filter(_.nonEmpty)
+    val operands = new ScopeParameters("page_operand")
+    val rawKey = operands.literal(SourceRow.attributePrefix(query.key))
+    val raw = s"arrayFilter(term -> startsWith(term, $rawKey), a1)"
+    val terms = needle.fold(raw) { folded =>
+      val foldedKey = operands.literal(SourceRow.foldedPrefix(query.key))
+      val foldedTerms = s"arrayFilter(term -> startsWith(term, $foldedKey), a1)"
+      s"arrayMap(pair -> pair.1, arrayFilter(pair -> position(substring(pair.2, length($foldedKey) + 1), ${operands.literal(folded)}) > 0, arrayZip($raw, $foldedTerms)))"
+    }
+    val compare = after.fold("1") { (value, _) =>
+      val greater = s"raw > ${operands.literal(value.value)}"
+      query.order match {
+        case ValueOrder.ByValue => greater
+        case ValueOrder.ByCount => s"(n < {after_n:UInt64} OR (n = {after_n:UInt64} AND $greater))"
+      }
+    }
+    val ordering = order(query.order)
+    val sql = s"""SELECT toInt32(0) AS kind, row_number() OVER (ORDER BY $ordering) AS ordinal, raw, n FROM (
+      |  SELECT substring(term, length($rawKey) + 1) AS raw, count() AS n FROM $Heads ARRAY JOIN $terms AS term
+      |  GROUP BY raw HAVING $compare ORDER BY $ordering LIMIT {limit:UInt32})""".stripMargin
+    val count = after.filter(_ => query.order == ValueOrder.ByCount).map(pair => "after_n" -> Parameter.Whole(pair._2))
+    ValueSelection(sql, operands.result() ++ count.toList ++ List("limit" -> Parameter.Whole(query.limit.toLong)), facets = false)
+  }
+
+  def facets(query: FacetsQuery): ValueSelection = {
+    val fields = query.fields
+    RetrievalChecks(fields.nonEmpty && fields.forall(f => f.kind >= 0 && f.limit > 0) && fields.distinctBy(_.kind).size == fields.size &&
+      fields.iterator.map(_.limit.toLong).sum <= ValuesQuery.MaxLimit, "invalid", "invalid retrieval facet fields")
+    val parameter = fields.map { field => s"(${field.kind},'${Names.base64(SourceRow.attributePrefix(field.key))}',${field.limit})" }.mkString("[", ",", "]")
+    val ordering = order(ValueOrder.ByCount)
+    val sql = s"""WITH arrayMap(field -> (field.1, base64URLDecode(field.2), field.3), {fields:Array(Tuple(Int32,String,UInt32))}) AS wanted_fields,
+      |  arrayMap(field -> field.2, wanted_fields) AS wanted_keys
+      |SELECT field.1 AS kind, row_number() OVER (PARTITION BY kind ORDER BY $ordering) AS ordinal, raw, n FROM (
+      |  SELECT raw, n, arrayJoin(arrayFilter(field -> field.2 = pair_key, wanted_fields)) AS field FROM (
+      |    SELECT substring(term, 1, position(term, '=')) AS pair_key, substring(term, length(pair_key) + 1) AS raw, count() AS n
+      |    FROM $Heads ARRAY JOIN arrayFilter(term -> startsWith(term, '${SourceRow.AttributeTerm}'), a1) AS term
+      |    WHERE has(wanted_keys, pair_key) GROUP BY pair_key, raw))
+      |QUALIFY ordinal <= field.3""".stripMargin
+    ValueSelection(sql, List("fields" -> Parameter.Text(parameter)), facets = true)
+  }
+
+  // ValueCount.bytes documents this JSON form. Count ASCII controls and JSON escapes by bytes, not code points.
+  private val ExtraFive = "'[\\\\x00-\\\\x07\\\\x0B\\\\x0E-\\\\x1F]'"
+  private val ExtraOne = "'[\\\\x08-\\\\x0A\\\\x0C\\\\x0D\\\\x22\\\\x5C]'"
+  private val ValueSyntax = "{\"value\": \"\", \"n\": }".length
+  private val FacetSyntax = "\"kind\": , \"ordinal\": , ".length
+  private val WireRowOverhead = 96L
+  private val PageBound = "scoped retrieval values exceed the single-page read bound"
+
+  /** The selection and its order are identical on the two passes. The first sends only its measured size and a
+    * page identity. The second cannot serialize values from a different page (e.g. a charge wrote into this unit). */
+  def answer(query: SnapshotQuery, facets: Boolean, read: ValueRead): Vector[FacetValueCount] = {
+    val wireBytes = s"arraySum(r -> toUInt128(intDiv(4 * length(r.3) + 2, 3) + $WireRowOverhead), selected)"
+    val prefix = s"WITH selected_page AS (${query.text}), (SELECT arraySort(groupArray((kind, ordinal, raw, n))) FROM selected_page) AS selected, " +
+      s"toUInt8($wireBytes <= ${RetrievalStatements.SearchBytes}) AS fits"
+    val stamp = "hex(SHA256(formatRow('RowBinary', tuple(selected))))"
+    val expected = read.charge.map { charge =>
+      val extra = if (facets) s" + $FacetSyntax + length(toString(r.1)) + length(toString(r.2))" else ""
+      val bytes = s"arraySum(r -> toUInt128(length(r.3) + 5 * countMatches(r.3, $ExtraFive) + countMatches(r.3, $ExtraOne) + $ValueSyntax + length(toString(r.4))$extra), selected)"
+      val measure = query.copy(text = s"SELECT * FROM ($prefix SELECT fits, if(fits = 1, $stamp, '') AS stamp, toUInt64(if(fits = 1, $bytes, 0)) AS bytes)")
+      val (fingerprint, measured) = one(read.select(measure) { row =>
+        RetrievalChecks(row.whole("fits") == 1L, "unavailable", PageBound)
+        (row.text("stamp"), row.whole("bytes"))
+      })
+      read.checkTime()
+      charge(measured)
+      fingerprint
+    }
+    val unchanged = expected.fold("1")(_ => s"if(fits = 1, $stamp = {expected:String}, 0)")
+    val fetch = query.copy(text = s"""SELECT * FROM ($prefix, toUInt8($unchanged) AS unchanged,
+      |  if(fits = 1 AND unchanged = 1, selected, []) AS delivered
+      |SELECT fits, unchanged, delivered.1 AS kinds, delivered.2 AS ordinals,
+      |  arrayMap(v -> base64URLEncode(v), delivered.3) AS raw_values, delivered.4 AS counts)""".stripMargin,
+      parameters = query.parameters ++ expected.map(value => "expected" -> Parameter.Text(value)))
+    one(read.select(fetch) { row =>
+      RetrievalChecks(row.whole("fits") == 1L, "unavailable", PageBound)
+      RetrievalChecks(row.whole("unchanged") == 1L, "unavailable", "scoped retrieval values changed during charge")
+      val (kinds, ordinals, values, counts) = (row.wholes("kinds"), row.wholes("ordinals"), row.texts("raw_values"), row.wholes("counts"))
+      if (kinds.size != values.size || ordinals.size != values.size || counts.size != values.size) throw new IllegalStateException("retrieval invariant: inconsistent value page")
+      values.indices.map(i => FacetValueCount(Math.toIntExact(kinds(i)), Math.toIntExact(ordinals(i)), AttributeValue(Names.text(values(i))), counts(i))).toVector
+    })
+  }
+  private def one[A](rows: Vector[A]): A = rows match {
+    case Vector(row) => row
+    case _ => throw new IllegalStateException("retrieval invariant: value page statement answered other than one row")
+  }
+}
+
+/** A whole-call budget. The engine's own stricter bounds still hold. */
+private[clickhouse] final class ValueRead(view: ReadView, budget: ValuesBudget) {
+  private val started = System.nanoTime()
+  private val admitted = budget match {
+    case ValuesBudget.Unrestricted => None
+    case ValuesBudget.Admitted(within, charge) =>
+      RetrievalChecks(within > Duration.Zero, "invalid", "invalid retrieval values deadline")
+      Some((within, charge))
+  }
+  def charge: Option[Long => Unit] = admitted.map(_._2)
+  private def remaining: Option[FiniteDuration] = admitted.map { (within, _) =>
+    (within.toNanos - (System.nanoTime() - started)).nanos
+  }
+  private def deadline: RetrievalError = RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+  def checkTime(): Unit = if (remaining.exists(_ <= Duration.Zero)) throw deadline
+
+  def bounded[A](work: => A): A = {
+    checkTime()
+    val result = try work catch {
+      case StorageFailure(StorageFailureClass.UnitTooLong, _) if remaining.exists(_ <= Duration.Zero) => throw deadline
+      case ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, None) if remaining.exists(_ <= Duration.Zero) => throw deadline
+    }
+    checkTime()
+    result
+  }
+
+  def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = bounded {
+    ScopeParameters.bounded {
+      val bound = remaining.map(wait => wait.toMillis.min(1.hour.toMillis).millis.max(1.milli))
+      bound match {
+        case None => view.select(query)(decode)
+        case Some(wait) =>
+          try view.select(query.copy(within = Some(wait)))(decode)
+          catch {
+            // Rejected before sending, not a failed query: the engine enforces its tighter configured bound.
+            case error: IllegalArgumentException if Option(error.getMessage).exists(_.startsWith("requirement failed: a statement's own bound is at most the engine's bound")) =>
+              checkTime()
+              view.select(query)(decode)
+            case StorageFailure(StorageFailureClass.UnitTooLong, _) if remaining.exists(_ < 1.milli) => throw deadline
+          }
+      }
+    }
+  }
+}

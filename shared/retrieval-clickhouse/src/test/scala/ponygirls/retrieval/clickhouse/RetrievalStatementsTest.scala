@@ -1,11 +1,11 @@
 package ponygirls.retrieval.clickhouse
 
 import ponygirls.retrieval.lexical.LexicalRule
-import ponygirls.retrieval.{EpochSeconds, IdPrefixes}
+import ponygirls.retrieval.{EpochSeconds, IdPrefixes, Principals, RetrievalScope}
 
 final class RetrievalStatementsTest extends munit.FunSuite {
   private val statements = new RetrievalStatements(Names.base64("statements"), Some("profile"), Some(Names.vectors(3)), 1000, None)
-  private val scope = Scope(Vector(SourceRow.principal("reader")), Vector.empty, includeArchived = false, Moment.code(EpochSeconds(BigDecimal(0))))
+  private val scope = Scope.checked(RetrievalScope(Principals.one("reader"), Vector.empty, includeArchived = false, EpochSeconds(BigDecimal(0)), None))
   private val listing = LexicalRule.compileWeb("")
   test("web disjunction narrows by each clause's necessary keys; a negative-only branch needs no keys") {
     val plan = LexicalRule.compileWeb("red fox or blue -bird")

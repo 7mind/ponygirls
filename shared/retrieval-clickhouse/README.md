@@ -43,7 +43,7 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
   query reach vectors only through stages that rows name [5.6, the correction "B2"].
 - **A publication is all or nothing.** It is one row that names the stage of the head's chunks and the stages of the
   job's `accepted` rows. Nothing is copied, so a lease cannot end inside a publication.
-- **Scope before every limit, count and `pending`.** Scope (eligibility, archive, exact expiry, audience, filters,
+- **Scope before every limit, count and `pending`.** Scope (eligibility, archive, exact expiry, principal or reader admission, filters and explicit ids,
   and in an account-controlled index the owners' preferences) is evaluated in the statement that selects candidates, over the
   sources' rows at the unit's head: those of the namespace, or those under the id prefixes a query gives ("A
   query's id prefixes").
@@ -51,16 +51,18 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
 
 ## What it owns
 
-Rows of the service's `control` table. Every kind begins with `retrieval.`; every key begins with the base64url form
+Rows of the service's `control` table. Every kind begins with `retrieval.`; source keys begin with the base64url form
 (no padding) of the namespace and `/`, then the base64url form of the source's id. That form holds no `/`: two
 namespaces never share a key, a namespace whose name begins with another's included, and keys of one namespace order
-as the port orders ids. An adapter that shares the table takes another beginning for its kinds. The seven kinds below
-are the index's (`ClickHouseRetrieval.Kinds`); the ledger of adopted manifests has an eighth under the same beginning,
+as the port orders ids. An adapter that shares the table takes another beginning for its kinds. The kinds below
+are the index's (`ClickHouseRetrieval.Kinds`); the ledger of adopted manifests has another under the same beginning,
 `retrieval.manifest`, with keys of its own form ("The ledger of adopted manifests").
 
 | Kind | Key after the namespace | Body (JSON) | Typed columns |
 |---|---|---|---|
-| `retrieval.source` | `<id>` | `version`, `digest` (of the chunks), `target` (profile), `generation` (of the head), `count`, `indexed`, `indexedCount` | `s1` the stage of the head's chunks; `s2` the expiry as text that orders as the number; `n1` bits: 1 eligible, 2 archived, 4 parked; `n2` epoch; `a1` scope terms: `p` + digest of an audience label, `f` + digest of `key=value` of an attribute; `a2` the owners' keys |
+| `retrieval.source` | `<id>` | `version`, `digest` (of the chunks), `target` (profile), `generation` (of the head), `count`, `indexed`, `indexedCount` | `s1` the stage of the head's chunks; `s2` the expiry as text that orders as the number; `n1` bits: 1 eligible, 2 archived, 4 parked; `n2` epoch; `a1` scope terms: `p` + digest of an audience label, `f` + exact `key=value` and `l` + its Unicode-folded value, and `o` + base64url admission owner; `a2` the owners' keys |
+| `retrieval.admission-enabled` | `<account>` | empty | `s1` the account, base64url; absence means disabled |
+| `retrieval.admission-membership` | `<account>/<group>` | empty | `s1` the account, `s2` the group, both base64url |
 | `retrieval.job` | `<id>` | `id`, `run`, `fence`, `attempts`, `lease` (ms, server clock), `retry` (µs, caller's clock), `preference`, `queue` (where the job's row of the queue is, or `null`) | `s1` profile; `s2` `queued`, `running`, `complete`, `superseded`; `n1` the instant from which it is due, in µs (a queued job's retry, a running job's lease); `n2` epoch |
 | `retrieval.due` | `<profile>/<48 binary digits>/<id>` | empty | `s1` `queued` or `running`; `s2` the source's expiry; `n1` the job's `n1`; `n2` the fence of the owners' preferences a running job was claimed under; `a2` the source's owners' keys |
 | `retrieval.lex-rule` | namespace alone | `LexicalRule.id.specSha256` | `n1` chunk layout version (3) |
@@ -69,9 +71,9 @@ are the index's (`ClickHouseRetrieval.Kinds`); the ledger of adopted manifests h
 | `retrieval.publication` | `<id>` | `id`, `version`, `space` | `s1` the stage of its chunks; `s2` profile; `n1` chunks; `a1` the stages of its vectors; `a2` the keys of the owners of its version |
 
 One job row per source: the job of a new head takes the place of the earlier one, with a new id and run, and the
-earlier job's `accepted` rows are deleted with it. A digest is the base64url form of a SHA-256: audience labels,
-attribute pairs and account ids of any length become terms of 44 characters that need no escaping, and are compared
-by their digests.
+earlier job's `accepted` rows are deleted with it. Audience labels are still compared by their SHA-256 digests,
+in base64url form, as are indexing preference keys in the provided wiring. Raw attributes and admission facts
+are exact, not digests.
 
 Staged tables (`index.tables`), shared by every namespace of the database; a row carries the namespace and the source
 in the forms above:
@@ -85,6 +87,38 @@ in the forms above:
 A head projected while an owner refuses is parked: its chunks go to `retrieval_parked_v3`, which has no index, and the
 indexed table gets no row of it. Once every owner allows, queries by words find it there by a scan; its
 publication, or the next projection of the same version, copies its chunks to `retrieval_chunks_v3` under a new stage.
+
+## Scope and admission
+
+Layout 3 stores canonical raw attribute pairs on the head (`f` terms), with aligned whole-value Unicode 16
+lowercase `l` terms for substring matching. The admission owner is separate from the audience and the indexing
+owners. Rebuild an incompatible namespace by replaying the authoritative projections and admission facts; a digest
+cannot reconstruct a raw pair. Head metadata and admission facts count toward the engine's unit rows, bytes and
+per-row JSON size. Membership updates do not touch sources or indexing state.
+
+- `put`/`putAll` and `outstanding` retain/reconcile exact pairs as a set, validate them and read the named heads,
+  under the same unit bounds as other projections. `describe` validates even without a head, reads one named head
+  and, if its queue eligibility or expiry changed, the unfinished job. It writes the replacement metadata and
+  any queue change without staging chunks or replacing publications.
+- `setAdmissionEnabled` and `setAdmissionMembership` read the layout binding and one fact, and write or delete
+  that fact only when it changes. A disabled account retains its group edges.
+- Search scopes the snapshot's heads before either candidate window, total or `pending`; a hit pinned to an older
+  publication still uses the current head's scope. Ranges compare the raw byte strings and need one witness for
+  both bounds. Boolean formulas are evaluated in dependency order with one slot per shared subformula. Reader
+  queries semijoin enabled accounts and group edges inside ClickHouse; only the reader key comes from the caller,
+  not a list of readable owners. An explicit id set ignores the prefix hint. Wide id sets use bounded exact-key
+  lookups of head identities at the same snapshot before one global cut. Existing candidate and request bounds
+  refuse oversized answers rather than shortening them.
+- Both `visible` forms restrict scope to a single key. The same snapshot supplies any indexing consent and
+  publication or head pin required by the mode. Reader scope does not fall back to the audience.
+- `values` and `facets` read scoped current head terms, including chunkless heads. `Publications` additionally
+  semijoins installed publications with live indexing consent, without a profile or vector-space restriction.
+  ClickHouse groups raw values, applies seek and order, and bounds the delivered page (300 rows combined for facets,
+  and the adapter's 8 MiB wire envelope). Unrestricted reads need one selection. Admitted reads select and measure
+  escaped UTF-8 bytes in the engine, charge once, then rerun the identical selection at the same unit snapshot.
+  A changed page, including reentrant metadata changes during a charge callback, is refused before serialization.
+  The whole-call deadline includes the callback, while stricter engine bounds still apply. The engine's request
+  envelope also bounds transported operands, not the number of sources an account may read.
 
 ## The queue of the jobs that can be claimed
 
@@ -106,6 +140,7 @@ decision Q295). `ClickHouseQueueSuite` holds what follows.
   | `put`, `putAll`: a new head, with a profile | the earlier job's row replaced by a queued job's | the earlier job's deleted; the new job's put, if the source is eligible |
   | the same, in an index without a profile | an unfinished job superseded | deleted |
   | `put`, `putAll`: a head that is kept, with another eligibility, expiry or owners | written again, unchanged but for where its row is | deleted (no longer eligible), put (eligible again), or changed in place |
+  | `describe` of a live head with another eligibility or expiry | the unfinished job is unchanged except for its queue pointer | refreshed as for a kept head |
   | `backfillPublishedOwners` that queues a rebuild | the complete job's row replaced by a queued job's | put |
   | `claim` | running: fence, attempt, lease, the preferences' fence | changed in place |
   | `renew` | the lease | changed in place |
@@ -458,7 +493,7 @@ JSON body.
 | What a unit of `index.units(engine)` fails with | Is |
 |---|---|
 | a `RetrievalError` | a refusal of the port; `stale-claim` also when the server refused the unit's block because the claim's lease had ended (the engine's `lease-ended`) |
-| `StorageFailure`: `conflict-with-writer`, `outcome-unknown`, `unit-too-long`, `unit-too-large` | the engine's, passed on unchanged |
+| `StorageFailure`: `conflict-with-writer`, `outcome-unknown`, `unit-too-long`, `unit-too-large` | the engine's; expiry at a page's shorter statement bound is `unavailable/deadline-exceeded` |
 | `ClickHouseFailure`: `store-unavailable`, `store-fault` | the engine's, passed on; nothing of the unit exists. The port has no class for a store that may take the unit later, so its callers take them for an unknown outcome |
 | `RuntimeFailure`: `admission-full`, `admission-timeout`, `runtime-closed` | the engine's queue or admission: the unit did not start |
 
@@ -475,8 +510,8 @@ JSON body.
   at most 10 923 letters, about 11 KiB of the 131 072 bytes the engine takes of a key in a read, so the engine refuses
   no key of an id the port admits; a longer id is `invalid` before anything is sent, where before the bound its key
   travelled, and from about 98 000 bytes of id on the engine refused it with a bare argument error), the positive digest keys of a
-  query, its vector, the terms of its principals and
-  filters (44 characters each, whatever the labels' length), the keys of the owners one statement of `putAll` or
+  query, its vector, its principal terms (44 characters each, whatever the labels' length), and raw filter operands
+  (base64url, split across fields when needed). So do the keys of the owners one statement of `putAll` or
   `outstanding` asks the preferences of (1 000 at the most, 64 characters each with the account adapter's keys).
 - **One answer is bounded** by the engine's answer bound (64 MiB in production): a page of hits with its chunks, a page
   of a claim’s chunks, and a range of `purgeAll`'s accepted rows. That range is 1 000 rows from the first named
