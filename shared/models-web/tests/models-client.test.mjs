@@ -277,9 +277,11 @@ test('an index not read yet, earlier models without a count, and more than the a
   const empty = describeSummary(edited(HAYSTACK.summary, value => { value.index = { minute: value.index.minute, sources: 0, embedded: 0, pending: 0, failed: 0 }; }), null, 'haystack');
   assert.equal(barWidth(empty.index.bar.share), '0');
 });
-// The line under Chronicle's figures as the page shows it: the figure's words, set strong, and what the figure counts.
-const WORDS_ONLY_LINE = 'Found by words only: conversations whose indexing failed or was not started for this model, and conversations that changed or were retried and are being indexed again. '
-  + 'No search finds them by meaning until they are published; the refusal after a model change does not wait for them. Activity lists the failed jobs.';
+// The line under Chronicle's figures as the page shows it: the figure's words, set strong, then what holds of the
+// conversations that the figure counts. It names the model at two places, by the words of the first figure.
+const wordsOnlyLine = model => `Found by words only: these conversations' published pieces are not embedded with ${model}, and the refusal after a model change does not wait for them, `
+  + `for example because their indexing failed, or because they changed or were retried and are queued or running again. Search here does not find them by meaning until they are published with ${model}. For your own failed jobs, see Activity.`;
+const WORDS_ONLY_LINE = wordsOnlyLine('this model');
 test('Chronicle\'s third figure is "found by words only": amber above 0 and idle at 0, with one line under the figures that says what it counts, only while it is above 0', () => {
   const steady = describeSummary(CHRONICLE.summary, null, 'chronicle').index;
   assert.deepEqual([steady.figures[2].status, steady.figures[2].count, steady.figures[2].text], ['neutral', '3', ' found by words only']);
@@ -298,6 +300,23 @@ test('Chronicle\'s third figure is "found by words only": amber above 0 and idle
   // An index that was not read has no figures and no line.
   const unread = describeSummary(edited(CHRONICLE.summary, value => { value.index = null; }), null, 'chronicle').index;
   assert.deepEqual([unread.figures, unread.hint], [null, null]);
+});
+test('Chronicle\'s line names the model by the words of the first figure, at both of its places: "this model", and during a hold "the model the index was built with"', () => {
+  const steady = describeSummary(CHRONICLE.summary, null, 'chronicle').index;
+  assert.equal(steady.figures[0].text, ' pieces embedded with this model');
+  assert.equal(texts(steady.hint), 'Found by words only: these conversations\' published pieces are not embedded with this model, and the refusal after a model change does not wait for them, '
+    + 'for example because their indexing failed, or because they changed or were retried and are queued or running again. Search here does not find them by meaning until they are published with this model. For your own failed jobs, see Activity.');
+  // The service reports another model than the bound one: the page names two models, and the figure says which it counts by.
+  const held = describeSummary(edited(CHRONICLE.summary, value => { value.embedding.identity = { state: 'changed', since: '2026-12-05T13:58:00Z', reported: value.embedding.earlier[0].manifest }; }), null, 'chronicle');
+  assert.deepEqual([held.notices.map(notice => notice.kind), held.index.figures[2].count], [['hold'], '3'], 'a hold, and a third count above 0');
+  assert.equal(held.index.figures[0].text, ' pieces embedded with the model the index was built with');
+  assert.equal(texts(held.index.hint), 'Found by words only: these conversations\' published pieces are not embedded with the model the index was built with, and the refusal after a model change does not wait for them, '
+    + 'for example because their indexing failed, or because they changed or were retried and are queued or running again. Search here does not find them by meaning until they are published with the model the index was built with. For your own failed jobs, see Activity.');
+  assert.equal(texts(held.index.hint), wordsOnlyLine('the model the index was built with'));
+  assert.equal(texts(held.index.hint).includes('this model'), false, 'neither place keeps the other words');
+  // Another dashboard in a hold has the figure's held words and still no line.
+  const other = describeSummary(edited(HELD.summary, value => { value.index.failed = 2; value.index.sources += 2; }), null, 'haystack').index;
+  assert.deepEqual([other.figures[0].text, other.figures[2].status, other.figures[2].text, other.hint], [' records embedded with the model the index was built with', 'danger', ' failed', null]);
 });
 test('the other dashboards keep "failed": red above 0, idle at 0, and no line under the figures', () => {
   const some = MANURE.summary, none = HAYSTACK.summary;
