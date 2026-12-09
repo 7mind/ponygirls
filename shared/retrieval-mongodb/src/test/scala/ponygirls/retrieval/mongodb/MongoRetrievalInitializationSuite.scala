@@ -4,6 +4,20 @@ import ponygirls.mongodb.{Query, ServerSuite, TestDatabase}
 import scala.util.Using
 
 final class MongoRetrievalInitializationSuite extends ServerSuite {
+  database.test("a manifest adoption alone counts as index data, unlike the layout") { db =>
+    import ponygirls.retrieval.{EmbeddingManifest, EmbeddingSpace, ManifestSource}
+    val store = db.store()
+    MongoRetrieval.prepare(store)
+    assert(!store.read(MongoRetrieval.hasData))
+    val ledger = new MongoManifestLedger("occupancy")
+    val manifest = EmbeddingManifest(EmbeddingSpace("fixture", "v1", 4, false, "query: ", "document: ", "cosine"), None)
+    store.write { unit =>
+      ledger.on(unit).adopt(manifest, ManifestSource.Declared, java.time.Instant.EPOCH)
+      assert(MongoRetrieval.hasData(unit))
+    }
+    assert(store.read(MongoRetrieval.hasData))
+  }
+
   database.test("the layout marker rolls back with startup work") { db =>
     val store = db.store()
     MongoRetrieval.prepareCollections(store)

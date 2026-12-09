@@ -4,7 +4,7 @@ import com.mongodb.client.model.Indexes
 import java.time.Clock
 import ponygirls.auth.{AccountEffects, AccountFailure, AccountReads, AccountRecord, AccountRules, AccountStore, IdentityHistory, IndexingPolicy, IndexingPreference,
   IndexingService, RepositoryAccountReads, RepositoryAccountStore}
-import ponygirls.mongodb.{Doc, Index, MongoStore, ReadUnit, Stored, WriteUnit}
+import ponygirls.mongodb.{Doc, Index, MongoStore, Query, ReadUnit, Stored, WriteUnit}
 import ponygirls.retrieval.mongodb.PreferenceDocuments
 
 /** Account views over the caller's MongoDB unit. They do not open a unit or commit independently of the service. */
@@ -46,6 +46,11 @@ object MongoAccounts {
       case Some(document) if Stored(Layout, document).int(Version) == LayoutVersion => ()
       case Some(_) => throw AccountFailure("config")
     }
+
+  /** Whether this snapshot contains any imperative account, session, token, enrollment, preference or declared
+    * fingerprint row. The account layout marker alone is not data. */
+  def hasData(view: ReadUnit): Boolean =
+    LayoutIndexes.keysIterator.filterNot(_ == Layout).exists(name => view.in(name).first(Query.all).nonEmpty)
 
   private[mongodb] def store(rows: UnitRows, clock: Clock, history: IdentityHistory => IdentityHistory, rules: AccountRules, effects: AccountEffects): RepositoryAccountStore =
     new RepositoryAccountStore(new AccountRows(rows), new ImperativeRows(rows), (service, policy) => new PreferenceRows(rows, service, policy),

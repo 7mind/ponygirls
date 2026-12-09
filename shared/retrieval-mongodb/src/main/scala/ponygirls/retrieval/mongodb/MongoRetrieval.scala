@@ -2,7 +2,7 @@ package ponygirls.retrieval.mongodb
 
 import cats.effect.IO
 import java.time.Instant
-import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, ReadUnit, Stored, WriteUnit}
+import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, Query, ReadUnit, Stored, WriteUnit}
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
@@ -283,6 +283,11 @@ object MongoRetrieval {
   /** Ensures the index and ledger collections and indexes without writing the layout marker. */
   def prepareCollections(store: MongoStore): Unit =
     Collections.foreach((name, indexes) => store.direct.ensure(name, indexes))
+
+  /** Whether this snapshot contains any sources, chunks, vectors or manifest adoptions. The layout marker alone
+    * is not data. */
+  def hasData(unit: ReadUnit): Boolean =
+    Collections.iterator.map(_._1).filterNot(_ == Layouts).exists(name => unit.in(name).first(Query.all).nonEmpty)
 
   /** Checks or records the layout in the caller's transaction, after collection preparation. */
   def initialize(unit: WriteUnit): Unit = {
