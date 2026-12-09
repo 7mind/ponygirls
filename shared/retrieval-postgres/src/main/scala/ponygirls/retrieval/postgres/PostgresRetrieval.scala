@@ -379,6 +379,11 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val (scope,args)=if(controlsIndexing) (counted,countedArgs) else ("ch.namespace=?",List[Value](ns))
       one(c,s"SELECT count(*) FROM (SELECT 1 FROM pony_retrieval_chunks ch WHERE $scope LIMIT ?) bounded",(args:+(exactScanChunks.toLong+1))*)(_.getLong(1)).exists(_<=exactScanChunks)
   }
+  private def validText(text: String): Unit = RetrievalChecks(!text.contains('\u0000'),"invalid","invalid retrieval query")
+  private def wordProgram(text: String): LexicalProgram = {
+    validText(text)
+    new LexicalProgram(ponygirls.retrieval.lexical.LexicalRule.compileWeb(text))
+  }
   private[postgres] def plan(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPlan = {
     transaction(c)
     Principals.check(query.principals)
@@ -388,28 +393,23 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val (scope,scopeArgs)=authorization(query)
     val headScope=if(controlsIndexing) s"$scope AND ${allowed("s.owner_keys")}" else scope
     val (sql,args,pending)=if(!semantic) {
-      val matches=if(query.text.nonEmpty) " AND ch.document @@ websearch_to_tsquery('english',?)" else ""
-      val matchArgs=if(query.text.nonEmpty) List[Value](query.text) else Nil
-      val hitColumns="id,chunk_id,source_id,version,generation,profile,space,body,provenance"
-      val fields="ch.source_id||':'||ch.chunk_id AS id,ch.chunk_id,ch.source_id,s.version,s.head_generation AS generation,NULL::text AS profile,NULL::text AS space,ch.body,ch.provenance"
-      val rank="ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) AS score"
-      val join="JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id"
-      val indexed=s"SELECT $fields,$rank FROM pony_retrieval_head_chunks ch $join WHERE $headScope$matches"
-      val indexedArgs=List[Value](query.text)++scopeArgs++matchArgs
-      val (scored,scoredArgs)=if(controlsIndexing) {
-        // Lexical-only installations also see their current content after opt-in. Materialize only authorized raw rows
-        // before deriving any FTS; never relabel an older head index with the parked head's version.
-        val staging=s"parked AS MATERIALIZED(SELECT $fields,ch.token_text FROM pony_retrieval_parked_chunks ch $join WHERE $headScope AND s.head_parked)," +
-          s"parked_documents AS MATERIALIZED(SELECT $hitColumns,to_tsvector('english',token_text) AS document FROM parked),"
-        (s"${staging}scored AS($indexed AND NOT s.head_parked UNION ALL SELECT $hitColumns,$rank FROM parked_documents ch WHERE true$matches)",scopeArgs++indexedArgs++List[Value](query.text)++matchArgs)
-      } else (s"scored AS($indexed)",indexedArgs)
-      (s"WITH $scored,sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,id)",scoredArgs,RetrievalPlan("SELECT 0::bigint AS n",Nil))
+      val word=wordProgram(query.text)
+      def branch(table: String, parked: Boolean): RetrievalPlan = {
+        val isHead=if(!controlsIndexing) "true" else if(parked) "s.head_parked" else "NOT s.head_parked"
+        RetrievalPlan(s"""SELECT ch.source_id COLLATE "C" AS source_id,ch.ordinal,s.version,s.head_generation AS generation,
+          NULL::text AS profile,NULL::text AS space,$parked AS parked,${word.evaluation.sql} AS score
+          FROM $table ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id
+          WHERE $headScope AND $isHead AND ${word.narrow.sql}""",word.evaluation.args++scopeArgs++word.narrow.args)
+      }
+      val branches=List(branch("pony_retrieval_head_chunks",false))++Option.when(controlsIndexing)(branch("pony_retrieval_parked_chunks",true))
+      (s"WITH scored AS MATERIALIZED(${branches.map(_.sql).mkString(" UNION ALL ")}),sessions AS(SELECT DISTINCT ON(source_id) * FROM scored WHERE score IS NOT NULL ORDER BY source_id,score DESC,ordinal)",
+        branches.flatMap(_.args),RetrievalPlan("SELECT 0::bigint AS n",Nil))
     } else {
       val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
       val v=VectorText(Vectors.sql(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)),p.space.dimensions))
+      validText(query.text)
       // Declared partial readiness: in-scope sources whose current head has no publication under the active profile.
       val pending=RetrievalPlan(s"SELECT count(*) AS n FROM pony_retrieval_sources s WHERE $headScope AND NOT EXISTS(SELECT 1 FROM pony_retrieval_generations g WHERE g.namespace=s.namespace AND g.id=s.published AND g.version=s.version AND g.profile=? AND ${allowed("g.owner_keys")})",scopeArgs:+p.id)
-      val fields="ch.id,ch.chunk_id,ch.source_id,g.version,ch.generation,ch.profile,g.space,ch.body,ch.provenance,ch.document,ch.embedding"
       // The indexed version's owners may differ from the current head's, even when it still serves pending replacement.
       val publication=if(controlsIndexing) s" AND EXISTS(SELECT 1 FROM pony_retrieval_generations pg WHERE pg.namespace=ch.namespace AND pg.id=ch.generation AND ${allowed("pg.owner_keys")})" else ""
       // OFFSET 0 keeps live visibility/filter checks inside the ordered index scan before LIMIT.
@@ -426,18 +426,43 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       // distinct sources among its first candidatesPerLeg*annChunksPerCandidate chunks; sources with more near chunks than
       // that can still fill the read.
       val (scan,scanArgs)=if(exact)
-        (s"SELECT ch.id,ch.source_id,ch.embedding <=> ?::vector AS distance FROM pony_retrieval_chunks ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation WHERE ch.namespace=? AND ch.profile=? AND $scope$publication",List[Value](v,ns,p.id)++scopeArgs)
+        (s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM pony_retrieval_chunks ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation WHERE ch.namespace=? AND ch.profile=? AND $scope$publication""",List[Value](v,ns,p.id)++scopeArgs)
       else
-        (s"SELECT ch.id,ch.source_id,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS distance FROM pony_retrieval_chunks ch WHERE $base ORDER BY distance LIMIT ${candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate}",v::baseArgs)
-      val ann=s"ann_scan AS MATERIALIZED($scan),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,distance FROM ann_scan ORDER BY source_id,distance,id),ann AS MATERIALIZED(SELECT $fields FROM (SELECT id FROM ann_best ORDER BY distance,source_id LIMIT $candidatesPerLeg) w JOIN pony_retrieval_chunks ch ON ch.namespace=? AND ch.id=w.id JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation)"
-      val (legs,legArgs)=if(query.mode==RetrievalMode.Hybrid && query.text.nonEmpty) {
-        (s",lexical AS MATERIALIZED(SELECT $fields FROM pony_retrieval_chunks ch JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation WHERE $base AND ch.document @@ websearch_to_tsquery('english',?) ORDER BY ts_rank_cd(ch.document,websearch_to_tsquery('english',?)) DESC,ch.id LIMIT $candidatesPerLeg),candidates AS(SELECT * FROM ann UNION SELECT * FROM lexical)",baseArgs++List[Value](query.text,query.text))
-      } else (",candidates AS(SELECT * FROM ann)",Nil)
-      (s"WITH $ann$legs,"+CandidateSql.rerankCtes(query.mode,"source_id","vector"),scanArgs++List[Value](ns)++legArgs++List[Value](query.text,query.text,v),pending)
+        (s"""SELECT * FROM (SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS distance
+          FROM pony_retrieval_chunks ch WHERE $base ORDER BY distance FETCH FIRST ${candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate} ROWS WITH TIES) tied
+          ORDER BY distance,source_id,ordinal LIMIT ${candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate}""",v::baseArgs)
+      val ann=s"ann_scan AS MATERIALIZED($scan),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,ordinal,distance FROM ann_scan ORDER BY source_id,distance,ordinal),ann AS(SELECT id FROM ann_best ORDER BY distance,source_id,ordinal LIMIT $candidatesPerLeg)"
+      val program=Option.when(query.mode==RetrievalMode.Hybrid)(wordProgram(query.text))
+      val evaluation=program.fold(RetrievalPlan("0::bigint",Nil))(_.evaluation)
+      val (legs,legArgs)=program.filter(_ => query.text.nonEmpty) match {
+        case Some(word) =>
+          val leg=s""",matched AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,${evaluation.sql} AS credit
+            FROM pony_retrieval_chunks ch WHERE $base AND ${word.narrow.sql}),
+            lexical AS(SELECT id FROM matched WHERE credit>0 ORDER BY credit DESC,source_id,ordinal LIMIT $candidatesPerLeg),
+            candidates AS(SELECT id FROM ann UNION SELECT id FROM lexical)"""
+          (leg,evaluation.args++baseArgs++word.narrow.args)
+        case None => (",candidates AS(SELECT id FROM ann)",Nil)
+      }
+      val ranked=s""",ranked AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,g.version,ch.generation,ch.profile,g.space,
+        coalesce(${evaluation.sql},0) AS credit,ch.embedding <=> ?::vector AS distance FROM candidates w
+        JOIN pony_retrieval_chunks ch ON ch.namespace=? AND ch.id=w.id JOIN pony_retrieval_generations g ON g.namespace=ch.namespace AND g.id=ch.generation)"""
+      val k=CandidatePolicy.reciprocalRankConstant
+      val scoring=if(query.mode==RetrievalMode.Semantic) ",scored AS(SELECT *,1::float8-distance AS score FROM ranked)" else
+        s""",numbered AS(SELECT *,row_number() OVER(ORDER BY credit DESC,source_id,ordinal) AS lr,row_number() OVER(ORDER BY distance,source_id,ordinal) AS vr FROM ranked),
+          scored AS(SELECT *,CASE WHEN credit>0 THEN 1::float8/($k+lr) ELSE 0::float8 END + 1::float8/($k+vr) AS score FROM numbered)"""
+      (s"WITH $ann$legs$ranked$scoring,sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,ordinal)",
+        scanArgs++legArgs++evaluation.args++List[Value](v,ns),pending)
     }
     // One statement: the pending count shares the snapshot of the ranked page.
-    val page=sql+s",result_entities AS MATERIALIZED(SELECT * FROM sessions),pending AS(${pending.sql}) SELECT counted.total,pending.n AS pending,page.* FROM pending,(SELECT count(*) AS total FROM result_entities) counted LEFT JOIN LATERAL(SELECT * FROM result_entities ORDER BY score DESC,source_id LIMIT ? OFFSET ?) page ON true ORDER BY page.score DESC,page.source_id"
-    RetrievalPlan(page,args++pending.args++List[Value](query.limit,query.offset))
+    val payload="chunk_id,body,provenance,segments"
+    val fetch=if(semantic) s"SELECT $payload FROM pony_retrieval_chunks WHERE namespace=? AND id=page.id" else {
+      val where="namespace=? AND source_id=page.source_id AND ordinal=page.ordinal"
+      s"SELECT $payload FROM pony_retrieval_head_chunks WHERE $where AND NOT page.parked"+
+        (if(controlsIndexing) s" UNION ALL SELECT $payload FROM pony_retrieval_parked_chunks WHERE $where AND page.parked" else "")
+    }
+    val fetchArgs=if(!semantic && controlsIndexing) List(ns,ns) else List(ns)
+    val page=sql+s",result_entities AS MATERIALIZED(SELECT * FROM sessions),pending AS(${pending.sql}) SELECT counted.total,pending.n AS pending,page.*,ch.* FROM pending,(SELECT count(*) AS total FROM result_entities) counted LEFT JOIN LATERAL(SELECT * FROM result_entities ORDER BY score DESC,source_id LIMIT ? OFFSET ?) page ON true LEFT JOIN LATERAL($fetch) ch ON true ORDER BY page.score DESC,page.source_id"
+    RetrievalPlan(page,args++pending.args++List[Value](query.limit,query.offset)++fetchArgs)
   }
   /** A query's id prefixes (`RetrievalQuery.under`) are ignored: its statement is that of the query without them. */
   def search(c: Connection,query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = {
