@@ -53,7 +53,7 @@ final case class PreferenceDocuments(collection: String, prefix: String, key: St
   *   the calls are made through. The document of an adoption in the ledger is not counted
   * @param pageChunks the most chunks a page of chunks holds
   * @param pageBytes the most bytes a page of chunks has, by an upper estimate of its encoding; at most what a document
-  *   may hold (`MongoStore.DocumentBytes`). A chunk whose text does not fit is cut over several pages */
+  *   may hold (`MongoStore.DocumentBytes`). A chunk whose payload does not fit is cut over several pages */
 final case class RetrievalLimits(unitBytes: Int, pageChunks: Int, pageBytes: Int) {
   /** `config` for bounds no index can have. */
   def validate(): Unit = RetrievalChecks(unitBytes >= 1 && pageChunks >= 1 && pageBytes >= 1 && pageBytes <= MongoStore.DocumentBytes,
@@ -104,16 +104,10 @@ object RetrievalLimits {
   *    no job, a `fail` of a claim that is not current. A unit of such calls moves no head and cannot be refused for
   *    another writer.
   *
-  * '''Search rules of this store''' (the port leaves them to the store).
-  *  - ''Words:'' [[Words]], rule `words-v1`: every word of the text, folded, no stemming, no query syntax; a chunk's
-  *    score is the number of its words that are words of the text. The cost of a query by words grows with the
-  *    sources in its scope, whatever its words.
-  *  - ''The semantic leg is exact:'' a scan of every vector that the publications in the query's scope name, by the
-  *    server's `$similarityCosine` in double precision over the single-precision components. No source is missed.
-  *  - ''Order:'' by score, then by the source's id in the port's order. Of a source's chunks with equal scores the
-  *    first in the source's order is the hit; where a hybrid query ranks equal candidates, it takes them in the order
-  *    of their sources and then of their chunks.
-  *  - ''A query's id prefixes'' (`RetrievalQuery.under`) are ignored: every query reads its scope.
+  * '''Search rules.''' The database narrows candidates by digest keys and computes cosine over stored vectors;
+  * the process evaluates the shared lexical rule on the stored analysis and uses the port's `Fusion.rank` for the
+  * candidate union. Query id prefixes (`RetrievalQuery.under`) are ignored. The read bounds and page layout are
+  * described in `shared/retrieval-mongodb/README.md`.
   *
   * '''The bound of a unit.''' The count of what a unit writes is the unit's, not a view's. Before its first write
   * every call declares to its unit what it is about to write (`WriteUnit.admit`): the documents it writes, changes
@@ -127,7 +121,7 @@ object RetrievalLimits {
   * that goes on with the unit has what the unit had counted before. A write of the caller that the caller does not
   * declare is counted by nobody. Beside it the index bounds the bytes of the sources' documents and the pages that
   * its calls write in a unit (`limits.unitBytes`), counted for the unit over all the views and indexes of the
-  * library, with the same failure; the document of an adoption in the ledger is not in that count.
+  * library, with the same failure; the new namespace rule document is counted, but a ledger adoption is not.
   *
   * '''The room of one source.''' What a projection admits can always be removed and purged, each in one unit, and
   * replaced by a projection as large as far as documents and index entries go; the rule is not of bytes, and a
@@ -152,8 +146,7 @@ object RetrievalLimits {
   * `purgeAll` exceed with the sources they are given (beyond 12 500 small new sources, beyond 8 333 small ones):
   * their caller gives fewer a unit. A source whose new head's chunks are more than `limits.unitBytes` cannot be
   * projected on this store; nor can one whose document (its audience, attributes and owners, and a number for each
-  * page of its chunks) is beyond what a document holds (`MongoStore.DocumentBytes`), nor one with a chunk whose
-  * words do not fit a page.
+  * page of its chunks) is beyond what a document holds (`MongoStore.DocumentBytes`).
   *
   * `candidatesPerLeg`: the candidate window of a leg of a semantic or hybrid query. `preferences`: the accounts'
   * indexing preferences; None for an index that is not account-controlled. `limits`: the library's own bounds

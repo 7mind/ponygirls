@@ -54,9 +54,11 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
 
 Five collections, whose names begin with `retrieval_` (`MongoRetrieval.Collections`); one set serves every namespace
 of a database. `MongoRetrieval.prepare(store)` makes them and their indexes where they are missing and writes the
-number of the layout (`MongoRetrieval.Layout`, the one document of `retrieval_layout`) where the database has none; a
-database of another number is refused `config`. Every document is written by a unit's own writes: nothing is written
-outside a unit but the collections and indexes themselves.
+layout marker (version 2) in an empty retrieval layout. A database with another version, or retrieval data without a
+layout marker, is refused `config` and requires a rebuild in a fresh layout. No deployment holds data on this adapter;
+there is no in-place conversion. The first projection of a namespace binds `LexicalRule.id` in the same unit, even
+without a profile. Reads and writes check it in their own snapshot; a different identity, or an absent one with
+existing sources, is `config` and requires a rebuild. Identity is independent of the embedding profile.
 
 | Collection | A document | Its `_id` | Indexes beside `_id` |
 |---|---|---|---|
@@ -64,7 +66,7 @@ outside a unit but the collections and indexes themselves.
 | `retrieval_chunks` | a page of one head's chunks | `<head>/<k>`, k from 0 | none |
 | `retrieval_vectors` | a page of one job's accepted vectors | `<job>/<first>`, a multiple of 64 | none |
 | `retrieval_manifests` | an adoption of a manifest | `<namespace>/<place>`, the place in 19 digits | none |
-| `retrieval_layout` | the layout's number | `layout` | none |
+| `retrieval_layout` | the layout version and, separately, each namespace's rule name, revision and spec SHA-256 | `layout`, `rule/<namespace>` | none |
 
 **Keys.** The base64url form (without padding) of a namespace or a source id holds no `/` and is ASCII, which the
 server orders by its bytes: two namespaces never share a key, and the `_id`s of one namespace are in the order the
@@ -86,11 +88,14 @@ the source eligible for its profile), and null otherwise: it is written wherever
 `queue` holds the jobs that can be claimed and no other, and no queue is kept beside the sources.
 
 **Pages.** A page of chunks holds up to 256 chunks of one head and 8 MiB (`RetrievalLimits.pageChunks`, `pageBytes`):
-each chunk with its ordinal, id, text and provenance, and its distinct words with how often each occurs, which is all
-a query by words reads. A chunk that does not fit a page is cut: its first piece, alone in a page, has every field and
-the beginning of the text; each further part of the text is alone in a page of its own, and all those pages begin
-with the chunk's ordinal, so a reader finds them from the source's document and joins the text. The text is cut
-between characters. A page of vectors holds up to 64 accepted vectors of one job (`MongoRetrieval.PageVectors`), each
+each chunk with its ordinal, id, text, provenance, ordered raw lexical segments (the default `[text]` shares the
+body), and the lossless result of `LexicalRule.analyze`. The analysis is a binary UTF-8 term dictionary with
+variable-length frequencies and delta-encoded segment and ordinal positions in both streams. Identical position
+streams share an encoding. Each chunk also holds arrays of the terms' binary SHA-256 candidate keys; no term is a
+BSON field name. A cut chunk starts a page of its own. Its body, raw segments, analysis and keys can continue across
+pages carrying the same ordinal. Text is cut between characters and binary data is reassembled in page order. A
+publication retains the same immutable pages (and their rule-bearing reference), even after the head changes.
+A page of vectors holds up to 64 accepted vectors of one job (`MongoRetrieval.PageVectors`), each
 with its ordinal, the digest of the vector as it was offered and the vector in single precision (BSON's binary
 vector); the vector of ordinal `n` is in the page `n - n % 64`, whatever batches accepted it.
 
@@ -131,7 +136,7 @@ What a call counts of its writes:
   changes. A deleted document counts all its entries.
 
 **Bytes are the index's own bound**, since the runtime counts none: `RetrievalLimits.unitBytes`, in production
-32 MiB, a quarter of the 128 MiB that were measured to commit. It bounds the sources' documents and the pages that
+32 MiB, a quarter of the 128 MiB that were measured to commit. It bounds the sources' documents, a new namespace rule document and the pages (including analysis and keys) that
 the calls of an index write in one unit, by an upper estimate, and is counted for the unit over all the views and
 indexes of the library. It is of the index's own writes: the document of an adoption in the ledger is not in it,
 and neither is what the caller writes besides.
@@ -219,17 +224,18 @@ projected, and removed, purged or replaced, in a unit of its own.
 
 What exceeds under the production bounds, and what its caller does:
 
-- **`putAll` beyond 12 500 small new sources, `purgeAll` beyond 8 333 small ones:** the caller gives fewer a unit (the
-  port gives a purge no steps).
+- **`putAll` beyond 12 500 small new sources (12 499 when binding the rule), `purgeAll` beyond 8 333 small ones:**
+  the caller gives fewer a unit (the port gives a purge no steps). The first projection charges the extra rule
+  document and its `_id` entry.
 - **A source beyond its room** cannot be projected on this store: its caller gives it fewer labels, or fewer chunks.
   Every source that is projected can be removed and purged, and replaced as far as documents and index entries go.
-- **A source by its bytes:** a new head whose chunks are more than 32 MiB cannot be projected on this store; an
+- **A source by its bytes:** a new head whose chunks, analysis and other stored fields exceed 32 MiB cannot be projected on this store; an
   acceptance of more than 32 MiB of vectors (about 2 080 of 4 000 dimensions) is refused, and a worker's batch is at
   most 1 024. A replacement that is refused for its bytes is made as a removal and a projection, in two units.
 
 Beside the bound of a unit, one document holds 16 MiB (`MongoStore.DocumentBytes`): a source whose audience,
 attributes and owners (with a number for each page of its chunks) do not fit its document is refused
-`unit-too-large`, and so is a chunk whose distinct words do not fit a page (a query by words needs them in one place).
+`unit-too-large`, as is a chunk whose fixed metadata cannot fit a page. The body, dictionary, positions and keys may each span pages.
 
 ## Claims, and the worker's poll
 
@@ -262,32 +268,31 @@ interval and makes a claimed job's units again (`IndexingWorker`). Nothing in th
 
 ## Search rules of this store
 
-The port leaves them to the store.
+MongoDB does not tokenize documents or parse search text. The adapter compiles the original web text once with
+`LexicalRule.compileWeb`. After scope and owner admission, MongoDB uses the chunk pages' keys: all necessary keys
+of a positive clause must be present in the same chunk (across key slices if needed), or another clause can supply
+its own necessary keys. A clause with no positives cannot narrow the lexical scan. Listing and negation-only
+queries read scoped chunks, and a nonempty ineffective query has no lexical matches. No `$text`, regex, term
+comparison or word index is used in MongoDB.
 
-- **Words:** `words-v1`, the rule of the in-memory index and of the ClickHouse index: a word is a longest run of
-  letters and digits of the text folded by `toLowerCase(Locale.ROOT)`; no stemming, no stop words, no query syntax. A
-  chunk matches a text when it holds each word of the text; its score is the number of its words that are words of
-  the text. A text without a word matches no chunk; an empty text matches every head that has a chunk, by its first.
-- **No word has an index entry.** A query by words reads the words of the chunks of the sources in its scope, as a
-  query by vectors reads their vectors: its cost grows with the sources in scope, whatever the words (measured
-  below). An entry for each word of each chunk is what the bound of a unit cannot carry: 500 chunks of prose would
-  fill a unit. A scope too large for the scan would first get the distinct words of a head into its source's
-  document, so that the scope's filter leaves out the sources without the words before any chunk is read; that is
-  not built.
-- **The semantic leg is exact:** a scan of every vector that the publications in the query's scope name, by the
-  server's `$similarityCosine`, which computes in double precision over the single-precision components. No source
-  is missed; a source is found by its nearest chunk, and the leg keeps the nearest `candidatesPerLeg` sources.
-- **A hybrid query** adds, where its text has words, the `candidatesPerLeg` chunks of the publications in scope that
-  match the text best, and fuses both ranks by `Fusion.rank`, the port's own arithmetic, as the in-memory index does.
-- **Order:** by score, then by the source's id in the port's order. Of a source's chunks with equal scores the first
-  in the source's order is the hit (the in-memory index and PostgreSQL take the first by the chunk's id); where a
-  hybrid query ranks equal candidates, it takes them in the order of their sources and then of their chunks.
-- **A query's id prefixes** (`RetrievalQuery.under`) are ignored, as on the in-memory index and PostgreSQL: every
-  query reads its scope, which the index `audience` already selects.
-- **What a query can hold.** The page of a query by words travels as one document: beyond 16 MiB of keys and scores
-  (about 100 000 hits of ordinary ids) the query fails `unit-too-large`. A statement runs for the store's bound of a
-  statement at the most (20 s in production): beyond it the query fails `unit-too-long`, by the measured rates at
-  about 180 000 sources in one query's scope by vectors and 300 000 by words.
+The process reads candidate analyses and calls `LexicalRule.evaluate` for exact term equality, phrases, negation
+and occurrence credit. Digest collisions can add work but cannot add a hit. Lexical counts all matching sources,
+ranks each by its best chunk (lowest projection ordinal on a tie), and reads bodies and raw segments only for the
+page. A selective key probe reduces data sent to the process, but still scans the pages of the admitted sources
+in the database. Common words, listings and negative clauses can bring most of the scope into the process.
+
+The exact semantic leg scans eligible publications' vectors with MongoDB's `$similarityCosine` and picks the nearest
+`candidatesPerLeg` sources, one chunk per source. Hybrid also admits up to `candidatesPerLeg` publication chunks by
+positive lexical credit, evaluates credit on vector candidates too, and measures distance for word-only finalists
+using the same cosine expression. It fuses the union by chunk with `Fusion.rank`. A typed minus never vetoes the
+vector leg. Ties at leg cuts, in the union ranks and on delivery use the port's source-key and ordinal order.
+`RetrievalQuery.under` is ignored; the audience index serves scope.
+
+A search admits up to **32,768 chunk candidates** and charges **64 MiB of returned BSON** for candidate references,
+source metadata, analyses, distances and selected bodies. Work is fetched in batches; a batch that takes the
+charge over the bound is refused. The candidate probe checks one past the bound, and neither bound gives a
+partial page or count: the adapter returns `unavailable`. These are process-read limits, not limits on the pages
+MongoDB may visit internally. Server scans still have the runtime's statement and unit deadlines (`unit-too-long`).
 
 ## Account-controlled indexing: the preference documents
 
@@ -361,8 +366,7 @@ admission (`RuntimeFailure`). `RetrievalStore.failureCode` names each by its cod
 
 ## Limits, and where this store differs from the ClickHouse index
 
-- No index of words, and a query's id prefixes are ignored ("Search rules"): ClickHouse has the server's text index
-  over the words and reads the sources under a query's prefixes.
+- No term index; query id prefixes are ignored ("Search rules").
 - A unit is bounded by what its calls declare to it ("The bound of a unit"): `putAll` beyond 12 500 small new sources
   and `purgeAll` beyond 8 333 fail `unit-too-large`. A source is projected only where a unit has the room, in
   documents and index entries, to remove, purge and replace it ("The room of one source"): one of more than 49 998
@@ -370,24 +374,23 @@ admission (`RuntimeFailure`). `RetrievalStore.failureCode` names each by its cod
   unit by its engine's block and a source's audience by nothing.
 - Audience, attributes and owners are kept as written, in the source's document, which holds 16 MiB; ClickHouse keeps
   digests of them, which always fit and are exact up to SHA-256. A chunk's text of any size the unit admits is kept
-  (cut over pages); a chunk whose distinct words do not fit a page of 8 MiB is refused.
+  (cut over pages, as is its lexical analysis).
 - Pages that lose their last name are deleted in the same unit; on ClickHouse rows that nothing names stay until
   the engine collects them.
 - A lease is judged once a unit ("Claims").
 - The accounts' preferences are documents of fixed fields in the same store, where ClickHouse takes two expressions
   over rows of the service's `control` table.
-- The layout has one number for a database, and no step that brings an earlier layout to this one: no earlier layout
-  exists.
 - A ledger document that `adopt` did not write is `stored-row`, not an `IllegalStateException`.
-- The chunks of a version are known by a digest of their UTF-8 bytes, as on PostgreSQL and ClickHouse: chunks that
-  differ only in text that cannot be encoded are one version, and such text is refused where a head is written.
+- The chunks of a version are identified by a digest of their ids, body and provenance, and the library's digest of
+  the ordered lexical segments. Unencodable text is refused when a head is written.
 - Not covered by a case: a replica set of more than one member, and a login (the owned server has neither).
 
 ## Measured
 
 While the module was designed, on a private `mongod` 8.3.17 with a cache of 1 GiB and one member, through the Python
 driver, host load 20 to 60, so times are upper figures (the scripts are not tracked). 20 000 sources of 1 to 3 chunks
-and as many vectors of 1 024 dimensions, in the documents and pages above:
+and as many vectors of 1 024 dimensions, in layout 1. These measurements do not characterize positional search
+or write costs in layout 2:
 
 | What | 200 sources in scope | 1 800 | 19 600 |
 |---|---|---|---|
@@ -405,7 +408,7 @@ and as many vectors of 1 024 dimensions, in the documents and pages above:
 
 In this module's suites, on the owned server: `putAll` of 12 500 small new sources (25 000 documents, 50 000 index
 entries), and a source of 49 998 labels replaced by one of 49 998 other labels (99 998 index entries), commit, each
-in one unit at the production bounds.
+in one unit at the production bounds after the namespace rule is established.
 
 Not measured: the read of the preference documents and the owners' filter with many accounts; a cache other than
 1 GiB; whether the planner keeps the statements' plans at other sizes; `$similarityCosine` against the in-memory
@@ -429,10 +432,10 @@ own.
   a source's document, every named page of chunks exists, and each document's `queue` is what its job and scope
   imply.
 - **What only this store has:**
-  - `MongoSearchSuite`: `words-v1` and the ranking against the in-memory index on the corpora the ClickHouse index is
-    held on, the port's longest text, the order of equal candidates of sources whose keys begin alike.
+  - `MongoSearchSuite`: shared lexical rules and fusion against the in-memory index, the port's longest text,
+    long-term equality and negation, search refusal at its read bounds, and ordering of equal candidates.
   - `MongoPagesSuite`: a head of several pages, a chunk cut over pages, a chunk of 9 MiB under the production bounds,
-    a chunk whose words do not fit a page, vectors in pages of their ordinals in any order of batches, a page deleted
+    split keys and analysis with admission charged, vectors in pages of their ordinals in any order of batches, a page deleted
     with its last name, calls that change nothing, send no write and declare nothing.
   - `MongoBoundsSuite`: what each call declares to its unit, to the document and the index entry; the refusals at the
     store's production bounds for `putAll`, `purgeAll`, a source's chunks and its document; the room of one source
