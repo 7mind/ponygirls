@@ -1,7 +1,11 @@
 package chronicle.storage.mongodb
 
+import chronicle.OwnerMutations
+import chronicle.api.{GroupInfo, GroupsResult, InviteInfo}
+import java.time.temporal.ChronoUnit
+import java.util.UUID
 import com.mongodb.client.model.Filters
-import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored}
+import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
 import scala.concurrent.duration.FiniteDuration
 import scala.jdk.CollectionConverters.*
 
@@ -9,6 +13,63 @@ private[mongodb] object Sharing {
   val members: Collection = Collection("ch_members", Vector(
     Index("user", Doc("user" -> Doc.int(1)), unique = false),
     Index("group", Doc("group" -> Doc.int(1)), unique = false)))
+
+  val groups = Collection("ch_groups", Vector.empty)
+  val invites = Collection("ch_invites", Vector(
+    Index("target_open", Doc("target" -> Doc.int(1), "accepted" -> Doc.int(1), "expires" -> Doc.int(1)), unique = false),
+    Index("group", Doc("group" -> Doc.int(1)), unique = false)))
+  val collections = Vector(groups, members, invites)
+
+  private val ListLimit = 100
+  private val ids = ContentRows.ascending
+  private def memberKey(group: UUID, user: String): String = Keys.of(Keys.id(group), Keys.text(user))
+  private def ofGroup(group: UUID) = Filters.eq("group", group.toString)
+  private def ofUser(user: String) = Filters.eq("user", user)
+  private def open(unit: ReadUnit) = Filters.and(Filters.eq("accepted", false), Filters.gt("expires", Doc.instant(unit.now)))
+
+  def groupsOf(unit: ReadUnit, user: String): GroupsResult = {
+    val listed = members.in(unit).all(Query(ofUser(user)).sorted(ids).limited(ListLimit)).map { doc =>
+      val id = StoredKeys.id(members, "group", Stored(members.name, doc).text("group"))
+      val row = group(unit, id).getOrElse(StoredKeys.broken(groups, "_id"))
+      val users = members.in(unit).all(Query(ofGroup(id)).sorted(Doc("user" -> Doc.int(1))).limited(ListLimit))
+        .map(doc => Stored(members.name, doc).text("user")).toList
+      GroupInfo(id, row.text("name"), row.text("owner"), users)
+    }.toList
+    val invitations = invites.in(unit).all(Query(Filters.and(Filters.eq("target", user), open(unit))).sorted(ids).limited(ListLimit)).map { doc =>
+      val row = Stored(invites.name, doc)
+      InviteInfo(StoredKeys.id(invites, "_id", row.id), StoredKeys.id(invites, "group", row.text("group")), user, row.instant("expires").toString)
+    }.toList
+    GroupsResult(listed, invitations)
+  }
+  def group(unit: ReadUnit, id: UUID): Option[Stored] = groups.in(unit).get(id.toString).map(Stored(groups.name, _))
+  def memberships(unit: ReadUnit, user: String): Int = Math.toIntExact(members.in(unit).count(ofUser(user), None))
+  def memberCount(unit: ReadUnit, group: UUID): Int = Math.toIntExact(members.in(unit).count(ofGroup(group), None))
+  def invitationCount(unit: ReadUnit, group: UUID): Int = Math.toIntExact(invites.in(unit).count(Filters.and(ofGroup(group), open(unit)), None))
+  def isMember(unit: ReadUnit, group: UUID, user: String): Boolean = members.in(unit).get(memberKey(group, user)).nonEmpty
+  def memberIds(unit: ReadUnit, group: UUID): Vector[String] = members.in(unit).all(Query(ofGroup(group))).map(Stored(members.name, _).id)
+  def inviteIds(unit: ReadUnit, group: UUID): Vector[String] = invites.in(unit).all(Query(ofGroup(group))).map(Stored(invites.name, _).id)
+
+  def create(unit: WriteUnit, group: UUID, owner: String, name: String): Unit =
+    groups.in(unit).insert(Doc("_id" -> Doc.text(group.toString), "owner" -> Doc.text(owner), "name" -> Doc.text(name)))
+  def add(unit: WriteUnit, group: UUID, user: String): Unit =
+    members.in(unit).insert(Doc("_id" -> Doc.text(memberKey(group, user)), "group" -> Doc.text(group.toString), "user" -> Doc.text(user)))
+  def remove(unit: WriteUnit, group: UUID, user: String): Unit = { members.in(unit).delete(memberKey(group, user)); () }
+  def invite(unit: WriteUnit, invitation: UUID, group: UUID, target: String): Unit = invites.in(unit).insert(Doc(
+    "_id" -> Doc.text(invitation.toString), "group" -> Doc.text(group.toString), "target" -> Doc.text(target),
+    "expires" -> Doc.instant(unit.now.plus(OwnerMutations.invitationHours.toLong, ChronoUnit.HOURS)), "accepted" -> Doc.flag(false)))
+  def openInvitation(unit: ReadUnit, invitation: UUID, target: String): Option[UUID] =
+    invites.in(unit).first(Query(Filters.and(Filters.eq("_id", invitation.toString), Filters.eq("target", target), open(unit))))
+      .map(doc => StoredKeys.id(invites, "group", Stored(invites.name, doc).text("group")))
+  def accept(unit: WriteUnit, invitation: UUID): Unit = {
+    invites.in(unit).update(Filters.eq("_id", invitation.toString), Doc("$set" -> Doc("accepted" -> Doc.flag(true))))
+    ()
+  }
+  def delete(unit: WriteUnit, group: UUID, memberIds: Vector[String], inviteIds: Vector[String]): Unit = {
+    memberIds.foreach(members.in(unit).delete)
+    inviteIds.foreach(invites.in(unit).delete)
+    groups.in(unit).delete(group.toString)
+    ()
+  }
 
   def peers(unit: ReadUnit, reader: String, within: Option[FiniteDuration]): Vector[String] = {
     val rows = members.in(unit)

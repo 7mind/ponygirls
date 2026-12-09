@@ -1,0 +1,88 @@
+package chronicle.storage.mongodb
+
+import chronicle.{AccountReading, AccountUnit, OwnerMutations, OwnerProfileSwitch, OwnerReindexOutcome, OwnerReindexPreview, OwnerUnit, Receipted}
+import chronicle.api.*
+import java.util.UUID
+import ponygirls.mongodb.WriteUnit
+
+private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: MongoAccountUnits, retry: OwnerRetry) extends OwnerMutations {
+  def mutate[A](owner: String)(work: OwnerUnit => A): A = storage.writing { view =>
+    units.joinChanges(view) { (accounts, changes) =>
+      accounts.mutex(owner)
+      work(new Owning(view, accounts, changes, owner))
+    }
+  }
+  def groups(user: String): GroupsResult = storage.reading(Sharing.groupsOf(_, user))
+  def receipt(owner: String, request: UUID): Result = storage.reading { view =>
+    MutationReceipts.get(view, owner, request).map(_.result).getOrElse(throw OwnerMutations.noReceipt)
+  }
+  def retryFailedPlan(owner: String): RetryFailedPlan = storage.reading(view => retry.plan(view, owner))
+  def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = throw new NotBuilt("OwnerMutations.reindexPlan", None)
+  def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = throw new NotBuilt("OwnerMutations.profileSwitchPlan", None)
+  def reindexStatus(owner: String, request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = throw new NotBuilt("OwnerMutations.reindexStatus", None)
+
+  private final class Owning(view: WriteUnit, account: AccountUnit, changes: AccountWrites, owner: String) extends OwnerUnit {
+    export account.*
+    def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = view.attempt(step)(refusal)
+    def receipted(request: UUID, digest: String, token: Option[UUID])(execute: => Result): Receipted =
+      MutationReceipts.get(view, owner, request) match {
+        case Some(stored) =>
+          OwnerMutations.bound(stored.digest, digest)
+          Receipted(stored.result, true, stored.token)
+        case None =>
+          val result = execute
+          changes.admit(1, MutationReceipts.collection.entries)
+          MutationReceipts.insert(view, owner, request, StoredMutationReceipt(digest, OwnerMutations.kept(result), token))
+          Receipted(result, false, token)
+      }
+    def memberships(user: String): Int = Sharing.memberships(view, user)
+    def created(group: UUID, name: String): Unit = {
+      changes.admit(2, Sharing.groups.entries + Sharing.members.entries)
+      Sharing.create(view, group, owner, name)
+      addMember(group)
+    }
+    def held(group: UUID): Boolean = owns(group)
+    def owns(group: UUID): Boolean = Sharing.group(view, group).exists(_.text("owner") == owner)
+    def members(group: UUID): Int = Sharing.memberCount(view, group)
+    def invitations(group: UUID): Int = Sharing.invitationCount(view, group)
+    def invited(invitation: UUID, group: UUID, target: String): Unit = {
+      changes.admit(1, Sharing.invites.entries)
+      Sharing.invite(view, invitation, group, target)
+    }
+    def invitation(invitation: UUID): Option[UUID] = Sharing.openInvitation(view, invitation, owner)
+    def accepted(invitation: UUID, group: UUID): Unit = {
+      changes.admit(1, Sharing.invites.entries)
+      if (!Sharing.isMember(view, group, owner)) {
+        changes.admit(1, Sharing.members.entries)
+        addMember(group)
+      }
+      Sharing.accept(view, invitation)
+    }
+    def removed(group: UUID, user: String): Unit = if (Sharing.isMember(view, group, user)) {
+      changes.admit(1, Sharing.members.entries)
+      Sharing.remove(view, group, user)
+      secure(1)
+    }
+    def deleted(group: UUID): Unit = if (Sharing.group(view, group).nonEmpty) {
+      val members = Sharing.memberIds(view, group)
+      val invites = Sharing.inviteIds(view, group)
+      changes.admit(1L + members.size + invites.size, Sharing.groups.entries + members.size.toLong * Sharing.members.entries + invites.size.toLong * Sharing.invites.entries)
+      Sharing.delete(view, group, members, invites)
+      secure(members.size)
+    }
+    private def addMember(group: UUID): Unit = {
+      Sharing.add(view, group, owner)
+      secure(1)
+    }
+    private def secure(members: Int): Unit = if (members > 0) changes.required {
+      changes.admit(1, Epochs.collection.entries)
+      Epochs.secure(view, members)
+    }
+    def retryJob(job: UUID): Unit = retry.one(view, changes, owner, job)
+    def retryFailed(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): RetryFailedResult =
+      retry.failed(view, changes, owner, request, targetProfile, selectionHash, confirm)
+    def purge(source: UUID): Boolean = throw new NotBuilt("OwnerUnit.purge", None)
+    def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = throw new NotBuilt("OwnerUnit.reindex", None)
+    def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = throw new NotBuilt("OwnerUnit.profileSwitch", None)
+  }
+}

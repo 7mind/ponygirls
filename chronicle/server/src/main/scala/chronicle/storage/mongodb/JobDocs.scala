@@ -22,8 +22,7 @@ import ponygirls.mongodb.{Doc, Index, MongoFailure, Query, ReadUnit, Stored, Wri
   *                     job that a case planted without them, as an older release would have queued it
   * @param consecutive its failures in a row without progress
   * @param retryEpoch the budget epoch of its annotation ledger, by which the ledger and the kept parts of a window
-  *                   are keyed. An owner's retry advances it, which is the account plane's: no unit of this storage
-  *                   does, and every job is in epoch 0 */
+  *                   are keyed. An owner's retry advances it */
 private[mongodb] final case class StoredJob(id: UUID, source: UUID, owner: String, revision: Int, profile: String, state: JobState, fence: Long, run: UUID, attempts: Int,
   until: Option[Instant], error: Option[String], failureStage: Option[IndexingStage], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long,
   waitingSince: Option[Instant], bulk: Option[Boolean], consecutive: Int, retryEpoch: Long) {
