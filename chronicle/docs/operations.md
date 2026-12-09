@@ -3619,12 +3619,23 @@ run" or "a run" without one of the two names is of an earlier run.
     archive search (the dashboard's list and its search with evidence) has a count and an exact pass of its own for an
     operand whose first pass comes back short. Its restrictions are conditions on the session rows of the statement's
     corpus and name no search row, so the lookup of metadata for each search row, which the rehearsal showed for
-    `search_sessions`, is not in its statements; how often a restriction is evaluated, and which search rows its count
-    and its exact pass read, is PostgreSQL's choice of a plan, and the timed rehearsal asked no archive search. On
+    `search_sessions`, is not in its statements; how often a restriction was evaluated, and which search rows its count
+    and its exact pass read, was PostgreSQL's choice of a plan, and the timed rehearsal asked no archive search. On
     2026-12-07 the plans of these two statements were read on the timed rehearsal's sample for the specification of a
     remedy (typed statements on a loaded host, no server; not part of this release's records): under each narrow
     restriction that was tried, in both forms, each read every search row of the table and matched it against the
-    corpus by a hash. The lexical mode has no such leg and sends neither statement (read in the code); the rehearsal
+    corpus by a hash. The two statements were rewritten after the one retrieval of pieces: the count and the exact pass
+    of an operand now ask for the search rows of each session that their corpus admits (its owner's indexing on, the
+    expression's required fields passed), by the session's id, in a subquery of its own, and nowhere else. On a suite's
+    archive of 31,820 search rows, on which the statements of before, planned with their values, scanned the table of
+    the search rows without a restriction and under each that the suite tries, the plans of the rewritten ones read
+    rows of admitted sessions alone, through the index of the search rows by session, at most once a session (a count
+    that reaches its cap stops there), planned with their values and generic, under 64 MB and 4 MB of `work_mem`
+    (`NarrowFilterLegTest`); how a session's rows are reached stays PostgreSQL's choice by cost. What the two
+    statements take on an archive of a deployment's size is not in this text: the suite holds their plans, not their
+    time. The pass through the index that precedes them is as it was, so a list under a narrow restriction still pays
+    for that walk.
+    The lexical mode has no such leg and sends neither statement (read in the code); the rehearsal
     asked no word search, and what a word search for a text of many matches does under a filter is in "Very frequent
     words in the MCP search" under [Word lists](#word-lists-migration-036). On the team's deployment on 2026-12-07,
     which ran the release before this one, a search by meaning with one tag as its filter was answered `unavailable`,
@@ -3668,10 +3679,13 @@ run" or "a run" without one of the two names is of an earlier run.
     rehearsal has that leg's first pass at 1.87 and 1.71 times the `piece` space's. In the timed rehearsal, under a
     filter that left a set within 20,000 pieces which the first pass did not fill, a search of either form waited for
     a count and an exact pass that each read every search row of the sessions that the reader could see ("What the
-    timed rehearsal measured" above). No remedy for either is built. Since the one retrieval of pieces the second, the
-    cost of the count and of the exact pass, is remedied for `search_sessions` and not for an operand of the archive
-    search: they read the search rows of the sessions that pass the filter alone; and the walk through the index
-    before the count is gone where the filter leaves at most 20,000 pieces.
+    timed rehearsal measured" above). No remedy for the first is built. The second, the cost of the count and of the
+    exact pass, is remedied: since the one retrieval of pieces for `search_sessions`, whose count and exact pass read
+    the search rows of the sessions that pass the filter alone, and for which the walk through the index before the
+    count is gone where the filter leaves at most 20,000 pieces; and after it for an operand of the archive search,
+    whose count and exact pass ask for the search rows of the sessions that pass the expression's required fields,
+    session by session ("Where that time goes" above). An operand is still walked through the index before it is
+    counted.
   - *Reclaiming a left space's tables.* They stay ("A left space's tables stay").
   - *Leg H of the upload harness at its own size* (`chronicle/scripts/upload-bounds.py`). The leg is built for both
     forms: it runs in the one that `UPLOAD_BOUNDS_FORM` names, `piece` or `text`, with no default, its assertions
