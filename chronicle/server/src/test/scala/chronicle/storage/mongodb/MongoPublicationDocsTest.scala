@@ -85,9 +85,9 @@ final class MongoPublicationDocsTest extends munit.FunSuite {
     storage.writing { unit => StagedDocs.insert(unit, bare); StagedDocs.insert(unit, whole); StagedDocs.insert(unit, elsewhere) }
     assertEquals(storage.reading(unit => (StagedDocs.get(unit, job, run), StagedDocs.get(unit, job, other), StagedDocs.get(unit, run, job))), (Some(bare), Some(whole), None))
     assertEquals(storage.reading(StagedDocs.ofJob(_, job)).toSet, Set(bare, whole))
-    assertEquals(storage.reading(StagedDocs.page(_, None, 10)).map(found => StagedDocs.key(found.job, found.run)), Vector(bare, whole, elsewhere).map(found => StagedDocs.key(found.job, found.run)).sorted)
-    val first = storage.reading(StagedDocs.page(_, None, 1))
-    assertEquals(storage.reading(StagedDocs.page(_, first.lastOption.map(found => StagedDocs.key(found.job, found.run)), 10)).size, 2)
+    assertEquals(storage.reading(StagedDocs.sweepPage(_, None, 10)).map(found => StagedDocs.key(found.job, found.run)), Vector(bare, whole, elsewhere).map(found => StagedDocs.key(found.job, found.run)).sorted)
+    val first = storage.reading(StagedDocs.sweepPage(_, None, 1))
+    assertEquals(storage.reading(StagedDocs.sweepPage(_, first.lastOption.map(found => StagedDocs.key(found.job, found.run)), 10)).size, 2)
     assertEquals(whole.point, StagedGeneration(whole.generation, StagedPhase.Pieces, 7, Some(ProblemRows.Counts(9, 4, 250)), invalid = true, lineageTags = false, Some(parent), Some(2)))
     assert(bare.point.lineageTags)
     // A unit that changes the document writes it whole under its next revision.

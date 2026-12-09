@@ -18,8 +18,7 @@ private[mongodb] object QueueStart {
     * unfinished job without a time since which it waits, or without a class, is given the missing one, the phase's
     * one time and the classification above. A value a job has is not changed.
     *
-    * It reads every unfinished job of the store, whole, and the heads of their sources: one statement on a store
-    * without unfinished jobs. It writes a document and [[Collection.entries]] index entries for each job it ends or
+    * It reads every live unfinished job of the store, whole, and the heads of their sources. It writes a document and [[Collection.entries]] index entries for each job it ends or
     * fills, and what the supersessions remove; the phase admits them with everything else of its unit, so a start
     * that would end or fill more jobs than a unit may write is refused, `UnitTooLarge`, before it writes. A process
     * that starts ends the jobs that the previous process had in work under an older revision, which are few, and
@@ -28,8 +27,7 @@ private[mongodb] object QueueStart {
     val unfinished = JobDocs.read(unit, JobDocs.Unfinished)
     if (unfinished.isEmpty) JobStart.none else {
       val sources = Sources.all(unit, unfinished.map(_.source).distinct)
-      val (older, current) = unfinished.filterNot(job => sources.get(job.source).exists(_.tombstone))
-        .partition(job => sources.get(job.source).exists(_.head > job.revision))
+      val (older, current) = unfinished.partition(job => sources.get(job.source).exists(_.head > job.revision))
       val ended = JobDocs.superseding(unit, older, checkpoints)
       val missing = current.filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
       val cohort = rebuilds(unit, missing.filter(_.bulk.isEmpty))
@@ -45,15 +43,15 @@ private[mongodb] object QueueStart {
     * `migration-required` on a store that no start of this release laid out. The unit writes every unfinished job,
     * a document and [[Collection.entries]] index entries each: they are counted first, and a renewal beyond `bounds`
     * is refused, `UnitTooLarge`, before it reads or writes one: production's bounds admit the renewal of 20 000
-    * unfinished jobs. The jobs it admitted are then read, whole (some half a KiB each): the writes are two uniform
-    * updates that select by a job's fields, and a job whose document the storage did not write so would be passed
-    * over by them, so such a document fails the unit, `stored-row`, before it writes. */
+    * live unfinished jobs. The jobs it admitted are then read, whole (some half a KiB each), for classification
+    * and to select the writes by id without re-reading the purge queue in an update. */
   def reseed(unit: WriteUnit, bounds: UnitBounds): ClaimOrderReseed = {
     Layout.require(unit)
-    val jobs = JobDocs.count(unit, JobDocs.Unfinished)
+    val view = new JobDocs.View(unit, None)
+    val jobs = view.count(JobDocs.Unfinished)
     bounds.admit(jobs, jobs * JobDocs.collection.entries)
-    val cohort = rebuilds(unit, JobDocs.read(unit, JobDocs.Unfinished)).toVector.map(_.toString).sorted
-    val (written, bulk) = JobDocs.reseed(unit, unit.now, cohort)
+    val selected = view.read(JobDocs.Unfinished)
+    val (written, bulk) = JobDocs.reseed(unit, unit.now, selected, rebuilds(unit, selected))
     ClaimOrderReseed(Math.toIntExact(written), Math.toIntExact(bulk))
   }
 }

@@ -24,8 +24,9 @@ private[mongodb] final case class Naming(receipt: IngestReceipt, documents: Long
 /** The units of an ingest (`SessionArchive.ingest`).
   *
   * '''The decision''' ([[decide]]) is one function of a unit's state, in PostgreSQL's order: `unauthorized` an owner
-  * that is no enabled user; `gone` a purged source; under a request id that the source holds a receipt for, that receipt, or `conflict` when
-  * it was given for another payload; `unavailable` a target profile that this deployment does not execute, while the
+  * that is no enabled user; under a request id that the source holds a receipt for, that receipt, or `conflict` when
+  * it was given for another payload, even after purge; `gone` a purged source without a matching request id;
+  * `unavailable` a target profile that this deployment does not execute, while the
   * owner's indexing is on; `conflict` a head that is not the request's expected
   * revision; `too-large` a source at the last revision a source can have. A unit that only reads decides first, so
   * that a request that is refused or repeated enters no writers' queue, and so that the content is cut for the head
@@ -103,12 +104,12 @@ private[mongodb] object Ingest {
   def decide(unit: ReadUnit, catalog: IndexProfileCatalog, indexing: => Indexing, owner: String, key: String, request: IngestRequest, digest: String): Ingested = {
     Check(Users.get(unit, owner).exists(_.enabled), "unauthorized", "owner disabled")
     val source = Sources.keyed(unit, owner, key)
-    source.foreach(known => Check(!known.tombstone, "gone", "source purged; use a new collector namespace to restore"))
     source.flatMap(known => Receipts.get(unit, known.id, request.requestId)) match {
       case Some(bound) =>
         Check(bound.digest == digest, "conflict", "request ID bound to different payload")
         Ingested.Replayed(bound.receipt)
       case None =>
+        source.foreach(known => Check(!known.tombstone, "gone", "source purged; use a new collector namespace to restore"))
         // The owner's target, admitted as `Database.ingestTarget` admits it: a profile that this deployment does not
         // execute refuses the ingest while the owner's indexing is on.
         val target = Targets.get(unit, owner).getOrElse(throw DomainError("internal", "missing owner target profile"))
