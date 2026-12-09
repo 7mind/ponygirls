@@ -30,9 +30,10 @@ was measured.
 - `WriteUnit.attempt(step)(refusal)` is a logical savepoint within the same transaction. Reads see the step's
   writes; a successful step keeps them. For a failure the caller names, the unit undoes every write since entry,
   newest first, before invoking `refusal`. This restores document ids and fields and frees unique keys, including
-  for writes made by another adapter through the same unit. Earlier writes stay. Attempts nest; an unnamed failure
-  propagates and nothing commits if it escapes the unit. Driver and runtime failures are not refusals. If undo
-  fails, the unit cannot commit. An undone write still counts for `wrote` and for the head at commit.
+  for writes made by another adapter through the same unit. Earlier writes stay. Attempts nest. A failure that neither the step nor an
+  enclosing attempt names prevents commit even if the unit's work catches it. Driver and runtime failures are not
+  refusals. If undo fails, the unit cannot commit. An undone write still counts for `wrote` and for the head at
+  commit.
 - `Doc` and `Stored`: the values of a stored document with explicit BSON types, and their reads, which fail
   `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds. A vector of
   single-precision numbers is BSON's binary vector (`Doc.vector`), which the server's `$similarityCosine` reads.
@@ -129,13 +130,21 @@ declares what it is about to write to the unit (`WriteUnit.admit(documents, inde
 its stores declare and fails `unit-too-large` beyond the bound of the store's limits, before the write is sent. The
 runtime counts nothing by itself outside an attempt.
 
-Inside an attempt, declare the step's writes there, including secondary and multikey index entries as usual. Even
-without a declaration, the journal counts at least one document and its `_id` entry per document it inserts,
-replaces, updates or deletes. It holds at most `min(unitDocuments, unitIndexEntries)` preimages or inserted ids
-across all active steps, each at most one BSON document (16 MiB). Undo charges the same counts again against the
-remaining unit budget, including declarations made for those writes: it does not refund the forward charges. A
-refused inner step that was already undone is not replayed or charged again by the outer step. These limits can
-therefore refuse undo even when the forward write fit; the transaction then aborts.
+An attempt also measures its writes, even without declarations. On the first journaled change to a collection it
+reads its installed indexes (`listIndexes`). Each document costs its `_id` entry and its indexed values, counting
+array elements along the index's field paths; a replacement counts both its new entries and the old entries it
+removes. This is the runtime's logical indexed-value count, not an estimate of storage-engine bytes. Declarations
+inside a step cover its writes, including nested writes, without charging them twice. Undo charges its writes
+against the remaining unit budget; it does not refund the forward charges. A refused inner step that was already
+undone is not replayed or charged again by the outer step.
+
+The journal holds at most `min(unitDocuments, unitIndexEntries)` preimages or inserted ids across all active steps,
+each at most one BSON document (16 MiB). For a stable filter, a batch update captures preimages and runs the
+original `updateMany`, leaving index choice and update order to the server. When several rows may exchange unique
+keys, undo deletes those rows before reinserting their preimages, and counts both writes. A predicate that uses
+randomness, the statement clock or user code cannot be rerun to identify the same preimages: the unit tests it
+row by row in the write that returns each preimage. Undo can exceed a bound even when the step fit; the transaction
+then aborts.
 
 ## What was measured
 

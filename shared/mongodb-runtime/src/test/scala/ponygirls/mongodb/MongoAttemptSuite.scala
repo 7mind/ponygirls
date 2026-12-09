@@ -149,4 +149,81 @@ class MongoAttemptSuite extends ServerSuite {
     } }
     assertEquals(failure.failureClass, StorageFailureClass.UnitTooLarge); assertEquals(store.read(_.head), 0L); assertEquals(db.rows("u") ++ db.rows("t"), Vector.empty)
   }
+
+  database.test("catching an unnamed failure in work cannot commit the attempted row or the head") { db =>
+    val store = db.store()
+    val problem = new IllegalArgumentException("unnamed")
+    val error = intercept[IllegalArgumentException] { store.write { unit =>
+      val caught = intercept[IllegalArgumentException] { unit.attempt[Unit] { unit.in("t").insert(row("a", 1)); throw problem }(PartialFunction.empty) }
+      assert(caught eq problem)
+    } }
+    assert(error eq problem); assertEquals(store.read(unit => (unit.head, rows(unit))), (0L, Vector.empty[BsonDocument]))
+  }
+
+  database.test("reentering the store is a runtime failure, not a catch-all refusal") { db =>
+    val store = db.store()
+    intercept[IllegalStateException] { store.write { unit =>
+      unit.in("t").insert(row("a", 1)); unit.attempt(store.read(_.head)) { case _ => fail("reentry treated as refusal") }
+    } }
+    assertEquals(store.read(unit => (unit.head, rows(unit))), (0L, Vector.empty[BsonDocument]))
+  }
+
+  database.test("a parent's declaration covers a kept inner write once in each direction") { db =>
+    val store = db.store(ServerSuite.Limits.copy(unitDocuments = 2, unitIndexEntries = 2)); store.direct.prepare()
+    store.write { unit => unit.attempt[Unit] {
+      unit.admit(1, 1); unit.attempt(unit.in("t").insert(row("a", 1)))(PartialFunction.empty); throw Refused
+    } { case Refused => () } }
+    assertEquals(store.read(unit => (unit.head, rows(unit))), (1L, Vector.empty[BsonDocument]))
+  }
+
+  database.test("undeclared inserts and their inverses count ordinary and multikey secondary entries") { db =>
+    val store = db.store(ServerSuite.Limits.copy(unitDocuments = 2, unitIndexEntries = 3)); store.direct.prepare()
+    store.direct.ensure("t", Seq(Index("by_n", Indexes.ascending("n"), false)))
+    val failure = intercept[StorageFailure] { store.write { unit => unit.attempt[Unit] {
+      unit.in("t").insert(row("a", 1)); throw Refused
+    } { case _ => fail("the inverse did not count its secondary entry") } } }
+    assertEquals(failure.failureClass, StorageFailureClass.UnitTooLarge)
+    val beforeRefusal = intercept[StorageFailure] { store.write { unit => unit.attempt[Unit] {
+      unit.in("t").insert(Doc("_id" -> Doc.text("a"), "n" -> Doc.texts(List("a", "b", "c"))))
+    } { case _ => fail("multikey bound treated as refusal") } } }
+    assertEquals(beforeRefusal.failureClass, StorageFailureClass.UnitTooLarge)
+    assertEquals(store.read(unit => (unit.head, rows(unit))), (0L, Vector.empty[BsonDocument]))
+  }
+
+  database.test("a batch update can free a unique key before a later row takes it, also inside an attempt") { db =>
+    val store = db.store(); store.direct.ensure("t", Seq(Index("unique_n", Indexes.ascending("n"), true)))
+    val initial = List(row("b", 2), row("a", 1))
+    def move(view: Writes): Long = view.updateAll(all, Updates.inc("n", 1))
+    store.write(_.in("t").insertAll(initial)); assertEquals(store.write(unit => move(unit.in("t"))), 2L)
+    val expected = store.read(rows)
+    store.write { unit => unit.in("t").deleteAll(all); unit.in("t").insertAll(initial); assertEquals(unit.attempt(move(unit.in("t")))(PartialFunction.empty), 2L) }
+    assertEquals(store.read(rows), expected)
+    store.write { unit => unit.attempt[Unit] { assertEquals(move(unit.in("t")), 2L); throw Refused } { case Refused => () } }
+    assertEquals(store.read(rows), expected)
+  }
+
+  database.test("a compound multikey replacement counts retained keys once and removed keys as well as added keys") { db =>
+    val store = db.store(ServerSuite.Limits.copy(unitDocuments = 2, unitIndexEntries = 8)); store.direct.prepare()
+    store.direct.ensure("t", Seq(Index("items", Indexes.ascending("items.x", "items.y"), false)))
+    def doc(values: String*) = Doc("_id" -> Doc.text("a"), "items" -> Doc.array(values.map(v => Doc("x" -> Doc.text(v), "y" -> Doc.int(1)))))
+    val original = doc("x", "y"); store.write(_.in("t").insert(original))
+    store.write { unit =>
+      unit.attempt[Unit] { unit.in("t").put(doc("y", "z")); throw Refused } { case Refused => () }
+      assertEquals(intercept[StorageFailure](unit.admit(0, 1)).failureClass, StorageFailureClass.UnitTooLarge)
+    }
+    assertEquals(store.read(rows), Vector(original))
+  }
+
+  database.test("a volatile batch predicate is tested in the write that captures the positional update's preimage") { db =>
+    val store = db.store(); val before = original.map(_.clone().append("items", Doc.texts(List("x", "y"))))
+    store.write { unit =>
+      val view = unit.in("t"); view.insertAll(before)
+      unit.attempt[Unit] {
+        val selected = Filters.and(Filters.eq("items", "y"), Doc("$sampleRate" -> Doc.double(1.0)))
+        assertEquals(view.updateAll(selected, Updates.set("items.$", "z")), 2L)
+        assertEquals(view.count(Filters.eq("items.1", "z"), None), 2L); throw Refused
+      } { case Refused => () }
+    }
+    assertEquals(store.read(rows), before)
+  }
 }

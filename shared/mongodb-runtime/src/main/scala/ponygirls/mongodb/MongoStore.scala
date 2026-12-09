@@ -14,6 +14,8 @@ import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 import scala.util.control.NonFatal
 
+private[mongodb] final class ReentrantUnit extends IllegalStateException("a unit of work inside a unit of work of the same thread")
+
 /** Finite admission of blocking callers: `maxActive` run at once, `maxQueued` wait in arrival order, a waiter gives up
   * after `queueTimeout` (`admission-timeout`), a caller beyond both is refused (`admission-full`), and a closed gate
   * refuses every caller (`runtime-closed`). */
@@ -118,7 +120,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     alone(readers.run(try work catch { case NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.Work, aged = false) }))
 
   private def alone[A](work: => A): A = {
-    if (inside.get != null) throw new IllegalStateException("a unit of work inside a unit of work of the same thread")
+    if (inside.get != null) throw new ReentrantUnit
     inside.set(java.lang.Boolean.TRUE)
     try work finally inside.remove()
   }

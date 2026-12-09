@@ -1,5 +1,6 @@
 package ponygirls.mongodb
 
+import com.mongodb.MongoCommandException
 import com.mongodb.client.{ClientSession, MongoCollection, MongoDatabase}
 import com.mongodb.client.model.{Filters, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions, ReplaceOptions, ReturnDocument, UpdateOptions}
 import java.time.Instant
@@ -8,6 +9,7 @@ import org.bson.{BsonArray, BsonDocument, BsonInt64, BsonString, BsonValue, RawB
 import org.bson.codecs.BsonDocumentCodec
 import org.bson.conversions.Bson
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.collection.mutable
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
 
@@ -101,10 +103,11 @@ sealed trait WriteUnit extends ReadUnit {
   /** Runs a step in this transaction. Reads see its writes and a successful step keeps them. For a failure named
     * by `refusal`, first undo every write through this unit since entry, newest first, then return `refusal`'s
     * answer. Documents (including ids and fields) and unique keys are as at entry. Earlier and later writes stay.
-    * Attempts nest; an unnamed failure propagates, and if it escapes the work nothing commits. Store, driver and
+    * Attempts nest; a failure not named by this or an enclosing attempt propagates and precludes commit. Store, driver and
     * runtime failures are never refusals. A failed undo precludes commit. Even undone writes set [[wrote]] and
-    * move the head at commit. Both directions count against the unit's limits: the step's declarations, with at
-    * least one document and `_id` entry per journaled change, are charged again on undo. The journal holds at most
+    * move the head at commit. Both directions count against the unit's limits: declared room is used once across nested
+    * steps; each document and its indexed values (including multikey entries) count even without a declaration,
+    * and undo is charged for its writes as well. The journal holds at most
     * one prior BSON document or id per such change (each at most [[MongoStore.DocumentBytes]]). Beyond a bound
     * the unit fails `unit-too-large`, not a refusal. */
   def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A
@@ -128,6 +131,7 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
   private var indexEntries = 0L
   def wrote: Boolean = written
   private val attempts = new Attempts(charge)
+  private val layouts = mutable.Map.empty[String, IndexEntries]
   def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = attempts.attempt(step)(refusal)
   private[mongodb] def check(): Unit = attempts.check()
   def admit(documents: Long, indexEntries: Long): Unit = attempts.declare(documents, indexEntries)
@@ -188,6 +192,15 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
 
   private final class View(val name: String) extends Writes {
     private val collection = raw(name)
+    // listIndexes is not a transaction command. A collection touched in this snapshot is locked against DDL;
+    // a collection just created by this transaction has no visible catalog entry yet and only the _id index.
+    private def layout: IndexEntries = layouts.getOrElseUpdate(name, {
+      val specs = try {
+        val cursor = collection.listIndexes(classOf[BsonDocument]).maxTime(bound(None), TimeUnit.MILLISECONDS).iterator()
+        try cursor.asScala.toVector finally cursor.close()
+      } catch { case missing: MongoCommandException if missing.getErrorCode == OpenUnit.NamespaceNotFound => Vector.empty }
+      new IndexEntries(specs, limits.unitIndexEntries)
+    })
     private def found(query: Query) = {
       val answer = collection.find(session, query.filter).maxTime(bound(query.within), TimeUnit.MILLISECONDS)
       query.sort.foreach(answer.sort)
@@ -221,16 +234,21 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
       if (attempts.active) journaled else ordinary
     }
     private def key(doc: BsonDocument): Bson = Filters.eq("_id", doc.get("_id"))
-    private def added(id: BsonValue): Unit = {
-      val query = new RawBsonDocument(Doc("_id" -> id), new BsonDocumentCodec())
-      attempts.record { writes(); require(collection.deleteOne(session, query).getDeletedCount == 1, "inserted document missing at undo") }
+    private def after(id: BsonValue): BsonDocument = first(Query(Filters.eq("_id", id))).getOrElse(throw new IllegalStateException("written document missing in its transaction"))
+    private def added(document: BsonDocument): Unit = {
+      val query = new RawBsonDocument(Doc("_id" -> document.get("_id")), new BsonDocumentCodec())
+      attempts.record(layout.cost(None, Some(document))) { writes(); require(collection.deleteOne(session, query).getDeletedCount == 1, "inserted document missing at undo") }
     }
-    private def replaced(before: BsonDocument): Unit = attempts.record {
+    private def replace(before: BsonDocument): Unit = {
       writes(); require(collection.replaceOne(session, key(before), before).getMatchedCount == 1, "changed document missing at undo")
     }
-    private def removed(before: BsonDocument): Unit = attempts.record { writes(); collection.insertOne(session, before); () }
+    private def replaced(before: BsonDocument, next: => BsonDocument): Unit = {
+      val cost = if (layout.hasSecondary) layout.cost(Some(before), Some(next)) else 1L
+      attempts.record(cost)(replace(before))
+    }
+    private def removed(before: BsonDocument): Unit = attempts.record(layout.cost(Some(before), None)) { writes(); collection.insertOne(session, before); () }
     def insert(document: BsonDocument): Unit = sent { collection.insertOne(session, identified(document)); () } {
-      collection.insertOne(session, identified(document)); added(document.get("_id"))
+      collection.insertOne(session, identified(document)); added(document)
     }
     def insertAll(documents: Seq[BsonDocument]): Unit = if (documents.nonEmpty) {
       // Do not materialize an unbounded batch of ids before enforcing the journal's bound.
@@ -241,22 +259,71 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
       collection.replaceOne(session, key(identified(document)), document, new ReplaceOptions().upsert(true)); ()
     } {
       val before = collection.findOneAndReplace(session, key(identified(document)), document, new FindOneAndReplaceOptions().upsert(true).maxTime(bound(None), TimeUnit.MILLISECONDS))
-      if (before == null) added(document.get("_id")) else replaced(before)
+      if (before == null) added(document) else replaced(before, document)
     }
     private def changed(filter: Bson, update: Bson, options: FindOneAndUpdateOptions): Option[BsonDocument] = {
       val before = Option(collection.findOneAndUpdate(session, filter, update, options.maxTime(bound(None), TimeUnit.MILLISECONDS)))
-      before.foreach(replaced)
+      before.foreach(doc => replaced(doc, after(doc.get("_id"))))
       before
     }
     def update(filter: Bson, update: Bson): Boolean = sent(collection.updateOne(session, filter, update).getMatchedCount > 0) {
       changed(filter, update, new FindOneAndUpdateOptions()).isDefined
     }
     def updateAll(filter: Bson, update: Bson): Long = sent(collection.updateMany(session, filter, update).getMatchedCount) {
-      // Advance by immutable _id, so even an update that still matches is applied exactly once. Expression
-      // comparison (unlike query $gt) includes ids of *other* BSON types. The server applies the original
-      // predicate to the row it updates, including positional array matches, and returns that exact preimage.
-      val options = new FindOneAndUpdateOptions().sort(Doc("_id" -> Doc.int(1)))
-      eachMatch(filter)(selected => changed(selected, update, options))
+      val predicate = filter.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry)
+      if (volatileFilter(predicate)) {
+        // Such a predicate cannot be run twice to discover the preimages of a bulk command. Traverse immutable
+        // record ids and let the server test each row once, in the very call that changes it and returns its image.
+        var matched = 0L
+        var scanned = false
+        foreach(Query.all.hinted(Doc("$natural" -> Doc.int(1))).projected(Doc("_id" -> Doc.int(1)))) { doc =>
+          scanned = true
+          if (changed(Filters.and(key(doc), predicate), update, new FindOneAndUpdateOptions()).isDefined) matched += 1
+        }
+        if (scanned) matched else collection.updateMany(session, predicate, update).getMatchedCount
+      } else {
+        // Capture without prescribing the update's plan or its visitation order: an earlier row of the native
+        // updateMany can free a unique key a later row takes. Charge each preimage before retaining it.
+        val images = mutable.ArrayBuffer.empty[(BsonDocument, Long)]
+        foreach(Query(predicate)) { before =>
+          val cost = layout.cost(Some(before), None)
+          attempts.observe(1, cost); images += ((before, cost))
+        }
+        val result = collection.updateMany(session, predicate, update)
+        require(result.getMatchedCount == images.size, "batch update and its preimages disagree in one snapshot")
+        val clearFirst = images.size > 1 && layout.hasUniqueSecondary
+        var extraEntries = 0L
+        var changedImages = 0L
+        images.foreach { (before, oldCost) =>
+          val next = after(before.get("_id"))
+          if (before != next || bytes(before) != bytes(next)) changedImages += 1
+          val cost = layout.cost(Some(before), Some(next))
+          attempts.observe(0, cost - oldCost)
+          if (clearFirst) extraEntries += oldCost + layout.cost(None, Some(next)) - cost
+        }
+        // Equal *match counts* alone cannot prove there was no write outside the captured set. Compare BSON
+        // (including field order) and account for every modification the server actually reported.
+        require(changedImages == result.getModifiedCount, "batch update changed documents outside its preimages")
+        if (images.nonEmpty) attempts.inverse {
+          if (clearFirst) {
+            // A find need not visit these rows in the plan order of updateMany. Release all their unique keys
+            // before restoring any; charge the actual delete + insert rather than one replacement per row.
+            charge(images.size.toLong, extraEntries)
+            images.reverseIterator.foreach { (doc, _) => writes(); require(collection.deleteOne(session, key(doc)).getDeletedCount == 1, "batch document missing at undo") }
+            images.iterator.foreach { (doc, _) => writes(); collection.insertOne(session, doc) }
+          } else images.reverseIterator.foreach((doc, _) => replace(doc))
+        }
+        result.getMatchedCount
+      }
+    }
+    private def bytes(doc: BsonDocument): java.nio.ByteBuffer = new RawBsonDocument(doc, new BsonDocumentCodec()).getByteBuffer.asNIO()
+    private def volatileFilter(value: BsonValue): Boolean = value match {
+      case doc: BsonDocument => doc.entrySet().asScala.exists { field =>
+        OpenUnit.VolatileOperators(field.getKey) || volatileFilter(field.getValue)
+      }
+      case array: BsonArray => array.iterator().asScala.exists(volatileFilter)
+      case text: BsonString => OpenUnit.StatementVariables(text.getValue.takeWhile(_ != '.'))
+      case _ => false
     }
     private def eachMatch(filter: Bson)(change: Bson => Option[BsonDocument]): Long = {
       var matched = 0L
@@ -275,7 +342,8 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
       require(!changes.isEmpty && changes.getFirstKey.startsWith("$"), "an upsert specifies update operators")
       val answer = database.runCommand(session, Doc("findAndModify" -> Doc.text(name), "query" -> filter.toBsonDocument(classOf[BsonDocument], database.getCodecRegistry),
         "update" -> changes, "upsert" -> Doc.flag(true), "maxTimeMS" -> Doc.long(bound(None))), classOf[BsonDocument])
-      if (answer.get("value").isNull) added(answer.getDocument("lastErrorObject").get("upserted")) else replaced(answer.getDocument("value"))
+      if (answer.get("value").isNull) added(after(answer.getDocument("lastErrorObject").get("upserted")))
+      else { val before = answer.getDocument("value"); replaced(before, after(before.get("_id"))) }
     }
     def updated(filter: Bson, update: Bson): Option[BsonDocument] = sent {
       Option(collection.findOneAndUpdate(session, filter, update, new FindOneAndUpdateOptions().returnDocument(ReturnDocument.AFTER).maxTime(bound(None), TimeUnit.MILLISECONDS)))
@@ -293,4 +361,10 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
       eachMatch(filter)(selected => remove(selected, options))
     }
   }
+}
+
+private object OpenUnit {
+  val VolatileOperators = Set("$rand", "$sampleRate", "$where", "$function", "$accumulator", "$meta")
+  val StatementVariables = Set("$$NOW", "$$CLUSTER_TIME", "$$USER_ROLES")
+  val NamespaceNotFound = 26
 }
