@@ -5,7 +5,7 @@ import cats.effect.unsafe.implicits.global
 import io.circe.parser.parse
 import java.io.IOException
 import java.nio.file.{Files,Path}
-import scala.util.{Try,Using}
+import scala.util.{Failure,Success,Try,Using}
 
 object PayloadsContract:
   val limits = Limits()
@@ -13,11 +13,16 @@ object PayloadsContract:
   trait Leg:
     def resource: Resource[IO,Payloads]
 
+  /** Owns one backing store; the inner resource can close and reopen its payload adapter. */
+  trait Persistent extends Leg:
+    def owned: Resource[IO,Resource[IO,Payloads]]
+    final def resource: Resource[IO,Payloads] = owned.flatMap(identity)
+
   /** A leg with physical namespace entries and the file-system publication fault windows. */
-  trait Filesystem extends Leg:
+  trait Filesystem extends Persistent:
     def directory: Resource[IO,Path]
     def at(root: Path): Resource[IO,Payloads]
-    final def resource: Resource[IO,Payloads] = directory.flatMap(at)
+    final def owned: Resource[IO,Resource[IO,Payloads]] = directory.map(at)
 
 abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuite:
   import PayloadsContract.*
@@ -59,6 +64,12 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     val result = Try(p.open(a,path))
     result.foreach(_.close())
     assert(result.isFailure,s"opened $path")
+  private def unavailableOpen(p: Payloads, a: Artifact, path: String): Unit =
+    Try(p.open(a,path)) match
+      case Failure(_: IOException) => () // The file route maps I/O errors to unavailable.
+      case Failure(error: DomainError) => assertEquals(error.code,"unavailable")
+      case Failure(error) => throw error
+      case Success(opened) => opened.close(); fail(s"opened $path")
 
   test("initialize prepares namespaces and preserves staged and live content when repeated") { run { p =>
     val staged = specimen()
@@ -85,10 +96,15 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
   test("stage and sidecar can be repeated without resetting staged bytes or touching live bytes") { run { p =>
     val staged = specimen()
     val live = specimen()
-    stageFull(p,staged); stageFull(p,live)
+    p.stage(staged); p.sidecar(staged); p.write(staged,filePath,0,first)
+    stageFull(p,live)
     val ready = publish(p,live)
+    val kept = receipt(staged,0,first)
+    assert(!p.structureComplete(staged,false))
+    assert(p.receiptValid(staged,kept))
     p.stage(staged); p.sidecar(staged)
-    assert(p.complete(staged,false))
+    assert(p.receiptValid(staged,kept))
+    assert(!p.structureComplete(staged,false))
     p.stage(ready); p.sidecar(ready)
     assertEquals(contents(p,ready),bytes.toVector)
   }}
@@ -106,6 +122,24 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
     p.write(a,filePath,middle,replace)
     assert(p.complete(a,false))
     assertEquals(contents(p,publish(p,a)),bytes.toVector)
+  }}
+  test("a matching logical zero gap can be published with only the final range written") { run { p =>
+    val gap = new Array[Byte](limits.chunkBytes)
+    val offset = gap.length.toLong
+    val a = artifact(Vector(file(filePath,gap ++ last)))
+    val tail = receipt(a,offset,last)
+    p.stage(a)
+    p.write(a,filePath,offset,last)
+    p.stage(a)
+    p.truncateTo(a,filePath,tail.offset + tail.length)
+    assert(p.receiptValid(a,tail))
+    assert(p.complete(a,false))
+    val ready = publish(p,a)
+    Using.resource(p.open(ready,filePath)) { opened =>
+      assertEquals(opened.size(),offset + last.length)
+      assert(java.util.Arrays.equals(opened.read(0,gap.length),gap))
+      assertEquals(opened.read(offset,last.length).toVector,last.toVector)
+    }
   }}
   test("receipt validity requires staged bytes at the exact offset, length and digest") { run { p =>
     val a = specimen()
@@ -164,8 +198,11 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
   test("publication moves the complete tree from staged to readable live content") { run { p =>
     val a = specimen()
     stageFull(p,a)
-    refusesOpen(p,a,filePath)
+    val staged = receipt(a,0,bytes)
+    assert(p.receiptValid(a,staged))
+    unavailableOpen(p,a,filePath)
     val ready = publish(p,a)
+    assert(!p.receiptValid(a,staged))
     assert(!p.structureComplete(a,false))
     assert(!p.complete(a,false))
     assert(p.structureComplete(a,true))
@@ -253,8 +290,36 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
   }}
 
   leg match
+    case persistent: Persistent => persistenceCases(persistent)
+    case _ => ()
+  leg match
     case fs: Filesystem => filesystemCases(fs)
     case _ => ()
+
+  private def persistenceCases(persistent: Persistent): Unit =
+    test("persistent: reopening preserves staged ranges and a publication without a ready mark") {
+      val staged = specimen()
+      val pending = specimen().copy(state=UploadState.Publishing)
+      val kept = receipt(staged,0,first)
+      val promoted = receipt(pending,0,bytes)
+      persistent.owned.use { open =>
+        open.use(p => IO.blocking {
+          p.initialize()
+          p.stage(staged); p.sidecar(staged); p.write(staged,filePath,0,first)
+          stageFull(p,pending)
+          p.publish(pending,NoFaults.apply)
+        }) *> open.use(p => IO.blocking {
+          p.initialize()
+          assert(p.receiptValid(staged,kept))
+          assert(!p.structureComplete(staged,false))
+          assert(p.complete(pending,true))
+          assert(!p.structureComplete(pending,false))
+          assert(!p.receiptValid(pending,promoted))
+          p.forceLive(pending,NoFaults.apply)
+          assertEquals(contents(p,pending.copy(state=UploadState.Ready)),bytes.toVector)
+        })
+      }.unsafeRunSync()
+    }
 
   private def filesystemCases(fs: Filesystem): Unit =
     def onDisk(body: (Payloads,Path) => Unit): Unit = fs.directory.use { path =>
@@ -317,7 +382,7 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
           }}
         }.unsafeRunSync()
       }
-    test("file system: an altered live file is checked for size at open, not rehashed") { onDisk { (p,root) =>
+    test("file system: a listed live file is size-checked, not rehashed, and unavailable if missing") { onDisk { (p,root) =>
       val a = specimen()
       stageFull(p,a)
       val ready = publish(p,a)
@@ -332,6 +397,8 @@ abstract class PayloadsContract(leg: PayloadsContract.Leg) extends munit.FunSuit
       stageFull(p,a)
       assertEquals(contents(p,publish(p,a)),bytes.toVector)
       assert(!p.complete(a,false))
+      Files.delete(liveFile)
+      unavailableOpen(p,ready,filePath)
     }}
     test("file system: payload open never follows a link to another artifact") { onDisk { (p,root) =>
       val a = specimen()

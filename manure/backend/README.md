@@ -807,9 +807,10 @@ earlier-schema cases of `RuntimePostgresSuite`, `PostgresAdmissionSuite`, `Acqui
 needs the owned clusters of `manure/scripts/test-backend.sh` and fails without them; none skips.
 
 `PayloadsContract` exercises the byte port directly, without a metadata store. The `FilesystemPayloadsSuite`
-leg uses an owned temporary root. Its file-system capability adds cases for physical staging records, confinement,
-alteration of a live file and reopening at the publication fault points; the latter are process interruption
-checks, not a simulation of power loss.
+leg uses an owned temporary root. Persistent legs also reopen their payload adapter on the same backing store to
+check staging and publication before the ready mark. The file-system capability adds cases for physical staging
+records, confinement, missing or altered live files and reopening at the POSIX publication fault points; the latter
+are process interruption checks, not a simulation of power loss.
 
 The ClickHouse leg (`ClickHouseLeg`, with suites in `storage/clickhouse/ClickHouseLegs.scala`) uses one database
 per case on the runner’s owned ClickHouse server. `RootMigrationContract` exercises the post-receipt write fence
