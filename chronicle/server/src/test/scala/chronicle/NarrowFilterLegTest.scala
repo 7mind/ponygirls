@@ -1,8 +1,11 @@
 package chronicle
 
+import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import io.circe.Json
+import java.sql.Connection
 import java.util.UUID
+import ponygirls.retrieval.CandidatePolicy
 import scala.concurrent.duration.*
 import scala.util.Try
 
@@ -22,6 +25,10 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=20.minutes
   private val east=List(1.0,0.0,0.0)
   private val west=List(-1.0,0.0,0.0)
+  /** The vector of a request's second term, where a case gives its terms two. */
+  private val second=List(0.6,0.8,0.0)
+  /** A unit vector at angle `theta` from `east`, turned by `turn` around it. */
+  private def at(theta: Double,turn: Double): List[Double] = List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
   private val roomy="64MB"
   private val tight="4MB"
   private def stored(s: PostgresStore): StoredVector = PostgresAdapter.stored(s.db,s.config)
@@ -81,6 +88,79 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       if(search) index.sourceSearch(reader,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,ArchiveSearchPolicy.maximumPageSize,false),parsed,vectors,ReadBudget.unrestricted).page
       else index.browse(reader,listed(expression),parsed,vectors)
   }
+
+  // ---- The statements of before the unit ----
+
+  /** A statement with its arguments. */
+  private final case class Statement(sql: String,args: List[Sql.Param]) {
+    /** The same statement for another reader: a statement's first three arguments are its reader, of the corpus. */
+    def of(reader: String): Statement = { assertEquals(args.take(3),List[Sql.Param]("a","a","a")); copy(args=List.fill[Sql.Param](3)(reader)++args.drop(3)) }
+  }
+  private def statement(sent: SentStatements.Sent): Statement = Statement(sent.sql,bound(sent))
+  /** History, not the product's text: the rows that the count and an exact leg read at 2ee7ebf2f, the unit's base,
+    * verbatim (ArchiveIndex.scala: `published` at :495, the count at :519, the exact legs of the two forms at :577
+    * and :583, with StoredVector.Text.referred and exact as they are): the corpus's sessions joined with the search
+    * rows by an ordinary join. `restrictions` is the text of the expression's required fields, which the statements
+    * write there. */
+  private val piecesBefore="corpus c JOIN ch_search_chunks ch ON ch.session_id=c.id AND (c.indexing_allowed AND (c.published=ch.generation OR (SELECT true FROM ch_lineage_segments held_m WHERE held_m.lineage=c.lineage AND held_m.origin=ch.generation AND held_m.since<=c.lineage_version AND (held_m.until IS NULL OR held_m.until>c.lineage_version) AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1)))"
+  private val profileBefore="EXISTS(SELECT compatible.embedding_space FROM ch_index_profiles compatible WHERE compatible.profile=ch.profile AND compatible.policy IN('ContextAwareProblemsV1') AND compatible.embedding_space=? OFFSET 0)"
+  private def countBefore(form: StoredVector,dimensions: Int,restrictions: String): String = form match {
+    case StoredVector.Piece => s"SELECT count(*) FROM (SELECT 1 FROM $piecesBefore WHERE vector_dims(ch.embedding)=$dimensions AND $profileBefore AND ($restrictions) LIMIT ?) visible"
+    case _: StoredVector.Text => s"SELECT count(*) FROM (SELECT 1 FROM $piecesBefore WHERE $profileBefore AND ($restrictions) LIMIT ?) visible"
+  }
+  private def legBefore(form: StoredVector,dimensions: Int,term: Int,restrictions: String): String = form match {
+    case StoredVector.Piece =>
+      s"a$term AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.embedding <=> ?::vector AS distance FROM $piecesBefore WHERE vector_dims(ch.embedding)=$dimensions AND $profileBefore AND ($restrictions) ORDER BY distance,ch.session_id,ch.ordinal,ch.id LIMIT 1000)"
+    case text: StoredVector.Text =>
+      s"a$term AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.distance FROM (SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,v.embedding <=> ?::halfvec($dimensions) AS distance FROM $piecesBefore JOIN ${text.pieces} referred ON referred.chunk=ch.id JOIN ${text.vectors} v ON v.owner=referred.owner AND v.text_key=referred.text_key WHERE $profileBefore AND ($restrictions) OFFSET 0) ch ORDER BY ch.distance,ch.session_id,ch.ordinal,ch.id LIMIT 1000)"
+  }
+  /** In a page statement whose legs go through the index, the test of a row that the index returned, from its
+    * beginning to the restrictions and from them to its lookup of the session: the unit left it as it was. */
+  private val membership=" AND CASE WHEN ch.session_id IN (SELECT c.id FROM corpus c WHERE c.indexing_allowed AND ("
+  private val keyed=")) THEN (SELECT true FROM ch_sources "
+  /** The text of the expression's required fields, as a page statement whose legs go through the index has it. */
+  private def restrictionsOf(indexed: String): String = {
+    val start=indexed.indexOf(membership); val end=indexed.indexOf(keyed,start)
+    assert(start>0 && end>start,s"the test of an index pass is a membership in the corpus and a lookup by key:\n$indexed")
+    indexed.substring(start+membership.length,end)
+  }
+  /** The count as the base sent it for the same request: the product's statement, whose corpus and arguments the
+    * unit left as they were, with the rows of before in the place of the rows that it counts. */
+  private def countedBefore(count: Statement,form: StoredVector,dimensions: Int,restrictions: String): Statement = {
+    val at=count.sql.indexOf(counted)
+    assert(at>0,count.sql)
+    val text=count.sql.substring(0,at+2)+countBefore(form,dimensions,restrictions)
+    assertEquals(text.count(_=='?'),count.args.size,"every argument keeps its parameter")
+    Statement(text,count.args)
+  }
+  private val window=s" LIMIT ${SearchPolicy.candidatesPerLeg})"
+  /** A page statement whose legs are exact as the base sent it for the same request: the product's statement with
+    * the leg of each of its `terms` replaced by the leg of before; the restrictions, and with them the statement's
+    * arguments, keep their place. */
+  private def rankedBefore(page: Statement,terms: Int,form: StoredVector,dimensions: Int,restrictions: String): Statement = {
+    val text=(0 until terms).foldLeft(page.sql) { (sql,term) =>
+      val start=sql.indexOf(leg(term))+1; val end=sql.indexOf(window,start)
+      assert(start>0 && end>start,s"the leg of term $term ends at its window:\n$sql")
+      sql.substring(0,start)+legBefore(form,dimensions,term,restrictions)+sql.substring(end+window.length)
+    }
+    assertEquals(text.count(_=='?'),page.args.size,"every argument keeps its parameter")
+    Statement(text,page.args)
+  }
+  private final case class LegRow(term: Int,id: UUID,session: UUID,revision: Int,generation: UUID,ordinal: Int,distance: Double)
+  private val pageSelect=" SELECT counted.total,page.*,"
+  /** The rows of the legs of a page statement's `terms`, as the statement's relations hold them, read by a select
+    * of the legs in the place of the page's select; in the legs' order: the distance, the session, the place, the
+    * id. */
+  private def legRows(c: Connection,page: Statement,terms: Int): List[LegRow] = {
+    val at=page.sql.indexOf(pageSelect)
+    assert(at>0 && page.sql.indexOf(pageSelect,at+1)<0,s"one select of the page:\n${page.sql}")
+    val relations=page.sql.substring(0,at)
+    val read=(0 until terms).map(term => s"SELECT $term AS term,id,session_id,revision,generation,ordinal,distance FROM a$term").mkString(" UNION ALL ")
+    Sql.rows(c,s"$relations $read",page.args.take(relations.count(_=='?'))*)(r => LegRow(r.getInt(1),r.getObject(2,classOf[UUID]),r.getObject(3,classOf[UUID]),r.getInt(4),r.getObject(5,classOf[UUID]),r.getInt(6),r.getDouble(7)))
+      .sortBy(row => (row.term,row.distance,row.session.toString,row.ordinal,row.id.toString))
+  }
+  /** Every row of a page statement, each column as its text. */
+  private def pageRows(c: Connection,page: Statement): List[List[String]] = Sql.rows(c,page.sql,page.args*)(r => (1 to r.getMetaData.getColumnCount).map(r.getString).toList)
 
   // ---- Plans ----
 
@@ -164,6 +244,139 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       results
     }
     checks.foreach((name,_) => test(name) { outcomes.get.getOrElse(name,fail(s"the fixture $fixture did not reach this case")).get })
+  }
+
+  // ---- The states ----
+
+  private def snapshot(title: String,project: String,texts: List[String]): IngestRequest = {
+    val base=Fixtures.snapshot()
+    val messages=texts.zipWithIndex.map((text,index) => Message(s"m$index",None,"user",text,None,index))
+    val raw=messages.map(message => Json.obj("id"->Json.fromString(message.id),"text"->Json.fromString(message.text)).noSpaces+"\n").mkString
+    base.copy(metadata=base.metadata.copy(title=title,project=Some(project),tags=Nil),messages=messages,files=List(RawFile("session.jsonl",Wire.hash(raw),raw)),digest=Wire.hash(raw))
+  }
+  /** A request of `count` messages, each holding the fixture's words. */
+  private def thread(title: String,project: String,count: Int): IngestRequest = snapshot(title,project,List.tabulate(count)(index => s"needle thread $title $index"))
+  /** The claim of the job of `session`: the owner's waiting jobs are claimed in their order until it comes. */
+  private def claim(s: PostgresStore,owner: String,session: UUID): Claim =
+    Iterator.continually(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner(owner),300)).take(4).takeWhile(_.isDefined).flatten.find(_.sessionId==session).getOrElse(fail(s"no job of $session to claim"))
+  /** One piece a message, the piece of message `i` at `theta+step*i` from `east`. */
+  private def pieces(session: UUID,request: IngestRequest,theta: Double,step: Double): List[IndexedChunk] =
+    Fragments.split(request.messages).zipWithIndex.map((chunk,index) => IndexedChunk(chunk.copy(sessionId=session),at(theta+step*index,index*2.399)))
+  /** Ingests `request` for `owner` and publishes it as a root. */
+  private def publish(s: PostgresStore,owner: String,request: IngestRequest,theta: Double,step: Double): UUID = {
+    val session=s.postgres.ingest(owner,request).sessionId
+    assert(s.postgres.publish(claim(s,owner,session),pieces(session,request,theta,step)))
+    session
+  }
+  private def count(s: PostgresStore,sql: String,args: Sql.Param*): Int = s.db.transaction(c => Sql.one(c,sql,args*)(_.getInt(1)).get)
+  private def published(s: PostgresStore,session: UUID): UUID = s.db.transaction(c => Sql.one(c,"SELECT published FROM ch_sources WHERE id=?",session)(_.getObject(1,classOf[UUID])).get)
+  private def searchRows(s: PostgresStore,generation: UUID): Int = count(s,"SELECT count(*) FROM ch_search_chunks WHERE generation=?",generation)
+  /** The sessions of the states, and the generations whose rows are no reader's pieces. Reader `a`; owner `b` shares
+    * a group with `a`; owner `c` does not. */
+  private final case class States(plain: UUID,rare: UUID,again: UUID,replaced: UUID,grown: UUID,root: UUID,rewritten: UUID,origin: UUID,branched: UUID,tagged: UUID,waiting: UUID,lost: UUID,
+    shared: UUID,sharedRare: UUID,unpublished: UUID,hidden: List[UUID],head: UUID,gone: UUID,staged: UUID)
+  private val metadataTag="metatag"
+  private val branch="feature"
+  /** The pieces that a restriction to the project `rare` admits: of `rare`, of `sharedRare` and of `plain`, whose head
+    * is of that project. */
+  private val rarePieces=40
+  private val lostPieces=6
+  /** Every state in which a search row can be for a reader of the Archive (the specification's NF.R17), through the
+    * archive's ports where a port makes the state (SemanticLegCorpusTest's second fixture, as PieceRetrievalTest has
+    * it), by SQL where none does:
+    *
+    *  - pieces of a published generation; held pieces (`grown`: a root of 130 messages continued by an append, whose
+    *    first pieces stay the root's rows inside a segment); superseded pieces that wait for their retirement
+    *    (`origin`, of `rewritten`); a replaced generation that waits for its retirement (`replaced`, of `again`); a
+    *    generation that is not published, of a published session (`staged`, of `rare`: three rows, the nearest of
+    *    all); a first publication that stopped among its search rows (`unpublished`: a head without a published
+    *    generation); a head that was never published (`head`); a tombstone with its rows left (`gone`);
+    *  - `waiting`: a session of the project `rare` whose search rows are of a profile of no registered embedding
+    *    space, nearer than every piece that the project's restriction admits; of the form `text` its rows keep
+    *    their references in the configured space's table;
+    *  - `lost`, alone in its project: of the form `text` one of its six pieces has lost its reference, and is
+    *    counted and not ranked; of the form `piece` one of its six rows holds a vector of other dimensions, and is
+    *    neither;
+    *  - for the restrictions, which are of a session's head: two projects, and `plain`, published under `main`
+    *    with a later head of `rare`; a branch (`branched`); a tag of the metadata (`tagged`) and the generated tag
+    *    `wordtag` of the two sessions that the worker published; owner `b`'s sessions;
+    *  - `hidden`: two sessions of owner `c`, each of a batch of the vector index's scan, the nearest to `east`
+    *    after the rows above that are no pieces: the first pass of a reader who may not read them, cut after one
+    *    batch, returns none of that reader's pieces. */
+  private def states(s: PostgresStore): States = {
+    import SearchWordsFixtures.{drain,messages,request,worker}
+    val steady=worker(s.postgres,s.config,false)
+    val grown=s.postgres.ingest("a",request(messages(130,"needle thread grown"),None,0)).sessionId
+    drain(steady)
+    val root=published(s,grown)
+    s.postgres.ingest("a",request(messages(200,"needle thread grown"),Some(s.postgres.headSnapshot("a",grown).source),1))
+    drain(steady)
+    assertNotEquals(published(s,grown),root)
+    val changing=worker(s.postgres,s.config,true)
+    val rewritten=s.postgres.ingest("a",request(messages(130,"needle thread rewritten"),None,0)).sessionId
+    drain(changing)
+    val origin=published(s,rewritten)
+    s.postgres.ingest("a",request(messages(200,"needle thread rewritten"),Some(s.postgres.headSnapshot("a",rewritten).source),1))
+    s.db.transaction { c =>
+      Sql.exec(c,"CREATE FUNCTION ch_test_keep() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'kept'; END $$")
+      Sql.exec(c,s"CREATE TRIGGER ch_test_keep BEFORE DELETE ON ch_search_chunks FOR EACH ROW WHEN (OLD.generation='$origin'::uuid) EXECUTE FUNCTION ch_test_keep()")
+    }
+    try assert(changing.once.unsafeRunSync()) finally s.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_keep() CASCADE"))
+    assertNotEquals(published(s,rewritten),origin)
+    assertEquals((searchRows(s,root)>=100,searchRows(s,root)+searchRows(s,published(s,grown)),searchRows(s,origin),searchRows(s,published(s,rewritten))),(true,200,130,200),"the held pieces, and the superseded ones, which wait for their retirement")
+    val plainRequest=thread("plain","main",20)
+    val plain=publish(s,"a",plainRequest,0.3,0.001)
+    val rare=publish(s,"a",thread("rare","rare",10),1.0,0.001)
+    val againRequest=thread("again","main",10)
+    val again=publish(s,"a",againRequest,0.05,0.001)
+    val replaced=published(s,again)
+    val later=snapshot("again","main",List.tabulate(10)(index => s"needle thread again later $index")).copy(source=againRequest.source,expectedRevision=1)
+    s.postgres.ingest("a",later)
+    val taken=claim(s,"a",again)
+    assert(s.postgres.publishProblems(taken,ProblemsPublication.rows(TestPublications.from(taken,pieces(again,later,0.5,0.001)))))
+    assertNotEquals(published(s,again),replaced)
+    assertEquals(searchRows(s,replaced),10,"the replaced pieces wait for the retirement")
+    val branched={ val base=thread("branched","main",5); publish(s,"a",base.copy(metadata=base.metadata.copy(gitBranch=Some(branch))),0.6,0.001) }
+    val tagged={ val base=thread("tagged","main",5); publish(s,"a",base.copy(metadata=base.metadata.copy(tags=List(metadataTag))),0.65,0.001) }
+    val waiting=publish(s,"a",thread("waiting","rare",5),0.26,0.001)
+    val lost=publish(s,"a",thread("lost","lost",lostPieces),0.7,0.001)
+    val shared=publish(s,"b",thread("shared","main",20),0.27,0.001)
+    val sharedRare=publish(s,"b",thread("shared rare","rare",10),0.9,0.001)
+    s.share("b","a")
+    val unpublished=s.postgres.ingest("b",request(messages(600,"needle thread unpublished"),None,0)).sessionId
+    s.db.transaction { c =>
+      Sql.exec(c,"CREATE FUNCTION ch_test_stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF (SELECT ordinal FROM ch_chunks ch WHERE ch.id=NEW.id)>=500 THEN RAISE EXCEPTION 'stopped'; END IF; RETURN NEW; END $$")
+      Sql.exec(c,"CREATE TRIGGER ch_test_stop BEFORE INSERT ON ch_search_chunks FOR EACH ROW EXECUTE FUNCTION ch_test_stop()")
+    }
+    try assert(steady.once.unsafeRunSync()) finally s.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_stop() CASCADE"))
+    assertEquals(s.db.transaction(c => Sql.one(c,"SELECT (SELECT published IS NULL FROM ch_sources WHERE id=?),(SELECT count(*) FROM ch_search_chunks WHERE session_id=?)",unpublished,unpublished)(r => (r.getBoolean(1),r.getInt(2)))),
+      Some((true,500)),"the rows of a session without a published generation")
+    val batch=CandidatePolicy.efSearch
+    val hidden=List.tabulate(2)(n => publish(s,"c",thread(s"hidden $n","main",batch),0.002+0.125*n,0.125/batch))
+    val gone=publish(s,"a",thread("gone","main",10),0.00005,0.00001)
+    s.postgres.ingest("a",snapshot("plain later","rare",List("needle thread later")).copy(source=plainRequest.source,expectedRevision=1))
+    val head=s.postgres.ingest("a",snapshot("head","main",List("needle thread head"))).sessionId
+    val staged=UUID.randomUUID()
+    val form=stored(s)
+    s.db.transaction { c =>
+      Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",gone)
+      // A generation of `rare` that is not published, with its rows, as PieceArchive plants one.
+      val chunk=Wire.encode(Chunk.codecJson,Chunk(new UUID(0,0),new UUID(0,0),"","",Nil,Nil,0.0)).noSpaces
+      Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,retired) VALUES(?,?,1,?,'ContextAwareProblems',false)",staged,rare,s.config.profile)
+      Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+        SELECT md5('narrow-filter-staged-'||o)::uuid,?,?::jsonb||jsonb_build_object('id',md5('narrow-filter-staged-'||o)::uuid,'sessionId',?::uuid,'text','needle thread staged '||o),''::tsvector,ARRAY[cos(0.00001*(o+1)),sin(0.00001*(o+1)),0]::vector,o FROM generate_series(0,2) o""",staged,chunk,rare.toString)
+      Sql.exec(c,s"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,${form match { case StoredVector.Piece => "ch.embedding"; case _: StoredVector.Text => "NULL::vector" }},ch.ordinal FROM ch_chunks ch JOIN ch_generations g ON g.id=ch.generation WHERE g.id=?",staged)
+      PostgresAdapter.settled(c,s.config)
+      assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET profile='narrow-filter-other-space' WHERE session_id=?",waiting),5)
+      val victim=Sql.one(c,"SELECT id FROM ch_search_chunks WHERE session_id=? ORDER BY ordinal LIMIT 1",lost)(_.getObject(1,classOf[UUID])).get
+      form match {
+        case text: StoredVector.Text => assertEquals(Sql.exec(c,s"DELETE FROM ${text.pieces} WHERE chunk=?",victim),1); s.breaking()
+        case StoredVector.Piece => assertEquals(Sql.exec(c,"UPDATE ch_search_chunks SET embedding='[1,0,0,0]' WHERE id=?",victim),1)
+      }
+      Sql.exec(c,"ANALYZE")
+    }
+    assertEquals((searchRows(s,staged),count(s,"SELECT count(*) FROM ch_sources s WHERE (s.id=? AND s.published IS NULL) OR (s.id=? AND s.revision=2 AND (SELECT g.revision FROM ch_generations g WHERE g.id=s.published)=1)",head,plain)),(3,2))
+    States(plain,rare,again,replaced,grown,root,rewritten,origin,branched,tagged,waiting,lost,shared,sharedRare,unpublished,hidden,head,gone,staged)
   }
 
   // ---- The archive of a size ----
@@ -284,6 +497,103 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       }
       val found=failures.result()
       assert(found.isEmpty,found.mkString(s"${found.size} of the plans' checks do not hold:\n","\n",""))
+    }
+  )
+
+  cases("the states",states)(
+    "NF.R1, NF.R6, NF.R12, NF.R15, NF.R17 (the specification's case c2): the count of a term's visible set and a page statement whose legs are exact give what the statements of before the unit give, executed beside them in one transaction: the count's number, each leg's rows with their distances, and the page's rows; of the list's statement and of a search's; with one term, with two and with a negated one; without a restriction, under project:, tag:, user:, branch:, a negated field, two fields, a field that admits nothing and one that admits the session whose piece is counted and not ranked; for three readers; with an owner's indexing off, with an owner disabled and with the reader disabled" -> { (s,f) =>
+      val form=stored(s); val dimensions=SearchPolicy.dimensions(s.config)
+      val any="mode:semantic needle"; val ofRare="mode:semantic project:rare needle"; val ofLost="mode:semantic project:lost needle"; val ofOwner="user:b mode:semantic needle"; val negated="project:rare NOT absent"
+      val expressions=List(any,"needle","needle AND thread","needle OR thread",ofRare,"project:main needle","tag:wordtag needle",s"mode:semantic tag:$metadataTag needle",ofOwner,s"branch:$branch needle","NOT project:main needle",
+        "project:main user:a needle AND thread","mode:semantic project:rare needle AND thread","project:absent needle",ofLost,negated)
+      // Of each expression: the count as a list request of reader a sent it; the list's page statement with every
+      // leg exact, built for two vectors; a search's, as the search sent it where its legs came back short.
+      final case class Texts(expression: String,parsed: ParsedArchiveExpression,restrictions: String,count: Statement,listed: Statement,searched: Option[Statement])
+      val texts=door(s,oneBatch) { d =>
+        expressions.map { expression =>
+          val parsed=ArchiveExpression.parse(expression)
+          val (_,sent)=d.executed(Try(Request("a",expression,east,false).send(d.index)))
+          val (counts,pages)=sentBy(sent)
+          assertEquals((counts.size,pages.headOption.map(page => throughIndex(page.sql))),(1,Some(true)),s"$expression: a list request sends its first pass and the count")
+          val vectors=parsed.textOperands.zipWithIndex.map((text,index) => ArchiveVector(text,if(index==0) east else second))
+          val page=s.archiveIndex.statement("a",listed(expression),parsed,vectors,None,Some(form),parsed.terms.indices.map(_ -> LegPass.Exact).toMap)
+          val (_,searching)=d.executed(Try(Request("a",expression,east,true).send(d.index)))
+          Texts(expression,parsed,restrictionsOf(pages.head.sql),statement(counts.head),Statement(page.text,page.args),sentBy(searching)._2.drop(1).lastOption.filterNot(page => throughIndex(page.sql)).map(statement))
+        }
+      }
+      /** For `reader`, each expression's count and the rows of its legs, by the statements of before, after the
+        * product's statements were found to give the same, and the pages equal. */
+      def compared(reader: String,state: String): Map[String,(Long,List[LegRow])] = texts.map { t =>
+        val label=s"$state, reader $reader: ${t.expression}"
+        val terms=t.parsed.terms.size
+        IndexedRead.transaction(s.db) { c =>
+          if(t.parsed.mode!=SearchMode.Semantic) ArchiveSearchPolicy.configureLexical(c)
+          SemanticLeg.configure(c,SemanticLegBudget.production)
+          def number(count: Statement): Long = Sql.one(c,count.sql,count.args*)(_.getLong(1)).get
+          val count=t.count.of(reader)
+          val visible=number(countedBefore(count,form,dimensions,t.restrictions))
+          assertEquals(number(count),visible,s"$label: the count")
+          val page=t.listed.of(reader); val before=rankedBefore(page,terms,form,dimensions,t.restrictions)
+          val legs=legRows(c,before,terms)
+          assertEquals(legRows(c,page,terms),legs,s"$label: the legs of the list's page")
+          assertEquals(pageRows(c,page),pageRows(c,before),s"$label: the list's page")
+          t.searched.foreach { sent =>
+            val search=sent.of(reader); val searchBefore=rankedBefore(search,terms,form,dimensions,t.restrictions)
+            assertEquals(legRows(c,search,terms),legRows(c,searchBefore,terms),s"$label: the legs of a search's page")
+            assertEquals(pageRows(c,search),pageRows(c,searchBefore),s"$label: a search's page")
+          }
+          t.expression -> (visible,legs)
+        }
+      }.toMap
+      def sessions(found: Map[String,(Long,List[LegRow])],expression: String): Set[UUID] = found(expression)._2.map(_.session).toSet
+      def held(found: Map[String,(Long,List[LegRow])],expression: String): (Long,Set[UUID]) = (found(expression)._1,sessions(found,expression))
+
+      // Every owner enabled and indexed. What the comparison compared, by the statements of before.
+      val on=List("a","b","c").map(reader => reader -> compared(reader,"every owner enabled and indexed")).toMap
+      val own=Set(f.plain,f.rare,f.again,f.grown,f.rewritten,f.branched,f.tagged,f.lost)
+      // A search's page statement was compared wherever a leg has a piece to rank.
+      assertEquals(texts.filter(_.searched.isEmpty).map(_.expression),List("project:absent needle"))
+      // The pieces of the published generations, the held ones among them, and no other row; the nearer rows of
+      // another space's profile take no place.
+      assertEquals(sessions(on("a"),any),own++Set(f.shared,f.sharedRare))
+      val generations=on("a")(any)._2.map(_.generation).toSet
+      assert(generations.contains(f.root) && List(f.replaced,f.origin,f.staged).forall(!generations(_)),"held, replaced, superseded and unpublished rows")
+      assertEquals(held(on("a"),ofRare),(rarePieces.toLong,Set(f.rare,f.sharedRare,f.plain)))
+      assertEquals(held(on("a"),negated),(rarePieces.toLong,Set(f.rare,f.sharedRare,f.plain)))
+      // Counted and not ranked in the form text; neither in the form piece.
+      assertEquals((on("a")(ofLost)._1,on("a")(ofLost)._2.size,sessions(on("a"),ofLost)),(form match { case _: StoredVector.Text => lostPieces.toLong; case StoredVector.Piece => lostPieces-1L },lostPieces-1,Set(f.lost)))
+      assertEquals((sessions(on("a"),"project:main needle"),sessions(on("a"),"tag:wordtag needle"),sessions(on("a"),s"mode:semantic tag:$metadataTag needle"),sessions(on("a"),s"branch:$branch needle")),
+        (Set(f.again,f.branched,f.tagged,f.shared),Set(f.grown,f.rewritten),Set(f.tagged),Set(f.branched)))
+      assertEquals((sessions(on("a"),ofOwner),sessions(on("a"),"NOT project:main needle"),sessions(on("a"),"project:main user:a needle AND thread")),
+        (Set(f.shared,f.sharedRare),Set(f.plain,f.rare,f.grown,f.rewritten,f.lost,f.sharedRare),Set(f.again,f.branched,f.tagged)))
+      assertEquals(held(on("a"),"project:absent needle"),(0L,Set.empty[UUID]))
+      // Two legs of two vectors hold the same sessions at other distances.
+      val two=on("a")("mode:semantic project:rare needle AND thread")._2
+      assertEquals((two.filter(_.term==0),two.filter(_.term==1).map(_.id).toSet),(on("a")(ofRare)._2,on("a")(ofRare)._2.map(_.id).toSet))
+      assertNotEquals(two.filter(_.term==1).map(_.distance),two.filter(_.term==0).map(_.distance))
+      // The group's other member reads the same sessions; the owner outside it its own alone, of which the nearer
+      // session fills the window.
+      assertEquals((sessions(on("b"),any),held(on("b"),ofRare)),(sessions(on("a"),any),held(on("a"),ofRare)))
+      assertEquals((on("c")(any)._1,on("c")(any)._2.size,sessions(on("c"),any),held(on("c"),ofRare)),(2L*CandidatePolicy.efSearch,SearchPolicy.candidatesPerLeg,Set(f.hidden.head),(0L,Set.empty[UUID])))
+
+      // Owner b's indexing off: its sessions stay in the corpus of every reader of the group, and no row of them passes.
+      s.chooseIndexing("b",false)
+      try {
+        val off=List("a","b","c").map(reader => reader -> compared(reader,"owner b's indexing off")).toMap
+        assertEquals((sessions(off("a"),any),sessions(off("b"),any),held(off("a"),ofRare),held(off("a"),ofOwner)),(own,own,(rarePieces-10L,Set(f.rare,f.plain)),(0L,Set.empty[UUID])))
+      } finally s.chooseIndexing("b",true)
+      // An owner disabled: its sessions are in no reader's corpus, and as a reader it has none.
+      s.disable("b")
+      try {
+        val disabled=List("a","b").map(reader => reader -> compared(reader,"owner b disabled")).toMap
+        assertEquals((sessions(disabled("a"),any),held(disabled("b"),any)),(own,(0L,Set.empty[UUID])))
+      } finally s.enable("b")
+      s.disable("a")
+      try {
+        val disabled=List("a","b").map(reader => reader -> compared(reader,"reader a disabled")).toMap
+        assertEquals((held(disabled("a"),any),sessions(disabled("b"),any)),((0L,Set.empty[UUID]),Set(f.shared,f.sharedRare)))
+      } finally s.enable("a")
+      assertEquals(sessions(compared("a","every owner enabled and indexed again"),any),own++Set(f.shared,f.sharedRare))
     }
   )
 }
