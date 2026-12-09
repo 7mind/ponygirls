@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{Check, Claim, ClaimRule, DomainError, IndexProfileCatalog, OwnerProfileSwitch, OwnerReindex, OwnerReindexOutcome, OwnerReindexPreview, OwnerTarget, Wire}
 import chronicle.api.{JobState, ReindexStatusResult}
-import com.mongodb.client.model.Filters
+import com.mongodb.client.model.{Accumulators, Aggregates, Filters}
 import io.circe.Json
 import java.util.UUID
 import ponygirls.mongodb.{Doc, Index, Query, ReadUnit, Stored, WriteUnit}
@@ -104,6 +104,7 @@ private[mongodb] final class MongoOwnerReindex(storage: StorageUnits, profiles: 
       changes.admit(2L + jobs.size * 2L + ended.size + removal.documents,
         requests.entries + Targets.collection.entries + jobs.iterator.map((_, entries) => members.entries.toLong + entries).sum +
           ended.iterator.map((before, after) => JobDocs.changeEntries(before, after).toLong).sum + removal.indexEntries)
+      admitRetirements(view, selection.sources, storage.limits.publications, storage.limits.unit)
       Targets.put(view, owner, OwnerTarget(profile, epoch))
       ended.foreach((_, job) => JobDocs.put(view, job))
       removal.write(view)
@@ -206,9 +207,24 @@ private[mongodb] object Rebuilds {
       true
     }
 
-  private def priorPublications(claim: Claim) = Filters.and(Filters.eq("source", claim.sessionId.toString),
-    Filters.gte("version", Doc.int(0)), Filters.eq("retired", false))
+  private val Source = "source"
+  private val RetirementCount = "publications"
+  private val SourcesPerStatement = 1000
+  private def unretired = Filters.and(Filters.gte("version", Doc.int(0)), Filters.eq("retired", false))
+  private def priorPublications(claim: Claim) = Filters.and(Filters.eq(Source, claim.sessionId.toString), unretired)
   val retirementEntries: Int = GenerationDocs.collection.entries + Leftovers.collection.entries
+
+  /** A rebuild that cannot retire one of its members' pins must not queue any member. The largest count in each
+    * batch is sufficient: the same monotone budget applies to every source's eventual retiring switch. */
+  def admitRetirements(view: ReadUnit, sources: Vector[StoredSource], limits: PublicationLimits, bounds: UnitBounds): Unit =
+    sources.iterator.map(_.id.toString).grouped(SourcesPerStatement).foreach { batch =>
+      val largest = GenerationDocs.collection.in(view).aggregate(Seq(
+        Aggregates.`match`(Filters.and(Filters.in(Source, batch*), unretired)),
+        Aggregates.group(s"$$$Source", Accumulators.sum(RetirementCount, Doc.long(1L))),
+        Aggregates.sort(Doc(RetirementCount -> Doc.int(-1))), Aggregates.limit(1)), None)
+      largest.headOption.foreach(row =>
+        Publication.admitRetirement(Stored(GenerationDocs.collection.name, row).long(RetirementCount), limits, bounds))
+    }
 
   def retiringPublications(view: ReadUnit, claim: Claim): Long =
     if (member(view, claim).exists(retiring(_, claim))) GenerationDocs.collection.in(view).count(priorPublications(claim), None) else 0L

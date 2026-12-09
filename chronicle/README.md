@@ -1545,7 +1545,7 @@ has a part of its own below):
 |---|---|---|---|
 | Rebuild | (c) `MongoOwnerReindex.rebuild`: target, rebuild record and receipt (3 documents/5 entries); each head adds a job and a member (2 documents, 8–10 entries), each additional obsolete unfinished job 1 document/7 entries, plus actual ended-window work. | 12,498 sessions with new job rows (documents first); 11,110 replacing fresh queued rows (one changed waiting key); 9,999 replacing rows whose state changes (both queue keys); the latter two hit index entries first. Obsolete jobs or window work reduce these ceilings. | Browser `too-large`. |
 | Same-space profile switch | (c) `MongoOwnerReindex.switch`: target and receipt (2 documents/3 entries), 1 document/7 entries per obsolete unfinished job, plus ended-window work. No backfill or pin retirement. | 14,285 obsolete jobs without window work (index entries first). | REST 413 `too-large`. |
-| Mark old publications retired | (c) `Publication.admitRetirement`, before any staging: reserve 7 documents and the index entries of a root switch including its member and lineage marker, plus 2 documents/2 entries per allowed tag. `Rebuilds.published` adds 2 documents/4 entries per old pin in the switch. | 496 old publications of one source (documents first, with 12,000 tags reserved); not a limit on the owner's total pins across independent sources. | Publication fails `unit-too-large` and the old publication remains current. |
+| Mark old publications retired | (c) `Rebuilds.admitRetirements` checks every source before the owner rebuild commits; the worker checks the same limit before staging. `Publication.admitRetirement` reserves 7 documents and the index entries of a root switch including its member and lineage marker, plus 2 documents/2 entries per allowed tag. `Rebuilds.published` adds 2 documents/4 entries per old pin in the switch. | 496 old publications of one source (documents first, with 12,000 tags reserved); not a limit on the owner's total pins across independent sources. | The entire rebuild returns browser `too-large`; no cohort member or receipt is committed. |
 | Remove retired rows | (b) `Retiring.step`: up to 500 keys per unit, further cut by both bounds; its marker moves in the removal's commit. Ordinary replacement keeps the old pins readable. | No archive-wide size ceiling. | A later pass picks up remaining markers. |
 | Bulk failed-job retry | (c) `OwnerRetry.failed`: receipt (1 document/2 entries), one replacement (1 document/7 entries) per eligible job. Keeps accepted and partial work. | 14,285 jobs (index entries first). | REST 413 or browser `too-large`. |
 | One job retry | (c) `OwnerRetry.one`: the job and receipt plus all kept window and kept-chunk rows (1 document/1 entry each). | 24,998 window and chunk rows (documents first), e.g. 12,499 windows with one chunk each, or 1,470 with 16 each. | REST 413 or browser `too-large`. |
@@ -1553,7 +1553,8 @@ has a part of its own below):
 | Revoke every token | (a) `Accounts.revokeTokens` under `OwnerTokens.Gated`: no writes; current owner eligibility gates each token. | No size ceiling for this operation. | No size refusal. |
 | Delete group | (c) at the port: `MongoOwnerMutations.Owning.deleted` removes members (1 document/3 entries each) and writes group deletion, marker, epoch and receipt (4 documents/5 entries). (b) `Sharing.clearDeleted` removes up to 500 retained invitations per unit on the durable marker after they are already hidden. | 24,996 members at the port (documents first). Browser rules admit at most 199 members: fewer than 100 at invite creation and at most 100 more open invitations. | Beyond the port ceiling, browser `too-large`; invitation history does not count towards it. |
 | Shared start installation | (c) `LifecyclePorts.install` and shared `Accounts.install`: see cost below. | E.g. 8,331 newly declared users on an empty store; 25,000 configured token row changes alone; 12,500 swept sessions alone (documents first). | `stage=migrate code=unit-too-large` (no account data); startup ends. |
-| Queue repair at start | (b) `QueueStart.repair`: up to 500 unfinished jobs' keys and 4,096 deleted window/chunk rows plus a cleanup list per unit, smaller under scaled bounds. Restarts traverse again, skipping already repaired jobs. | No archive-wide size ceiling. | A later start can resume after interruption. |
+| Queue repair at start | (b) `QueueStart.repair`: up to 500 job keys and 4,096 deleted window/chunk rows plus a cleanup list per unit, smaller under scaled bounds. Restarts traverse again, skipping already repaired jobs. | No archive-wide size ceiling. | A later start can resume after interruption. |
+| Sweep expired enrollments | (c) Shared `ImperativeRows.deleteExpiredEnrollments`: one document/four entries per row, in the same unit as enrollment inspect or redeem. | 25,000 expired rows when sweeping alone (both limits); less when redeeming also writes. | Account REST 413 `too-large`; no sweep prefix commits. |
 | Purge one session | (b) `PurgedSources.mark`: tombstone, optional scope and ingest exclusion, cleanup marker, epoch and receipt, at most six documents; `PurgedSources.step` removes dependent rows with the cursor retained until they are gone. | No archive-wide size ceiling. | Logical purge takes effect first; maintenance resumes erasure. |
 
 These are size budgets, not timing guarantees. MongoDB's unit budget is 25,000 documents and 100,000 index entries;
@@ -1562,28 +1563,44 @@ such as publication tags can have separate byte bounds. Journaled job replacemen
 change as well as the new keys. Rebuild and switch window work counts removed windows/chunks and one cleanup entry
 per ended run with work left; the limits quoted for jobs with no window work do not include that extra work.
 
-**Shared installation cost.** When fingerprints change, the shared adapter writes one fingerprint per declared or
-retained declarative identity, including unchanged ones (one document/entry each); otherwise none. Each configured
-token inserted, rewritten or deleted is one document/three entries (100 active tokens per owner, configured and
-issued together); unchanged tokens and issued tokens are untouched, except pruning any excess retained revoked
-issued rows when fingerprints change. Each swept session costs two documents/four entries including the Chronicle
-security epoch. Disabling/removing an owner, making it ineligible for a browser session, changing its password
-identity, or turning off imperative accounts invalidates all matching sessions; expired sessions are swept even with
-an unchanged declaration. A login change by itself does not invalidate sessions whose owner and password identity
-remain the same. Chronicle adds one projection document/two entries per changed user, one target document/entry per
-new user and one epoch document/entry if an existing user's security state changes. Keeping these changes in the
-same commit prevents stale serving processes from granting access against an out-of-sync projection. A first start
-has up to six more documents/entries for both layouts, epochs, profile and space. The limits combine; for example with
-five fixed document writes, at most 12,497 sessions fit. The small-limit cases exercise new users, token changes and a
-session sweep at and beyond their boundary. If the desired declaration is refused, start with the previous directory
-if it still fits. That does not help if expired sessions alone exceed the bound: there is no batched installation or
-operator command here. An offline, authorized database repair must remove enough invalid session rows before trying
-again. Large declaration changes can be split only where intermediate declarations are valid and preserve the desired
-access rules; the surviving fingerprint set must fit every changed declaration.
+**Startup write budgets.** Accounts install once and atomically; the archive queue is a separate, resumable pass.
+In the installation, let `L` be the layout, epoch initialization and registration writes (at most six); `F` the
+fingerprint rows written; `P` the changed user projections; `U` the new targets; `E` one epoch write if an existing
+user's login, credentials or enabled state changed (otherwise zero); `T` configured-token inserts, replacements and
+deletions; `R` any excess retained revoked issued-token rows pruned on a fingerprint change; and `S` swept browser
+sessions. The unit charges:
 
-A refusal aborts the transaction including its receipt; no earlier owner mutation unit exists. For an oversized
-rebuild retirement the start's size check runs before it writes or changes the epoch, and physical cleanup begins
-only after the atomic switch. REST `too-large` is HTTP 413 with detail
+- **Documents**: `L + F + P + U + E + T + R + 2S`.
+- **Index entries**: `L + F + 2P + U + E + 3(T + R) + 4S`.
+
+There is no term for groups, memberships, sources, revisions, jobs or publications in this unit. When fingerprints
+change, `F` is the union of declared and retained declarative identities, including unchanged ones; otherwise it is
+zero. The authorization projection and epoch must commit with this change so a stale serving process cannot grant
+access using the previous projection. A new enabled owner gets its target in that same commit. `S` counts all sessions
+made invalid by removal, disablement, ineligibility, a changed password identity, or turning off imperative accounts,
+plus expired sessions even with an unchanged declaration. A login change alone does not invalidate sessions whose owner
+and password identity remain the same. Unchanged configured tokens are not rewritten; there are at most 100 active
+issued and configured tokens per owner together.
+
+Documents bind each installation term first under the production limits: in isolation `F`, `P`, `U`, and `T + R` each
+have room for 25,000 rows, and `S` for 12,500 sessions. The terms share the budget: 8,331 newly declared users on an
+empty store (`L = 6`, one fingerprint, projection and target each), 12,499 existing declared users changing their
+projection and fingerprint with one epoch write and no sessions, or 12,497 sessions with five other writes. Scaled
+cases check new users, token changes and a session sweep at and beyond their limits. If refused, use the previous
+directory if it still fits. That does not help if expired sessions alone exceed the bound: there is no batched shared
+installation or operator command. An offline, authorized database repair must remove enough invalid session rows.
+Large declaration changes can be split only where intermediate declarations preserve the desired access rules and the
+surviving fingerprint set fits every changed declaration.
+
+A separate queue repair unit charges `J + W + M` documents and `5J + W + M` index entries: `J` filled or superseded
+jobs (at most 500 keys read), `W` removed window/chunk rows (at most 4,096), and `M` one cleanup list if needed.
+That's at most 4,597 documents and 6,597 entries per batch, regardless of archive size; the start uses as many batches
+as needed. It writes no source, revision or publication. `reseedClaimOrder` is a separate operator command, not startup.
+
+A refusal aborts the transaction including its receipt; no earlier owner mutation unit exists. A rebuild with an
+oversized member retirement is refused before it changes the target epoch, the jobs or either receipt. If a worker
+with smaller limits takes a previously accepted claim, its check refuses before writing a staged marker. Physical
+cleanup begins only after the atomic switch. REST `too-large` is HTTP 413 with detail
 `the request changes more than the store takes in one unit of work`. The browser socket sends a request-correlated
 error with the same code and detail (no HTTP status on a socket frame). A fresh token's job request still consumes
 its in-process job budget even if the storage unit refuses it; that budget is not a storage write.

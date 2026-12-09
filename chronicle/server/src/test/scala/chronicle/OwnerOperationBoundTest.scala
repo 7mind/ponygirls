@@ -177,27 +177,52 @@ abstract class OwnerOperationBoundContract(adapter: StoreAdapter) extends munit.
       }
     }
 
-    test("a rebuild publication at the retirement bound switches and retires its pins; one beyond it leaves all publications and state intact") {
+    test("an oversized retirement refuses the whole mixed rebuild cohort; at the retirement bound the rebuild publishes and retires its pins") {
       bound.store(config,config) { case BoundedOwnerStore(seed,s,_) =>
-        def prepared(owner: String,count: Int): (IngestReceipt,List[ContentView],Claim) = {
+        def published(owner: String,count: Int): (IngestReceipt,List[ContentView]) = {
           val row=added(seed,owner,1).head
           val pins=(0 until count).toList.map { n =>
             if(n!=0) seed.retry(row.jobId)
             val claim=claimed(seed,owner)
+            assertEquals(claim.jobId,row.jobId)
             assert(seed.archive.publishProblems(claim,ProblemPublicationFixtures.oneProblem(claim)))
             seed.archive.session(owner,row.sessionId).view
           }
-          seed.rebuild(owner)
-          (row,pins,claimed(seed,owner))
+          (row,pins)
         }
-        val (large,pins,claim)=prepared("a",bound.sizes.retirement+1)
-        val before=(snapshot(s,"a",List(large)),pins.map(pin => s.chunks("a",large.sessionId,pin,0,10)))
-        refuses(s.archive.publishProblems(claim,ProblemPublicationFixtures.oneProblem(claim)))
-        assertEquals((snapshot(s,"a",List(large)),pins.map(pin => s.chunks("a",large.sessionId,pin,0,10))),before)
+        def confirmed(auth: Auth,owner: Identity): ClientEnvelope = {
+          val plan=auth.previewOwnerReindex(owner)
+          ClientEnvelope(UUID.randomUUID(),Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))
+        }
+        val (large,largePins)=published("a",bound.sizes.retirement+1)
+        val (smallSource,smallPins)=published("a",1)
+        val cohort=List(large -> largePins,smallSource -> smallPins)
+        def observed = (snapshot(s,"a",cohort.map(_._1)),cohort.map { (row,pins) =>
+          (s.staged(row.jobId),pins.map(pin => s.chunks("a",row.sessionId,pin,0,10)))
+        })
         val (auth,a)=signed(s,"a")
+        val request=confirmed(auth,a)
+        val before=observed
+        refuses(auth.mutate(a,request))
+        assertEquals(observed,before)
+        assertEquals(intercept[DomainError](auth.reindexStatus(a,request.requestId)).code,"not-found")
+        assertEquals(intercept[DomainError](auth.receipt(a,request.requestId)).code,"not-found")
         small(auth,a)
-        val (within,old,b)=prepared("b",bound.sizes.retirement)
-        assert(s.archive.publishProblems(b,ProblemPublicationFixtures.oneProblem(b)))
+
+        // A claim accepted by another writer with a larger unit limit is still checked before it starts a stage.
+        seed.rebuild("a")
+        val first=claimed(seed,"a")
+        val claim=if(first.jobId==large.jobId) first else claimed(seed,"a")
+        assertEquals(claim.jobId,large.jobId)
+        val start=observed
+        refuses(s.archive.publishProblems(claim,ProblemPublicationFixtures.oneProblem(claim)))
+        assertEquals(observed,start)
+
+        val (within,old)=published("b",bound.sizes.retirement)
+        val (other,b)=signed(s,"b")
+        assert(other.mutate(b,confirmed(other,b)).isInstanceOf[Result.OwnerReindexed])
+        val rebuilding=claimed(seed,"b")
+        assert(s.archive.publishProblems(rebuilding,ProblemPublicationFixtures.oneProblem(rebuilding)))
         assertNotEquals(s.archive.session("b",within.sessionId).view,old.last)
         old.foreach(pin => assertEquals(intercept[DomainError](s.chunks("b",within.sessionId,pin,0,10)).code,"indexed-view-retired"))
       }

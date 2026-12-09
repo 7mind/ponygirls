@@ -105,11 +105,13 @@ private[mongodb] object Publication {
   private def switchEntries: Long = GenerationDocs.collection.entries.toLong + Sources.collection.entries + Published.collection.entries +
     StagedDocs.collection.entries + JobDocs.collection.entries
 
-  /** A rebuild's retiring switch is a root. Reserve room for its ordinary writes, including the root's maximum
-    * tag changes, before a start may remove an old stage (which would advance the security epoch). A still-current
-    * retiring claim cannot acquire more old publications: publishing for this member fulfills its retirement. */
-  def admitRetirement(unit: ReadUnit, claim: Claim, limits: PublicationLimits, bounds: UnitBounds): Unit = {
-    val older = Rebuilds.retiringPublications(unit, claim)
+  /** A rebuilding switch is a root. Account for all its known retirements and reserve room for its ordinary writes,
+    * including the maximum tag changes, before accepting the rebuild. The worker checks the same budget before it
+    * can create a stage or remove an old one (which would advance the security epoch). */
+  def admitRetirement(unit: ReadUnit, claim: Claim, limits: PublicationLimits, bounds: UnitBounds): Unit =
+    admitRetirement(Rebuilds.retiringPublications(unit, claim), limits, bounds)
+
+  def admitRetirement(older: Long, limits: PublicationLimits, bounds: UnitBounds): Unit = {
     if (older > 0) {
       val rootEntries = switchEntries + Rebuilds.members.entries + Leftovers.collection.entries
       val tagEntries = limits.tags.toLong * (TagCounts.counts.collection.entries + TagCounts.deltas.collection.entries)
