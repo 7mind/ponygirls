@@ -163,7 +163,18 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val fields=LexicalColumns.readSegments(r.getBytes("segments"))
     InputChunk.withSegments(unkey(r.getString("chunk_id")),new String(r.getBytes("body"),UTF_8),ChunkProvenance(p(0).asString.get,p(1).asString,p(2).asNumber.flatMap(_.toInt),p(3).asNumber.flatMap(_.toInt)),fields)
   }
-  private def inputDigest(chunks: List[InputChunk]): String = RetrievalChecks.hash(Json.arr(chunks.map(ch => Json.arr(Json.fromString(ch.id),Json.fromString(ch.text),Json.fromString(provenance(ch.provenance)),Json.fromString(ch.segmentsDigest)))*).noSpaces)
+  // Keep the earlier three-element JSON tuple for default segments. A fourth element, the ordered array of
+  // raw fields, is inside that tuple, not the next chunk: nested JSON arrays delimit both tuples and fields.
+  // An omitted field array is uniquely recovered as [text], so the admitted inputs encode injectively before hashing.
+  private[postgres] def inputDigest(chunks: List[InputChunk]): String = RetrievalChecks.hash(Json.arr(chunks.map { ch =>
+    val legacy=List(Json.fromString(ch.id),Json.fromString(ch.text),Json.fromString(provenance(ch.provenance)))
+    val fields=ch.segments
+    val tuple=if(fields==Vector(ch.text)) legacy else {
+      RetrievalChecks(fields.forall(UTF_8.newEncoder().canEncode(_)),"invalid","invalid Unicode retrieval value")
+      legacy :+ Json.arr(fields.map(Json.fromString)*)
+    }
+    Json.arr(tuple*)
+  }*).noSpaces)
   private def heads(c: Connection,id: String,parked: Boolean): List[InputChunk] =
     rows(c,s"SELECT chunk_id,body,provenance,segments FROM ${if(parked) "pony_retrieval_parked_chunks" else "pony_retrieval_head_chunks"} WHERE namespace=? AND source_id=? ORDER BY ordinal",ns,id)(readChunk)
   private def enqueue(c: Connection,id: String,epoch: Long,target: String): Unit = {

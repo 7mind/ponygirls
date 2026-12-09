@@ -137,8 +137,8 @@ trait RetrievalReads {
   * '''Sources.''' A namespace holds one source per id. A source has a head (the version last projected: its chunks,
   * attributes, audience, eligibility, archive flag, expiry and owners) and at most one publication (the vectors of one
   * version under one profile). A version names one content: projecting a version again with other chunks is a
-  * `conflict`. Content includes the ordered raw lexical segments (boundaries included, [[lexical.RuleIdentity.segmentsDigest]]),
-  * independent of the body and provenance. Their combined UTF-16 length per chunk is at most Int.MaxValue.
+  * `conflict`. Content includes the ordered raw lexical segments that differ from the default (one segment equal to the
+  * body), boundaries included, independent of the body and provenance. Their combined UTF-16 length per chunk is at most Int.MaxValue.
   * Ids, versions, chunk ids, chunk text and segments, attribute values and audience labels are opaque: any Unicode
   * text that can be encoded as UTF-8, NUL included, is kept as written; other text is `invalid`.
   *
