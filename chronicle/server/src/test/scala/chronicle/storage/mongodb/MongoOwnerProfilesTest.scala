@@ -33,6 +33,4 @@ final class MongoOwnerProfilesTest extends OwnerProfileContract(MongoAdapter) {
   }}
 }
 final class MongoRebuildRetirementTest extends RebuildRetirementContract(MongoAdapter)
-final class MongoCredentialsTest extends CredentialsContract(MongoAdapter)
-final class MongoOwnerMutationsTest extends OwnerMutationsContract(MongoAdapter)
 final class MongoIndexingReadPolicyTest extends IndexingReadPolicyContract(MongoAdapter)
