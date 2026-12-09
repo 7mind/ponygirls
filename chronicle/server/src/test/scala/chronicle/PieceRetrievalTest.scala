@@ -784,6 +784,75 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(reads.sent(starved,admission(s,"a"),text),(List("Index","count","Index","count","Sessions"),Right(all.take(window))),s"no filter, ${text.mode}")
       }
     }},
+    "unit MF (the medium filter), A4 and A6, the completion's edges: a leg that is short after its second pass is ranked exactly where its set, counted once more, is within the completion's bound, and refused where it is one piece above it, after that count and with no exact ranking; the rows of a staged and of a retired generation are not counted; where the completion's bound is no more than the bound that the first count was taken against, that count has already shown more pieces, and the leg is refused as before the unit, with no second count; under a filter and without one" -> { (s,f) => reading(s) { reads =>
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=5000)
+      val incomplete=Left(("unavailable",SemanticLeg.incompleteDetail))
+      def nearest(filter: SearchFilter): Either[(String,String),List[Near]] = Right(oracle(s,"a",filter).take(window))
+      // Under a filter: the 9,000 pieces of rare; and the 18,000 of main, two of whose sessions have five rows each
+      // of a staged and of a retired generation beside their pieces. A count has one text, whatever its limit: a
+      // second count of another text were a statement of no way here.
+      for((filter,pieces) <- List(project("rare") -> 9000,project("main") -> 18000)) {
+        val built=admission(s,"a",filter)
+        assertEquals(oracle(s,"a",filter).size,pieces,filter.toString)
+        assertEquals(reads.sent(starved.copy(completedScanChunks=pieces),built,semantic),(List("count","Index","Index","count","Sessions"),nearest(filter)),s"$filter, a completion's bound of its pieces")
+        assertEquals(reads.sent(starved.copy(completedScanChunks=pieces-1),built,semantic),(List("count","Index","Index","count"),incomplete),s"$filter, a completion's bound of one piece fewer")
+        for(bound <- List(5000,4999,0))
+          assertEquals(reads.sent(starved.copy(completedScanChunks=bound),built,semantic),(List("count","Index","Index"),incomplete),s"$filter, a completion's bound of $bound, no more than the exact bound")
+      }
+      // Without a filter the walk comes first: the reader's 28,800 pieces.
+      val all=admission(s,"a")
+      assertEquals(reads.sent(starved.copy(completedScanChunks=28800),all,hybrid("half")),(List("Index","count","Index","count","Sessions"),nearest(none)))
+      assertEquals(reads.sent(starved.copy(completedScanChunks=28799),all,hybrid("half")),(List("Index","count","Index","count"),incomplete))
+      assertEquals(reads.sent(starved.copy(completedScanChunks=5000),all,semantic),(List("Index","count","Index"),incomplete))
+    }},
+    "unit MF (the medium filter), A5, the completion in the form text: a counted piece that has lost its reference leaves the exact ranking that completes a leg short, and the read is refused, hybrid included, never a partial window and no further statement; with its reference again the leg is the filter's 900 pieces" -> { (s,f) => reading(s) { reads =>
+      // An exact bound of no piece: the 900 pieces of narrow are walked, twice and each time to the end of one batch,
+      // and then counted once more and ranked exactly.
+      val starved=SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=0)
+      val narrow=admission(s,"a",project("narrow"))
+      val truth=oracle(s,"a",project("narrow"))
+      val passes=List("count","Index","Index","count","Sessions")
+      assertEquals((truth.size,reads.sent(starved,narrow,semantic)),(900,(passes,Right(truth))))
+      stored(s) match {
+        case text: StoredVector.Text =>
+          val victim=truth.head.id
+          val (owner,key)=s.db.transaction(c => Sql.one(c,s"DELETE FROM ${text.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",victim)(r => (r.getString(1),r.getString(2))).get)
+          try for(asked <- List(semantic,hybrid("half"))) assertEquals(reads.sent(starved,narrow,asked),(passes,Left(("unavailable",SemanticLeg.incompleteDetail))),asked.mode.toString)
+          finally s.db.transaction(c => Sql.exec(c,s"INSERT INTO ${text.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",victim,owner,key))
+          assertEquals(reads.sent(starved,narrow,semantic),(passes,Right(truth)))
+        case StoredVector.Piece => ()
+      }
+    }},
+    "unit MF (the medium filter), F, the plan of the exact ranking at the size that the product's bound now admits, the 28,800 pieces of 96 sessions: admitted is one sub-plan, executed once, and nothing of a session is read outside it; the search rows are asked for by the session's id through the sessions' index, once an admitted session, and those sessions' rows alone; in the form text a passing row's reference and vector are read by their keys; the window is kept by a sort in memory, and the ranking writes no temporary file; by meaning and in hybrid mode, planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s); val built=admission(s,"a",ofBranch)
+      val (sessions,rows)=(96L,28800L)
+      for(text <- List(semantic,wordless); (generic,memory) <- kinds) {
+        val label=s"${text.mode}, generic $generic, $memory"
+        val executed=plan(s,module.candidates(built,text,form,VectorWay.Sessions),everything,generic,memory)
+        def described: String = s"$label\n$executed"
+        decidedOnce(executed,ofSession,label)
+        val leg=of(RankedSearches.placed(executed),"ann")
+        val scan=leg.filter(node => str(node,"Relation Name")=="ch_search_chunks") match { case List(one) => one; case other => fail(s"$label: ${other.size} scans of the search rows in the leg\n$executed") }
+        val (kind,index,condition)=if(str(scan,"Node Type")=="Bitmap Heap Scan") { val through=inputs(scan).head; ("Bitmap Heap Scan",str(through,"Index Name"),str(through,"Index Cond")) } else (str(scan,"Node Type"),str(scan,"Index Name"),str(scan,"Index Cond"))
+        assert(Set("Index Scan","Bitmap Heap Scan")(kind) && index=="ch_search_session" && condition.contains("session_id = c.id"),s"$kind, $index, $condition\n$described")
+        // Every admitted session's rows: its pieces, and the ten rows of a staged and of a retired generation.
+        assert(loops(scan)==sessions && examined(scan)>=rows && examined(scan)<=rows+2*archive.extraRows,s"${loops(scan)} sessions, ${examined(scan)} rows\n$described")
+        form match {
+          case stored: StoredVector.Text =>
+            val (references,vectors)=(leg.filter(node => str(node,"Relation Name")==stored.pieces),leg.filter(node => str(node,"Relation Name")==stored.vectors))
+            assert(references.size==1 && references.forall(node => str(node,"Index Name")==s"${stored.pieces}_pkey" && str(node,"Index Cond").startsWith("(chunk = ch") && loops(node)<=rows),s"a reference by its key\n$described")
+            assert(vectors.size==1 && vectors.forall(node => str(node,"Index Name")==s"${stored.vectors}_pkey" && str(node,"Index Cond").contains("text_key = ") && loops(node)<=rows),s"a vector by its key\n$described")
+          case StoredVector.Piece => ()
+        }
+        // The window: the sort that the set's rows go into keeps the nearest 1,000 in memory, and neither it nor
+        // anything below it writes a temporary file (a plan of this server counts the blocks of a node and of
+        // what stands below it).
+        val sort=path(leg.head,scan).filter(node => str(node,"Node Type")=="Sort").lastOption.getOrElse(fail(s"no sort above the set's rows\n$described"))
+        assertEquals((str(sort,"Sort Method"),str(sort,"Sort Space Type"),num(sort,"Actual Rows")),("top-N heapsort","Memory",window.toLong),described)
+        assert(sort.hcursor.downField("Temp Written Blocks").focus.isDefined,s"the plan counts no blocks\n$described")
+        assertEquals(num(sort,"Temp Written Blocks"),0L,s"the ranking writes a temporary file\n$described")
+      }
+    },
     "unit MF (the medium filter), B2, the web's clause: the admission of a clause of the web's Search under a field, and of the one clause of two fields joined by OR, each leaving more than 20,000 pieces, is counted and then ranked exactly under the product's budget, with no walk of a vector index, by meaning and in hybrid mode under the web's reach of the word leg" -> { (s,f) => reading(s) { reads =>
       val all=oracle(s,"a")
       val ofTwo=all.filter(piece => (f.main++f.rare).contains(piece.session))

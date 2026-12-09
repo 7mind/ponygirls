@@ -256,6 +256,41 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
     }
   }
 
+  test("unit MF (the medium filter): the count that follows a second pass is taken once, past the completion's bound, and decides: a set of the bound's pieces is ranked exactly in a third execution, a set of one piece more is refused after that count, and under a completion's bound of no more than the exact bound nothing is counted again; nothing follows an exact ranking that came back short, alone or beside a leg that was walked; a leg that was ranked exactly beside a walked one is ranked exactly again in the third execution and is not counted again") {
+    val s=shared; val full=SearchPolicy.candidatesPerLeg.toLong
+    val starved=SemanticLegBudget.production.copy(firstScanTuples=1,exactScanChunks=exactLimit,completedScanChunks=2000)
+    val (first,second)=(SemanticLeg.visibleCap(starved),SemanticLeg.visibleCap(starved.completedScanChunks))
+    assertEquals((first,second),(SearchPolicy.candidatesPerLeg+1,2001))
+    val refused=Left(("unavailable",SemanticLeg.incompleteDetail))
+    /** What `complete` makes of legs with the visible sets `sizes`, of which no walk returns a row and an exact
+      * ranking `ranked(leg)` rows: its answer or its refusal, the passes of each execution, and each count's leg
+      * and cap. */
+    def made(budget: SemanticLegBudget,sizes: Map[Int,Long])(ranked: Int => Long): (Either[(String,String),Map[Int,Long]],List[Map[Int,LegPass]],List[(Int,Int)]) = s.db.transaction { c =>
+      SemanticLeg.configure(c,SemanticLegBudget.production)
+      var executions=List.empty[Map[Int,LegPass]]
+      var counts=List.empty[(Int,Int)]
+      val legs=sizes.keys.toList.sorted
+      def execute(passes: Map[Int,LegPass]): Map[Int,Long] = { executions:+=passes; legs.map(leg => leg -> (if(passes.get(leg).contains(LegPass.Exact)) ranked(leg) else 0L)).toMap }
+      def visible(leg: Int,cap: Int): Long = { counts:+=(leg -> cap); math.min(sizes(leg),cap.toLong) }
+      val answer=try Right(SemanticLeg.complete(c,budget,legs)(execute)(identity)(visible)) catch { case error: DomainError => Left((error.code,error.detail)) }
+      (answer,executions,counts)
+    }
+    val walked=List(Map.empty[Int,LegPass],Map(0 -> LegPass.Index))
+    // One leg, above the exact bound of 50 pieces: at the completion's bound of 2,000, one piece above it, and
+    // under a completion's bound that is the exact bound or below it.
+    assertEquals(made(starved,Map(0 -> 2000L))(_ => full),(Right(Map(0 -> full)),walked:+Map(0 -> LegPass.Exact),List(0 -> first,0 -> second)))
+    assertEquals(made(starved,Map(0 -> 2001L))(_ => full),(refused,walked,List(0 -> first,0 -> second)))
+    for(bound <- List(exactLimit,0)) assertEquals(made(starved.copy(completedScanChunks=bound),Map(0 -> 2000L))(_ => full),(refused,walked,List(0 -> first)),s"a completion's bound of $bound")
+    // A set of 30 pieces, within the exact bound, of which the exact ranking returns 10: alone, and beside a leg
+    // that is walked and stays short.
+    assertEquals(made(starved,Map(0 -> 30L))(_ => 10L),(refused,List(Map.empty[Int,LegPass],Map(0 -> LegPass.Exact)),List(0 -> first)))
+    assertEquals(made(starved,Map(0 -> 30L,1 -> 2000L))(leg => if(leg==0) 10L else full),(refused,List(Map.empty[Int,LegPass],Map(0 -> LegPass.Exact,1 -> LegPass.Index)),List(0 -> first,1 -> first)))
+    // The same two legs where the exact ranking returns the set's 30 pieces: the walked leg alone is counted again,
+    // and the third execution ranks both exactly.
+    assertEquals(made(starved,Map(0 -> 30L,1 -> 2000L))(leg => if(leg==0) 30L else full),
+      (Right(Map(0 -> 30L,1 -> full)),List(Map.empty[Int,LegPass],Map(0 -> LegPass.Exact,1 -> LegPass.Index),Map(0 -> LegPass.Exact,1 -> LegPass.Exact)),List(0 -> first,1 -> first,1 -> second)))
+  }
+
   test("Effectual-GoodCommunication: production semantic leg budgets") {
     assertEquals(SemanticLegBudget.production,SemanticLegBudget(200000,125000,1000000,64,5000,1000,20000,500000))
     assertEquals((SemanticLegBudget.production.firstScanTuples,SemanticLegBudget.production.gatedScanChunks),(CandidatePolicy.maxScanTuples,CandidatePolicy.exactScanChunks))
