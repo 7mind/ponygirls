@@ -412,7 +412,7 @@ private[mongodb] object ChunkPages {
   def chunks(pieces: Iterable[Stored]): Vector[(Int, InputChunk)] = {
     val found = Vector.newBuilder[(Int, InputChunk)]
     var open = Option.empty[(Int, InputChunk, StringBuilder)]
-    def close(): Unit = { open.foreach((n, chunk, text) => found += n -> chunk.copy(text = text.result())); open = None }
+    def close(): Unit = { open.foreach((n, chunk, text) => found += n -> InputChunk(chunk.id, text.result(), chunk.provenance)); open = None }
     pieces.foreach { piece =>
       val n = piece.int("n")
       if (piece.document.containsKey("id")) {

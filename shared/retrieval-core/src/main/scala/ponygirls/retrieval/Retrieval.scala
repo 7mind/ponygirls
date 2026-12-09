@@ -121,7 +121,14 @@ object EpochSeconds {
   def fromInstant(value: Instant): EpochSeconds = EpochSeconds(BigDecimal(value.getEpochSecond)+BigDecimal(value.getNano)/BigDecimal(1000000000))
 }
 final case class ChunkProvenance(field: String,pointer: Option[String],start: Option[Int],end: Option[Int])
-final case class InputChunk(id: String,text: String,provenance: ChunkProvenance)
+/** `text` is the returned and embedded body. Only `segments`, in order, supply the lexical document. */
+final case class InputChunk(id: String,text: String,provenance: ChunkProvenance,segments: Vector[String]) {
+  lazy val segmentsDigest: String = lexical.RuleIdentity.segmentsDigest(segments)
+}
+object InputChunk {
+  def apply(id: String,text: String,provenance: ChunkProvenance): InputChunk = withSegments(id,text,provenance,Vector(text))
+  def withSegments(id: String,text: String,provenance: ChunkProvenance,segments: Vector[String]): InputChunk = new InputChunk(id,text,provenance,segments)
+}
 /** `owners` are the exact account IDs of this version's contributors, for indexing policy only (not audience). */
 final case class SourceProjection(id: String,version: String,chunks: List[InputChunk],attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds],owners: Set[String] = Set.empty)
 /** The principals of one query: a source is visible when its audience contains at least one of them. Non-empty and
