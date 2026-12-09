@@ -1035,6 +1035,26 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     }
   )
 
+  // ---- Who may be found, at the agents' door: two groups without a common pair (ruling 6 of unit D) ----
+
+  test("ruling 6 of unit D (who may be found), the agents' door on the state of ArchiveClauseSearchContract's case of the two groups: a member of one group finds nothing of an owner who is a member of another group alone: reader a, in a group with owner b, finds b's session and no session of owner c, who is in a group with d and in none with a, where c's pieces lie nearer the query and one holds the word; without a filter and under one, by meaning and in hybrid mode; d finds both of c's") {
+    PostgresAdapter.database(ClaimOrderFixtures.withUsers(Fixtures.config(),"d"),form) { s =>
+      // `share` makes a group of the two: a and b are the members of one, c and d of another; no group holds a and c.
+      s.share("b","a"); s.share("c","d")
+      assertEquals(count(s,"SELECT count(*) FROM ch_members x JOIN ch_members y ON x.group_id=y.group_id WHERE x.user_id='a' AND y.user_id='c'"),0)
+      assertEquals((count(s,"SELECT count(*) FROM ch_members WHERE user_id='a'"),count(s,"SELECT count(*) FROM ch_members WHERE user_id='c'")),(1,1),"each is a member of a group")
+      val (shared,_)=publish(s,"b","lamp notes","main",List("a copper lamp"),0.3,0.0)
+      val (pieced,_)=publish(s,"c","coin notes","main",List("a copper coin"),0.1,0.0)
+      val (titled,_)=publish(s,"c","copper ledger","main",List("an iron gate"),0.2,0.0)
+      val requests=for(mode <- modes; filter <- List(none,project("main"))) yield asked("copper",mode,filter)
+      def found(reader: String): List[Either[(String,String),(Int,Set[UUID])]] = requests.map(q => outcome(s.search.search(reader,q,Some(east))).map(result => (result.total,result.hits.map(_.session.id).toSet)))
+      // Reader a: b's session alone, as a hit and in the total, in each of the four requests.
+      assertEquals(found("a"),requests.map(_ => Right((1,Set(shared)))))
+      // The control, and the same rule from the other group: the member of c's group finds both of c's, and nothing of b's.
+      assertEquals(found("d"),requests.map(_ => Right((2,Set(pieced,titled)))))
+    }
+  }
+
   /** After a change of the embedding space, made as the service makes it (a process of the next space, and each
     * session's job claimed under it): `embedded` is embedded again, its one piece holding `copper` twice; `ahead`
     * waits, its piece holds the word three times; `behind` waits, its piece holds it once. PostgreSQL ranks these
