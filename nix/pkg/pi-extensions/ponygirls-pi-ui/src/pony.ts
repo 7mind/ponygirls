@@ -50,6 +50,7 @@ export const PONY_ORDER = {
   compaction: 230,
   archive: 240,
   contextJunkie: 245,
+  promptCache: 246,
   codegraph: 250,
   quotas: 310,
   usage: 320,

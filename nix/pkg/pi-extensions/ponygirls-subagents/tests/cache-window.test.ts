@@ -40,7 +40,10 @@ function admitting(windowMs: number, governorRequestStartedAt: () => number | nu
   const workers = new Map<string, AdmittingWorker>();
   const { sup } = mkSup({
     cacheWindowMs: windowMs,
-    governorRequestStartedAt,
+    governorCacheRequest: () => {
+      const startedAt = governorRequestStartedAt();
+      return startedAt === null ? null : { startedAt, cacheRetention: undefined };
+    },
     policy: (p) => { p.nesting = true; p.maxDepth = 2; },
     factory: ({ agentId }) => {
       const worker = new CtlWorker(agentId);
@@ -48,7 +51,7 @@ function admitting(windowMs: number, governorRequestStartedAt: () => number | nu
         admit: (): Promise<ProviderAdmissionResponse> => Promise.reject(new Error("the supervisor set no admission handler")),
         setProviderAdmissionRequestHandler(handler: ProviderAdmissionHandler): void {
           made.admit = () => {
-            const payload = { reason: "stream", provider: TEST_MODEL.provider, modelId: TEST_MODEL.id, thinkingLevel: TEST_MODEL.thinkingLevel };
+            const payload = { reason: "stream", provider: TEST_MODEL.provider, modelId: TEST_MODEL.id, thinkingLevel: TEST_MODEL.thinkingLevel, cacheRetention: null };
             return handler(payload, { protocolVersion: PROTOCOL_VERSION, rootEpoch: sup.currentEpoch, agentId, workerInstanceId: worker.instanceId, requestId: randomUUID(), seq: 1, type: "request", operation: "provider.admission", taskRunId: worker.taskRunId, executionGeneration: worker.generation, payload });
           };
         },

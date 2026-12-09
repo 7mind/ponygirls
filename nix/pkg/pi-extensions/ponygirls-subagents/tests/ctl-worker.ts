@@ -5,7 +5,7 @@
  */
 import { randomUUID } from "node:crypto";
 import type { GovernorContext, WorkerFactory, WorkerPort } from "../src/supervisor.ts";
-import { Supervisor } from "../src/supervisor.ts";
+import { Supervisor, type SupervisorOptions } from "../src/supervisor.ts";
 import type { WorkerEvent } from "../src/protocol.ts";
 import type { ToolRequest } from "../src/worker-launch.ts";
 import { InMemoryRunStore, type RunStore } from "../src/store.ts";
@@ -135,7 +135,7 @@ export function mkSup(opts: {
   governor?: () => GovernorContext;
   onChange?: () => void;
   cacheWindowMs?: number;
-  governorRequestStartedAt?: () => number | null;
+  governorCacheRequest?: SupervisorOptions["governorCacheRequest"];
 }): { sup: Supervisor; dir: string; workers: CtlWorker[]; byAgent: (agentId: string) => CtlWorker[]; executors: { sandbox: DummyToolExecutor; host: DummyToolExecutor } } {
   const dir = opts.dir ?? testDir("subagents-ctl-");
   const policy = defaultSupervisorPolicy();
@@ -156,7 +156,7 @@ export function mkSup(opts: {
     parentModels: opts.parentModels,
     onChange: opts.onChange,
     cacheWindowMs: opts.cacheWindowMs,
-    governorRequestStartedAt: opts.governorRequestStartedAt,
+    governorCacheRequest: opts.governorCacheRequest,
     workerFactory: opts.factory ?? ((o) => {
       const w = new CtlWorker(o.agentId);
       workers.push(w);

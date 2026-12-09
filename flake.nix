@@ -619,6 +619,29 @@
             node --test tests/*.test.mjs
             touch $out
           '';
+          ponygirls-prompt-cache = pkgs.runCommand "ponygirls-prompt-cache-test" {
+            nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
+            PI_OFFLINE = "1";
+            PI_TELEMETRY = "0";
+          } ''
+            export HOME=$TMPDIR
+            sdk=${self.packages.${system}.pi-coding-agent}/lib/node_modules/pi-monorepo
+            cp -r ${./nix/pkg/pi-extensions/ponygirls-prompt-cache} prompt-cache
+            cp ${./nix/pkg/pi-extensions/prompt-cache-preference.ts} prompt-cache-preference.ts
+            chmod -R u+w prompt-cache
+            mkdir -p node_modules/@ponygirls node_modules/@earendil-works
+            ln -s ${self.packages.${system}.ponygirls-pi-settings} node_modules/@ponygirls/pi-settings
+            ln -s ${self.packages.${system}.ponygirls-pi-ui} node_modules/@ponygirls/pi-ui
+            ln -s "$sdk" node_modules/@earendil-works/pi-coding-agent
+            for package in pi-ai pi-agent-core pi-tui; do
+              ln -s "$sdk/node_modules/@earendil-works/$package" node_modules/@earendil-works/$package
+            done
+            ln -s "$sdk/node_modules/@types" node_modules/@types
+            cd prompt-cache
+            tsc -p tsconfig.json
+            node --test tests/*.test.ts
+            touch $out
+          '';
           ponygirls-cuckoo = pkgs.runCommand "ponygirls-cuckoo-test" {
             nativeBuildInputs = [ pkgs.nodejs pkgs.typescript ];
             PI_CUCKOO_EXTENSION = "${self.packages.${system}.ponygirls-pi-extensions}/ponygirls-cuckoo/index.ts";

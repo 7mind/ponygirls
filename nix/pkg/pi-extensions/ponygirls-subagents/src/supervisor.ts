@@ -22,7 +22,7 @@ import { newerModelIn, type ModelIdentity } from "../../model-generations.ts";
 import { ToolBroker, type BrokerCaller, type CallerSandbox, type ToolExecutors } from "./broker.ts";
 import { err, type SubagentsError } from "./errors.ts";
 import { historyPath, nativeHistoryId, openRegisteredHistoryFile, publicHistorySource, readRegisteredHistoryPage, reconstructedHistoryPrefix, type HistoryFeed, type RegisteredHistorySource } from "./history.ts";
-import type { Api, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, CacheRetention, Model, ModelThinkingLevel } from "@earendil-works/pi-ai";
 import { BackendSlot, type BackendRegistry } from "./backends.ts";
 import { parseParentModel, parseProviderRequestAuth, type ParentModels } from "./parent-models.ts";
 import { GateController, fingerprintSummary, restoreGateSpec, type CandidateRecord, type GateDecisionInput, type GateFinding, type GateHost, type GateSpecInput, type GateTerminalOutcome, type NormalizedGateCheck, type NormalizedGateSpec, type NormalizedReviewerSpec, type ReviewFeedback, type ReviewSpecInput, type WorkspaceFingerprint } from "./gate.ts";
@@ -72,7 +72,7 @@ import type { InitializeResponse, IpcEnvelope, ProviderAdmissionPayload, Provide
 import { MAX_PAYLOAD_BYTES, parseProjectTrusted, parseWorkerCompaction } from "./protocol.ts";
 import { allocationIntent, directoryHasPendingClaim, installAllocationClaim, releaseAllocationIntent, type AllocationIntent, parseAllocationIntent, parsePendingWorkspace, pendingWorkspace, publicationCheck, releasePendingWorkspace, unlockPublishedWorkspace, type PendingWorkspace } from "./pending-workspace.ts";
 import { GitWorkspaceManager, encodeWorktreeLeaf, fingerprintWorktree, realDirectory, stagedWorktreeLeaf, type BeforeWorktreeAdd, type CheckoutInfo, type WorkspaceManager, type WorktreeAllocation } from "./workspace.ts";
-import { cacheSafeWaitMs, promptCacheWindowMs } from "./cache-window.ts";
+import { cacheSafeWaitMs, promptCacheWindowMs, type PromptCacheRequest } from "./cache-window.ts";
 
 export type CallerId = AgentId | "governor" | "user";
 
@@ -334,8 +334,8 @@ interface AgentRuntime {
   checkpointing: Promise<void> | null;
   /** Child wait in progress: cancels its queued lease reacquisition. */
   leaseWaitCancel: (() => void) | null;
-  /** When the latest provider request of this agent's worker was admitted, which is just before it starts; null before any. */
-  providerRequestStartedAt: number | null;
+  /** The latest conversation request admitted for this worker. */
+  lastCacheRequest: PromptCacheRequest | null;
   /** Post-generation continuation deferred until active descendants stop. */
   afterDescendants: (() => void) | null;
   /** Provider usage of the active generation as of its latest tool call. */
@@ -424,13 +424,12 @@ export interface SupervisorOptions {
    * prompt-cache entries of its requests. Workers are launched with the same value. Absent: unset.
    */
   cacheRetention?: string;
-  /**
-   * How long after the start of a provider request the next one must start to find the prompt cache; a wait
-   * ends within it. Absent: what the retention gives.
-   */
+  /** Governing preference for a new worker conversation request, unless its caller already supplied an option. */
+  workerCacheRetention?: (provider: string) => CacheRetention | undefined;
+  /** Override the heuristic cache window (used by controlled timing tests). */
   cacheWindowMs?: number;
-  /** The start of the governing model's latest provider request, null when none is known. Absent: none is known. */
-  governorRequestStartedAt?: () => number | null;
+  /** The latest governing conversation request. Absent: none is known. */
+  governorCacheRequest?: () => PromptCacheRequest | null;
   /** Called (synchronously) after every published event; for coalesced UI refresh. */
   onChange?: () => void;
 }
@@ -513,7 +512,7 @@ function newRuntime(record: AgentRecord): AgentRuntime {
     workerBoot: null,
     checkpointing: null,
     leaseWaitCancel: null,
-    providerRequestStartedAt: null,
+    lastCacheRequest: null,
     afterDescendants: null,
     usageSnapshot: null,
     joinInterrupted: false,
@@ -615,8 +614,7 @@ export class Supervisor implements GateHost {
   private opts!: SupervisorOptions;
   private questionTtlMs!: number;
   private now!: () => string;
-  private cacheWindowMs!: number;
-  private governorRequestStartedAt!: () => number | null;
+  private governorCacheRequest!: () => PromptCacheRequest | null;
 
   constructor(options: SupervisorOptions) {
     this.rootId = options.rootId;
@@ -696,8 +694,7 @@ export class Supervisor implements GateHost {
       this.gate = new GateController(this);
       this.opts = options;
       this.questionTtlMs = options.questionTtlMs ?? QUESTION_TTL_MS;
-      this.cacheWindowMs = options.cacheWindowMs ?? promptCacheWindowMs(options.cacheRetention);
-      this.governorRequestStartedAt = options.governorRequestStartedAt ?? (() => null);
+      this.governorCacheRequest = options.governorCacheRequest ?? (() => null);
       this.now = options.now ?? (() => new Date().toISOString());
       this.replayJournal();
       this.store.append("root.init", { rootId: this.rootId, epoch: this.epoch, at: this.now() });
@@ -3392,9 +3389,17 @@ export class Supervisor implements GateHost {
       return denial === undefined ? owned : { ok: false, code: denial.code, error: denial.message };
     };
     const admission = check();
-    // Every admission but the authentication of a request already counted stands before a new request.
-    if (admission.ok && payload.reason !== "auth") rt.providerRequestStartedAt = Date.now();
-    if (admission.ok && payload.reason === "stream" && rt.context.retainedFragments.length) return { ...admission, retainedFragments: rt.context.retainedFragments };
+    if (admission.ok && payload.reason === "stream") {
+      const cacheRetention = payload.cacheRetention === null ? this.opts.workerCacheRetention?.(payload.provider) : undefined;
+      if (payload.cacheRetention !== undefined) {
+        rt.lastCacheRequest = { startedAt: Date.now(), cacheRetention: payload.cacheRetention ?? cacheRetention };
+      }
+      return {
+        ...admission,
+        ...(cacheRetention === undefined ? {} : { cacheRetention }),
+        ...(rt.context.retainedFragments.length ? { retainedFragments: rt.context.retainedFragments } : {}),
+      };
+    }
     if (!admission.ok || rt.parentModel === null || rt.backend !== null || payload.reason !== "auth") return admission;
     const source = this.opts.parentModels;
     if (source === undefined) return { ok: false, code: "MODEL_UNAVAILABLE", error: "parent model authentication source is unavailable" };
@@ -4836,9 +4841,10 @@ export class Supervisor implements GateHost {
 
   /** A wait's timeout, shortened so that the caller's next provider request starts within its prompt-cache window. */
   private cacheSafeTimeout(caller: CallerId, askedMs: number): number {
-    if (isGovernor(caller)) return cacheSafeWaitMs(askedMs, this.governorRequestStartedAt(), Date.now(), this.cacheWindowMs);
-    const rt = this.agents.get(caller);
-    return cacheSafeWaitMs(askedMs, rt === undefined ? null : rt.providerRequestStartedAt, Date.now(), this.cacheWindowMs);
+    const request = isGovernor(caller) ? this.governorCacheRequest() : (this.agents.get(caller)?.lastCacheRequest ?? null);
+    if (request === null || request.cacheRetention === "none") return askedMs;
+    const windowMs = this.opts.cacheWindowMs ?? promptCacheWindowMs(request.cacheRetention ?? this.opts.cacheRetention);
+    return cacheSafeWaitMs(askedMs, request.startedAt, Date.now(), windowMs);
   }
 
   private waitResult(waiter: WaiterReg, completed: boolean, reason: WaitResult["reason"], relevant: JournalRecord[]): WaitResult {

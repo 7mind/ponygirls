@@ -13,7 +13,7 @@ import { parseBackendWorker, type BackendWorkerDescriptor } from "./backend-cont
  */
 
 import { err, type ErrorCode } from "./errors.ts";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import type { Api, CacheRetention, Model } from "@earendil-works/pi-ai";
 import { parseParentModel, type ProviderRequestAuth } from "./parent-models.ts";
 import type { ReplaySection } from "../../child-context/contract.ts";
 import { parseInstructionSet } from "./instructions.ts";
@@ -229,6 +229,12 @@ export interface ProviderAdmissionPayload {
   provider: string;
   modelId: string;
   thinkingLevel: string;
+  /** Present only for ordinary session requests; null asks for the governing preference, not an explicit option. */
+  cacheRetention?: CacheRetention | null;
+}
+
+export function isCacheRetention(value: unknown): value is CacheRetention {
+  return value === "short" || value === "long" || value === "none";
 }
 
 /** Supervisor answer to a `provider.admission` request; never a journal/tool result. */
@@ -236,6 +242,7 @@ export interface ProviderAdmissionResponse {
   ok: boolean;
   auth?: ProviderRequestAuth;
   retainedFragments?: RetainedFragment[];
+  cacheRetention?: CacheRetention;
   /** Visible denial code on ok:false (hold/fence errors). */
   code?: string;
   /** Visible denial message on ok:false. */

@@ -66,6 +66,7 @@ assert builtins.all (entry: entry.assertion) workaround.assertions;
 assert addon.programs.pi.settings.packages == enabledPackages ++ [ (toString addonPackage) ];
 assert addon.programs.pi.settings.extensions == enabled.programs.pi.settings.extensions;
 assert builtins.elem "${extensions}/ponygirls-subagents" addon.programs.pi.settings.extensions;
+assert builtins.elem "${extensions}/ponygirls-prompt-cache" disabled.programs.pi.settings.extensions;
 assert !(builtins.all (entry: entry.assertion) missingProvider.assertions);
 assert builtins.all (entry: entry.assertion) addon.assertions;
 assert !(builtins.elem (toString package) disabledPackages);
