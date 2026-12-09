@@ -4,6 +4,7 @@ import blabber.auth.Standing
 import blabber.domain.ConfigFault
 import blabber.storage.{BlabberStorage, MemoryBlabberStorage, PostgresBlabberStorage, StoreOpening}
 import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StepHook, StoreAdmissions, StoreShape}
+import blabber.storage.mongodb.{MongoBlabberStorage, MongoStart}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import distage.*
@@ -11,8 +12,10 @@ import izumi.distage.model.definition.Lifecycle
 import java.time.Clock
 import ponygirls.auth.AccountFailure
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ClickHouseWait, EngineConfig}
+import ponygirls.mongodb.MongoStore
 import ponygirls.retrieval.{AdoptedManifest, EmbeddingSpace, ManifestLedger, RetrievalError}
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
+import ponygirls.retrieval.mongodb.MongoRetrieval
 import ponygirls.runtime.{DatabaseWait, JdbcDatabase, JdbcPoolSizing}
 import ponygirls.storage.Store
 
@@ -113,6 +116,28 @@ object StoreModules {
     make[StoreFault].from((engine: ClickHouseEngine) => new StoreFault(engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
   }
 
+  val mongo: ModuleDef = new ModuleDef {
+    tag(Store.Mongo)
+    make[MongodbConfig].from((inputs: StoreInputs) => section(inputs) { case StoreConfig.Mongodb(found) => found })
+    make[StoreReadiness].from((config: MongodbConfig) => new StoreReadiness(Main.stage("database-wait",
+      MongoStart.await(config.endpoint, config.startWait, Main.Service, waitLine))))
+    make[MongoStore].fromResource((config: MongodbConfig) =>
+      resource(MongoStart.resource(config.endpoint, config.startWait, Main.Service).adaptError(Main.staged("database"))))
+    make[StoreOpening].from { (store: MongoStore, inputs: StoreInputs) =>
+      val opening = MongoBlabberStorage.opening(store, inputs.config.retrieval.policy, inputs.config.indexing, inputs.standing)
+      val named: PartialFunction[Throwable, Throwable] = {
+        case AccountFailure("config") => ConfigFault(AccountsOfAnotherLayout)
+        case RetrievalError("config", MongoRetrieval.OtherLayout, _) => ConfigFault(IndexOfAnotherLayout)
+      }
+      new StoreOpening {
+        def unprofiled: IO[BlabberStorage] = opening.unprofiled.adaptError(named)
+        def saved: IO[Option[AdoptedManifest]] = opening.saved
+        def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = opening.profiled(space, record).adaptError(named)
+      }
+    }
+    make[StoreFault].fromValue(new StoreFault(IO.never))
+  }
+
   val memory: ModuleDef = new ModuleDef {
     tag(Store.Memory)
     make[StoreOpening].from((inputs: StoreInputs) => MemoryBlabberStorage.opening(Clock.systemUTC(), inputs.standing, inputs.config.indexing))
@@ -124,6 +149,7 @@ object StoreModules {
   val stores: ModuleDef = new ModuleDef {
     include(postgres)
     include(clickhouse)
+    include(mongo)
     include(memory)
     make[Opened]
   }
@@ -131,6 +157,7 @@ object StoreModules {
   /** The activation of the store the configuration selects: the only place that turns `storage` into a choice. */
   def activation(config: Config): Activation = config.store match {
     case _: StoreConfig.Postgresql => Store.activation(Store.Postgres)
+    case _: StoreConfig.Mongodb => Store.activation(Store.Mongo)
     case _: StoreConfig.ClickHouse => Store.activation(Store.ClickHouse)
     case StoreConfig.Memory => Store.activation(Store.Memory)
   }
