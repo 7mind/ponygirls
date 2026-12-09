@@ -1,6 +1,6 @@
 package haystack.storage.mongodb
 
-import haystack.EmbeddingStartContract
+import haystack.{ControlledEmbedding, EmbeddingStartContract}
 import haystack.application.ServiceContract
 import haystack.auth.{AccountHttpContract, AccountPlaneLegContract, HttpAuthenticationCountContract, HttpAuthorityLifetimeContract, LoginAttemptsHttpContract, QueryRequestHttpContract, StaticAssetsHttpContract}
 import haystack.http.{FindHttpContract, RetrievalSurfaceContract, StoreFailureHttpContract}

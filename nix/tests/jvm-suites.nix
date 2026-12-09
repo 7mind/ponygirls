@@ -88,6 +88,14 @@ in {
     runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse bash haystack/scripts/test-clickhouse.sh";
     reports = [ "haystack/server/target/test-reports" ];
   };
+  # The MongoDB contract legs and transfer from PostgreSQL; the runner owns both fixtures.
+  haystack-mongodb-jvm = suite {
+    name = "haystack-mongodb-jvm";
+    source = sources.haystackMongodbJvmTests;
+    nativeBuildInputs = [ ];
+    runner = "env MONGODB_BIN=${ownedMongod} bash haystack/scripts/test-mongodb.sh";
+    reports = [ "haystack/server/target/test-reports" ];
+  };
   # Haystack's migration from PostgreSQL to ClickHouse (the configuration BothStoresSuites of haystackServer): the
   # migration's contract on that pair of stores and `haystack-server migrate-store` as Main runs it, against a
   # PostgreSQL cluster and a ClickHouse server the runner owns in one run.

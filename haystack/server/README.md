@@ -796,6 +796,30 @@ embeddings; concurrent requests; a store above 20 000 records.
 Raw output with the load beside each figure, and the harnesses (not part of the suites):
 `.local/search-followups-20261205/evidence/S7/` of the main checkout (`tables.md`), outside git.
 
+## Storage on MongoDB
+
+`haystack.storage.mongodb.MongoStorage` composes the item repository, shared accounts, retrieval and
+manifest ledger in a dedicated database on a MongoDB replica set. It stores current items and immutable
+revisions (with canonical JSON text), recorded write outcomes, retained identity names, and the activity
+project binding. Item, revision, replay outcome and retrieval projection commit in one transaction.
+Reads use a snapshot; concurrent processes are fenced at the store head so a lost writer cannot apply its
+revision or record its outcome out of order. Accounts and indexing jobs share this same store capacity.
+
+Search, find, completion and observed values read and decode every current item in one snapshot, then
+use the query kernel in the server process. Their transfer and memory costs grow with the size of the
+current corpus. Find also reads the retrieval index in that snapshot. Startup projects one item per unit;
+this bounds combined projection work without changing the item or its history. The runtime defaults are
+25,000 documents and 100,000 index entries per writing unit, with the server's 16 MiB BSON document limit
+and the configured time limits. A projection or import piece beyond a bound leaves no partial writes.
+
+The import port takes the PostgreSQL store's revisions, recorded writes and accounts, with the progress
+marker committed together with each piece. Only a fresh database is an import target. An unfinished
+or retired target refuses startup. There is no MongoDB transfer source or models readings store.
+
+Run `nix develop .#chronicle --command bash haystack/scripts/test-mongodb.sh` for the MongoDB contract
+legs, including imports from memory and PostgreSQL. The runner owns both the MongoDB replica set and
+the PostgreSQL cluster and requires a nonempty JUnit run with no failures or skips.
+
 ## Storage on ClickHouse
 
 `haystack.storage.clickhouse` is `HaystackStorage` on one ClickHouse server (owner decisions Q252, Q261: the services
