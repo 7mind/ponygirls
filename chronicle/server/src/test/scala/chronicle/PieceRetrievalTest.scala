@@ -494,7 +494,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assert(leg.exists(node => str(node,"Filter").contains("hashed SubPlan")),s"the membership is hashed\n$described")
       }
     },
-    "specified: unit AL (the admitted list), C0: in way Index without a filter and without a scope the plan of admitted reads no generation, asks for an owner's indexing preference at most once a user and scans the sources once; and what OR.R3 and OR.R6 hold of a plan of this way holds beside that: nothing of the reader is read outside admitted, which is one sub-plan executed once, and the membership is one hashed sub-plan read once from it; by meaning and in hybrid mode without a word; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+    "specified: unit AL (the admitted list), C0: in way Index without a filter and without a scope the plan of admitted reads no generation, asks for an owner's indexing preference at most once a user and scans the sources once; and what OR.R3 and OR.R6 hold of a plan of this way holds beside that: nothing of the reader is read outside admitted, which is one sub-plan executed once, and the membership is one hashed sub-plan read once from it; by meaning, in hybrid mode without a word and in hybrid mode with a word in each reach of the word leg; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       // What the plan of this statement showed on production on 2026-12-09, at the fixture's size: before the unit a
       // generation was read and a preference asked for once for each of the reader's sessions, 96 here, of three users.
       val form=stored(s); val module=retrieval(s)
@@ -509,9 +509,10 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         failed+=kind
         if(shown) recorded+=label
       }
-      for(text <- List(semantic,wordless); (generic,memory) <- kinds) {
+      // With a word the walk holds the same list since the unit's second step, whatever the reach of its word leg.
+      for(text <- List(semantic,wordless)++WordReach.values.toList.map(reaching("half",_)); (generic,memory) <- kinds) {
         val executed=plan(s,module.candidates(admission(s,"a"),text,form,VectorWay.Index),everything,generic,memory)
-        val label=s"${text.mode}, generic $generic, $memory"
+        val label=s"${text.mode}${text.words.fold("")(_ => s" with a word, ${text.reach}")}, generic $generic, $memory"
         val placed=RankedSearches.placed(executed)
         def scans(relation: String): List[Json] = of(placed,"admitted").filter(node => str(node,"Relation Name")==relation)
         def described(nodes: List[Json]): String = nodes.map(node => s"${str(node,"Node Type")} of ${loops(node)} loops and ${examined(node)} rows").mkString("; ")
@@ -534,7 +535,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val found=failures.result()
       assert(found.isEmpty,found.mkString(s"${found.size} of the plans' checks do not hold:\n","\n",""))
     },
-    "specified: unit AL (the admitted list), C5: in way Index with a word leg, without a filter and without a scope, admitted is the list of ids and reads no generation, and the read through both indexes joins lineages, which no other relation reads: where the word index form reads, neither reached nor lineages is executed; where reached reads, lineages is executed once, gives one row a session of admitted and reads the generations at most once an admitted session, and reached reads it once; outside lineages a generation is read under the gate of a row of another origin alone; both forms give the pieces that the exact search admits; for the reader of most sessions and for a reader of few, under 64 MB and 4 MB, planned with values and generic" -> { (s,f) =>
+    "specified: unit AL (the admitted list), C5: in way Index with a word leg, without a filter and without a scope, admitted is the list of ids and reads no generation, and the read through both indexes joins lineages, which no other relation reads: where the word index form reads, neither reached nor lineages is executed; where reached reads, lineages is executed once, gives one row a session of admitted and reads the generations at most once an admitted session, and reached reads it once, by a hash or a merge join and never by a loop, under the two word indexes intersected; outside lineages a generation is read under the gate of a row of another origin alone; both forms give the pieces that the exact search admits; for the reader of most sessions and for a reader of few, under 64 MB and 4 MB, in each reach of the word leg, planned with values and generic" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       /** The aliases of the scans of the generations below `node` that stand neither in the plan of `lineages` nor
         * under the gate of a row of another origin (a one-time filter with `<>`: GenerationRows.publishedPiece). */
@@ -544,8 +545,9 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       }
       // Reader a is admitted to 96 of the 106 published sessions, reader c to 10: for c the gate of the form gives
       // the read through both indexes under 64 MB and the word index form under 4 MB.
-      for((label,reader,memory,byWords,sessions) <- List(("the reader of most sessions, 64 MB","a",roomy,true,f.admitted.size),("a reader of few sessions, 64 MB","c",roomy,false,f.hidden.size),("a reader of few sessions, 4 MB","c",tight,true,f.hidden.size)); generic <- List(false,true)) {
-        val statement=module.candidates(admission(s,reader),hybrid("half"),form,VectorWay.Index)
+      for((cell,reader,memory,byWords,sessions) <- List(("the reader of most sessions, 64 MB","a",roomy,true,f.admitted.size),("a reader of few sessions, 64 MB","c",roomy,false,f.hidden.size),("a reader of few sessions, 4 MB","c",tight,true,f.hidden.size)); reach <- WordReach.values.toList; generic <- List(false,true)) {
+        val label=s"$cell, $reach"
+        val statement=module.candidates(admission(s,reader),reaching("half",reach),form,VectorWay.Index)
         val rows=relations(s,statement,memory,"ann","matched")
         assertEquals((wordIndexForm(s,statement,memory),rows("ann").size,rows("matched").nonEmpty),(byWords,window,true),s"$label: the form, a window of the vector leg, and the word leg reads")
         val executed=plan(s,statement,everything,generic,memory)
@@ -560,6 +562,11 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         else {
           assertEquals((loops(root("reached")),loops(root("lineages")),RankedSearches.returned(root("lineages")),readers),(1L,1L,sessions.toLong,List(("reached",1L))),described)
           assert(generations("lineages").nonEmpty && generations("lineages").map(loops).sum<=sessions,s"lineages reads the generations at most once an admitted session\n$described")
+          // OR.R11 of this form of the read, as the case of OR.R9 and OR.R11 holds it where reached joins admitted.
+          val reached=of(placed,"reached")
+          val joins=reached.filter(node => str(node,"Node Type").contains("Join") || str(node,"Node Type")=="Nested Loop").map(node => (str(node,"Node Type"),str(node,"Join Type")))
+          assert(joins==List(("Hash Join","Full")) || joins==List(("Merge Join","Full")),s"$joins\n$described")
+          assertEquals(reached.filter(node => str(node,"Node Type")=="BitmapAnd").map(inputs(_).map(str(_,"Index Name")).toSet),List(Set(Database.wordIndex,Database.placeIndex)),described)
         }
       }
       // Both forms, for the reader of few: every second piece of its ten sessions holds the word.
