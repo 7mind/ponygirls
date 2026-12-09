@@ -26,7 +26,13 @@ package chronicle
   * before it: the two counts of an Archive operand's visible set and the two page statements whose operand is ranked
   * exactly, places 24, 25, 30 and 31 ([[archiveVisible]]). They ask for the search rows of the admitted sessions,
   * session by session, where those of every build before joined the corpus with the search rows; the four that
-  * stood there are in the unit's record with each difference. */
+  * stood there are in the unit's record with each difference.
+  *
+  * One statement here is of a space of the form `text` and no member of [[sent]]: [[archiveExactOfText]], the page
+  * statement of an Archive operand ranked exactly in that form (unit NF, the coordinator's ruling 7 after the fault
+  * run: no suite held its text). It stands here, beside place 25, whose pair it is: the two are the same parts but
+  * for the rows that the leg ranks. TextVectorSearchTest's case after N7 compares it whole with what a list request
+  * sends. */
 private[chronicle] object PieceSearchStatements {
   /** GenerationRows.publishedInfo of a search row `ch` of the source `s`. */
   private val publishedInfo = "SELECT own.metadata FROM ch_revision_info own WHERE s.published=ch.generation AND own.session_id=s.id AND own.revision=ch.revision UNION ALL SELECT held.metadata FROM ch_generations p JOIN ch_revision_info held ON held.session_id=s.id AND held.revision=p.revision WHERE p.id=s.published AND s.published<>ch.generation AND (s.published=ch.generation OR (SELECT true FROM ch_lineage_segments held_m WHERE held_m.lineage=p.lineage AND held_m.origin=ch.generation AND held_m.since<=p.lineage_version AND (held_m.until IS NULL OR held_m.until>p.lineage_version) AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1))"
@@ -125,6 +131,22 @@ private[chronicle] object PieceSearchStatements {
   private val archiveIndexTests = s""" AND CASE WHEN ch.session_id IN (SELECT c.id FROM corpus c WHERE c.indexing_allowed AND (true)) THEN (SELECT true FROM ch_sources ks WHERE ks.id=ch.session_id AND (ks.published=ch.generation OR (SELECT true FROM ch_generations p WHERE p.id=ks.published AND ks.published<>ch.generation AND (ks.published=ch.generation OR (SELECT true FROM ch_lineage_segments held_m WHERE held_m.lineage=p.lineage AND held_m.origin=ch.generation AND held_m.since<=p.lineage_version AND (held_m.until IS NULL OR held_m.until>p.lineage_version) AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1)))) OFFSET 0) END ORDER BY l2_normalize(ch.embedding)::halfvec(3) <=> l2_normalize(?::vector)::halfvec(3)${archiveRanks}"""
   /** The exact leg of an expression without a restriction, from the restriction on: its order. */
   private val archiveExactOrder = s"""(true) ORDER BY distance,ch.session_id,ch.ordinal,ch.id${archiveRanks}"""
+  /** The two tables of the suites' configured space in its stored form `text` (StoredVector.Text.pieces, .vectors):
+    * named by the first 32 hexadecimal digits of the space's id, the SHA-256 of the descriptor of Fixtures.config. */
+  private val textPieces = "ch_text_pieces_a5cfdfe5bdc534d0f32207e2980b7059"
+  private val textVectors = "ch_text_vectors_a5cfdfe5bdc534d0f32207e2980b7059"
+  /** [[archiveVisible]] of the form `text`, of the columns that a leg carries of a row, up to the expression's
+    * restriction (PostgresArchiveIndex.visibleRows with StoredVector.Text.keyed as its reach): the rows' test asks
+    * for no dimensions, a search row of the form holding no vector; and between the rows and what is asked of the
+    * session stand the two lookups by key that reach a passing row's vector, its reference by the chunk and the
+    * owner's vector of the text by the owner and the text's key, each a lateral subquery of its own. */
+  private val archiveVisibleOfText = s"""corpus c CROSS JOIN LATERAL(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal FROM ch_search_chunks ch WHERE ch.session_id=c.id AND (c.published=ch.generation OR ${held("c","ch")}) AND ${compatible} OFFSET 0) ch CROSS JOIN LATERAL(SELECT p.owner,p.text_key FROM ${textPieces} p WHERE p.chunk=ch.id OFFSET 0) referred CROSS JOIN LATERAL(SELECT t.embedding FROM ${textVectors} t WHERE t.owner=referred.owner AND t.text_key=referred.text_key OFFSET 0) v WHERE c.indexing_allowed AND """
+  /** The page statement of a browse whose one semantic operand is ranked exactly, in a space of the form `text` and
+    * of three dimensions, for an expression without a restriction: what a list request sends after its count where
+    * the operand's first pass came back short. Place 25 of [[sent]] in the other form: the same corpus, ranks,
+    * matched rows and page; the leg computes the distance of every row of [[archiveVisibleOfText]] behind a fence
+    * (StoredVector.Text.exact) and sorts outside it. */
+  val archiveExactOfText: String = s"""WITH${archiveCorpus},a0 AS MATERIALIZED(SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,ch.distance FROM (SELECT ch.id,ch.session_id,ch.revision,ch.generation,ch.ordinal,v.embedding <=> ?::halfvec(3) AS distance FROM ${archiveVisibleOfText}(true) OFFSET 0) ch ORDER BY ch.distance,ch.session_id,ch.ordinal,ch.id${archiveRanks}'[]'::jsonb AS witnesses,(SELECT count(*) FROM a0) AS ann_rows_0 FROM (SELECT count(*) AS total FROM matched) counted LEFT JOIN LATERAL(SELECT r.* FROM matched r WHERE (true) ORDER BY r.relevance DESC,r.sort_key DESC NULLS LAST,r.id LIMIT ?) page ON true ORDER BY page.relevance DESC,page.sort_key DESC NULLS LAST,page.id"""
   /** The check of the configured space's descriptor (IndexProfiles.semantic). **The one statement of a search that
     * is not the text of `1936d9ca7`**, which sent `SELECT 1 FROM ch_embedding_spaces WHERE id=? AND
     * descriptor=?::jsonb` in its place: the same read of the same row now answers the space's stored form too, so
