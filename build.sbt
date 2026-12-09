@@ -165,6 +165,7 @@ lazy val retrievalClickhouse = project.in(file("shared/retrieval-clickhouse")).d
 // account library for the indexing policy the contract's cases name; its main code names no account library. They need a MongoDB server the runner owns
 // (shared/retrieval-mongodb/scripts/test-mongodb.sh).
 lazy val retrievalMongodb = project.in(file("shared/retrieval-mongodb")).dependsOn(serviceRuntime, retrievalCore, modelHttp % "compile->compile;test->test", mongodbRuntime % "compile->compile;test->test", serviceAuth % "test->compile").settings(serviceSettings).settings(name := "retrieval-mongodb")
+  .settings(Test / unmanagedClasspath ++= (LocalProject("serviceAuthMongodb") / Compile / exportedProducts).value)
 // Haystack's suites on its third store. The suites of the ClickHouse storage (haystack.storage.clickhouse) are the classes of the server's test sources whose
 // names hold "ClickHouse": the ClickHouse legs of the contract suites, beside their Memory and Postgres legs, and what only that store has. They need a
 // ClickHouse server the runner owns and run in this configuration (haystack/scripts/test-clickhouse.sh: haystackServer/ClickHouseSuites/testFull); every other
