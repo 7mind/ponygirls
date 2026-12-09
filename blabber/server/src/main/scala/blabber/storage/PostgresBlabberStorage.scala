@@ -11,7 +11,7 @@ import ponygirls.auth.{AccountSql, ConnectionTransactions, DeclaredInstallation,
   IndexingService, SharedAccountStorage}
 import ponygirls.retrieval.{AdoptedManifest, AdoptionHistory, EmbeddingSpace, IndexProbe, ManifestLedger, ModelReadingsStore, ModelReadingsWriter, RetrievalProfile,
   RetrievalStore}
-import ponygirls.retrieval.postgres.{PostgresManifestLedger, PostgresModelReadings, PostgresRetrieval, RetrievalTransactions, SemanticScan}
+import ponygirls.retrieval.postgres.{PostgresLexicalRebuild, PostgresManifestLedger, PostgresModelReadings, PostgresRetrieval, RetrievalTransactions, SemanticScan}
 import ponygirls.runtime.{JdbcDatabase, Migration}
 import scala.util.Using
 
@@ -60,15 +60,17 @@ final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRe
   /** The service's schema, then the library's tables and its registered profile, as Haystack and Manure carry them:
     * the library's checksummed migration ledger. Its `CREATE EXTENSION IF NOT EXISTS vector` creates nothing where the
     * extension exists, which the database's provisioning creates (the role needs no superuser rights). */
-  def migrate: IO[Unit] = migrate(_ => ())
+  def migrate: IO[Unit] = migrate(_ => (), reportEmpty = true)
   /** [[migrate]] with a step of a start on the record of adopted manifests ([[PostgresBlabberStorage.opening]]):
     * `record` runs in the transaction that initialises the index, after the index's initialisation, so after the
     * transaction has taken the library's lock (the library's lock before the ledger's). The profile's row, its vector
     * index and what `record` writes are committed together or not at all. */
-  def migrate(record: ManifestLedger => Unit): IO[Unit] = PostgresBlabberStorage.schema(database) *> database.transaction { c =>
-    retrieval.initialize(c)
-    record(PostgresBlabberStorage.ledger.on(c))
-  }
+  private def migrate(record: ManifestLedger => Unit, reportEmpty: Boolean): IO[Unit] =
+    PostgresBlabberStorage.schema(database) *> database.transaction(PostgresRetrieval.migrate) *>
+      PostgresLexicalRebuild.atStartup(retrieval.namespace,transactions(database),reportEmpty)(IO.println) *> database.transaction { c =>
+        retrieval.initialize(c)
+        record(PostgresBlabberStorage.ledger.on(c))
+      }
 }
 
 object PostgresBlabberStorage {
@@ -111,7 +113,7 @@ object PostgresBlabberStorage {
     }
     def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = {
       val built = PostgresBlabberStorage(database, policy, Some(space), indexing, standing)
-      built.migrate(record).as(built)
+      built.migrate(record, reportEmpty = false).as(built)
     }
   }
 

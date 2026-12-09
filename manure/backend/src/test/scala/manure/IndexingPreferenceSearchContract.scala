@@ -135,6 +135,20 @@ abstract class IndexingPreferenceSearchContract(leg: StoreLeg) extends FunSuite:
 
 final class IndexingPreferenceSearchMemorySuite extends IndexingPreferenceSearchContract(MemoryLeg)
 final class IndexingPreferenceSearchPostgresSuite extends IndexingPreferenceSearchContract(PostgresLeg):
+  test("the PostgreSQL root start resumes the v5 index before opening the search profile") { fixture { (config,start,_,_,submitted) =>
+    JdbcDatabase.resource(config.database).use { db =>
+      val profile = BackendFixture.profile(config).get
+      val index = PostgresSearch.retrieval(config.indexingPolicy,Some(profile))
+      val rehearsal = new ponygirls.retrieval.postgres.ManureLegacyCutoverCorpus.Rehearsal(db,index,profile,this)
+      for
+        old <- rehearsal.prepare
+        _ <- start(config).use(_ => rehearsal.verify(old,rehearsal.store))
+        sent <- submitted.get
+        _ = assertEquals(sent,Vector.empty[String])
+      yield ()
+    }
+  }}
+
   // PostgreSQL only: the rows of a deployment from before attribution existed are written with SQL (legacy data).
   test("startup restores exact creator attribution to a historical semantic publication without replacing it") { fixture { (config,start,producer,reader,_) =>
     val disabled = config.copy(indexingPolicy=config.indexingPolicy.copy(defaultEnabled=false))
