@@ -343,6 +343,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
     val (owner,key)=store.db.transaction(c => Sql.one(c,s"DELETE FROM ${space.pieces} WHERE chunk=? RETURNING owner,encode(text_key,'hex')",victim)(r => (r.getString(1),r.getString(2))).get)
     List(SearchMode.Semantic,SearchMode.Hybrid).foreach(mode => unavailable(store.search.search("a",meaning(mode,none),Some(east)),mode.toString))
     unavailable(browse(store.archiveIndex,"mode:semantic anything",east),"an Archive operand")
+    unavailable(browse(store.archiveIndex,"project:main mode:semantic anything",east),"an Archive operand under a restriction that admits the session")
     assertEquals(store.search.search("a",SearchQuery("",SearchMode.Lexical,none,100,0),None).total,1,"the lexical mode reads no vector")
     store.db.transaction(c => Sql.exec(c,s"INSERT INTO ${space.pieces}(chunk,owner,text_key) VALUES(?,?,decode(?,'hex'))",victim,owner,key))
     assertEquals(store.search.search("a",semantic,Some(east)).total,1)

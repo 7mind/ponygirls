@@ -105,6 +105,8 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
     unavailable(archiveBrowse(s.archiveIndex(exhausted),"needle"))
     // The filtered leg is still exact: within the exact limit no index budget applies.
     assertEquals(s.search(exhausted).search("a",semantic(SearchMode.Semantic,Some("rare")),Some(query)).total,3)
+    // So is an Archive term's under a restriction: the count that routes it is of the sessions the restriction admits.
+    assertEquals(archiveBrowse(s.archiveIndex(exhausted),"project:rare needle").rows.map(_.head.id).toSet,s.rare.toSet)
   }
 
   test("Blackbox-GoodCommunication: under a scope a semantic leg depends on no vector scan and no budget: where the unscoped and the filtered search fail unavailable, a scope answers, semantic and hybrid") {

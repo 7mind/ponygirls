@@ -84,9 +84,63 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
   private final case class Request(reader: String,expression: String,vector: List[Double],search: Boolean) {
     val parsed: ParsedArchiveExpression=ArchiveExpression.parse(expression)
     private def vectors: List[ArchiveVector] = parsed.textOperands.map(ArchiveVector(_,vector))
-    def send(index: PostgresArchiveIndex): ArchiveResult =
-      if(search) index.sourceSearch(reader,ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,ArchiveSearchPolicy.maximumPageSize,false),parsed,vectors,ReadBudget.unrestricted).page
-      else index.browse(reader,listed(expression),parsed,vectors)
+    /** The search, in the order of a column or (`relevance`) by relevance. */
+    def searched(index: PostgresArchiveIndex,relevance: Boolean): ArchiveSearchResult = {
+      val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,ArchiveSearchPolicy.maximumPageSize,relevance)
+      assertEquals(ArchiveClauses.route(q,parsed),ClauseRoute.Statements,s"`$expression`, by relevance $relevance, is not answered by clauses")
+      index.sourceSearch(reader,q,parsed,vectors,ReadBudget.unrestricted)
+    }
+    def send(index: PostgresArchiveIndex): ArchiveResult = if(search) searched(index,false).page else index.browse(reader,listed(expression),parsed,vectors)
+  }
+  /** What a read sent of a term's legs and of the settings of the vector index's scan, in order: a setting (`set`);
+    * a page statement whose leg goes through the index (`index`) or is exact (`exact`); the count (`count`). A
+    * search keeps each page in a relation, and a pass of it is three statements: the relation dropped (`drop`), the
+    * page statement that fills it (`kept index`, `kept exact`), and the read of its legs' rows (`rows`); its count
+    * is the list's statement, in no relation. */
+  private def sequence(sent: List[SentStatements.Sent]): List[String] = sent.map(_.sql).flatMap { sql =>
+    def pass: String = if(throughIndex(sql)) "index" else "exact"
+    if(sql.startsWith("SET LOCAL hnsw.")) Some("set")
+    else if(sql=="DROP TABLE IF EXISTS pg_temp.ch_archive_search_page") Some("drop")
+    else if(sql.startsWith(kept+corpus) && sql.contains(leg(0))) Some(s"kept $pass")
+    else if(sql.startsWith("SELECT ann_rows_0") && sql.endsWith(" FROM ch_archive_search_page LIMIT 1")) Some("rows")
+    else if(sql.startsWith(corpus) && sql.contains(counted)) Some("count")
+    else if(sql.startsWith(corpus) && sql.contains(leg(0))) Some(pass)
+    else None
+  }
+  /** The sequence of a read whose leg the first pass left short: the five settings of the scan before the first
+    * pass, the first pass, the count, and (`again`) the pass with the leg exact. */
+  private def shortLeg(search: Boolean,again: Boolean): List[String] =
+    List.fill(5)("set")++(if(search) List("drop","kept index","rows","count")++(if(again) List("drop","kept exact","rows") else Nil) else List("index","count")++(if(again) List("exact") else Nil))
+
+  /** Connections on which the first execution of a statement that `armed` takes fails as the driver fails a
+    * statement that PostgreSQL cancelled (SQLSTATE 57014), and is not sent. They keep, in order and over all of
+    * them, every statement that is prepared (`prepared`) and every execution (`executed`), the failed one too. */
+  private final class Cancelling(armed: String => Boolean) extends ponygirls.runtime.JdbcConnectionFactory {
+    private val events=new java.util.concurrent.ConcurrentLinkedQueue[(String,String)]()
+    private val cancelled=new java.util.concurrent.atomic.AtomicBoolean(false)
+    private def forward(target: AnyRef,method: java.lang.reflect.Method,args: Array[AnyRef]): AnyRef =
+      try method.invoke(target,args*) catch { case e: java.lang.reflect.InvocationTargetException => throw e.getCause }
+    private def proxy[A](of: Class[A])(invoke: (java.lang.reflect.Method,Array[AnyRef]) => AnyRef): A =
+      java.lang.reflect.Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](of),(_,method,args) => invoke(method,if(args==null) Array.empty[AnyRef] else args)).asInstanceOf[A]
+    def open(url: String,properties: java.util.Properties): Connection = {
+      val connection=java.sql.DriverManager.getConnection(url,properties)
+      proxy(classOf[Connection]) { (method,args) =>
+        (method.getName,args.toList,forward(connection,method,args)) match {
+          case ("prepareStatement",(sql: String)::_,statement: java.sql.PreparedStatement) =>
+            events.add("prepared" -> sql)
+            proxy(classOf[java.sql.PreparedStatement]) { (called,values) =>
+              if(Set("execute","executeQuery","executeUpdate")(called.getName) && values.isEmpty) {
+                events.add("executed" -> sql)
+                if(armed(sql) && cancelled.compareAndSet(false,true)) throw new java.sql.SQLException("canceling statement due to statement timeout","57014")
+              }
+              forward(statement,called,values)
+            }
+          case (_,_,answer) => answer
+        }
+      }
+    }
+    /** What the connections kept since the last call. */
+    def taken(): List[(String,String)] = Iterator.continually(events.poll()).takeWhile(_!=null).toList
   }
 
   // ---- The statements of before the unit ----
@@ -394,14 +448,10 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
     *
     * Its shape is the sample's of the unit's specification: a session's rows are a hundredth of the table, and
     * under `project:narrow` the reader's sessions that are not admitted hold 31 times the rows of those that are.
-    * The lineages are what makes the statements of before the unit read every search row here, and not the
-    * archive's size. A row's test asks whether the row is a piece of its session's published generation, by a probe
-    * of the lineage's segments. PieceArchive's generations have no lineage and leave the table of the segments
-    * empty: a plan prices that probe at nothing, and on that archive the statements of before the unit took the
-    * loop through the sessions' index. With the segments of 107 lineages the probe is priced as on an archive that
-    * publications wrote, an index probe at eight times the test of a row's profile; a loop that tests every row of
-    * the sessions it estimates then costs more than one scan of the search rows hashed against the sessions, in
-    * which only the joined rows are tested, and the planner takes the scan, as on the sample. */
+    * The lineages, and not the archive's size, are what made the statements of before the unit scan every search
+    * row here: while the table of the segments is empty a plan prices the probe of a row's test (whether the row is
+    * a piece of the published generation) at nothing, and those statements took the loop through the sessions'
+    * index. */
   private def planted(s: PostgresStore): archive.Archive = {
     val made=archive.plant(s)
     s.db.transaction { c =>
@@ -594,6 +644,128 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals((held(disabled("a"),any),sessions(disabled("b"),any)),((0L,Set.empty[UUID]),Set(f.shared,f.sharedRare)))
       } finally s.enable("a")
       assertEquals(sessions(compared("a","every owner enabled and indexed again"),any),own++Set(f.shared,f.sharedRare))
+    },
+    "NF.R2, NF.R6, NF.R11, NF.R12 (the specification's cases c10 and c11, lines p10 to p12): through the port a term's leg that the first pass left short sends the count and then the page once more with the leg exact, behind five settings of the scan and with nothing else of a leg, a search each pass as its three statements and the count in no relation; a set of at most the exact bound is answered by its exact ranking, rows of another space's profile that lie nearer take no place and are not counted, and a restriction that admits nothing sends the count and no second pass; in the form text a piece that is counted and not ranked refuses the read, in the form piece a row of other dimensions is neither and the read answers; the leg of a negated term is completed alike, and decides the rows; for the list and for a search, in the order of a column and by relevance" -> { (s,f) =>
+      val form=stored(s)
+      val rare=Set(f.rare,f.sharedRare,f.plain)
+      door(s,SemanticLegBudget(1,50,10000,64,5000)) { d =>
+        /** What a request answered (the sessions of its rows and its total; or its refusal), what it sent of its
+          * legs, and the number that its count gives. */
+        def asked(request: Request): (Either[(String,String),(Set[UUID],Long)],List[String],Long) = {
+          val (answer,sent)=d.executed(Try(request.send(d.index)).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other })
+          val (counts,_)=sentBy(sent)
+          assertEquals(counts.size,1,request.expression)
+          (answer.map(page => (page.rows.map(_.head.id).toSet,page.total)),sequence(sent),s.db.transaction(c => Sql.one(c,counts.head.sql,bound(counts.head)*)(_.getLong(1)).get))
+        }
+        for(search <- List(false,true)) {
+          val route=if(search) "a search in a column's order" else "the list"
+          // By meaning, and in the default mode for a word that no piece and no head holds: the leg alone selects.
+          // `waiting`, of the project and nearer than every piece of it, has rows of another space's profile alone.
+          for(expression <- List("mode:semantic project:rare needle","project:rare absent"))
+            assertEquals(asked(Request("a",expression,east,search)),(Right((rare,3L)),shortLeg(search,again=true),rarePieces.toLong),s"$route: $expression")
+          assertEquals(asked(Request("a","mode:semantic project:absent needle",east,search)),(Right((Set.empty[UUID],0L)),shortLeg(search,again=false),0L),route)
+          // The session whose piece lost its reference (the form text), or holds a vector of other dimensions (piece).
+          val lost=asked(Request("a","mode:semantic project:lost needle",east,search))
+          form match {
+            case _: StoredVector.Text => assertEquals(lost,(Left(("unavailable",SemanticLeg.incompleteDetail)),shortLeg(search,again=true),lostPieces.toLong),route)
+            case StoredVector.Piece => assertEquals(lost,(Right((Set(f.lost),1L)),shortLeg(search,again=true),lostPieces-1L),route)
+          }
+          // A negated term: its window holds every piece of the project's three sessions, which it then leaves out.
+          assertEquals(asked(Request("a","project:rare NOT absent",east,search)),(Right((Set(f.waiting),1L)),shortLeg(search,again=true),rarePieces.toLong),route)
+        }
+        // The same by relevance, the request that Search sends: one with a negated term alone is not answered by clauses.
+        val negated=Request("a","project:rare NOT absent",east,true)
+        val (found,sent)=d.executed(negated.searched(d.index,true))
+        assertEquals((found.page.rows.map(_.head.id),found.page.total,sequence(sent)),(List(f.waiting),1L,shortLeg(search=true,again=true)))
+        // A search's evidence of a row that the exact leg selected: the session's two nearest pieces, in that order.
+        val shown=Request("a","mode:semantic project:rare needle",east,true).searched(d.index,false)
+        assertEquals(shown.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(place => (place.kind,place.span.messageId))).toMap,rare.map(_ -> List((ArchiveMatchKind.Semantic,"m0"),(ArchiveMatchKind.Semantic,"m1"))).toMap)
+      }
+    },
+    "NF.R13 (the specification's case c14, lines 4 and 5): a count, and an exact pass, that is cancelled fails the read once: the statement is executed once, nothing of the read is prepared or executed after it, and the list fails with the store's failure of a deadline, SQLSTATE 57014, a search with its own deadline" -> { (s,f) =>
+      val isCount=(sql: String) => sql.startsWith(corpus) && sql.contains(counted)
+      val isExact=(sql: String) => sql.stripPrefix(kept).startsWith(corpus) && sql.contains(leg(0)) && !throughIndex(sql)
+      for(search <- List(false,true); (name,armed) <- List("the count" -> isCount,"the exact pass" -> isExact)) {
+        val label=s"${if(search) "a search in a column's order" else "the list"}, $name"
+        val connections=new Cancelling(armed)
+        val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),connections)
+        try {
+          val index=new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config,SemanticLegBudget(1,50,10000,64,5000))
+          val request=Request("a","mode:semantic project:rare needle",east,search)
+          connections.taken()
+          val failed=Try(request.send(index)).failed.getOrElse(fail(s"$label: the read answered"))
+          val events=connections.taken()
+          failed match {
+            case refused: DomainError if search => assertEquals((refused.code,refused.detail),("deadline","archive search statement deadline exceeded"),label)
+            case failure: StorageFailure if !search => assertEquals((failure.failureClass,failure.state),(StorageFailureClass.DeadlineExceeded,Some("57014")),label)
+            case other => fail(s"$label: the read failed otherwise: $other")
+          }
+          assertEquals(events.count((kind,sql) => kind=="executed" && armed(sql)),1,s"$label: executed once")
+          assertEquals(events.lastOption.map((kind,sql) => (kind,armed(sql))),Some(("executed",true)),s"$label: nothing is prepared or executed after the cancelled statement: ${events.map((kind,sql) => s"$kind ${sql.take(60)}").mkString("; ")}")
+          // What preceded it is the read as it goes where nothing is cancelled: the first pass, and before an exact pass the count.
+          assertEquals(events.collect { case ("executed",sql) if sql.stripPrefix(kept).startsWith(corpus) => if(isCount(sql)) "count" else if(throughIndex(sql)) "index" else "exact" },if(armed eq isCount) List("index","count") else List("index","count","exact"),label)
+        } finally db.close()
+      }
+    }
+  )
+
+  // ---- Ties ----
+
+  private val tied=400
+  private val nearer=SearchPolicy.candidatesPerLeg+100
+  /** The four sessions of the project `tied` in the order of their ids, each of 400 pieces at one vector: 1,600
+    * pieces at one distance from any query. A piece's id falls as its session and its place rise, so that the order
+    * of the ids alone is the reverse of the order of session, place and id. And `nearer`, a session of the same
+    * reader in another project, with more pieces than a window holds, each nearer to `east` than the tied ones.
+    * Each piece has a text of its own: in the form text the vector index then has an entry for each, as in the form
+    * piece, and a first pass that ends with its first batch reaches few of the tied ones. Of one text they would be
+    * one entry, and a pass that reached it would fill its window with that entry's pieces and send no count. */
+  private def ties(s: PostgresStore): (List[UUID],Map[UUID,List[UUID]]) = {
+    def publication(project: String,chunks: UUID => List[IndexedChunk]): UUID = {
+      val session=s.postgres.ingest("a",snapshot(project,project,List(s"a head of $project"))).sessionId
+      val taken=s.postgres.claim(Set(s.config.profile),ClaimScope.Owner("a"),300).getOrElse(fail("no job to claim"))
+      assertEquals(taken.sessionId,session)
+      s.storePublication(taken,chunks(session))
+      session
+    }
+    publication("other",session => List.tabulate(nearer)(index => IndexedChunk(Chunk(UUID.randomUUID(),session,s"a nearer piece $index","synthetic",Nil,Nil,0.0),at(0.01+0.0001*index,index*2.399))))
+    // The sessions' ids are drawn at their ingest: the pieces' ids are given once the four are known and ordered.
+    val heads=List.fill(4)(s.postgres.ingest("a",snapshot("tied","tied",List("a head of tied"))).sessionId).sortBy(_.toString)
+    assertEquals(s.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_sources WHERE id=ANY(?::uuid[]) ORDER BY id",literal(heads))(_.getObject(1,classOf[UUID]))),heads,"as PostgreSQL orders the four ids")
+    val pieces=heads.zipWithIndex.map((session,rank) => session -> List.tabulate(tied)(place => new UUID(0L,1L+(heads.size-1-rank)*tied+(tied-1-place)))).toMap
+    List.fill(4)(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner("a"),300).getOrElse(fail("no job to claim"))).foreach { taken =>
+      s.storePublication(taken,pieces(taken.sessionId).map(id => IndexedChunk(Chunk(id,taken.sessionId,s"a text of the ties $id","synthetic",Nil,Nil,0.0),at(0.5,0.0))))
+    }
+    s.db.transaction { c =>
+      // A search row's place, which a publication of the product writes with the row and this fixture's does not.
+      assertEquals(Sql.exec(c,"UPDATE ch_search_chunks s SET ordinal=ch.ordinal FROM ch_chunks ch WHERE ch.id=s.id AND s.session_id=ANY(?::uuid[])",literal(heads)),heads.size*tied)
+      Sql.exec(c,"ANALYZE")
+    }
+    (heads,pieces)
+  }
+
+  cases("the ties",ties)(
+    "NF.R1 (the specification's case c8): the cut of a window among pieces at one distance is in the order of session, place and id: of 1,600 such pieces in four admitted sessions, behind more than a window of nearer pieces of a session that the restriction leaves out, the exact leg holds the first 1,000 in that order and none of the others, and the list has the three sessions that they are of, where the order of the ids alone would leave the first session out" -> { (s,f) =>
+      val (heads,pieces)=f
+      val window=SearchPolicy.candidatesPerLeg
+      val expected=heads.flatMap(pieces).take(window)
+      assertEquals((expected.size,heads.flatMap(pieces).sortBy(_.toString).take(window).toSet.intersect(pieces(heads.head).toSet)),(window,Set.empty[UUID]),"the thousand smallest ids hold no piece of the first session")
+      val request=Request("a","mode:semantic project:tied needle",east,false)
+      // Executed directly: the leg's rows as its relation holds them, in the leg's own order.
+      val page=s.archiveIndex.statement("a",listed(request.expression),request.parsed,request.parsed.textOperands.map(ArchiveVector(_,east)),None,Some(stored(s)),Map(0 -> LegPass.Exact))
+      val select=page.text.indexOf(pageSelect)
+      assert(select>0,page.text)
+      val relations=page.text.substring(0,select)
+      val held=IndexedRead.transaction(s.db) { c =>
+        SemanticLeg.configure(c,SemanticLegBudget.production)
+        Sql.rows(c,s"$relations SELECT id,distance FROM a0 ORDER BY distance,session_id,ordinal,id",page.args.take(relations.count(_=='?'))*)(r => (r.getObject(1,classOf[UUID]),r.getDouble(2)))
+      }
+      assertEquals((held.map(_._1),held.map(_._2).distinct.size),(expected,1))
+      // Through the port, under a budget whose exact bound holds the 1,600: the first pass, the count, the exact leg.
+      door(s,SemanticLegBudget(1,2000,10000,64,5000)) { d =>
+        val (found,sent)=d.executed(request.send(d.index))
+        assertEquals((found.rows.map(_.head.id).toSet,found.total,sequence(sent)),(heads.take(3).toSet,3L,shortLeg(search=false,again=true)))
+      }
     }
   )
 }

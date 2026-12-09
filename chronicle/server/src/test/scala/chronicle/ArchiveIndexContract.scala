@@ -765,6 +765,28 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals((theirs.rows.map(_.head.id),theirs.total),(List(foreign),1L))
   }}
 
+  test("a restriction precedes a text operand's candidate bound: more pieces than the bound, of a session of the reader's own that the expression's required field leaves out and all nearer to the operand's vector, take no place in the window: the list's rows and its count are of the sessions that the field admits") { withStore { s =>
+    // The admitted session's one piece is far from the operand's vector (a cosine distance of 0.29); each piece of the
+    // reader's other session, of another project, is within 0.006 of it.
+    val distant=source(List("own distant piece"))
+    val admitted=publish(s,"a",distant.copy(metadata=distant.metadata.copy(project=Some("rare"))),_ => List(1.0,1.0,0.0))
+    val crowd=s.archive.ingest("a",source(List("nearer pieces"))).sessionId
+    s.storePublication(claim(s,"a"),List.tabulate(SearchPolicy.candidatesPerLeg+1)(index => IndexedChunk(Chunk(UUID.randomUUID(),crowd,"synthetic piece","synthetic",Nil,Nil,0.0),List(1.0,(index+1)*0.0001,0.0))))
+    // Safe under an approximate vector index: one piece qualifies under the restriction, fewer than the bound, and of
+    // such a set the port has all in the window, or the read failed. No head of the reader holds the operand literally.
+    for(mode <- List("semantic","hybrid"); relevance <- List(true,false)) {
+      val q=card(s"mode:$mode project:rare needle").copy(preferRelevance=relevance); val page=browse(s,"a",q)
+      assertEquals((page.rows.map(_.head.id),page.total),(List(admitted),1L),s"$mode, by relevance $relevance")
+      assertEquals((page.textScope,page.annChunkLimitPerOperand),(ArchiveTextScope.BoundedCandidateSets,Some(SearchPolicy.candidatesPerLeg)),mode)
+      assertEquals(page.rows.head.matchedView,page.rows.head.publishedView,mode); assert(page.rows.head.matchedView.nonEmpty,mode)
+      val found=cards(s,"a",q)
+      assertEquals((found.page.rows.map(_.head.id),found.page.total),(List(admitted),1L),s"$mode, by relevance $relevance")
+      assertEquals(found.evidence.map(evidence => evidence.sessionId -> evidence.matches.map(_.kind)),List(admitted -> List(ArchiveMatchKind.Semantic)),s"$mode, by relevance $relevance")
+    }
+    // Without the field the other session's pieces are in the window, which they more than fill.
+    assert(browse(s,"a",card("mode:semantic needle")).rows.map(_.head.id).contains(crowd))
+  }}
+
   /** A session of reader a with more pieces than a window holds, each within 0.00001 of the vector `east`: of a piece
     * published with `far`, no operand's window holds any, so what a hybrid search returns beside this session was
     * selected by the operand's words. Safe under an approximate vector index: each case that relies on it first asserts
