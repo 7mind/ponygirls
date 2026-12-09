@@ -34,7 +34,7 @@ private[mongodb] object QueueStart {
     val entries = JobDocs.collection.entries
     // Reserve room for the durable cleanup list; excess window cleanup is not part of startup.
     val room = math.min(bounds.documents - 1, (bounds.indexEntries - WindowLeftovers.collection.entries) / entries)
-    val jobs = JobDocs.read(unit, JobDocs.unfinishedAfter(after, math.max(1, math.min(Page, room))))
+    val (last, jobs) = JobDocs.repairPage(unit, after, math.max(1, math.min(Page, room)))
     val sources = Sources.all(unit, jobs.map(_.source).distinct)
     val (older, current) = jobs.partition(job => sources.get(job.source).exists(_.head > job.revision))
     val missing = current.filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
@@ -45,7 +45,7 @@ private[mongodb] object QueueStart {
     bounds.admit(ended.documents + missing.size, ended.indexEntries + missing.size.toLong * entries)
     ended.write(unit)
     missing.foreach(job => JobDocs.put(unit, job.copy(waitingSince = job.waitingSince.orElse(Some(at)), bulk = job.bulk.orElse(Some(job.retryEpoch > 0L || cohort(job.id))))))
-    (jobs.lastOption.map(_.id), missing.size)
+    (last, missing.size)
   }
   /** `reseedClaimOrder`, one unit: every unfinished job waits from the unit's reading of the store's clock and is
     * filed by the classification above; no state, fence, run or attempt changes, and a second call changes the time alone.

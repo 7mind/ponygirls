@@ -665,8 +665,11 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
 
   test("a start fills a queue larger than one unit in batches, and a repeated start keeps all the repairs") { MongoFixture { fixture =>
     val storage = started(fixture); val view = hooks(storage)
-    val jobs = (0 until 4).map(_ => ingested(storage, "a").job).toList
+    val all = List.fill(6)(ingested(storage, "a").job).sortBy(_.toString)
+    val (finished, jobs) = all.splitAt(2)
+    finished.foreach(job => view.plant(job)(_.copy(state = JobState.Complete, waitingSince = None, bulk = None)))
     jobs.foreach(job => view.plant(job)(_.copy(waitingSince = None, bulk = None)))
+    val untouched = finished.map(jobOf(storage, _))
     val narrow = beside(fixture, Limits.production.copy(unit = UnitBounds(3, 100)))
     val before = head(storage)
     def start(): List[String] = {
@@ -677,6 +680,7 @@ final class MongoJobsTest extends munit.FunSuite with MongoJobFixtures {
     assertEquals((start(), jobs.map(jobOf(storage, _).bulk).distinct, head(storage)), (List("claim order start fill rows=4"), List(Some(false)), before + 2))
     val repaired = jobs.map(jobOf(storage, _))
     assert(repaired.forall(_.waitingSince.nonEmpty))
+    assertEquals(finished.map(jobOf(storage, _)), untouched)
     assertEquals((start(), jobs.map(jobOf(storage, _)), head(storage)), (List("claim order start fill rows=0"), repaired, before + 2))
   }}
 

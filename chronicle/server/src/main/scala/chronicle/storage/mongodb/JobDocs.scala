@@ -295,10 +295,16 @@ private[mongodb] object JobDocs {
   private val unfinishedStates: Bson = Filters.in(State, JobState.Queued.toString, JobState.Running.toString)
   /** Every unfinished job of the store, Queued or Running, of every owner: through [[QueueToday]]. */
   val Unfinished: Query = Query(unfinishedStates).hinted(QueueToday.keys)
-  /** A keyset page for startup: the cursor never depends on a job's state after repair. */
-  def unfinishedAfter(after: Option[UUID], limit: Int): Query = {
-    val filter = after.fold(unfinishedStates)(id => Filters.and(unfinishedStates, Filters.gt(Id, id.toString)))
-    Query(filter).sorted(ascending(Id)).hinted(ascending(Id)).limited(limit)
+  /** A fixed-size range of keys: neither a long tail of finished jobs nor a purge backlog can grow the scan of
+    * one batch. Only unfinished, unpurged jobs within that range need to be decoded. */
+  def repairPage(unit: ReadUnit, after: Option[UUID], limit: Int): (Option[UUID], Vector[StoredJob]) = {
+    val index = ascending(Id)
+    val range = after.fold(Filters.gte(Id, ""))(id => Filters.gt(Id, id.toString))
+    val keys = collection.in(unit).all(Query(range).sorted(index).hinted(index).projected(ContentRows.only(Id)).limited(limit))
+      .map(row => StoredKeys.id(collection, Id, Stored(collection.name, row).id))
+    val jobs = if (keys.isEmpty) Vector.empty else
+      joined(unit, Query(Filters.and(unfinishedStates, Filters.in(Id, keys.map(_.toString)*)))).map(job)
+    (keys.lastOption, jobs)
   }
   /** The jobs of the sources of `owners`, of every state, in the order of their ids. */
   def owned(owners: Seq[String]): Query = Query(Filters.in(Owned, owners*)).sorted(ascending(Id)).hinted(Owner.keys)
