@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{ClaimRule, IndexingStage, Jobs, ReadBudget}
 import chronicle.api.{IndexingFailureStage, JobInfo, JobState}
-import com.mongodb.client.model.Filters
+import com.mongodb.client.model.{Aggregates, Filters}
 import io.circe.Json
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -22,8 +22,7 @@ import ponygirls.mongodb.{Doc, Index, MongoFailure, Query, ReadUnit, Stored, Wri
   *                     job that a case planted without them, as an older release would have queued it
   * @param consecutive its failures in a row without progress
   * @param retryEpoch the budget epoch of its annotation ledger, by which the ledger and the kept parts of a window
-  *                   are keyed. An owner's retry advances it, which is the account plane's: no unit of this storage
-  *                   does, and every job is in epoch 0 */
+  *                   are keyed. An owner's retry advances it */
 private[mongodb] final case class StoredJob(id: UUID, source: UUID, owner: String, revision: Int, profile: String, state: JobState, fence: Long, run: UUID, attempts: Int,
   until: Option[Instant], error: Option[String], failureStage: Option[IndexingStage], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long,
   waitingSince: Option[Instant], bulk: Option[Boolean], consecutive: Int, retryEpoch: Long) {
@@ -224,13 +223,17 @@ private[mongodb] object JobDocs {
     * source, or the job of one claim. */
   def superseded(unit: WriteUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): Unit = superseding(unit, jobs, bounds).write(unit)
   /** `reseedClaimOrder`'s writes: every unfinished job waits from `at` and is filed as bulk work when it was retried
-    * (its ledger's budget epoch is above 0: [[QueueStart.bulkWork]], as a filter), else as fresh work. Two uniform
+    * (its ledger's budget epoch is above 0) or is a member of its owner's current rebuild, else as fresh work. Two uniform
     * updates, which change nothing else of a job; returns how many jobs were written and how many of them were
     * filed bulk. Its unit has counted the unfinished jobs, admitted them and read each ([[Unfinished]], [[count]],
     * [[QueueStart.reseed]]): the updates select by a job's fields, and would pass over a job without them. */
-  def reseed(unit: WriteUnit, at: Instant): (Long, Long) = {
+  def reseed(unit: WriteUnit, at: Instant, rebuilds: Vector[String]): (Long, Long) = {
+    val retried = Filters.gt(RetryEpoch, Doc.long(0L))
+    val fresh = Filters.lte(RetryEpoch, Doc.long(0L))
+    val bulkWork = if (rebuilds.isEmpty) retried else Filters.or(retried, Filters.in(Id, rebuilds*))
+    val freshWork = if (rebuilds.isEmpty) fresh else Filters.and(fresh, Filters.nin(Id, rebuilds*))
     def filed(bulk: Boolean): Long = collection.in(unit).updateAll(
-      Filters.and(Unfinished.filter, if (bulk) Filters.gt(RetryEpoch, Doc.long(0L)) else Filters.lte(RetryEpoch, Doc.long(0L))),
+      Filters.and(Unfinished.filter, if (bulk) bulkWork else freshWork),
       Doc("$set" -> Doc(WaitingSince -> Doc.instant(at), Since -> Doc.long(Doc.micros(at)), Bulk -> Doc.flag(bulk))))
     val bulk = filed(true)
     (bulk + filed(false), bulk)
@@ -259,6 +262,10 @@ private[mongodb] object JobDocs {
   val Unfinished: Query = Query(unfinishedStates).hinted(QueueToday.keys)
   /** The jobs of the sources of `owners`, of every state, in the order of their ids: through [[Owner]]. */
   def owned(owners: Seq[String]): Query = Query(Filters.in(Owned, owners*)).sorted(ascending(Id)).hinted(Owner.keys)
+  def readable(owners: Vector[String], purged: Vector[String]): Query = {
+    val query = owned(owners)
+    if (purged.isEmpty) query else query.copy(filter = Filters.and(query.filter, Filters.nin(Source, purged*)))
+  }
   /** The unfinished jobs of the source `source`, whose owner is `owner`, of every revision and profile: through
     * [[QueueToday]], the index that leads with a job's state, by the two unfinished states, the owner and the
     * source. So the read examines none of the source's finished jobs, however long the source's history is. A job
@@ -270,8 +277,17 @@ private[mongodb] object JobDocs {
     read(unit, Query(Filters.and(unfinishedStates, Filters.eq(Owned, owner), Filters.eq(Source, source.toString))).hinted(QueueToday.keys))
 
   /** The Running jobs of `profile` of the sources of `owners`, whole, at most `limit`: through [[QueueToday]]. */
-  def running(unit: ReadUnit, profile: String, owners: Seq[String], limit: Int): Vector[StoredJob] =
-    read(unit, Query(Filters.and(Filters.eq(State, JobState.Running.toString), Filters.eq(Profile, profile), Filters.in(Owned, owners*))).hinted(QueueToday.keys).limited(limit))
+  def running(unit: ReadUnit, profile: String, owners: Seq[String], purged: Boolean, limit: Int): Vector[StoredJob] =
+    queue(unit, Query(Filters.and(Filters.eq(State, JobState.Running.toString), Filters.eq(Profile, profile), Filters.in(Owned, owners*))).hinted(QueueToday.keys), purged, limit)
+
+  // Apply the server-side anti-join before the probe limit, without materializing a potentially large purge backlog.
+  private def queue(unit: ReadUnit, query: Query, purged: Boolean, limit: Int): Vector[StoredJob] = if (!purged) read(unit, query.limited(limit)) else {
+    val removed = "purgeMarker"
+    val pipeline = Vector(Aggregates.`match`(query.filter)) ++ query.sort.map(Aggregates.sort) ++ Vector(
+      Aggregates.lookup(PurgedSources.queue.name, Source, Id, removed), Aggregates.`match`(Filters.exists(s"$removed.0", false)),
+      Aggregates.limit(limit), Aggregates.unset(removed))
+    collection.in(unit).aggregate(pipeline, None).map(job)
+  }
   /** What a Queued job of `profile` must be for a claim that asks `owners` to be offered it, as far as its own
     * document tells: of one of the owners, with attempts left, not held at `judged` (no hold, or one whose end
     * `judged` has reached), and of none of the sources `blocked` (those with a Running job of the profile, for which
@@ -282,17 +298,17 @@ private[mongodb] object JobDocs {
   /** The first `limit` Queued candidates of `profile` in today's order, by owner and source: through
     * [[QueueToday]], whose order that is. `sized`: whether a job with a window count is offered (a claim without the
     * large-job permit passes such a job by, `ClaimRule.permitOnly`). */
-  def today(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], sized: Boolean, limit: Int): Vector[StoredJob] = {
+  def today(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], purged: Boolean, sized: Boolean, limit: Int): Vector[StoredJob] = {
     val permitted = if (sized) Nil else List(Filters.eq(Sized, Doc.flag(false)))
-    read(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ permitted)*)).sorted(ascending(Owned, Source)).hinted(QueueToday.keys).limited(limit))
+    queue(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ permitted)*)).sorted(ascending(Owned, Source)).hinted(QueueToday.keys), purged, limit)
   }
   /** The first `limit` Queued candidates of `profile` that `step` admits, in the waiting order, by the time since
     * which each waits and its source: through [[QueueWaiting]]. A step names its class and its size as equalities,
     * or as each of the values there are (a class: bulk, fresh, none), so that the server merges at most six ranges
     * of the index, each in the waiting order, and sorts nothing. */
-  def waiting(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], step: ClaimRule.Step, limit: Int): Vector[StoredJob] = {
+  def waiting(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], purged: Boolean, step: ClaimRule.Step, limit: Int): Vector[StoredJob] = {
     val sized = step.sized.fold(Filters.in(Sized, Doc.flag(true), Doc.flag(false)))(value => Filters.eq(Sized, Doc.flag(value)))
     val bulk = step.bulk.fold(Filters.in(Bulk, Doc.flag(true), Doc.flag(false), BsonNull.VALUE))(value => Filters.eq(Bulk, Doc.flag(value)))
-    read(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ List(sized, bulk))*)).sorted(ascending(Since, Source)).hinted(QueueWaiting.keys).limited(limit))
+    queue(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ List(sized, bulk))*)).sorted(ascending(Since, Source)).hinted(QueueWaiting.keys), purged, limit)
   }
 }

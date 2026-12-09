@@ -200,12 +200,12 @@ final class MongoJobDocsTest extends munit.FunSuite {
     put(storage, fresh, retried, marked, complete, failed)
     assertEquals(storage.reading(JobDocs.count(_, JobDocs.Unfinished)), 3L)
     val first = at.plusSeconds(3600)
-    assertEquals(storage.writing(JobDocs.reseed(_, first)), (3L, 1L))
+    assertEquals(storage.writing(JobDocs.reseed(_, first, Vector.empty)), (3L, 1L))
     def seeded(job: StoredJob, time: Instant, bulk: Boolean): Option[StoredJob] = Some(job.copy(waitingSince = Some(time), bulk = Some(bulk)))
     assertEquals(List(fresh, retried, marked, complete, failed).map(job => kept(storage, job.id)), List(seeded(fresh, first, false), seeded(retried, first, true), seeded(marked, first, false), Some(complete), Some(failed)))
     assertEquals(List(fresh, retried).map(job => document(fixture, job.id).getInt64("since").getValue), List.fill(2)(Doc.micros(first)), "the order key follows")
     val second = first.plusSeconds(1)
-    assertEquals(storage.writing(JobDocs.reseed(_, second)), (3L, 1L))
+    assertEquals(storage.writing(JobDocs.reseed(_, second, Vector.empty)), (3L, 1L))
     assertEquals(List(fresh, retried, marked, complete, failed).map(job => kept(storage, job.id)), List(seeded(fresh, second, false), seeded(retried, second, true), seeded(marked, second, false), Some(complete), Some(failed)))
   }}
 
@@ -279,16 +279,16 @@ final class MongoJobDocsTest extends munit.FunSuite {
     assert(JobDocs.textOrder.lt("\uE000", "\uD800\uDC00") && Ordering.String.gt("\uE000", "\uD800\uDC00"), "the two orders of text differ on these ids")
     var compared = 0
     for (asked <- List(List("a", "\uE000", "\uD800\uDC00"), List("\uD800\uDC00", "a"), List(""), List("nobody")); sized <- List(true, false); limit <- List(1, ClaimRule.maxProbes, 500)) {
-      val running = storage.reading(JobDocs.running(_, profile, asked, 1000))
+      val running = storage.reading(JobDocs.running(_, profile, asked, false, 1000))
       assertEquals(running.map(_.id).toSet, jobs.filter(job => job.state == JobState.Running && job.profile == profile && asked.contains(job.owner)).map(_.id).toSet)
       // Every other source is blocked as well, as those with a Running job are for a claim.
       val blocked = (running.map(_.source) ++ jobs.filter(_ => random.nextInt(10) == 0).map(_.source)).toSet
       val expected = jobs.filter(job => offered(job, asked, blocked) && (sized || job.total.isEmpty)).sorted(using order).take(limit)
-      assertEquals(storage.reading(JobDocs.today(_, profile, asked, at, blocked.toSeq, sized, limit)), expected, s"asked $asked, sized $sized, limit $limit")
+      assertEquals(storage.reading(JobDocs.today(_, profile, asked, at, blocked.toSeq, false, sized, limit)), expected, s"asked $asked, sized $sized, limit $limit")
       compared += expected.size
     }
     assert(compared > 300, s"the generated jobs exercised the read: $compared")
-    assertEquals(storage.reading(JobDocs.running(_, profile, List("a"), 2)).size, 2, "no more Running jobs than asked for")
+    assertEquals(storage.reading(JobDocs.running(_, profile, List("a"), false, 2)).size, 2, "no more Running jobs than asked for")
   }}
 
   test("the Queued candidates of a step of the waiting order are the first of the claim's rule: those the step admits by class and by size, in the order of the time since which each waits, a job without one last, and within one time in the order of the sources' ids; a job that is held, without attempts left, of a blocked source, of another profile or of an owner that is not asked is not offered") { MongoFixture { fixture =>
@@ -303,7 +303,7 @@ final class MongoJobDocsTest extends munit.FunSuite {
     for (asked <- List(List("a", "\uE000", "\uD800\uDC00"), List("", "a"), List("nobody")); step <- steps; limit <- List(1, ClaimRule.maxProbes, 500)) {
       val blocked = jobs.filter(_ => random.nextInt(10) == 0).map(_.source).toSet
       val expected = jobs.filter(job => offered(job, asked, blocked) && step.admits(job.ruled)).sorted(using order).take(limit)
-      assertEquals(storage.reading(JobDocs.waiting(_, profile, asked, at, blocked.toSeq, step, limit)), expected, s"asked $asked, step $step, limit $limit")
+      assertEquals(storage.reading(JobDocs.waiting(_, profile, asked, at, blocked.toSeq, false, step, limit)), expected, s"asked $asked, step $step, limit $limit")
       compared += expected.size
     }
     assert(compared > 300, s"the generated jobs exercised the read: $compared")

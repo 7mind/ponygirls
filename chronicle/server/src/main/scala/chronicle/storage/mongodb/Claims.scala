@@ -92,7 +92,8 @@ private[mongodb] object Claims {
       def sourcesOf(jobs: Vector[StoredJob], known: Map[UUID, ClaimRule.Source]): Map[UUID, ClaimRule.Source] =
         known ++ Sources.all(unit, jobs.map(_.source).distinct.filterNot(known.contains)).map((id, source) => id -> ClaimRule.Source(id, source.owner, source.head, !source.tombstone))
       val (_, selected, judgedRunning) = groups.foldLeft((0, Vector.empty[StoredJob], Map.empty[UUID, ClaimRule.Source])) { case ((judging, found, known), (profile, owners)) =>
-        val running = JobDocs.running(unit, profile, owners, limits.running - judging + 1)
+        val purged = PurgedSources.hasPending(unit, owners)
+        val running = JobDocs.running(unit, profile, owners, purged, limits.running - judging + 1)
         Check(judging + running.size <= limits.running, "internal", s"more than ${limits.running} jobs of the asked owners are Running")
         // A Running job under a valid lease in its owner's indexing epoch is no candidate and is ended in no way: the
         // rule reads no source for it.
@@ -101,8 +102,8 @@ private[mongodb] object Claims {
         val ended = ClaimRule.superseded(ClaimRule.Queue(sources, running.map(_.ruled).toList, judged), asking).map(_.id).toSet
         val blocked = running.filterNot(job => ended(job.id)).map(_.source).distinct
         val queued = order match {
-          case Order.Today(large) => JobDocs.today(unit, profile, owners, judged, blocked, large == LargeJobs.Admitted, ClaimRule.maxProbes)
-          case Order.Waiting(lane) => ClaimRule.steps(lane).toVector.flatMap(step => JobDocs.waiting(unit, profile, owners, judged, blocked, step, ClaimRule.maxProbes))
+          case Order.Today(large) => JobDocs.today(unit, profile, owners, judged, blocked, purged, large == LargeJobs.Admitted, ClaimRule.maxProbes)
+          case Order.Waiting(lane) => ClaimRule.steps(lane).toVector.flatMap(step => JobDocs.waiting(unit, profile, owners, judged, blocked, purged, step, ClaimRule.maxProbes))
         }
         (judging + running.size, found ++ running ++ queued, sources)
       }

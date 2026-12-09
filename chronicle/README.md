@@ -1394,13 +1394,12 @@ has a part of its own below):
   A concern's building blocks are in further files of its own, and another concern reads and writes its documents
   through them (a job through `JobDocs`, a source through `Sources`, the generation of a view through
   `PublicationPorts.forView`).
-- **What answers `NotBuilt`.** `mutations`, `reindex`, `uploads`, `raws`, `archiveIndex`, and
+- **What answers `NotBuilt`.** `uploads`, `raws`, `archiveIndex`, and
   `SearchIndex.embeddingProgress`. And `IndexCheckpoints.windowDecision` does where a second embedding space of the
   claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
   rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
-  a port is theirs alone: the removal of the embedding parts of ended runs, by `retire` and by the maintenance, and
-  the retirement of a source's earlier generations that an explicit rebuild's publication asks (the publications'
-  part below).
+  a port is theirs alone: automatic retargeting on a second embedding space and removal of the embedding parts of
+  ended runs by `retire` and the maintenance.
 - The units (`StorageUnits`): `reading`, `writing`, `unit(name)`, `within(deadline, name)`, and `direct`, the calls
   outside any unit, which are for the layout alone: nothing of the archive is written outside a unit, and the
   runtime's `Direct` has no call that writes a document beside the store's own head. A unit that only reads reads one
@@ -1483,8 +1482,17 @@ has a part of its own below):
   Required epoch writes cannot be abandoned while committing the account change. `RunAuthorization` checks a browser
   credential and reads the security epoch from one snapshot. An enabled
   reader can read its own sources and those of enabled users in a shared group; indexed reads and claims consult
-  the source owner's preference in that same unit. The owner mutation port that writes sharing and purge is not
-  yet built.
+  the source owner's preference in that same unit. `MongoOwnerMutations` uses the account unit for receipts,
+  sharing, invitations, retries and credential changes. A refused attempt rolls back its single-document writes,
+  including the shared adapter's, before recording a refusal. Receipt replay never returns a token secret.
+  `MongoOwnerReindex` captures a fixed cohort in its receipt's unit. Its runs start from a root and do not reuse
+  another run's work. Publication completes the exact member; it fulfills source-level retirement once even if a
+  newer revision superseded the member. A same-space profile switch moves the target without queueing backfill.
+  **Accounts is not enabled in `MongoAdapter.parts`.** A rebuild that cannot capture its cohort and change the
+  target in one unit, a profile switch with too many unfinished jobs for one unit, and a rebuild publication
+  that cannot retire all earlier generations in its switch unit are unfinished. They can refuse `UnitTooLarge`
+  indefinitely; no staged or resumable decision is implemented for them. The same unit bound applies to a bulk
+  failed-job retry. See `MongoOwnerReindex.scala`, `OwnerRetry.scala` and `Publication.scala`.
 
 Statement counts and timings below that predate account integration are baseline measurements: authorization and
 owner preferences add indexed lookups. The profiler suites check the actual statement sequences.
@@ -1813,8 +1821,7 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   takes a donor's). The other suites plant their sources, revisions, jobs and generations through the documents'
   own writers. Of the contract suites, `AnnotationAttemptsMongoTest`, `AnnotationContinuationMongoTest`,
   `IndexCheckpointsMongoTest`, `WindowReuseMongoTest` and `StoreFailureMongoTest` hold the ledger and the accepted
-  work; their cases of the account plane, of a second embedding space and of the removal of embedding parts are no
-  cases of this store. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
+  work; cases requiring Accounts, a second embedding space or the removal of embedding parts are not registered. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
   space.
 
 **Publications, the reads of a generation, the retirement and the upkeep** (unit C4 of the build; `Runs.scala`,
@@ -1822,15 +1829,14 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
 `Retiring.scala`). Of `SessionArchive`, `publishProblems`, `publicationParent` and `retire` are built; of
 `SessionReads`, `passages` and `passageSpans`, and what `pageChunks` reads of a generation
 (`PublicationPorts.forView`, `chunkPage`); and `StorageMaintenance` (`MongoStorage.maintenance`). Not built: the
-removal of the embedding parts of ended runs, by `retire` or by the maintenance; the retirement of a source's
-earlier generations that an explicit rebuild's publication asks (no run of this store is a rebuild's); the Context
+removal of the embedding parts of ended runs by `retire` or by the maintenance, and the Context
 spans of a publication, which no member of a port reads.
 
 - **Collections.** `ch_staged`, a run's staged generation under `<job>/<run>`: the generation, its source, lineage
   and parent, the metadata horizon, the phase and the step at which a repeat starts, the last point that a recorded
   part added of each kind of row, the passages that are open, and a revision that every unit of a call advances.
   `ch_generations`, a generation under its id, staged (no version) or published (its version of its lineage and
-  what it holds), with its cut; an index on lineage and version. `ch_passages` (`<generation>/<ordinal>`; an index
+  what it holds), with its cut; indexes on lineage and version, and on source. `ch_passages` (`<generation>/<ordinal>`; an index
   on the passage's id), `ch_spans` (`<generation>/<passage>/<ordinal>`) and `ch_pieces` (`<generation>/<ordinal>`:
   the chunk, what its row costs a read, its passage, where it lies in the source), each row under the generation
   that wrote it. `ch_words` and `ch_vectors`: what makes a piece searchable, under the piece's key. `ch_tag_deltas`,
@@ -1894,8 +1900,17 @@ spans of a publication, which no member of a port reads.
   deletes it: a pass may end between any two units, and a later pass does the rest. A replaced lineage is removed
   only in a unit that reads the source's published generation off it, and a publication's read of its parent asks
   that pointer in its own state before it reads a row: a version whose parent a root replaced under way reads
-  nothing of a retired lineage, stops its parts, and its switch abandons what it staged. `pruneCandidates`,
-  `deletePurged`, `sweepUploads` and `tune` have no work on this store and succeed.
+  nothing of a retired lineage, stops its parts, and its switch abandons what it staged. Rebuild retirement erases
+  prior generations' payload and search rows; the old pins still answer `indexed-view-retired`. Deferred rebuild
+  cleanup keys windows by the ended run and budget, not by the replacement run's reused job ID.
+  A purge commits its tombstone, search exclusion, receipt and security epoch together. It fences unfinished
+  ingest and publication, new claim-content fetches and replay of job holds. Job polls exclude purged sources
+  before limiting the queue. `deletePurged` drains the durable queue in bounded units, cancellable between
+  commits, deleting content, ingest receipts, derived rows, vectors and job data. The tombstone remains to refuse
+  reuse of the source key: an exact ingest replay after purge answers `gone`, unlike PostgreSQL's receipt-first
+  replay. Owner-mutation receipts remain replayable and can retain source or job IDs. Group deletion removes
+  sharing and makes invitations unusable in its unit; `deletePurged` removes the invitation history afterwards.
+  `pruneCandidates`, `sweepUploads` and `tune` have no work on this store and succeed.
 - **Other than on ClickHouse.** There are no stage tables: a part's rows and its record are one unit, so no rows
   exist that nothing names, and a retirement deletes documents where ClickHouse renames stages. The lease at the
   switch is judged by the statement that completes the job (there: the server refuses the unit's block). A switch
@@ -1927,11 +1942,7 @@ spans of a publication, which no member of a port reads.
   that overlap, at each unit; discarded embedding parts; the sweep's bounded units; the four refusals beyond a
   bound. After each of them the entries that a search may select are exactly the pieces of the published
   generations, and after a retirement no other entry exists. The legs, declared in `MongoPublicationLegs.scala`
-  (121 cases): `PublicationContract` 5, `StorageMaintenanceContract` 3, `TransientRecordContract` 24,
-  `ProviderHoldContract` 46, `ProviderBackoffContract` 8, `ProviderCoolDownContract` 9, `ClaimOrderReplayContract`
-  1, `AnnotationContinuationContract` 12 under each claim order and `ClaimOrderLargeContinuationContract` 1. Their
-  other cases name accounts, uploads, the removal of embedding parts or a publication's last phase, which this
-  store does not have.
+  run their cases that need the parts of this adapter. Accounts and last-phase cases remain unregistered.
 
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
@@ -2027,9 +2038,7 @@ spans of a publication, which no member of a port reads.
   page's 1.8 s (2.7 s in another run); the 50 s of `claimOrderSummary` are the claim-order view's own work after
   the unit, which grows faster than the rows.
 - Tests. The legs `ActivityMongoTest` (the contract's 20 cases, which name no part: an index over a seed that
-  `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (14 cases: 1 names no part and 13 name Content and
-  Jobs, which `MongoAdapter.parts` holds; the contract's other 4 registrations name Accounts as well and are no
-  cases of this leg), declared in
+  `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (14 cases; its four Accounts cases wait), declared in
   `MongoActivityLegs.scala`. `MongoPlanting` (`MongoActivityHooks.scala`) plants a revision, a source, a job and a
   report, each through the writer of the concern that keeps it. `MongoActivityTest`, over planted sources,
   revisions and jobs and over the real claims and failure records of those jobs: a read of more revisions than one
@@ -2176,10 +2185,8 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   the scope documents of the page's sessions by their keys; then the six that end a lexical search. A scope adds
   one statement or two.
 - Tests. The part Search is stated (`MongoSearchHooks.parts`). The legs, declared in `MongoSearchLegs.scala`:
-  `SearchIndexMongoTest`, the contract's 26 cases that name Content, Jobs, Publications and Search (the others name
-  Accounts as well), and `ExpressionHintsMongoTest`, 8 cases: the 7 that name no part, over the seed that
-  `MongoHintSeed` plants, and the case of the published tags, which names Publications and Search (3 more name
-  Accounts). `MongoSearchTest` (14 cases), against the in-memory index under one configuration, with the charges of
+  `SearchIndexMongoTest` and `ExpressionHintsMongoTest` (over the seed `MongoHintSeed` plants); their Accounts
+  cases wait. `MongoSearchTest` (14 cases), against the in-memory index under one configuration, with the charges of
   both. Over documents that it plants through the writers of the publications (`MongoSearchCorpus`: `PieceWrite`, a
   generation's document with the runs of a root or of a version, `Published.of` and `put`): the largest piece's
   entry and the server's count of its keys; the lexical rule over generated texts; semantic, hybrid and lexical
@@ -2223,10 +2230,8 @@ each concern in a file of its own (`MongoContentHooks`, `MongoJobHooks`, `MongoP
 of the archive it needs (`StorePart`) and is a case of this backend when `MongoAdapter.parts` holds them. The parts
 are those that the concerns state, each in the file of its hooks: Content, Find and Context
 (`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
-(`MongoSearchHooks.parts`), which are the six parts of the storage on ClickHouse. So the contracts that have a leg
-there have one here, which runs their cases of those parts with the assertions of the other legs. A registration that
-waits names an incomplete part: owner mutations still gate `StorePart.Accounts`; other missing parts are uploads, the archive
-index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
+(`MongoSearchHooks.parts`). The legs use the same assertions as the other stores. Remaining parts
+include Accounts, uploads, the raw-files port, the archive index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
 (`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
 last phase is no case of this store, which has none
 (`MongoAdapter.lastPhase`), as on ClickHouse. No leg states a bound, a lease or a wait of its own.
@@ -2240,7 +2245,9 @@ under both orders, its lane, its large jobs, its queue and its rerun, the claim 
 the windows' reuse), `MongoPublicationLegs.scala` (ten: the publication, the storage's maintenance, the transient and
 the provider's records with the back-off and the cool-down, the replay of the claim order, the annotation
 continuations under both claim orders and at the large size), `MongoSearchLegs.scala` (two: the search index and the
-expression hints) and `MongoActivityLegs.scala` (three: the collectors, Activity and its claim-order reads).
+expression hints), `MongoActivityLegs.scala` (three: the collectors, Activity and its claim-order reads),
+`MongoOwnerProfilesTest.scala` (owner profiles, rebuild retirement and the indexing read-policy case without
+Archive), and `MongoRunAuthorizationTest.scala`. The gated credentials and owner-mutation legs wait for Accounts.
 
 The legs by contract, beside those on ClickHouse (the column ClickHouse of the first table under "Storage on
 ClickHouse", whose columns In memory and PostgreSQL are of the same contract suites). A number written as a sum is of
@@ -2273,7 +2280,7 @@ is several cases.
 | `ProviderBackoffContract` | 8 | 8 | none |
 | `ProviderCoolDownContract` | 9 | 9 | none |
 | `ProviderHoldContract` | 46 | 46 | 5: Accounts 5 |
-| `PublicationContract` | 5 | 5 | 5: Accounts 5 |
+| `PublicationContract` | 5 | 5 | Accounts; one Accounts case also needs a publication last phase |
 | `SearchIndexContract` | 26 | 26 | 16: Accounts 13, Archive 1, StoredForm 4 |
 | `SessionMessageSearchContract` | 12 | 12 | 3: Accounts 3 |
 | `SessionReadsBoundaryContract` | 2 | 2 | none |
@@ -2283,8 +2290,16 @@ is several cases.
 | `TransientRecordContract` | 24 | 24 | 1: Accounts 1 |
 | `WindowReuseContract` | 2 | 2 | 3: Accounts 3 |
 
+| `CredentialsContract` | — | — | Accounts |
+| `IndexingReadPolicyContract` | — | 1 | Archive 1 |
+| `OwnerMutationsContract` | — | — | Accounts; one case also needs Uploads |
+| `OwnerProfileContract` | — | 6 | none (includes one MongoDB profile-switch case) |
+| `RebuildRetirementContract` | — | 1 | none |
+| `RunAuthorizationContract` | — | 9 | none |
+
 | Suite of the MongoDB storage alone | Cases |
 |---|---|
+| `MongoAccountUnitsTest` | 9 |
 | `MongoActivityTest` | 5 |
 | `MongoAuthorityTest` | 6 |
 | `MongoCheckpointCostsTest` | 2 |
@@ -2299,27 +2314,37 @@ is several cases.
 | `MongoJobsTest` | 24 |
 | `MongoKeysTest` | 5 |
 | `MongoLedgerTest` | 14 |
+| `MongoOwnerAttemptTest` | 2 |
+| `MongoOwnerRebuildCleanupTest` | 2 |
 | `MongoPublicationCostsTest` | 4 |
 | `MongoPublicationDocsTest` | 14 |
 | `MongoPublicationTest` | 26 |
+| `MongoPurgeTest` | 3 |
 | `MongoReferenceSequencesTest` | 3 |
 | `MongoRunsTest` | 5 |
 | `MongoSearchCostsTest` | 3 |
 | `MongoSearchTest` | 14 |
-| `MongoSessionReadsTest` | 14 |
+| `MongoSessionReadsTest` | 15 |
+| `MongoSharedSearchTest` | 2 |
 | `MongoStartTest` | 20 |
 | `MongoValuesTest` | 6 |
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane: 60 suites, 608 cases: 34 legs of 32 contracts with 350 cases, and 26 suites of the storage alone with 258.
-The MongoDB storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
+The MongoDB lane registers 69 suites and 644 cases with Accounts-gated registrations off. Besides Accounts,
+these cases depend on other parts:
 
-Contract suites without a leg on MongoDB: the seventeen that have none on ClickHouse (the list under its tables). The
-numbers of the two tables and of the lines under them were counted from the JUnit XML of this lane
-(`chronicle/target/test-reports`, the `tests` of each suite's report) in a run of 2026-12-08 that the gate passed;
-`chronicle/scripts/clickhouse-legs.py` counts the ClickHouse legs alone, so a change that adds a leg, a case or a
-part to this store counts them again from a run of the lane.
+- Raw: all 14 cases in `RawStoreContract`.
+- Uploads: the atomic unit spanning uploads in `OwnerMutationsContract`.
+- Archive: the Running-work case of `IndexingReadPolicyContract`, the 1,000-session scope case of
+  `SearchIndexContract`, and the four Accounts cases of `SearchMaintenanceContract` (two also use a publication's
+  last phase, which MongoDB does not have).
+- Publication last phase: `PublicationContract` — “a claim that is no longer current publishes nothing: a
+  publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued
+  by the next claim of its run, and abandoned, never a view, once the job publishes as another run”. The second
+  half injects `SearchEntries(0)`; `MongoAdapter.lastPhase` is false.
+- StoredForm: the per-owner vector ranking case of `SearchIndexContract`; the two purge/erasure cases of
+  `StorageMaintenanceContract` (SV.R20 and N4); and its SV.R17 purge-before-maintenance case, which also needs Archive.
 
 What only this store has is said with each concern above, suite by suite. The skeleton's two suites:
 `MongoStartTest`, the layout written and refused; that a start whose declaration the store holds writes nothing, and

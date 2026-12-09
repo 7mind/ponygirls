@@ -120,7 +120,7 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
       val readable = Users.readable(unit, reader, within)
       val indexing = readable.iterator.map(owner => owner -> ownerIndexing(unit, owner, within)).toMap
       if (readable.isEmpty) { budget.admit(Reads.count("count", 0)); StatusResult(Nil, 0) } else {
-        val owned = ContentRows.bounded(JobDocs.owned(readable), within)
+        val owned = ContentRows.bounded(JobDocs.readable(readable, PurgedSources.pending(unit, readable, within)), within)
         val total = Math.toIntExact(JobDocs.count(unit, owned))
         // A page from a position past the last job charges the count alone and fetches nothing.
         val page = Option.when(offset < total)(owned.skipping(offset).limited(limit))

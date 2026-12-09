@@ -22,8 +22,8 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
   private val authority = "ponygirls_indexing_preferences query" :: List(jobs, sources, users, targets)
   /** The owners that a claim asks: every user with its target, each collection read whole, or one owner's two documents. */
   private val preference = "ponygirls_indexing_preferences query"
-  private val everyOwner = List(targets, users) ++ List.fill(Fixtures.config().users.size)(preference)
-  private val oneOwner = List(users, targets, preference)
+  private val everyOwner = List(targets, users) ++ List.fill(Fixtures.config().users.size)(preference) :+ "ch_purged_sources query"
+  private val oneOwner = List(users, targets, preference, "ch_purged_sources query")
   private val today = "IXSCAN { state: 1, profile: 1, owner: 1, source: 1 }"
   private val waiting = "IXSCAN { state: 1, profile: 1, sized: 1, bulk: 1, since: 1, source: 1 }"
   private def owned(storage: MongoStorage, owner: String = "a"): Option[Claim] = storage.claim(profiles, ClaimScope.Owner(owner), 300)
@@ -70,7 +70,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       claim = owned(storage).get
       val next = revised(storage, queued)
       hooks(storage).advance(301.seconds)
-      val queue = Set("ch_users", "ch_targets", "ch_jobs", "ch_sources", "ch_revisions", "ponygirls_store", "ponygirls_indexing_preferences")
+      val queue = Set("ch_users", "ch_targets", "ch_jobs", "ch_sources", "ch_revisions", "ponygirls_store", "ponygirls_indexing_preferences", "ch_purged_sources")
       val superseding = log.during { claim = owned(storage).get }.filter(statement => queue(statement.collection))
       println(s"chronicle-mongodb cost: claim, an older revision's job ended superseded and the head's job taken: ${superseding.size}: ${superseding.mkString("; ")}")
       // The read finds the older job Running with its lease ended and reads its source, by which the rule ends it;
@@ -81,7 +81,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       assertEquals(superseding.map(_.named).toList, judging ++ judging ++ written ++ List(revisions) ++ oneOwner ++ poll ++ List(sources) ++ written)
       assertEquals((claim.jobId, jobOf(storage, queued.job).error), (next.job, Some(Jobs.supersededRevision)))
       // The layout, the count that is admitted, the jobs read whole, the two updates.
-      cost("reseedClaimOrder", List("ch_layout query", "ch_jobs aggregate", jobs, "ch_jobs update", "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
+      cost("reseedClaimOrder", List("ch_layout query", "ch_jobs aggregate", jobs, targets, "ch_jobs update", "ch_jobs update", "ponygirls_store findAndModify"))(assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(1, 0)))
     } finally log.close()
   }}
 
@@ -130,13 +130,13 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
       /** `inWork`: how many jobs of the asked owner are Running, the sources of which a candidate read names. */
       def run(round: String, inWork: Int): Unit = {
         val kept = storage.reading(JobDocs.read(_, JobDocs.owned(List("a", "b", "c"))))
-        val working = storage.reading(JobDocs.running(_, profile, List("a"), storage.limits.jobs.running))
+        val working = storage.reading(JobDocs.running(_, profile, List("a"), false, storage.limits.jobs.running))
         assertEquals(working.size, inWork, round)
         val blocked = working.map(_.source).distinct
         // Today's order, with the large-job permit and without it: the Running jobs, then the candidates.
         for (large <- List(LargeJobs.Admitted, LargeJobs.Skipped)) {
           val Vector(running, queued) = candidates(Claims.Order.Today(large)): @unchecked
-          val read = storage.reading(JobDocs.today(_, profile, List("a"), judged, blocked, large == LargeJobs.Admitted, ClaimRule.maxProbes))
+          val read = storage.reading(JobDocs.today(_, profile, List("a"), judged, blocked, false, large == LargeJobs.Admitted, ClaimRule.maxProbes))
           assertEquals(read.size, ClaimRule.maxProbes)
           check(s"$round: today's order, the Running jobs ($large)", running, today, 1, working, 0)
           check(s"$round: today's order ($large)", queued, today, 1, read, passed(kept, read, queuedOf("a"), bySource))
@@ -146,7 +146,7 @@ final class MongoJobCostsTest extends munit.FunSuite with MongoJobFixtures {
           val found = candidates(Claims.Order.Waiting(lane))
           assertEquals(found.size, 3, s"the Running jobs and the lane's two steps: $found")
           ClaimRule.steps(lane).zip(found.tail).zip(ranges).foreach { case ((step, statement), merged) =>
-            val read = storage.reading(JobDocs.waiting(_, profile, List("a"), judged, blocked, step, ClaimRule.maxProbes))
+            val read = storage.reading(JobDocs.waiting(_, profile, List("a"), judged, blocked, false, step, ClaimRule.maxProbes))
             // The index of the waiting order holds the Queued jobs of every owner that the step admits.
             check(s"$round: lane ${lane.index}, step ${step.kind}", statement, waiting, merged, read, passed(kept, read, job => job.state == JobState.Queued && step.admits(job.ruled), byWaiting))
           }
