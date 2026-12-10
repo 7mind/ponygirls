@@ -40,23 +40,38 @@ private[clickhouse] object ManifestSql {
        |ALL INNER JOIN ($resolved) AS r ON p.source = r.origin AND p.stage = r.physical
        |WHERE toInt64(p.ordinal) >= r.part_first AND toInt64(p.ordinal) < r.part_first + r.slots""".stripMargin
   }
-  /** A flat slice, with the whole outbound payload measured before serialization. */
+  // Byte sorting UTF-16BE is JVM String ordering, including astral IDs next to high BMP IDs.
+  def chunkIdTie(field: String): String = s"convertCharset($field, 'UTF-8', 'UTF-16BE')"
+
+  /** One snapshot metadata row, with the packed reply admitted before serialization. */
+  def heldLookup(kind: String, prefix: String, key: String, reverse: Boolean, bytes: Long): SnapshotQuery = {
+    val filter = if (reverse) "key < {lookup:String} ORDER BY key DESC LIMIT 1" else "key = {lookup:String}"
+    // Four String prefixes (up to five bytes each), two Int64s, and the actual String bytes.
+    val width = "(36 + length(key) + length(body) + length(s1) + length(s2))"
+    val sql = s"""SELECT toUInt8(intDiv(4 * $width + 2, 3) > {bytes:UInt64}) AS clipped,
+       |if(clipped, '', base64URLEncode(formatRow('RowBinary', tuple(key, body, s1, s2, n1, n2)))) AS payload
+       |FROM (SELECT key, body, s1, s2, n1, n2 FROM held_lookup WHERE $filter)
+       |SETTINGS short_circuit_function_evaluation = 'enable'""".stripMargin
+    SnapshotQuery(sql, List(SnapshotTable("held_lookup", kind, prefix)), List("lookup" -> Parameter.Text(key), "bytes" -> Parameter.Whole(bytes)))
+  }
+
+  /** Measure a flat slice without returning components, or send its admitted frame. */
   def heldPage(table: String, namespace: String, source: String, chunks: String, vectors: String,
-    range: String, offset: Long, count: Int, bytes: Long): SnapshotQuery = {
+    range: String, offset: Long, count: Int, bytes: Long, measureOnly: Boolean): SnapshotQuery = {
     val where = "namespace = {namespace:String} AND source = {source:String} AND ordinal >= {first:UInt32} AND ordinal < {end:UInt32}"
-    // RowBinary: a four-byte slot and at most five length bytes each for id and vector.
-    val width = s"(14 + length(id) + length(bits) * ${java.lang.Long.BYTES})"
-    val sql = s"""SELECT * FROM (WITH joined AS (
-      | SELECT c.ordinal AS slot, c.chunk_id AS id, v.embedding AS bits
+    val width = s"(${ManifestWire.HeldPieceFraming} + length(id) + length(bits) * ${java.lang.Long.BYTES})"
+    val joined = s"""SELECT c.ordinal AS slot, c.chunk_id AS id, v.embedding AS bits
       | FROM (SELECT ordinal, chunk_id FROM ${Names.ManifestChunks.name} WHERE $where AND stage = {chunks:String}) AS c
       | ALL INNER JOIN (SELECT ordinal, embedding FROM $table WHERE $where AND stage = {vectors:String}) AS v USING ordinal
-      | WHERE (SELECT count() FROM addressed WHERE key = {range:String} AND s1 = {chunks:String} AND s2 = {vectors:String}) = 1
-      |), (SELECT sum(intDiv(4 * $width + 2, 3) + 3) FROM joined) AS measured
-      |SELECT measured, (SELECT arrayMap(t -> base64URLEncode(formatRow('RowBinary', t)), arraySort(t -> t.1, groupArray(tuple(slot, id, bits))))
-      | FROM joined WHERE measured <= {bytes:UInt64}) AS payload)""".stripMargin
+      | WHERE (SELECT count() FROM addressed WHERE key = {range:String} AND s1 = {chunks:String} AND s2 = {vectors:String}) = 1""".stripMargin
+    val charge = s"sum(intDiv(4 * $width + 2, 3) + 3)"
+    val sql = if (measureOnly) s"SELECT $charge AS measured FROM ($joined)"
+      else s"""SELECT * FROM (WITH joined AS ($joined), (SELECT $charge FROM joined) AS measured
+        |SELECT measured, (SELECT arrayMap(t -> base64URLEncode(formatRow('RowBinary', t)), arraySort(t -> t.1, groupArray(tuple(slot, id, bits))))
+        | FROM joined WHERE measured <= {bytes:UInt64}) AS payload)""".stripMargin
     SnapshotQuery(sql, List(SnapshotTable("addressed", ManifestRows.Range, range)), List("namespace" -> Parameter.Text(namespace), "source" -> Parameter.Text(source),
       "chunks" -> Parameter.Text(chunks), "vectors" -> Parameter.Text(vectors), "range" -> Parameter.Text(range), "first" -> Parameter.Whole(offset),
-      "end" -> Parameter.Whole(offset + count), "bytes" -> Parameter.Whole(bytes)))
+      "end" -> Parameter.Whole(offset + count)) ++ Option.unless(measureOnly)("bytes" -> Parameter.Whole(bytes)))
   }
   def components(field: String): String = s"arrayMap(x -> toFloat64(reinterpretAsFloat32(toUInt32(x))), $field)"
 }

@@ -229,20 +229,37 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
     }
     measured.result()
   }
-  def published(source: String, named: ManifestPin, first: Int, count: Int, read: RankRead, proof: HeldProof): PublishedVectors = {
+  /** Export lookups use snapshot statements rather than untimed get/range, including for caller overlays. */
+  private def heldLookup(read: RankRead, kind: String, prefix: String, key: String, reverse: Boolean, budget: Long): Option[Row] = {
+    read.select(ManifestSql.heldLookup(kind, prefix, key, reverse, budget)) { row =>
+      requireRoom(row.whole("clipped") == 0L)
+      val in = new ChunkWire.Reader(ChunkWire.bytes(row.text("payload")))
+      val result = Row(kind, in.text(), in.text(), Columns.empty.copy(s1 = in.text(), s2 = in.text(), n1 = in.whole(), n2 = in.whole()))
+      in.end()
+      result
+    } match {
+      case Vector() => None
+      case Vector(row) => Some(row)
+      case _ => incomplete()
+    }
+  }
+
+  def published(source: String, named: ManifestPin, first: Int, count: Int, read: RankRead, proof: HeldProof, budget: Long): PublishedVectors = {
     SourceAdmission.checkKey(source); pin(named)
     check(first >= 0 && (count > 0 || (first == 0 && count == 0)), "invalid", "invalid held vector range")
     requireRoom(count <= PublishedVectorPieces)
-    val current = read.run(installed(source)).filter(get[ManifestHead](_, "head").pin == named)
+    def point(kind: String, at: String): Option[Row] = heldLookup(read, kind, at, at, reverse = false, budget)
+    val current = point(Head, key(source)).filter(get[ManifestHead](_, "head").pin == named)
       .getOrElse(throw RetrievalError("conflict", "held publication pin is not current"))
     val life = get[Incarnation](current, "incarnation")
     val owners = get[Set[String]](current, "owners")
     val owner = get[Option[String]](current, "admissionOwner")
-    cas(life.live && life == read.run(fence(source)) && owners.nonEmpty && get[String](current, "source") == source)
+    cas(life.live && point(Life, key(source)).exists(r => r.columns.n1 == life.epoch && r.columns.n2 == 1L) &&
+      owners.nonEmpty && get[String](current, "source") == source)
     val countHeld = get[Int](current, "count")
     val digest = get[String](current, "digest")
     val t = StageToken(index.namespace, source, life, named.version, named.id)
-    val prepared = read.run(view.get(Stage, stageKey(t))).filterNot(isRetired).getOrElse(incomplete())
+    val prepared = point(Stage, stageKey(t)).filterNot(isRetired).getOrElse(incomplete())
     val spec = get[StageSpec](prepared, "spec")
     if (get[String](current, "id") != named.id || get[StageToken](current, "token") != t || get[StageToken](prepared, "token") != t || spec.source != source ||
       spec.incarnation != life || spec.version != named.version || spec.owners != owners || spec.admissionOwner != owner ||
@@ -255,42 +272,66 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
     check(first.toLong + count <= countHeld && (count > 0 || countHeld == 0), "invalid", "held vector range outside publication")
     val held = HeldPublication(index.namespace, source, life, named, owners, owner, spec.rule, binding, countHeld, digest)
     read.run(HeldAccess.Export(held).requireProof(proof))
-    var left = read.frameBytes.min(PageBytes)
-    val result = Vector.newBuilder[PublishedVector]
+    val dimensions = binding.profile.space.dimensions
+    requireRoom(count.toLong * heldPieceCharge(dimensions, 0) <= budget)
+    final case class Slice(range: Row, first: Int, offset: Long, size: Int) {
+      def query(bytes: Long, measureOnly: Boolean): SnapshotQuery = ManifestSql.heldPage(vectorTable(range, binding).name,
+        index.namespaceKey, get[String](range, "originSource"), range.columns.s1, range.columns.s2, range.key, offset, size, bytes, measureOnly)
+    }
     val end = first + count
+    val ranges = Vector.newBuilder[Slice]
     var next = first
     while (next < end) {
-      val range = read.run(rangeAt(t, next))
+      val range = heldLookup(read, Range, idPrefix(t), rangeKey(t, next + 1), reverse = true, budget).getOrElse(incomplete())
       val start = range.columns.n1
       val available = range.columns.n2
       val offset = get[Int](range, "partFirst").toLong + next - start
       val size = math.min(end - next, start + available - next).toInt
       if (start > next || size <= 0 || available > PartPieces || offset < 0 || offset + size > PartPieces ||
         range.columns.s1.isEmpty || range.columns.s2.isEmpty || get[String](range, "root") != t.id) incomplete()
-      val ordinal = ordinals(range, () => incomplete())
-      val query = ManifestSql.heldPage(vectorTable(range, binding).name, index.namespaceKey, get[String](range, "originSource"),
-        range.columns.s1, range.columns.s2, range.key, offset, size, left)
-      read.select(query) { row =>
-        val measured = row.whole("measured")
-        requireRoom(measured <= left)
-        left -= measured
-        val payload = row.texts("payload")
-        if (payload.size != size) incomplete()
-        payload.zipWithIndex.foreach { (raw, i) =>
-          read.check()
-          val in = new ChunkWire.Reader(ChunkWire.bytes(raw))
-          val slot = in.ordinal()
-          val id = in.text()
-          val v = components(in.wholes(), () => incomplete())
-          in.end()
-          if (slot != offset + i || id.isEmpty || !validVector(binding, Some(v))) incomplete()
-          result += PublishedVector(next + i, id, ordinal(next + i), v)
-        }
-      }
+      ranges += Slice(range, next, offset, size)
       next += size
     }
-    PublishedVectors(held, result.result())
+    val slices = ranges.result()
+    // If even maximal IDs fit, use the header's upper bound. Otherwise meter actual IDs and bits with
+    // scalar replies for the whole page before any payload exchange. Each payload query checks again.
+    if (count.toLong * heldPieceCharge(dimensions, IdentityBytes) > budget) {
+      var left = budget
+      slices.foreach { slice =>
+        read.select(slice.query(left, measureOnly = true))(_.whole("measured")) match {
+          case Vector(measured) => requireRoom(measured <= left); left -= measured
+          case _ => incomplete()
+        }
+      }
+    }
+    var left = budget
+    val result = Vector.newBuilder[PublishedVector]
+    slices.foreach { slice =>
+      val ordinal = ordinals(slice.range, () => incomplete())
+      read.select(slice.query(left, measureOnly = false))(row => (row.whole("measured"), row.texts("payload"))) match {
+        case Vector((measured, payload)) =>
+          requireRoom(measured <= left)
+          left -= measured
+          if (payload.size != slice.size) incomplete()
+          payload.zipWithIndex.foreach { (raw, i) =>
+            read.check()
+            val in = new ChunkWire.Reader(ChunkWire.bytes(raw))
+            val slot = in.ordinal()
+            val id = in.text()
+            val v = components(in.wholes(), () => incomplete())
+            in.end()
+            if (slot != slice.offset + i || id.isEmpty || !validVector(binding, Some(v))) incomplete()
+            val logical = slice.first + i
+            result += PublishedVector(logical, id, ordinal(logical), v)
+          }
+        case _ => incomplete()
+      }
+    }
+    val page = result.result()
+    if (page.size != count) incomplete()
+    PublishedVectors(held, page)
   }
+
   def matches(held: Row, hit: RetrievalHit): Boolean = {
     val head = get[ManifestHead](held, "head")
     head.pin == ManifestPin(hit.version, hit.generation) && bytes(hit.chunk.id) <= IdentityBytes &&

@@ -63,8 +63,14 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   override def collectionCheckpoint: Long = { manifestLayout(); manifestState.checkpoint }
   override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = { manifestLayout(); manifestState.records(after, limit) }
   override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors = {
+    RetrievalChecks(index.manifest, "config", "operation requires the Manifest layout")
     val read = new RankRead(view, deadline, index.rankReadLimits)
-    read.bounded { manifestLayout(); manifestState.published(id, pin, first, count, read, proof) }
+    read.bounded {
+      val budget = (view.maxAnswerBytes.min(ManifestWire.PublishedVectorBytes) - ManifestWire.HeldReplyFraming).min(read.frameBytes)
+      ManifestWire.requireRoom(budget >= 0L)
+      checkSelectionRule(read.select[Boolean], statements.ruleBinding)
+      manifestState.published(id, pin, first, count, read, proof, budget)
+    }
   }
   override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = {
     manifestLayout(); manifestState.sample(id, pin, first, count)

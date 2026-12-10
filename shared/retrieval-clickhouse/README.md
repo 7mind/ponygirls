@@ -225,6 +225,8 @@ creates this table, and its collector includes it. A range flag chooses the tabl
 an ordinary dimension-specific origin. No new control kind, layout number, or rewrite of T4 or carried
 rows; Direct's inventory is unchanged. Upgrade Manifest readers and writers before enabling restore. An optional range array keeps explicit tie keys, including absent
 keys (last); a missing array means dense logical slots. Carry preserves these fields on each clipped slice.
+Equal ordinal keys compare chunk IDs in JVM String order: SQL uses UTF-16BE bytes so even supplementary
+characters tie-break identically in a cut, evidence ordering and in-memory fusion.
 
 The restore version binds the exact held identity; the attempt also binds the export checkpoint and the
 full target stage spec. The five maintenance entrances use the same snapshot and joint refusal rules as
@@ -254,7 +256,19 @@ payload is `unavailable/incomplete`, not a short page.
 | `restorePart` | Fresh: up to 1,024 pieces and 16 MiB combined staged JSON, one chunk row and at most one vector row per piece. Two control rows (range, checkpoint). Carried: 4,096 pieces in at most 16 ranges, one registration/slice plus the checkpoint, no staged payload. |
 | `sealRestore` | One range/page, at most 1,024 exact ID rows plus the verified checkpoint and up to three parent-release rows. |
 | `restore` | The ordinary fixed eight-row switch envelope across the same joint-scope budget; no additional payload/metadata rows. |
-| `publishedVectors` | 1,024 logical pieces (or a verified empty vector head at `(0,0)`), at most 8 MiB minus framing for the complete projected answer, less if configured. The server meters the packed chunk IDs, slot and exact bits before serialization for each flat slice against the remaining budget. Whole-call deadline checks surround proof and each slice, and continue through decoding. No writes. |
+| `publishedVectors` | 1,024 logical pieces (or a verified empty vector head at `(0,0)`), at most 8 MiB or the reading engine's smaller `ReadView.maxAnswerBytes`, including framing. Admits the complete projected page before exchanging components; its control lookups use bounded reply frames too. No writes. |
+
+Export reserves 256 bytes for reply framing. A piece with `d` components and a `k`-byte UTF-8 ID is
+charged `floor((4 × (14 + k + 8d) + 2) / 3) + 3` bytes for packed binary, base64url and JSON array
+syntax. Even at 1,024 pieces, 4,000 components and 16 KiB IDs that is 66,083,072 bytes with framing,
+below `EngineConfig.ProductionAnswerBytes` (67,108,864); the adapter's independent 8 MiB cap is tighter.
+If the component count alone cannot fit the lesser ceiling, the call refuses before opening a payload
+range. If the upper bound from maximal IDs cannot prove the page fits, bounded scalar queries measure
+the actual packed slices first. Each payload query checks the remaining budget again before serialization;
+exactly one frame must cover every requested slice. Connection and other engine failures are unchanged.
+Timed export gives each layout, header, range, size and payload statement the remaining time, capped by
+what the engine supports. It checks immediately after each read (including the engine's own floor check),
+around the caller's proof, and during decoding.
 
 All restore preparation control writes are admitted together against configured row count, block bytes and
 individual row JSON, plus the engine header, before the first put or staged INSERT. The staged JSON is an

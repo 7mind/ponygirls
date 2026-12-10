@@ -257,7 +257,8 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
         val words = rows.filter(_.credit.exists(_ > 0L)).sortBy(r => (-r.credit.get, r.source, r.tieOrdinal, r.chunk.id)).take(window)
         (rows.filter(_.nearest) ++ words).distinctBy(r => (r.source, r.ordinal))
       }
-      // Fusion uses an integer tie position; it is not the dense slot used to resolve or deduplicate pieces.
+      // Fusion uses an integer tie position, not the dense slot. String ordering here compares the same
+      // UTF-16 code units as the SQL cut's big-endian tie key.
       val candidates = if (manifest) union.sortBy(r => (r.source, r.tieOrdinal, r.chunk.id)).zipWithIndex.map((r, n) => r.candidate(n) -> r)
         else union.map(r => r.candidate(r.ordinal) -> r)
       val byKey = candidates.iterator.map((candidate, found) => candidate.key -> found).toMap
@@ -342,7 +343,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       val distances = s"SELECT source, ordinal, cosineDistance(${ManifestSql.components("embedding")}, wanted) AS d FROM ($vectors)"
       val steps = marked ++ List("arrayMap(x -> toFloat64(x), {wanted:Array(Float32)}) AS wanted", scoped,
         s"""(SELECT groupArray((source, first)) FROM (
-           | SELECT source, min(v.d) AS best, argMin(ordinal, (v.d, c.tie_ordinal, c.chunk_id)) AS first
+           | SELECT source, min(v.d) AS best, argMin(ordinal, (v.d, c.tie_ordinal, ${ManifestSql.chunkIdTie("c.chunk_id")})) AS first
            | FROM ($distances) AS v ALL INNER JOIN ($body) AS c USING (source, ordinal)
            | GROUP BY source ORDER BY best ASC, source ASC LIMIT {window:UInt64})) AS nearest""".stripMargin)
       val chunks = s"$sql, has(nearest, (source, ordinal)) AS nearby FROM ($body) WHERE nearby OR $holds"

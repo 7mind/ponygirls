@@ -52,7 +52,7 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
   private val tables = SnapshotTable("rank_heads", statements.sourceKind, statements.prefix) :: in.tables ++ statements.preferenceTable.toList ++
     Option.when(!heads && !index.manifest)(SnapshotTable("rank_publications", Names.Publication, statements.prefix)).toList ++
     Option.when(index.manifest)(ManifestSql.ranges(statements.prefix)).toList ++ Option.when(pairs)(ManifestSql.metadata(statements.prefix)).toList
-  private val pieceTie = if (index.manifest) "tie_ordinal, chunk_id" else "ordinal, chunk_id"
+  private val pieceTie = if (index.manifest) s"tie_ordinal, ${ManifestSql.chunkIdTie("chunk_id")}" else "ordinal, chunk_id"
   private val tieColumn = if (index.manifest) ", tie_ordinal" else ""
   private val identity = s"source, source_key, version, pin, ordinal, chunk_id$tieColumn"
   private val refColumns = "source, version, pin, ordinal, chunk_id, toUInt8(matched), toUInt64(credit), toUInt8(isNotNull(distance)), ifNull(distance, 0.), score, toUInt32(place)"

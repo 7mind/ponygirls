@@ -130,6 +130,7 @@ private[clickhouse] final class AccountWrites(view: WriteView) extends WriteView
     def sessionEnded(owner: String, sessionId: String): Unit = required(Epochs.secure(view, Epochs.security(view), 1))
   }
   def unitLimits: ponygirls.clickhouse.UnitLimits = admitted(view.unitLimits)
+  def maxAnswerBytes: Long = admitted(view.maxAnswerBytes)
   def head: Long = admitted(view.head)
   def stamp: Long = admitted(view.stamp)
   def get(kind: String, key: String): Option[Row] = admitted(view.get(kind, key))

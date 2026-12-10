@@ -7,8 +7,9 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures.{field, profile, provenance, query, vector}
 import ponygirls.retrieval.lexical.{LexicalRule, TermPlan, WordCandidates}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.concurrent.duration.*
 
-final class ClickHouseHeldPublicationSuite extends ServerSuite {
+final class ClickHouseHeldPublicationSuite extends ServerSuite with SentStatements {
   private val source = "session"
   private val owner = "owner"
   private val owners = Set(owner)
@@ -68,9 +69,11 @@ final class ClickHouseHeldPublicationSuite extends ServerSuite {
     }
   }
   private def imported(s: RestoreSpec): HeldProof = _ == HeldAccess.Import(s)
-  private def session(db: TestDatabase, configured: Option[RetrievalProfile])(work: (Session, RecordingWire) => Unit): Unit = {
+  private def session(db: TestDatabase, configured: Option[RetrievalProfile])(work: (Session, RecordingWire) => Unit): Unit =
+    sessionOn(db, configured, db.wire())(work)
+  private def sessionOn(db: TestDatabase, configured: Option[RetrievalProfile], transport: Wire)(work: (Session, RecordingWire) => Unit): Unit = {
     val index = new ClickHouseRetrieval("held", configured, 10, Some(pref), RetrievalLayout.Manifest)
-    val wire = new RecordingWire(db.wire())
+    val wire = new RecordingWire(transport)
     run(Engines.over(db, Engines.Units, wire).evalTap(_.createTables(index.tables)).use { engine => IO.blocking {
       val s = new Session(engine, index)
       s.unit(_.createIncarnation(source, Incarnation.Initial)(true))
@@ -228,6 +231,133 @@ final class ClickHouseHeldPublicationSuite extends ServerSuite {
         race("racing-purge", "stale-claim") { contender.unit(_.purgeManifest(source, old.incarnation)) }
         assertEquals(s.head, None)
       } }.unsafeRunSync()
+    }
+  }
+
+  store.test("equal legacy ordinals use the same chunk-ID order in search and in rank") { db =>
+    session(db, Some(profile)) { (s, _) =>
+      val supplementary = new String(Character.toChars(0x10000))
+      val input = Vector("\ue000", supplementary).map(id => RestorePiece(InputChunk(id, "alpha", provenance), HeldOrdinal.Legacy(None), wanted))
+      val spec = s.spec("tie", input, mode, mode)
+      val t = s.prepare(spec, input)
+      s.unit(_.restore(t)(authority, imported(spec)))
+      val index = new ClickHouseRetrieval(s.index.namespace, Some(profile), 1, Some(pref), RetrievalLayout.Manifest)
+      new Session(s.engine, index).read { u =>
+        val selected = List(RetrievalMode.Lexical, RetrievalMode.Semantic, RetrievalMode.Hybrid).map { mode =>
+          val q = query(mode)
+          val v = Option.when(mode != RetrievalMode.Lexical)(vector)
+          val request = RankRequest(q.scope, mode, Option.when(mode != RetrievalMode.Semantic)(word), Vector.empty, HybridReach.Embedded,
+            WordCandidates.AllMatches, SemanticWindow.Sources, RankRequest.SemanticScan.BestEffort, SourceOrder.Utf8, 1, RankPage.Page(0, 1), ReadDeadline.StoreDefault)
+          (u.search(q, v).hits.map(_.chunk.id), u.rank(request, v).refs.map(_.chunkId))
+        }
+        assertEquals(selected, List.fill(3)((List(supplementary), List(supplementary))))
+      }
+    }
+  }
+
+  store.test("a held page larger than the engine answer bound is refused without exchanging payload") { db =>
+    val bytes = 1024L * 1024
+    val dimensions = 768
+    val wide = profile.copy(space = profile.space.copy(dimensions = dimensions))
+    val binding: ManifestMode.Vectors = ManifestMode.Vectors(wide, ManifestVectorForm.Float32)
+    val components = Some(List.fill(dimensions)(0.75))
+    val input = Vector.tabulate(256)(n => RestorePiece(InputChunk(s"id-$n", "alpha", provenance), HeldOrdinal.Dense, components))
+    session(db, Some(wide)) { (s, _) =>
+      val spec = s.spec("wide", input, binding, binding).copy(checkpoint = "sealed-export-" + "x" * 2048)
+      val t = s.prepare(spec, input)
+      val pin = s.unit(_.restore(t)(authority, imported(spec)))
+      val verify: HeldProof = _ == HeldAccess.Export(spec.held.copy(namespace = s.index.namespace, source = source, incarnation = t.stage.incarnation, pin = pin))
+      val configured = Engines.config(db, Engines.Units).copy(maxAnswerBytes = bytes)
+      // Record the real exchange, with the client's production transport enforcing the configured bound.
+      val http = HttpWire(configured.endpoint, configured.connectTimeout, configured.maxAnswerBytes)
+      val observed = new RecordingWire(http)
+      try HeldReadEngine.over(observed, configured).use { engine => IO.blocking {
+        def page(u: RetrievalReads, size: Int) = u.publishedVectors(source, pin, 0, size, ReadDeadline.StoreDefault)(verify)
+        List[() => PublishedVectors](
+          () => s.index.units(engine).read(page(_, input.size)).unsafeRunSync(),
+          () => engine.write(view => ClickHouseRetrieval.joint(view)(joint => page(joint.view(s.index), input.size))).unsafeRunSync()
+        ).foreach { call =>
+          val before = observed.requests.size
+          assertEquals(intercept[RetrievalError](call()).reason, Some(UnavailableReason.CapacityExceeded))
+          assert(!observed.requests.drop(before).exists(req => statement(req).contains("FROM joined WHERE measured")))
+        }
+        val fitting = 64
+        val pageRead = s.index.units(engine).read(page(_, fitting)).unsafeRunSync()
+        assertEquals(pageRead.pieces.map(_.chunkId), input.take(fitting).map(_.chunk.id))
+      } }.unsafeRunSync() finally http.close()
+      ClickHouseEngine.resource(configured.copy(maxAnswerBytes = 1024L)).use { engine => IO.blocking {
+        val refused = intercept[RetrievalError](s.index.units(engine).read { u =>
+          u.publishedVectors(source, pin, 0, 1, ReadDeadline.StoreDefault)(_ => fail("oversized header reached proof"))
+        }.unsafeRunSync())
+        assertEquals(refused.reason, Some(UnavailableReason.CapacityExceeded))
+      } }.unsafeRunSync()
+    }
+  }
+
+  store.test("timed export stops after a late missing binding and bounds every populated metadata request") { db =>
+    val index = new ClickHouseRetrieval("empty", None, 1, None, RetrievalLayout.Manifest)
+    val real = db.wire()
+    val late = 1100.millis
+    val within = 1.second
+    val delayed = new RecordingWire(request => {
+      val reply = real.send(request)
+      if (request.query.exists((name, value) => (name == "param_kind" || name == "param_snapshot_kind_0") && value == Names.Rule))
+        Thread.sleep(late.toMillis)
+      reply
+    })
+    val pin = ManifestPin("unknown", "unknown")
+    run(Engines.over(db, Engines.Units, delayed).use { engine => IO.blocking {
+      val before = delayed.requests.size
+      val error = intercept[RetrievalError](index.units(engine).read(_.publishedVectors(source, pin, 0, 1, ReadDeadline.Within(within))(_ => true)).unsafeRunSync())
+      assertEquals(error.reason, Some(UnavailableReason.DeadlineExceeded))
+      val sent = delayed.requests.drop(before).map(named).filterNot(_ == Floor)
+      assertEquals(sent, List("opening read", s"statement over ${Names.Rule}"))
+    } })
+    session(db, Some(profile)) { (s, wire) =>
+      val spec = s.spec("deadline", data, mode, mode)
+      val t = s.prepare(spec, data)
+      val current = s.unit(_.restore(t)(authority, imported(spec)))
+      val before = wire.requests.size
+      assertEquals(s.read(_.publishedVectors(source, current, 0, data.size, ReadDeadline.Within(5.seconds))(_ => true)).pieces.size, data.size)
+      val reads = wire.requests.drop(before).filterNot(req => Set("opening read", Floor)(named(req)))
+      assertEquals(reads.map(named), List(Names.Rule, ManifestRows.Head, ManifestRows.Life, ManifestRows.Stage, ManifestRows.Range, ManifestRows.Range)
+        .map(kind => s"statement over $kind"))
+      assert(reads.forall(_.query.exists((name, value) => name == "max_execution_time" && value.toDouble <= 5.0)))
+      val direct = new ClickHouseRetrieval("empty", None, 1, None)
+      val at = wire.requests.size
+      assertEquals(intercept[RetrievalError](direct.units(s.engine).read(_.publishedVectors(source, current, 0, 1, ReadDeadline.Within(5.seconds))(_ => true)).unsafeRunSync()).code, "config")
+      assertEquals(wire.requests.drop(at).map(named), List("opening read"))
+    }
+  }
+
+  store.test("a missing successful aggregate response cannot return a short held page") { db =>
+    val real = db.wire()
+    val failAt = new java.util.concurrent.atomic.AtomicInteger(-1)
+    val slices = new java.util.concurrent.atomic.AtomicInteger
+    val disconnected = new java.util.concurrent.atomic.AtomicBoolean(false)
+    val transport: Wire = request => {
+      if (statement(request).contains("FROM joined WHERE measured")) {
+        if (disconnected.get()) throw WireLost(WireLost.Reason.Connection)
+        if (slices.getAndIncrement() == failAt.get()) Engines.answered(request, "") else real.send(request)
+      } else real.send(request)
+    }
+    sessionOn(db, Some(profile), transport) { (s, _) =>
+      val spec = s.spec("two-ranges", data, mode, mode)
+      val token = s.begin(spec)
+      data.zipWithIndex.foreach { (p, first) => s.unit(_.restorePart(token, RestorePart.Chunks(first, Vector(p)))(authority, imported(spec))) }
+      val progress = StageProgress(data.size, spec.held.contentDigest)
+      val next = s.unit(_.sealRestore(token, progress, 0)(authority, imported(spec)))
+      assert(s.unit(_.sealRestore(token, progress, next.checked)(authority, imported(spec))).sealedVersion)
+      val pin = s.unit(_.restore(token)(authority, imported(spec)))
+      for (missing <- 0 until 2) {
+        slices.set(0); failAt.set(missing)
+        val reason = intercept[RetrievalError](s.exported(pin, spec, 2)).reason
+        assertEquals(reason, Some(UnavailableReason.Incomplete))
+      }
+      failAt.set(-1)
+      assertEquals(s.exported(pin, spec, 2).pieces.map(_.chunkId), data.map(_.chunk.id))
+      disconnected.set(true)
+      assertEquals(intercept[ClickHouseFailure](s.exported(pin, spec, 2)).kind, ClickHouseFailure.Kind.Unavailable)
     }
   }
 

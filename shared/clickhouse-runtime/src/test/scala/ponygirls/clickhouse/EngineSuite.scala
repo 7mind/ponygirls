@@ -22,6 +22,16 @@ final class EngineSuite extends ServerSuite {
     })
   }
 
+  store.test("read and write views report their engine's configured answer bound") { db =>
+    val configured = Engines.config(db, Engines.Units).copy(maxAnswerBytes = 1024L * 1024)
+    run(ClickHouseEngine.resource(configured).evalTap(_.createTables(Nil)).use { engine =>
+      for {
+        read <- engine.read(_.maxAnswerBytes)
+        write <- engine.write(view => view.attempt(view.maxAnswerBytes))
+      } yield assertEquals((read, write), (configured.maxAnswerBytes, configured.maxAnswerBytes))
+    })
+  }
+
   store.test("the rows a unit wrote are committed together in one slot and read by the next unit; a unit that writes nothing takes no slot") { db =>
     run(Engines.engine(db, Engines.Units).use { engine =>
       for {

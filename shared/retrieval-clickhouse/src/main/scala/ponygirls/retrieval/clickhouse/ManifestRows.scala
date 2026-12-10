@@ -24,6 +24,12 @@ private[clickhouse] object ManifestWire {
 
   val PartPieces = 1024
   val PublishedVectorPieces = 1024
+  val PublishedVectorBytes = 8L * 1024 * 1024
+  val HeldReplyFraming = 256L
+  // RowBinary has a four-byte slot and at most five length bytes each for id and vector.
+  val HeldPieceFraming = 14L
+  def heldPieceCharge(dimensions: Int, idBytes: Int): Long =
+    (4L * (HeldPieceFraming + idBytes + dimensions.toLong * java.lang.Long.BYTES) + 2L) / 3L + 3L
   val DenseOrdinal = -1L
   val UnknownOrdinal = Int.MaxValue.toLong + 1L
 
