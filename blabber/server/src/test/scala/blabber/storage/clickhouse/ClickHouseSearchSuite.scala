@@ -402,14 +402,14 @@ final class ClickHouseSearchSuite extends ChatSuite {
       (idle, poll) <- sent(e.wire)(e.worker.once)
       published <- (answers(e.world, Alice, Common), held(e.engine)).tupled
       _ = assertEquals((worked, idle), (true, false))
-      _ = assertEquals(queued, (Vector.fill(2)((Set.empty[Int], 0L, 1L)), Map("lex-rule" -> 1, "source" -> 1, "job" -> 1, "due" -> 1, "accepted" -> 0, "publication" -> 0)))
+      _ = assertEquals(queued, (Vector.fill(2)((Set.empty[Int], 0L, 1L)), Map("lex-rule" -> 1, "source" -> 1, "job" -> 1, "due" -> 1, "accepted" -> 0, "publication" -> 0, "admission-membership" -> 0, "admission-enabled" -> 0)))
       // Whether a unit committed a block, and whether it staged rows: the look for a job that is due, which only
       // reads (the poll is the store's own claim); the claim; two units that only read (what the job has accepted,
       // and its chunks); the acceptance, which stages the vectors; the publication.
       _ = assertEquals(units(embedding).map(unit => (unit.count(_ == "block"), unit.count(_ == "index: staged insert"))), List((0, 0), (1, 0), (0, 0), (0, 0), (1, 1), (1, 0)), units(embedding).toString)
       // The poll reads the rule binding between the opening read and the statement over the queue.
       _ = assertEquals(units(poll).map(unit => (unit.size, unit.count(_ == RuleRead), unit.count(_ == "block"))), List((4, 1, 0)), units(poll).toString)
-      _ = assertEquals(published, (Vector.fill(2)((Set(1), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 1, "job" -> 1, "due" -> 0, "accepted" -> 1, "publication" -> 1)))
+      _ = assertEquals(published, (Vector.fill(2)((Set(1), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 1, "job" -> 1, "due" -> 0, "accepted" -> 1, "publication" -> 1, "admission-membership" -> 0, "admission-enabled" -> 0)))
       _ = assertEquals(e.embedding.sent, Vector("harbour kestrel in the room"))
       _ = assert(!e.events.asScala.exists(_.line.contains("harbour")), "no event of the worker holds a message's text")
     } yield ()))
@@ -426,12 +426,12 @@ final class ClickHouseSearchSuite extends ChatSuite {
       parked <- (answers(e.world, Alice, "kestrel"), held(e.engine)).tupled
       _ = assertEquals((first, second, e.sent), (1, 0, Set("kestrel from carol")), "only Carol's message was embedded; nothing of the paused account was sent")
       // Bob's two jobs are in the queue, unfinished; nobody finds or counts his messages.
-      _ = assertEquals(parked, (Vector.fill(2)((Set(2), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 3, "job" -> 3, "due" -> 2, "accepted" -> 1, "publication" -> 1)))
+      _ = assertEquals(parked, (Vector.fill(2)((Set(2), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 3, "job" -> 3, "due" -> 2, "accepted" -> 1, "publication" -> 1, "admission-membership" -> 0, "admission-enabled" -> 0)))
       _ <- e.choose("bob", IndexingChoice.Enable)
       resumed <- e.drain
       freed <- (answers(e.world, Alice, "kestrel"), held(e.engine)).tupled
       _ = assertEquals((resumed, e.embedding.sent.sorted), (2, Vector("kestrel from carol", "kestrel harbour plan", "kestrel posted while paused")), "after the resume Bob's messages were sent, each once")
-      _ = assertEquals(freed, (Vector.fill(2)((Set(1, 2, 3), 3L, 0L)), Map("lex-rule" -> 1, "source" -> 3, "job" -> 3, "due" -> 0, "accepted" -> 3, "publication" -> 3)))
+      _ = assertEquals(freed, (Vector.fill(2)((Set(1, 2, 3), 3L, 0L)), Map("lex-rule" -> 1, "source" -> 3, "job" -> 3, "due" -> 0, "accepted" -> 3, "publication" -> 3, "admission-membership" -> 0, "admission-enabled" -> 0)))
     } yield ()))
   }
 
@@ -446,7 +446,7 @@ final class ClickHouseSearchSuite extends ChatSuite {
       chosen <- e.drain
       found <- (answers(e.world, Alice, "kestrel"), held(e.engine)).tupled
       _ = assertEquals((chosen, e.sent), (1, Set("kestrel harbour plan")))
-      _ = assertEquals(found, (Vector.fill(2)((Set(1), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 2, "job" -> 2, "due" -> 1, "accepted" -> 1, "publication" -> 1)))
+      _ = assertEquals(found, (Vector.fill(2)((Set(1), 1L, 0L)), Map("lex-rule" -> 1, "source" -> 2, "job" -> 2, "due" -> 1, "accepted" -> 1, "publication" -> 1, "admission-membership" -> 0, "admission-enabled" -> 0)))
     } yield ()))
   }
 
@@ -461,13 +461,13 @@ final class ClickHouseSearchSuite extends ChatSuite {
       idle <- e.drain
       expired <- (answers(e.world, Alice, Common), held(e.engine)).tupled
       _ = assertEquals((embeddedInTime, idle, e.sent), (1, 0, Set("harbour embedded in time")), "the expired message's text never reached the endpoint")
-      _ = assertEquals(expired, (Vector.fill(2)((Set.empty[Int], 0L, 0L)), Map("lex-rule" -> 1, "source" -> 2, "job" -> 2, "due" -> 1, "accepted" -> 1, "publication" -> 1)),
+      _ = assertEquals(expired, (Vector.fill(2)((Set.empty[Int], 0L, 0L)), Map("lex-rule" -> 1, "source" -> 2, "job" -> 2, "due" -> 1, "accepted" -> 1, "publication" -> 1, "admission-membership" -> 0, "admission-enabled" -> 0)),
         "nobody finds or counts either message; the queued job is still in the queue")
       // Alice's session is seen, so that the sweep does not take it for absent.
       _ <- e.world.pull(Alice, "pi:a1", 0)
       swept <- e.world.service.sweep
       purged <- held(e.engine)
-      _ = assertEquals((swept.messages, purged), (2, Map("lex-rule" -> 1, "source" -> 0, "job" -> 0, "due" -> 0, "accepted" -> 0, "publication" -> 0)))
+      _ = assertEquals((swept.messages, purged), (2, Map("lex-rule" -> 1, "source" -> 0, "job" -> 0, "due" -> 0, "accepted" -> 0, "publication" -> 0, "admission-membership" -> 0, "admission-enabled" -> 0)))
       _ <- e.world.post(Alice, "pi:a1", "harbour posted afterwards")
       next <- e.drain
       found <- answers(e.world, Alice, Common)
