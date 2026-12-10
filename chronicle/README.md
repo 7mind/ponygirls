@@ -1120,10 +1120,11 @@ own heads. Staged rows from a losing ingest, publication or checkpoint have no c
 
 `deletePurged` consumes the persistent queue. A range step deletes at most `maintenanceRows` keys (500 in
 production), further capped by the engine's row and measured-byte limits, with one row and 512 bytes reserved for
-the commit header. A cursor step deletes one key. It leaves each job, generation and retirement cursor until its
-dependent keys are gone. The next pass resumes at what remains; other retirement and sweep work leaves purged
-sources to this queue. Future uploads and raw-file work can add a bounded file step to `PurgedSources.eraseSource`
-before the entry is retired without changing the purge's admission gate.
+the commit header. Every selection is bounded in SQL by its JSONEachRow answer bytes, and a key or cursor that
+cannot fit alone is reported as a configuration fault. A cursor step deletes one key. It leaves each job,
+generation and retirement cursor until its dependent keys are gone. The next pass resumes at what remains; other
+retirement and sweep work leaves purged sources to this queue. Future uploads and raw-file work can add a bounded file
+step to `PurgedSources.eraseSource` before the entry is retired without changing the purge's admission gate.
 
 **Physical removal is not scheduled.** Chronicle's ClickHouse `tune` is still a no-op; neither it nor any other
 Chronicle step runs `engine.collect`. Even after `deletePurged`, physical versions and staged payloads remain in

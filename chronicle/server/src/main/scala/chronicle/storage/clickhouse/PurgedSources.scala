@@ -39,36 +39,36 @@ private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (Write
 
   def complete(): IO[Unit] = IO.blocking(run(step)).iterateWhile(identity).void
 
-  private def step(view: WriteView): Boolean = view.range(PurgeQ.page()(None, 1)).headOption.exists { marker =>
-    val source = Stored.id(PurgeQ, marker.key)
-    val owner = marker.body
+  private def step(view: WriteView): Boolean = first(view, PurgeQ, "", "body" -> "body")(row => row.text("key") -> row.text("body")).exists { (marker, owner) =>
+    val source = Stored.id(PurgeQ, marker)
     val erased = eraseSource(view, owner, source) ||
-      first(view, Gen, Gen.prefix(source), "key, JSONExtractString(body, 'lineage') AS lineage")(row => row.text("key") -> row.text("lineage")).exists { (key, lineage) =>
+      first(view, Gen, Gen.prefix(source), "lineage" -> "JSONExtractString(body, 'lineage')")(row => row.text("key") -> row.text("lineage")).exists { (key, lineage) =>
         eraseGeneration(view, Stored.id(Gen, lineage), Stored.id(Gen, Stored.parts(Gen, key)(1))) || delete(view, Gen, key)
-      } || first(view, JobSrc, JobSrc.prefix(source), "key")(_.text("key")).exists { key =>
+      } || first(view, JobSrc, JobSrc.prefix(source))(_.text("key")).exists { key =>
         eraseJob(view, owner, Stored.id(JobSrc, Stored.parts(JobSrc, key)(1))) || delete(view, JobSrc, key)
-      } || view.range(Retire.page(source)(None, 1)).headOption.exists { row =>
+      } || first(view, Retire, Retire.prefix(source), "body" -> "body")(row => Row(Retire.name, row.text("key"), row.text("body"), Columns.empty)).exists { row =>
         val entry = RetireRow.value(row)
         (if (entry.what == RetireRow.Staged) eraseGeneration(view, entry.lineage, entry.id) else eraseLineage(view, entry.lineage)) ||
           delete(view, Retire, row.key)
       }
-    if (!erased) delete(view, PurgeQ, marker.key)
+    if (!erased) delete(view, PurgeQ, marker)
     true
   }
 
   // Additional source-owned file kinds go here, before the queue entry can be retired.
   private def eraseSource(view: WriteView, owner: String, source: UUID): Boolean = {
     val firstRevision = RevRow.key(source, 1)
-    view.get(Rev.name, firstRevision).map(RevRow.value).exists { revision =>
-      val producer = ProducerRow.digest(revision.request.source.producerSessionId)
-      // Keep the first revision until its producer index entry is gone: it supplies that entry's key.
+    // Keep the first revision until its producer index entry is gone, projecting only the digest that keys it.
+    val digest = "ifNull(lower(hex(SHA256(JSONExtract(body, 'envelope', 'source', 'producerSessionId', 'Nullable(String)')))), '')"
+    first(view, Rev, firstRevision, "producer" -> digest)(_.text("producer")).exists { producer =>
+      if (producer.isEmpty) Stored.broken(Rev)
       remove(view, Producer, Producer.key(owner, producer, source), 1) || delete(view, Rev, firstRevision)
     } || remove(view, Pub, Pub.key(owner, source), 1) || remove(view, PubTag, PubTag.key(owner, source), 1) ||
-      List(Rev, Seg, JobKey, CkHash).exists(kind => remove(view, kind, kind.prefix(source), if (kind == JobKey || kind == CkHash) 1 else bound))
+      List(Rev, Seg, JobKey, CkHash).exists(kind => remove(view, kind, kind.prefix(source), bound))
   }
 
   private def eraseJob(view: WriteView, owner: String, job: UUID): Boolean =
-    first(view, SGen, SGen.prefix(job), "key, JSONExtractString(body, 'lineage') AS lineage, JSONExtractString(body, 'generation') AS generation") { row =>
+    first(view, SGen, SGen.prefix(job), "lineage" -> "JSONExtractString(body, 'lineage')", "generation" -> "JSONExtractString(body, 'generation')") { row =>
       (row.text("key"), Stored.id(SGen, row.text("lineage")), Stored.id(SGen, row.text("generation")))
     }.exists { (key, lineage, generation) =>
       eraseGeneration(view, lineage, generation) || delete(view, SGen, key)
@@ -99,14 +99,31 @@ private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (Write
     fitting.nonEmpty
   }
 
-  private def first[A](view: ReadView, kind: Kind, prefix: String, projected: String)(decode: Record => A): Option[A] =
-    view.select(SnapshotQuery(s"SELECT $projected FROM erasing ORDER BY key ASC LIMIT 1",
-      List(SnapshotTable("erasing", kind.name, prefix)), Nil))(decode).headOption
+  private def first[A](view: ReadView, kind: Kind, prefix: String, fields: (String, String)*)(decode: Record => A): Option[A] =
+    page(view, kind, prefix, 1, fields)(decode).headOption
 
   // Select just keys: a revision or a staging cursor's body is not needed to delete its row.
-  private def remove(view: WriteView, kind: Kind, prefix: String, limit: Int): Boolean = {
-    val rows = view.select(SnapshotQuery("SELECT key FROM erasing ORDER BY key ASC LIMIT {limit:UInt64}",
-      List(SnapshotTable("erasing", kind.name, prefix)), List("limit" -> Parameter.Whole(math.min(bound, limit).toLong))))(_.text("key"))
-    emit(view, kind, rows)
+  private def remove(view: WriteView, kind: Kind, prefix: String, limit: Int): Boolean =
+    emit(view, kind, page(view, kind, prefix, math.min(bound, limit), Nil)(_.text("key")))
+
+  /** A key-ordered prefix measured in the answer's own format, including escapes, field names and newlines.
+    * An empty key (not a stored key) stands for a first row that cannot be answered at all, not an empty range. */
+  private def page[A](view: ReadView, kind: Kind, prefix: String, limit: Int, fields: Seq[(String, String)])(decode: Record => A): Vector[A] = {
+    val columns = "key" +: fields.map(_._1)
+    val selected = ("key" +: fields.map((name, expression) => s"$expression AS $name")).mkString(", ")
+    val names = columns.mkString(", ")
+    val fits = "total_bytes <= {bytes:UInt64}"
+    val answered = columns.map(name => s"if($fits, candidate.$name, '') AS $name").mkString(", ")
+    val size = s"length(formatRow('JSONEachRow', $names))"
+    val ordered = s"SELECT $selected FROM erasing ORDER BY key ASC LIMIT {limit:UInt64}"
+    val measured = if (limit == 1) s"SELECT $names, $size AS total_bytes, 1 AS place FROM ($ordered)"
+    else s"SELECT $names, sum($size) OVER seen AS total_bytes, row_number() OVER seen AS place FROM ($ordered) " +
+      "WINDOW seen AS (ORDER BY key ASC ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)"
+    view.select(SnapshotQuery(s"SELECT $answered FROM ($measured) AS candidate WHERE $fits OR place = 1 ORDER BY candidate.key ASC",
+      List(SnapshotTable("erasing", kind.name, prefix)), List("limit" -> Parameter.Whole(limit.toLong), "bytes" -> Parameter.Whole(limits.answerBytes)))) { row =>
+      if (row.text("key").isEmpty) throw StorageFailure(StorageFailureClass.Fault, Some("purge-answer"),
+        new IllegalArgumentException(s"the engine's ${limits.answerBytes}-byte answer bound cannot hold one ${kind.name} purge cursor or key"))
+      decode(row)
+    }
   }
 }

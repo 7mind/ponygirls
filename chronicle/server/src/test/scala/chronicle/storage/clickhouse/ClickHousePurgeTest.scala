@@ -365,6 +365,66 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assertEquals(take(resume).map(_.jobId), Some(live.jobId))
   }}
 
+  test("purge erasure resumes after a revision batch bounded by a 24 KiB engine answer") { ClickHouseFixture { fixture =>
+    import ChronicleKinds.*
+    val steady = started(fixture)
+    val initial = state(fixture).keySet
+    val request = Fixtures.snapshot()
+    val first = steady.ingest(owner, request)
+    val batch = 500
+    val original = revisionOf(steady, first.sessionId, 1)
+    val current = source(steady, first.sessionId)
+    // Populate history without creating 500 unrelated job cursors; only the revision answer needs to be large.
+    steady.writing { view =>
+      (2 to batch).foreach(number => view.put(RevRow.row(original.copy(revision = number, binding = UUID.randomUUID()))))
+      view.put(SrcRow.row(current.copy(head = batch)))
+    }
+    steady.ingest(owner, again(request, batch))
+    val answerBytes = 24L * 1024
+    def narrow() = fixture.configured(_.copy(maxAnswerBytes = answerBytes))
+    val (engine, limits) = narrow()
+    val gate = new UnitGate
+    val storage = fixture.storage(engine, config, limits, gate)
+    assert(purge(storage, first.sessionId))
+    def revisions: Int = state(fixture).keysIterator.count((kind, key) => kind == Rev.name && key.startsWith(Rev.prefix(first.sessionId)))
+    assertEquals(revisions, batch + 1)
+    val stopped = new IllegalStateException("stop after a partial revision batch")
+    gate.inside = name => if (name == Units.DeletePurged && revisions < batch) throw stopped
+    val interrupted = intercept[Exception](storage.maintenance.deletePurged.unsafeRunSync())
+    val remaining = revisions
+    assertEquals(interrupted, stopped, s"$remaining revisions remain after the failed step")
+    assert(remaining > 0 && remaining < batch, s"the bounded revision batch left $remaining revisions")
+    assert(state(fixture).contains(PurgeQ.name -> PurgeQ.key(first.sessionId)))
+
+    val (resuming, sameLimits) = narrow()
+    val next = fixture.storage(resuming, config, sameLimits)
+    next.maintenance.deletePurged.unsafeRunSync()
+    val retained = Set(Receipt.name, Source.name, Tombstone.name, AccountFence.name)
+    assertEquals((state(fixture).keySet -- initial).filterNot((kind, _) => retained(kind)), Set.empty[(String, String)])
+    assertEquals(next.ingest(owner, request), first)
+  }}
+
+  test("purge erasure reports an individually oversized escaped key instead of treating it as absent") { ClickHouseFixture { fixture =>
+    import ChronicleKinds.*
+    val steady = started(fixture)
+    val first = steady.ingest(owner, Fixtures.snapshot())
+    val answerBytes = 4096L
+    val escaped = "\"" * (answerBytes.toInt / 2 + 1)
+    val longKey = JobKey.key(first.sessionId, first.revision + 1, escaped)
+    assert(longKey.length < answerBytes)
+    steady.writing(_.put(ponygirls.clickhouse.Row(JobKey.name, longKey, first.jobId.toString, ponygirls.clickhouse.Columns.empty)))
+    assert(purge(steady, first.sessionId))
+    val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = answerBytes))
+    val narrow = fixture.storage(engine, config, limits)
+    assertEquals(failure(narrow.maintenance.deletePurged.unsafeRunSync()), (Some(StorageFailureClass.Fault), Some("purge-answer")))
+    val pending = state(fixture)
+    assertEquals(pending.keySet.filter((kind, key) => kind == JobKey.name && key.startsWith(JobKey.prefix(first.sessionId))), Set(JobKey.name -> longKey))
+    val marker = PurgeQ.name -> PurgeQ.key(first.sessionId)
+    assert(pending.contains(marker))
+    steady.maintenance.deletePurged.unsafeRunSync()
+    assert(!state(fixture).keySet.exists(key => key == marker || key == (JobKey.name -> longKey)))
+  }}
+
   List(false, true).foreach { bytesBound =>
     test(s"erasure resumes after a revision batch bounded by the engine's ${if (bytesBound) "bytes" else "rows"}") { ClickHouseFixture { fixture =>
       val unitRows = if (bytesBound) 128 else 64
