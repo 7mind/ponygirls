@@ -225,10 +225,10 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
   private def checkPayload(a: Artifact,live: Boolean): IO[Boolean] =
     if verifyBetweenUnits then guardedPayload(payloads.complete(a,live)) else blocking(payloads.complete(a,live))
 
-  private def repair[A](select: MetadataReads => Artifact)(commit: (MetadataTxn,Artifact) => A): IO[A] =
+  private def repair[A](select: MetadataReads => Artifact, checkInsideUnit: Boolean)(commit: (MetadataTxn,Artifact) => A): IO[A] =
     if !verifyBetweenUnits then metadata.transaction { tx =>
       val current = select(tx)
-      checkStoredReceipts(tx,current,0)
+      if checkInsideUnit then checkStoredReceipts(tx,current,0)
       repairInsideUnit(tx,current)
       commit(tx,current)
     }
@@ -276,7 +276,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       if completeLive then blocking(payloads.forceLive(a,faults.apply)) *> ready(a)
       else checkPayload(a,false).flatMap { completeStage =>
         if completeStage then blocking(payloads.publish(a,faults.apply)) *> ready(a)
-        else repair(tx => get(tx,a.id)) { (tx,current) =>
+        else repair(tx => get(tx,a.id),checkInsideUnit=false) { (tx,current) =>
           val out = current.copy(state=UploadState.Uploading); tx.put(out); out
         }
       }
@@ -346,7 +346,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
               }
               case false => guardedPayload(payloads.structureComplete(a,false)).flatMap { structured =>
                 // Repair commits before reporting failure, not rolled back by it.
-                repair(select)((_,_) => Left(incomplete(structured)): Either[DomainError,Artifact])
+                repair(select,checkInsideUnit=true)((_,_) => Left(incomplete(structured)): Either[DomainError,Artifact])
               }
             }
           else metadata.transaction { tx =>
@@ -385,7 +385,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
           case UploadState.Uploading =>
             checkPayload(a,true).flatMap { completeLive =>
               if completeLive then checkRecoveryCapacity(a) *> blocking(payloads.forceLive(a,faults.apply)) *> ready(a).void
-              else repair(tx => get(tx,a.id))((_,_) => ())
+              else repair(tx => get(tx,a.id),checkInsideUnit=true)((_,_) => ())
             }
           case UploadState.Ready => blocking(payloads.cleanupStage(a))
         ).as(0).handleErrorWith {

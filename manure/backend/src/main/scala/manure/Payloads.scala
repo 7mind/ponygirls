@@ -40,7 +40,7 @@ trait OpenedPayload extends AutoCloseable:
   * under the process gate, with the artifact and repair receipts revalidated before the metadata commit.
   * `cleanupOrphans` uses the caller's open writer unit to exclude an init that could claim a payload.
   * A backend may save bounded cleanup progress and throw [[PayloadExecution.CleanupIncomplete]] to
-  * continue with freshly read known IDs; it must not report success while unpinned work remains.
+  * continue with freshly read known IDs; it must not report success while unpinned work covered by the pass remains.
   * These calls must return without waiting to enter
   * another unit on that same serialized metadata writer. `open` runs inside the authorization unit
   * with the same restriction: normally a read, but a writer unit if the declared directory must be
