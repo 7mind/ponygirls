@@ -27,7 +27,11 @@ import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored}
   * of a source with members of two requests; what the apply counts of its unit before its first write; that the
   * reservation of a renewed session's switch counts every member that waits for it, and no source of a job that is
   * re-queued; and that nothing is reserved for a renewed job's publication that retires nothing and writes its own
-  * member alone, which is refused at its switch where the unit's bounds do not hold that one document more. */
+  * member alone, which is refused at its switch where the unit's bounds do not hold that one document more. And of
+  * a session with several members at one target: that the publication of an earlier revision's run retires no
+  * member of a later revision; that a job which is no member publishes a root while any member waits, also where a
+  * read of the members answers first one that no longer waits, and that its start reserves what that root retires;
+  * and the reservation's bound where the documents alone bind, a document for each member. */
 final class MongoMassRetryTest extends MongoCheckpointCases {
   private val unmatched = UnmatchedDecision.code
   private def take(storage: MongoStorage, owner: String = "a"): Claim =
@@ -42,10 +46,10 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
   private def plan(storage: MongoStorage, owner: String = "a"): MassRetryPlan = storage.mutations.massRetryPlan(owner)(_ => ())
   private def apply(storage: MongoStorage, owner: String, request: UUID, profile: String, hash: String, confirm: Boolean): MassRetryResult =
     storage.mutations.mutate(owner)(_.massRetry(request, profile, hash, confirm))
-  /** The owner's mass retry as its plan names it now, under a request id of its own. */
-  private def massRetry(storage: MongoStorage, owner: String = "a"): MassRetryResult = {
+  /** The owner's mass retry as its plan names it now, under a request id of its own or under `request`. */
+  private def massRetry(storage: MongoStorage, owner: String = "a", request: UUID = UUID.randomUUID()): MassRetryResult = {
     val made = plan(storage, owner)
-    apply(storage, owner, UUID.randomUUID(), made.targetProfile, made.selectionHash, true)
+    apply(storage, owner, request, made.targetProfile, made.selectionHash, true)
   }
   /** A session of one message, whose publication [[publish]] makes. */
   private def session: IngestRequest = ProblemPublicationFixtures.request(List("synthetic text"))
@@ -86,6 +90,25 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
       "override" -> Doc.optional(Option.empty[Boolean])(Doc.flag), "epoch" -> Doc.long(epoch)))
   }
   private def cohorts(fixture: MongoFixture): (Vector[BsonDocument], Vector[BsonDocument]) = (rows(fixture, Rebuilds.requests), rows(fixture, Rebuilds.members))
+  /** The one member of the owner's request as it is stored: its revision, whether it is completed and whether it is retired. */
+  private def member(fixture: MongoFixture, owner: String, request: UUID): (Int, Boolean, Boolean) = {
+    val key = Rebuilds.requestKey(owner, request)
+    cohorts(fixture)._2.map(Stored(Rebuilds.members.name, _)).filter(_.text("requestKey") == key) match {
+      case Vector(row) => (row.int("revision"), row.flag("completed"), row.flag("retired"))
+      case other => fail(s"the request $request has ${other.size} members")
+    }
+  }
+  /** The tags whose counts the publication of [[publish]] changes: the fewest that a switch of it can be bounded by. */
+  private val switchTags = 3
+  /** A storage on the fixture's store whose unit holds `documents` documents, with index entries in plenty, and whose
+    * switch changes the counts of [[switchTags]] tags at the most: the bound of the documents is the one that binds. */
+  private def holding(fixture: MongoFixture, documents: Int): MongoStorage =
+    fixture.storage(fixture.store(), config, Limits.production.copy(unit = UnitBounds(documents, 100000), publications = PublicationLimits.production.copy(tags = switchTags)), UnitSeam.none)
+  /** The documents that the switch of a root writes which retires `older` publications of its source and writes
+    * `members` members, as its reservation counts them (Publication.admitRetirement): its five documents, what it
+    * leaves, the members, a count and a staged change for each tag, and for each retired publication its document and
+    * what is left to remove of it. */
+  private def rootDocuments(older: Int, members: Int): Int = 5 + 1 + members + 2 * switchTags + 2 * older
 
   test("MR.R12 (A4.4), the refusals of a mass retry's apply below the credential in the port's order, every cause at once: an owner that is not enabled is refused unauthorized, whatever else holds; then an owner whose target profile the deployment does not execute, unavailable; then a request without the confirmation, with a text that is no hash or with a target that is no text, invalid; then an owner whose indexing is off, forbidden; and only then a plan that is no longer the selection, conflict; the plan is refused for the first, the second and the fourth; no refusal writes a job or begins a cohort") { MongoFixture { fixture =>
     val storage = started(fixture)
@@ -356,6 +379,87 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     assertEquals((List(replacement, newest).map(pin(storage, "a", receipt.sessionId, _)), status(storage, "a", applied.requestId)), (List(reads, reads), oneMember(applied.requestId, "superseded")))
   }}
 
+  test("the publication of an earlier revision's run retires no member of a later revision: a renewed job runs when its session gets its next revision, whose job fails as the first did and is renewed by a second mass retry, so the session has a member of each revision at the one target and both wait; the earlier revision's run publishes, which completes and retires its own member and leaves the later revision's member as it was, neither completed nor retired, its request pending; the later revision's own run then publishes a root, which completes its member, fulfils its retirement and retires the generation that the earlier run published") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val request = session
+    val receipt = storage.ingest("a", request)
+    failing(storage, receipt.jobId, unmatched)
+    val first = massRetry(storage)
+    val earlier = take(storage)
+    // The session's next revision while the renewed run holds its job: a job that runs is not ended by it. The head's
+    // job fails as the first did and is renewed.
+    val head = storage.ingest("a", request.copy(requestId = UUID.randomUUID(), expectedRevision = 1)).jobId
+    failing(storage, head, unmatched)
+    val second = massRetry(storage)
+    assertEquals((first.counts.renewed, second.counts.renewed, earlier.jobId, earlier.revision, stored(storage, receipt.jobId).state), (1L, 1L, receipt.jobId, 1, JobState.Running))
+    def held = (List(first, second).map(of => member(fixture, "a", of.requestId)), List(first, second).map(of => status(storage, "a", of.requestId)))
+    def states(of: String*): List[ReindexStatusResult] = List(first, second).zip(of).map((applied, state) => oneMember(applied.requestId, state))
+    assertEquals(held, (List((1, false, false), (2, false, false)), states("pending", "pending")), "a member of each revision at the one target, and both wait")
+    // The earlier revision's run publishes: the retirement that it fulfils is its own member's.
+    publish(storage, earlier)
+    val published = view(storage, "a", receipt.sessionId)
+    assertEquals((published.revision, pin(storage, "a", receipt.sessionId, published)), (1, reads))
+    assertEquals(held, (List((1, true, true), (2, false, false)), states("complete", "pending")), "the later revision's member is as it was: it is not retired, and waits")
+    // The later revision's own run: a root, which retires what the earlier run published.
+    val later = take(storage)
+    assertEquals((later.jobId, later.revision, storage.publicationParent(later)), (head, 2, None))
+    publish(storage, later)
+    assertEquals((held, pin(storage, "a", receipt.sessionId, published), pin(storage, "a", receipt.sessionId, view(storage, "a", receipt.sessionId))),
+      ((List((1, true, true), (2, true, true)), states("complete", "complete")), retired, reads), "the later revision's publication completes its member and retires the earlier generation")
+  }}
+
+  List(true, false).foreach { ascending =>
+    test(s"a job that is no member publishes a root while a member of its session waits, whichever member a read of them answers first, and its start reserves what that root retires; the first mass retry's request id ${if (ascending) "below" else "above"} the second's: the first mass retry's member is completed and retired by its own run, and the second's, of the session's next revision, waits; the ordinary job of the revision after it has no publication parent; under a unit of one document less than its switch writes, which retires the session's two earlier publications, its publication is refused unit-too-large before it stages anything; under a unit of that many it publishes, retires the two and fulfils the waiting member's retirement, once: the next revision's job has a publication parent, and its publication retires nothing more") { MongoFixture { fixture =>
+      val seed = started(fixture)
+      val tooLarge = (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State))
+      val List(low, high) = List.fill(2)(UUID.randomUUID()).sortBy(_.toString): @unchecked
+      val (first, second) = if (ascending) (low, high) else (high, low)
+      val request = session
+      val receipt = seed.ingest("a", request)
+      failing(seed, receipt.jobId, unmatched)
+      assertEquals(massRetry(seed, "a", first).counts.renewed, 1L)
+      // The first member's own run publishes, and after it a run that the owner's retry gives the Complete job: the
+      // session's two earlier publications.
+      publish(seed, take(seed))
+      val oldest = view(seed, "a", receipt.sessionId)
+      seed.mutations.mutate("a")(_.retryJob(receipt.jobId))
+      publish(seed, take(seed))
+      val previous = view(seed, "a", receipt.sessionId)
+      // The session's second revision, whose job fails as the first did and is renewed under the other request id: a
+      // second member at the one target, which waits.
+      val renewed = seed.ingest("a", request.copy(requestId = UUID.randomUUID(), expectedRevision = 1)).jobId
+      failing(seed, renewed, unmatched)
+      assertEquals(massRetry(seed, "a", second).counts.renewed, 1L)
+      assertEquals(cohorts(fixture)._2.map(Stored(Rebuilds.members.name, _).text("requestKey")), (if (ascending) Vector(first, second) else Vector(second, first)).map(Rebuilds.requestKey("a", _)),
+        "the two members in the order of their keys")
+      // The third revision: its job is no member, and the second revision's renewed job ends with its revision.
+      val later = seed.ingest("a", request.copy(requestId = UUID.randomUUID(), expectedRevision = 2))
+      val ordinary = take(seed)
+      def held = (List(first, second).map(member(fixture, "a", _)), List(first, second).map(status(seed, "a", _)))
+      val waiting = (List((1, true, true), (2, false, false)), List(oneMember(first, "complete"), oneMember(second, "superseded")))
+      assertEquals((held, stored(seed, renewed).state), (waiting, JobState.Failed), "the first mass retry's member no longer waits, and the second's does")
+      assertEquals((ordinary.jobId, ordinary.revision, seed.publicationParent(ordinary)), (later.jobId, 3, None), "the job of the third revision has no publication parent while a member waits")
+      // What its root's switch writes: the one member that waits, and the two earlier publications retired.
+      val documents = rootDocuments(older = 2, members = 1)
+      assertEquals(documents, 17)
+      assertEquals(failed(publish(holding(fixture, documents - 1), ordinary)), tooLarge)
+      assertEquals((seed.reading(StagedDocs.get(_, ordinary.jobId, ordinary.runId)), List(oldest, previous).map(pin(seed, "a", receipt.sessionId, _)), held), (None, List(reads, reads), waiting),
+        "the refusal is the start's: nothing is staged, nothing retired, and the member waits")
+      publish(holding(fixture, documents), ordinary)
+      val replacement = view(seed, "a", receipt.sessionId)
+      val fulfilled = (List((1, true, true), (2, false, true)), List(oneMember(first, "complete"), oneMember(second, "superseded")))
+      assertEquals((List(oldest, previous, replacement).map(pin(seed, "a", receipt.sessionId, _)), held), (List(retired, retired, reads), fulfilled))
+      // A further revision's job: the retirement was fulfilled once.
+      seed.ingest("a", request.copy(requestId = UUID.randomUUID(), expectedRevision = 3))
+      val further = take(seed)
+      assert(seed.publicationParent(further).nonEmpty, "no member waits any more: the next revision's job continues the publication")
+      publish(seed, further)
+      val newest = view(seed, "a", receipt.sessionId)
+      assert(newest != replacement)
+      assertEquals((List(replacement, newest).map(pin(seed, "a", receipt.sessionId, _)), held), (List(reads, reads), fulfilled))
+    }}
+  }
+
   test("the purge of a source that has a member of a rebuild and a member of a mass retry at one target epoch: the maintenance erases both members, and each request keeps its count, the rebuild's completed member as complete and the mass retry's waiting one as superseded") { MongoFixture { fixture =>
     val storage = started(fixture)
     val request = session
@@ -496,6 +600,44 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     val ofC = massRetry(limited, "c")
     assertEquals((ofC.counts.requeued, ofC.counts.renewed, stored(seed, receiptC.jobId).state, code(status(seed, "c", ofC.requestId)), pinsC.map(pin(seed, "c", receiptC.sessionId, _))),
       (1L, 0L, JobState.Queued, "not-found", List.fill(older + 1)(reads)))
+  }}
+
+  test("the reservation of a renewed session's switch counts a document for each member that waits for it, where the documents alone bind: with index entries in plenty and three tags a switch, the switch of a session with two earlier publications that is renewed a second time while its first member waits writes 18 documents; under a unit of 17 that mass retry is refused unit-too-large and writes nothing, and under 18 it is applied; the publication of its job is refused under 17 before it stages anything, and under 18 it is published, fulfils both retirements and retires the two") { MongoFixture { fixture =>
+    val seed = started(fixture)
+    val tooLarge = (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State))
+    val older = 2
+    val documents = rootDocuments(older, members = 2)
+    assertEquals(documents, 18)
+    // A session with two publications, each by a run of its own, whose job then fails as the kind that a mass retry
+    // renews and is renewed; the job of its next revision fails so too, while the first member waits.
+    val request = session
+    val receipt = seed.ingest("a", request)
+    val pins = (0 until older).toList.map { number =>
+      if (number != 0) seed.mutations.mutate("a")(_.retryJob(receipt.jobId))
+      publish(seed, take(seed))
+      view(seed, "a", receipt.sessionId)
+    }
+    failing(seed, receipt.jobId, unmatched)
+    val first = massRetry(seed).requestId
+    val job = seed.ingest("a", request.copy(requestId = UUID.randomUUID(), expectedRevision = 1)).jobId
+    failing(seed, job, unmatched)
+    // The second mass retry: its job's switch writes two members.
+    val made = plan(seed)
+    val second = UUID.randomUUID()
+    def kept = (stored(seed, job), cohorts(fixture), status(seed, "a", first))
+    val before = kept
+    assertEquals(failed(apply(holding(fixture, documents - 1), "a", second, made.targetProfile, made.selectionHash, true)), tooLarge)
+    assertEquals((kept, code(status(seed, "a", second))), (before, "not-found"), "the mass retry that is refused writes nothing")
+    assertEquals(apply(holding(fixture, documents), "a", second, made.targetProfile, made.selectionHash, true).counts.renewed, 1L)
+    val claim = take(seed)
+    assertEquals((claim.jobId, claim.revision), (job, 2))
+    def left = (seed.reading(StagedDocs.get(_, claim.jobId, claim.runId)), pins.map(pin(seed, "a", receipt.sessionId, _)), List(first, second).map(member(fixture, "a", _)), List(first, second).map(status(seed, "a", _)))
+    assertEquals(failed(publish(holding(fixture, documents - 1), claim)), tooLarge)
+    assertEquals(left, (None, List.fill(older)(reads), List((1, false, false), (2, false, false)), List(oneMember(first, "superseded"), oneMember(second, "pending"))),
+      "the refusal is the start's: nothing is staged, nothing retired, and both members wait")
+    publish(holding(fixture, documents), claim)
+    assertEquals((left, pin(seed, "a", receipt.sessionId, view(seed, "a", receipt.sessionId))),
+      ((None, List.fill(older)(retired), List((1, false, true), (2, true, true)), List(oneMember(first, "superseded"), oneMember(second, "complete"))), reads), "the one publication wrote both members and retired the two")
   }}
 
   test("nothing is reserved for the publication of a renewed job that retires nothing and writes its own member alone, an ordinary root's switch with one document more: under bounds of 11 documents a unit, which the switch of an ordinary job's first publication of such a session asks for, the mass retry of a never-published session's job that failed annotation-decision-unmatched is applied; the renewed job's publication records every part and is refused at its switch unit-too-large, so nothing of it is published and its member waits; under 12 documents the same claim's publication is published from the stage that it left and completes the member") { MongoFixture { fixture =>
