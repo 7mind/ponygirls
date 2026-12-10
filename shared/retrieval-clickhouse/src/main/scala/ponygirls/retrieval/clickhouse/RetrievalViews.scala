@@ -49,6 +49,7 @@ private[clickhouse] final case class Projecting(source: SourceProjection, key: S
 /** The calls of the index that write nothing, over a view of the engine that reads: one state for all of them, the
   * state at the head the view's unit opened at. */
 private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadView) extends RetrievalReads {
+  override def layout: RetrievalLayout = index.layout
   def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = {
     val read = new RankRead(view, request.deadline, index.rankReadLimits)
     read.bounded {
@@ -185,11 +186,11 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   }
   protected def checkRule(binding: Option[Row]): Boolean = binding match {
     case Some(row) =>
-      checkCompatibility(row.body == LexicalRule.id.specSha256 && row.columns.n1 == ClickHouseRetrieval.Layout)
+      checkCompatibility(row.body == LexicalRule.id.specSha256 && row.columns.n1 == ClickHouseRetrieval.Layout && row.columns.n2 == index.layoutCode)
       true
     case None =>
       checkUnmarked(view.get(Names.Layout, index.namespaceKey).nonEmpty,
-        ClickHouseRetrieval.DataKinds.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty))
+        statements.dataKinds.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty))
       false
   }
   private def checkPageRule(read: ValueRead): Unit = if (!read.timed) checkRule() else checkSelectionRule(read.select[Boolean], statements.ruleBinding)
@@ -203,7 +204,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   }
   protected def bindRule(write: WriteView): Unit = if (!checkRule()) writeRule(write)
   protected def writeRule(write: WriteView): Unit = write.put(Row(Names.Rule, index.namespaceKey, LexicalRule.id.specSha256,
-    Columns.empty.copy(n1 = ClickHouseRetrieval.Layout)))
+    Columns.empty.copy(n1 = ClickHouseRetrieval.Layout, n2 = index.layoutCode)))
 
   protected def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value), "invalid", "invalid Unicode retrieval value")
   /** A source id that a caller names: within its bound ([[RetrievalChecks.sourceId]]) and encodable, else `invalid`,
@@ -678,16 +679,9 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     setAdmissionFact(Names.AdmissionMembership, statements.key(encoded + "/" + in), Columns.empty.copy(s1 = encoded, s2 = in), member)
   }
   private def setAdmissionFact(kind: String, key: String, columns: Columns, present: Boolean): Unit = {
-    val binding = Names.Rule -> index.namespaceKey
-    val fact = kind -> key
-    val (bound, held) = view.getAll(List(binding, fact), Nil).rows match {
-      case Vector(marker, known) => (checkRule(marker), known.nonEmpty)
-      case _ => throw new IllegalStateException("retrieval invariant: admission fact read answered with other keys")
-    }
-    if (present && !held) {
-      if (!bound) writeRule(view)
-      view.put(Row(kind, key, "", columns))
-    } else if (!present && held) view.delete(kind, key)
+    val held = view.get(kind, key).nonEmpty
+    if (present && !held) view.put(Row(kind, key, "", columns))
+    else if (!present && held) view.delete(kind, key)
   }
   private def newId(): String = UUID.randomUUID().toString
 

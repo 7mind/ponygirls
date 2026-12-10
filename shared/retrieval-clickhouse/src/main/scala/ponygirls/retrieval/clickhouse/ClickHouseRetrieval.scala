@@ -4,7 +4,7 @@ import cats.effect.IO
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
 import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, WriteView}
-import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalLayout, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
 import scala.concurrent.duration.*
@@ -108,20 +108,24 @@ final case class PreferenceRows(kind: String, prefix: String, key: String => Str
   * indexing preferences; None for an index that is not account-controlled.
   */
 final class ClickHouseRetrieval private[clickhouse](val namespace: String, val profile: Option[RetrievalProfile], private[clickhouse] val candidatesPerLeg: Int,
-  private[clickhouse] val preferences: Option[PreferenceRows], private[clickhouse] val rankReadLimits: RankReadLimits) {
+  private[clickhouse] val preferences: Option[PreferenceRows], private[clickhouse] val rankReadLimits: RankReadLimits, val layout: RetrievalLayout = RetrievalLayout.Direct) {
   def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceRows]) =
     this(namespace, profile, candidatesPerLeg, preferences, RankReadLimits.production)
+  def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceRows], layout: RetrievalLayout) =
+    this(namespace, profile, candidatesPerLeg, preferences, RankReadLimits.production, layout)
+  private[clickhouse] val manifest = layout == RetrievalLayout.Manifest
+  private[clickhouse] val layoutCode = if (manifest) 1L else 0L
   RetrievalChecks(candidatesPerLeg > 0, "config", "candidate window must be positive")
   RetrievalChecks.text(namespace, 128)
   profile.foreach(_.validate())
   val controlsIndexing: Boolean = preferences.nonEmpty
   private[clickhouse] val namespaceKey: String = Names.base64(namespace)
-  private[clickhouse] val vectors: Option[StagedTable] = profile.map(configured => Names.vectors(configured.space.dimensions))
-  private[clickhouse] val statements = new RetrievalStatements(namespaceKey, profile.map(_.id), vectors, candidatesPerLeg, preferences)
+  private[clickhouse] val vectors: Option[StagedTable] = profile.map(configured => if (manifest) Names.manifestVectors(configured.space.dimensions) else Names.vectors(configured.space.dimensions))
+  private[clickhouse] val statements = new RetrievalStatements(namespaceKey, profile.map(_.id), vectors, candidatesPerLeg, preferences, manifest)
   private[clickhouse] def rankingLimit(mode: RetrievalMode): Int = if (mode == RetrievalMode.Hybrid) candidatesPerLeg * 2 else candidatesPerLeg
 
   /** The staged tables of the index: the chunks, the parked chunks and, with a profile, the vectors of its dimension. */
-  val tables: List[StagedTable] = List(Names.Chunks, Names.Parked) ++ vectors
+  val tables: List[StagedTable] = (if (manifest) List(Names.ManifestChunks) else List(Names.Chunks, Names.Parked)) ++ vectors
 
   private val queueFloor = new AtomicReference(Bound(0L, 0L))
   private val layoutAt = new AtomicLong(Long.MaxValue)
@@ -282,8 +286,8 @@ object ClickHouseRetrieval {
   /** Every kind the index writes in a service's `control` table: a store that holds no row of them holds nothing of
     * an index, whatever its staged tables hold (a staged row is read only through such a row). */
   val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due, Names.Layout, Names.Rule,
-    Names.AdmissionEnabled, Names.AdmissionMembership)
-  private[clickhouse] val DataKinds: Vector[String] = Kinds.filterNot(kind => kind == Names.Rule || kind == Names.Layout)
+    Names.AdmissionEnabled, Names.AdmissionMembership) ++ ManifestRows.Kinds
+  private[clickhouse] val DataKinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due)
   /** The first staged layout carrying the library postings. The namespace binds this number beside the rule
     * digest (`retrieval.lex-rule`); `retrieval.layout` records the completed queue layout at `migrate`.
     * Neither the first projection nor migration may bind existing data without its lexical marker. */

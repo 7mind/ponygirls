@@ -34,11 +34,14 @@ private[clickhouse] final case class PreferenceState(refusing: Long, allowing: L
   * What travels as a parameter is text the server's array form need not escape: terms and owner keys are digests,
   * sources and stages are base64url text and ids of the engine, words are letters and digits.
   */
-private[clickhouse] final class RetrievalStatements(namespace: String, profile: Option[String], vectors: Option[StagedTable], window: Int, preferences: Option[PreferenceRows]) {
+private[clickhouse] final class RetrievalStatements(namespace: String, profile: Option[String], vectors: Option[StagedTable], window: Int, preferences: Option[PreferenceRows], manifest: Boolean = false) {
   /** The beginning of every key of this namespace. */
   val prefix: String = namespace + "/"
   private val jobs = SnapshotTable("jobs", Names.Job, prefix)
   private[clickhouse] val preferenceTable = preferences.map(rows => SnapshotTable("preferences", rows.kind, rows.prefix))
+  private[clickhouse] val sourceKind = if (manifest) ManifestRows.Head else Names.Source
+  private[clickhouse] val layoutPredicate = if (manifest) " AND n2 = 1" else " AND n2 = 0"
+  private[clickhouse] def dataKinds: Vector[String] = ClickHouseRetrieval.DataKinds ++ (if (manifest) ManifestRows.Kinds else Vector.empty)
   private val controlled = preferences.nonEmpty
 
   /** The key of a source's rows. */
@@ -115,7 +118,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
 
   /** For pages with their own deadline, every layout read is a statement that takes that bound. */
   def ruleBinding: SnapshotQuery = SnapshotQuery(
-    s"SELECT toUInt8(body = {rule_digest:String} AND n1 = ${ClickHouseRetrieval.Layout}) AS compatible FROM rule_binding WHERE key = {namespace:String}",
+    s"SELECT toUInt8(body = {rule_digest:String} AND n1 = ${ClickHouseRetrieval.Layout}$layoutPredicate) AS compatible FROM rule_binding WHERE key = {namespace:String}",
     List(SnapshotTable("rule_binding", Names.Rule, namespace)), List("namespace" -> Parameter.Text(namespace), "rule_digest" -> Parameter.Text(LexicalRule.id.specSha256)))
   /** Carry the largest indivisible scope on the first layout read. The engine admits the complete request
     * (including its fields and overlays) before sending it. LIMIT 0 declares the scope's tables without scanning
@@ -130,7 +133,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   def hasLayout: SnapshotQuery = SnapshotQuery("SELECT toUInt8(count() != 0) AS found FROM layout_marker WHERE key = {namespace:String}",
     List(SnapshotTable("layout_marker", Names.Layout, namespace)), List("namespace" -> Parameter.Text(namespace)))
   def hasUnmarkedData: SnapshotQuery = {
-    val tables = ClickHouseRetrieval.DataKinds.zipWithIndex.map((kind, i) => SnapshotTable(s"unmarked_$i", kind, prefix)).toList
+    val tables = dataKinds.zipWithIndex.map((kind, i) => SnapshotTable(s"unmarked_$i", kind, prefix)).toList
     val present = tables.map(table => s"exists(SELECT 1 FROM ${table.name} LIMIT 1)").mkString(" OR ")
     SnapshotQuery(s"SELECT toUInt8($present) AS found", tables, Nil)
   }
@@ -201,7 +204,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       |SELECT ordinal, read_sizes[3] AS width,
       |  base64URLEncode(substring(formatRow('RowBinary', tuple($columns)), {offset:UInt64} + 1, $frame)) AS fragment FROM ${table.name}
       |WHERE $staged AND ordinal IN (SELECT arrayJoin(page.1)) AND
-      |  (SELECT count() FROM binding WHERE key = {namespace:String} AND body = {rule:String} AND n1 = ${ClickHouseRetrieval.Layout}) = 1 ORDER BY ordinal)""".stripMargin
+      |  (SELECT count() FROM binding WHERE key = {namespace:String} AND body = {rule:String} AND n1 = ${ClickHouseRetrieval.Layout}$layoutPredicate) = 1 ORDER BY ordinal)""".stripMargin
     SnapshotQuery(text, List(SnapshotTable("binding", Names.Rule, namespace)), List("namespace" -> Parameter.Text(namespace), "rule" -> Parameter.Text(LexicalRule.id.specSha256),
       "source" -> Parameter.Text(source), "stage" -> Parameter.Text(stage), "from" -> Parameter.Whole(from), "offset" -> Parameter.Whole(offset.toLong)))
   }
