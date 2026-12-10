@@ -4,6 +4,7 @@ import ponygirls.retrieval.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection,ResultSet,SQLException}
 import java.util.UUID
+import org.postgresql.util.{PSQLException,PSQLState}
 import scala.concurrent.duration.*
 import scala.util.Using
 import scala.util.control.NonFatal
@@ -12,13 +13,12 @@ import scala.util.control.NonFatal
   * staging and timeout management neither observe index data nor require writes to a table (even on read-only units). */
 private[postgres] object RankingRead {
   import Jdbc.*
-  private val FetchRows=128
   private val BindBytes=1024*1024
   private val ParamOverhead=16L // includes the length word and, for array estimates, an element's framing
   val InputBatchBytes=BindBytes/2
   private val Input="pony_retrieval.t3_input_"
   private val Timeout="statement_timeout"
-  private val TimeoutSetting=s"SELECT set_config('$Timeout',?,true)"
+  private val ResultBufferProperty="maxResultBuffer"
   private val PhysicalBytes=0x3fffffffL // PostgreSQL large-message/varlena allocation limit
   private val BindEnvelopeBytes=256L // length, names, counts and result format codes; per-parameter overhead is separate
   private val ScopeMarker="/*t3_scope*/"
@@ -143,6 +143,12 @@ private[postgres] object RankingRead {
     }
   }
 
+  private def exceededResultBuffer(error: SQLException): Boolean = error match {
+    case pg: PSQLException if pg.getServerErrorMessage==null && pg.getSQLState==PSQLState.COMMUNICATION_ERROR.getState =>
+      Option(pg.getMessage).exists(_.contains(ResultBufferProperty))
+    case _ => false
+  }
+
   def stream(c: Connection,plan: RetrievalPlan,order: String,time: ReadDeadline.Running)(row: ResultSet => Unit): Unit = {
     val binds=time.run(new BindPlan(plan))
     val cursor="pony_rank_"+UUID.randomUUID().toString.replace("-","")
@@ -152,50 +158,60 @@ private[postgres] object RankingRead {
       case e: SQLException =>
         failedSql=true
         // The statement hit a physical result/datum limit or an explicitly configured read-work limit.
-        if(e.getSQLState=="54000" || e.getSQLState=="54001" || e.getSQLState=="53400") capacity()
+        if(e.getSQLState=="54000" || e.getSQLState=="54001" || e.getSQLState=="53400" || exceededResultBuffer(e)) capacity()
         throw e
     }
+    // pgjdbc's isValid(0) is an empty simple-protocol query: it resets maxResultBuffer's counter, which the
+    // driver's extended FETCH executions share. It does not read rows, end the transaction or change the portal.
+    def resetResultBuffer(): Unit = time.run {
+      sql {
+        if(!c.isValid(0)) throw new SQLException("retrieval cursor connection unavailable",PSQLState.CONNECTION_FAILURE.getState)
+      }
+    }
     val original=if(time.remainingNanos.isEmpty) None else Some(time.run {
-      sql(one(c,s"SELECT current_setting('$Timeout'),(extract(epoch FROM current_setting('$Timeout')::interval)*1000)::bigint")(
-        r => r.getString(1) -> r.getLong(2))).get
+      resetResultBuffer()
+      sql(one(c,s"SELECT (extract(epoch FROM current_setting('$Timeout')::interval)*1000)::bigint")(_.getLong(1))).get
     })
     var timeoutChanged=false
     def command[A](run: => A): A = time.run {
-      original.foreach { (_,limit) =>
+      original.foreach { limit =>
         val left=time.remainingNanos.get
         time.check()
         val millis=((left-1)/1.millis.toNanos+1).min(Int.MaxValue.toLong)
         val target=if(limit==0L) millis else limit.min(millis)
-        sql(exec(c,TimeoutSetting,target.toString))
+        sql(exec(c,s"SET LOCAL $Timeout = $target"))
         timeoutChanged=true
       }
       time.run(run)
     }
-    val inputs=new InputBatches((name,expression,arg) => command(sql(exec(c,s"SELECT set_config(?,$expression,true)",name,arg))))
+    // set_config returns the input; don't echo the staged data through the JDBC answer buffer.
+    val inputs=new InputBatches((name,expression,arg) => command(sql(exec(c,s"SELECT 1 WHERE set_config(?,$expression,true) IS NULL",name,arg))))
     var error: Throwable=null
     try {
       val staged=inputs.bind(binds)
       command { sql(exec(c,s"DECLARE $cursor NO SCROLL CURSOR FOR ${staged.sql} ORDER BY $order",staged.args*)); declared=true }
       var more=true
       while(more) {
-        var n=0
-        command {
-          // FETCH returns at most FetchRows PostgreSQL DataRow messages, not a document containing the answer.
-          Using.resource(c.prepareStatement(s"FETCH FORWARD $FetchRows FROM $cursor")) { p =>
+        command(resetResultBuffer())
+        more=command {
+          // JDBC exposes no maxResultBuffer getter on the caller's connection. With opaque version/id widths,
+          // only one indivisible row can be fetched safely at a time for every configured byte envelope.
+          Using.resource(c.prepareStatement(s"FETCH FORWARD 1 FROM $cursor")) { p =>
             Using.resource(sql(p.executeQuery())) { r =>
               time.check()
-              while(sql(r.next())) { time.run(row(r)); n+=1 }
+              val found=sql(r.next())
+              if(found) time.run(row(r))
+              found
             }
           }
         }
-        more=n==FetchRows
       }
     } catch { case NonFatal(e) => error=e; throw e }
     finally if(!failedSql) {
       try {
         if(declared) exec(c,s"CLOSE $cursor")
-        if(inputs.size>0) exec(c,s"SELECT set_config('$Input'||idx::text,'',true) FROM generate_series(0,?) AS staged(idx)",inputs.size-1)
-        if(timeoutChanged) exec(c,TimeoutSetting,original.get._1)
+        if(inputs.size>0) exec(c,s"SELECT 1 FROM generate_series(0,?) AS staged(idx) WHERE set_config('$Input'||idx::text,'',true) IS NULL",inputs.size-1)
+        if(timeoutChanged) exec(c,s"SET LOCAL $Timeout = ${original.get}")
       } catch {
         case NonFatal(e) if error!=null => error.addSuppressed(e)
       }

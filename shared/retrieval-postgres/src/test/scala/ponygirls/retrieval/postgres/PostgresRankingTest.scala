@@ -4,14 +4,25 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures.*
 import ponygirls.retrieval.lexical.{LexicalRule,WordCandidates}
 import java.lang.reflect.{InvocationTargetException,Proxy}
-import java.sql.Connection
+import java.sql.{Connection,DriverManager}
 import java.time.Instant
+import java.util.Properties
+import scala.util.Using
 
 class PostgresRankingTest extends munit.FunSuite {
   private val scope=query(RetrievalMode.Lexical).scope
   private val alpha=MemberClause(LexicalRule.compileTerm(Vector("alpha")),Vector.empty,Vector.empty)
   private def members(scope: RetrievalScope,clauses: Vector[MemberClause]): MembersRequest =
     MembersRequest(scope,ValueCorpus.Heads,clauses,SourceOrder.Utf8,ReadDeadline.StoreDefault)
+  private def withResultBuffer[A](bytes: Int)(run: Connection => A): A = {
+    val props=new Properties
+    props.setProperty("user","postgres")
+    props.setProperty("maxResultBuffer",bytes.toString)
+    Using.resource(DriverManager.getConnection(PostgresBackend.url,props)) { c =>
+      c.setAutoCommit(false)
+      run(c)
+    }
+  }
 
   test("read-only membership binds wide raw filters and explicit ids before one selection") {
     val f=new PgFixture(None)
@@ -49,6 +60,37 @@ class PostgresRankingTest extends munit.FunSuite {
         catch { case e: InvocationTargetException => throw e.getCause }
       }).asInstanceOf[Connection]
       val refused=intercept[RetrievalError](f.index.reads(preflightOnly).members(request,0)((n,_) => n+1))
+      assertEquals(refused.reason,Some(UnavailableReason.CapacityExceeded))
+    }
+  }
+
+  test("membership folds a result larger than the connection's result buffer on one cursor") {
+    val f=new PgFixture(None)
+    val version="v"*(192*1024)
+    val count=8
+    val requestedClauses=16
+    val ids=(0 until count).map(i => s"wide-$i").toList
+    f.store.unit(_.putAll(ids.map(id => source(id,"alpha",Set("reader")).copy(version=version))))
+    val request=members(scope,Vector.fill(requestedClauses)(alpha))
+    withResultBuffer(16*1024*1024) { c =>
+      val result=f.index.reads(c).members(request,List.empty[String]) { (seen,ref) =>
+        assertEquals(ref.version,version)
+        assertEquals(ref.matches.map(_.clause),(0 until requestedClauses).toVector)
+        ref.source::seen
+      }
+      assertEquals(result.reverse,ids)
+      c.commit()
+    }
+  }
+
+  test("an indivisible reference wider than the driver's result buffer refuses capacity") {
+    val f=new PgFixture(None)
+    val version="v"*(192*1024)
+    f.store.put(source("wide","alpha",Set("reader")).copy(version=version))
+    withResultBuffer(128*1024) { c =>
+      val refused=intercept[RetrievalError] {
+        f.index.reads(c).members(members(scope,Vector(alpha)),())((_,_) => fail("the wide ref was delivered"))
+      }
       assertEquals(refused.reason,Some(UnavailableReason.CapacityExceeded))
     }
   }
