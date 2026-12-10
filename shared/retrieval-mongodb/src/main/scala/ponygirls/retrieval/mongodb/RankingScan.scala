@@ -7,9 +7,18 @@ import ponygirls.retrieval.lexical.{LexDoc, LexicalRule}
 import scala.collection.mutable
 import scala.concurrent.duration.*
 
+private[mongodb] trait RankingInput {
+  def checkScope(selection: RetrievalScope): Unit
+  def checkRule(): Unit
+  def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey], order: SourceOrder,
+    scanOrder: SourceOrder): Iterator[(Stored, RankingScan.Selected)]
+  def pieces(head: Head, analysis: Boolean)(visit: (Int, String, () => LexDoc) => Unit): Unit
+  def distances(selected: RankingScan.Selected, wanted: Array[Double]): Array[Double]
+}
+
 /** Project only selection metadata, piece identities, postings and vectors, in the caller's snapshot. */
 private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, views: RetrievalViews,
-  scope: RetrievalScope, time: ReadDeadline.Running) {
+  scope: RetrievalScope, time: ReadDeadline.Running) extends RankingInput {
   import MongoRetrieval.{AdmissionAccounts, Chunks, Sources, Vectors}
   import RankingScan.*
   import RetrievalScopePlan.{keep, matching}
@@ -218,10 +227,14 @@ private[mongodb] object RankingScan {
       case e: MongoFailure if e.kind == MongoFailure.Kind.StoredRow => None
       case _: BSONException | _: IllegalArgumentException => None
     }
-    stored.filter(_.length == wanted.length).flatMap(normal).map { unit =>
-      var (i, dot) = (0, 0.0)
-      while (i < unit.length) { dot += unit(i) * wanted(i); i += 1 }
-      1.0 - dot.max(-1.0).min(1.0)
-    }
+    stored.filter(_.length == wanted.length).flatMap(normal).map(cosineDistance(_, wanted))
+  }
+  def score(stored: Array[Float], wanted: Array[Double]): Option[Double] =
+    if (stored.length != wanted.length) None else normal(stored).map(cosineDistance(_, wanted))
+
+  private def cosineDistance(unit: Array[Double], wanted: Array[Double]): Double = {
+    var (i, dot) = (0, 0.0)
+    while (i < unit.length) { dot += unit(i) * wanted(i); i += 1 }
+    1.0 - dot.max(-1.0).min(1.0)
   }
 }

@@ -29,10 +29,11 @@ private[mongodb] object StagedWrites {
       if (before >= reservations(index.namespace)) StagedView.capacity()
       if (!reserved) {
         val count = reservations.valuesIterator.map(_.toLong).sum
-        val docs = Math.multiplyExact(SwitchDocuments, count)
-        val bytes = Math.multiplyExact(SwitchBytes, count)
         val bound = indexes.map(_.limits.unitBytes).min.toLong
-        if (bytes > bound - UnitCounts.bytes(unit)) StagedView.capacity()
+        val remaining = bound - UnitCounts.bytes(unit)
+        if (remaining < 0L || count > remaining / SwitchBytes) StagedView.capacity()
+        val docs = SwitchDocuments * count
+        val bytes = SwitchBytes * count
         UnitCounts.declare(unit, docs, docs, (0L, 0L), bytes, bound)
         reserved = true
       }
@@ -214,6 +215,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
         buffer.array()
       }
     }
+    val rawUnits = c.text.length.toLong + c.id.length + c.provenance.field.length + c.provenance.pointer.fold(0)(_.length) +
+      (if (c.segments == Vector(c.text)) 0L else c.segments.iterator.map(_.length.toLong).sum)
+    if (rawUnits > PageBytes) capacity()
     val analyzed = try LexicalPages.analysis(LexicalRule.analyze(c.segments), PageBytes) catch {
       case s: StorageFailure if s.failureClass == StorageFailureClass.UnitTooLarge => capacity()
     }
@@ -385,8 +389,10 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     val json = io.circe.Json.arr(pairs.map(p => io.circe.Json.arr(io.circe.Json.fromString(p.key.value), io.circe.Json.fromString(p.value.value)) )*)
     RetrievalChecks.hash(json.noSpaces)
   }
-  private def pairPage(root: String, first: Int, pairs: Vector[ProjectionAttribute]): BsonDocument =
+  private def pairPage(root: String, first: Int, pairs: Vector[ProjectionAttribute]): BsonDocument = {
+    if (pairs.iterator.map(p => p.key.value.length.toLong + p.value.value.length).sum > PageBytes) capacity()
     row(keys.page(root, first), "first" -> Doc.int(first), "pairs" -> attrs(pairs), "digest" -> Doc.text(pairDigest(pairs)))
+  }
   def appendDescription(value: DescriptionToken, first: Int, pairs: Vector[ProjectionAttribute]): Int = access {
     val root = description(value)
     invalid(first >= 0 && pairs.nonEmpty && first.toLong + pairs.size <= root.int("count"), "invalid description page bounds")
@@ -569,9 +575,29 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     val doc = descriptionDoc(token, DescriptionSpec(id, incarnation, DescriptionTarget.Refresh(previous), revision,
       value.copy(attributes = Vector.empty), pairs.size), current.nested("identity").texts("owners").toSet, revision)
     doc.put("next", Doc.int(pairs.size))
-    val pages = pairs.grouped(PageRows).zipWithIndex.map((p, i) => pairPage(revision, i * PageRows, p)).toVector
+    val pages = Vector.newBuilder[BsonDocument]
+    var page = Vector.empty[ProjectionAttribute]
+    var bytes = 0L
+    var submitted = 0L
+    var first = 0
+    // A one-element wrapper overestimates one ordinary array entry, including its position's digits.
+    val framing = Encoded.bytes(pairPage(revision, 0, Vector.empty)).toLong
+    def flush(): Unit = if (page.nonEmpty) {
+      val doc = pairPage(revision, first, page)
+      submitted += sized(doc, PageBytes)
+      if (submitted > index.limits.unitBytes - UnitCounts.bytes(unit)) capacity()
+      pages += doc
+      first += page.size; page = Vector.empty; bytes = 0L
+    }
+    pairs.foreach { pair =>
+      if (pair.value.value.length.toLong + pair.key.value.length > PageBytes) capacity()
+      val size = Encoded.bytes(Doc("onePair" -> attrs(Vector(pair)))).toLong
+      if (page.size == PageRows || bytes + size + framing > PageBytes) flush()
+      page :+= pair; bytes += size
+    }
+    flush()
     val root = Stored(Staged, doc)
-    execute(Vector(guard(id, incarnation), put(doc), insertPages(pages), put(updatedHead(current, root, previous.copy(metadataRevision = revision)))) ++
+    execute(Vector(guard(id, incarnation), put(doc), insertPages(pages.result()), put(updatedHead(current, root, previous.copy(metadataRevision = revision)))) ++
       retireDescription(current.text("meta")))
   }
   def describeManifest(id: String, expected: ManifestHead, value: ManifestDescription): Unit = access {
@@ -628,4 +654,15 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   override def manifestHead(id: String): Option[ManifestHead] = run(super.manifestHead(id))
   override def stageStatus(value: StageToken): StageStatus = run(super.stageStatus(value))
   override def collectionCheckpoint: Long = run(super.collectionCheckpoint)
+  override def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = run(super.search(query, vector))
+  override def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = run(super.rank(request, vector))
+  override def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = run(super.members(request, initial)(append))
+  override def values(query: ValuesQuery): List[ValueCount] = run(super.values(query))
+  override def facets(query: FacetsQuery): List[FacetValueCount] = run(super.facets(query))
+  override def visible(query: RetrievalQuery, id: String): Boolean = run(super.visible(query, id))
+  override def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = run(super.visible(query, hit))
+  override def outstanding(sources: Seq[SourceProjection]): Outstanding = run(super.outstanding(sources))
+  override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = run(super.manifestRecords(after, limit))
+  override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = run(super.manifestPieces(id, pin, first, count))
+
 }

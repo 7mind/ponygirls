@@ -1,36 +1,40 @@
 package ponygirls.retrieval.mongodb
 
-import ponygirls.mongodb.{ReadUnit, Stored}
+import ponygirls.mongodb.Stored
 import ponygirls.retrieval.*
 import ponygirls.retrieval.AttributeFilter.Step
 import ponygirls.retrieval.lexical.{LexicalRule, Predicate, TermPlan, WordCandidates}
 import scala.collection.mutable
 
 /** Global cuts over bounded scans in one snapshot. Ordinary search keeps its own selection and delivery path. */
-private[mongodb] final class RetrievalRanking(index: MongoRetrieval, unit: ReadUnit, views: RetrievalViews) {
+private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: RetrievalViews) {
   import RetrievalRanking.*
   import RetrievalMode.*
 
   def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = {
     val time = request.deadline.start()
     time.run {
-      val limit = RankRequest.rankingLimit(request.mode, index.candidatesPerLeg)
-      request.check(limit)
-      val scan = new RankingScan(index, unit, views, request.scope, time)
-      if (request.mode == Lexical) {
-        scan.checkRule()
-        lexical(request, scan)
-      } else {
-        val profile = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
-        val wanted = Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), profile.space.dimensions)
-        val normalized = RankingScan.normal(wanted).getOrElse(throw new IllegalStateException("validated vector has no norm"))
-        scan.checkRule()
-        vectorRank(request, scan, profile, normalized, limit, time)
-      }
+      ranked(request, vector, time, views.rankingInput, validate = true)
+    }
+  }
+  def ranked(request: RankRequest, vector: Option[List[Double]], time: ReadDeadline.Running,
+    open: (RetrievalScope, ReadDeadline.Running) => RankingInput, validate: Boolean): Ranked = {
+    val limit = RankRequest.rankingLimit(request.mode, index.candidatesPerLeg)
+    if (validate) request.check(limit)
+    val scan = open(request.scope, time)
+    if (request.mode == Lexical) {
+      scan.checkRule()
+      lexical(request, scan)
+    } else {
+      val profile = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
+      val wanted = Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), profile.space.dimensions)
+      val normalized = RankingScan.normal(wanted).getOrElse(throw new IllegalStateException("validated vector has no norm"))
+      scan.checkRule()
+      vectorRank(request, scan, profile, normalized, limit, time)
     }
   }
 
-  private def lexical(request: RankRequest, scan: RankingScan): Ranked = {
+  private def lexical(request: RankRequest, scan: RankingInput): Ranked = {
     val plan = request.plan.getOrElse(throw new IllegalStateException("validated lexical ranking has no plan"))
     val (offset, limit) = request.page match {
       case RankPage.Page(offset, limit) => (offset, limit)
@@ -68,7 +72,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, unit: ReadU
     Ranked(refs, total, CountScope.ExactMatches, None, None)
   }
 
-  private def vectorRank(request: RankRequest, scan: RankingScan, profile: RetrievalProfile, wanted: Array[Double],
+  private def vectorRank(request: RankRequest, scan: RankingInput, profile: RetrievalProfile, wanted: Array[Double],
     limit: Long, time: ReadDeadline.Running): Ranked = {
     val plan = request.plan.filter(_ => request.mode == Hybrid)
     val exclusions = request.excluded.filter(_.plan.effective)
@@ -141,7 +145,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, unit: ReadU
       }
       val filters = new MemberFilters(request.scope.filters +: request.clauses.map(_.filters))
       val heads = request.corpus == ValueCorpus.Heads
-      val scan = new RankingScan(index, unit, views, request.scope.copy(filters = Vector.empty), time)
+      val scan = views.rankingInput(request.scope.copy(filters = Vector.empty), time)
       scan.checkScope(request.scope)
       request.clauses.iterator.filter(_.filters.nonEmpty).foreach { clause =>
         time.run(RetrievalScopePlan.checkClause(clause.filters, index.searchLimits.scopeCommandBytes))

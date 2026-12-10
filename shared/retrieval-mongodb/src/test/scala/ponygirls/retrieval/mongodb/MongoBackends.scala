@@ -45,6 +45,10 @@ private[mongodb] object TestPreferences {
   * of work. Every index of the backend shares the database's collections, as the namespaces of a service do. */
 private[mongodb] final class MongoBackend(val db: TestDatabase, val store: MongoStore) extends Backend {
   def manifestCapabilities: ManifestCapabilities = MongoBackend.capabilities
+  override def manifestFixture(profile: RetrievalProfile, window: Int, initial: ponygirls.retrieval.contract.ManifestCallerRows): ponygirls.retrieval.contract.ManifestFixture = {
+    adapter("manifest-preparation", Some(profile), window, None)
+    new MongoStagedFixture(store, profile, window, initial)
+  }
   import MongoRetrieval.{Chunks, Sources, Vectors}
   private var prepared = false
   /** The adapter itself, over a database that is laid out. */
@@ -159,7 +163,7 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
   }
 }
 private[mongodb] object MongoBackend {
-  val capabilities: ManifestCapabilities = ManifestCapabilities.Neither
+  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = false)
   private val PastMicros = 1000000L
 }
 

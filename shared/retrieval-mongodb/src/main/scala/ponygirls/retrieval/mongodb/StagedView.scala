@@ -1,8 +1,11 @@
 package ponygirls.retrieval.mongodb
 
-import org.bson.BsonDocument
+import org.bson.{BSONException, BsonDocument}
 import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Stored}
 import ponygirls.retrieval.*
+import ponygirls.retrieval.AttributeFilter.Step
+import ponygirls.retrieval.lexical.{LexDoc, LexicalRule, WordCandidates}
+import scala.concurrent.duration.*
 
 private[mongodb] object StagedView {
   val PageRows = 1024
@@ -128,9 +131,417 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     None
   }
 
-  protected def metadataMatches(current: Stored, expected: Vector[ProjectionAttribute]): Boolean = {
-    val root = get(current.text("meta")).filterNot(_.flag("retired")).getOrElse(incomplete())
-    root.int("count") == expected.size && all(StagedKeys.scan(keys.pages(root.text("root"))))
-      .iterator.flatMap(p => attrs(p, "pairs")).sameElements(expected.iterator)
+  private final class Read(val time: ReadDeadline.Running) {
+    private val budget = new SearchBudget(index.searchLimits)
+    private def within(): Option[FiniteDuration] = time.remainingNanos.map { ns =>
+      val left = ns.nanos
+      if (left < 1.milli) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+      left.min(snapshot.statementLimit)
+    }
+    private def bson(value: org.bson.conversions.Bson): BsonDocument =
+      value.toBsonDocument(classOf[BsonDocument], com.mongodb.MongoClientSettings.getDefaultCodecRegistry)
+    def fetch(collection: String, query: Query): Vector[BsonDocument] = {
+      val from = snapshot.in(collection)
+      val stages = Vector(Doc("$match" -> bson(query.filter))) ++ query.sort.map(x => Doc("$sort" -> bson(x))) ++
+        Option.when(query.skip > 0)(Doc("$skip" -> Doc.int(query.skip))) ++ query.limit.map(x => Doc("$limit" -> Doc.int(x))) ++
+        query.projection.map(x => Doc("$project" -> bson(x)))
+      time.run(budget.fetchRank(from, stages)(pipeline => time.run(from.aggregate(pipeline, within()))))
+    }
+    def first(collection: String, query: Query): Option[BsonDocument] = fetch(collection, query.limited(1)).headOption
+    def binding(): Unit = { time.run(checkBinding(first)); () }
+    def row(key: String): Option[Stored] = first(Staged, Query.id(key)).map(Stored(Staged, _))
+    def scanned(query: Query): Vector[Stored] = fetch(Staged, query).map(Stored(Staged, _))
+    def consent(owners: Set[String]): Boolean = policies(owners, (collection, filter) => fetch(collection, Query(filter)))._2
+    def candidateBounds(count: Long): Unit = if (count > index.searchLimits.candidates) capacity()
+  }
+  private def withRead[A](deadline: ReadDeadline = ReadDeadline.StoreDefault)(operation: Read => A): A = {
+    val time = deadline.start()
+    time.run(operation(new Read(time)))
+  }
+  private def pairs(current: Stored, read: Read): Iterator[(String, Int, ProjectionAttribute)] = {
+    val root = read.row(current.text("meta")).filterNot(_.flag("retired")).getOrElse(incomplete())
+    if (root.text("root") != rootHead(current).metadataRevision || root.int("next") != root.int("count")) incomplete()
+    Iterator.unfold(0) { next =>
+      read.time.check()
+      Option.when(next < root.int("count")) {
+        val page = read.row(keys.page(root.text("root"), next)).getOrElse(incomplete())
+        val found = attrs(page, "pairs")
+        if (page.int("first") != next || found.isEmpty || found.size > PageRows || next.toLong + found.size > root.int("count")) incomplete()
+        found.zipWithIndex.map((p, i) => (page.id, i, p)) -> (next + found.size)
+      }
+    }.flatten
+  }
+  protected def metadataMatches(current: Stored, expected: Vector[ProjectionAttribute]): Boolean = withRead() { read =>
+    val root = read.row(current.text("meta")).filterNot(_.flag("retired")).getOrElse(incomplete())
+    root.int("count") == expected.size && pairs(current, read).map(_._3).sameElements(expected.iterator)
+  }
+  private val EmptyAnalysis = LexDoc(LexicalRule.id, Vector.empty)
+  private def analysis(row: Stored): LexDoc = LexicalPages.analysis(Iterator.single(row.bytes("analysis")))
+  private def required[A](read: => A): A = try read catch {
+    case e: MongoFailure if e.kind == MongoFailure.Kind.StoredRow => incomplete()
+    case _: BSONException | _: IllegalArgumentException | _: NullPointerException => incomplete()
+  }
+  private def storedVector(piece: Stored): Option[Array[Float]] =
+    if (Option(piece.document.get("vector")).exists(_.isNull)) None else Some(piece.vector("vector"))
+  private def checkedVector(piece: Stored, binding: ManifestMode): Option[Array[Float]] = required {
+    val v = storedVector(piece)
+    binding match {
+      case ManifestMode.WordsOnly => if (v.nonEmpty) incomplete()
+      case ManifestMode.Vectors(profile, form) =>
+        if (!v.exists(x => x.length == profile.space.dimensions && x.exists(_ != 0f) && x.forall(_.isFinite) &&
+          (form == ManifestVectorForm.Float32 || x.forall(f => java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(f)) == f)))) incomplete()
+    }
+    v
+  }
+  private def logical(read: Read, root: String, first: Int, count: Int, fields: Vector[String])(visit: (Int, Stored) => Unit): Unit = {
+    if (count > 0) {
+      val prefix = keys.ranges(root)
+      val from = keys.range(root, first)
+      val end = first + count
+      val predecessor = if (first == 0) from else read.scanned(Query(Doc("_id" -> Doc("$gte" -> Doc.text(prefix), "$lte" -> Doc.text(from))))
+        .sorted(Doc("_id" -> Doc.int(-1))).limited(1)).headOption.fold(from)(_.id)
+      var rangeAt = predecessor
+      var inclusive = true
+      var next = first
+      val past = keys.range(root, end)
+      while (next < end) {
+        val ranges = read.scanned(Query(Doc("_id" -> Doc((if (inclusive) "$gte" else "$gt") -> Doc.text(rangeAt), "$lt" -> Doc.text(past))))
+          .sorted(StagedKeys.ascending).limited(RetrievalViews.ScopeKeysPerRead))
+        if (ranges.isEmpty) incomplete()
+        ranges.foreach { range =>
+          val logical = range.int("first")
+          val n = range.int("count")
+          val offset = range.int("offset")
+          val lo = math.max(logical, first)
+          val hi = math.min(logical.toLong + n, end.toLong).toInt
+          val origin = range.text("origin")
+          val part = read.row(keys.part(origin)).getOrElse(incomplete())
+          if (lo != next || hi <= lo || n <= 0 || n > PageRows || offset < 0 || offset.toLong + n > part.int("count")) incomplete()
+          var at = offset + (lo - logical)
+          val until = offset + (hi - logical)
+          while (at < until) {
+            val last = math.min(until, at + RetrievalViews.ScopeKeysPerRead)
+            val address = Doc("_id" -> Doc("$gte" -> Doc.text(keys.piece(origin, at)), "$lt" -> Doc.text(keys.piece(origin, last))))
+            val seek = Query(address).sorted(StagedKeys.ascending)
+            val selected = if (fields.isEmpty) seek else seek.projected(Doc(("slot" +: fields).map(_ -> Doc.int(1))*))
+            val pieces = read.scanned(selected)
+            if (pieces.size != last - at) incomplete()
+            pieces.foreach { piece =>
+              read.time.check()
+              if (piece.int("slot") != at || piece.id != keys.piece(origin, at)) incomplete()
+              visit(next, piece)
+              at += 1
+              next += 1
+            }
+          }
+        }
+        rangeAt = ranges.last.id
+        inclusive = false
+      }
+      if (next != end) incomplete()
+    }
+  }
+  private def fromId(current: Stored, id: String, read: Read): Option[Stored] = {
+    val marker = keys.seen(rootId(current), id)
+    if (marker.length > PageBytes) None
+    else read.row(marker).flatMap { address =>
+      val origin = address.text("origin")
+      if (read.row(keys.part(origin)).isEmpty) incomplete()
+      Some(read.row(keys.piece(origin, address.int("slot"))).getOrElse(incomplete()))
+    }
+  }
+  private def headers(scope: RetrievalScope, order: SourceOrder, read: Read): Iterator[Stored] = {
+    scope.among match {
+      case Some(ids) =>
+        val ordered = ids.values.toVector.sortBy(order.key).map(keys.head)
+        runs(ordered).iterator.flatMap { batch =>
+          val byId = read.scanned(Query(queries.keyed(batch))).iterator.map(h => h.id -> h).toMap
+          batch.iterator.flatMap(byId.get)
+        }
+      case None =>
+        val prefix = StagedKeys.prefix(keys.headPrefix).filter.asInstanceOf[BsonDocument]
+        val field = if (order == SourceOrder.Encoded) "encoded" else "_id"
+        Iterator.unfold(Option.empty[String]) { after =>
+          val filter = queries.all(Vector(prefix) ++ after.map(key => Doc(field -> Doc("$gt" -> Doc.text(key)))))
+          val page = read.scanned(Query(filter).sorted(Doc(field -> Doc.int(1))).limited(RetrievalViews.ScopeKeysPerRead))
+          page.lastOption.map(last => page -> Some(last.text(field)))
+        }.flatten
+    }
+  }
+
+  private final class Scope(scope: RetrievalScope, read: Read, envelope: Boolean) {
+    // Same validation and command envelope as Direct; metadata pairs themselves live outside the head.
+    new RetrievalScopePlan(queries, index.ns, scope.copy(among = None), Option.when(envelope)(index.searchLimits.scopeCommandBytes), () => None, _ => false)
+    private val program = AttributeFilter.compile(scope.filters)
+    private val wanted = program.steps.collect { case Step.Atom(leaf) => RetrievalScopePlan.attributeKey(leaf) }.toSet
+    private def exists(collection: String, key: String): Boolean = read.first(collection, Query.id(key).projected(Doc("_id" -> Doc.int(1)))).nonEmpty
+    private lazy val readerEnabled = scope.admission match {
+      case SourceAdmission.Reader(reader) => exists(AdmissionAccounts, keyOf(reader))
+      case _ => true
+    }
+    private def shares(reader: String, owner: String): Boolean = {
+      val from = keyOf(owner)
+      val to = keyOf(reader)
+      from == to || (exists(AdmissionAccounts, from) && Iterator.unfold(Option.empty[String]) { after =>
+        val p = from + "/"
+        val query = after.fold(StagedKeys.scan(p))(StagedKeys.seek(p, _))
+        val page = read.fetch(AdmissionEdges, query.projected(Doc("group" -> Doc.int(1))).limited(RetrievalViews.ScopeKeysPerRead)).map(Stored(AdmissionEdges, _))
+        page.lastOption.map(last => page -> Some(last.id))
+      }.flatten.exists(edge => exists(AdmissionEdges, s"$to/${edge.text("group")}")))
+    }
+    def holds(current: Stored, load: () => Vector[ProjectionAttribute]): Boolean = {
+      val h = header(current.nested("header"))
+      val id = current.text("source")
+      h.eligible && (scope.includeArchived || !h.archived) && h.expiresAt.forall(_.value > scope.now.value) &&
+        scope.among.forall(_.values(id)) && readerEnabled && (scope.admission match {
+          case p: Principals => h.audience.exists(p.values)
+          case SourceAdmission.Reader(reader) => current.nested("identity").textOption("admissionOwner").exists(shares(reader, _))
+        }) && {
+          lazy val byKey = load().groupMap(_.key)(_.value)
+          program.holds(RetrievalScopePlan.leafHolds(_, byKey))
+        }
+    }
+    def select(current: Stored, extra: Set[AttributeKey]): (() => Vector[ProjectionAttribute], Boolean) = {
+      val needed = wanted ++ extra
+      lazy val data = if (needed.isEmpty) Vector.empty else pairs(current, read).map(_._3).filter(p => needed(p.key)).toVector
+      (() => data) -> holds(current, () => data)
+    }
+  }
+
+  private def binding(row: Stored): ManifestMode = mode(row.nested("identity"), "mode")
+  private def compatible(row: Stored, active: RetrievalProfile): Boolean = binding(row) match {
+    case ManifestMode.Vectors(profile, _) => profile == active
+    case ManifestMode.WordsOnly => false
+  }
+  private def owners(row: Stored): Set[String] = row.nested("identity").texts("owners").toSet
+
+  private final class Scan(read: Read, scope: RetrievalScope, ordinary: Boolean) extends RankingInput {
+    import RankingScan.{Publication, Selected}
+    private val scopeFilter = new Scope(scope, read, envelope = !ordinary)
+    private var candidates = 0L
+    def checkScope(selection: RetrievalScope): Unit = { new Scope(selection, read, envelope = true); () }
+    def checkRule(): Unit = read.binding()
+    def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey], order: SourceOrder, scanOrder: SourceOrder):
+        Iterator[(Stored, Selected)] = headers(scope, scanOrder, read).flatMap { current =>
+      read.time.check()
+      val (load, scoped) = scopeFilter.select(current, attributes)
+      Option.when(scoped && only.forall(compatible(current, _)) && read.consent(owners(current))) {
+        val h = rootHead(current)
+        val id = current.text("source")
+        val root = rootId(current)
+        val pub = Option.when(publications)(binding(current) match {
+          case ManifestMode.WordsOnly => Publication(h.pin.id, root, "", "")
+          case ManifestMode.Vectors(p, _) => Publication(h.pin.id, root, p.id, p.space.id)
+        })
+        val metadata = if (attributes.isEmpty) current else Stored(Staged, changed(current, "attributes" -> attrs(load())))
+        metadata -> Selected(id, order.key(id), h.pin.version, pub, Head(root, current.nested("identity").int("count"), Vector.empty))
+      }
+    }
+    def pieces(head: Head, analyzed: Boolean)(visit: (Int, String, () => LexDoc) => Unit): Unit = {
+      val fields = Vector("chunk") ++ Option.when(analyzed)("analysis")
+      logical(read, head.id, 0, head.count, fields) { (slot, piece) =>
+        if (ordinary) { candidates += 1L; read.candidateBounds(candidates) }
+        lazy val doc = if (analyzed) required(analysis(piece)) else EmptyAnalysis
+        visit(slot, piece.text("chunk"), () => doc)
+      }
+    }
+    def distances(selected: Selected, wanted: Array[Double]): Array[Double] = {
+      val distances = Array.fill(selected.head.count)(Double.NaN)
+      logical(read, selected.head.id, 0, selected.head.count, Vector("vector")) { (slot, piece) =>
+        val stored = try storedVector(piece) catch {
+          case e: MongoFailure if e.kind == MongoFailure.Kind.StoredRow => None
+          case _: BSONException | _: IllegalArgumentException => None
+        }
+        val scored = stored.filter(_.forall(_.isFinite)).flatMap(RankingScan.score(_, wanted))
+        if (ordinary && scored.isEmpty) incomplete()
+        scored.foreach(d => distances(slot) = d)
+      }
+      distances
+    }
+  }
+  override private[mongodb] def rankingInput(scope: RetrievalScope, time: ReadDeadline.Running): RankingInput = new Scan(new Read(time), scope, ordinary = false)
+
+  override def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = withRead() { read =>
+    import RetrievalMode.*
+    invalid(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1, "invalid retrieval query")
+    val semantic = query.mode != Lexical
+    invalid(!semantic || query.offset.toLong < RankRequest.rankingLimit(query.mode, index.candidatesPerLeg), "offset exceeds candidate ranking window")
+    val profile = Option.when(semantic) {
+      val p = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
+      Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), p.space.dimensions)
+      p
+    }
+    invalid(!query.text.contains('\u0000'), "invalid retrieval query")
+    val plan = Option.when(query.mode != Semantic)(LexicalRule.compileWeb(query.text))
+    val request = RankRequest(query.scope, query.mode, plan, Vector.empty, HybridReach.Embedded, WordCandidates.AllMatches,
+      SemanticWindow.Sources, RankRequest.SemanticScan.BestEffort, SourceOrder.Encoded, 1,
+      if (semantic) RankPage.WholeWindow else RankPage.Page(query.offset, query.limit), ReadDeadline.StoreDefault)
+    val rank = new RetrievalRanking(index, this).ranked(request, vector, read.time, (scope, _) => new Scan(read, scope, ordinary = true), validate = false)
+    val selected = if (semantic) rank.refs.iterator.drop(query.offset).take(query.limit) else rank.refs.iterator
+    val hits = selected.map { ref =>
+      val current = read.row(keys.head(ref.source)).getOrElse(incomplete())
+      val c = fromId(current, ref.chunkId, read).map(chunk).getOrElse(incomplete())
+      RetrievalHit(ref.source, ref.version, rootHead(current).pin.id, profile.map(_.id), profile.map(_.space.id), c, ref.score)
+    }.toList
+    RetrievalPage(hits, rank.total, rank.countScope, rank.rankingLimit.map(Math.toIntExact), 0L)
+  }
+
+  override def visible(query: RetrievalQuery, id: String): Boolean = visible(query, id, None)
+  override def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = visible(query, hit.id, Some(hit))
+  private def visible(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = withRead() { read =>
+    val scope = new Scope(query.scope, read, envelope = true)
+    read.binding()
+    SourceAdmission.checkKey(id)
+    hit.foreach(h => { opaque(h.version); opaque(h.generation); valid(h.chunk) })
+    read.row(keys.head(id)).exists { current =>
+      val profile = index.profile.filter(compatible(current, _))
+      val lexical = query.mode == RetrievalMode.Lexical
+      scope.select(current, Set.empty)._2 && (lexical || profile.nonEmpty) && read.consent(owners(current)) && hit.forall { named =>
+        val pin = rootHead(current).pin
+        val executable = if (lexical) None else profile
+        pin == ManifestPin(named.version, named.generation) && executable.map(_.id) == named.profile && executable.map(_.space.id) == named.embeddingSpace &&
+          fromId(current, named.chunk.id, read).exists { piece =>
+            chunk(piece) == named.chunk && (lexical || checkedVector(piece, binding(current)).nonEmpty)
+          }
+      }
+    }
+  }
+
+  override def outstanding(sources: Seq[SourceProjection]): Outstanding = withRead() { read =>
+    invalid(sources.map(_.id).distinct.size == sources.size, "outstanding asks for duplicate source ids")
+    read.binding()
+    val changed = sources.iterator.filter { offered =>
+      val desc = ManifestDescription(offered.attributes, offered.audience, offered.eligible, offered.archived, offered.expiresAt)
+      val prepared = try {
+        SourceAdmission.checkKey(offered.id); opaque(offered.version)
+        offered.owners.foreach(SourceAdmission.checkKey); offered.admissionOwner.foreach(SourceAdmission.checkKey)
+        invalid(offered.chunks.size <= RetrievalUnit.MaxSourceChunks && offered.chunks.map(_.id).distinct.size == offered.chunks.size, "invalid manifest projection")
+        offered.chunks.foreach(valid)
+        Some(valid(desc))
+      } catch { case e: RetrievalError if e.code == "invalid" => None }
+      !prepared.exists { supplied =>
+        read.row(keys.head(offered.id)).exists { current =>
+          val identity = current.nested("identity")
+          rootHead(current).pin.version == offered.version && owners(current) == offered.owners &&
+            identity.textOption("admissionOwner") == offered.admissionOwner && identity.int("count") == offered.chunks.size &&
+            (binding(current) == ManifestMode.WordsOnly || index.profile.exists(compatible(current, _))) &&
+            header(current.nested("header")) == desc.copy(attributes = Vector.empty) && pairs(current, read).map(_._3).sameElements(supplied.iterator) && {
+              var same = true
+              val next = offered.chunks.iterator
+              logical(read, rootId(current), 0, identity.int("count"), Vector.empty)((_, p) => if (chunk(p) != next.next()) same = false)
+              same
+            }
+        }
+      }
+    }.map(_.id).toSet
+    Outstanding(changed, Set.empty)
+  }
+
+  override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = withRead() { read =>
+    after.foreach(SourceAdmission.checkKey)
+    invalid(limit > 0, "invalid manifest record limit")
+    if (limit > PageRows) capacity()
+    read.binding()
+    val prefix = keys.headPrefix
+    val page = after.fold(StagedKeys.scan(prefix))(id => StagedKeys.seek(prefix, keys.head(id)))
+    read.scanned(page.limited(limit)).map { current =>
+      val identity = current.nested("identity")
+      ManifestRecord(current.text("source"), decodeLife(current.nested("incarnation")), rootHead(current), binding(current),
+        header(current.nested("header")).copy(attributes = pairs(current, read).map(_._3).toVector), owners(current),
+        identity.textOption("admissionOwner"), identity.int("count"), identity.text("digest"))
+    }.toList
+  }
+  override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = withRead() { read =>
+    SourceAdmission.checkKey(id); valid(pin)
+    invalid(first >= 0 && count > 0, "invalid manifest sample range")
+    if (count > PageRows) capacity()
+    read.binding()
+    val current = read.row(keys.head(id)).filter(rootHead(_).pin == pin).getOrElse(throw RetrievalError("conflict", "manifest pin is not current"))
+    invalid(first.toLong + count <= current.nested("identity").int("count"), "manifest sample is outside the version")
+    val result = Vector.newBuilder[ManifestPiece]
+    required(logical(read, rootId(current), first, count, Vector.empty) { (ordinal, p) =>
+      val c = chunk(p)
+      if (analysis(p) != LexicalRule.analyze(c.segments)) incomplete()
+      val v = checkedVector(p, binding(current)).map(_.iterator.map(_.toDouble).toList)
+      result += ManifestPiece(ordinal, c.id, StageProgress.pieceDigest(c, v), v.nonEmpty)
+    })
+    result.result()
+  }
+
+  override private[mongodb] def indexState(now: java.time.Instant, within: Option[FiniteDuration]): IndexState =
+    throw RetrievalError("config", "manifest layouts have no retrieval jobs")
+
+  private final case class Bucket(source: String, revision: String, page: String, ordinal: Int, key: AttributeValue, count: Long)
+  private def valueDeadline(budget: ValuesBudget): ReadDeadline = budget match {
+    case ValuesBudget.Unrestricted => ReadDeadline.StoreDefault
+    case ValuesBudget.Admitted(within, _) => ReadDeadline.Within(within)
+  }
+  private def buckets(read: Read, scope: RetrievalScope, corpus: ValueCorpus, fields: Set[AttributeKey]): Map[AttributeKey, Vector[Bucket]] = {
+    val filter = new Scope(scope, read, envelope = true)
+    read.binding()
+    val found = scala.collection.mutable.Map.empty[(AttributeKey, AttributeValue), Bucket]
+    headers(scope, SourceOrder.Utf8, read).foreach { current =>
+      val (_, scoped) = filter.select(current, Set.empty)
+      if (scoped && (corpus == ValueCorpus.Heads || read.consent(owners(current)))) {
+        pairs(current, read).foreach { (page, ordinal, pair) =>
+          read.time.check()
+          if (fields(pair.key)) {
+            val key = pair.key -> pair.value
+            val next = found.get(key) match {
+              case Some(old) => old.copy(count = Math.addExact(old.count, 1L))
+              case None => Bucket(current.text("source"), rootHead(current).metadataRevision, page, ordinal, pair.value, 1L)
+            }
+            found.update(key, next)
+          }
+        }
+      }
+    }
+    found.iterator.toVector.groupMap(_._1._1)(_._2)
+  }
+  private def compare(x: Bucket, y: Bucket, order: ValueOrder): Int = {
+    val count = if (order == ValueOrder.ByValue) 0 else java.lang.Long.compare(y.count, x.count)
+    if (count != 0) count else AttributeValue.byteOrder.compare(x.key, y.key)
+  }
+  private def hydrate(read: Read, bucket: Bucket, charged: Boolean): AttributeValue = {
+    if (charged && !read.row(keys.head(bucket.source)).exists(rootHead(_).metadataRevision == bucket.revision))
+      throw RetrievalError("invalid", "selected manifest value was replaced by the charge callback")
+    val row = read.row(bucket.page).getOrElse(incomplete())
+    attrs(row, "pairs").lift(bucket.ordinal).map(_.value).filter(_ == bucket.key).getOrElse(incomplete())
+  }
+  private def charge(read: Read, budget: ValuesBudget, bytes: => Long): Boolean = budget match {
+    case ValuesBudget.Unrestricted => false
+    case ValuesBudget.Admitted(_, accept) => read.time.run(accept(bytes)); true
+  }
+  override def values(query: ValuesQuery): List[ValueCount] = withRead(valueDeadline(query.budget)) { read =>
+    invalid(query.limit >= 1 && query.limit <= ValuesQuery.MaxLimit, "invalid retrieval values limit")
+    val after = query.after.map {
+      case ValueCursor.ByValue(value) if query.order == ValueOrder.ByValue => (value, 0L)
+      case ValueCursor.ByCount(count, value) if query.order == ValueOrder.ByCount && count > 0L => (value, count)
+      case _ => throw RetrievalError("invalid", "invalid retrieval values cursor")
+    }.map { (value, count) => RetrievalChecks.encodable(value.value); Bucket("", "", "", 0, value, count) }
+    query.contains.foreach(RetrievalChecks.encodable)
+    val needle = query.contains.map(LexicalRule.fold).filter(_.nonEmpty)
+    val rows = buckets(read, query.scope, query.corpus, Set(query.key)).getOrElse(query.key, Vector.empty)
+      .filter { row => read.time.check(); after.forall(compare(row, _, query.order) > 0) && needle.forall(LexicalRule.fold(row.key.value).contains) }
+      .sortWith((x, y) => compare(x, y, query.order) < 0).take(query.limit)
+    val charged = charge(read, query.budget, rows.iterator.map(x => ValueCount.bytes(x.key, x.count)).sum)
+    rows.map(b => ValueCount(if (charged) hydrate(read, b, charged) else b.key, b.count)).toList
+  }
+  override def facets(query: FacetsQuery): List[FacetValueCount] = withRead(valueDeadline(query.budget)) { read =>
+    val fields = query.fields
+    invalid(fields.nonEmpty && fields.forall(f => f.kind >= 0 && f.limit > 0) && fields.distinctBy(_.kind).size == fields.size &&
+      fields.iterator.map(_.limit.toLong).sum <= ValuesQuery.MaxLimit, "invalid retrieval facet fields")
+    val selected = buckets(read, query.scope, query.corpus, fields.map(_.key).toSet).view.mapValues { rows =>
+      rows.sortWith((x, y) => compare(x, y, ValueOrder.ByCount) < 0)
+    }.toMap
+    val rows = fields.sortBy(_.kind).flatMap { field =>
+      selected.getOrElse(field.key, Vector.empty).take(field.limit).zipWithIndex.map((b, i) => (field.kind, i + 1, b))
+    }
+    val charged = charge(read, query.budget, rows.iterator.map((k, o, b) => FacetValueCount.bytes(k, o, b.key, b.count)).sum)
+    val fetched = scala.collection.mutable.Map.empty[(String, Int), AttributeValue]
+    rows.map { (k, o, b) =>
+      val value = if (charged) fetched.getOrElseUpdate(b.page -> b.ordinal, hydrate(read, b, charged)) else b.key
+      FacetValueCount(k, o, value, b.count)
+    }.toList
   }
 }
