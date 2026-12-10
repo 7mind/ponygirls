@@ -245,13 +245,13 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     } finally server.close()
   }
 
-  store.test("migrate-store selects ClickHouse, retires PostgreSQL, and serves the transferred chat") { case (dir, db) =>
+  store.test("migrate-store to ClickHouse retires PostgreSQL and makes the transferred chat searchable by stem") { case (dir, db) =>
     TransferPostgres.source.use { _ => IO.blocking {
       val port = freePort()
       val path = configuration(dir, section(db), port, change = _.mapObject(_.add("database", TransferPostgres.section)))
       val config = io.circe.parser.parse(Files.readString(Path.of(path))).fold(throw _, identity)
       val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
-      val text = "moved from PostgreSQL to ClickHouse"
+      val text = "moved from PostgreSQL to ClickHouse under a clear sky"
       serving(dir, source) {
         assertEquals(attach(port), 200)
         assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson,
@@ -266,6 +266,9 @@ final class ClickHouseMainSuite extends munit.FunSuite {
         val (status, found) = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
         assertEquals(status, 200)
         assertEquals(Wire.decode(api.HistoryResult.codecJson, found).messages.map(_.body), List(text))
+        val (searchStatus, hits) = search(port, "skies", api.SearchMode.Lexical)
+        assertEquals(searchStatus, 200)
+        assertEquals(Wire.decode(api.SearchResult.codecJson, hits).hits.map(_.message.body), List(text))
       }
     }}.unsafeToFuture()
   }

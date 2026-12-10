@@ -32,7 +32,7 @@ final class PostgresTransfer(database: JdbcDatabase) extends StoreExport with St
   def retire(mark: Retirement, bounds: TransferBounds): IO[Unit] = database.transaction { c =>
     // Serialize with schema changes and other retirements. SHARE ROW EXCLUSIVE drains all writers (including
     // pulls), excludes new ones, and lets reads go on. READ COMMITTED then sees every write that drained.
-    Sql.rows(c, "SELECT pg_advisory_xact_lock(71393722)")(_ => ())
+    lockSchema(c)
     val source = standing(c)
     if (source.origin != mark.source.origin) throw TransferRefused.SourceChanged
     source.retirement match {
@@ -61,6 +61,8 @@ object PostgresTransfer {
   import TransferDigest.{hash, hex}
 
   private val RetiredSqlState = "PGB01"
+  // The advisory lock of the runtime and retrieval schema migrations.
+  private val SchemaLock = 71393722
   private[storage] val retirementFailure: PartialFunction[Throwable, Throwable] = {
     case failure: JdbcFailure if failure.sqlState.contains(RetiredSqlState) => TransferRefused.RetiredWrite
   }
@@ -76,7 +78,7 @@ object PostgresTransfer {
     "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences", "pony_retrieval_profiles", "pony_retrieval_sources",
     "pony_retrieval_audience", "pony_retrieval_attributes", "pony_retrieval_head_chunks", "pony_retrieval_jobs", "pony_retrieval_accepted",
     "pony_retrieval_generations", "pony_retrieval_chunks", "pony_retrieval_parked_chunks", "pony_retrieval_manifests",
-    "pony_retrieval_model_minutes", "pony_retrieval_model_hours", "pony_retrieval_model_adoptions")
+    "pony_retrieval_model_minutes", "pony_retrieval_model_hours", "pony_retrieval_model_adoptions", "pony_retrieval_lex_rules")
 
   private def exists(c: Connection, name: String): Boolean = Sql.rows(c, "SELECT to_regclass(?) IS NOT NULL", name)(_.getBoolean(1)).head
   private def retirement(c: Connection): Option[Retirement] = Option.when(exists(c, RetirementTable)) {
@@ -86,6 +88,14 @@ object PostgresTransfer {
   }
   private[storage] def requireActive(c: Connection): Unit =
     retirement(c).foreach(mark => throw ConfigFault(s"the PostgreSQL store is retired for ${mark.successor}; serve the completed target"))
+
+  private def lockSchema(c: Connection): Unit = { Sql.rows(c, "SELECT pg_advisory_xact_lock(?)", SchemaLock)(_ => ()); () }
+
+  /** A startup transaction must see any committed retirement before it writes, or make retirement wait. */
+  private[storage] def lockActive(c: Connection): Unit = {
+    lockSchema(c)
+    requireActive(c)
+  }
 
   private def standing(c: Connection): SourceStanding = {
     def notCurrent: Nothing = throw TransferRefused.SourceLayout

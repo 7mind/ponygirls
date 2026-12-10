@@ -12,7 +12,7 @@ import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{AccountRecord, Secrets}
 import ponygirls.retrieval.ManifestSource
 import ponygirls.retrieval.postgres.PostgresManifestLedger
-import ponygirls.runtime.{JdbcConfig, JdbcDatabase}
+import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcFailure}
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -51,8 +51,10 @@ private[blabber] object TransferPostgres {
           throw new IllegalStateException("the transfer case needs its own empty Blabber PostgreSQL fixture")
       }
       Resource.make(fresh)(_ => db.transaction { c =>
-        // These are the case's tables in its dedicated fixture. Leave the fixture-owned extensions alone.
-        Using.resource(c.createStatement())(_.execute("DROP FUNCTION IF EXISTS blabber_refuse_retired_write() CASCADE"))
+        // Dropping the case's tables will not remove the standalone lexical functions. Leave extensions alone.
+        Sql.update(c, """DROP FUNCTION IF EXISTS blabber_refuse_retired_write(),
+          pony_retrieval_lex_evaluate(bytea[],bigint[],int[],bigint[],int[],bigint[],bytea[],bigint[]),
+          pony_retrieval_lex_phrase(int[],bigint[],int[],int[]) CASCADE""")
         val tables = Sql.rows(c, """SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname=current_schema()
           AND (tablename IN ('rooms','participants','messages','message_recipients','declared_ids','blabber_store_retirement')
             OR starts_with(tablename, 'ponygirls_') OR starts_with(tablename, 'pony_retrieval_'))""")(_.getString(1))
@@ -170,8 +172,22 @@ abstract class TransferContract extends munit.FunSuite {
         _ = assertEquals(replayed, original)
         retired <- storage.chat.pull(Pull.copy(after = Int.MaxValue), _ => ()).attempt
         _ = assertEquals(retired, Left(TransferRefused.RetiredWrite))
+        lexicalWrite <- db.transaction(c => Sql.update(c, "UPDATE pony_retrieval_lex_rules SET ready=false")).attempt
+        _ = assertEquals(lexicalWrite.left.toOption.collect { case failure: JdbcFailure => failure.sqlState }.flatten, Some("PGB01"))
         restart <- storage.migrate.attempt
         _ = assert(restart.left.toOption.exists { case ConfigFault(text) => text.contains("retired"); case _ => false })
+      } yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a missing PostgreSQL lexical rule table prevents export before any import") {
+    (TransferPostgres.source, target).tupled.use { case ((db, _), to) =>
+      for {
+        _ <- db.transaction(c => Sql.update(c, "ALTER TABLE pony_retrieval_lex_rules RENAME TO pony_retrieval_lex_rules_missing"))
+        refused <- migration(new PostgresTransfer(db), to, _ => IO.unit).attempt
+        _ = assertEquals(refused, Left(TransferRefused.SourceLayout))
+        state <- to.transfer.importState
+        _ = assertEquals(state, ImportState.Empty)
       } yield ()
     }.unsafeToFuture()
   }
