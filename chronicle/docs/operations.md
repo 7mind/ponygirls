@@ -3691,16 +3691,19 @@ run" or "a run" without one of the two names is of an earlier run.
     leg that is still short after it, or whose pass its 5 s ended, is counted once more and ranked exactly as above
     (the specification of the one retrieval, section 4.8, "The sequence, and what completes a leg"). So an answer
     can differ from the one that the release before gave, whose bound of the exact ranking was 20,000 pieces:
-    where a filter of `search_sessions` without a scope, or a clause with a field of a dashboard Search that is
-    answered by clauses, leaves 20,001 to 125,000 pieces (the 33,402 of "A filter that leaves a fiftieth" above
+    where a filter of `search_sessions` without a scope leaves 20,001 to 125,000 pieces (the 33,402 of "A filter
+    that leaves a fiftieth" above
     are such a set), that release answered from a pass through the index or refused the search as incomplete, and
     this one ranks the set exactly where the recorded numbers are within 125,000, so that the hits, the pieces
     that represent them and their scores (in the hybrid mode the fused scores), their order and `total` can
     change, toward the exact ranking (in the timed rehearsal a first pass's answer under that filter held 7.70 and
     7.67 of the first ten sessions of the exact ranking, at the mean); for a leg that is walked first (a search
-    without a filter and without a scope, a clause without a field, an operand of the archive search) the same
+    without a filter and without a scope, an operand of the archive search) the same
     holds only where its first pass came back short over a set of 20,001 to 125,000 pieces, which that release ran
-    again through the index under the wider budget and this one ranks exactly; nothing else of an answer changes.
+    again through the index under the wider budget and this one ranks exactly; the bound changes nothing else of
+    an answer. A clause of a dashboard Search that is answered by clauses has the same bounds, with a field as a
+    filter of `search_sessions` without a scope and without one as a leg that is walked first; that release
+    answered no Search by clauses (`CONTRACT.md`, "Search by clauses").
     At the rate
     measured on the team's deployment on 2026-12-09 (the product's statements sent through psql, read-only: the
     exact ranking of a project's 99,905 pieces in 1.8 to 2.4 s, of another's 203,569 in 3.3 to 3.9 s) the exact
