@@ -149,6 +149,8 @@ private[postgres] object RankingRead {
     case _ => false
   }
 
+  def checkInputs(plan: RetrievalPlan): Unit = { new BindPlan(plan); () }
+
   def stream(c: Connection,plan: RetrievalPlan,order: String,time: ReadDeadline.Running)(row: ResultSet => Unit): Unit = {
     val binds=time.run(new BindPlan(plan))
     val cursor="pony_rank_"+UUID.randomUUID().toString.replace("-","")
@@ -189,7 +191,8 @@ private[postgres] object RankingRead {
     var error: Throwable=null
     try {
       val staged=inputs.bind(binds)
-      command { sql(exec(c,s"DECLARE $cursor NO SCROLL CURSOR FOR ${staged.sql} ORDER BY $order",staged.args*)); declared=true }
+      val ordered=if(order.isEmpty) staged.sql else s"${staged.sql} ORDER BY $order"
+      command { sql(exec(c,s"DECLARE $cursor NO SCROLL CURSOR FOR $ordered",staged.args*)); declared=true }
       var more=true
       while(more) {
         command(resetResultBuffer())

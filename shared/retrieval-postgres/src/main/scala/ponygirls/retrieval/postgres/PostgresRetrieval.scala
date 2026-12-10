@@ -75,10 +75,10 @@ enum SemanticScan {
   * `on(c)` is the same index as the backend-neutral [[RetrievalUnit]], `units(transactions)` as a [[RetrievalStore]];
   * the limits and the retry back-off are [[RetrievalUnit]]'s.
   */
-final class PostgresRetrieval private[postgres](val namespace: String,val profile: Option[RetrievalProfile],private[postgres] val candidatesPerLeg: Int,private[postgres] val scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)],val layout: RetrievalLayout) {
+final class PostgresRetrieval private[postgres](val namespace: String,val profile: Option[RetrievalProfile],private[postgres] val candidatesPerLeg: Int,private[postgres] val scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)],val layout: RetrievalLayout,manifestRankScan: ManifestRankScan) {
   import Jdbc.*
   private[postgres] def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)]) =
-    this(namespace,profile,candidatesPerLeg,scan,indexing,RetrievalLayout.Direct)
+    this(namespace,profile,candidatesPerLeg,scan,indexing,RetrievalLayout.Direct,ManifestRankScan.Exact)
   private[postgres] def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int,indexing: Option[(IndexingService,IndexingPolicy)]) =
     this(namespace,profile,candidatesPerLeg,SemanticScan.Adaptive(exactScanChunks),indexing)
   def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int) = this(namespace,profile,candidatesPerLeg,exactScanChunks,None)
@@ -677,24 +677,56 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val lexical=request.mode==RetrievalMode.Lexical
       val limit=RankRequest.rankingLimit(request.mode,candidatesPerLeg)
       request.check(limit)
-      val plan=guardedPage(new RankingSql(ns,candidatesPerLeg,controlsIndexing,allowed,isManifest).rank(request,profile,vector))
-      val refs=List.newBuilder[RankedRef]
-      var totals=Option.empty[(Long,Long)]
-      RankingRead.stream(c,plan,"page.page_order,page.place",time) { r =>
-        requireRule(r.getBoolean("rule_ok"))
-        if(!r.getBoolean("complete")) throw RetrievalError.unavailable(UnavailableReason.Incomplete)
-        if(totals.isEmpty) totals=Some(r.getLong("total") -> r.getLong("leg_rows"))
-        Option(r.getString("source_id")).foreach { id =>
-          val d=r.getDouble("distance")
-          val distance=Option.unless(r.wasNull())(d)
-          refs+=RankedRef(unkey(id),unkey(r.getString("version")),Option(r.getString("publication")),r.getInt("ordinal"),
-            unkey(r.getString("chunk_id")),r.getBoolean("matched"),r.getLong("credit"),distance,r.getDouble("score"),r.getInt("place"))
+      val sql=new RankingSql(ns,candidatesPerLeg,controlsIndexing,allowed,isManifest)
+      def exact(): Ranked = readRank(c,sql.rank(request,profile,vector),lexical,limit,time)
+      if(!isManifest || lexical || request.scan!=RankRequest.SemanticScan.Completed || request.scope.among.nonEmpty ||
+        manifestRankScan==ManifestRankScan.Exact) exact()
+      else {
+        val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
+        val values=vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed))
+        val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(values,p.space.dimensions))
+        val ann=guardedPage(sql.approximate(request,p,wanted))
+        RankingRead.checkInputs(ann)
+        def stream(plan: RetrievalPlan)(read: ResultSet => Unit): Unit = RankingRead.stream(c,plan,"",time) { r =>
+          requireRule(r.getBoolean("rule_ok")); read(r)
         }
+        def count(cap: Long): Long = {
+          var n=0L
+          stream(guardedPage(sql.countSlots(request,p,cap)))(r => n=r.getLong("slots"))
+          n
+        }
+        def approximate(): Vector[RankCompletion.Pick] = {
+          val picks=Vector.newBuilder[RankCompletion.Pick]
+          stream(ann) { r =>
+            Option(r.getString("publication")).foreach(pin => picks+=RankCompletion.Pick(pin,r.getInt("ordinal")))
+          }
+          picks.result()
+        }
+        def integrity(): Unit = stream(guardedPage(sql.integrity(request,p))) { r =>
+          if(!r.getBoolean("complete")) throw RetrievalError.unavailable(UnavailableReason.Incomplete)
+        }
+        RankCompletion.rank(c,candidatesPerLeg,request.scope.filters.nonEmpty,time)(count,exact,approximate,integrity,
+          picks => readRank(c,sql.completed(request,p,wanted,picks),false,limit,time))
       }
-      val (total,rows)=totals.getOrElse(throw new IllegalStateException("ranking selection did not return its totals"))
-      Ranked(refs.result(),total,if(lexical) CountScope.ExactMatches else CountScope.CandidateWindow,
-        Option.unless(lexical)(limit),Option.unless(lexical)(rows))
     }
+  }
+  private def readRank(c: Connection,plan: RetrievalPlan,lexical: Boolean,limit: Long,time: ReadDeadline.Running): Ranked = {
+    val refs=List.newBuilder[RankedRef]
+    var totals=Option.empty[(Long,Long)]
+    RankingRead.stream(c,guardedPage(plan),"page.page_order,page.place",time) { r =>
+      requireRule(r.getBoolean("rule_ok"))
+      if(!r.getBoolean("complete")) throw RetrievalError.unavailable(UnavailableReason.Incomplete)
+      if(totals.isEmpty) totals=Some(r.getLong("total") -> r.getLong("leg_rows"))
+      Option(r.getString("source_id")).foreach { id =>
+        val d=r.getDouble("distance")
+        val distance=Option.unless(r.wasNull())(d)
+        refs+=RankedRef(unkey(id),unkey(r.getString("version")),Option(r.getString("publication")),r.getInt("ordinal"),
+          unkey(r.getString("chunk_id")),r.getBoolean("matched"),r.getLong("credit"),distance,r.getDouble("score"),r.getInt("place"))
+      }
+    }
+    val (total,rows)=totals.getOrElse(throw new IllegalStateException("ranking selection did not return its totals"))
+    Ranked(refs.result(),total,if(lexical) CountScope.ExactMatches else CountScope.CandidateWindow,
+      Option.unless(lexical)(limit),Option.unless(lexical)(rows))
   }
   def members[A](c: Connection,request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = {
     val time=request.deadline.start()
@@ -830,7 +862,11 @@ object PostgresRetrieval {
 
   def manifest(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,
     indexing: Option[(IndexingService,IndexingPolicy)]): PostgresRetrieval =
-    new PostgresRetrieval(namespace,profile,candidatesPerLeg,SemanticScan.Exact,indexing,RetrievalLayout.Manifest)
+    manifest(namespace,profile,candidatesPerLeg,indexing,ManifestRankScan.Exact)
+
+  def manifest(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,
+    indexing: Option[(IndexingService,IndexingPolicy)],rankScan: ManifestRankScan): PostgresRetrieval =
+    new PostgresRetrieval(namespace,profile,candidatesPerLeg,SemanticScan.Exact,indexing,RetrievalLayout.Manifest,rankScan)
 
   /** The scope's exit must be the caller transaction's exit: do not catch a refusal there or continue after it. */
   def joint[A](c: Connection,indexes: Seq[PostgresRetrieval])(run: Joint => A): A = {
