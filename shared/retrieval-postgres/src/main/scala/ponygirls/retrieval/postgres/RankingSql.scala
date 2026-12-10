@@ -4,7 +4,7 @@ import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{Clause,Credit,LexPlan,Predicate,TermPlan,WordCandidates}
 
 /** The exact read baseline. All relations below are local to the same selection statement. */
-private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexing: Boolean,allowed: String => String) {
+private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexing: Boolean,allowed: String => String,manifest: Boolean) {
   import Jdbc.*
 
   private val tie="source_key,ordinal,chunk_key"
@@ -19,23 +19,28 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     case SourceOrder.Utf8 => rawKey("s.id")
   }
   private def scoped(scope: RetrievalScope,order: SourceOrder): RetrievalPlan = {
-    val sources=ScopeSql.rankedSources(ns,scope)
+    val sources=ScopeSql.rankedSources(ns,scope,manifest)
     sources.copy(sql=s"SELECT s.*,${sourceKey(order)} AS source_key FROM (${sources.sql}) s")
   }
   private val heads=s"SELECT s.* FROM scoped s WHERE ${allowed("s.owner_keys")}"
-  private def publications(compatible: String): String =
+  private def publications(compatible: String): String = if(manifest)
+    s"""SELECT g.*,g.published AS publication,g.version AS installed_version,g.profile AS installed_profile,$compatible AS compatible
+      FROM scoped g WHERE ${allowed("g.owner_keys")}"""
+  else
     s"""SELECT s.*,g.id AS publication,g.version AS installed_version,g.profile AS installed_profile,$compatible AS compatible
       FROM scoped s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published AND g.source_id=s.id
       WHERE ${allowed("g.owner_keys")}"""
 
   private final case class Pieces(table: String, sources: String, version: String, pin: String, joinOn: String) {
-    def from: String = s"pony_retrieval_$table ch JOIN $sources s ON ch.namespace=s.namespace AND ch.source_id=s.id AND $joinOn"
+    def from: String = s"$table ch JOIN $sources s ON ch.namespace=s.namespace AND ch.source_id=s.id AND $joinOn"
     def identity: String = s"s.id AS source_id,s.source_key,$version AS version,$pin AS publication,ch.ordinal,ch.chunk_id,${rawKey("ch.chunk_id")} AS chunk_key"
   }
-  private val headPieces=Pieces("head_chunks","heads","s.version","NULL::text",if(controlsIndexing) "NOT s.head_parked" else "true")
-  private val parkedPieces=Pieces("parked_chunks","heads","s.version","NULL::text","s.head_parked")
-  private val installedPieces=Pieces("chunks","publications","s.installed_version","s.publication","ch.generation=s.publication")
-  private val allHeads=List(headPieces)++Option.when(controlsIndexing)(parkedPieces)
+  private val chunks=if(manifest) "pony_retrieval_mf_read_chunks" else "pony_retrieval_chunks"
+  private val headPieces=Pieces(if(manifest) chunks else "pony_retrieval_head_chunks","heads","s.version","NULL::text",
+    if(manifest) "ch.generation=s.head_generation" else if(controlsIndexing) "NOT s.head_parked" else "true")
+  private val parkedPieces=Pieces("pony_retrieval_parked_chunks","heads","s.version","NULL::text","s.head_parked")
+  private val installedPieces=Pieces(chunks,"publications","s.installed_version","s.publication","ch.generation=s.publication")
+  private val allHeads=List(headPieces)++Option.when(!manifest && controlsIndexing)(parkedPieces)
 
   private def union(branches: List[RetrievalPlan]): RetrievalPlan = RetrievalPlan(branches.map(_.sql).mkString(" UNION ALL "),branches.flatMap(_.args))
   private def exclusion(terms: Vector[TermPlan]): RetrievalPlan = {
@@ -101,7 +106,9 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     }
     val complete=request.scan match {
       case RankRequest.SemanticScan.BestEffort => "true"
-      case RankRequest.SemanticScan.Completed => "NOT EXISTS(SELECT 1 FROM vector_universe WHERE distance IS NULL)"
+      case RankRequest.SemanticScan.Completed =>
+        "NOT EXISTS(SELECT 1 FROM vector_universe WHERE distance IS NULL)" + (if(manifest)
+          " AND (SELECT count(*) FROM vector_universe)=(SELECT coalesce(sum(chunk_count),0) FROM publications WHERE compatible)" else "")
     }
     val vectors=s"""publications AS MATERIALIZED($pub),wanted AS MATERIALIZED(SELECT (?::vector)::real[] AS coords),
       vector_universe AS MATERIALIZED(SELECT ch.id,${installedPieces.identity},$distance AS distance FROM ${installedPieces.from} WHERE s.compatible),
@@ -122,7 +129,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     val veto=exclusion(request.excluded)
     val candidates=s"""candidates AS MATERIALIZED(
       SELECT ${installedPieces.identity},s.compatible,v.distance,${evaluation.sql} AS word_credit
-      FROM ($unionIds) ids JOIN pony_retrieval_chunks ch ON ch.namespace=? AND ch.id=ids.id
+      FROM ($unionIds) ids JOIN $chunks ch ON ch.namespace=? AND ch.id=ids.id
       JOIN publications s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.publication=ch.generation
       LEFT JOIN vector_universe v ON v.id=ch.id
       WHERE NOT (${veto.sql})),
@@ -183,7 +190,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       val atoms=Vector.newBuilder[RetrievalPlan]
       var number=0
       val code=program.steps.map {
-        case Atom(leaf) => number+=1; atoms+=ScopeSql.filter(leaf); (number,0,0)
+        case Atom(leaf) => number+=1; atoms+=ScopeSql.filter(leaf,manifest); (number,0,0)
         case Both(left,right) => (left,right,1)
         case Either(left,right) => (left,right,0)
       }
@@ -224,7 +231,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
         if(excluded.args.isEmpty) branch
         else {
           // A hit on any piece of the selected head vetoes the whole head for this clause.
-          val veto=if(isHead) s"""NOT EXISTS (SELECT 1 FROM pony_retrieval_${t.table} ch
+          val veto=if(isHead) s"""NOT EXISTS (SELECT 1 FROM ${t.table} ch
             WHERE ch.namespace=s.namespace AND ch.source_id=s.id AND (${excluded.sql}))""" else s"NOT (${excluded.sql})"
           RetrievalPlan(s"${branch.sql} AND $veto",branch.args++excluded.args)
         }

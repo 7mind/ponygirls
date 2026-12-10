@@ -14,7 +14,7 @@ private[postgres] object LexicalColumns {
   def qualified(alias: String): String = names.map(name => s"$alias.$name").mkString(",")
   /** Length-prefixed UTF-8 fields; neither NUL nor an empty field is a delimiter. A single bytea also keeps a
     * page/claim read within the JDBC deadline guard, without a lazy result-set array handle. */
-  private def segmentBytes(fields: Vector[String]): Array[Byte] = {
+  def segmentBytes(fields: Vector[String]): Array[Byte] = {
     val bytes=new ByteArrayOutputStream; val out=new DataOutputStream(bytes)
     fields.foreach { s => val raw=Jdbc.bytes(s); out.writeInt(raw.length); out.write(raw) }
     bytes.toByteArray
