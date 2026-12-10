@@ -4,6 +4,10 @@
 
 Chronicle is separate from Haystack and Manure. The server is Linux-native; the collector CLI supports Linux/macOS discovery, but the managed collector daemon is currently Linux/systemd-user only. Nothing collects sessions until explicitly enabled.
 
+PostgreSQL remains the default. For a disposable simulation with a hand-written server configuration, see
+[Selecting a store](../README.md#selecting-a-store). Memory loses all process state on restart and has no Models
+view or one-shot maintenance commands. The NixOS and Home Manager modules do not render `storage`.
+
 ```bash
 nix develop .#chronicle
 nix build .#chronicle .#chronicle-collector

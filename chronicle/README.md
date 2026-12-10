@@ -191,7 +191,8 @@ matches with context.
 
 ## Configure and run
 
-Copy `config.example.json` outside the store, provision PostgreSQL database/role and pgvector extension permission, then:
+For the default PostgreSQL deployment, copy `config.example.json` outside the store, provision a PostgreSQL
+database and role with pgvector extension permission, then:
 
 ```bash
 java -jar target/chronicle-server.jar password-hash < /protected/password-input > /protected/password-hash
@@ -200,11 +201,11 @@ java -jar target/chronicle-server.jar serve /protected/config.json
 target/native/chronicle-server serve /protected/config.json
 ```
 
-At startup the selected store provides the readiness probe and the last saved embedding adoption, the archive for
-one-shot commands, and the storage bindings for the serving graph. PostgreSQL is the only selectable store today;
-its probe and adoption read share one connection, closed before any reported embedding identity is requested.
+At startup the [selected store](#selecting-a-store) provides the readiness probe and the last saved embedding
+adoption, support for one-shot commands, and the storage bindings for the serving graph. On PostgreSQL the probe
+and adoption read share one connection, closed before any reported embedding identity is requested.
 
-Password helper reads one stdin line (interactive console input is not echoed), outputs `pbkdf2-sha256$600000$BASE64_SALT16$BASE64_DERIVED32`; never pass passwords on argv or put credentials in Nix strings. Restrict credential files to the service account. Endpoint credentials and DB password are required files; explicitly empty model credential files omit Authorization. Model endpoints are full operation URLs. HTTPS with Secure cookies is the default deployment policy; terminate TLS at a trusted reverse proxy and configure EXACT external Origin. Do not expose an unencrypted listener beyond the trusted host/network. Serve UI from explicit `CHRONICLE_WEB_ROOT` (packaged wrapper sets it), same origin as APIs; static file paths are contained including symlinks. API paths are not SPA fallback routes.
+Password helper reads one stdin line (interactive console input is not echoed), outputs `pbkdf2-sha256$600000$BASE64_SALT16$BASE64_DERIVED32`; never pass passwords on argv or put credentials in Nix strings. Restrict credential files to the service account. Model endpoint credentials are required files; explicitly empty model credential files omit Authorization. PostgreSQL also requires a database password file. Model endpoints are full operation URLs. HTTPS with Secure cookies is the default deployment policy; terminate TLS at a trusted reverse proxy and configure EXACT external Origin. Do not expose an unencrypted listener beyond the trusted host/network. Serve UI from explicit `CHRONICLE_WEB_ROOT` (packaged wrapper sets it), same origin as APIs; static file paths are contained including symlinks. API paths are not SPA fallback routes.
 
 For deliberately trusted private-network HTTP, set the exact external Origin and opt in explicitly (all other JSON fields remain required):
 
@@ -214,7 +215,7 @@ For deliberately trusted private-network HTTP, set the exact external Origin and
 
 `allowInsecureHttp` defaults to `false` when omitted. Without it, non-Secure cookies remain restricted to HTTP with both a loopback listener and loopback Origin. The opt-in does not restrict hosts to RFC1918 addresses: the operator must ensure the network is private/trusted. Plaintext exposes passwords, session cookies, tokens and archived data to network observers; prefer TLS. The session cookie is then `chronicle_session`, without the HTTPS-only `__Host-` prefix of the `__Host-chronicle` that HTTPS deployments set (the server reads only its mode's name), and retains HttpOnly and SameSite=Strict, but must omit Secure for HTTP. Exact-Origin/CSRF and cookie/bearer separation remain enforced. For NixOS use `smind.services.chronicle.allowInsecureHttp = true` with an `http://` `publicUrl`; the module selects non-Secure cookies only for HTTP, retains a loopback backend and opens no firewall ports. Existing `loopbackDevelopment` remains loopback-only. Rebuild the packaged native server from patched sources before deploying this new field; changing JSON alone cannot update an old binary.
 
-Users are stable IDs/logins in config (an ID of 1 to 128 characters, a login of 1 to 128 characters without control characters; another configuration is refused); runtime registration exists only as the opt-in imperative accounts below. Password hashes use the shared `ponygirls.auth.Password` format; Chronicle's CLI remains compatible. Restart applies config changes, persistently removes browser sessions for disabled/removed users or changed password hashes, and live enabled checks prevent disabled users' data being shared. Browser sessions and hashed agent tokens survive ordinary server restarts. **New browser sessions have no server-side idle/absolute expiration**; `sessionTtlSeconds` remains a legacy JSON/constructor compatibility input and does not control authorization lifetime. The host-only HttpOnly cookie uses the shared400-day browser persistence interval and refreshes on authenticated settings/use; a browser can still cap/evict it. `/api/session/refresh` only revalidates and refreshes that cookie, not a server TTL. Migration020 deletes expired legacy sessions before promoting still-live ones to nonexpiring sessions; expired/logged-out sessions require fresh sign-in and are never revived by restart or refresh. Since migration 034 the browser sessions are rows of the shared account library's table `ponygirls_account_sessions`, each bound to the password hash it was made with, and since migration 035 the tokens, issued and configured, are rows of its table `ponygirls_account_tokens`; `ch_users` is the projection of the directory that every check of a session or token also reads. Each move, its offline step and its way back are in operations: [the sessions](docs/operations.md#browser-sessions-on-the-shared-account-tables-migration-034), [the tokens](docs/operations.md#tokens-on-the-shared-account-tables-migration-035).
+Users are stable IDs/logins in config (an ID of 1 to 128 characters, a login of 1 to 128 characters without control characters; another configuration is refused); runtime registration exists only as the opt-in imperative accounts below. Password hashes use the shared `ponygirls.auth.Password` format; Chronicle's CLI remains compatible. Live enabled checks prevent disabled users' data being shared. On PostgreSQL, restart applies configuration changes and persistently removes browser sessions for disabled/removed users or changed password hashes; other browser sessions and hashed agent tokens survive ordinary restarts. Memory sessions and tokens do not survive a restart. **New browser sessions have no server-side idle/absolute expiration**; `sessionTtlSeconds` remains a legacy JSON/constructor compatibility input and does not control authorization lifetime. The host-only HttpOnly cookie uses the shared400-day browser persistence interval and refreshes on authenticated settings/use; a browser can still cap/evict it. `/api/session/refresh` only revalidates and refreshes that cookie, not a server TTL. Migration020 deletes expired legacy sessions before promoting still-live ones to nonexpiring sessions; expired/logged-out sessions require fresh sign-in and are never revived by restart or refresh. Since migration 034 the browser sessions are rows of the shared account library's table `ponygirls_account_sessions`, each bound to the password hash it was made with, and since migration 035 the tokens, issued and configured, are rows of its table `ponygirls_account_tokens`; `ch_users` is the projection of the directory that every check of a session or token also reads. Each move, its offline step and its way back are in operations: [the sessions](docs/operations.md#browser-sessions-on-the-shared-account-tables-migration-034), [the tokens](docs/operations.md#tokens-on-the-shared-account-tables-migration-035).
 
 The common login/settings boundary is `/api/account/v1` ([contract](CONTRACT.md#account-http-v1-independent-of-baboon-domain-version)). Settings lists immutable configured tokens and lets the owner issue/revoke runtime tokens using Chronicle's `Ingest`, `Read`, `Raw` scopes; Raw requires Read. Browser sessions never authenticate as bearer tokens, and bearer tokens cannot access settings. Both HTTP and existing WS token mutations share the owner mutation lock and enforce current session/user authority. Account mutations also bind the displayed user’s `actor` to the cookie owner through `X-Account-Actor`, preventing a different-tab account switch from redirecting an action. Issued secrets are returned once, never recovered from list/receipt responses. Do not automatically retry HTTP mint after a lost acknowledgement: refresh the list, revoke the uncertain token, and deliberately issue a replacement. WS request-ID receipt/replay semantics remain unchanged. Password sign-in, on both login routes and with imperative accounts on or off, is limited per client (10 attempts a minute that do not end signed in; an IPv6 /64 is one client) and its verification bounded (two at a time, sixteen waiting, then 503 with `Retry-After`) ([sign-in limits](CONTRACT.md#account-http-v1-independent-of-baboon-domain-version)); a connection from a loopback address is taken to be the local reverse proxy, so its `X-Forwarded-For` is believed (the right-most element is the client): an edge that forwards to the loopback listener must overwrite any forwarding header a client sent (the Nix modules' proxies do), and the backend port must not be reachable by untrusted local users, who could otherwise choose their bucket. The proxy must preserve the external Host header matching `allowedOrigin` for account routes.
 
@@ -222,13 +223,41 @@ The dashboard's Models view (Activity, Models) reads `/api/models/v1` ([contract
 
 **Imperative accounts (off by default).** `accounts.enabled` in the server configuration ([keys](CONTRACT.md#server-json-config), [routes and semantics](CONTRACT.md#imperative-accounts-self-signup-admin-enrollment)) is the explicit master switch for accounts created at runtime: self-signup (`accounts.signup.enabled`; with `requireApproval`, the default, an application has no access until an administrator approves it), administrator invitations (`accounts.enrollment.enabled`), TOTP-based password recovery, optional TOTP at login, and administration by users with `users[].admin` or an imperative admin flag. Configured users are unchanged: their credentials stay in configuration and they cannot be edited through the API. An imperative user is a regular Chronicle user — own archive, tokens, group invitations by its username — so enabling signup without approval admits everyone who can reach the origin; an administrator should confirm an applicant's identity out of band, because username and e-mail are self-asserted and never verified. Usernames are permanent and never reused, including ids and logins of users removed from configuration; a configured id/login that collides with an existing imperative account fails startup. **Master off suspends**: imperative users cannot sign in, their sessions are deleted at the next start and their tokens are refused but kept; switching it on again restores them. Setting only `signup.enabled`/`enrollment.enabled` to false stops new accounts and invitations and leaves existing accounts working. To destroy an account's access rather than suspend it, disable it in user management. The CLI `login` cannot supply a TOTP code, so an account that requires TOTP at login uses API tokens for the CLI. Operational notes: the key file (`accounts.keyFile`; the Home Manager module provisions `credentials/accounts.key`, the NixOS module loads `accounts.keyFile` as a systemd credential) is a runtime secret like the password-hash files; the reverse proxy must set `X-Forwarded-For` for per-address limits (the Nix modules do); rolling back to a server older than this feature disables imperative users until the newer server starts again (a rollback that is closed once an embedding space of the form `text` is registered: [the one-way step](docs/operations.md#vectors-of-a-text-space-migration-044)).
 
+## Selecting a store
+
+Set `storage` in the server's JSON file to `postgresql` (the default if omitted) or `memory`. `mongodb` and
+`clickhouse` are recognized but refused in `config`; any other value, including `null`, is invalid. The NixOS and
+Home Manager modules do not render `storage`; their generated configurations continue to select PostgreSQL.
+
+PostgreSQL requires `jdbcUrl`, `databaseUser`, `databasePasswordFile` and `databaseLimits`, with the existing rules
+for the optional pool sizing and start wait inside `databaseLimits`. For `memory` omit all four, or supply the whole
+block: supplied settings are validated just as on PostgreSQL, but no database is contacted and no database password
+file is read. The usual user, HTTP and model configuration still applies.
+
+`memory` is for product simulations. `serve` runs the worker and `serve-standby` serves the writable API without
+indexing workers. Sessions, uploads, account state, indexing and other writes are kept only within that process;
+a restart begins empty. There is no Models view (no routes or readings loop). `migrate`, `reseed-claim-order` and
+`count-embedding-change` refuse with `config` in their own stages: the memory store keeps nothing between processes.
+A declared embedding identity is adopted at each start. A reported block asks its service at each start and, with
+no saved adoption to fall back to, fails `model-identity-unknown` if the service does not answer. Until Chronicle
+moves search to the shared port, memory keeps its own simple rules: folded unstemmed words without query syntax in
+the published-piece index, and folded substring matching in the Archive's Lexical mode.
+
+The `config` refusals for the unfinished stores list the remaining work:
+
+- **ClickHouse:** accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement, second-space rules and stored vector forms; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
+- **MongoDB:** the archive index and embedding progress; ended-run embedding-part retirement, second-space rules and stored vector forms; bounded Activity and hints; serving wiring.
+
+Neither unfinished store is required to keep Models readings. The store-specific sections below describe the parts
+that are already built and the limits that remain.
+
 ## Chronicle in-memory storage
 
 `chronicle.storage.memory.MemoryStorage` assembles the existing in-memory implementations without a database. It
 receives the configuration's storage limits, profile catalog, clock, upload policy, raw window size and job budget.
-Run `lifecycle.start` before serving. Requests and the worker share the same archive. No data survives a restart.
-This promotion does not select the store in the graph and does not complete the gaps below. `Database` itself is a
-PostgreSQL resource, not a port. The other graph nodes that depend on the database do so through these surfaces.
+The server runs `lifecycle.start` before serving. Requests and the worker share the same archive. No data survives
+a restart. `Database` itself is a PostgreSQL resource, not a port. The serving graph reaches the memory store
+through the surfaces below.
 
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |
@@ -256,11 +285,8 @@ PostgreSQL resource, not a port. The other graph nodes that depend on the databa
 
 **Change outside Chronicle.** `shared/service-auth/src/main/scala/ponygirls/auth/MemoryAccountLifecycle.scala`
 provides the read-only wrong-key count over the caller's memory account unit. `MemoryAccountLifecycleSuite` covers
-active, pending and disabled rows. The shared memory model/manifest implementations are already
-available; graph/configuration selection and the dashboard's storage-neutral assembly are not part of this promotion. The
-selection unit must avoid `Main`'s current `awaitDatabase` / `EmbeddingLedger.saved` preflight for memory, supply the
-resolved catalog, and call `lifecycle.start` before serving. `ServingModels` currently takes the PostgreSQL-specific
-`ModelMeasurements` directly; allow memory wiring to consume the neutral readings, history and probe surfaces.
+active, pending and disabled rows. Shared memory model/manifest implementations exist but Chronicle's memory store
+does not wire them or mount `ServingModels`.
 
 **Units of work.** One reentrant archive lock guards archive, accounts, authorization, queues, uploads and epoch
 state. A write unit takes an undo snapshot under that lock: immutable values are shared, mutable records and
@@ -290,9 +316,8 @@ records and holds, the annotation ledger and the accepted work of a run), and A3
 in parts and made the source's published one by one unit, incremental versions of a lineage, the passages and chunks
 a view reads, retirement, and the upkeep of what publications leave; and the first part of A4b, search: the rows a
 published generation contributes to it, the lexical rule and the port `SearchIndex` under a scope of sessions (the
-archive index is the second part, A4b-2). **No configuration selects it and `Main`
-does not name it**: PostgreSQL is the
-only store a deployment can run on until the design's slice A7. Its code names no PostgreSQL class, `java.sql` type
+archive index is the second part, A4b-2). `storage: clickhouse` is refused; see [Selecting a store](#selecting-a-store).
+Its code names no PostgreSQL class, `java.sql` type
 or SQL of PostgreSQL. A server on it would have no Models view (`docs/operations.md`, "The Models view"): the store
 of the models' readings and the ledger of adopted manifests are not built for it, so its wiring has to bind the view
 absent (`ModelsMount.Absent`): no route, no loop that writes readings, and the dashboard's Activity section is the
@@ -1551,8 +1576,7 @@ account units, run authorization, owner mutations and rebuild, part uploads and 
 index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the embedding
 parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
-**No configuration selects it and `Main` does not name it**:
-PostgreSQL is the only store a deployment can run on.
+`storage: mongodb` is refused; see [Selecting a store](#selecting-a-store).
 
 ```scala
 // One store for a process and a database.

@@ -166,7 +166,7 @@ object IdentityCases extends munit.Assertions {
           override def claimInLane(profiles: Set[String],scope: ClaimScope,lease: Int,lane: ClaimLane): ClaimOutcome = { claims.incrementAndGet(); super.claimInLane(profiles,scope,lease,lane) }
         })}
       })
-      server <- Main.served(file,workersEnabled,watched,module,PostgresTestGraph.activation).start
+      server <- Main.served(file,workersEnabled,watched,module).start
       listened <- IO.race(listening.get,server.join).timeout(bound).flatMap {
         case Left(listened) => IO.pure(listened)
         case Right(outcome) => IO.raiseError(new AssertionError(s"the server ended before it listened: $outcome; its lines: ${logged.asScala.mkString(" | ")}"))

@@ -9,7 +9,7 @@ import ponygirls.retrieval.AdoptedManifest
   * The process runs the read in the identity stage's blocking step and releases the resource before asking the
   * service or building anything. `command` opens a separate archive with the resolved configuration and identity. */
 private[chronicle] final class StoreProcess(val waited: Resource[IO,() => Option[AdoptedManifest]],
-    val command: (Config,EmbeddingResolution,String => Unit) => Resource[IO,CommandArchive])
+    val command: Option[(Config,EmbeddingResolution,String => Unit) => Resource[IO,CommandArchive]])
 
 private[chronicle] final class CommandArchive(val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
     val count: (List[String],String => Unit) => IO[Boolean])
@@ -27,7 +27,11 @@ private[chronicle] object CommandArchive {
 
 private[chronicle] object StoreModules {
   // Explicit registration for native executables. The same choice supplies the start and the serving graph.
-  val production: Module = ChroniclePlugin ++ PostgresStore
+  val production: Module = new ModuleDef {
+    include(ChroniclePlugin)
+    include(PostgresStore)
+    include(MemoryStore)
+  }
 
   def process(file: ConfigFile,graph: Module,activation: Activation): Resource[IO,StoreProcess] =
     ChronicleInjector().produceGet[StoreProcess](graph ++ new ModuleDef {
