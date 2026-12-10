@@ -6,6 +6,8 @@ import java.util.UUID
 abstract class RebuildRetirementContract(adapter: StoreAdapter) extends munit.FunSuite {
   override val munitTimeout=adapter.caseBound(super.munitTimeout)
   protected def withArchive(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  /** A case that needs parts of the archive: it is a case of the stores that have them. */
+  private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
   private def publish(archive: SessionArchive): Claim = {
     val claim=archive.claim(archive.knownProfiles,ClaimScope.Owner("a"),300).get
     val chunks=Fragments.split(claim.messages.decoded).map(chunk => IndexedChunk(chunk.copy(sessionId=claim.sessionId,summary="synthetic problem"),List(1.0,0.0,0.0)))
@@ -29,7 +31,7 @@ abstract class RebuildRetirementContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals((retired,preserved),(Some("indexed-view-retired"),true))
     assertEquals(f.reindex.status("a",id),ReindexStatusResult(id,plan.targetProfile,1,0,1,0,0))
   }}
-  test("MR.R7 (A3.1): an owner's mass retry and a renewed job that fails retire nothing: the published generation of the renewed session, the generation before it and those of another session of the owner read by their pins, and nothing is left for retirement; the publication by the renewed job's run then retires every earlier generation of its session and none of the other session's; a later publication of the session retires nothing more") { withArchive { f =>
+  on(StorePart.UnchangedEpochCohort)("MR.R7 (A3.1): an owner's mass retry and a renewed job that fails retire nothing: the published generation of the renewed session, the generation before it and those of another session of the owner read by their pins, and nothing is left for retirement; the publication by the renewed job's run then retires every earlier generation of its session and none of the other session's; a later publication of the session retires nothing more") { withArchive { f =>
     def pinned(session: UUID,view: ContentView): Either[String,Boolean] = scala.util.Try(f.chunks("a",session,view)).fold({ case error: DomainError => Left(error.code); case other => throw other },read => Right(read.chunks.nonEmpty))
     // Another session of the owner, published.
     val other=f.archive.ingest("a",Fixtures.snapshot())

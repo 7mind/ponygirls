@@ -228,11 +228,12 @@ final class MongoPurgeTest extends munit.FunSuite {
         "reseedClaimOrder" -> (() => assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0))))),
       classOf[SessionReads] -> (Set("session", "readSession", "messages", "pageChunks", "locateMessage"), List(
         "statuses" -> (() => assertEquals(storage.statuses(owner, 0, 1), StatusResult(Nil, 0))))),
-      classOf[OwnerMutations] -> (Set("mutate", "groups", "receipt", "profileSwitchPlan"), List(
+      // The plan and the apply of the owner's mass retry are not built on this storage and look up no job.
+      classOf[OwnerMutations] -> (Set("mutate", "groups", "receipt", "profileSwitchPlan", "massRetryPlan"), List(
         "retryFailedPlan" -> (() => assertEquals(retryPlan.counts, RetryFailedCounts(0L, 0L, 0L, 0L, 0L, 0L, 0L))),
         "reindexPlan" -> (() => assertEquals(rebuildPlan.heads, 0L)),
         "reindexStatus" -> (() => assertEquals(storage.mutations.reindexStatus(owner, rebuild)(_ => ()).superseded, 1L)))),
-      classOf[OwnerUnit] -> (Set("receipted", "attempt", "memberships", "created", "held", "owns", "members", "invitations", "invited", "invitation", "accepted", "removed", "deleted"), List(
+      classOf[OwnerUnit] -> (Set("receipted", "attempt", "memberships", "created", "held", "owns", "members", "invitations", "invited", "invitation", "accepted", "removed", "deleted", "massRetry"), List(
         "purge" -> (() => assert(storage.mutations.mutate(owner)(_.purge(receipt.sessionId)))),
         "retryJob" -> (() => refuses("not-found")(storage.mutations.mutate(owner)(_.retryJob(claim.jobId)))),
         "retryFailed" -> (() => {
