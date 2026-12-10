@@ -104,15 +104,16 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
   private val compatible="g.profile=? AND g.space=?"
   private def profileArgs(profile: RetrievalProfile): List[Value] = List(profile.id,profile.space.id)
   private def completionBase(request: RankRequest,profile: RetrievalProfile): RetrievalPlan = {
-    val src=scoped(request.scope,request.sourceOrder)
+    val src=ScopeSql.rankedSources(ns,request.scope,manifest)
     RetrievalPlan(s"WITH scoped AS MATERIALIZED(${src.sql}),publications AS MATERIALIZED(${publications(s"($compatible)")})",
       src.args++profileArgs(profile))
   }
   def countSlots(request: RankRequest,profile: RetrievalProfile,cap: Long): RetrievalPlan = {
     val base=completionBase(request,profile)
-    RetrievalPlan(base.sql+""" SELECT count(*) AS slots FROM (
-      SELECT 1 FROM publications p CROSS JOIN LATERAL generate_series(1,p.chunk_count) slots
-      WHERE p.compatible LIMIT ?) bounded""",base.args:+cap)
+    // Every nonempty install contributes at least one slot, so the first cap such installs suffice.
+    // Sum their declared counts without expanding slots or consulting any range or vector payload.
+    RetrievalPlan(base.sql+""" SELECT least(coalesce(sum(chunk_count),0),?) AS slots FROM (
+      SELECT p.chunk_count FROM publications p WHERE p.compatible AND p.chunk_count>0 LIMIT ?) bounded""",base.args++List(cap,cap))
   }
   def approximate(request: RankRequest,profile: RetrievalProfile,wanted: VectorText): RetrievalPlan = {
     val base=completionBase(request,profile)
@@ -132,35 +133,19 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       WHERE ch.namespace=? AND ${predicate(dims,"ch.embedding")}
       ORDER BY ${expression(dims,"ch.embedding")} <=> ${expression(dims,"?::vector")} LIMIT $legSize""",base.args++List(ns,wanted))
   }
-  def integrity(request: RankRequest,profile: RetrievalProfile): RetrievalPlan = {
-    val base=completionBase(request,profile)
-    val dims=profile.space.dimensions
-    // Dense ranges prove uniqueness of (install, logical ordinal). Each range must resolve every
-    // slot to a readable vector; neither the HNSW index nor the number of hits certifies this.
-    base.copy(sql=base.sql+s""", coverage AS (
-      SELECT r.*,lag(r.first::bigint+r.count,1,0::bigint) OVER(PARTITION BY r.token ORDER BY r.first) AS previous
-      FROM publications p JOIN pony_retrieval_mf_ranges r ON r.namespace=p.namespace AND r.token=p.publication
-      WHERE p.compatible
-    ) SELECT NOT EXISTS(
-      SELECT 1 FROM publications p WHERE p.compatible AND p.chunk_count<>coalesce((
-        SELECT r.first::bigint+r.count FROM pony_retrieval_mf_ranges r WHERE r.namespace=p.namespace AND r.token=p.publication
-        ORDER BY r.first DESC LIMIT 1),0)
-    ) AND NOT EXISTS(
-      SELECT 1 FROM coverage r WHERE r.first<>r.previous OR r.count<>(
-        SELECT count(*) FROM ${ManifestVectorIndex.relation} ch WHERE ch.namespace=r.namespace AND ch.part=r.part
-          AND ch.slot>=r.part_first AND ch.slot<r.part_first+r.count
-          AND vector_dims(ch.embedding)=$dims AND vector_norm(ch.embedding)>0)
-    ) AS complete""")
-  }
   private def retained(picks: Vector[RankCompletion.Pick]): RetrievalPlan = {
     // Install tokens are adapter-generated UUIDs, never caller IDs; ordinal is the translated dense slot.
     val tokens=picks.iterator.map(_.publication).mkString(",")
     RetrievalPlan("""unnest(string_to_array(?,','),?::int[]) AS selected(publication,ordinal)
       JOIN publications s ON s.publication=selected.publication AND s.compatible
+        AND selected.ordinal>=0 AND selected.ordinal<s.chunk_count
       JOIN pony_retrieval_mf_ranges r ON r.namespace=s.namespace AND r.token=s.publication
-        AND selected.ordinal>=r.first AND selected.ordinal<r.first+r.count
-      JOIN pony_retrieval_mf_pieces ch ON ch.namespace=r.namespace AND ch.part=r.part
-        AND ch.slot=r.part_first+(selected.ordinal-r.first)""",List(tokens,Ints(picks.map(_.ordinal))))
+        AND selected.ordinal>=r.first AND selected.ordinal<r.first::bigint+r.count
+      LEFT JOIN LATERAL (
+        SELECT p.* FROM pony_retrieval_mf_pieces p WHERE p.namespace=r.namespace AND p.part=r.part
+          AND r.first>=0 AND r.first::bigint+r.count<=s.chunk_count
+          AND p.slot=r.part_first+(selected.ordinal-r.first) OFFSET 0
+      ) ch ON true""",List(tokens,Ints(picks.map(_.ordinal))))
   }
   private def semantic(request: RankRequest,sources: RetrievalPlan,profile: RetrievalProfile,wanted: VectorText,
     selection: Option[Vector[RankCompletion.Pick]]): RetrievalPlan = {
@@ -179,8 +164,11 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       case SemanticWindow.Chunks => "SELECT * FROM vector_universe WHERE distance IS NOT NULL"
       case SemanticWindow.Sources => s"SELECT DISTINCT ON(source_key) * FROM vector_universe WHERE distance IS NOT NULL ORDER BY source_key,distance,$byOrdinal"
     }
+    // Each retained logical slot must resolve once, to a readable stored vector. Neither duplicate
+    // picks nor overlapping ranges may make up for a missing slot. No other range/payload is certified.
     val complete=selection.map(picks =>
-      s"(SELECT count(*) FROM nearest)=${picks.size} AND NOT EXISTS(SELECT 1 FROM nearest WHERE distance IS NULL)"
+      s"""(SELECT count(*)=${picks.size} AND count(DISTINCT (publication,ordinal))=${picks.size}
+        AND count(distance)=${picks.size} FROM nearest)"""
     ).getOrElse(request.scan match {
       case RankRequest.SemanticScan.BestEffort => "true"
       case RankRequest.SemanticScan.Completed =>
