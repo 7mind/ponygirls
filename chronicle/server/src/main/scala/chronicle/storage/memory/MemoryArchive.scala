@@ -147,7 +147,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** What the claim's rule changes of the queue (MemoryClaims). */
   private val queue=new MemoryQueue {
     def snapshot: QueueSnapshot = queueSnapshot
-    def supersede(job: UUID): Unit = MemoryArchive.this.supersede(jobs(job))
+    def supersede(ids: List[UUID]): Unit = queueUnit(ids.foreach(id => MemoryArchive.this.supersede(jobs(id))))
     def exhaust(job: UUID): Unit = { val j=jobs(job); j.state=JobState.Failed; j.error=Some("lease-exhausted"); j.until=None; j.claim=j.claim.copy(fence=j.claim.fence+1); failedStages.remove(job); () }
     // The job's last failure and its count stay.
     def take(job: UUID,pair: ClaimRule.Pair,charge: Int,leaseSeconds: Int,facts: Option[ClaimFacts]): Claim = {
@@ -163,7 +163,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected val failedStages=mutable.Map.empty[UUID,IndexingStage]
   protected val partials=mutable.Map.empty[(UUID,UUID,Long,Int),(Int,AnnotationPartial)]
   protected val activeChains=mutable.Map.empty[(UUID,UUID,Long,Int),Option[UUID]]
-  def retryJob(jobId: UUID): Unit = locked {
+  def retryJob(jobId: UUID): Unit = queueUnit {
     val job=jobs(jobId)
     // Jobs.retry: for an enabled owner whose indexing is on.
     Check(enabled(job.claim.owner),"unauthorized","owner disabled"); Check(eligibility(job.claim.owner)._1,"forbidden","indexing is disabled for this account")
@@ -285,7 +285,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       }
     }
   }
-  def discardPartial(claim: Claim,key: CheckpointKey): Unit = locked {
+  def discardPartial(claim: Claim,key: CheckpointKey): Unit = annotation {
     authorized(claim,true)
     val slot=(claim.jobId,claim.runId,annotationEpochs.getOrElse(claim.jobId,0L),key.window)
     partials-=slot; activeChains.updateWith(slot)(_.map(_ => None)); ()
@@ -327,7 +327,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     Check(valid(claim),"stale-claim","indexing claim is no longer current")
     publications.content(claim)
   }
-  def discardCheckpoints(claim: Claim,stage: IndexingStage,window: Int): Int = locked {
+  def discardCheckpoints(claim: Claim,stage: IndexingStage,window: Int): Int = atomic {
     Check(valid(claim),"stale-claim","indexing claim is no longer current")
     val slots=acceptedWork.keys.filter(slot => slot._1==claim.jobId && slot._2==claim.runId && slot._3==stage && slot._4==window).toList
     acceptedWork--=slots
@@ -343,17 +343,28 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     acceptedWork(slot)=(key.inputHash,value)
     if(key.stage==IndexingStage.Annotation) { partials.filterInPlace((slot,_) => !(slot._1==claim.jobId && slot._4==key.window)); activeChains.filterInPlace((slot,_) => !(slot._1==claim.jobId && slot._4==key.window)) }
   }
-  /** Loss of the time budget while waiting is a refusal to start, not a late failure record. */
+  /** Waiting for the lock can refuse admission. Once admitted, check at the commit boundary inside
+    * the undo unit: even a late write that finished under the lock has not taken effect. */
   private def within[A](operation: MemoryWrite,deadline: Deadline)(work: => A): A = {
-    def refused(): Nothing = throw StorageFailure(StorageFailureClass.Unavailable,None,new java.util.concurrent.TimeoutException(s"in-memory storage deadline: $operation"))
+    def expired(kind: StorageFailureClass): Nothing =
+      throw StorageFailure(kind,None,new java.util.concurrent.TimeoutException(s"in-memory storage deadline: $operation"))
+    def stillWithin(): Unit = if(deadline.isOverdue()) expired(StorageFailureClass.DeadlineExceeded)
     val remaining=deadline.timeLeft.toNanos
-    if(remaining<=0 || !lock.tryLock(remaining,NANOSECONDS)) refused()
-    try { if(deadline.isOverdue()) refused(); work } finally lock.unlock()
+    if(remaining<=0 || !lock.tryLock(remaining,NANOSECONDS)) expired(StorageFailureClass.Unavailable)
+    try {
+      if(deadline.isOverdue()) expired(StorageFailureClass.Unavailable)
+      writing(operation)(queueUnit {
+        stillWithin()
+        val answer=work
+        stillWithin()
+        answer
+      })
+    } finally lock.unlock()
   }
   /** The record of `c`'s attempt that an earlier try left, read again: the job stands under the claim's fence and run
     * as `left` says. */
   private def recorded[A](c: Claim)(left: PartialFunction[Job,A]): Option[A] = jobs.get(c.jobId).filter(_.claim==c).collect(left)
-  def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: scala.concurrent.duration.Deadline): TransientOutcome = within(MemoryWrite.HoldTransient,deadline)(writing(MemoryWrite.HoldTransient) {
+  def holdTransient(c: Claim,stage: Option[IndexingStage],deadline: scala.concurrent.duration.Deadline): TransientOutcome = within(MemoryWrite.HoldTransient,deadline) {
     if(!valid(c)) recorded(c) {
       case j if j.state==JobState.Queued && j.error.contains(Jobs.transientCode) => TransientOutcome.Held(j.consecutive,j.until.get)
       case j if j.state==JobState.Failed && j.error.contains(Jobs.transientCode) => TransientOutcome.Exhausted(j.consecutive)
@@ -368,8 +379,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
           j.state=JobState.Queued; j.until=Some(end); j.completed=0; j.total=None; record(consecutive); TransientOutcome.Held(consecutive,end)
       }
     }
-  })
-  def holdProvider(c: Claim,failure: ProviderFailure,deadline: scala.concurrent.duration.Deadline): ProviderOutcome = within(MemoryWrite.HoldProvider,deadline)(writing(MemoryWrite.HoldProvider) {
+  }
+  def holdProvider(c: Claim,failure: ProviderFailure,deadline: scala.concurrent.duration.Deadline): ProviderOutcome = within(MemoryWrite.HoldProvider,deadline) {
     val code=failure.code.take(64)
     if(targeted(c) && !admitted(c)) { if(park(c)) ProviderOutcome.Parked else ProviderOutcome.Ended }
     else if(!valid(c)) recorded(c) {
@@ -386,7 +397,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
           j.state=JobState.Queued; j.until=Some(end); j.completed=0; j.total=None; record(consecutive,refund); ProviderOutcome.Held(consecutive,end)
       }
     }
-  })
+  }
   protected val published = mutable.Map.empty[UUID,(ContentView,IngestRequest,String)]
   protected final case class Publication(sessionId: UUID,view: ContentView,format: Option[PassageFormat],chunks: List[IndexedChunk],problems: Option[MemoryPublication])
   private val revisions=mutable.Map.empty[(UUID,Int),IngestRequest]
@@ -431,18 +442,25 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private def annotation[A](work: => A): A = locked {
     MemoryUnit.run(MemoryUnit.together(keepAnnotation(),publications.keepCheckpointHashes()))(work)
   }
+  private def keepJobs(): () => Unit = {
+    val queue=jobs.iterator.map((id,job) => id -> job.copy()).toList
+    () => { jobs.clear(); jobs++=queue; () }
+  }
+  private def queueUnit[A](work: => A): A = locked {
+    import MemoryUnit.*
+    run(together(keepJobs(),map(waiting),map(targets),map(failedStages),map(annotationEpochs),map(partials),map(activeChains)))(work)
+  }
   // Immutable payloads and rows are shared by the snapshot; independently mutable rows and work markers are saved by value.
   private def keepArchive(): () => Unit = {
     import MemoryUnit.*
     val (security,indexing,profiles,registered,ready)=(securityEpoch,indexingEpoch,catalog,registry,started)
     val headers=sources.iterator.map((key,head) => key -> head.copy()).toList
-    val queue=jobs.iterator.map((id,job) => id -> job.copy()).toList
     val cohorts=rebuilds.iterator.map((key,row) => key -> row.copy(completed=mutable.Set.from(row.completed),retirement=mutable.Set.from(row.retirement))).toList
     val attempts=jobs.valuesIterator.collect { case j if j.claim.attempt.isInstanceOf[MemoryAttempt] => attemptOf(j.claim).kept() }.toList
     together(
       () => { securityEpoch=security; indexingEpoch=indexing; catalog=profiles; registry=registered; started=ready },
-      () => { sources.clear(); sources++=headers; jobs.clear(); jobs++=queue; rebuilds.clear(); rebuilds++=cohorts; attempts.foreach(_()) },
-      map(users),map(targets),map(indexingChoices),owned.kept(),keepAdditionalSharing(),
+      () => { sources.clear(); sources++=headers; rebuilds.clear(); rebuilds++=cohorts; attempts.foreach(_()) },
+      keepJobs(),map(users),map(targets),map(indexingChoices),owned.kept(),keepAdditionalSharing(),
       map(receipts),map(revisions),map(revisionIdentities),map(rawRevisions),map(waiting),map(failedStages),keepAnnotation(),
       map(published),map(generations),contents(retired),contents(retirementQueue),contents(removed),map(purgedContent),
       map(continuations),contents(spaceChanges),publications.kept(),memoryUploads.kept())
@@ -634,7 +652,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** A claim's second unit, which a case can make the store fail: what the claim ends `lease-exhausted`, and its take. */
   protected def write[A](operation: MemoryWrite,changed: A => Option[Boolean])(unit: => A): A = unit
   private def writing[A](operation: MemoryWrite)(unit: => A): A = write[A](operation,_ => None)(unit)
-  private def taking(unit: => Option[Claim]): Option[Claim] = write(MemoryWrite.Claim,(taken: Option[Claim]) => Some(taken.nonEmpty))(unit)
+  private def taking(unit: => Option[Claim]): Option[Claim] = write(MemoryWrite.Claim,(taken: Option[Claim]) => Some(taken.nonEmpty))(queueUnit(unit))
   /** The claim's owner is enabled and has the claim's target (PostgresArchive.ownerIndexing), whatever its indexing. */
   private def targeted(c: Claim): Boolean = enabled(c.owner) && target(c.owner)==OwnerTarget(c.profile,c.targetEpoch)
   private def valid(c: Claim): Boolean =
@@ -651,19 +669,19 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     }
     holds
   }
-  def progress(c: Claim,completedWindows: Int,totalWindows: Int): Boolean = locked {
+  def progress(c: Claim,completedWindows: Int,totalWindows: Int): Boolean = queueUnit {
     Check(completedWindows>=0 && totalWindows>=completedWindows,"invalid","invalid indexing progress")
     if(!valid(c)) false else {
       val j=jobs(c.jobId)
       if(j.completed>completedWindows || j.total.exists(_!=totalWindows)) false else { j.completed=completedWindows; j.total=Some(totalWindows); true }
     }
   }
-  def defer(c: Claim,totalWindows: Int): Boolean = locked {
+  def defer(c: Claim,totalWindows: Int): Boolean = queueUnit {
     if(!valid(c)) false else if(headRevision(c)>c.revision) { val j=jobs(c.jobId); supersede(j); j.total=Some(totalWindows); false } else {
       val j=jobs(c.jobId); j.state=JobState.Queued; j.attempts-=1; j.until=None; j.claim=j.claim.copy(fence=j.claim.fence+1); j.completed=0; j.total=Some(totalWindows); true
     }
   }
-  def renew(c: Claim,leaseSeconds: Int): Boolean = locked {
+  def renew(c: Claim,leaseSeconds: Int): Boolean = queueUnit {
     Check(leaseSeconds>0,"invalid","invalid claim lease")
     // An attempt that committed progress ends its job's run of consecutive failures.
     if(!valid(c)) false else { val j=jobs(c.jobId); j.until=Some(now.plusSeconds(leaseSeconds)); if(attemptOf(c).progressed) j.consecutive=0; true }
@@ -704,11 +722,12 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     acceptedWork--=removable; publications.unnamed(removable)
   }
   /** The source's retirements, then the embedding parts of the claim's run if it has ended (PostgresArchive.retire). */
-  def retire(c: Claim): Unit = locked { retireSource(c.sessionId); removeEndedParts(Some((c.jobId,c.runId))) }
+  def retire(c: Claim): Unit = atomic { retireSource(c.sessionId); removeEndedParts(Some((c.jobId,c.runId))) }
   def publicationParent(c: Claim): Option[PublicationParent] = locked(publications.parent(c))
   /** What the publications read and change of this archive (MemoryPublications.Archive). */
   protected def makePublications(archive: MemoryPublications.Archive): MemoryPublications = new MemoryPublications(config,archive)
   protected lazy val publications=makePublications(new MemoryPublications.Archive {
+    def unit[A](work: => A): A = atomic(work)
     def current(claim: Claim): Boolean = valid(claim)
     def leased(claim: Claim): Boolean = jobs.get(claim.jobId).exists(j => j.claim==claim && MemoryArchive.this.leased(j))
     def requirePolicy(claim: Claim): Unit = Check(catalog.resolve(claim.profile).policy==IndexPolicy.ContextAwareProblemsV1,"invalid","publication payload does not match profile policy")
@@ -866,8 +885,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         stage.fold(failedStages.remove(c.jobId))(value => failedStages.put(c.jobId,value)); ()
     }
   }
-  def fail(c: Claim,code: String): Unit = locked(writing(MemoryWrite.Fail)(failed(c,code,None)))
-  def fail(c: Claim,code: String,stage: IndexingStage): Unit = locked(writing(MemoryWrite.Fail)(failed(c,code,Some(stage))))
+  def fail(c: Claim,code: String): Unit = locked(writing(MemoryWrite.Fail)(queueUnit(failed(c,code,None))))
+  def fail(c: Claim,code: String,stage: IndexingStage): Unit = locked(writing(MemoryWrite.Fail)(queueUnit(failed(c,code,Some(stage)))))
   private def ownerHeads(owner: String): List[Head] = sources.values.filter(h => h.owner==owner && !removed(h.id)).toList.sortBy(_.id.toString)
   private def ready(h: Head,profile: String): Boolean = published.get(h.id).exists(p => p._1.revision==h.revision && p._3==profile)
   /** The plan of a rebuild. Its selection is bound to the owner's indexing epoch, as PostgreSQL's is

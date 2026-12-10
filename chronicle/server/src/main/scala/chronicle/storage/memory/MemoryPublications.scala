@@ -94,8 +94,11 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
   }
   /** The run's reference at the key's coordinates to the checkpoint `found`, which holds `value`. */
   private def recorded(claim: Claim,key: CheckpointKey,found: Slot,value: Json): Json = {
-    references(slot(claim,key))=Reference(key.inputHash,found,IndexCheckpoints.hash(value))
-    value
+    val at=slot(claim,key)
+    MemoryUnit.run(MemoryUnit.entries(references,List(at))) {
+      references(at)=Reference(key.inputHash,found,IndexCheckpoints.hash(value))
+      value
+    }
   }
   /** PublishedDecisions.published: what a job reads of its source's publication at the beginning of phase W. */
   def content(claim: Claim): Option[PublishedContent] = for {
@@ -314,15 +317,15 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
 
   /** PostgresArchive.publishProblems in memory: the start, the passages, the pieces, the search entries, the switch. */
   def publish(claim: Claim,rows: ProblemRows,attempt: MemoryAttempt): Boolean = try {
-    stage(claim,rows.parent) match {
+    archive.unit(stage(claim,rows.parent)) match {
       case None => false
       case Some((staging,resumed)) =>
         if(staging.point.phase==StagedPhase.Passages) writePassages(claim,staging,rows,attempt)
         val counts=staging.point.counts.getOrElse(throw DomainError("internal","staged generation without its counts"))
-        if(staging.point.invalid) { owned(claim,staging); staging.pieces.clear(); entries.filterInPlace((_,origin) => origin!=staging.point.generation); staging.point=staging.point.copy(step=0,invalid=false) }
+        if(staging.point.invalid) archive.unit { owned(claim,staging); staging.pieces.clear(); entries.filterInPlace((_,origin) => origin!=staging.point.generation); staging.point=staging.point.copy(step=0,invalid=false) }
         if(staging.point.step<counts.steps) writePieces(claim,staging,counts,rows,attempt)
         writeSearchEntries(claim,staging,counts.pieces,resumed,attempt)
-        switch(claim,staging,rows.parent)
+        archive.unit(switch(claim,staging,rows.parent))
     }
   } catch { case _: Stale => false }
   /** The start (PostgresArchive.stage) under the claim's whole authority: the job's staged generations of other runs are
@@ -351,15 +354,23 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     def written(next: StagedGeneration,cut: Option[ProblemRows.Cut])(batch: Vector[ProblemRows.Passages]): Unit = {
       owned(claim,staging)
       beforePart { case MemoryWrite.StagePassages(ordinal) => batch.exists(row => (row.opened++row.closed).exists(_.ordinal==ordinal)); case _ => false }
-      batch.foreach { row =>
-        row.opened.foreach(passage => staging.passages.getOrElseUpdate(passage.id,passage))
-        row.closed.foreach(passage => staging.passages(passage.id)=staging.passages.get(passage.id).fold(passage)(first => passage.copy(initialSummary=first.initialSummary)))
-        row.spans.foreach(span => staging.spans.getOrElseUpdate((span.passageId,span.ordinal),span))
-        row.context.foreach((ordinal,span) => staging.context.getOrElseUpdate(ordinal,span))
+      import MemoryUnit.*
+      val (point,previousCut)=(staging.point,staging.cut)
+      run(together(
+        MemoryUnit.entries(staging.passages,batch.iterator.flatMap(row => (row.opened++row.closed).map(_.id))),
+        MemoryUnit.entries(staging.spans,batch.iterator.flatMap(_.spans.map(span => (span.passageId,span.ordinal)))),
+        MemoryUnit.entries(staging.context,batch.iterator.flatMap(_.context.map(_._1))),
+        () => { staging.point=point; staging.cut=previousCut })) {
+        batch.foreach { row =>
+          row.opened.foreach(passage => staging.passages.getOrElseUpdate(passage.id,passage))
+          row.closed.foreach(passage => staging.passages(passage.id)=staging.passages.get(passage.id).fold(passage)(first => passage.copy(initialSummary=first.initialSummary)))
+          row.spans.foreach(span => staging.spans.getOrElseUpdate((span.passageId,span.ordinal),span))
+          row.context.foreach((ordinal,span) => staging.context.getOrElseUpdate(ordinal,span))
+        }
+        if(next.counts.nonEmpty) staging.cut=cut.map(ProblemRows.Cut.json)
+        staging.point=next
+        attempt.advance()
       }
-      if(next.counts.nonEmpty) staging.cut=cut.map(ProblemRows.Cut.json)
-      staging.point=next
-      attempt.advance()
     }
     val batches=new PublicationRules.Batches[ProblemRows.Passages](PublicationRules.passageBytes,(batch,step) => written(start.copy(step=step),None)(batch))
     val replayed=rows.passages(start.step) { (step,value) =>
@@ -448,9 +459,20 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
       val vectors=archive.stored(claim.profile)
       Check(batch.forall(PublicationRules.embedded(_,archive.dimensions,vectors)),"invalid","publication embedding")
       beforePart { case MemoryWrite.StagePieces(ordinal) => batch.exists(_.ordinal==ordinal); case _ => false }
-      batch.foreach(piece => staging.pieces.getOrElseUpdate(piece.ordinal,held(claim,piece,vectors)))
-      staging.point=staging.point.copy(step=step)
-      attempt.advance()
+      val point=staging.point
+      val restoreVectors=vectors match {
+        case StoredVector.Piece => () => ()
+        case text: StoredVector.Text => MemoryUnit.together(
+          MemoryUnit.entries(textVectors,batch.iterator.collect {
+            case piece if piece.embedded.isInstanceOf[ProblemRows.Embedded.Accepted] => (text.space,claim.owner,StoredVector.key(piece.chunk.text))
+          }),
+          MemoryUnit.entries(vectorReferences,batch.iterator.map(_.chunk.id)))
+      }
+      MemoryUnit.run(MemoryUnit.together(restoreVectors,MemoryUnit.entries(staging.pieces,batch.iterator.map(_.ordinal)),() => { staging.point=point })) {
+        batch.foreach(piece => staging.pieces.getOrElseUpdate(piece.ordinal,held(claim,piece,vectors)))
+        staging.point=point.copy(step=step)
+        attempt.advance()
+      }
     }
     val batches=new PublicationRules.Batches[ProblemRows.Piece](PublicationRules.pieceBytes,(batch,step) => written(step)(batch))
     rows.pieces(staging.point.step,stored) { (step,values) => values.foreach(batches.add(step,_)) }
@@ -466,9 +488,12 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     val size=PostgresArchive.searchRowsPerStatement
     def write(from: Int): Unit = {
       owned(claim,staging)
-      try beforePart { case MemoryWrite.SearchEntries(ordinal) => ordinal>=from && ordinal<(from+size).min(total) && staging.pieces.contains(ordinal); case _ => false }
-      catch { case failed: StorageFailure => attempt.stoppedAt(from); throw failed }
-      staging.pieces.foreach((ordinal,piece) => if(ordinal>=from && ordinal<(from+size).min(total)) entries.getOrElseUpdate(piece.chunk.id,staging.point.generation))
+      val until=(from+size).min(total)
+      val ids=staging.pieces.iterator.collect { case (ordinal,piece) if ordinal>=from && ordinal<until => piece.chunk.id }.toList
+      try MemoryUnit.run(MemoryUnit.entries(entries,ids)) {
+        beforePart { case MemoryWrite.SearchEntries(ordinal) => ordinal>=from && ordinal<until && staging.pieces.contains(ordinal); case _ => false }
+        ids.foreach(id => entries.getOrElseUpdate(id,staging.point.generation))
+      } catch { case failed: StorageFailure => attempt.stoppedAt(from); throw failed }
     }
     val stoppedBefore=PublicationRules.resumedRange(attempt.resumeRange,resumed,first,total)
     stoppedBefore.foreach { range => write(range); attempt.advance() }
@@ -536,6 +561,8 @@ private[chronicle] object MemoryPublications {
   final case class Published(generation: UUID,revision: Int,profile: String,retired: Boolean,current: Boolean)
   /** What the publications read and change of the archive that holds them. */
   trait Archive {
+    /** A boundary that also mutates archive state, not just the staged batch’s rows. */
+    def unit[A](work: => A): A
     /** The claim is current (SessionArchive): the authority of a publication's start and of its switch. */
     def current(claim: Claim): Boolean
     /** The claim's job is Running under the claim's fence and run with the lease not ended. */

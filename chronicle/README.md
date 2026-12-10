@@ -263,13 +263,13 @@ resolved catalog, and call `lifecycle.start` before serving. `ServingModels` cur
 **Units of work.** One reentrant archive lock guards archive, accounts, authorization, queues, uploads and epoch
 state. A write unit takes an undo snapshot under that lock: immutable values are shared, mutable records and
 collections are saved by value. Archive-wide writes save the sources, revisions, jobs, their continuations and
-checkpoints, publications, uploads, owner rows and epochs together. Annotation and single-attempt units use the same
-mechanism for the rows they can change; the account library saves its rows inside the archive unit, including at a
+checkpoints, publications, uploads, owner rows and epochs together. Queue units, annotation, upload parts and publication batches use the same mechanism for the rows they can change; the account library saves its rows inside the archive unit, including at a
 savepoint. A throw restores the entry state. Uploads return their explicitly recorded refusals from the unit, and
-only then raise them to the caller. Publication still has separate staging parts: refusing a later part leaves
-previously staged parts unchanged but does not publish them. Read admission can reenter the archive, so the session
-reads retain immutable values before the callback. Epoch reads refuse a nested account unit. Worker holds wait for
-the lock only within the given deadline. Collector progress still has its own lock, so Activity cannot promise a
+only then raise them to the caller. A failed claim take leaves the earlier supersession unit committed. A failed
+publication batch keeps none of that batch, including text vectors and references, but leaves earlier completed
+parts staged and does not publish them. Read admission can reenter the archive, so the session
+reads retain immutable values before the callback. Epoch reads refuse a nested account unit. Worker holds bound lock acquisition by
+the caller’s deadline and undo a record if its unit runs out of time before commit. Collector progress still has its own lock, so Activity cannot promise a
 joint snapshot.
 Synthetic sharing, seeded Activity/hints, planted rows and lineage, observers, injected failures and the controllable
 test clock remain in test sources, using internal extension points. None of the production ports require test code.

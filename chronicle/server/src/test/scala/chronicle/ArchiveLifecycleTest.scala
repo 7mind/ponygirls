@@ -32,6 +32,14 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
   import ArchiveStateFixtures.*
   import AccountFixtures.{Dispatcher,anotherPassword,bearerRefused,configured,everyScope,imperativePassword,refusal,rotate,sessionRefused,signIn,switchedOn,username}
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  test("epoch reads and reseed refuse before the first successful start") {
+    adapter.unstarted(Fixtures.config()) { (lifecycle,epochs) =>
+      assertEquals(code(lifecycle.reseedClaimOrder()),"migration-required")
+      intercept[StorageFailure](epochs.security())
+      intercept[StorageFailure](epochs.indexing())
+    }
+  }
+
   private def code(body: => Any): String = intercept[DomainError](body).code
   /** A start of the store with what `declared` declares: the lines it reported. */
   private def started(s: ContractStore,declared: Config): List[String] = {
@@ -533,13 +541,10 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
   }}
 }
 final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter) {
-  test("epoch reads and reseed refuse before the first successful start") {
-    val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
-    val archive=new chronicle.storage.memory.MemoryArchive(config,catalog,java.time.Clock.systemUTC(),chronicle.storage.memory.MemoryVectorForm.Piece)
-    assertEquals(intercept[DomainError](archive.reseedClaimOrder()).code,"migration-required")
-    intercept[StorageFailure](archive.security()); intercept[StorageFailure](archive.indexing())
-    archive.start(ArchiveDeclaration.of(config,catalog),_ => ())
-    assertEquals((archive.security(),archive.indexing(),archive.reseedClaimOrder().rows),(0L,0L,0))
+  test("the first start initializes both epoch counters and an empty claim order") {
+    MemoryAdapter.store(Fixtures.config()) { s =>
+      assertEquals((s.epochs.security(),s.epochs.indexing(),s.lifecycle.reseedClaimOrder().rows),(0L,0L,0))
+    }
   }
 }
 final class ArchiveLifecyclePostgresTest extends ArchiveLifecycleContract(PostgresAdapter)

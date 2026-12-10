@@ -349,6 +349,74 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(claim(f).map(_.jobId),Some(head))
   }}
 }
-final class JobHoldsDummyTest extends JobHoldsContract(MemoryAdapter)
+final class JobHoldsDummyTest extends JobHoldsContract(MemoryAdapter) {
+  import java.time.{Clock,ZoneId,ZoneOffset}
+
+  for (provider <- List(false,true)) {
+    val kind=if(provider) "provider" else "transient"
+    test(s"a $kind hold that expires after admission leaves the running job unchanged") {
+      var beforeLeaseEnd=Option.empty[Deadline]
+      var clockReads=0
+      val clock=new Clock {
+        def getZone(): ZoneId = ZoneOffset.UTC
+        override def withZone(zone: ZoneId): Clock = Clock.fixed(MemoryStore.start,zone)
+        def instant(): Instant = {
+          beforeLeaseEnd.foreach { deadline =>
+            clockReads+=1
+            // Allow the lease check, then stop in the calculation of the hold end until the try has expired.
+            if(clockReads==2) while(deadline.hasTimeLeft()) java.util.concurrent.locks.LockSupport.parkNanos(deadline.timeLeft.toNanos)
+          }
+          MemoryStore.start
+        }
+      }
+      val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+      val archive=new DummyArchive(config,catalog,clock,SpaceForm.registered(config))
+      val receipt=archive.ingest("a",Fixtures.snapshot())
+      val claim=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+      val before=archive.queueRow(receipt.jobId)
+      val deadline=Deadline.now+250.millis
+      beforeLeaseEnd=Some(deadline)
+      val failure=intercept[StorageFailure] {
+        if(provider) archive.holdProvider(claim,ProviderFailure("model-http",IndexingStage.Annotation,ProviderFailureClass.Refunded,Some(1)),deadline)
+        else archive.holdTransient(claim,Some(IndexingStage.Annotation),deadline)
+      }
+      assertEquals(failure.failureClass,StorageFailureClass.DeadlineExceeded)
+      assertEquals(clockReads,2)
+      assert(deadline.isOverdue())
+      assertEquals(archive.queueRow(receipt.jobId),before)
+    }
+  }
+
+  test("a failed claim take restores the head job but keeps the earlier supersession") {
+    final class ClockFailed extends RuntimeException
+    val reading=new StoreClock(MemoryStore.start)
+    var untilFailure=Option.empty[Int]
+    val clock=new Clock {
+      def getZone(): ZoneId = ZoneOffset.UTC
+      override def withZone(zone: ZoneId): Clock = reading.withZone(zone)
+      def instant(): Instant = {
+        if(untilFailure.contains(0)) throw new ClockFailed
+        untilFailure=untilFailure.map(_-1)
+        reading.instant()
+      }
+    }
+    val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+    val archive=new DummyArchive(config,catalog,clock,SpaceForm.registered(config))
+    val original=Fixtures.snapshot()
+    val old=archive.ingest("a",original)
+    val taken=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+    assertEquals(taken.jobId,old.jobId)
+    val head=archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1))
+    val before=archive.queueRow(head.jobId)
+    assertEquals(archive.queueRow(old.jobId).state,JobState.Running)
+    reading.advance(301.seconds)
+    // The selection's clock read succeeds; the lease's read in the second unit throws.
+    untilFailure=Some(1)
+    intercept[ClockFailed](archive.claim(Set(config.profile),ClaimScope.Owner("a"),300))
+    untilFailure=None
+    assertEquals(archive.queueRow(old.jobId).error,Some(Jobs.supersededRevision))
+    assertEquals(archive.queueRow(head.jobId),before)
+  }
+}
 final class JobHoldsPostgresTest extends JobHoldsContract(PostgresAdapter)
 final class JobHoldsClickHouseTest extends JobHoldsContract(chronicle.storage.clickhouse.ClickHouseAdapter)

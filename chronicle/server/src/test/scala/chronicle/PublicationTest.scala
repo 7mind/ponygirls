@@ -475,7 +475,44 @@ abstract class PublicationContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(archive.session("a",receipt.sessionId).view,ContentView(1,staged))
   }}
 }
-final class PublicationDummyTest extends PublicationContract(MemoryAdapter)
+final class PublicationDummyTest extends PublicationContract(MemoryAdapter) {
+  test("a refused text-vector batch keeps no piece or vector from its prefix") {
+    val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+    val archive=new DummyArchive(config,catalog,new StoreClock(MemoryStore.start),SpaceForm.Text)
+    val messages=List(PublicationFixtures.message("first",0,"synthetic accepted text"),PublicationFixtures.message("second",1,"synthetic missing text"))
+    val receipt=archive.ingest("a",PublicationFixtures.request(messages))
+    val claim=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+    val chunks=Fragments.split(messages).map(chunk => IndexedChunk(chunk.copy(sessionId=receipt.sessionId),List(1.0,0.0,0.0)))
+    assertEquals(chunks.size,2)
+    val complete=ProblemsPublication.rows(TestPublications.from(claim,chunks))
+    var passageRuns=0
+    var broken=true
+    val missing=UUID.randomUUID()
+    val rows=new ProblemRows {
+      def parent: Option[PublicationParent] = complete.parent
+      def passages(from: Int)(write: (Int,ProblemRows.Passages) => Unit): ProblemRows.Replayed = {
+        passageRuns+=1
+        complete.passages(from)(write)
+      }
+      def pieces(from: Int,stored: ProblemRows.Stored)(write: (Int,Vector[ProblemRows.Piece]) => Unit): Unit =
+        complete.pieces(from,stored) { (step,parts) =>
+          write(step,parts.map(piece => if(broken && piece.ordinal==1) piece.copy(embedded=ProblemRows.Embedded.Rewritten(missing,None)) else piece))
+        }
+    }
+    val before=archive.textVectors
+    val failure=intercept[DomainError](archive.publishProblems(claim,rows))
+    assertEquals(failure.detail,"a published piece has no reference")
+    assertEquals(archive.textVectors,before)
+    val generation=archive.stagedGeneration(receipt.jobId)
+    assert(generation.nonEmpty)
+    broken=false
+    assert(archive.publishProblems(claim,rows))
+    assertEquals(archive.session("a",receipt.sessionId).view.generationId,generation)
+    assertEquals(archive.textVectors,chunks.map(chunk => "a" -> StoredVector.key(chunk.chunk.text)).toSet,
+      "the retry must write both pieces, including the prefix of the failed batch")
+    assertEquals(passageRuns,1,"the earlier completed phase was not rolled back")
+  }
+}
 final class PublicationPostgresTest extends PublicationContract(PostgresAdapter)
 final class PublicationClickHouseTest extends PublicationContract(chronicle.storage.clickhouse.ClickHouseAdapter) {
   /** The bound of "a repeat continues and publishes once: after a failed part of its passages …" on this leg, and of

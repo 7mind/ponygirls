@@ -243,6 +243,15 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(auth.browser(signIn(auth,"a")).user,identity.user)
   }}
 }
-final class AccessEpochsDummyTest extends AccessEpochsContract(MemoryAdapter)
+final class AccessEpochsDummyTest extends AccessEpochsContract(MemoryAdapter) {
+  test("both epoch reads refuse a nested memory account unit") {
+    MemoryAdapter.store(Fixtures.config()) { s =>
+      s.accounts.read { _ =>
+        intercept[IllegalStateException](s.epochs.security())
+        intercept[IllegalStateException](s.epochs.indexing())
+      }
+    }
+  }
+}
 final class AccessEpochsPostgresTest extends AccessEpochsContract(PostgresAdapter)
 final class AccessEpochsClickHouseTest extends AccessEpochsContract(chronicle.storage.clickhouse.ClickHouseAdapter)

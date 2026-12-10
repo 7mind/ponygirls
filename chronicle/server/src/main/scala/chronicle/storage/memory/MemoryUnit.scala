@@ -15,4 +15,11 @@ private[memory] object MemoryUnit {
     () => { rows.clear(); rows++=before; () }
   }
   def map[K,V](rows: mutable.Map[K,V]): () => Unit = contents(rows)
+  def entries[K,V](rows: mutable.Map[K,V],keys: IterableOnce[K]): () => Unit = {
+    val before=keys.iterator.toSet.iterator.map((key: K) => key -> rows.get(key)).toList
+    () => before.foreach {
+      case (key,Some(value)) => rows(key)=value
+      case (key,None) => rows.remove(key); ()
+    }
+  }
 }
