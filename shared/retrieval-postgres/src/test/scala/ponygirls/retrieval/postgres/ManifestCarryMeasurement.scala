@@ -1,5 +1,6 @@
 package ponygirls.retrieval.postgres
 
+import java.nio.file.{Files,Path}
 import java.sql.DriverManager
 import java.util.UUID
 import ponygirls.retrieval.*
@@ -34,7 +35,9 @@ object ManifestCarryMeasurement {
         val chunk=pieces.slice(i,math.min(i+leafRows,end)); Chunks(i,chunk,Vector.fill(chunk.size)(vector))
       }.toVector
 
-    Using.resource(DriverManager.getConnection(PostgresBackend.url,"postgres","")) { c =>
+    val passwordFile=sys.env.getOrElse("MANIFEST_CARRY_PASSWORD_FILE",throw new IllegalStateException("Use scripts/measure-carry.sh to run the measurement"))
+    val password=Files.readString(Path.of(passwordFile)).stripLineEnd
+    Using.resource(DriverManager.getConnection(PostgresBackend.url,"postgres",password)) { c =>
       c.setAutoCommit(false)
       index.initialize(c); c.commit()
       val ns=key(index.namespace)

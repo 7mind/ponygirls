@@ -109,6 +109,7 @@ page). This is arithmetic on a representative synthetic shape, not an observed p
 postings, wider vectors/segments or metadata require charging the actual part and reducing its size as needed.
 
 Run the comparative measurement with `nix develop .#chronicle --command bash shared/retrieval-postgres/scripts/measure-carry.sh`.
+The disposable cluster requires SCRAM authentication with a fresh password kept in its private run directory.
 It stages a 79,760-piece parent, then installs the same 80,096-piece child twice: five carries and one fresh leaf,
 versus 201 fresh leaves. Canonical digest preparation and parent setup are outside child timing. Both children still
 seal every range; digest and exact ID verification are not skipped. Four carry boundaries cut existing origin leaves,
