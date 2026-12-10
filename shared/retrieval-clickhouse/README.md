@@ -195,6 +195,25 @@ headers. The largest payload-writing unit is one append, at most 16 MiB staged +
 engine's roughly 256 MiB block ceiling, not the entire session. This is layout arithmetic, not a latency or
 compression measurement; more escaping/analysis or wider provenance can require smaller parts.
 
+
+**Measured on an owned server, 10 December 2026.** `nix develop .#chronicle --command bash
+shared/retrieval-clickhouse/scripts/measure-carried.sh` stages the fixed T4D shape: 80,096 pieces, three lexical
+segments (1,300/220/80 bytes, empty delivered body), 768 Float32 components. It seeds a whole parent, installs a
+child with 79,760 carried pieces in 20 slices and 336 fresh pieces in one part, then replaces it with a whole
+version of the exact same content and digest. The stage times include preparing the description and stage
+headers together (empty pair set); parent setup and precomputing the declared digest are outside the comparison.
+Bytes are acknowledged HTTP INSERT bodies (payload + control), not disk or read traffic. One run, starting
+one-minute load 76.60; no model, service-row, physical collection or production-latency claim.
+
+| Phase | Carried: units / bytes / seconds | Whole: units / bytes / seconds |
+|---|---:|---:|
+| Stage | 22 / 4,701,483 / 54.528 | 80 / 1,089,863,103 / 78.869 |
+| Seal | 79 / 45,034,626 / 177.597 | 79 / 45,026,992 / 182.680 |
+| Install | 1 / 6,906 / 0.238 | 1 / 7,107 / 0.230 |
+| Total | 102 / 49,743,015 / 232.363 | 160 / 1,134,897,202 / 261.779 |
+
+Both seals verify each logical piece and write exact ID witnesses; carrying saves payload writes, not verification.
+
 ## Scope and admission
 
 Direct layout 3 stores canonical raw attribute pairs on the head (`f` terms), with aligned whole-value Unicode 16
