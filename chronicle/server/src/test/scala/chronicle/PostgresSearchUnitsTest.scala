@@ -27,11 +27,12 @@ final class PostgresSearchUnitsTest extends SearchUnitsContract {
         }
         def write[A](work: Writer[A]): A = units.writeJoined { (c,account,pieces,heads) =>
           work(new Rows(c) with WritingRows {
-            def switchRevision(): Unit = assertEquals(Sql.exec(c,"UPDATE ch_sources SET revision=? WHERE id=?",session.previous,session.id),1)
+            def switchRevision(): Unit =
+              Check(Sql.exec(c,"UPDATE ch_sources SET revision=? WHERE id=?",session.previous,session.id)==1,"test","fixture head was not updated")
             def joinMember(): Unit = {
               val joining=new PostgresOwnerMutations.Owning(c,member,db)
               joining.mutex(member)
-              assertEquals(joining.invitation(session.invitation),Some(session.group))
+              Check(joining.invitation(session.invitation).contains(session.group),"test","fixture invitation is not open")
               joining.accepted(session.invitation,session.group)
             }
           },account,pieces,heads)

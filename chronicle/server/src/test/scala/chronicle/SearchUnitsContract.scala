@@ -53,7 +53,7 @@ abstract class SearchUnitsContract extends munit.FunSuite {
   protected def fixture(run: JointStore => Unit): Unit
 
   protected def await(latch: CountDownLatch): Unit =
-    assert(latch.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS),"joint unit did not reach the barrier")
+    Check(latch.await(UploadHooks.patience.toSeconds,TimeUnit.SECONDS),"test","joint unit did not reach the barrier")
 
   private final case class Staged(pieces: StageToken,heads: StageToken)
   private final case class State(revision: Int,choice: IndexingChoice,enabled: Boolean,memberJoined: Boolean,
@@ -94,11 +94,12 @@ abstract class SearchUnitsContract extends munit.FunSuite {
     rows.switchRevision()
     rows.joinMember()
     account.accounts.indexing(IndexingService.Chronicle,indexing).setChoice(owner,IndexingChoice.Enable)
-    assert(account.updated(disabled,account.credential(disabled).get,false))
+    Check(account.updated(disabled,account.credential(disabled).get,false),"test","fixture user was not updated")
     val piece=pieces.installStage(tokens.pieces)(Some(authority))
     val head=heads.installStage(tokens.heads)(Some(authority))
     val result=inspect(f)(rows,account,pieces,heads)
-    assertEquals(result,State(f.session.previous,IndexingChoice.Enable,false,true,Some(piece),Some(head)))
+    val expected=State(f.session.previous,IndexingChoice.Enable,false,true,Some(piece),Some(head))
+    Check(result==expected,"test",s"expected the writer's state $expected, found $result")
     result
   }
 
@@ -138,8 +139,7 @@ abstract class SearchUnitsContract extends munit.FunSuite {
         f.read { (rows,account,pieces,heads) =>
           val first=inspect(f)(rows,account,pieces,heads)
           snapshot.countDown(); await(writerCommitted)
-          assertEquals(inspect(f)(rows,account,pieces,heads),first)
-          first
+          (first,inspect(f)(rows,account,pieces,heads))
         }
       }
     } catch { case error: Throwable => releaseWriter.countDown(); UploadHooks.outcome(writer); throw error }
@@ -148,8 +148,9 @@ abstract class SearchUnitsContract extends munit.FunSuite {
       snapshot.getCount==0L
     } finally releaseWriter.countDown()
     val after=UploadHooks.outcome(writer)
-    val seen=UploadHooks.outcome(reader)
-    assertEquals(seen,if(readWhileOpen) before else after)
+    val (first,last)=UploadHooks.outcome(reader)
+    assertEquals(first,if(readWhileOpen) before else after)
+    assertEquals(last,first)
     assertEquals(f.read(inspect(f)),after)
   }}
 

@@ -35,7 +35,7 @@ final class MemorySearchUnitsTest extends SearchUnitsContract {
         work(new Rows(archive) with WritingRows {
           def switchRevision(): Unit = archive.head(owner,session.id).revision=session.previous
           def joinMember(): Unit = {
-            assertEquals(archive.owned.invitation(session.invitation,member),Some(session.group))
+            Check(archive.owned.invitation(session.invitation,member).contains(session.group),"test","fixture invitation is not open")
             archive.owned.accept(session.invitation,session.group,member)
           }
         },account,pieces,heads)
