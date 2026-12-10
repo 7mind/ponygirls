@@ -9,6 +9,7 @@ import manure.plugins.{ManurePlugin,RuntimeServices,StorageWiring,StoreModules}
 import manure.storage.clickhouse.StoreCollection
 import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked,TransferFailure,TransferRoot}
 import ponygirls.auth.CredentialGate
+import ponygirls.clickhouse.EngineConfig
 import ponygirls.runtime.{CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{StageFailure,stage,staged,unstage}
 import ponygirls.retrieval.{EmbeddingService,RetrievalError}
@@ -125,11 +126,14 @@ object Main extends IOApp:
   /** `recover` is `serve`; without it (`migrate`) no embedding service is built and none is asked: the index is
     * brought up without a profile, and the manifest's ledger is neither read nor written. `lines` is given what the
     * start writes beside its failure, and afterwards each transition of the embedding service's binding. */
-  private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,RuntimeServices] = for
+  private[manure] def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,RuntimeServices] =
+    buildResources(config,recover,provider,watch,lines,identity)
+  private def buildResources(config: Config,recover: Boolean,provider: Option[RootAuthorityProvider],watch: SearchEmbedding.Watch,
+    lines: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): Resource[IO,RuntimeServices] = for
     storeFiles <- Resource.eval(Option.when(config.files == PayloadFiles.InStore)(
       stage("config",IO(config.validate()) *> StoreModules.storeFiles(config,activation(config)))).sequence)
     selected = activation(config)
-    process <- Resource.eval(StoreModules.process(config,recover,selected))
+    process <- Resource.eval(StoreModules.process(config,recover,selected,clickHouseLimits))
     (files,lease) <- storeFiles match
       case Some(backend) => backend.lease.map(value => (Option.empty[RootDirectories],value))
       case None => RootDirectories.resource(config,recover,process.lease).map(value => (Some(value),value.lease))
@@ -146,6 +150,8 @@ object Main extends IOApp:
       files.foreach(value => make[ConfinedDirectory].fromValue(value.payload))
       storeFiles.foreach(value => include(value.bindings))
       make[RootLease].fromValue(lease)
+      make[Option[RootDirectories]].fromValue(files)
+      make[Option[RootAuthorityProvider]].fromValue(provider)
       make[Option[EmbeddingService]].fromValue(models)
       make[Semaphore[IO]].fromValue(gate)
       make[CredentialGate].fromValue(credentials)
@@ -258,8 +264,11 @@ object Main extends IOApp:
     (config,listener(config))
   }
   private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit]): IO[Unit] =
-    runServer(path,ready,IO.sleep(StoreCollection.Interval),standardError)
-  private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],collectionLog: String => IO[Unit]): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) => stage("assets",requireAssetDirectories(config)) *> resources(config).use { services =>
+    runServer(path,ready,IO.sleep(StoreCollection.Interval),standardError,identity)
+  private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],
+    collectionLog: String => IO[Unit],clickHouseLimits: EngineConfig => EngineConfig): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) =>
+    stage("assets",requireAssetDirectories(config)) *>
+      buildResources(config,true,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError,clickHouseLimits).use { services =>
     val sweeper = (IO.sleep(config.sweepInterval) *> services.artifacts.sweep().void.handleErrorWith(_ => IO.unit)).foreverM
     val indexer = services.worker.run
     // The loop that writes the models' readings: none for a lexical-only server. It is cancelled with the two above,

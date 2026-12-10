@@ -723,15 +723,17 @@ includes the bytes); MongoDB does not. Changing either setting alone does not mo
 
 #### ClickHouse collection
 
-Manure schedules a pass every ten minutes after the last pass ends. Look for `manure collection` on standard
-error; shutdown waits for any running pass. `manure-server collect-store CONFIG.json` runs one pass on an
-already initialized store. With `files: filesystem`, it claims the configured root and refuses if `serve` or
-`migrate-store` holds it. With `files: store`, it claims the database's payload-writer lease and refuses while a
-server holds it. Use the serving schedule instead of running the command beside that server. A refused command
-that acquired the database lease can leave lease history, but a missing-grant refusal records no collection
-floor and sends no mutation. A crashed command's lease expires in at most five minutes from its last renewal.
-The managed provider's tenant user lacks the necessary grants; the schedule and command name the missing grants
-and deleted data remains. See the [backend collection rules](backend/README.md#clickhouse-collection).
+With `files: filesystem`, a pass runs ten minutes after startup or the previous pass. Look for `manure collection`
+on standard error; shutdown drains any running pass. `manure-server collect-store CONFIG.json` runs one pass
+on a current store with a verified filesystem root and refuses if `serve` or `migrate-store` holds that root.
+Use the serving schedule instead of running the command beside that server. The managed provider's tenant user
+lacks the required grants; the schedule and the command name the missing grants and deleted data remains.
+
+With `files: store`, no collection runs. The startup and command report `collection-store-payloads`; the command
+exits nonzero without taking a lease or writing a floor or mutation. Old metadata versions, replaced or deleted
+bytes, and staged bytes that never got a receipt stay in ClickHouse. There is no operator alternative yet: a
+late commit can publish after its token and staged bytes are removed, and an uncancelable standalone pass can
+outlive a failed lease renewal. See the [backend collection rules](backend/README.md#clickhouse-collection).
 
 #### Store cut-over
 

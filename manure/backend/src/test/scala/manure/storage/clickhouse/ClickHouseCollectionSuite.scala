@@ -1,17 +1,18 @@
 package manure.storage.clickhouse
 
 import cats.effect.{Deferred,ExitCode,IO,Ref,Resource}
+import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import io.circe.Json
 import java.net.URI
 import java.net.http.{HttpClient,HttpRequest,HttpResponse}
-import java.time.Clock
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicLong
 import manure.*
 import manure.{api as wire}
-import manure.storage.{ImportSource,RootLease}
+import manure.storage.ImportSource
 import ponygirls.clickhouse.*
 import scala.concurrent.duration.*
 
@@ -21,7 +22,8 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
   private val File = "collected.bin"
   private val Horizon = 4.seconds
   private val Chunk = 256 * 1024
-  private val Table = ClickHousePayloads.Table.name
+  private val Chunks = "retrieval_chunks"
+  private val Disabled = "manure failure stage=collect-store code=collection-store-payloads error=PayloadBytesInStore message=\"collection disabled: payload bytes are kept in the store\""
 
   private def configuration(deployment: Deployment,endpoint: Endpoint,inStore: Boolean): IO[Settings] =
     val block = Json.obj((List("url" -> Json.fromString(endpoint.uri.toString),
@@ -46,12 +48,8 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
   private def floors(db: TestDatabase): IO[Long] = count(db,"SELECT count() AS n FROM control WHERE kind = 'engine.floor'")
   private def mutations(db: TestDatabase): IO[Long] =
     count(db,"SELECT count() AS n FROM system.mutations WHERE database = currentDatabase()")
-  private def stages(db: TestDatabase): IO[Vector[String]] =
-    IO.blocking(db.rows(s"SELECT stage FROM $Table ORDER BY stage").map(_.text("stage")))
-  private def stamp(db: TestDatabase): IO[Long] = count(db,"SELECT toUnixTimestamp64Milli(now64(3)) AS n")
-  private def input(bytes: Array[Byte]): InitUpload = InitUpload("collection",ArtifactKind.File,Visibility.Public,
-    Vector(ManifestEntry(File,false,bytes.length,SecretCodec.sha256(bytes))),None,Vector.empty,None,None)
-  private def owner(cfg: Config,token: String): Identity = new Auth(cfg.users,cfg.accounts).authenticate(token).get
+  private def stageAge(stage: String): Long = stage.takeWhile(_ != '-').toLong
+  private def field(line: String,name: String): String = line.split(' ').find(_.startsWith(name + "=")).get.split('=')(1)
   private def submit(origin: String,settings: Settings,cmd: wire.Command): IO[wire.Result] =
     val body = CurrentWire.encode(wire.ClientEnvelope.codecJson,wire.ClientEnvelope(UUID.randomUUID(),"1.0.0",cmd))
     request(origin,"POST","/api/current",Some(Exact.utf8(body.noSpaces)),"Authorization" -> ("Bearer " + settings.ownerToken),
@@ -59,6 +57,34 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
       assertEquals(response.status,200,clue(response.body))
       CurrentWire.decode(wire.ServerEnvelope.codecJson,response.json).result
     }
+  private def serving[A](settings: Settings,delay: IO[Unit],log: String => IO[Unit],limits: EngineConfig => EngineConfig)
+    (work: String => IO[A]): IO[A] = for
+    ready <- Deferred[IO,String]
+    result <- IO.race(Main.runServer(settings.path.toString,(origin,_) => ready.complete(origin).void,delay,log,limits),
+      ready.get.flatMap(work))
+    value <- result match
+      case Left(_) => IO.raiseError(new AssertionError("Main exited before the collection scenario completed"))
+      case Right(value) => IO.pure(value)
+  yield value
+
+  private def init(origin: String,settings: Settings,bytes: Array[Byte]): IO[String] =
+    submit(origin,settings,wire.Command.InitUpload("collection",wire.ArtifactKind.File,wire.Visibility.Public,None,
+      List(wire.ManifestEntry.File(File,bytes.length.toLong,SecretCodec.sha256(bytes))),Nil,None,None))
+      .map(_.asInstanceOf[wire.Result.UploadInitialized].artifactId)
+  private def putChunk(origin: String,id: String,token: String,bytes: Array[Byte]): IO[HttpResponse[String]] = IO.blocking {
+    val req = HttpRequest.newBuilder(URI.create(s"$origin/api/current/artifacts/$id/chunks?path=$File&offset=0"))
+      .header("Authorization","Bearer " + token).header("Content-Type","application/octet-stream")
+      .header("X-Chunk-SHA256",SecretCodec.sha256(bytes)).timeout(java.time.Duration.ofSeconds(15))
+      .PUT(HttpRequest.BodyPublishers.ofByteArray(bytes)).build()
+    val client = HttpClient.newHttpClient()
+    try client.send(req,HttpResponse.BodyHandlers.ofString()) finally client.close()
+  }
+  private def assertFetched(origin: String,id: String,bytes: Array[Byte],sha: String): IO[Unit] =
+    request(origin,"GET",s"/api/current/artifacts/$id/files/$File/content",None).map { contents =>
+      assertEquals((contents.status,contents.body),(200,Exact.string(bytes)))
+      assertEquals(SecretCodec.sha256(Exact.utf8(contents.body)),sha)
+    }
+
   private def proxy(db: TestDatabase): Resource[IO,FaultProxy] =
     Resource.fromAutoCloseable(IO.blocking(new FaultProxy(db.server.uri)))
   private def await(latch: CountDownLatch): IO[Unit] = IO.blocking(Engines.await(latch))
@@ -71,25 +97,35 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     }}.unsafeRunSync()
   }
 
-  test("collect-store refuses a live payload writer without taking a slot, then collects the current store after it stops") {
+  test("store-backed serving and collect-store refuse collection, even if an operator runs the command with filesystem config") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
-      for
-        settings <- configuration(deployment,db.endpoint,true)
-        cfg <- config(settings)
-        _ <- Main.resources(cfg).use { _ => for
+      proxy(db).use { remote => for
+        settings <- configuration(deployment,db.endpoint.copy(uri=remote.uri),true)
+        seen <- Deferred[IO,String]
+        lines <- Ref.of[IO,Vector[String]](Vector.empty)
+        _ <- serving(settings,IO.raiseError(new AssertionError("store-backed payloads must not schedule passes")),
+          line => lines.update(_ :+ line) *> seen.complete(line).void,identity) { origin => for
+          notice <- seen.get
+          _ <- submit(origin,settings,wire.Command.Whoami())
           before <- owned.own.read(_.head)
-          result <- command(settings)
+          storeCommand <- command(settings)
+          filesystem <- configuration(deployment,db.endpoint.copy(uri=remote.uri),false)
+          wrongCommand <- command(filesystem)
           after <- owned.own.read(_.head)
+          floor <- floors(db)
+          deleted <- mutations(db)
           _ <- IO {
-            assertEquals(result,(ExitCode.Error,configLine("collect-store requires the payload writer to be stopped")))
-            assertEquals(after,before)
+            assertEquals(notice,Disabled)
+            assertEquals(storeCommand,(ExitCode.Error,Vector(Disabled)))
+            assertEquals(wrongCommand,(ExitCode.Error,Vector(Disabled)))
+            assertEquals((after,floor,deleted),(before,0L,0L))
+            assert(!remote.calls.exists(call => call.text.startsWith("CHECK GRANT") || call.text.startsWith("ALTER TABLE")))
           }
         yield () }
-        exit <- command(settings)
-        floor <- floors(db)
-        _ <- IO { assertEquals(exit,(ExitCode.Success,Vector.empty)); assertEquals(floor,1L) }
-      yield ()
+        logged <- lines.get
+        _ <- IO(assertEquals(logged,Vector(Disabled)))
+      yield () }
     }.unsafeRunSync()
   }
 
@@ -111,10 +147,32 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
         wrong <- BackendFixture.temporary.use { dir => StoreCollection.command(cfg.copy(payloadDirectory=Some(dir))).attempt }
         _ <- IO(assertEquals(wrong.left.toOption.map(error => Main.failureLine(
           ponygirls.runtime.StartFailure.StageFailure(StoreCollection.Stage,None,error))._2).toVector,
-          configLine("collect-store requires the store's current payload root")))
+          configLine("collect-store requires the store's verified filesystem payload root")))
         exit <- command(settings)
         floor <- floors(db)
         _ <- IO { assertEquals(exit,(ExitCode.Success,Vector.empty)); assertEquals(floor,1L) }
+      yield ()
+    }.unsafeRunSync()
+  }
+
+  test("unsafe-off cannot use a different physical root to collect beside a server") {
+    ClickHouseLeg.owned.use { (deployment,owned) =>
+      val db = owned.database
+      for
+        settings <- configuration(deployment,db.endpoint,false)
+        cfg <- config(settings)
+        _ <- Main.resources(cfg).use { _ => BackendFixture.temporary.use { other => for
+          before <- owned.own.read(_.head)
+          result <- StoreCollection.command(cfg.copy(payloadDirectory=Some(other),rootBinding=RootBindingMode.UnsafeOff)).attempt
+          after <- owned.own.read(_.head)
+          floor <- floors(db)
+          _ <- IO {
+            val classified = result.left.toOption.map(error => Main.failureLine(
+              ponygirls.runtime.StartFailure.StageFailure(StoreCollection.Stage,None,error))._2).toVector
+            assertEquals(classified,configLine("collect-store requires the store's verified filesystem payload root"))
+            assertEquals((after,floor),(before,0L))
+          }
+        yield () }}
       yield ()
     }.unsafeRunSync()
   }
@@ -153,31 +211,28 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-  test("the schedule and collect-store name every missing grant; a refused command releases its payload lease") {
+  test("the schedule and collect-store name every missing grant without writing a floor or sending a mutation") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
       val restricted = db.name + "_writer"
       val user = Resource.make(IO.blocking(db.command(s"CREATE USER $restricted HOST LOCAL")))(_ =>
         IO.blocking(db.command(s"DROP USER $restricted")))
-      val tables = List("control","retrieval_chunks","retrieval_parked",Table)
+      val tables = List("control",Chunks,"retrieval_parked")
       val grants = tables.map(table => s"ALTER DELETE ON ${db.name}.$table") :+ "SELECT ON system.mutations"
       val line = "manure failure stage=collect-store code=collection-not-permitted error=CollectionNotPermitted message=\"missing " +
         grants.mkString(", ") + "; deleted data stays until the missing privileges are granted\""
       user.use { _ => for
-        settings <- configuration(deployment,db.endpoint,true)
+        settings <- configuration(deployment,db.endpoint,false)
         original <- config(settings)
         _ <- Main.resources(original).use(_ => IO.unit)
         _ <- IO.blocking(db.command(s"GRANT SELECT, INSERT, CREATE TABLE ON ${db.name}.* TO $restricted"))
         _ <- IO.blocking(db.command(s"GRANT TABLE ENGINE ON Join, TABLE ENGINE ON MergeTree TO $restricted"))
-        denied <- configuration(deployment,db.endpoint.copy(user=restricted,passwordFile=None),true)
-        before <- count(db,s"SELECT count() AS n FROM control WHERE kind = '${ClickHousePayloadLease.Kind}'")
+        denied <- configuration(deployment,db.endpoint.copy(user=restricted,passwordFile=None),false)
+        before <- owned.own.read(_.head)
         refused <- command(denied)
-        after <- count(db,s"SELECT count() AS n FROM control WHERE kind = '${ClickHousePayloadLease.Kind}'")
+        after <- owned.own.read(_.head)
         seen <- Deferred[IO,String]
-        ready <- Deferred[IO,String]
-        _ <- Main.runServer(denied.path.toString,(origin,_) => ready.complete(origin).void,
-          IO.sleep(100.millis),text => seen.complete(text).void).background.use { _ => for
-          origin <- ready.get
+        _ <- serving(denied,IO.sleep(100.millis),text => seen.complete(text).void,identity) { origin => for
           notice <- seen.get
           _ <- submit(origin,denied,wire.Command.Whoami())
           _ <- IO(assertEquals(notice,line))
@@ -186,8 +241,7 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
         deleted <- mutations(db)
         _ <- IO {
           assertEquals(refused,(ExitCode.Error,Vector(line)))
-          assertEquals(after,before + 2)
-          assertEquals((floor,deleted),(0L,0L))
+          assertEquals((after,floor,deleted),(before,0L,0L))
         }
       yield () }
     }.unsafeRunSync()
@@ -202,13 +256,13 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
         val interval = 200.millis
         def granting(call: WireCall): Boolean = call.text.startsWith("CHECK GRANT ALTER DELETE ON")
         for
-          settings <- configuration(deployment,db.endpoint.copy(uri=remote.uri),true)
+          settings <- configuration(deployment,db.endpoint.copy(uri=remote.uri),false)
           started <- Deferred[IO,FiniteDuration]
           ready <- Deferred[IO,String]
           reports <- Ref.of[IO,Vector[String]](Vector.empty)
           _ <- IO(remote.arm(granting,Fault.Pause(entered,release)))
           delay = IO.monotonic.flatMap(started.complete).void *> IO.sleep(interval)
-          server = Main.runServer(settings.path.toString,(origin,_) => ready.complete(origin).void,delay,line => reports.update(_ :+ line))
+          server = Main.runServer(settings.path.toString,(origin,_) => ready.complete(origin).void,delay,line => reports.update(_ :+ line),identity)
           _ <- Resource.make(server.start)(fiber => IO(release.countDown()) *> fiber.cancel).use { fiber => for
             origin <- ready.get
             waiting <- started.get
@@ -239,211 +293,114 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
-  private def assembler(db: TestDatabase,configuration: Config): Resource[IO,(ClickHouseStorage,Artifacts,StoreCollection)] = for
-    engine <- ClickHouseEngine.resource(Engines.collecting(db,2.seconds,Horizon,Horizon))
-    lease <- Resource.make(IO(RootLease.processLocal()))(RootDirectories.close)
-    session <- ClickHousePayloadSession.resource(engine)
-    storage = new ClickHouseStorage(engine,lease,configuration,Clock.systemUTC(),Some(session))
-    gate <- Resource.eval(Gate.shared)
-    auth = new Auth(configuration.users,configuration.accounts)
-    artifacts = new Artifacts(storage.metadata,storage.payloads,configuration.limits,SystemDomainClock,auth,lease,gate,NoFaults,ClickHouseLeg.wired)
-    _ <- Resource.eval(storage.binding.migrate() *> storage.binding.initialize(_ => ()) *>
-      new Accounts(storage.metadata,auth,ClickHouseLeg.wired).initialize() *> artifacts.initialize())
-  yield (storage,artifacts,new StoreCollection(engine,lease,Some(session)))
-
-  private def assertWhole(artifacts: Artifacts,id: String,bytes: Array[Byte]): IO[Unit] =
-    artifacts.openContent(id,File,None,None,None).use { (_,opened) => IO.blocking {
-      val actual = opened.read(0,bytes.length)
-      assertEquals(opened.size(),bytes.length.toLong)
-      assert(actual.sameElements(bytes))
-      assertEquals(SecretCodec.sha256(actual),SecretCodec.sha256(bytes))
-    }}
-
-  test("a long upload's named piece survives both horizons, restart, repeated PUT and finish") {
-    ClickHouseLeg.owned.use { (deployment,owned) =>
-      val db = owned.database
-      val first = Array.fill[Byte](Chunk)(42)
-      val last = Array[Byte](79)
-      for
-        settings <- configuration(deployment,db.endpoint,true)
-        cfg <- config(settings)
-        who = owner(cfg,settings.ownerToken)
-        id <- assembler(db,cfg).use { (_,artifacts,collect) => for
-          made <- artifacts.init(who,input(first ++ last))
-          id = made.artifact.id
-          _ <- artifacts.putChunk(who,id,File,0,first,SecretCodec.sha256(first))
-          named <- stages(db)
-          early <- collect.once
-          _ <- IO { assertEquals(named.size,1); assert(named.head.takeWhile(_ != '-').toLong >= early.stageFloor) }
-          _ <- IO.sleep(Horizon * 2 + 100.millis)
-          late <- collect.once
-          kept <- stages(db)
-          _ <- IO { assert(named.head.takeWhile(_ != '-').toLong < late.stageFloor); assertEquals(kept,named) }
-        yield id }
-        _ <- assembler(db,cfg).use { (storage,artifacts,_) => for
-          receipts <- storage.metadata.read(_.receipts(id,File))
-          before <- stages(db)
-          _ <- artifacts.putChunk(who,id,File,0,first,SecretCodec.sha256(first))
-          repeated <- stages(db)
-          _ <- artifacts.putChunk(who,id,File,Chunk,last,SecretCodec.sha256(last))
-          ready <- artifacts.finish(who,id)
-          _ <- assertWhole(artifacts,id,first ++ last)
-          _ <- IO { assertEquals(receipts.map(_.sha256),Vector(SecretCodec.sha256(first))); assertEquals(repeated,before); assertEquals(ready.state,UploadState.Ready) }
-        yield () }
-      yield ()
-    }.unsafeRunSync()
-  }
-
-  test("physical rows of replaced and deleted pieces remain before the horizons, and are gone afterwards") {
-    ClickHouseLeg.owned.use { (deployment,owned) =>
-      val db = owned.database
-      val first = Array.fill[Byte](Chunk)(42)
-      val last = Array[Byte](79)
-      for
-        settings <- configuration(deployment,db.endpoint,true)
-        cfg <- config(settings)
-        who = owner(cfg,settings.ownerToken)
-        _ <- assembler(db,cfg).use { (_,artifacts,collect) => for
-          keep <- artifacts.init(who,input(first ++ last))
-          keptId = keep.artifact.id
-          _ <- artifacts.putChunk(who,keptId,File,0,first,SecretCodec.sha256(first))
-          replaced <- stages(db)
-          _ <- artifacts.putChunk(who,keptId,File,Chunk,last,SecretCodec.sha256(last))
-          both <- stages(db)
-          _ <- artifacts.finish(who,keptId)
-          drop <- artifacts.init(who,input(last))
-          _ <- artifacts.putChunk(who,drop.artifact.id,File,0,last,SecretCodec.sha256(last))
-          _ <- artifacts.delete(who,drop.artifact.id)
-          before <- stages(db)
-          deletedAt <- stamp(db)
-          early <- collect.once
-          still <- stages(db)
-          _ <- IO {
-            assertEquals((replaced.size,both.size,before.size),(1,2,3))
-            assertEquals(still,before)
-            assert(before.forall(_.takeWhile(_ != '-').toLong >= early.stageFloor),early.line)
-          }
-          _ <- IO.sleep(Horizon * 2 + 100.millis)
-          late <- collect.once
-          now <- stamp(db)
-          rest <- stages(db)
-          _ <- assertWhole(artifacts,keptId,first ++ last)
-          _ <- IO {
-            assert(now - deletedAt > (Horizon * 2).toMillis)
-            assert(before.forall(_.takeWhile(_ != '-').toLong < late.stageFloor),late.line)
-            assertEquals(rest,both.diff(replaced))
-            assertEquals(late.staged.getOrElse(Table,0L),2L)
-            assertEquals((late.ended,late.unfinished),(Nil,Nil))
-          }
-        yield () }
-      yield ()
-    }.unsafeRunSync()
-  }
-
-  test("a chunk publishes the same staged bytes when the serving pass removes beside its open metadata unit") {
+  test("the serving schedule retries a failed statement after its interval and reclaims only after both horizons") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
       proxy(db).use { remote =>
-        val collecting = new CountDownLatch(1)
-        val collectNow = new CountDownLatch(1)
-        val committing = new CountDownLatch(1)
-        val commitNow = new CountDownLatch(1)
-        val bytes = Exact.utf8("a stage born after the floor")
-        val hash = SecretCodec.sha256(bytes)
-        configuration(deployment,db.endpoint.copy(uri=remote.uri),true).flatMap(config).flatMap { cfg =>
-          val who = owner(cfg,deployment.ownerToken)
-          Main.resources(cfg).use { service => for
-            made <- service.artifacts.init(who,input(bytes))
-            id = made.artifact.id
-            _ <- IO {
-              remote.arm(_.text.startsWith(s"SELECT uniqCombined64(stage) AS counted FROM $Table "),Fault.Pause(collecting,collectNow))
-              remote.arm(call => FaultProxy.commit(call) && call.text.contains(ManureKinds.Receipt),Fault.Pause(committing,commitNow))
-            }
-            next <- Ref.of[IO,Boolean](true)
-            reported <- Deferred[IO,String]
-            delay = next.getAndSet(false).flatMap(first => if first then IO.unit else IO.never)
-            _ <- service.storeCollector.run(delay,line => reported.complete(line).void).background.use { _ =>
-              (for
-                _ <- await(collecting) // The pass has published the floor and released the serving writer.
-                _ <- service.artifacts.putChunk(who,id,File,0,bytes,hash).background.use { pending =>
-                  (for
-                    _ <- await(committing)
-                    before <- stages(db)
-                    _ <- IO(collectNow.countDown())
-                    report <- reported.get
-                    after <- stages(db)
-                    _ <- IO {
-                      assert(report.startsWith("manure collection head="),report)
-                      assertEquals(before.size,1)
-                      assertEquals(after,before)
-                    }
-                  yield ()).guarantee(IO(commitNow.countDown())) *> pending.flatMap(_.embedNever).void
+        val interval = 500.millis
+        val nextPass = new AtomicLong
+        val retrying = new CountDownLatch(1)
+        val resume = new CountDownLatch(1)
+        val bytes = Exact.utf8("filesystem file kept during collection")
+        val digest = SecretCodec.sha256(bytes)
+        val kind = "test.collection.schedule"
+        val marker = "abandoned-projection"
+        def collecting(call: WireCall): Boolean = call.text.startsWith("CHECK GRANT ALTER DELETE ON")
+        def physical: IO[(Long,Long)] = count(db,s"SELECT count() AS n FROM control WHERE kind = '$kind'")
+          .product(count(db,s"SELECT count() AS n FROM $Chunks WHERE body = '$marker'"))
+        def bounds(engine: EngineConfig): EngineConfig = engine.copy(units=engine.units.copy(duration=2.seconds),
+          collection=engine.collection.copy(horizon=Horizon,stagingHorizon=Horizon))
+        for
+          settings <- configuration(deployment,db.endpoint.copy(uri=remote.uri),false)
+          armed <- Deferred[IO,Unit]
+          reports <- Queue.unbounded[IO,(Long,String)]
+          _ <- IO {
+            remote.arm(collecting,Fault.DropRequest)
+            remote.arm(call => collecting(call) && { nextPass.set(System.nanoTime()); true },Fault.Pause(retrying,resume))
+          }
+          _ <- serving(settings,armed.get *> IO.sleep(interval),line => IO(System.nanoTime()).flatMap(at => reports.offer(at -> line)),bounds) { origin =>
+            ClickHouseEngine.resource(bounds(EngineConfig.production(db.endpoint))).use { fixture =>
+              for
+                kept <- init(origin,settings,bytes)
+                put <- putChunk(origin,kept,settings.ownerToken,bytes)
+                _ <- IO(assertEquals(put.statusCode(),200))
+                _ <- submit(origin,settings,wire.Command.FinishUpload(kept))
+                table <- fixture.read(ponygirls.retrieval.clickhouse.CollectionTables.in(_,ClickHouseStorage.Namespace).find(_.name == Chunks).get)
+                abandoned <- fixture.staging { stages =>
+                  val stage = stages.open(table,"manure",marker)
+                  stage.insert(List(StagedRow(0,List("id",marker,"",marker).map(StagedValue.Text(_)))))
+                  stageAge(stage.id)
                 }
-              yield ()).guarantee(IO { collectNow.countDown(); commitNow.countDown() })
+                _ <- fixture.write(_.put(Engines.row(kind,"replace","old")))
+                _ <- fixture.write(_.put(Engines.row(kind,"replace","new")))
+                _ <- fixture.write(_.put(Engines.row(kind,"delete","deleted")))
+                (deleted,deletedAt) <- fixture.write { view => view.delete(kind,"delete"); (view.head + 1,view.stamp) }
+                _ <- armed.complete(())
+                failed <- reports.take
+                _ <- await(retrying)
+                _ <- IO(resume.countDown())
+                early <- reports.take
+                before <- physical
+                _ <- IO {
+                  assert(failed._2.contains("stage=collect-store code=store-unavailable"),failed._2)
+                  assert((nextPass.get() - failed._1).nanos >= interval)
+                  assert(early._2.startsWith("manure collection head="),early._2)
+                  assert(field(early._2,"floor").split("\\.\\.")(1).toLong < deleted,early._2)
+                  assert(field(early._2,"stage-floor").toLong <= abandoned,early._2)
+                  assertEquals(before,(4L,1L))
+                }
+                _ <- submit(origin,settings,wire.Command.Whoami())
+                later <- reports.take.map(_._2).iterateUntil(_.contains(s"staged=[$Chunks:1]")).timeout(Horizon * 2 + 5.seconds)
+                left <- physical
+                _ <- assertFetched(origin,kept,bytes,digest)
+                _ <- IO {
+                  val stageFloor = field(later,"stage-floor").toLong
+                  assert(stageFloor > abandoned,later)
+                  assert(stageFloor + (Horizon * 2).toMillis > deletedAt + Horizon.toMillis,later)
+                  assert(field(later,"floor").split("\\.\\.")(1).toLong >= deleted,later)
+                  assertEquals(left,(1L,0L))
+                }
+              yield ()
             }
-            _ <- service.artifacts.finish(who,id)
-            rows <- stages(db)
-            _ <- IO(assertEquals(rows.size,1))
-            _ <- assertWhole(service.artifacts,id,bytes)
-          yield () }
-        }
+          }.guarantee(IO(resume.countDown()))
+        yield ()
       }
     }.unsafeRunSync()
   }
 
-  test("a pass between physical staging and receipt publication leaves the pieces; the HTTP loser is retryable") {
+  test("a filesystem PUT whose slot a pass takes stores no receipt and is retryable over HTTP") {
     ClickHouseLeg.owned.use { (deployment,owned) =>
       val db = owned.database
       proxy(db).use { remote =>
         val staged = new CountDownLatch(1)
         val send = new CountDownLatch(1)
         val bytes = Exact.utf8("staged beside collection")
-        val sha = SecretCodec.sha256(bytes)
-        def put(origin: String,id: String,token: String) = IO.blocking {
-          val req = HttpRequest.newBuilder(URI.create(s"$origin/api/current/artifacts/$id/chunks?path=$File&offset=0"))
-            .header("Authorization","Bearer " + token).header("Content-Type","application/octet-stream")
-            .header("X-Chunk-SHA256",sha).timeout(java.time.Duration.ofSeconds(15)).PUT(HttpRequest.BodyPublishers.ofByteArray(bytes)).build()
-          val client = HttpClient.newHttpClient()
-          try client.send(req,HttpResponse.BodyHandlers.ofString()) finally client.close()
-        }
-        configuration(deployment,db.endpoint.copy(uri=remote.uri),true).flatMap { settings =>
+        configuration(deployment,db.endpoint.copy(uri=remote.uri),false).flatMap { settings =>
           MainHttpFixture.serve(settings) { origin => for
-            made <- submit(origin,settings,wire.Command.InitUpload("race",wire.ArtifactKind.File,wire.Visibility.Public,None,
-              List(wire.ManifestEntry.File(File,bytes.length.toLong,sha)),Nil,None,None))
-            id = made.asInstanceOf[wire.Result.UploadInitialized].artifactId
-            _ <- IO(remote.arm(call => FaultProxy.commit(call) && call.text.contains(ClickHousePayloads.Data) && call.text.contains(ManureKinds.Receipt),Fault.Pause(staged,send)))
-            _ <- put(origin,id,settings.ownerToken).background.use { response =>
+            id <- init(origin,settings,bytes)
+            _ <- IO(remote.arm(call => FaultProxy.commit(call) && call.text.contains(ManureKinds.Receipt),Fault.Pause(staged,send)))
+            _ <- putChunk(origin,id,settings.ownerToken,bytes).background.use { response =>
               (for
                 _ <- await(staged)
-                pre <- stages(db)
-                // A second engine models a maintenance writer; the operator command itself is excluded by the service lease.
+                // A competing floor writer takes the slot. The operator command cannot do so on this held root.
                 tables <- owned.own.read(ponygirls.retrieval.clickhouse.CollectionTables.in(_,ClickHouseStorage.Namespace))
-                pass <- owned.own.collect(tables :+ ClickHousePayloads.Table)
-                post <- stages(db)
-              yield {
-                assertEquals(pre.size,1)
-                assertEquals(post,pre)
-                assert(pass.stageFloor > 0 && pass.floorConflicts == 0,pass.line)
-              }).guarantee(IO(send.countDown())) *> response.flatMap(_.embedNever).flatMap { lost => for
-                receipts <- count(db,s"SELECT count() AS n FROM control WHERE kind = '${ManureKinds.Receipt}'")
-                names <- count(db,s"SELECT count() AS n FROM control WHERE kind = '${ClickHousePayloads.Data}' AND s1 != ''")
-                _ <- IO {
-                  val result = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(lost.body())).result
-                  assertEquals(lost.statusCode(),503)
-                  assertEquals(lost.headers().firstValue("Retry-After").orElse(""),"5")
-                  assertEquals(result,CurrentWire.error("unavailable",None))
-                  assertEquals((receipts,names),(0L,0L))
-                }
-              yield () }
+                pass <- owned.own.collect(tables)
+              yield assert(pass.stageFloor > 0 && pass.floorConflicts == 0,pass.line)).guarantee(IO(send.countDown())) *>
+                response.flatMap(_.embedNever).flatMap { lost => for
+                  receipts <- count(db,s"SELECT count() AS n FROM control WHERE kind = '${ManureKinds.Receipt}'")
+                  _ <- IO {
+                    val result = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(lost.body())).result
+                    assertEquals(lost.statusCode(),503)
+                    assertEquals(lost.headers().firstValue("Retry-After").orElse(""),"5")
+                    assertEquals(result,CurrentWire.error("unavailable",None))
+                    assertEquals(receipts,0L)
+                  }
+                yield () }
             }
-            retried <- put(origin,id,settings.ownerToken)
+            retried <- putChunk(origin,id,settings.ownerToken,bytes)
             _ <- IO(assertEquals(retried.statusCode(),200,clue(retried.body())))
             _ <- submit(origin,settings,wire.Command.FinishUpload(id))
-            contents <- request(origin,"GET",s"/api/current/artifacts/$id/files/$File/content",None)
-            _ <- IO {
-              assertEquals((contents.status,contents.body),(200,Exact.string(bytes)))
-              assertEquals(SecretCodec.sha256(Exact.utf8(contents.body)),sha)
-            }
+            _ <- assertFetched(origin,id,bytes,SecretCodec.sha256(bytes))
           yield () }
         }
       }

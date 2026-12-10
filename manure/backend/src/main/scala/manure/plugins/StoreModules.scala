@@ -26,7 +26,7 @@ final class StoreFault(val signal: IO[Nothing])
 private[manure] final class StoreCollector(val run: (IO[Unit],String => IO[Unit]) => IO[Nothing])
 /** The PostgreSQL-specific diagnostics used by the PostgreSQL integration suites. */
 final class PostgresDiagnostics(val database: JdbcTransactions,val search: PostgresSearch)
-private final class StoreInputs(val config: Config,val serving: Boolean)
+private final class StoreInputs(val config: Config,val serving: Boolean,val clickHouseLimits: EngineConfig => EngineConfig)
 
 object StoreModules:
   private def line(text: String): Unit = System.err.println("manure " + text)
@@ -71,7 +71,7 @@ object StoreModules:
     tag(Store.ClickHouse)
     make[StoreProcess].from { (inputs: StoreInputs) =>
       val section = clickhouseConfig(inputs.config)
-      val engine = ClickHouseEngine.resource(EngineConfig.production(section.endpoint))
+      val engine = ClickHouseEngine.resource(inputs.clickHouseLimits(EngineConfig.production(section.endpoint)))
       new StoreProcess(RootLeaseKind.Shared,IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,line)),
         engine.flatMap { connectedEngine =>
           val session = if inputs.config.files == Files.InStore then ClickHousePayloadSession.resource(connectedEngine).map(Some(_))
@@ -98,8 +98,11 @@ object StoreModules:
     make[Option[ModelMeasurements]].fromValue(None)
     make[Option[PostgresDiagnostics]].fromValue(None)
     make[Gate].fromEffect(() => Gate.shared)
-    make[StoreCollector].from { (engine: ClickHouseEngine,root: RootLease,session: Option[ClickHousePayloadSession]) =>
-      new StoreCollector(new StoreCollection(engine,root,session).run)
+    make[StoreCollector].from { (engine: ClickHouseEngine,config: Config,root: Option[RootDirectories],provider: Option[RootAuthorityProvider]) =>
+      if config.files == Files.InStore then new StoreCollector((_,log) => log(StoreCollection.disabledLine) *> IO.never)
+      else
+        val files = root.getOrElse(throw new IllegalStateException("missing filesystem collection root"))
+        new StoreCollector(new StoreCollection(engine,config,files,provider).run)
     }
     make[StoreFault].from { (engine: ClickHouseEngine,storage: ClickHouseStorage,session: Option[ClickHousePayloadSession]) =>
       val engineFault = engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault))
@@ -225,9 +228,12 @@ object StoreModules:
     include(memory)
   }
   def process(config: Config,serving: Boolean,activation: Activation): IO[StoreProcess] =
+    process(config,serving,activation,identity)
+
+  private[manure] def process(config: Config,serving: Boolean,activation: Activation,clickHouseLimits: EngineConfig => EngineConfig): IO[StoreProcess] =
     CatsIOInjector().produceGet[StoreProcess](new ModuleDef {
       include(stores)
-      make[StoreInputs].fromValue(new StoreInputs(config,serving))
+      make[StoreInputs].fromValue(new StoreInputs(config,serving,clickHouseLimits))
     },activation).use(IO.pure)
 
   def migration(config: Config,activation: Activation): Resource[IO,RootMigrationStore] =

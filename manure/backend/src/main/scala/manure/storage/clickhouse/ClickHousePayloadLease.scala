@@ -19,9 +19,9 @@ private[manure] final class ClickHousePayloadLease private (engine: ClickHouseEn
 
   private def deadline(view: WriteView): Unit =
     view.put(Row(Kind,Key,owner,Columns.empty.copy(n1 = view.stamp + Lifetime.toMillis)))
-  private def acquire(place: WriteView => Unit): IO[Unit] = engine.writeHolding { view =>
-    requireIdle(view)
-    place(view)
+  private def acquire: IO[Unit] = engine.writeHolding { view =>
+    if view.get(Kind,Key).exists(_.columns.n1 > view.stamp) then throw DomainError(Busy)
+    chooseStore(view)
     // Do not publish an already-expired claim, even with an engine of longer units.
     view.relyOnLease(view.stamp + Lifetime.toMillis)
     deadline(view)
@@ -44,12 +44,8 @@ private[manure] object ClickHousePayloadLease:
   private val Conflict = "payload-placement-conflict"
 
   private def placement(view: ReadView): Option[Row] = view.getAll(Vector(Placement -> Key),Nil).rows.head
-  private[clickhouse] def requireIdle(view: ReadView): Unit =
-    if view.get(Kind,Key).exists(_.columns.n1 > view.stamp) then throw DomainError(Busy)
-  private[clickhouse] def requirePlacement(view: ReadView,inStore: Boolean): Unit =
-    val held = placement(view)
-    if (if inStore then !held.exists(_.body == StoreValue) else held.nonEmpty) then throw DomainError(Conflict)
-  private[clickhouse] def requireFilesystem(view: ReadView): Unit = requirePlacement(view,false)
+  private[clickhouse] def requireFilesystem(view: ReadView): Unit =
+    if placement(view).nonEmpty then throw DomainError(Conflict)
   private def chooseStore(view: WriteView): Unit =
     ClickHouseTransfer.requireServable(view)
     import ManureKinds.*
@@ -63,17 +59,11 @@ private[manure] object ClickHousePayloadLease:
         if view.range(ponygirls.clickhouse.KeyRange(Artifact,"",None,1,false)).nonEmpty then throw DomainError(Conflict)
         view.put(Row(Placement,Key,StoreValue,Columns.empty))
 
-  def resource(engine: ClickHouseEngine): Resource[IO,ClickHousePayloadLease] =
+  def resource(engine: ClickHouseEngine): Resource[IO,ClickHousePayloadLease] = for
     // This repeatable physical preparation creates only the tables needed to claim the lease.
-    Resource.eval(StoreLayout.readable(engine).flatMap(exists => IO.unlessA(exists)(engine.createTables(Nil)))).flatMap(_ => claim(engine,chooseStore))
-
-  /** The collector holds the same claim as a server but never establishes placement or prepares schema. */
-  private[clickhouse] def existing(engine: ClickHouseEngine): Resource[IO,ClickHousePayloadLease] =
-    claim(engine,view => requirePlacement(view,true))
-
-  private def claim(engine: ClickHouseEngine,place: WriteView => Unit): Resource[IO,ClickHousePayloadLease] = for
+    _ <- Resource.eval(StoreLayout.readable(engine).flatMap(exists => IO.unlessA(exists)(engine.createTables(Nil))))
     stopped <- Resource.eval(IO.deferred[Throwable])
     lease <- Resource.eval(IO(new ClickHousePayloadLease(engine,SecretCodec.artifactId(),stopped)))
-    _ <- Resource.make(lease.acquire(place))(_ => lease.release)
+    _ <- Resource.make(lease.acquire)(_ => lease.release)
     _ <- lease.heartbeat.background
   yield lease

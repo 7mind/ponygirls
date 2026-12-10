@@ -28,7 +28,6 @@ private[manure] final class ClickHousePayloadSession private (
   // A repeated PUT may check one receipt in the metadata writer. An empty getAll checks that writer's
   // deadline before opening the committed snapshot for the receipt.
   private[clickhouse] def checkDeadline(): Unit = scope.foreach(held => { held.view.getAll(Nil,Nil); () })
-  private[clickhouse] def check(view: ReadView): Unit = lease.check(view)
   private[clickhouse] def fence(view: WriteView): Unit = lease.fence(view)
   def failed: IO[Nothing] = lease.failed
 
