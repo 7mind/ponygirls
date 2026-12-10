@@ -6,7 +6,7 @@ import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
 import java.time.Instant
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.contract.{Backend, BackendSuite, ManifestCapabilities}
+import ponygirls.retrieval.contract.{Backend, BackendSuite, ManifestCapabilities, ManifestCallerRows, ManifestFixture}
 import scala.concurrent.duration.*
 
 /** The accounts' indexing preferences as the cases keep them in the test's `control` table: the stand-in of the
@@ -34,6 +34,8 @@ private[clickhouse] object TestPreferences {
   * do. */
 private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine) extends Backend {
   def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
+  override def manifestFixture(profile: RetrievalProfile, window: Int, initial: ManifestCallerRows): ManifestFixture =
+    new ClickHouseManifestFixture(db, engine, profile, window, initial)
   private var created = Set.empty[StagedTable]
   private var opened = Set.empty[String]
   /** The namespaces that indexes were opened over since the last call. */
@@ -123,7 +125,7 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   * was put under, and the row. */
 private[clickhouse] final case class QueueRow(source: String, profile: String, at: Long, due: DueRow)
 private[clickhouse] object ClickHouseBackend {
-  val capabilities: ManifestCapabilities = ManifestCapabilities.Neither
+  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = false)
   private val Page = 10000
   private val PastMillis = 1000L
   private def rows(view: ReadView, kind: String, namespace: String): Vector[Row] = {

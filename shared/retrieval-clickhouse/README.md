@@ -88,9 +88,88 @@ A head projected while an owner refuses is parked: its chunks go to `retrieval_p
 indexed table gets no row of it. Once every owner allows, queries by words find it there by a scan; its
 publication, or the next projection of the same version, copies its chunks to `retrieval_chunks_v3` under a new stage.
 
+## Staged versions (Manifest)
+
+Construct the index with `new ClickHouseRetrieval(namespace, profile, window, preferences, RetrievalLayout.Manifest)`.
+The four-argument constructor still selects `Direct`. Both are layout 3: Manifest's lexical marker has a
+`:manifest` suffix, and an incompatible handle refuses `config` even if it was opened before the binding.
+Admission facts do not bind or check this marker. Direct retains its statements, tables, queue and reads; no
+Direct path declares or reads Manifest ranges, membership IDs, or metadata. The existing unbound Direct probe
+can still inspect a fact but does not treat it as populated data.
+
+| Manifest control kind (`retrieval.stage-…`) | State |
+|---|---|
+| `life` | Live or detached incarnation fence by source |
+| `version` | Immutable version binding, latest attempt and installed bit; retained through attempt collection |
+| `attempt` | Stage spec, exact owner epochs, append and seal checkpoints, retirement flag |
+| `range` | One flat `(logicalFirst,count,originPart,partFirst)` identity slice; names its immutable chunk and optional vector blocks, with offered replay identity and stored digest summary |
+| `piece-id` | Exact chunk ID key within the attempt, proved unique by seal; content digest for pinned visibility |
+| `head` | Install receipt/pin, version binding, count and current metadata root; logical publication, no jobs |
+| `description`, `pair-page` | Bounded header, owner epochs, preparation/attachment checkpoint and raw canonical pair pages with folded scope terms; retired request markers survive page collection |
+| `queue`, `checkpoint` | Bounded detach discovery and unlink work, including replay of the last advancing collection request |
+
+Manifest adds `retrieval_manifest_chunks_v3` and (with a profile) `retrieval_manifest_vectors_<dimensions>`.
+A fresh piece writes one chunk row with the original T1 columns and, when present, one vector row. The vector
+column carries unsigned binary32 bit patterns in the engine's `Array(UInt64)` column; the bits of a supplied
+exactly widened half also round-trip. No second vector is kept. Readers reinterpret the bits and widen to
+Float64 before the existing ClickHouse cosine arithmetic. Physical stage ordinals are part-relative; the range
+projection translates them before any word/vector cut or membership grouping. It follows no parent links.
+`visible` checks the current head, admission, live preference and (for hits) the sealed exact-ID entry; no
+piece scan. Values/facets and point scope inspect only current metadata. Completed rank compares the stored
+join to the count on installed heads, independently of ranges and vectors; maintenance readback recomputes
+digests from the actual pieces. The logical publication exists even for an incompatible or WordsOnly install,
+but only compatible vector installs participate in ordinary semantic/Hybrid search; its pending is always zero.
+
+Wrap a caller-owned writing unit as `engine.write(view => ClickHouseRetrieval.joint(view) { joint => … })`.
+Use `joint.view(index)` for every participating namespace and the **same** `view` for service, authority and
+preference rows. Authority probes must read that view and not mutate it; use monotonic per-owner preference
+epochs; register the service claim's commit-time lease with `view.relyOnLease` where applicable. All guards
+and pointers are decided in one engine slot: a newer preference, authority or caller commit invalidates the
+slot. Do not mix earlier writers that bypass these guards. Make the joint exit the writing unit's exit: no user
+code or catch between them. The scope restores its starting overlay and raises any caught port refusal;
+the caller's final authority update likewise must fail the unit on refusal. `units(engine).unit` supplies a
+scope automatically for a Manifest handle. Bare `on(view)` can prepare or read, but a new install, prepared
+refresh or purge outside a scope refuses `config`; a read-only replay of a still-current receipt is not a switch.
+On `outcome-unknown`, ask for the same incarnation, token/checkpoint or receipt, never issue a fresh switch to
+replace an unknown result. Do not retry using a different authority/policy fence without re-preparing.
+
+Purging detaches exactly one incarnation immediately; its heads and tokens are unreachable when the slot
+lands. The caller must fence any deferred service cleanup by that **old incarnation**, never source id alone.
+The collection checkpoint survives restart. Collection unlinks one range (and its registrations), one pair
+page, one exact-ID batch or one queued discovery step. Reachability is serialized at the same slot as new
+writes. This is logical unlink only: the engine's pass over the configured stage tables reclaims unregistered
+payload after both recorded floors permit it (production snapshot/staging horizons: 10 min/1 h). The pass is
+not a bounded delete operation or a latency guarantee. For retained profiles, include their stage tables in the
+collector's inventory. Carried parents and `Carried` parts refuse `unavailable/carried-ranges-not-implemented`;
+the carry implementation will split origin registration from range edges and keep origins through their last pin.
+
+| Operation | Adapter limit/accounting (production engine may impose smaller configured bounds) |
+|---|---|
+| Header, pair page, inline describe | 128 KiB per control row, charged as JSON-escaped key/body/typed strings and arrays plus 512 bytes framing. Up to 256 canonical pairs per append or inline description. A prepared description has no inline pairs in its header. |
+| Whole append | Up to 1,024 pieces of at most 100,000 logical pieces/version. Up to 16 MiB combined staged JSON, with 512 bytes plus encoded namespace/source per staged row for framing; at most 1,024 chunk + 1,024 vector rows, two bounded control rows. The staged JSON is the INSERT **body**, not the 1 MiB request target; no oversized SQL literal or parameter is used. |
+| Seal | One range/page each step (or the empty version), at most 1,024 payload points per column family; exact ID queries of at most 16 keys apiece, at most 1,025 control rows, at most 128.125 MiB by the independent row ceilings. Last checked summary and complete metadata coverage decide seal; no total payload read. |
+| Exact keys and readback | Keys for stored version/request/piece identity admit 16 KiB raw UTF-8 before base64url, a transport cap, not an `invalid` source-id rule. Source/account limits are the port's 8,192 raw UTF-8 bytes. Maintenance: 1,024 logical pieces/sample or 1,024 head records, 8 MiB combined charged head and metadata rows for a records page. |
+| Collection | One discovery, one range, one pair page or at most 256 exact-ID keys per step; at most 258 control rows plus the engine header. `reclaimedParts` counts unlinked origins, never claimed physical deletions. A lookup can scan historical rows beneath its prefix. |
+| Switch | At most 16 new CAS operations total across the scope, reserved before the body, up to 8 rows at 128 KiB each per CAS (129 rows including the engine header, 16 MiB plus header). Fixed head, stage, receipt, metadata and retirement roots, plus actual owner checks in groups of at most 16, never a payload/attribute scan. Engine admission of the combined scope **and** caller changes is authoritative (`unit-too-large` aborts all). |
+
+The adapter's caps refuse `unavailable/capacity-exceeded` rather than truncate, including a single indivisible
+piece, control row or request operand too large to represent. Part/page boundaries can be shortened before
+submission. The engine allows 1,048,448 dated control row versions and 268,402,943 bytes per commit, at most
+60 s per writing unit, 20 s server execution and 25 s HTTP wait per statement, and 64 MiB per production reply.
+Request targets allow 1,048,576 bytes across 1,000 fields, 131,072 bytes per field; SQL text takes at most
+262,144 bytes, or 131,072 bytes in the request target with own writes. The existing tighter read-side bounds
+and caller deadlines below still apply when they govern the operation; engine failures keep their classes.
+
+For T4D's 80,096-piece shape (roughly 1.3 kB of primary text, 768 single-precision components), full 1,024-piece
+parts take 79 append and 79 seal units. Add creation plus description and stage headers (three if done separately),
+one install and one unit per metadata pair page: 162 plus those pages, or 160 plus the pages with coalesced
+headers. The largest payload-writing unit is one append, at most 16 MiB staged + 256 KiB control against the
+engine's roughly 256 MiB block ceiling, not the entire session. This is layout arithmetic, not a latency or
+compression measurement; more escaping/analysis or wider provenance can require smaller parts.
+
 ## Scope and admission
 
-Layout 3 stores canonical raw attribute pairs on the head (`f` terms), with aligned whole-value Unicode 16
+Direct layout 3 stores canonical raw attribute pairs on the head (`f` terms), with aligned whole-value Unicode 16
 lowercase `l` terms for substring matching. The admission owner is separate from the audience and the indexing
 owners. Rebuild an incompatible namespace by replaying the authoritative projections and admission facts; a digest
 cannot reconstruct a raw pair. Head metadata and admission facts count toward the engine's unit rows, bytes and
@@ -100,8 +179,8 @@ per-row JSON size. Membership updates do not touch sources or indexing state.
   under the same unit bounds as other projections. `describe` validates even without a head, reads one named head
   and, if its queue eligibility or expiry changed, the unfinished job. It writes the replacement metadata and
   any queue change without staging chunks or replacing publications.
-- `setAdmissionEnabled` and `setAdmissionMembership` read the layout binding and one fact, and write or delete
-  that fact only when it changes. A disabled account retains its group edges.
+- `setAdmissionEnabled` and `setAdmissionMembership` read one layout-neutral fact, and write or delete
+  it only when it changes. A disabled account retains its group edges.
 - Search scopes the snapshot's heads before either candidate window, total or `pending`; a hit pinned to an older
   publication still uses the current head's scope. Ranges compare the raw byte strings and need one witness for
   both bounds. Boolean formulas are evaluated in dependency order with one slot per shared subformula. Reader
