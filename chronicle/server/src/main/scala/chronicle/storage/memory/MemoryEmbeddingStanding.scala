@@ -7,19 +7,14 @@ private[memory] final class MemoryEmbeddingStanding(state: MemoryArchive) extend
   import EmbeddingStanding.*
   import MemoryEmbeddingStanding.*
 
-  def visible(reader: String): Visible = {
-    val (observed,result)=state.readEmbeddingStanding(Selection.Visible(reader)) { rows =>
-      val epoch=state.indexing()
-      var unknown=false
-      val sessions=new Counts
-      rows.foreach { row =>
-        unknown ||= !row.knownTarget || row.publication.exists(_.space.isEmpty)
-        row.standing.foreach((standing,_) => sessions.add(standing,1L))
-      }
-      (epoch,Visible(unknown,sessions.result))
+  def visible(reader: String): Visible = state.readEmbeddingStanding(Selection.Visible(reader)) { rows =>
+    var unknown=false
+    val sessions=new Counts
+    rows.foreach { row =>
+      unknown ||= !row.knownTarget || row.publication.exists(_.space.isEmpty)
+      row.standing.foreach((standing,_) => sessions.add(standing,1L))
     }
-    state.requireIndexing(observed)
-    result
+    Visible(unknown,sessions.result)
   }
   def archive: Archive = state.readEmbeddingStanding(Selection.Archive) { rows =>
     val sessions=new Counts

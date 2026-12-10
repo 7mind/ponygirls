@@ -14,14 +14,21 @@ final class PostgresEmbeddingStandingTest extends EmbeddingStandingContract(Post
     val generation=pg.archive.session(owner,session.sessionId).view.generationId.get
     pg.db.transaction(c => assertEquals(Sql.exec(c,"UPDATE ch_generations SET profile=? WHERE id=?",unknownProfile,generation),1))
   }
-  protected def snapshot[A](store: ContractStore)(read: EmbeddingStanding => A)(change: => Unit): (A,A) = {
+  protected def snapshotStore(run: SnapshotStore => Unit): Unit = PostgresAdapter.store(Fixtures.config()) { store =>
+    val pg=postgres(store)
     val port=standing(store)
-    IndexedRead.transaction(postgres(store).db) { c =>
-      val snapshot=port.on(c)
-      val before=read(snapshot)
-      val (_,writer)=UploadHooks.started("standing-group-change")(change)
-      UploadHooks.outcome(writer)
-      (before,read(snapshot))
-    }
+    run(new SnapshotStore {
+      def archive: SessionArchive = pg.archive
+      def profile: String = pg.catalog.preferred.profile
+      val mutations: OwnerMutations = pg.mutations
+      def standing: EmbeddingStanding = port
+      def during[A](read: EmbeddingStanding => A)(change: => Unit): A = IndexedRead.transaction(pg.db) { c =>
+        val snapshot=port.on(c)
+        read(snapshot) // Establish the snapshot before the writer commits.
+        val (_,writer)=UploadHooks.started("postgres-standing-group-change")(change)
+        UploadHooks.outcome(writer)
+        read(snapshot)
+      }
+    })
   }
 }

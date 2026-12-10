@@ -16,7 +16,8 @@ final class PostgresEmbeddingStanding(db: Database,sources: PostgresArchive,depl
     "config","embedding standing requires Models deadlines of at least a millisecond")
 
   /** Use the caller's connection, snapshot and statement deadline; never open a nested transaction. The caller
-    * owns isolation and the fresh indexing-epoch fence when exposing a reader's count. */
+    * must use at least repeatable-read isolation for `visible` (admission and counts are separate statements)
+    * and apply the fresh indexing-epoch fence when exposing the result. */
   def on(c: Connection): EmbeddingStanding = new EmbeddingStanding {
     def visible(reader: String): Visible = {
       OwnerTargets.enabled(c,reader,false)
