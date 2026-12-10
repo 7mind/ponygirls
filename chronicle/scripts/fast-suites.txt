@@ -46,6 +46,7 @@ chronicle.IndexingReadPolicyDummyTest
 chronicle.JobHoldsDummyTest
 chronicle.JsonUtf8SizeTest
 chronicle.McpTestWireTest
+chronicle.MemoryEmbeddingStandingTest
 chronicle.MemorySearchRulesTest
 chronicle.MessageContextDummyTest
 chronicle.MessageContextFailureTest
