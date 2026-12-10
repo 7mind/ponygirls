@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import AccountAdmission.Fact
 import java.sql.Connection
 import java.util.UUID
 
@@ -10,7 +11,7 @@ import java.util.UUID
   * owner's jobs and sources are those of RetryFailedJobs, OwnerReindex (ReindexCohort), OwnerProfileSwitch and
   * Jobs.retry on the unit's connection, and the purge's statements.
   *
-  * How the port's guarantees are kept here. [[mutate]] takes the owner's mutation mutex as the first statement of
+  * How the port's guarantees are kept here. [[mutate]] takes the owner's mutation mutex as the first lock of
   * its transaction: the advisory lock of the transaction under the key `mutation:<owner>`, the one
   * [[AccountUnit.mutex]] takes, so the later of two units of one owner waits for the earlier one's end. A
   * transaction commits or leaves nothing. A step that the work attempts runs behind a savepoint of the transaction:
@@ -27,12 +28,12 @@ import java.util.UUID
   * that every statement of one reads the state at its first, the caller's re-check among them; the profile switch's
   * plan in a transaction that is read only as well.
   *
-  * The statements are those `Auth` sent on its own transactions before the owner's mutations had a port, each text
-  * as it was and in its order. */
+  * Membership writes are queued for both search namespaces in the same transaction, after the legacy locks and
+  * receipt. A rolled-back savepoint also drops the facts it queued. */
 final class PostgresOwnerMutations(units: PostgresAccountUnits) extends OwnerMutations {
   private val db=units.db
-  def mutate[A](owner: String)(work: OwnerUnit => A): A = db.transaction { c =>
-    val unit=new PostgresOwnerMutations.Owning(c,owner,db)
+  def mutate[A](owner: String)(work: OwnerUnit => A): A = units.writeAdmission { (c,pending) =>
+    val unit=new PostgresOwnerMutations.Owning(c,owner,db,pending)
     unit.mutex(owner)
     work(unit)
   }
@@ -68,7 +69,7 @@ final class PostgresOwnerMutations(units: PostgresAccountUnits) extends OwnerMut
 private object PostgresOwnerMutations {
   /** The unit of a transaction of one owner's mutations: the account unit of the transaction
     * (PostgresAccountUnits.Joined) with the owner's part. */
-  final class Owning(c: Connection,owner: String,db: Database) extends PostgresAccountUnits.Joined(c,db.profiles.preferred.profile) with OwnerUnit {
+  final class Owning(c: Connection,owner: String,db: Database,pending: AccountAdmission.Pending) extends PostgresAccountUnits.Joined(c,db.profiles.preferred.profile,pending.add) with OwnerUnit {
     /** The caller has the owner's mutation mutex: a request id cannot be bound by two units at once. */
     def receipted(request: UUID,digest: String,token: Option[UUID])(execute: => Result): Receipted =
       Sql.one(c,"SELECT digest,result,token FROM ch_mutations WHERE owner=? AND request_id=?",owner,request) { r => OwnerMutations.bound(r.getString(1),digest); Receipted(Wire.decode(Result.codecJson,Sql.json(r,"result")),true,Option(r.getObject("token",classOf[UUID]))) } match {
@@ -85,17 +86,23 @@ private object PostgresOwnerMutations {
     /** A savepoint of the transaction around the step: rolled back to for a refusal the work named, released either
       * way. Any other failure leaves it as it is, with the transaction that then ends. */
     def attempt[A](step: => A)(refusal: PartialFunction[Throwable,A]): A = {
+      val checkpoint=pending.checkpoint
       val savepoint=c.setSavepoint()
       val result=try step catch {
         case failure: Throwable if refusal.isDefinedAt(failure) =>
           c.rollback(savepoint)
+          pending.rollback(checkpoint)
           refusal(failure)
       }
       c.releaseSavepoint(savepoint)
       result
     }
     def memberships(user: String): Int = Sql.one(c,"SELECT count(*) FROM ch_members WHERE user_id=?",user)(_.getInt(1)).get
-    def created(group: UUID,name: String): Unit = { Sql.exec(c,"INSERT INTO ch_groups VALUES(?,?,?)",group,owner,name); Sql.exec(c,"INSERT INTO ch_members VALUES(?,?)",group,owner); () }
+    def created(group: UUID,name: String): Unit = {
+      Sql.exec(c,"INSERT INTO ch_groups VALUES(?,?,?)",group,owner,name)
+      Sql.exec(c,"INSERT INTO ch_members VALUES(?,?)",group,owner)
+      pending.add(Fact.Membership(owner,group,true))
+    }
     def held(group: UUID): Boolean = Sql.one(c,"SELECT 1 FROM ch_groups WHERE id=? AND owner=? FOR UPDATE",group,owner)(_ => true).contains(true)
     def owns(group: UUID): Boolean = Sql.one(c,"SELECT 1 FROM ch_groups WHERE id=? AND owner=?",group,owner)(_ => true).contains(true)
     def members(group: UUID): Int = Sql.one(c,"SELECT count(*) FROM ch_members WHERE group_id=?",group)(_.getInt(1)).get
@@ -103,9 +110,25 @@ private object PostgresOwnerMutations {
     def invited(invitation: UUID,group: UUID,target: String): Unit = { Sql.exec(c,"INSERT INTO ch_invites(id,group_id,target,expires) VALUES(?,?,?,now()+interval '24 hours')",invitation,group,target); () }
     def invitation(invitation: UUID): Option[UUID] =
       Sql.one(c,"SELECT group_id FROM ch_invites WHERE id=? AND target=? AND NOT accepted AND expires>now() FOR UPDATE",invitation,owner)(_.getObject(1,classOf[UUID]))
-    def accepted(invitation: UUID,group: UUID): Unit = { Sql.exec(c,"INSERT INTO ch_members VALUES(?,?) ON CONFLICT DO NOTHING",group,owner); Sql.exec(c,"UPDATE ch_invites SET accepted=true WHERE id=?",invitation); () }
-    def removed(group: UUID,user: String): Unit = { Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group,user); () }
-    def deleted(group: UUID): Unit = { Sql.exec(c,"DELETE FROM ch_groups WHERE id=?",group); () }
+    def accepted(invitation: UUID,group: UUID): Unit = {
+      val added=Sql.exec(c,"INSERT INTO ch_members VALUES(?,?) ON CONFLICT DO NOTHING",group,owner)==1
+      Sql.exec(c,"UPDATE ch_invites SET accepted=true WHERE id=?",invitation)
+      if(added) pending.add(Fact.Membership(owner,group,true))
+    }
+    def removed(group: UUID,user: String): Unit = {
+      if(Sql.exec(c,"DELETE FROM ch_members WHERE group_id=? AND user_id=?",group,user)==1)
+        pending.add(Fact.Membership(user,group,false))
+    }
+    def deleted(group: UUID): Unit = {
+      // Auth already holds the group; take the same exclusion for callers of the bare owner view too.
+      // New FK memberships cannot enter under this hold. Keep the existing cascade and its lock order;
+      // a leave that wins a member row after this read can only repeat the same idempotent removal.
+      if(Sql.one(c,"SELECT 1 FROM ch_groups WHERE id=? FOR UPDATE",group)(_ => true).nonEmpty) {
+        val gone=Sql.rows(c,"SELECT user_id FROM ch_members WHERE group_id=?",group)(_.getString(1))
+        Sql.exec(c,"DELETE FROM ch_groups WHERE id=?",group)
+        gone.foreach(user => pending.add(Fact.Membership(user,group,false)))
+      }
+    }
     def retryJob(job: UUID): Unit = {
       db.profiles.resolve(OwnerTargets.read(c,owner,true).profile)
       Jobs.retry(c,owner,job,db.indexingDefaultEnabled)

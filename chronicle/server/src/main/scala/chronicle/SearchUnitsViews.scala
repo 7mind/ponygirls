@@ -21,7 +21,7 @@ private[chronicle] object SearchUnitsViews {
     def readAccount(view: AccountReading): AccountReading = accounts.read(view)
     def writeAccount(view: AccountUnit): AccountUnit = accounts.write(view)
     def reads(view: RetrievalReads): RetrievalReads = new Reading(checked(view))
-    def writes(view: RetrievalUnit): RetrievalUnit = new Writing(checked(view))
+    def writes(view: RetrievalUnit,afterMutation: String => Unit): RetrievalUnit = new Writing(checked(view),afterMutation)
   }
 
   private class Reading(view: => RetrievalReads) extends RetrievalReads {
@@ -43,34 +43,66 @@ private[chronicle] object SearchUnitsViews {
     def values(query: ValuesQuery): List[ValueCount] = view.values(query)
     def facets(query: FacetsQuery): List[FacetValueCount] = view.facets(query)
   }
-  private final class Writing(unit: => RetrievalUnit) extends Reading(unit) with RetrievalUnit {
-    def createIncarnation(id: String,expected: Incarnation)(authorized: => Boolean): Incarnation = unit.createIncarnation(id,expected)(authorized)
-    def beginStage(spec: StageSpec)(authority: => Option[ManifestAuthority]): StageToken = unit.beginStage(spec)(authority)
-    def stagePart(token: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = unit.stagePart(token,part)(authority)
-    def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = unit.sealStage(token,expected,checked)(authority)
-    def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = unit.installStage(token)(authority)
-    def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = unit.describeManifest(id,expected,description)
-    def beginDescription(spec: DescriptionSpec): DescriptionToken = unit.beginDescription(spec)
-    def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = unit.appendDescription(token,first,pairs)
-    def applyDescription(token: DescriptionToken): ManifestHead = unit.applyDescription(token)
-    def abandonDescription(token: DescriptionToken): Unit = unit.abandonDescription(token)
-    def abandonStage(token: StageToken): Unit = unit.abandonStage(token)
-    def collectManifest(cursor: Long): ManifestCollection = unit.collectManifest(cursor)
-    def purgeManifest(id: String,expected: Incarnation): Unit = unit.purgeManifest(id,expected)
-    def put(source: SourceProjection): Unit = unit.put(source)
-    def putAll(sources: Seq[SourceProjection]): Unit = unit.putAll(sources)
+  private final class Writing(unit: => RetrievalUnit,afterMutation: String => Unit) extends Reading(unit) with RetrievalUnit {
+    // Observe successful calls, including idempotent no-ops, before the owning unit can commit.
+    private def mutation[A](name: String)(write: => A): A = {
+      val answer=write
+      afterMutation(name)
+      answer
+    }
+    def createIncarnation(id: String,expected: Incarnation)(authorized: => Boolean): Incarnation =
+      mutation("createIncarnation")(unit.createIncarnation(id,expected)(authorized))
+    def beginStage(spec: StageSpec)(authority: => Option[ManifestAuthority]): StageToken =
+      mutation("beginStage")(unit.beginStage(spec)(authority))
+    def stagePart(token: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress =
+      mutation("stagePart")(unit.stagePart(token,part)(authority))
+    def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress =
+      mutation("sealStage")(unit.sealStage(token,expected,checked)(authority))
+    def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin =
+      mutation("installStage")(unit.installStage(token)(authority))
+    def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit =
+      mutation("describeManifest")(unit.describeManifest(id,expected,description))
+    def beginDescription(spec: DescriptionSpec): DescriptionToken =
+      mutation("beginDescription")(unit.beginDescription(spec))
+    def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int =
+      mutation("appendDescription")(unit.appendDescription(token,first,pairs))
+    def applyDescription(token: DescriptionToken): ManifestHead =
+      mutation("applyDescription")(unit.applyDescription(token))
+    def abandonDescription(token: DescriptionToken): Unit =
+      mutation("abandonDescription")(unit.abandonDescription(token))
+    def abandonStage(token: StageToken): Unit =
+      mutation("abandonStage")(unit.abandonStage(token))
+    def collectManifest(cursor: Long): ManifestCollection =
+      mutation("collectManifest")(unit.collectManifest(cursor))
+    def purgeManifest(id: String,expected: Incarnation): Unit =
+      mutation("purgeManifest")(unit.purgeManifest(id,expected))
+    def put(source: SourceProjection): Unit =
+      mutation("put")(unit.put(source))
+    def putAll(sources: Seq[SourceProjection]): Unit =
+      mutation("putAll")(unit.putAll(sources))
     def describe(id: String,expectedVersion: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit =
-      unit.describe(id,expectedVersion,attributes,audience,eligible,archived,expiresAt)
-    def setAdmissionEnabled(account: String,enabled: Boolean): Unit = unit.setAdmissionEnabled(account,enabled)
-    def setAdmissionMembership(account: String,group: String,member: Boolean): Unit = unit.setAdmissionMembership(account,group,member)
-    def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = unit.backfillPublishedOwners(id)(ownersForVersion)
-    def remove(id: String): Unit = unit.remove(id)
-    def purge(id: String): Unit = unit.purge(id)
-    def purgeAll(ids: Seq[String]): Unit = unit.purgeAll(ids)
-    def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = unit.claim(leaseSeconds,now)
-    def renew(claim: WorkClaim,leaseSeconds: Int): Unit = unit.renew(claim,leaseSeconds)
-    def accept(claim: WorkClaim,first: Int,vectors: List[List[Double]]): Unit = unit.accept(claim,first,vectors)
-    def publish(claim: WorkClaim): String = unit.publish(claim)
-    def fail(claim: WorkClaim,now: Instant): Option[Instant] = unit.fail(claim,now)
+      mutation("describe")(unit.describe(id,expectedVersion,attributes,audience,eligible,archived,expiresAt))
+    def setAdmissionEnabled(account: String,enabled: Boolean): Unit =
+      mutation("setAdmissionEnabled")(unit.setAdmissionEnabled(account,enabled))
+    def setAdmissionMembership(account: String,group: String,member: Boolean): Unit =
+      mutation("setAdmissionMembership")(unit.setAdmissionMembership(account,group,member))
+    def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit =
+      mutation("backfillPublishedOwners")(unit.backfillPublishedOwners(id)(ownersForVersion))
+    def remove(id: String): Unit =
+      mutation("remove")(unit.remove(id))
+    def purge(id: String): Unit =
+      mutation("purge")(unit.purge(id))
+    def purgeAll(ids: Seq[String]): Unit =
+      mutation("purgeAll")(unit.purgeAll(ids))
+    def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] =
+      mutation("claim")(unit.claim(leaseSeconds,now))
+    def renew(claim: WorkClaim,leaseSeconds: Int): Unit =
+      mutation("renew")(unit.renew(claim,leaseSeconds))
+    def accept(claim: WorkClaim,first: Int,vectors: List[List[Double]]): Unit =
+      mutation("accept")(unit.accept(claim,first,vectors))
+    def publish(claim: WorkClaim): String =
+      mutation("publish")(unit.publish(claim))
+    def fail(claim: WorkClaim,now: Instant): Option[Instant] =
+      mutation("fail")(unit.fail(claim,now))
   }
 }
