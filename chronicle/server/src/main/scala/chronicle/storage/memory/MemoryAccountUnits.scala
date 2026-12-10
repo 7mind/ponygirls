@@ -8,7 +8,7 @@ import java.time.Clock
 import java.util.UUID
 import scala.collection.mutable
 import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGrant,AccountIssued,AccountLogin,AccountOrigin,AccountReads,AccountSession,AccountSessions,AccountStore,AccountToken,AccountUser,
-  DeclaredDirectory,Derived,IdentityHistory,ImperativeAccounts,ImperativePolicy,ImperativeSettings,IndexingPolicy,IndexingPreferences,IndexingService,LifecycleRecord,ManagedToken,MemoryAccountRows,
+  DeclaredDirectory,Derived,IdentityHistory,ImperativeAccounts,ImperativePolicy,ImperativeSettings,IndexingChoice,IndexingPolicy,IndexingPreference,IndexingPreferences,IndexingService,LifecycleRecord,ManagedToken,MemoryAccountLifecycle,MemoryAccountRows,
   Secrets,TotpVault}
 
 /** The account units of the in-memory archive ([[AccountUnits]]), and the accounts' part of its start. It holds the
@@ -49,9 +49,8 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * PostgreSQL. The reads of a unit that only reads and the imperative core are the library's own objects and ask
   * nothing: the core reaches the unit through the sessions it is given, which ask.
   *
-  * Strict: it answers nothing it does not keep. The owners' indexing preferences are the archive's own
-  * (`indexingChoices`, which its claims and reads judge by), not the library's rows: the store of a unit refuses
-  * them. The archive keeps no key of a second factor: the diagnostic that counts by one is refused.
+  * Chronicle's indexing preferences are the archive's own: the unit writes the same rows the claims and reads
+  * judge by, with both archive epochs advancing when effective indexing changes.
   *
   * '''The owner's mutations''' ([[OwnerMutations]]) are units of the same kind, over the same rows and under the
   * same lock, so this class is the archive's side of both ports: a unit of an owner's mutations is an account unit
@@ -77,10 +76,7 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * (PostgreSQL's adapter keeps of such a unit what its transaction held when the work returned: the port promises
   * nothing of it.) The receipts, the groups and the invitations are the archive's rows
   * (MemoryOwnerRows), the operations on an owner's jobs and sources the archive's own. The units that only read
-  * are units too: one state for all that one of them reads, as under the lock there is no other. Of the profile
-  * switch the archive has no model (the selection its plan names, the rule of one embedding space, the jobs of
-  * other profiles that it ends): its plan and its apply are refused ([[MemoryAccountUnits.noProfileSwitch]]) and
-  * answer nothing. */
+  * are units too: one state for all that one of them reads, as under the lock there is no other. */
 final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock) extends AccountUnits with OwnerMutations {
   import MemoryAccountUnits.*
   private val rows=new MemoryAccountRows(clock)
@@ -122,7 +118,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       * the unit has failed by it. None in a unit that attempts no step. */
     def unnamed: Option[Throwable] = None
     // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
-    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),() => live())
+    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),archive.indexingPreferences,() => live())
     override def accounts: AccountStore = { live(); store }
     // One unit at a time: a shared row, a taken row and the mutex have nothing to take.
     def shared(user: String): Boolean = enabled(user)
@@ -208,7 +204,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def retryJob(job: UUID): Unit = { live(); archive.retryJob(owner,job) }
     def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult = { live(); archive.retryFailed(owner,request,targetProfile,selectionHash,confirm) }
     def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = { live(); archive.reindex(owner,request,targetProfile,selectionHash,confirm) }
-    def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = { live(); throw new UnsupportedOperationException(noProfileSwitch) }
+    def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = { live(); archive.profileSwitch(owner,request) }
     def purge(source: UUID): Boolean = { live(); archive.purge(owner,source) }
   }
   /** The account library saves its rows inside the same archive unit. */
@@ -230,7 +226,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   def receipt(owner: String,request: UUID): Result = alone(archive.owned.receipt(owner,request).fold(throw OwnerMutations.noReceipt)(_.answered))
   def retryFailedPlan(owner: String): RetryFailedPlan = alone(archive.retryFailedPlan(owner))
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = judging(judged)(archive.reindexPlan(owner))
-  def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = throw new UnsupportedOperationException(noProfileSwitch)
+  def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = judging(judged)(archive.profileSwitchPlan(owner))
   def reindexStatus(owner: String,request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = judging(judged)(archive.reindexStatus(owner,request))
 
   /** The accounts' part of a start's first phase, inside the phase and under the archive's lock: `phase` as one
@@ -268,6 +264,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   }
   /** The first diagnostic: the library's count, a unit that only reads. */
   def activeImperative(): Int = alone(rows.reads(ChronicleAccounts.rules).activeImperativeUsers())
+  def imperativeSealedByAnotherKey(keyId: String): Int = alone(MemoryAccountLifecycle.imperativeAccountsSealedByAnotherKey(rows,keyId))
 }
 object MemoryAccountUnits {
   /** The store's failure of a unit whose work returned after an activation of it was refused: what the unit's call
@@ -277,8 +274,6 @@ object MemoryAccountUnits {
   val ended = "the in-memory archive's account unit has ended: a view of it is usable until its unit ends"
   /** The refusal of a unit that the work of an open unit begins. */
   val nested = "the in-memory archive runs one account unit at a time: a unit inside a unit"
-  /** The refusal of the profile switch, its plan and its apply. */
-  val noProfileSwitch = "the in-memory archive has no model of an owner's profile switch (the selection its plan names, the rule of one embedding space, the jobs of other profiles that it ends): its plan and its apply are not answered here"
   /** A row of the projection (`ch_users`): what the last start declared, what earlier starts left, disabled, and the
     * imperative accounts that have been active. */
   final case class User(login: String,enabled: Boolean,credential: String)
@@ -291,6 +286,7 @@ object MemoryAccountUnits {
     def atomic[A](work: => A): A
     /** A change of the security epoch's list took effect. */
     def secured(): Unit
+    def indexingPreferences(policy: IndexingPolicy): IndexingPreferences
     /** The owner has a target: the catalog's preferred profile when it had none. */
     def targeted(owner: String): Unit
 
@@ -305,6 +301,8 @@ object MemoryAccountUnits {
     def reindexPlan(owner: String): OwnerReindexPreview
     def reindex(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome
     def reindexStatus(owner: String,request: UUID): ReindexStatusResult
+    def profileSwitchPlan(owner: String): OwnerProfileSwitch.Preview
+    def profileSwitch(owner: String,request: OwnerProfileSwitch.Apply): Unit
     def purge(owner: String,source: UUID): Boolean
   }
   /** Settings for a read of the merged directory by a start, which is given the switch and no settings: the directory
@@ -323,7 +321,7 @@ object MemoryAccountUnits {
     * passes on to the store over the rows, but for the owners' indexing preferences, which this archive keeps itself
     * and not in the library's rows. The sessions it gives ask the same. The imperative core it gives is the library's
     * own object and asks nothing itself: it reaches the unit through the sessions it is given. */
-  private final class UnitStore(store: AccountStore,asked: () => Unit) extends AccountStore {
+  private final class UnitStore(store: AccountStore,chronicleIndexing: IndexingPolicy => IndexingPreferences,asked: () => Unit) extends AccountStore {
     def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = { asked(); store.directory(settings,declared) }
     def activeImperativeUsers(): Int = { asked(); store.activeImperativeUsers() }
     def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = { asked(); store.browser(users,secret) }
@@ -343,8 +341,16 @@ object MemoryAccountUnits {
     def revoke(users: Vector[AccountUser],session: AccountCredential,id: String): Unit = { asked(); store.revoke(users,session,id) }
     def imperative(settings: Option[ImperativeSettings],declared: DeclaredDirectory,directory: () => Vector[AccountUser],derived: Derived,clock: Clock,record: LifecycleRecord): ImperativeAccounts =
       { asked(); store.imperative(settings,declared,directory,derived,clock,record) }
-    def indexing(service: IndexingService,policy: IndexingPolicy): IndexingPreferences =
-      throw new UnsupportedOperationException("the in-memory archive keeps the owners' indexing choices itself, not in the account library's rows: the indexing preferences of a unit are not kept here")
+    def indexing(service: IndexingService,policy: IndexingPolicy): IndexingPreferences = {
+      asked()
+      val preferences=if(service==IndexingService.Chronicle) chronicleIndexing(policy) else store.indexing(service,policy)
+      new IndexingPreferences {
+        def lock(owner: String): Unit = { asked(); preferences.lock(owner) }
+        def get(owner: String): IndexingPreference = { asked(); preferences.get(owner) }
+        def setChoice(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); preferences.setChoice(owner,choice) }
+        def setOverride(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); preferences.setOverride(owner,choice) }
+      }
+    }
     override def install(imperativeAccountsOn: Boolean,declared: DeclaredDirectory,users: Vector[AccountUser],managed: Option[Vector[ManagedToken]]): Unit = { asked(); store.install(imperativeAccountsOn,declared,users,managed) }
     override def lockOwners(declarative: Vector[String],imperative: Vector[String]): Unit = { asked(); store.lockOwners(declarative,imperative) }
     override def pin(users: Vector[AccountUser],credential: AccountCredential): Boolean = { asked(); store.pin(users,credential) }

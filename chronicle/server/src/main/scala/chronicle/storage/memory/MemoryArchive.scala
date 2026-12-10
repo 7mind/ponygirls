@@ -3,12 +3,15 @@ package chronicle.storage.memory
 import chronicle.*
 
 import chronicle.api.*
+import io.circe.Json
+import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import java.time.Instant
 import java.util.concurrent.TimeUnit.NANOSECONDS
 import java.util.concurrent.locks.ReentrantLock
 import scala.concurrent.duration.Deadline
 import scala.collection.mutable
+import ponygirls.auth.{AccountFailure,IndexingChoice,IndexingPolicy,IndexingPreference,IndexingPreferences}
 
 /** What the in-memory archive keeps of a claimed attempt: the resume hint its claim handed out (`resumeRange`: the part
   * of a publication's last phase in which its job's last transient failure stopped), the part it stops in itself, and
@@ -113,8 +116,9 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   /** Ends a job superseded (Jobs.supersede): Failed under a new fence, and without the partial answers and the chain markers
     * of its windows, which no claim reads again. */
-  private def supersede(j: Job): Unit = {
-    j.state=JobState.Failed; j.error=Some(Jobs.supersededRevision); j.claim=j.claim.copy(fence=j.claim.fence+1); j.until=None; failedStages.remove(j.claim.jobId)
+  private def supersede(j: Job): Unit = supersede(j,Jobs.supersededRevision)
+  private def supersede(j: Job,reason: String): Unit = {
+    j.state=JobState.Failed; j.error=Some(reason); j.claim=j.claim.copy(fence=j.claim.fence+1); j.until=None; failedStages.remove(j.claim.jobId)
     partials.filterInPlace((slot,_) => slot._1!=j.claim.jobId); activeChains.filterInPlace((slot,_) => slot._1!=j.claim.jobId); ()
   }
   private def headRevision(c: Claim): Int = sources.values.find(_.id==c.sessionId).map(_.revision).getOrElse(0)
@@ -125,8 +129,29 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** Since when each job waits and its class (JobClaims), and the owners' indexing choices with their epochs (none: the
     * configured default at epoch 0). A job's own indexing epoch is its claim's. */
   protected val waiting=mutable.Map.empty[UUID,(Option[Instant],Option[Boolean])]
-  protected val indexingChoices=mutable.Map.empty[String,(Boolean,Long)]
-  protected def eligibility(owner: String): (Boolean,Long) = indexingChoices.getOrElse(owner,(config.indexingPolicy.defaultEnabled,0L))
+  protected val indexingChoices=mutable.Map.empty[String,IndexingPreference]
+  private def preference(owner: String): IndexingPreference = indexingChoices.getOrElse(owner,IndexingPreference.inherited)
+  protected def eligibility(owner: String): (Boolean,Long) = {
+    val current=preference(owner)
+    (current.enabled(config.indexingPolicy),current.epoch)
+  }
+  /** The account unit holds the archive lock and saves the choices and epochs together. */
+  private def indexingPreferences(policy: IndexingPolicy): IndexingPreferences = new IndexingPreferences {
+    def lock(owner: String): Unit = if(!UTF_8.newEncoder().canEncode(owner)) throw AccountFailure("invalid")
+    def get(owner: String): IndexingPreference = { lock(owner); preference(owner) }
+    def setChoice(owner: String,choice: IndexingChoice): IndexingPreference = change(owner,_.copy(choice=choice))
+    def setOverride(owner: String,choice: IndexingChoice): IndexingPreference = change(owner,_.copy(overrideChoice=choice))
+    private def change(owner: String,select: IndexingPreference => IndexingPreference): IndexingPreference = {
+      val before=get(owner); val requested=select(before)
+      if(requested==before) before else {
+        val changed=before.enabled(policy)!=requested.enabled(policy)
+        val next=if(changed) requested.copy(epoch=Math.incrementExact(before.epoch)) else requested
+        indexingChoices(owner)=next
+        if(changed) switched()
+        next
+      }
+    }
+  }
   /** Whether the owner's indexing admits the claim: on, in the claim's indexing epoch. */
   private def admitted(c: Claim): Boolean = eligibility(c.owner)==(true,c.indexingEpoch)
   /** The instant at which an operation judges the ends of leases and holds: after the clock's reading, as every statement
@@ -424,6 +449,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     def locked[A](work: => A): A = MemoryArchive.this.locked(work)
     def users: mutable.LinkedHashMap[String,MemoryAccountUnits.User] = MemoryArchive.this.users
     def secured(): Unit = MemoryArchive.this.secured()
+    def indexingPreferences(policy: IndexingPolicy): IndexingPreferences = MemoryArchive.this.indexingPreferences(policy)
     def targeted(owner: String): Unit = { target(owner); () }
     def atomic[A](work: => A): A = MemoryArchive.this.atomic(work)
     def owned: MemoryOwnerRows = MemoryArchive.this.owned
@@ -433,6 +459,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     def reindexPlan(owner: String): OwnerReindexPreview = preview(owner)
     def reindex(owner: String,request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome = MemoryArchive.this.apply(owner,request,targetProfile,selectionHash,confirm)
     def reindexStatus(owner: String,request: UUID): ReindexStatusResult = status(owner,request)
+    def profileSwitchPlan(owner: String): OwnerProfileSwitch.Preview = switchPlan(owner)
+    def profileSwitch(owner: String,request: OwnerProfileSwitch.Apply): Unit = switchProfile(owner,request)
     def purge(owner: String,source: UUID): Boolean = purgeOwned(owner,source)
   },clock)
   private def keepAnnotation(): () => Unit = {
@@ -889,6 +917,37 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   def fail(c: Claim,code: String,stage: IndexingStage): Unit = locked(writing(MemoryWrite.Fail)(queueUnit(failed(c,code,Some(stage)))))
   private def ownerHeads(owner: String): List[Head] = sources.values.filter(h => h.owner==owner && !removed(h.id)).toList.sortBy(_.id.toString)
   private def ready(h: Head,profile: String): Boolean = published.get(h.id).exists(p => p._1.revision==h.revision && p._3==profile)
+  private def switchSpace(profile: String): String = {
+    val (space,descriptor)=(for { id <- registeredSpace(profile); json <- registry._1.get(id) } yield (id,json))
+      .getOrElse(throw DomainError("unavailable","index profile has no verified descriptor"))
+    IndexProfiles.verifiedSpace(space,descriptor)
+    space
+  }
+  private def switchPlan(owner: String): OwnerProfileSwitch.Preview = {
+    Check(enabled(owner),"unauthorized","owner disabled")
+    val current=targets.getOrElse(owner,throw DomainError("internal","missing owner target profile"))
+    switchSpace(current.profile)
+    switchPlan(owner,current)
+  }
+  private def switchPlan(owner: String,current: OwnerTarget): OwnerProfileSwitch.Preview = {
+    val destination=catalog.preferred
+    val space=switchSpace(destination.profile)
+    Check(space==destination.embedding.id && switchSpace(current.profile)==space,"unavailable","incompatible embedding space for profile switch")
+    val selection=Json.arr(Json.fromString("owner-profile-switch-selection-v1"),Json.fromString(owner),
+      Json.fromString(current.profile),Json.fromLong(current.epoch),Json.fromString(destination.profile))
+    OwnerProfileSwitch.Preview(owner,current.profile,destination.profile,Wire.hash(selection.noSpaces))
+  }
+  private def switchProfile(owner: String,request: OwnerProfileSwitch.Apply): Unit = {
+    val current=targets.getOrElse(owner,throw DomainError("unavailable","missing owner target profile"))
+    val plan=switchPlan(owner,current)
+    Check(current.profile!=plan.targetProfile && request.targetProfile==plan.targetProfile && request.selectionHash==plan.selectionHash,
+      "conflict","profile switch selection changed or already current")
+    Check(current.epoch<Long.MaxValue,"unavailable","owner target epoch overflow")
+    targets(owner)=OwnerTarget(plan.targetProfile,current.epoch+1)
+    val ownedSources=sources.valuesIterator.filter(_.owner==owner).map(_.id).toSet
+    jobs.valuesIterator.filter(j => ownedSources(j.claim.sessionId) && j.claim.profile!=plan.targetProfile && unfinished(j))
+      .foreach(j => supersede(j,OwnerProfileSwitch.superseded))
+  }
   /** The plan of a rebuild. Its selection is bound to the owner's indexing epoch, as PostgreSQL's is
     * (ReindexCohort.selection): a plan made before the owner's indexing was turned off or on is no longer the
     * selection. At epoch 0 the hashed text names no epoch, as PostgreSQL's does not. */
@@ -1094,7 +1153,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   }
   /** The imperative accounts are the shared account library's rows: its count of the active ones. */
   def activeImperativeAccounts(): Int = locked { requireStarted(); accounts.activeImperative() }
-  /** Refused: the library reads no account's second-factor key for a caller, and this archive keeps none. */
-  def imperativeAccountsSealedByAnotherKey(keyId: String): Int =
-    throw new UnsupportedOperationException("the in-memory archive keeps no key of an imperative account's second factor: the accounts sealed by another key are not counted here")
+  def imperativeAccountsSealedByAnotherKey(keyId: String): Int = locked {
+    requireStarted(); accounts.imperativeSealedByAnotherKey(keyId)
+  }
 }

@@ -91,6 +91,40 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     leaves(s,"on while it is on, after a switch")(s.chooseIndexing("a",true))
     switches(s,"another owner's choice")(s.chooseIndexing("b",false))
   }}
+  on(StorePart.Accounts)("the live indexing account unit commits both choices and their effective epochs, and rolls them all back on failure") {
+    import ponygirls.auth.{Derived,IndexingChoice,IndexingPolicy,IndexingPreference,IndexingPreferences}
+    import IndexingChoice.*
+    val config=Fixtures.config().copy(indexingPolicy=IndexingPolicy(defaultEnabled=false,allowOptIn=true,allowOptOut=true))
+    adapter.store(config) { s =>
+      val auth=s.auth(config)
+      AccountPlane.resource(auth.accounts,auth.declared,auth.clock).use { plane =>
+        cats.effect.IO {
+          def preferences[A](work: IndexingPreferences => A): A = auth.indexing(plane).run(Derived.none)((_,prefs) => work(prefs)).unsafeRunSync()
+          def eligibility = { val owner=s.queue.owners("a"); (owner.allowed,owner.indexingEpoch) }
+          assertEquals(preferences(_.get("a")),IndexingPreference.inherited)
+          assertEquals(eligibility,(false,0L))
+          switches(s,"a choice that overrides the default")(preferences(_.setChoice("a",Enable)))
+          leaves(s,"an override that keeps the choice effective")(preferences(_.setOverride("a",Enable)))
+          leaves(s,"a choice masked by the override")(preferences(_.setChoice("a",Disable)))
+          val masked=IndexingPreference(Disable,Enable,1L)
+          final class Abandoned extends RuntimeException
+          leaves(s,"a rolled-back override") {
+            intercept[Abandoned] {
+              preferences { prefs =>
+                assertEquals(prefs.setOverride("a",Inherit),IndexingPreference(Disable,Inherit,2L))
+                assertEquals(prefs.get("a"),IndexingPreference(Disable,Inherit,2L))
+                throw new Abandoned
+              }
+            }
+          }
+          assertEquals(preferences(_.get("a")),masked)
+          assertEquals(eligibility,(true,1L))
+          switches(s,"clearing the override")(preferences(_.setOverride("a",Inherit)))
+          assertEquals(eligibility,(false,2L))
+        }
+      }.unsafeRunSync()
+    }
+  }
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a staged generation that the maintenance removes advances the security epoch and leaves the indexing epoch") { store { s =>
     val archive=s.archive
     val receipt=archive.ingest("a",revision(source(),0,question))

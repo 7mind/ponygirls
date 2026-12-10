@@ -5,6 +5,7 @@ import java.util.UUID
 import java.time.Instant
 import chronicle.storage.memory.*
 import scala.collection.mutable
+import ponygirls.auth.{IndexingChoice,IndexingPreference}
 
 enum UploadPoint {
   /** An `open` that starts an attempt: after its checks and the count of its owner's live attempts. */
@@ -30,9 +31,10 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   }
   /** The preference row written as given (QueueHooks.indexing): the counters advance when its epoch is another than the
     * row's before, or than 0 for a first row. */
-  def setIndexing(owner: String,allowed: Boolean,epoch: Long): Unit = locked { if(indexingChoices.get(owner).fold(0L)(_._2)!=epoch) switched(); indexingChoices(owner)=(allowed,epoch) }
-  /** The account's preference (IndexingPreferences): the epoch advances exactly when the choice turns indexing on or off. */
-  def chooseIndexing(owner: String,on: Boolean): Unit = locked { val (allowed,epoch)=eligibility(owner); if(on!=allowed) setIndexing(owner,on,epoch+1) else indexingChoices(owner)=(on,epoch) }
+  def setIndexing(owner: String,allowed: Boolean,epoch: Long): Unit = locked {
+    if(indexingChoices.get(owner).fold(0L)(_.epoch)!=epoch) switched()
+    indexingChoices(owner)=IndexingPreference(if(allowed) IndexingChoice.Enable else IndexingChoice.Disable,IndexingChoice.Inherit,epoch)
+  }
   def retireGeneration(id: UUID): Unit = locked { retired+=id; () }
   def queueRow(jobId: UUID): QueueRow = locked {
     val j=jobs(jobId); val (since,bulk)=waiting(jobId)

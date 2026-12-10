@@ -201,10 +201,8 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
     * the store's account units. It starts nothing: what the store holds is what its starts left
     * (`lifecycle.start(declaration(declared))` is a start of that process). PostgreSQL: `new Auth` on the store's
     * database. In memory: an `Auth` over the archive's units on the store's clock, which answers everything the
-    * credentials answer and the owner's mutations but the profile switch, and refuses what is PostgreSQL's own
-    * until it has its port (a credential judged on a connection). Of the profile switch the in-memory archive has
-    * no model: its plan and its apply are refused there with an UnsupportedOperationException
-    * (MemoryAccountUnits.noProfileSwitch). What a case leaves through it, the store takes back when the case ends:
+    * credentials and the owner's mutations answer, and refuses what is PostgreSQL's own until it has its port (a
+    * credential judged on a connection). What a case leaves through it, the store takes back when the case ends:
     * its sessions and tokens, the declarations it started, the imperative accounts it made, its receipts, groups and
     * invitations. Its budget of job operations by tokens is the production one, on the store's clock in memory and
     * on the system's on PostgreSQL. */
@@ -540,7 +538,11 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def queue: QueueSnapshot = value.queueSnapshot
   def targetEpoch(owner: String,epoch: Long): Unit = value.setTargetEpoch(owner,epoch)
   def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = value.setIndexing(owner,allowed,epoch)
-  def chooseIndexing(owner: String,on: Boolean): Unit = value.chooseIndexing(owner,on)
+  def chooseIndexing(owner: String,on: Boolean): Unit = accounts.write { unit =>
+    import ponygirls.auth.{IndexingChoice,IndexingService}
+    unit.accounts.indexing(IndexingService.Chronicle,config.indexingPolicy).setChoice(owner,if(on) IndexingChoice.Enable else IndexingChoice.Disable)
+    ()
+  }
   def uploads(config: Config,policy: UploadPolicy): UploadStore = storage.uploadsFor(config,policy)
   def uploadRecord(upload: UUID): Option[UploadRecord] = value.uploadRecord(upload)
   def stagedMessages(upload: UUID): Int = value.stagedMessages(upload)
