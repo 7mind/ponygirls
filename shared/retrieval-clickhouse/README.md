@@ -141,7 +141,7 @@ writes. This is logical unlink only: the engine's pass over the configured stage
 payload after both recorded floors permit it (production snapshot/staging horizons: 10 min/1 h). The pass is
 not a bounded delete operation or a latency guarantee. For retained profiles, include their stage tables in the
 collector's inventory. Carried parents and `Carried` parts refuse `unavailable/carried-ranges-not-implemented`;
-the carry implementation will split origin registration from range edges and keep origins through their last pin.
+carry must register secondary range edges to existing origin names and preserve them through their last pin.
 
 | Operation | Adapter limit/accounting (production engine may impose smaller configured bounds) |
 |---|---|

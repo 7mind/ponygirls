@@ -140,7 +140,10 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     List(SnapshotTable("layout_marker", Names.Layout, namespace)), List("namespace" -> Parameter.Text(namespace)))
   def hasUnmarkedData: SnapshotQuery = {
     val tables = dataKinds.zipWithIndex.map((kind, i) => SnapshotTable(s"unmarked_$i", kind, prefix)).toList
-    val present = tables.zip(dataKinds).collect { case (table, kind) if bindsLayout(kind) => s"exists(SELECT 1 FROM ${table.name} LIMIT 1)" }.mkString(" OR ")
+    val present = tables.zip(dataKinds).map { (table, kind) =>
+      val count = if (bindsLayout(kind)) 1 else 0 // keep the Direct declaration; facts alone don't bind
+      s"exists(SELECT 1 FROM ${table.name} LIMIT $count)"
+    }.mkString(" OR ")
     SnapshotQuery(s"SELECT toUInt8($present) AS found", tables, Nil)
   }
 
