@@ -120,6 +120,11 @@ per-row JSON size. Membership updates do not touch sources or indexing state.
   once, ClickHouse fetches only those buckets at the same unit snapshot. If a charge changes the ranking by
   moving an unselected bucket ahead, the admitted page stays exact. If a selected bucket disappears or its
   value or count changes, the page is refused as `invalid` before serialization.
+  Those identities take room of their own (a stated limit, from the review of this path): the measurement answers
+  one 64-character identity a selected bucket (at most 300, about 20 KiB), and the fetch after the charge sends
+  them beside the scope's operands. An admitted page is therefore refused `unavailable` where the engine's answer
+  bound is smaller than that measurement, or where the scope's operands leave less than that room in the engine's
+  request envelope (1 MiB), although the page itself would fit; an unrestricted read needs neither.
   The deadline covers layout reads, scoped id lookups, page reads and the callback. Each read asks the server to
   limit execution to the remaining time, rounded up to a millisecond, without loosening stricter engine bounds.
   The primary query's HTTP wait is still the engine's (25 s in production). The separate floor check has its own
