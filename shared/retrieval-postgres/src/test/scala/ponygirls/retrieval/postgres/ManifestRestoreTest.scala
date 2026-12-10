@@ -218,8 +218,9 @@ class ManifestRestoreTest extends munit.FunSuite {
         val ranked=view.rank(q,Some(vector))
         assertEquals(ranked.refs.map(_.chunkId),expected)
         assertEquals(ranked.legRows,Some(expected.size.toLong))
-        assertEquals(phases,List(if(index eq db.exact) "exact" else "ann").toVector ++
-          (if(index eq db.exact) Vector.empty else if(expected.nonEmpty) Vector("integrity","finish") else Vector("count","integrity","finish")))
+        // The opted-in handle counts its admitted universe first and scans one of at most 20,000 pieces exactly
+        // (T3.md, E7): the approximate statement is not sent for this universe, with the index present.
+        assertEquals(phases,if(index eq db.exact) Vector("exact") else Vector("count","exact"))
         assertEquals(view.rank(every,Some(vector)).refs.map(_.chunkId),if(words) List(body.id) else Nil)
         assertEquals(view.visible(semantic,id),expected.nonEmpty)
         assertEquals(view.visible(query(RetrievalMode.Lexical),id),words)
