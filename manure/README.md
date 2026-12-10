@@ -760,6 +760,18 @@ including the root-owning directory's identity and pre-transfer marker state. Do
 rollback. Any writes made on the target after cut-over are not in those backups; separately retain the target and
 matching payload state if they must be recovered. See the [transfer inventory and limits](backend/README.md#transfer-a-filesystem-deployment-from-postgresql).
 
+For a **store-backed** PostgreSQL deployment, use `files: store` and `storage: clickhouse` instead, with no
+filesystem settings. The PostgreSQL backup includes the payload tables; there is no root to move or back up for
+this placement. Still stop both deployments and let PostgreSQL recover any Publishing artifacts before taking
+that backup. Use the same target and admission settings on resume. Before reservation the target is still an
+ordinary empty database: do not start a service on it before rerunning, or the rerun will refuse it as occupied.
+From reservation, the target refuses `serve` and `migrate` until completion. It refuses `collect-store` even
+thereafter. If read-back reports `verification-failed`, keep both stores stopped and retain the retired source
+and quarantined target, including ClickHouse staging tables,
+for diagnosis. Rerunning will not replace bad bytes. If the target cannot be repaired and reverified, restore the
+pre-retirement PostgreSQL backup; never remove its guards in place or serve the failed target. See
+[store-backed transfer limits](backend/README.md#transfer-store-backed-payloads-from-postgresql-to-clickhouse).
+
 **Asset layout (release-critical):** UI sources live at `manure/web/{dashboard,unlock}/`
 and the viewer at `manure/web/viewer/`; the package copies them into
 `share/manure/web/{dashboard,unlock,viewer}` and fails the build if `dashboard` or
