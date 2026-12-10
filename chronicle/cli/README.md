@@ -202,10 +202,15 @@ model. `embedding-held`: its embedding service reports another model than the
 index was built with (a hold, which lasts until the server is restarted or the
 service serves the earlier model again). `embedding-change`: the archive is
 embedded again after a change of the embedding model, and a session that the
-caller may read is still to be embedded; the server's message says how far
+caller may read waits to be embedded again as it stands (one with a newer
+revision than its publication, or whose job was retried, refuses nobody; until
+it is published `--mode lexical` finds it by its words, and so does the
+fallback of a search without `--mode` while another session refuses the
+caller; a search without `--mode` that the server answers, which is hybrid and
+is not refused for it, does not find it); the server's message says how far
 that is, in two numbers (the caller's embedded sessions, of those and the ones
-still to be embedded), and the refusal lasts for that caller for as long as
-one such session is being embedded again. The CLI decides by the code alone
+that wait so), and the refusal lasts for that caller for as long as one
+session waits so. The CLI decides by the code alone
 and reads nothing out of the server's text. `REASON` is then the server's own
 message and the code, `MESSAGE [embedding-held]` or
 `MESSAGE [embedding-change]`: the message as the CLI shows every server text,
@@ -223,8 +228,8 @@ CLI sends before a search (with a bearer token `GET /api/versions`; with a
 session a WebSocket and its `Hello`). During a hold the first is refused before
 the server sends any embedding request. During a change the server embeds the
 query of the first before it refuses it, and so for each search without
-`--mode` of a caller with a session still to be embedded, for as long as that
-refusal lasts. `--mode lexical` is one operation.
+`--mode` of a caller whom it refuses so, for as long as that refusal lasts.
+`--mode lexical` is one operation.
 
 ### Raw downloads
 
