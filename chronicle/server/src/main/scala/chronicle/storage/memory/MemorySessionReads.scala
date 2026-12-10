@@ -1,4 +1,6 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import chronicle.api.*
 import io.circe.Json

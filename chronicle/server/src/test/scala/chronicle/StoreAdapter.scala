@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.storage.memory.*
 import java.time.{Clock,Instant,ZoneId,ZoneOffset}
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
@@ -29,29 +30,9 @@ final case class JobRecord(state: JobState,attempts: Int,error: Option[String],s
   * has run: a case compares the counts when nothing is staged and no retirement is left. */
 final case class SearchRows(entries: Int,tags: Int)
 
-/** An operation of the archive's ports that a case can make its store fail. */
-enum StoreOperation {
-  /** `claim` and `claimInLane`. */
-  case Claim
-  /** `fail`: the record of an attempt's failure. */
-  case Fail
-  /** `reserveAnnotation`: the authorization of a window's call. */
-  case ReserveAnnotation
-  /** `rejectAnnotation`: the record of a rejected answer. */
-  case RejectAnnotation
-  /** `holdTransient`: the record of an attempt's transient failure, a hold or the terminal one. */
-  case HoldTransient
-  /** `holdProvider`: the record of an attempt's provider failure, a hold or a terminal one. */
-  case HoldProvider
-  /** `publishProblems`: the part that stages the passage of this ordinal (as it opens or as it closes). */
-  case StagePassages(passage: Int)
-  /** `publishProblems`: the part that stages the piece of this ordinal. */
-  case StagePieces(piece: Int)
-  /** `publishProblems`: the part of its last phase that makes the staged piece of this ordinal searchable. */
-  case SearchEntries(piece: Int)
-}
+type StoreOperation = chronicle.storage.memory.MemoryWrite
 object StoreOperation {
-  /** A part of a publication: a store refuses it whole (FaultEffect.Refused), and has kept the parts before it. */
+  export chronicle.storage.memory.MemoryWrite.*
   def staged(operation: StoreOperation): Boolean = operation match {
     case StagePassages(_) | StagePieces(_) | SearchEntries(_) => true
     case _ => false
@@ -485,7 +466,7 @@ final class MemoryFormAdapter(stated: SpaceForm) extends StoreAdapter {
   * as the first start of a configuration left it; a store object of another configuration over the same archive is
   * the process that started under that one ([[ContractStore.under]]). */
 final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive,val collectors: CollectorProgressStore) extends ContractStore {
-  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form),new DummyCollectorProgressStore)
+  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form),new MemoryCollectorProgress)
   /** An empty archive as the first start of `config` left it, its spaces of the form in which a start registers one. */
   def this(config: Config) = this(config,new StoreClock(MemoryStore.start),SpaceForm.registered(config))
   /** The same with the spaces of the archive in `form`. */
