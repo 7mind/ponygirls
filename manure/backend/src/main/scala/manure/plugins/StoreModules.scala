@@ -7,7 +7,7 @@ import izumi.distage.model.definition.Lifecycle
 import java.time.Clock
 import manure.*
 import manure.storage.{RootLease,RootLeaseKind}
-import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
+import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHousePayloads,ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
 import manure.storage.mongodb.{MongoRootMigration,MongoStorage,RootBindingChanged}
 import manure.storage.memory.{MemoryMetadata,MemoryPayloads,MemoryRootBinding,MemoryRootMigration,MemoryStore}
 import manure.storage.postgres.{PostgresPayloadSession,PostgresPayloads}
@@ -185,6 +185,12 @@ object StoreModules:
     include(clickHouseFiles)
     include(memoryFiles)
   }
+  /** Apply the placement limit to the serving graph so admission and advertised capabilities agree. */
+  private[manure] def withPayloadLimits(config: Config): Config = config.store match
+    case _: StoreConfig.ClickHouse if config.files == Files.InStore =>
+      config.copy(limits=config.limits.copy(maxFileBytes=ClickHousePayloads.effectiveFileBytes(config.limits)))
+    case _ => config
+
   def storeFiles(config: Config,activation: Activation): IO[StoreFiles] =
     CatsIOInjector().produceGet[StoreFiles](new ModuleDef {
       include(fileStores)

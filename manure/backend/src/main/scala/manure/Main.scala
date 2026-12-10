@@ -135,7 +135,7 @@ object Main extends IOApp:
     graph <- Resource.make(IO.pure(CatsIOInjector().produceGet[RuntimeServices](new ModuleDef {
       include(ManurePlugin)
       include(storage)
-      make[Config].fromValue(config)
+      make[Config].fromValue(StoreModules.withPayloadLimits(config))
       files.foreach(value => make[ConfinedDirectory].fromValue(value.payload))
       storeFiles.foreach(value => include(value.bindings))
       make[RootLease].fromValue(lease)

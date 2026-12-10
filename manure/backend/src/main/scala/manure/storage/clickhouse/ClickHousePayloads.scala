@@ -20,17 +20,32 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
 
   def this(session: ClickHousePayloadSession,limits: Limits) = this(session,limits,ClickHousePayloads.OrphanPassUnits)
   require(orphanPassUnits > 0,"invalid orphan pass budget")
-  private val fileLimit = limits.maxFileBytes.min(SupportedFileBytes)
+  private val fileLimit = effectiveFileBytes(limits)
 
   private final case class File(version: String,id: String,size: Long,cut: Long)
-  private val pins = scala.collection.mutable.Map.empty[String,Int]
-  private def pin(version: String): Unit = pins.synchronized(pins.update(version,pins.getOrElse(version,0) + 1))
-  private def unpin(version: String): Unit = pins.synchronized {
-    val left = pins(version) - 1
-    if left == 0 then pins.remove(version) else pins.update(version,left)
-    ()
+  private final case class Pin(count: Int,skipped: Boolean)
+  private val pins = scala.collection.mutable.Map.empty[String,Pin]
+  // The persisted retirement cursor may have passed a pinned version. The last close invalidates that cursor
+  // without waiting for the database, and a new process starts with a different epoch because it has no pins.
+  private var pinEpoch = SecretCodec.artifactId()
+  private def pinnedEpoch: String = pins.synchronized(pinEpoch)
+  private def pin(version: String): Unit = pins.synchronized {
+    val previous = pins.getOrElse(version,Pin(0,false))
+    pins.update(version,previous.copy(count=previous.count + 1))
   }
-  private def pinned(version: String): Boolean = pins.synchronized(pins.contains(version))
+  private def unpin(version: String): Unit = pins.synchronized {
+    val previous = pins(version)
+    if previous.count == 1 then
+      pins.remove(version)
+      if previous.skipped then pinEpoch = SecretCodec.artifactId()
+    else pins.update(version,previous.copy(count=previous.count - 1))
+  }
+  private def pinned(version: String,orphanScan: Boolean): Boolean = pins.synchronized {
+    pins.get(version).exists { previous =>
+      if orphanScan && !previous.skipped then pins.update(version,previous.copy(skipped=true))
+      true
+    }
+  }
 
   private def id(a: Artifact): String =
     Require(a.id.matches("[0-9a-f]{32}"),"unavailable")
@@ -333,7 +348,7 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
     Inventory.next(view,directory,position).map { key =>
       val marker = requireRow(view,Retired,key)
       val v = marker.body
-      if pinned(v) then position + 1
+      if pinned(v,directory == Inventory.Retirements) then position + 1
       else
         val cursor = marker.columns.n1
         val count = marker.columns.n2
@@ -378,15 +393,20 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
   // One checkpoint per metadata unit. The service supplies fresh known IDs after each incomplete pass.
   private def cleanupStep(view: WriteView,known: Set[String]): Boolean =
     val checkpoint = Inventory.checkpoint(view)
-    val (directory,position) = checkpoint.getOrElse(Inventory.Roots -> 0L)
-    val more = directory match
-      case Inventory.Roots => orphanStep(view,known,position).map(Inventory.Roots -> _)
-        .orElse(Inventory.next(view,Inventory.Retirements,0L).map(_ => Inventory.Retirements -> 0L))
-      case Inventory.Retirements => pruningStep(view,directory,position).map(directory -> _)
+    val scan = checkpoint.getOrElse(Inventory.Checkpoint(Inventory.Roots,0L,""))
+    val more = scan.directory match
+      case Inventory.Roots => orphanStep(view,known,scan.position).map(at => scan.copy(position=at))
+        .orElse(Inventory.next(view,Inventory.Retirements,0L).map(_ => Inventory.Checkpoint(Inventory.Retirements,0L,pinnedEpoch)))
+      case Inventory.Retirements =>
+        val epoch = pinnedEpoch
+        val position = if scan.pinEpoch == epoch then scan.position else 0L
+        // Recheck before declaring completion: a last close can race the directory read.
+        pruningStep(view,scan.directory,position).orElse(Option.when(epoch != pinnedEpoch)(0L))
+          .map(at => scan.copy(position=at,pinEpoch=epoch))
       case _ => throw new IllegalStateException("invalid payload cleanup directory")
     more match
-      case Some((next,at)) =>
-        Inventory.checkpoint(view,next,at)
+      case Some(next) =>
+        Inventory.checkpoint(view,next)
         true
       case None =>
         if checkpoint.isDefined then Inventory.clearCheckpoint(view)
@@ -454,6 +474,7 @@ private[manure] object ClickHousePayloads:
   private val PieceBytes = 1 << PieceShift
   // At the minimum 256 KiB chunk size, a 64 MiB file has at most one full page of receipts per scan.
   val SupportedFileBytes: Long = 64L * PieceBytes
+  def effectiveFileBytes(limits: Limits): Long = limits.maxFileBytes.min(SupportedFileBytes)
   private val PieceCount = 1L << (java.lang.Long.SIZE - 1 - PieceShift)
   private val PieceDigits = (PieceCount - 1).toString.length
   private val ReadPieces = 8

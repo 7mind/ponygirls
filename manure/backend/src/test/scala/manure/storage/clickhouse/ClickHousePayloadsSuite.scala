@@ -250,3 +250,40 @@ final class ClickHousePayloadsSuite extends PayloadsContract(ClickHousePayloadLe
     })
     assertEquals(present.map(_.isDefined),Vector(true,false))
   }}
+
+  test("a retirement skipped for a pin is reaped when the last handle closes between passes") { run { (_,session,_) =>
+    val p = new ClickHousePayloads(session,limits,orphanPassUnits=1)
+    val bytes = Exact.utf8("pinned until close")
+    val a = specimen(Vector(ManifestEntry(path,false,bytes.length,SecretCodec.sha256(bytes))))
+    def pass(): Unit = p.cleanupOrphans(Set.empty)
+    def pending: Boolean = session.run(session.engine.read { view =>
+      view.range(KeyRange(ClickHousePayloads.Retired,a.id + "/",None,1,false)).nonEmpty
+    })
+    p.stage(a)
+    p.write(a,path,0L,bytes)
+    p.publish(a,NoFaults.apply)
+    Using.resource(p.open(a,path)) { opened =>
+      p.cleanup(a)
+      intercept[PayloadExecution.CleanupIncomplete](pass()) // Move from roots to retirements.
+      intercept[PayloadExecution.CleanupIncomplete](pass()) // Skip the pinned retirement.
+      assert(pending)
+      assertEquals(opened.read(0,bytes.length).toVector,bytes.toVector)
+    }
+    intercept[PayloadExecution.CleanupIncomplete](pass()) // Revisit and prune the now-unpinned version.
+    intercept[PayloadExecution.CleanupIncomplete](pass()) // Remove the marker.
+    pass()
+    assert(!pending)
+  }}
+
+  test("the ClickHouse stage ceiling applies even when the general limit is higher") { run { (_,session,p) =>
+    val bound = 67108864L
+    assert(limits.maxFileBytes > bound)
+    val fits = specimen(Vector(ManifestEntry(path,false,bound,"0" * 64)))
+    val over = specimen(Vector(ManifestEntry(path,false,bound + 1,"0" * 64)))
+    p.stage(fits)
+    assertEquals(intercept[DomainError](p.stage(over)).code,"invalid-manifest")
+    val rows = session.run(session.engine.read { view =>
+      view.getAll(Vector(ClickHousePayloads.Root -> fits.id,ClickHousePayloads.Root -> over.id),Nil).rows
+    })
+    assertEquals(rows.map(_.isDefined),Vector(true,false))
+  }}

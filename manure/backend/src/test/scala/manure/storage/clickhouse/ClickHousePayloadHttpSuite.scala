@@ -141,3 +141,26 @@ final class ClickHousePayloadHttpSuite extends PayloadHttpContract(ClickHousePay
       yield () }
     }.unsafeRunSync()
   }
+
+  test("capabilities advertise the effective ClickHouse store file limit") {
+    import org.http4s.{Header,Method,Request,Status,Uri}
+    import org.typelevel.ci.CIString
+    import manure.{api => wire}
+    val body = CurrentWire.encode(wire.ClientEnvelope.codecJson,
+      wire.ClientEnvelope(java.util.UUID.randomUUID(),"1.0.0",wire.Command.GetCapabilities())).noSpaces
+    val request = Request[IO](Method.POST,Uri.unsafeFromString("/api/current")).withEntity(body).putHeaders(
+      Header.Raw(CIString("Content-Type"),"application/json"),Header.Raw(CIString("Host"),PayloadHttpContract.authority))
+    ClickHousePayloadHttpLeg.deployment.use { (config,_) =>
+      def verify(config: Config,expected: Long): IO[Unit] = Main.resources(config).use { running =>
+        running.http.app.run(request).flatMap(response => response.as[String].map { text =>
+          assertEquals(response.status,Status.Ok,clue(text))
+          val reply = CurrentWire.decode(wire.ServerEnvelope.codecJson,CurrentWire.parse(text))
+          reply.result match
+            case wire.Result.CapabilityInfo(capabilities) => assertEquals(capabilities.maxFileBytes,expected)
+            case other => fail(s"expected capabilities, got ${other.getClass.getSimpleName}")
+        })
+      }
+      val smaller = 1048577L
+      verify(config,67108864L) *> verify(config.copy(limits=config.limits.copy(maxFileBytes=smaller)),smaller)
+    }.unsafeRunSync()
+  }

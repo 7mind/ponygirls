@@ -158,24 +158,25 @@ retired with the version.
 
 Publishing switches the staged and live version pointers in one control commit, without copying bytes. An open
 handle pins the immutable version in the process (and caches at most one piece); after deletion it still reads
-through that version until close. A crash drops the pins and leaves the retirement markers durable. The next
-successful sweep after the last pin closes can retire the remaining indices. Cleanup detaches a root and queues
-at most two versions in one unit. Orphan probes read up to 64 exact slots in the active-root directory, not a
-range of roots. A prune reads one numbered inventory page by exact key and deletes its at most 64 data names,
-then atomically deletes that page and advances the retirement cursor. The page holds just the names: the probe
-never scans a version or its preceding tombstones and never reads payload. Charging each name one full encoded
-piece plus 16 KiB for framing and both old and deleted key/index entries, and reserving 1 MiB for the page and
-checkpoint, gives less than 88 MiB per unit. A later unit removes the marker only after the recorded cursor
+through that version until close. A crash drops the pins and leaves the retirement markers durable. A retirement
+scan revisits skipped versions when their last pin closes, or after restart, before reporting completion. Cleanup
+detaches a root and queues at most two versions in one unit. Orphan probes read up to 64 exact slots in the
+active-root directory, not a range of roots. A prune reads one numbered inventory page by exact key and deletes
+its at most 64 data names, then atomically deletes that page and advances the retirement cursor. The page holds
+just the names: the probe never scans a version or its preceding tombstones and never reads payload. Charging
+each name one full encoded piece plus 16 KiB for framing and both old and deleted key/index entries, and reserving
+1 MiB for the page and checkpoint, gives less than 88 MiB per unit. A later unit removes the marker only after the recorded cursor
 reaches the frozen inventory length. An orphan pass spends at most 16 units (including its initial metadata
 unit), with current metadata checked before each detach. If more work remains, it reports `CleanupIncomplete`
 after the last checkpoint commits. Startup continues immediately; a periodic sweep resumes on a later pass.
 Both get fresh known IDs. A refusal also leaves the last committed checkpoint to resume from. Disk space,
 including from unnamed failed INSERTs, is reclaimed only by engine collection, which no service schedules today.
 
-The supported store file bound is **64 MiB (67,108,864 bytes)**, or `max_file_bytes` if lower. A larger file is
-refused as `invalid-manifest` before staging any entry. Use `files: filesystem` for larger files, on a deployment
-prepared for that placement: changing the setting on an existing store does not migrate bytes. The general quota,
-artifact and manifest limits still apply (default admission: at most 2 GiB per artifact).
+The supported store file bound is **64 MiB (67,108,864 bytes)**, or `max_file_bytes` if lower. `GetCapabilities`
+reports that effective bound. A larger file is refused as `invalid-manifest` before staging any entry. Use
+`files: filesystem` for larger files, on a deployment prepared for that placement: changing the setting on an
+existing store does not migrate bytes. The general quota, artifact and manifest limits still apply (default
+admission: at most 2 GiB per artifact).
 
 The file bound keeps the PUT writer's two receipt scans to at most 256 receipts each (one 256-row data page plus
 an empty probe), even at the 256 KiB minimum chunk size. Keep `chunk_bytes` fixed for uploads in progress. At a
