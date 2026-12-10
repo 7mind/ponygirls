@@ -348,7 +348,9 @@ Build after loading the data, before enabling any approximate caller. The adapte
 in migrations, initialization or reads. One index serves **all Manifest namespaces of that dimension** in the
 database (in the shared Manifest schema); Direct does not use it. Use the same search path as the application,
 resolving `pony_retrieval_mf_pieces` and pgvector. `ManifestVectorIndex.name(dimensions)` gives the index name;
-`buildSql(dimensions)`, `dropSql(dimensions)` and `analyzeSql` give the commands. For 768 dimensions:
+`buildSql(dimensions)`, `dropSql(connection, dimensions)` and `analyzeSql` give the commands. The index is the one
+of that name **in the schema of the pieces relation** as the search path resolves it; an index of the same name in
+another schema of the path is not it (PostgreSQL creates an index in its table's schema). For 768 dimensions:
 
 ```sql
 CREATE INDEX CONCURRENTLY IF NOT EXISTS pony_retrieval_mf_hnsw_768
@@ -361,13 +363,20 @@ ANALYZE pony_retrieval_mf_pieces;
 Run concurrent DDL outside transaction blocks. A concurrent build permits ordinary writes but can wait on
 open transactions, and its graph build needs memory and I/O. Size `maintenance_work_mem` for the index
 build, allowing for the host's other work. `ManifestVectorIndex.state(connection, dimensions)` reports
-`Absent` if the name does not resolve, `Foreign` if it resolves to another relation or definition, `Invalid`
-if the right index is not valid, ready and live, and `Ready` otherwise. A canceled build can leave an
-invalid index; `IF NOT EXISTS` does not repair it. After checking that it is `Invalid` and no build is still
-running, drop it, build again, analyze and check for `Ready` from a fresh session:
+`Absent` if the pieces relation has no relation of that name in its schema (or the pieces relation does not
+resolve), `Foreign` if that name is another relation's or has another definition, `Invalid` if the right index is
+not valid, ready and live, `Pending` if it is the right, valid index that PostgreSQL's planner leaves out for
+the calling transaction, and `Ready` otherwise. `Pending` means `pg_index.indcheckxmin` is set and the catalog
+row's `xmin` does not precede the transaction's snapshot xmin; a plain `CREATE INDEX` or `REINDEX` over broken
+HOT chains sets the flag, a concurrent build does not. The index is `Ready` for any transaction whose snapshot
+permits, so a read refused as `Pending` is retried after older transactions end; nothing is rebuilt. The check
+reads the catalog in the caller's snapshot. A canceled build can leave an invalid index; `IF NOT EXISTS` does
+not repair it. After checking that it is `Invalid` and no build is still running, drop it, build again, analyze
+and check for `Ready` from a fresh session. `dropSql(connection, dimensions)` names the index schema-qualified
+from the resolved pieces relation (`<schema>` below), never by a bare name:
 
 ```sql
-DROP INDEX CONCURRENTLY IF EXISTS pony_retrieval_mf_hnsw_768;
+DROP INDEX CONCURRENTLY IF EXISTS <schema>.pony_retrieval_mf_hnsw_768;
 ```
 
 Do not drop a `Foreign` object using that command; resolve the name/definition conflict first. Disable opt-in

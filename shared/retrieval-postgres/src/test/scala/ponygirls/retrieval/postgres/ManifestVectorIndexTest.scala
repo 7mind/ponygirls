@@ -1,8 +1,9 @@
 package ponygirls.retrieval.postgres
 
 import java.lang.reflect.{InvocationTargetException,Proxy}
-import java.sql.{Connection,SQLException}
+import java.sql.{Connection,DriverManager,SQLException}
 import java.util.UUID
+import scala.util.Using
 import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures.{field,profile,provenance,vector}
@@ -311,12 +312,103 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         exec(c,s"SET search_path TO $schema,public")
         exec(c,ManifestVectorIndex.buildSql(dimensions))
         assertEquals(state(c,dimensions),State.Invalid)
-        exec(c,ManifestVectorIndex.dropSql(dimensions))
+        exec(c,ManifestVectorIndex.dropSql(c,dimensions))
         assertEquals(state(c,dimensions),State.Absent)
         exec(c,ManifestVectorIndex.buildSql(dimensions))
         exec(c,ManifestVectorIndex.analyzeSql)
         assertEquals(state(c,dimensions),State.Ready)
       } finally c.setAutoCommit(false)
+    }
+  }
+
+  test("an index the planner cannot use yet in the caller's snapshot is not Ready until the snapshot permits") {
+    fixture { (c,schema,exact,approx) =>
+      pad(c,exact,reader)
+      c.commit()
+      // The planner's own answer, to hold the catalog statement to it: with the alternatives disabled, an ordered
+      // scan uses the index exactly when the planner may.
+      def plannerUsesIndex(): Boolean = {
+        exec(c,"SET LOCAL enable_seqscan=off")
+        exec(c,"SET LOCAL enable_sort=off")
+        val plan=rows(c,s"""EXPLAIN SELECT 1 FROM $relation ch WHERE ch.namespace=? AND ${ManifestVectorIndex.predicate(dimensions,"ch.embedding")}
+          ORDER BY ${ManifestVectorIndex.expression(dimensions,"ch.embedding")} <=> ${ManifestVectorIndex.expression(dimensions,"?::vector")} LIMIT $window""",
+          key(exact.namespace),VectorText(ponygirls.retrieval.postgres.Vectors.sql(vector,dimensions)))(_.getString(1)).mkString("\n")
+        exec(c,"SET LOCAL enable_seqscan=on")
+        exec(c,"SET LOCAL enable_sort=on")
+        plan.contains(s"Index Scan using $indexName")
+      }
+      def begin(): Unit = {
+        c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+        exec(c,s"SET LOCAL search_path TO $schema,public")
+      }
+      val phases=Vector.newBuilder[String]
+      val traced=RankCompletionTrace.connection(c) { sql =>
+        if(sql.startsWith("DECLARE ")) phases += RankCompletionTrace.phase(sql)
+        else if(sql.contains("pg_catalog.pg_index")) phases += "index"
+      }
+      // Three sessions. The first holds the xmin horizon back with an assigned transaction id. The second sets, as a
+      // plain CREATE INDEX over broken HOT chains would, the flag on the catalog row and commits after the first's id.
+      // The third, `c`, is the caller: it sees the row and cannot pass the horizon.
+      Using.resource(DriverManager.getConnection(PostgresBackend.url,"postgres","")) { holder =>
+        holder.setAutoCommit(false)
+        exec(holder,"SELECT pg_current_xact_id()")
+        PostgresBackend.tx { flagger =>
+          assertEquals(exec(flagger,"UPDATE pg_index SET indcheckxmin=true WHERE indexrelid=to_regclass(?)",s"$schema.$indexName"),1)
+        }
+        begin()
+        assertEquals(state(c,dimensions),State.Pending)
+        assert(!plannerUsesIndex())
+        exec(c,"CREATE TEMP TABLE earlier_index_check_write (n int)")
+        exec(c,"INSERT INTO earlier_index_check_write VALUES (1)")
+        val refused=intercept[RetrievalError](approx.rank(traced,request(reader),Some(vector)))
+        assertEquals(refused.code,"config")
+        assert(refused.getMessage.contains(indexName) && refused.getMessage.contains("Pending"))
+        assertEquals(phases.result(),Vector("count","index"))
+        assertEquals(rows(c,"SELECT n FROM earlier_index_check_write")(_.getInt(1)),List(1))
+        assertEquals(exec(c,"INSERT INTO earlier_index_check_write VALUES (2)"),1)
+        c.rollback()
+        holder.rollback()
+      }
+      // The horizon has passed the catalog row: the flag is still set and no longer excludes the index.
+      begin()
+      assertEquals(state(c,dimensions),State.Ready)
+      assert(plannerUsesIndex())
+      exec(c,"SET LOCAL enable_indexscan=off")
+      phases.clear()
+      assertEquals(approx.rank(traced,request(reader),Some(vector)).legRows,Some(window.toLong))
+      assertEquals(phases.result(),Vector("count","index","ann","finish"))
+    }
+  }
+
+  test("the index is the pieces relation's own, whatever same-named index another schema of the path holds") {
+    fixture { (c,schema,_,_) =>
+      val other="vector_index_other_"+UUID.randomUUID().toString.replace("-","")
+      exec(c,s"CREATE SCHEMA $other")
+      // An unrelated table of another schema, with an index of the adapter's own definition and name.
+      exec(c,s"CREATE TABLE $other.unrelated (embedding vector)")
+      val unrelated=createSql(dimensions).replace(s"INDEX $indexName ON $relation",s"INDEX $indexName ON $other.unrelated")
+      assertNotEquals(unrelated,createSql(dimensions))
+      exec(c,unrelated)
+      c.commit()
+      c.setAutoCommit(true)
+      def registered(owner: String): Boolean = one(c,"SELECT to_regclass(?) IS NOT NULL",s"$owner.$indexName")(_.getBoolean(1)).get
+      try for(path <- List(List(other,schema,"public"),List(schema,other,"public"))) {
+        exec(c,s"SET search_path TO ${path.mkString(",")}")
+        assert(registered(schema) && registered(other))
+        assertEquals(state(c,dimensions),State.Ready)
+        val drop=ManifestVectorIndex.dropSql(c,dimensions)
+        assertEquals(drop,s"DROP INDEX CONCURRENTLY IF EXISTS $schema.$indexName")
+        exec(c,drop)
+        assert(!registered(schema) && registered(other))
+        assertEquals(state(c,dimensions),State.Absent)
+        exec(c,ManifestVectorIndex.buildSql(dimensions))
+        assert(registered(schema) && registered(other))
+        assertEquals(state(c,dimensions),State.Ready)
+      } finally {
+        c.setAutoCommit(false)
+        exec(c,s"DROP SCHEMA IF EXISTS $other CASCADE")
+        c.commit()
+      }
     }
   }
 
