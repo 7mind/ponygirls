@@ -280,6 +280,46 @@ final class ClickHouseStorageSuite extends ChatSuite {
     })
   }
 
+  test("collection inventory shares the background reader's place and gives it back before the pass") {
+    val admissions = ClickHouseAdapter.Admissions.copy(background = AdmissionConfig(1, 0, StoreAdmissions.Wait))
+    val opened = for {
+      db <- ClickHouseAdapter.database
+      proxy <- Resource.make(IO(new FaultProxy(db.server.uri)))(proxy => IO.blocking(proxy.close()))
+      config = Engines.config(db, Engines.Units)
+      engine <- ClickHouseAdapter.engine(db, config.copy(endpoint = config.endpoint.copy(uri = proxy.uri)))
+    } yield (engine, proxy)
+    run(opened.use { (engine, proxy) =>
+      val readers = new Places(admissions.background)
+      val built = new ClickHouseBlabberStorage(engine, ClickHouseAdapter.index(ponygirls.auth.IndexingPolicy.defaults), NoAccounts,
+        java.time.Clock.systemUTC(), ClickHouseAdapter.Shape, admissions, StepHook.None, readers)
+      val collection = new StoreCollection(engine, readers)
+      val reading = new Gate
+      val granting = new Gate
+      val check = (call: ponygirls.clickhouse.WireCall) => call.text.startsWith("CHECK GRANT ALTER DELETE ON")
+      for {
+        _ <- built.migrate
+        _ <- built.background.read(_ => reading.pass()).background.use { _ =>
+          (for {
+            _ <- awaited(reading.opened)
+            refused <- collection.once.attempt
+            foreground <- built.chat.read(_.roomIds)
+            _ = assertEquals(refused.left.toOption, Option[Throwable](RuntimeFailure("admission-full")))
+            _ = assertEquals(foreground, Vector.empty)
+            _ = assert(!proxy.calls.exists(check))
+          } yield ()).guarantee(IO(reading.go.countDown()))
+        }
+        _ <- IO(proxy.arm(check, Fault.Pause(granting.opened, granting.go)))
+        _ <- collection.once.background.use { answer =>
+          (for {
+            _ <- awaited(granting.opened)
+            next <- built.background.read(_.roomIds)
+            _ = assertEquals(next, Vector.empty)
+          } yield ()).guarantee(IO(granting.go.countDown())) *> answer.flatMap(_.embedNever).map(pass => assert(pass.stageFloor > 0))
+        }
+      } yield ()
+    })
+  }
+
   test("a read through the background that waits for a place and is cancelled leaves the line at once, while each of the places is still held by an open unit: whoever cancelled it has returned and the background counts it no longer; a read that comes where it stood is admitted to the line, where a read beyond the line was refused admission-full before, and it is answered when one of the two units has ended, the other still open") {
     // The wait's time is the longest an admission takes: nothing in this case is the end of a wait's time.
     val admissions = ClickHouseAdapter.Admissions.copy(background = AdmissionConfig(2, 1, 10.minutes))
@@ -459,7 +499,7 @@ final class ClickHouseStorageSuite extends ChatSuite {
     val horizon = 5.seconds
     val opened = ClickHouseAdapter.database.flatMap(db => ClickHouseEngine.resource(Engines.collecting(db, 2.seconds, horizon, horizon)).map(db -> _))
     run(opened.use { (db, engine) =>
-      val collect = new StoreCollection(engine)
+      val collect = new StoreCollection(engine, new Places(ClickHouseAdapter.Admissions.background))
       val expired = "collectionexpired"
       val retained = "collectionretained"
       val cutoff = Start.plusSeconds(1)

@@ -1168,7 +1168,8 @@ logical history the application still keeps, backups or detached parts. Mutation
 disk space for another copy of the largest affected part.
 
 The floor's unit joins the normal background writer queue. Passes do not overlap in the process. A stopping service
-waits for the pass in progress before closing the engine. A completed pass logs `Collected.line`: floors, conflict
+waits for the pass in progress before closing the engine. The ten-minute cutoff is per mutation wait, not per pass;
+a running pass can outlast an operator's stop timeout. A completed pass logs `Collected.line`: floors, conflict
 and removal counts, timings, `unfinished` tables and `ended` mutations. On `floorConflicts` the engine can finish at
 the recorded floor without moving it. An unfinished or ended mutation stops that table's work for this pass; the
 other tables continue. A failing statement stops the pass and logs a sanitized failure class, as does the first
@@ -1293,7 +1294,7 @@ installing unit.
 
 | Kind | Key | Holds |
 |---|---|---|
-| `blabber.layout` | `version` | the layout's number (3), the size of a bucket of messages and the largest `limits.bodyBytes` the store was migrated with |
+| `blabber.layout` | `version` | the layout's number (4; 3 before collection), the size of a bucket of messages and the largest `limits.bodyBytes` the store was migrated with |
 | `blabber.room`, `blabber.head` | the room | the room; its head alone, because every post rewrites it |
 | `blabber.counter` | `participant` | the next participant id |
 | `blabber.participant`, `blabber.seen` | room, owner, and the session key or `human` | a participant's description, with a count of its writes that are no acknowledgement; what acknowledgements write of it, alone and without a body, because every pull rewrites it |

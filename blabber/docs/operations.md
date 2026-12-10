@@ -8,7 +8,8 @@ for the remaining reasons it is not for production.
 The serving writer runs a pass every ten minutes after the last pass finishes. It reclaims old superseded or
 expired rows, tombstones and unnamed index stages, including stages in old vector dimensions. Look for
 `blabber: collection` and the floors, conflicts, removed counts, `unfinished` and `ended` fields. Partial and failed
-passes are not retried until the next interval. Shutdown waits for a pass already running.
+passes are not retried until the next interval. Shutdown waits for a pass already running, which can exceed the
+stop timeout: the ten-minute cutoff is per mutation wait, not per pass.
 
 Run `blabber-server collect-store CONFIG.json` for one pass on an already migrated ClickHouse store. It prints
 `Collected.line`; if run beside a writer it may remove rows at the recorded floor without moving it. The pass needs

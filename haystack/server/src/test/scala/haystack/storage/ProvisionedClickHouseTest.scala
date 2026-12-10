@@ -243,7 +243,7 @@ final class ProvisionedClickHouseTest extends munit.FunSuite with DerivationsOut
     val before = asked(lane.endpoint, database, count)
     val scheduled = run(engine.use { engine =>
       Deferred[IO, String].flatMap { failed =>
-        new StoreCollection(engine).run(100.millis, notice => IO(fail(notice)), text => failed.complete(text).void)
+        new StoreCollection(engine, Activity).run(IO.sleep(100.millis), notice => IO(fail(notice)), text => failed.complete(text).void)
           .background.use(_ => failed.get)
       }
     })

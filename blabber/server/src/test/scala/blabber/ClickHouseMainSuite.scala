@@ -13,8 +13,10 @@ import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, Engines, OwnedServer, Row, TestDatabase}
 import ponygirls.retrieval.ManifestEvent
-import java.util.concurrent.CountDownLatch
-import ponygirls.clickhouse.{CollectionLimits, Fault, FaultProxy}
+import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
+import java.util.concurrent.atomic.AtomicLong
+import ponygirls.clickhouse.{CollectionLimits, Fault, FaultProxy, StagedRow, StagedValue}
+import ponygirls.retrieval.clickhouse.CollectionTables
 import scala.concurrent.duration.*
 import scala.util.Using
 
@@ -101,10 +103,14 @@ final class ClickHouseMainSuite extends munit.FunSuite {
   private def alone: HttpClient = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(JavaDuration.ofSeconds(5)).build()
   /** One request of the configured token of the service account `ci`, through `via`; the status and the body. */
   private def post(port: Int, operation: String, body: Json, via: HttpClient = client): (Int, Json) = {
+    val (answer, json) = postResponse(port, operation, body, via)
+    (answer.statusCode, json)
+  }
+  private def postResponse(port: Int, operation: String, body: Json, via: HttpClient): (HttpResponse[String], Json) = {
     val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/$operation")).timeout(JavaDuration.ofSeconds(60))
       .header("Content-Type", "application/json").header("Authorization", "Bearer " + token).POST(HttpRequest.BodyPublishers.ofString(body.noSpaces)).build()
     val answer = via.send(request, HttpResponse.BodyHandlers.ofString())
-    answer.statusCode -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
+    answer -> io.circe.parser.parse(answer.body).fold(_ => fail(s"$operation answered ${answer.statusCode} without JSON"), identity)
   }
   /** What the paths of the dashboard's Models view are answered on this store, to nobody and to the configured
     * token: the status and the failure's code of each. */
@@ -175,25 +181,104 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       (10.minutes, 10.minutes, 1.hour))
   }
 
-  store.test("the serving process schedules collection, serves during removal and drains the pass on shutdown") { case (dir, db) =>
+  store.test("scheduled collection waits for its interval and the horizons, serves during removal, and drains on shutdown") { case (dir, db) =>
+    import ScheduledClickHouseMain.*
     Using.resource(new FaultProxy(db.server.uri)) { proxy =>
-      val (removing, release) = (new CountDownLatch(1), new CountDownLatch(1))
-      proxy.arm(_.text.contains("FROM system.mutations"), Fault.Pause(removing, release))
+      val (firstGrant, startFirst, removing, release) = (new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1), new CountDownLatch(1))
+      val firstAt = new AtomicLong
+      proxy.arm(call => {
+        val grants = call.text.startsWith("CHECK GRANT ALTER DELETE ON")
+        if (grants) firstAt.set(System.currentTimeMillis())
+        grants
+      }, Fault.Pause(firstGrant, startFirst))
       val port = freePort()
       val path = configuration(dir, section(db, "url" -> Json.fromString(proxy.uri.toString)), port)
       val server = MainChild.startWithMain(dir, "blabber.ScheduledClickHouseMain", "serve", path)
+      val kind = "test.collection.schedule"
+      val orphan = "scheduleorphan"
+      def physical = {
+        val row = db.rows(s"SELECT (SELECT count() FROM control WHERE kind = '$kind') AS versions, " +
+          s"(SELECT count() FROM retrieval_chunks WHERE body = '$orphan') AS staged, toUnixTimestamp64Milli(now64(3)) AS stamp").head
+        (row.whole("versions") -> row.whole("staged"), row.whole("stamp"))
+      }
       def passes = proxy.calls.count(_.text.startsWith("CHECK GRANT ALTER DELETE ON"))
+      def reports = server.output.linesIterator.filter(_.startsWith("blabber: collection head=")).toList
       try {
         ready(server)
+        Engines.await(firstGrant)
+        val waitingAt = server.output.linesIterator.collectFirst { case line if line.startsWith(Waiting) => line.stripPrefix(Waiting).toLong }.get
+        assert(firstAt.get() - waitingAt >= Interval.toMillis, "the first collection pass started before the configured delay")
+        val (deleted, agedFrom, stagedAt) = ClickHouseEngine.resource(bounds(EngineConfig.production(db.endpoint))).use { engine =>
+          for {
+            chunks <- engine.read(CollectionTables.in(_, "blabber").find(_.name == "retrieval_chunks").get)
+            stagedAt <- engine.staging { stages =>
+              val stage = stages.open(chunks, "fixture", "unnamed")
+              stage.insert(List(StagedRow(0, List("id", orphan, "", orphan).map(StagedValue.Text(_)))))
+              stage.id.takeWhile(_ != '-').toLong
+            }
+            _ <- engine.write(_.put(Row(kind, "key", "removed by schedule", Columns.empty)))
+            (deleted, agedFrom) <- engine.write { view => view.delete(kind, "key"); (view.head + 1, view.stamp) }
+          } yield (deleted, agedFrom, stagedAt)
+        }.unsafeRunSync()
+        assertEquals(physical._1, (2L, 1L))
+        startFirst.countDown()
+        val early = eventually("the first collection report")(reports.headOption)
+        val floor = "floor=[0-9]+\\.\\.([0-9]+)".r.findFirstMatchIn(early).get.group(1).toLong
+        assert(floor < deleted, early)
+        assertEquals(physical._1, (2L, 1L))
+        eventually("automatic removal of old rows and the unnamed stage") {
+          val ((versions, staged), stamp) = physical
+          if (versions < 2) assert(stamp > agedFrom + Horizon.toMillis, "collection removed a version before the slot horizon")
+          if (staged == 0) assert(stamp > stagedAt + (Horizon * 2).toMillis, "collection removed a stage before it was eligible")
+          Option.when(versions == 0 && staged == 0)(())
+        }
+        val removed = eventually("the automatic staged removal report")(reports.find(_.contains("staged=[retrieval_chunks:1]")))
+        assert(removed.contains(s"horizon-ms=${Horizon.toMillis}"), removed)
+
+        proxy.arm(_.text.contains("FROM system.mutations"), Fault.Pause(removing, release))
         Engines.await(removing)
+        val underway = passes
+        val logged = reports.size
+        Thread.sleep((Interval * 2).toMillis)
+        assertEquals(passes, underway)
         assertEquals(attach(port), 200)
-        // Stop while the engine is still inside removal. It must keep the engine open long enough to finish and log.
         server.terminate()
-        assertEquals(server.exited(ScheduledClickHouseMain.Interval * 2), None)
-        assertEquals(passes, 1)
+        assertEquals(server.exited(Interval * 2), None)
+        assertEquals(passes, underway)
         release.countDown()
-        assertEquals((server.exited(ExitBound), server.errors(Serving), passes), (Some(0), Nil, 1))
-        assertEquals(server.output.linesIterator.count(_.startsWith("blabber: collection head=")), 1)
+        assertEquals((server.exited(ExitBound), server.errors(Serving), passes, reports.size), (Some(0), Nil, underway, logged + 1))
+      } finally { startFirst.countDown(); release.countDown(); server.close() }
+    }
+  }
+
+  store.test("a write whose slot another process takes for collection is retryable and stores nothing") { case (dir, db) =>
+    Using.resource(new FaultProxy(db.server.uri)) { proxy =>
+      val port = freePort()
+      val operator = configuration(Files.createDirectory(dir.resolve("operator")), section(db), port)
+      val path = configuration(dir, section(db, "url" -> Json.fromString(proxy.uri.toString)), port)
+      val server = MainChild.start(dir, "serve", path)
+      val (writing, release) = (new CountDownLatch(1), new CountDownLatch(1))
+      val body = "a message held beside collection"
+      proxy.arm(call => FaultProxy.commit(call) && call.text.contains(body), Fault.Pause(writing, release))
+      try {
+        ready(server)
+        assertEquals(attach(port), 200)
+        val requestId = "collection-loser"
+        val payload = Wire.encode(api.PostRequest.codecJson, api.PostRequest(Room, Session, Nil, body, None, requestId))
+        val pending = CompletableFuture.supplyAsync(() => postResponse(port, "post", payload, client))
+        Engines.await(writing)
+        val (exit, errors, report) = MainChild.run(dir, ExitBound, "collect-store", operator)
+        assertEquals((exit, errors), (0, Nil))
+        assert(report.startsWith("head=") && report.contains(" conflicts=0 ") && report.contains(" ended=[] unfinished=[] "), report)
+        assertEquals(held(db, "engine.floor").size, 1)
+        release.countDown()
+        val (response, json) = pending.get(ExitBound.toMillis, TimeUnit.MILLISECONDS)
+        assertEquals((response.statusCode, Wire.decode(api.Failure.codecJson, json).code, response.headers.firstValue("Retry-After").orElse("")),
+          (503, "unavailable", "1"))
+        assertEquals(history(port), (200, Nil))
+        assert(!held(db, "blabber.message").exists(_._2.contains(body)))
+        assert(!held(db, "blabber.request").exists(_._1.contains(requestId)))
+        assertEquals(say(port, body, requestId), (200, Some((1, false))))
       } finally { release.countDown(); server.close() }
     }
   }
@@ -607,6 +692,11 @@ final class ClickHouseMainSuite extends munit.FunSuite {
 }
 
 object ScheduledClickHouseMain extends cats.effect.IOApp {
-  val Interval = 500.millis
-  def run(args: List[String]): IO[cats.effect.ExitCode] = Main.runWithCollectionInterval(args, Interval)
+  val Interval = 2.seconds
+  val Horizon = 6.seconds
+  val Waiting = "fixture collection wait started at="
+  def bounds(config: EngineConfig): EngineConfig = config.copy(units = config.units.copy(duration = 2.seconds),
+    collection = config.collection.copy(horizon = Horizon, stagingHorizon = Horizon))
+  def run(args: List[String]): IO[cats.effect.ExitCode] =
+    Main.runWithCollectionTiming(args, IO.realTime.flatMap(at => IO.println(Waiting + at.toMillis)) *> IO.sleep(Interval), bounds)
 }

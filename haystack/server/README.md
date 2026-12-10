@@ -1019,7 +1019,8 @@ logical history the application still keeps, backups or detached parts. Mutation
 disk space for another copy of the largest affected part.
 
 The floor's unit joins the normal background writer queue. Passes do not overlap in the process. A stopping service
-waits for the pass in progress before closing the engine. A completed pass logs `Collected.line`: floors, conflict
+waits for the pass in progress before closing the engine. The ten-minute cutoff is per mutation wait, not per pass;
+a running pass can outlast an operator's stop timeout. A completed pass logs `Collected.line`: floors, conflict
 and removal counts, timings, `unfinished` tables and `ended` mutations. On `floorConflicts` the engine can finish at
 the recorded floor without moving it. An unfinished or ended mutation stops that table's work for this pass; the
 other tables continue. A failing statement stops the pass and logs a sanitized failure class, as does the first
@@ -1029,8 +1030,10 @@ is no service-level retry loop. A fatal store fault still stops the service as b
 `haystack-server collect-store CONFIG.json` runs one pass on an already migrated ClickHouse store, without serving,
 and prints the same report to stdout (including partial results for `unfinished` or `ended`); errors go to stderr
 with a nonzero exit. Beside a writing process it may remove at the recorded floor without moving it. The serving
-writer's schedule is what normally advances the floor. Use one writer and stop older binaries before upgrading to
-layout 4; do not start an older binary on an upgraded store.
+writer's schedule is what normally advances the floor. Do not start `collect-store` during `revert-store`; before
+reverting, stop the serving collector and wait for every standalone collection pass to finish. The collection
+preflight checks the configured activity project as well as the current store layout. Use one writer and stop
+older binaries before upgrading to layout 4; do not start an older binary on an upgraded store.
 
 The pass needs `ALTER DELETE` on `control` and every staged table (or on the service database) and `SELECT ON
 system.mutations`. The managed ClickHouse provider deliberately grants neither: mutation rights there would let
@@ -1864,14 +1867,16 @@ declared identity nothing is asked. The `database` section
 may stay in the file: a server uses the selected store only.
 
 **Going back** is a command, `haystack-server revert-store CONFIG.json`, with the same file of both sections and
-the servers stopped. It carries nothing: what was written on ClickHouse since the cut-over is not on PostgreSQL, and
+the servers stopped. Before either form of `revert-store`, stop the serving collector, wait for any standalone
+`collect-store` to finish, and do not start collection during revert. The read-only collection preflight is not a
+lock against target retirement. The command carries nothing: what was written on ClickHouse since the cut-over is not on PostgreSQL, and
 no tool carries it there (that part of Q269 stands). PostgreSQL starts again as it was when it was migrated, and the
 ClickHouse store is left for good. Two steps, in this order, so that again no instant has two stores that take a
 server:
 
 ```
 haystack revert-store source retired           the ledger's row is there, and names the store of the section clickhouse
-haystack revert-store target retired           one unit of the engine: the layout's row holds 3/retired
+haystack revert-store target retired           one unit of the engine: the layout's row holds 4/retired
 haystack revert-store source restored: it starts again as it was when it was migrated, nothing written to the target since is carried back, and the target is to be emptied before a new migration
 ```
 
@@ -2123,8 +2128,8 @@ The procedure is the operator's, and each step is a deployment or a command:
 5. **Going back**, at any time after the run. The generation in use is the one of step 3 (or the one of step 1, where
    step 3 was not made: both have the units; a generation from before step 1 has none, and there the command is
    run by hand, "Going back" above).
-   1. `systemctl stop haystack.service`, then `systemctl start haystack-revert-store.service`, which returns when
-      the command has ended: exit status 0, the unit `inactive`, and its three lines ("Going back" above; the
+   1. `systemctl stop haystack.service` and wait for any standalone `collect-store` to finish. Do not start collection
+      during rollback. Then `systemctl start haystack-revert-store.service`, which returns when the command has ended: exit status 0, the unit `inactive`, and its three lines ("Going back" above; the
       second is `target retired already` or `target empty` where that is what it found). A start of that unit while
       the server runs is refused as the migration's is, and the server serves on. From the second line on the
       ClickHouse store takes no server, and with the third PostgreSQL takes one again.

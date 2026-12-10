@@ -145,7 +145,7 @@ final class ClickHouseItemsTest extends ContractSuite {
   test("collection removes superseded versions and a purged projection after their horizons without changing reads") {
     val horizon = 5.seconds
     run(ClickHouseStorageAdapter.collecting(2.seconds, horizon).use { case (db, store) =>
-      val collect = new StoreCollection(store.engine)
+      val collect = new StoreCollection(store.engine, Activity)
       val words = Vector("word1", "changed1", "changed2", "word3", "word4", "word6", "absent")
       val oldSpace = EmbeddingSpace("historical", "v1", 3, true, "", "", "cosine")
       val oldVectors = ClickHouseStorage.index(Some(RetrievalProfile(oldSpace, Policy.id)), IndexingPolicy.defaults).tables.find(_.name == "retrieval_vectors_3").get
@@ -206,7 +206,7 @@ final class ClickHouseItemsTest extends ContractSuite {
         }.attempt.background.use { answer =>
           for {
             _ <- IO.blocking(Engines.await(opened))
-            pass <- new StoreCollection(store.engine).once.guarantee(IO(release.countDown()))
+            pass <- new StoreCollection(store.engine, Activity).once.guarantee(IO(release.countDown()))
             written <- answer.flatMap(_.embedNever)
             row <- store.engine.read(_.get(kind, "a"))
           } yield {

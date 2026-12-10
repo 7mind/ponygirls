@@ -18,7 +18,7 @@ import java.nio.file.Path
 import java.time.{Clock, Duration}
 import org.http4s.ember.server.EmberServerBuilder
 import ponygirls.auth.{ImperativeRuntime, PasswordHasher}
-import ponygirls.clickhouse.ClickHouseStart
+import ponygirls.clickhouse.{ClickHouseStart, EngineConfig}
 import ponygirls.mongodb.MongoFailure
 import ponygirls.retrieval.{CandidatePolicy, RetrievalError}
 import ponygirls.runtime.{CatsIOInjector, StartFailure}
@@ -30,15 +30,15 @@ object Main extends IOApp {
   private[blabber] val Service = "blabber"
   private val Commands = Set("serve", "migrate", "migrate-store", "check-config")
 
-  def run(args: List[String]): IO[ExitCode] = runWithCollectionInterval(args, StoreCollection.Interval)
-  private[blabber] def runWithCollectionInterval(args: List[String], interval: FiniteDuration): IO[ExitCode] = unobserved.around(args match {
+  def run(args: List[String]): IO[ExitCode] = runWithCollectionTiming(args, IO.sleep(StoreCollection.Interval), identity)
+  private[blabber] def runWithCollectionTiming(args: List[String], delay: IO[Unit], adjustEngine: EngineConfig => EngineConfig): IO[ExitCode] = unobserved.around(args match {
     case List(StoreCollection.Stage, path) =>
       stage("config", IO.blocking {
         val config = Config.load(Path.of(path))
         StoreModules.requireCollection(config)
         (config, new Standing(() => throw new IllegalStateException("collect-store does not use account standing")))
       }).flatMap { (config, standing) =>
-        (awaited(config, standing, false) *> opened(config, standing, false).use { store =>
+        (awaited(config, standing, false) *> opened(config, standing, false, adjustEngine).use { store =>
           stage(StoreCollection.Stage, IO.fromOption(store.collection)(new IllegalStateException("missing collection binding")).flatMap(_.once))
             .flatMap(report => IO.println(report.line))
         }).adaptError { case error: ProvisioningException => unprovisioned(error) }
@@ -54,10 +54,10 @@ object Main extends IOApp {
           // account layer publishes every reload into it.
           val published = new PublishedAuth(auth)
           val standing = new Standing(() => published.current)
-          (awaited(config, standing, address.nonEmpty) *> opened(config, standing, address.nonEmpty).use { store =>
+          (awaited(config, standing, address.nonEmpty) *> opened(config, standing, address.nonEmpty, adjustEngine).use { store =>
             // The layout needs no identity of the embedding endpoint and is the whole of `migrate`; `serve` then opens
             // the index of the store it laid out.
-            val collection = store.collection.fold(IO.never[Nothing])(_.run(interval, notice, line => IO(System.err.println(line))))
+            val collection = store.collection.fold(IO.never[Nothing])(_.run(delay, notice, line => IO(System.err.println(line))))
             indexStart(config, store).layout.flatMap(laid => address.fold(IO.unit)(serve(config, Path.of(path), auth, published, pages, laid, store.fault, collection, _)))
           }).adaptError { case error: ProvisioningException => unprovisioned(error) }
         }
@@ -73,16 +73,16 @@ object Main extends IOApp {
   /** The selected store, opened for the process before its index has a profile ([[Opened]]): the graph of the store
     * modules ([[StoreModules]]) under the activation of the store the configuration selects. The only thing `Main`
     * knows of a store is that activation. */
-  private def opened(config: Config, standing: Standing, serving: Boolean): Lifecycle[IO, Opened] =
-    openedPort[Opened](config, standing, serving)
+  private def opened(config: Config, standing: Standing, serving: Boolean, adjustEngine: EngineConfig => EngineConfig): Lifecycle[IO, Opened] =
+    CatsIOInjector().produceGet[Opened](storeGraph(config, standing, serving, adjustEngine), StoreModules.activation(config))
   private[blabber] def openedPort[A: Tag](config: Config, standing: Standing, serving: Boolean): Lifecycle[IO, A] =
-    CatsIOInjector().produceGet[A](storeGraph(config, standing, serving), StoreModules.activation(config))
+    CatsIOInjector().produceGet[A](storeGraph(config, standing, serving, identity), StoreModules.activation(config))
   /** The wait for the selected store to answer, run before anything of the store is acquired and cancelable. */
   private[blabber] def awaited(config: Config, standing: Standing, serving: Boolean): IO[Unit] =
-    CatsIOInjector().produceGet[StoreReadiness](storeGraph(config, standing, serving), StoreModules.activation(config)).use(_.await)
-  private def storeGraph(config: Config, standing: Standing, serving: Boolean): ModuleDef = new ModuleDef {
+    CatsIOInjector().produceGet[StoreReadiness](storeGraph(config, standing, serving, identity), StoreModules.activation(config)).use(_.await)
+  private def storeGraph(config: Config, standing: Standing, serving: Boolean, adjustEngine: EngineConfig => EngineConfig): ModuleDef = new ModuleDef {
     include(StoreModules.stores)
-    make[StoreInputs].fromValue(new StoreInputs(config, standing, serving))
+    make[StoreInputs].fromValue(new StoreInputs(config, standing, serving, adjustEngine))
   }
   /** The injector reports the failure of a binding as its own exception around the binding's: a start reports the
     * binding's failure, as it did before the stores were bindings. */

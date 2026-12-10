@@ -8,17 +8,17 @@ import ponygirls.retrieval.clickhouse.CollectionTables
 import ponygirls.runtime.StartFailure
 import scala.concurrent.duration.FiniteDuration
 
-private[blabber] final class StoreCollection(engine: ClickHouseEngine) {
-  // The account adapter and Blabber itself store rows only in control. The floor uses this engine's writer queue,
-  // as the other background writes do; the engine serializes passes, not removal and foreground requests.
-  def once: IO[Collected] = engine.read { view =>
+private[blabber] final class StoreCollection(engine: ClickHouseEngine, readers: Places) {
+  // The account adapter and Blabber itself store rows only in control. The shared background reader's place is
+  // released after inventory; only the floor joins the normal writer queue, and removal holds neither admission.
+  def once: IO[Collected] = readers.run(engine.read { view =>
     ClickHouseTransfer.requireServable(view)
     if (StoreLayout.laid(view).isEmpty) throw ConfigFault("collect-store requires a current ClickHouse store; migrate it first")
     CollectionTables.in(view, SearchIndex.Namespace)
-  }.flatMap(engine.collect)
+  }).flatMap(engine.collect)
 
-  def run(interval: FiniteDuration, log: String => IO[Unit], error: String => IO[Unit]): IO[Nothing] =
-    (IO.sleep(interval) *> IO.uncancelable { _ =>
+  def run(delay: IO[Unit], log: String => IO[Unit], error: String => IO[Unit]): IO[Nothing] =
+    (delay *> IO.uncancelable { _ =>
       once.attempt.flatMap {
         case Right(report) => log("collection " + report.line)
         case Left(failure) => error(StoreCollection.failureLine(failure))

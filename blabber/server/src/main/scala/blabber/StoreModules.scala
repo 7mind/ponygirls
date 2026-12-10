@@ -3,7 +3,7 @@ package blabber
 import blabber.auth.Standing
 import blabber.domain.ConfigFault
 import blabber.storage.{BlabberStorage, MemoryBlabberStorage, PostgresBlabberStorage, PostgresTransfer, StoreOpening, TransferDigest}
-import blabber.storage.clickhouse.{ClickHouseBlabberStorage, ClickHouseTransfer, StepHook, StoreAdmissions, StoreCollection, StoreShape}
+import blabber.storage.clickhouse.{ClickHouseBlabberStorage, ClickHouseTransfer, Places, StepHook, StoreAdmissions, StoreCollection, StoreShape}
 import blabber.storage.mongodb.{MongoBlabberStorage, MongoStart, MongoTransfer}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
@@ -23,7 +23,7 @@ import ponygirls.storage.Store
   * caller (from the account reads of its own unit: on PostgreSQL the shared tables are in the chat database, on the
   * chat transaction's connection; on ClickHouse the account rows are in the engine's table, read through the unit's
   * view), and whether the process serves (`migrate` opens PostgreSQL's compatible pool on use). */
-final class StoreInputs(val config: Config, val standing: Standing, val serving: Boolean)
+final class StoreInputs(val config: Config, val standing: Standing, val serving: Boolean, val adjustEngine: EngineConfig => EngineConfig)
 
 /** What ends a serving process from below the ports: fails when the store can no longer be continued from. The
   * ClickHouse engine says so when its log contradicts itself or when it cannot tell what became of a unit whose block it
@@ -90,7 +90,7 @@ object StoreModules {
     // (`maxConnections`), since every attached session and every live socket holds one.
     make[StoreAdmissions].from((inputs: StoreInputs) => StoreAdmissions.production(inputs.config.maxConnections))
     make[EngineConfig].from((inputs: StoreInputs, admissions: StoreAdmissions) =>
-      admissions.over(EngineConfig.production(section(inputs) { case StoreConfig.ClickHouse(found) => found }.endpoint)))
+      admissions.over(inputs.adjustEngine(EngineConfig.production(section(inputs) { case StoreConfig.ClickHouse(found) => found }.endpoint))))
     make[StoreReadiness].from { (inputs: StoreInputs) =>
       val found = section(inputs) { case StoreConfig.ClickHouse(found) => found }
       new StoreReadiness(Main.stage("database-wait", IO.interruptibleMany(ClickHouseWait.await(found.endpoint, found.startWait, waitLine))))
@@ -98,12 +98,13 @@ object StoreModules {
     make[ClickHouseEngine].fromResource { (bounds: EngineConfig) =>
       resource(ClickHouseEngine.resource(bounds).adaptError(Main.staged("database")))
     }
-    make[StoreOpening].from { (engine: ClickHouseEngine, inputs: StoreInputs, bounds: EngineConfig, admissions: StoreAdmissions) =>
+    make[Places].from((admissions: StoreAdmissions) => new Places(admissions.background))
+    make[StoreOpening].from { (engine: ClickHouseEngine, inputs: StoreInputs, bounds: EngineConfig, admissions: StoreAdmissions, readers: Places) =>
       val config = inputs.config
       // The store's shape is production's for the engine's answer bound and the body limit. Nothing is put into the
       // steps of the pulls.
-      val store = ClickHouseBlabberStorage.opening(engine, config.retrieval.policy, config.indexing, inputs.standing,
-        StoreShape.production(bounds.maxAnswerBytes, config.limits.bodyBytes), admissions, StepHook.None)
+      val store = ClickHouseBlabberStorage.openingWithBackground(engine, config.retrieval.policy, config.indexing, inputs.standing,
+        StoreShape.production(bounds.maxAnswerBytes, config.limits.bodyBytes), admissions, StepHook.None, readers)
       // The account adapter and the index refuse rows of a layout this binary does not know by failures of their own
       // (`ClickHouseAccounts.initialize`; `ClickHouseRetrieval.OtherLayout`), which a start would call `internal`. Here
       // each is named as chat rows of another layout are: a fault of the configuration.
@@ -125,7 +126,7 @@ object StoreModules {
       new TransferTarget(name, new ClickHouseTransfer(engine, ClickHouseBlabberStorage.index(inputs.config.retrieval.policy, None, inputs.config.indexing),
         StoreShape.production(bounds.maxAnswerBytes, inputs.config.limits.bodyBytes)))
     }
-    make[StoreCollector].from((engine: ClickHouseEngine) => new StoreCollector(Some(new StoreCollection(engine))))
+    make[StoreCollector].from((engine: ClickHouseEngine, readers: Places) => new StoreCollector(Some(new StoreCollection(engine, readers))))
     make[StoreFault].from((engine: ClickHouseEngine) => new StoreFault(engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
   }
 

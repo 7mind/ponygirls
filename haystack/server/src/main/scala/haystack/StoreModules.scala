@@ -23,7 +23,7 @@ private[haystack] final class Opened(val storage:Option[RetrievalProfile]=>Hayst
 private[haystack] final class StoreBackend(val readiness:IO[Unit],val opened:Resource[IO,Opened])
 
 private[haystack] object StoreModules {
-  private final class Inputs(val config:Config,val serving:Boolean)
+  private final class Inputs(val config:Config,val serving:Boolean,val adjustEngine:EngineConfig=>EngineConfig)
   private def waitLine(line:String):Unit=System.err.println("haystack "+line)
 
   private val postgres=new ModuleDef {
@@ -46,9 +46,9 @@ private[haystack] object StoreModules {
       val config=inputs.config
       val section=config.clickhouse.getOrElse(throw new IllegalStateException("missing selected ClickHouse section"))
       val await=stage("database-wait",IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,waitLine)))
-      val opened=ClickHouseEngine.resource(EngineConfig.production(section.endpoint)).adaptError(staged("database")).map { engine=>
+      val opened=ClickHouseEngine.resource(inputs.adjustEngine(EngineConfig.production(section.endpoint))).adaptError(staged("database")).map { engine=>
         new Opened(ClickHouseStorage(engine,config.retrieval.policy,_,config.indexingPolicy),_=>None,
-          engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault)),Some(new StoreCollection(engine)))
+          engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault)),Some(new StoreCollection(engine,config.auth.activityProjectId)))
       }
       new StoreBackend(await,opened)
     }
@@ -86,10 +86,10 @@ private[haystack] object StoreModules {
     case _:StoreConfig.ClickHouse=>()
     case _=>throw Fault("config","collect-store requires storage: clickhouse")
   }
-  def selected(config:Config,serving:Boolean):Resource[IO,StoreBackend]={
+  def selected(config:Config,serving:Boolean,adjustEngine:EngineConfig=>EngineConfig):Resource[IO,StoreBackend]={
     val graph=new ModuleDef {
       include(stores)
-      make[Inputs].fromValue(new Inputs(config,serving))
+      make[Inputs].fromValue(new Inputs(config,serving,adjustEngine))
     }
     val choice=config.store match {
       case _:StoreConfig.Postgresql=>Store.Postgres

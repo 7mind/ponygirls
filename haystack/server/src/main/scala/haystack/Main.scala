@@ -3,7 +3,7 @@ package haystack
 import cats.effect.{IO,IOApp,ExitCode}
 import cats.syntax.all.*
 import distage.*
-import ponygirls.clickhouse.ClickHouseStart
+import ponygirls.clickhouse.{ClickHouseStart,EngineConfig}
 import ponygirls.runtime.{CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{stage,staged,unstage,StageFailure}
 import ponygirls.retrieval.{BoundEmbedding,EmbeddingTelemetry,ManifestLedger,RetrievalError,RetrievalProfile}
@@ -28,21 +28,21 @@ import scala.concurrent.duration.*
   * its source, its state); none for a lexical-only server. */
 final class Services(val http:Http,val retrieval:HaystackRetrieval,val embedding:Option[BoundEmbedding])
 object Main extends IOApp {
-  def run(args:List[String]):IO[ExitCode]=runWithCollectionInterval(args,StoreCollection.Interval)
-  private[haystack] def runWithCollectionInterval(args:List[String],interval:FiniteDuration):IO[ExitCode]=unobserved.around(args match{
+  def run(args:List[String]):IO[ExitCode]=runWithCollectionTiming(args,IO.sleep(StoreCollection.Interval),identity)
+  private[haystack] def runWithCollectionTiming(args:List[String],delay:IO[Unit],adjustEngine:EngineConfig=>EngineConfig):IO[ExitCode]=unobserved.around(args match{
     case List(command,path) if Set("serve","migrate","check-config").contains(command)=>
       stage("config",IO.blocking { val file=Path.of(path);val c=Config.load(file);Auth.load(c.auth);val address=Option.when(command!="migrate")(listener(c));(file,c,address) }).flatMap { (file,config,address)=>
         if(command=="check-config")IO.unit
-        else StoreModules.selected(config,address.nonEmpty).use { backend=>
+        else StoreModules.selected(config,address.nonEmpty,adjustEngine).use { backend=>
           backend.readiness *> backend.opened.use { store=>
           stage("migrate",store.storage(stated(config.retrieval)).migrate(config.auth.activityProjectId)) *>
-          address.fold(IO.unit)(serve(config,file,store,_,interval))
+          address.fold(IO.unit)(serve(config,file,store,_,delay))
           }
         }
       }.as(ExitCode.Success)
     case List(StoreCollection.Stage,path)=>
       stage("config",IO.blocking { val config=Config.load(Path.of(path)); StoreModules.requireCollection(config); config }).flatMap { config=>
-        StoreModules.selected(config,false).use { backend=>
+        StoreModules.selected(config,false,adjustEngine).use { backend=>
           backend.readiness *> backend.opened.use { store=>
             stage(StoreCollection.Stage,IO.fromOption(store.collection)(new IllegalStateException("missing collection binding")).flatMap(_.once)).flatMap(report=>IO.println(report.line))
           }
@@ -100,7 +100,7 @@ object Main extends IOApp {
     * projects; under a reported identity they lay out the store as a lexical-only server does, and the serving start
     * opens its own storage under the adopted manifest's profile afterwards. */
   private[haystack] def stated(retrieval:RetrievalConfig):Option[RetrievalProfile]=retrieval.embedding.collect { case EmbeddingConfig.Declared(endpoint)=>RetrievalProfile(endpoint.space,retrieval.policy.id) }
-  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port),interval:FiniteDuration):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,store,address,interval).race(stop).void)
+  private def serve(config:Config,file:Path,store:Opened,address:(Host,Port),delay:IO[Unit]):IO[Unit]=GracefulShutdown.resource.use(stop=>serveOwned(config,file,store,address,delay).race(stop).void)
   /** What the storage that serves records in the unit of work that opens its index: the start's decision on its
     * embedding manifest, nothing for a lexical-only server. That unit is the stage `projection`'s; what the record
     * itself refuses (`conflict`: another start adopted while the embedding service was asked) is the stage
@@ -108,7 +108,7 @@ object Main extends IOApp {
   private def recording(start:Option[EmbeddingStart]):ManifestLedger=>Unit=start.fold[ManifestLedger=>Unit](_=>()) { decided=>ledger=>
     try decided.record(ledger) catch { case refused:RetrievalError=>throw StageFailure("embedding",None,refused) }
   }
-  private def serveOwned(config:Config,file:Path,store:Opened,address:(Host,Port),interval:FiniteDuration):IO[Unit]={
+  private def serveOwned(config:Config,file:Path,store:Opened,address:(Host,Port),delay:IO[Unit]):IO[Unit]={
     // Before the index is opened: the manifest it is built with is kept, adopted or bound unverified (stage `embedding`).
     val start=EmbeddingStart(config.retrieval,store.storage(stated(config.retrieval)).saved,EmbeddingStart.Timing.production,IO.realTimeInstant,line=>IO.println("haystack: "+line)).adaptError(staged("embedding"))
     (start,ImperativeRuntime.resource(Clock.systemUTC(),PasswordHasher.Pbkdf2)).tupled.use { (embedding,imperative)=>
@@ -154,7 +154,7 @@ object Main extends IOApp {
           stage("bind",EmberServerBuilder.default[IO].withHost(address._1).withPort(address._2)
             .withShutdownTimeout(2.seconds).withMaxConnections(128).withMaxHeaderSize(16384).withMaxWebSocketMessageSize(1024*1024).withHttpWebSocketApp(ws=>services.http.routes(ws).orNotFound).build.use { _=>
               IO(unobserved.settle(None)) *> IO.println("haystack: ready") *> stage("serve",(reload,services.retrieval.run(event=>IO.println("haystack: "+event.line)),store.fault,models.flatMap(_.loop).getOrElse(IO.never),
-                store.collection.fold(IO.never[Nothing])(_.run(interval,say,line=>IO(System.err.println(line))))).parTupled.void)
+                store.collection.fold(IO.never[Nothing])(_.run(delay,say,line=>IO(System.err.println(line))))).parTupled.void)
             },Some(config.listenPort))
         })
       }
