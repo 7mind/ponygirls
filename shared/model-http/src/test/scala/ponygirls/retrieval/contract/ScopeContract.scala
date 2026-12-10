@@ -351,21 +351,20 @@ private[retrieval] trait ScopeContract extends BackendSuite {
         accounts.foreach(u.setAdmissionEnabled(_,true))
         edges.foreach(e => u.setAdmissionMembership(e.account,e.group,true))
       }
-      val (firstAccount,firstEdge,tailAccounts,tailEdges)=index.read { u =>
-        val firstA=u.admissionAccounts(None,1).next.get
-        val firstE=u.admissionMemberships(None,1).next.get
+      val (accountCursor,edgeCursor,tailAccounts,tailEdges)=index.read { u =>
         val order=for(limit <- Vector(1,2,max)) yield (
           readFacts(accounts,limit)(u.admissionAccounts),readFacts(edges,limit)(u.admissionMemberships))
         assert(order.forall(_==order.head),"page size changes the adapter's order")
-        (firstA,firstE,u.admissionAccounts(Some(firstA),2),u.admissionMemberships(Some(firstE),2))
+        val (orderedAccounts,orderedEdges)=order.head
+        (orderedAccounts(1),orderedEdges(1),orderedAccounts.slice(2,4),orderedEdges.slice(2,4))
       }
       index.unit { u =>
-        u.setAdmissionEnabled(firstAccount,false)
-        u.setAdmissionMembership(firstEdge.account,firstEdge.group,false)
+        u.setAdmissionEnabled(accountCursor,false)
+        u.setAdmissionMembership(edgeCursor.account,edgeCursor.group,false)
       }
       index.read { u =>
-        assertEquals(u.admissionAccounts(Some(firstAccount),2),tailAccounts)
-        assertEquals(u.admissionMemberships(Some(firstEdge),2),tailEdges)
+        assertEquals(u.admissionAccounts(Some(accountCursor),2),AdmissionPage(tailAccounts,tailAccounts.lastOption))
+        assertEquals(u.admissionMemberships(Some(edgeCursor),2),AdmissionPage(tailEdges,tailEdges.lastOption))
       }
     }
 
@@ -420,6 +419,20 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       assertEquals(manifest.read(read),populated)
       refused("config")(direct.put(projected("incompatible","layout")))
       assertEquals(other.read(read),(AdmissionPage(Vector("other"),None),AdmissionPage(Vector(AdmissionEdge("other",edge.group)),None)))
+    }
+
+    test("T4 layout binding still guards replay of a completed Direct publication") {
+      val f=fixture(Some(profile))
+      val direct=f.index
+      val manifest=new IndexUnderTest(f.backend.admissionManifest(f.namespace))
+      direct.put(projected("source","layout"))
+      val (claim,generation)=direct.unit { u =>
+        val claim=u.claim(30,Instant.now()).get
+        u.accept(claim,0,List(vector))
+        (claim,u.publish(claim))
+      }
+      assertEquals(direct.unit(_.publish(claim)),generation)
+      refused("config")(manifest.unit(_.publish(claim)))
     }
 
     test("T2 admission readback: writing views see earlier writes and rollback restores the old facts") {

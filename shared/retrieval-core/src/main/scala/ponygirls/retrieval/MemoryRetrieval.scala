@@ -495,6 +495,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
       rows=rows.copy(jobs=rows.jobs.updated(claim.jobId,job.copy(accepted=accepted)))
     }
     def publish(claim: WorkClaim): String = {
+      binding()
       sourceId(claim.sourceId); encodable(claim.version)
       val completed=for {
         source <- rows.sources.get(claim.sourceId)
