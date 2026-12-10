@@ -2915,9 +2915,13 @@ retargeting's own statement and with a job's own read of a published decision, o
     revision or a later one, retires every other generation of that session, once, and their exact pins then
     answer `indexed-view-retired`. Usually the member's own job publishes it. Where the session gets a new revision
     first, the member counts as superseded, and where that revision's job publishes, its publication retires the
-    earlier generations all the same: it can where the session's content was replaced; after an append it fails at
-    the same window as before ("The session meanwhile" above), and the next mass retry renews it. After a start
-    that retargets the owner, or an owner's rebuild, a mass retry's member retires nothing any more.
+    earlier generations all the same. It can where the session's content was replaced. After an append it depends
+    on the window that did not verify ("The session meanwhile" above). For as long as that window holds published
+    content alone, the new revision's job fails at it as before, and the next mass retry renews that job. Where
+    the append adds a message to that very window (the last one of the published revision), the window is no
+    longer of published content: no decision of the published generation is expected for it, the annotation model
+    is asked for it unless the lookup finds a verified decision, and the new revision's job can publish. After a
+    start that retargets the owner, or an owner's rebuild, a mass retry's member retires nothing any more.
   - *What it costs.* A renewed session costs at least one annotation request for each window that its job indexes
     (a rejected answer is asked again, within the five rejections of a window), and the embedding of every piece.
     The confirmation shows the windows that the failed jobs had recorded; a job without a recorded count (a carried
@@ -2936,9 +2940,12 @@ retargeting's own statement and with a job's own read of a published decision, o
     renews it. A confirmed request is applied once: sent again under its id it is answered what was stored, and a
     plan that is no longer the selection is refused `conflict` ("mass retry selection changed; preview again"),
     which is then the stored answer of that request.
-  - *How far it is.* The dashboard shows the request's status while the page that applied it lives
-    (`GetReindexStatus` under the request's id: the renewed sessions as complete, superseded, failed and pending; a
-    mass retry that renewed none has no status, `not-found`). The re-queued jobs have no status of the request:
+  - *How far it is.* The dashboard shows a request's status on the page that applied it, until that page is
+    reloaded or left or its connection is made again (`GetReindexStatus` under the request's id: the renewed
+    sessions as complete, superseded, failed and pending). A mass retry that renewed none has no cohort: its status
+    is `not-found`, and the page tracks and asks nothing for it; where the page still shows an earlier mass retry's
+    status, that stays, under its own request id, and is read on while it has pending sessions. The re-queued jobs
+    have no status of the request:
     they are jobs in **Activity**. In the database a request with renewed jobs is the row of `ch_reindex_requests`
     under its owner and its id (two owners can use one id), its members are the rows of `ch_reindex_members`, and
     the receipt of the mass retry itself is the row of `ch_mutations` under the same owner and id. The members
