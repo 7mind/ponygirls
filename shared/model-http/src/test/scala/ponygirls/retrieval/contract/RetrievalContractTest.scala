@@ -324,8 +324,12 @@ abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsCont
     val (observed,last)=(for {
       done <- IO.ref(false)
       seen <- IO.ref(Vector.empty[(Long,Int)])
-      reader = store.read(_.search(lexical,None)).flatMap(page => seen.update(_ :+ (page.total,page.hits.size))).whileM_(done.get.map(!_))
-      _ <- (writer.guarantee(done.set(true)),reader,reader).parTupled
+      // The writer starts after a reader's first observation: where forty units take less than a reader's start (the
+      // in-memory store on a loaded host), it would otherwise end before anyone had looked, and nothing was observed.
+      looked <- IO.deferred[Unit]
+      reader = store.read(_.search(lexical,None)).flatMap(page => seen.update(_ :+ (page.total,page.hits.size)) *> looked.complete(()).void)
+        .whileM_(done.get.map(!_))
+      _ <- ((looked.get *> writer).guarantee(done.set(true)),reader,reader).parTupled
       observed <- seen.get
       last <- store.read(_.search(lexical,None))
     } yield (observed,last)).timeout(60.seconds).unsafeRunSync()
