@@ -447,15 +447,15 @@ trait StoreAdapter {
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit
 }
 
-/** The in-memory doubles: [[DummyArchive]] for the archive's ports, the doubles of the other ports beside it. */
+/** The in-memory store with [[DummyArchive]] hooks for planting rows and observing units in cases. */
 object MemoryAdapter extends StoreAdapter {
   def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = {
     val archive=new chronicle.storage.memory.MemoryArchive(config,IndexProfileCatalog.current(config),new StoreClock(MemoryStore.start),chronicle.storage.memory.MemoryVectorForm.Piece)
     run(archive,archive)
   }
   def store(config: Config)(run: ContractStore => Unit): Unit = run(new MemoryStore(config))
-  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = run(new DummyActivity(seed,Clock.fixed(seed.observedAt,ZoneOffset.UTC)))
-  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = run(new DummyHints(seed))
+  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = MemoryActivitySeeds.activity(seed)(run)
+  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = MemoryActivitySeeds.hints(seed)(run)
 }
 /** [[MemoryAdapter]] with the spaces of every store in the form `stated`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26): the in-memory leg of a contract
@@ -470,14 +470,14 @@ final class MemoryFormAdapter(stated: SpaceForm) extends StoreAdapter {
 /** A store object of one in-memory archive: `value`, with its clock and its collector reports. The archive is built
   * as the first start of a configuration left it; a store object of another configuration over the same archive is
   * the process that started under that one ([[ContractStore.under]]). */
-final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive,progress: CollectorProgressStore) extends ContractStore {
-  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form),new MemoryCollectorProgress)
+final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive) extends ContractStore {
+  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form))
   /** An empty archive as the first start of `config` left it, its spaces of the form in which a start registers one. */
   def this(config: Config) = this(config,new StoreClock(MemoryStore.start),SpaceForm.registered(config))
   /** The same with the spaces of the archive in `form`. */
   def this(config: Config,form: SpaceForm) = this(config,new StoreClock(MemoryStore.start),form)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
-  private val storage=new MemoryStorage(value,progress,config,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
+  private val storage=new MemoryStorage(value,config,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
   def collectors: CollectorProgressStore = storage.collectors
   def archive: SessionArchive & SessionReads = storage.archive
   def opened(): SessionArchive = storage.archive
@@ -525,7 +525,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def retry(job: UUID): Unit = value.retryJob(job)
   def retarget(owner: String,profile: String): Unit = value.retainTarget(owner,profile)
   def under(declared: Config): ContractStore = {
-    val process=new MemoryStore(declared,clock,value,collectors)
+    val process=new MemoryStore(declared,clock,value)
     process.lifecycle.start(process.declaration(declared),_ => ())
     process
   }

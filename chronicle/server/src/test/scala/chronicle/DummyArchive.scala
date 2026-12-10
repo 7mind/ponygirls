@@ -22,6 +22,35 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
       case SpaceForm.Piece => MemoryVectorForm.Piece
       case SpaceForm.Text => MemoryVectorForm.Text
     }) {
+  /** The description rows a metadata-only fixture plants, with no raw or passage payload. */
+  def plantHead(id: UUID,owner: String,rows: List[(Int,IngestRequest)],tombstone: Boolean): Unit = locked {
+    rows.foreach { case (revision,request) => revisions((id,revision))=request }
+    val (revision,request)=rows.maxBy(_._1)
+    sources((owner,id.toString))=Head(id,owner,request,revision,None)
+    if(tombstone) { removed+=id; () }
+  }
+  def appendDescription(id: UUID,project: String): Unit = locked {
+    val head=sources.values.find(_.id==id).get
+    val request=head.request.copy(metadata=head.request.metadata.copy(project=Some(project)))
+    head.revision+=1; head.request=request; revisions((id,head.revision))=request
+  }
+  def plantJob(info: JobInfo,owner: String,profile: String,lease: Option[Instant]): Unit = locked {
+    val request=revisions((info.sessionId,info.revision))
+    val messages=ClaimedMessages.decoded(request.messages)
+    val binding=RevisionBinding.captured(UUID.randomUUID(),info.sessionId,info.revision,request,messages)
+    val claim=Claim(info.id,info.sessionId,info.revision,1,profile,request,owner,target(owner).epoch,UUID.randomUUID(),binding,messages)
+    jobs(info.id)=Job(claim,info.state,info.attempts,lease,info.completedWindows,info.totalWindows,info.error,0)
+    waiting(info.id)=(None,None)
+    info.failureStage.foreach(stage => failedStages(info.id)=IndexingStage.valueOf(stage.toString))
+  }
+  def plantPublishedTags(id: UUID,revision: Int,profile: String,tags: List[String]): Unit = locked {
+    val head=sources.values.find(_.id==id).get
+    val request=revisions((id,revision))
+    val generation=UUID.randomUUID(); val view=ContentView(revision,Some(generation))
+    generations(generation)=Publication(id,view,Some(PassageFormat.ContextAwareProblems),Nil,None)
+    published(id)=(view,request,profile); head.indexed=Some(revision)
+    plantedTags(generation)=tags.distinct
+  }
   /** The owner's bulk retry (ContractStore.retryFailed; RetryFailedJobs): the same jobs, the same writes. */
   def retryFailed(owner: String): Long = locked {
     Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")

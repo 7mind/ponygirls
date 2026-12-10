@@ -16,8 +16,6 @@ private object ActivityTestData {
   def metadata(head: Head,revision: Int): Metadata = head.metadata.copy(title=head.metadata.title.replace("$revision",revision.toString),startedAt=activity(head,revision).map(_.toString),endedAt=None)
   def activity(head: Head,revision: Int): Option[Instant] = head.activity.map(_.minusSeconds((head.revision-revision).toLong*86400))
   def source(head: Head,revision: Int): SourceIdentity = SourceIdentity(if(revision==head.revision) head.namespace else "wrong-old-namespace",head.roots.getOrElse(revision,"native"),SourceFormat.Pi,head.id.toString,head.subagents.getOrElse(revision,None))
-  def session(head: Head,revision: Int): SessionInfo = SessionInfo(ContentView(revision,None),head.id,head.owner,head.revision,None,metadata(head,revision),source(head,revision),Completion.Quiescent,false)
-
   final case class Head(id: UUID,owner: String,revision: Int,namespace: String,tombstone: Boolean,activity: Option[Instant],metadata: Metadata,subagents: Map[Int,Option[String]]=Map.empty,roots: Map[Int,String])
   final case class Job(info: JobInfo,profile: String,lease: Option[Instant])
   final case class Report(owner: String,value: CollectorProgressUpdate,received: Instant)
@@ -439,7 +437,41 @@ abstract class ActivityContract(adapter: StoreAdapter) extends munit.FunSuite {
 
 }
 
-final class ActivityDummyTest extends ActivityContract(MemoryAdapter)
+final class ActivityDummyTest extends ActivityContract(MemoryAdapter) {
+  test("specified: claim-order jobs and collector assignment come from the same archive snapshot") {
+    import ActivityTestData.*
+    val store=new MemoryStore(Fixtures.config())
+    val report=ActivityTestData.report("a","base",0)
+    val base=Fixtures.snapshot()
+    val request=base.copy(source=base.source.copy(collectorNamespace="base/child"))
+    val first=store.archive.ingest("a",request)
+    assertEquals(store.collectors.status("a"),Nil)
+    // The claim-order observer runs after it has taken the queue snapshot. Commit a report and a new job at this point.
+    val next=Fixtures.snapshot()
+    var second=Option.empty[UUID]
+    val observed=new Clock {
+      def getZone: java.time.ZoneId = java.time.ZoneOffset.UTC
+      override def withZone(zone: java.time.ZoneId): Clock = Clock.fixed(now,zone)
+      def instant(): Instant = {
+        assert(second.isEmpty)
+        store.collectors.update("a",report.value,report.received)
+        second=Some(store.archive.ingest("a",next).jobId)
+        now
+      }
+    }
+    val query=jobsQuery(None,ActivityJobScope.All,None,20)
+    val page=store.activity(ActivityClaimOrderView.default,observed).claimOrderJobs("a",ActivityClaimOrderJobsQuery(query,None))
+    assertEquals(page.page.jobs.map(row => row.job.id -> row.collectorId),List(first.jobId -> "base/child"))
+    assertEquals(store.collectors.status("a"),List(report.value -> report.received))
+    val index=store.activity(ActivityClaimOrderView.default,Clock.fixed(now,java.time.ZoneOffset.UTC))
+    val current=index.jobs("a",query)
+    assertEquals(current.jobs.map(_.job.id).toSet,Set(first.jobId,second.get))
+    assertEquals(current.jobs.find(_.job.id==first.jobId).map(_.collectorId),Some("base"))
+    val assigned=index.summary(user,collectorQuery(None,20)).collectors.find(_.collectorId=="base").get
+    assertEquals(assigned.status.map(_.report),Some(report.value))
+    assertEquals(assigned.current.total,1L)
+  }
+}
 /** The ClickHouse leg (chronicle.storage.clickhouse.ClickHouseActivity), over a store that holds what a seed plants. */
 final class ActivityClickHouseTest extends ActivityContract(chronicle.storage.clickhouse.ClickHouseAdapter)
 final class ActivityPostgresTest extends ActivityContract(PostgresAdapter) {
@@ -461,22 +493,4 @@ final class ActivityPostgresTest extends ActivityContract(PostgresAdapter) {
     }
   }
 
-}
-
-/** Activity over a planted seed (ActivityContract): the seed's rows, evaluated by [[ActivityEvaluation]]. */
-private final class DummyActivity(seed: ActivityTestData.Seed,clock: Clock) extends ActivityEvaluation(clock) {
-  import ActivityTestData.*
-  private def visible(owner: String): List[Head] = {
-    Check(Set("a","b","c").contains(owner) && !seed.disabled.contains(owner),"unauthorized","owner disabled")
-    seed.heads.filter(h => h.owner==owner && !h.tombstone)
-  }
-  protected def rows(owner: String,now: Instant): ActivityRows = {
-    val heads=visible(owner); val reports=seed.reports.filter(_.owner==owner).map(r => (r.value,r.received))
-    ActivityRows(heads.map(h => h.id -> collector(h.namespace,reports)),seed.jobs.flatMap { j => heads.find(_.id==j.info.sessionId).map { h =>
-      listed(j.info,j.profile,j.info.revision==h.revision,j.profile==target,j.lease,now,collector(h.namespace,reports),session(h,j.info.revision),activity(h,j.info.revision).map(_.toString))
-    }},reports)
-  }
-  // A seed plants no queue: the claim-order view is answered over a store's (MemoryActivity over the in-memory archive, ActivityClaimOrderContract).
-  def claimOrderSummary(user: UserInfo): ActivityClaimOrderSummaryResult = throw DomainError("unavailable","a seed plants no queue: the claim order is read from a store")
-  def claimOrderJobs(owner: String,q: ActivityClaimOrderJobsQuery): ActivityClaimOrderJobsResult = throw DomainError("unavailable","a seed plants no queue: the claim order is read from a store")
 }

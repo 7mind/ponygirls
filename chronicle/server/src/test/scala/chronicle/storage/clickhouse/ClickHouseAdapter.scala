@@ -338,6 +338,7 @@ object ClickHouseAdapter extends StoreAdapter {
     var heads = seed.heads.map(head => head.id -> head).toMap
     run(new HintFixture {
       val index: ExpressionHintIndex = new CorpusExpressionHintIndex(new ClickHouseExpressionHints(storage, new ClickHouseActivity(storage, catalog, ActivityClaimOrderView.of(config), clock), clock))
+      def ingest(owner: String, request: IngestRequest): chronicle.api.IngestReceipt = storage.ingest(owner, request)
       def sharing(reader: String, owner: String, enabled: Boolean): Unit = throw new NotBuilt("groups and their members", "A5")
       def enabled(user: String, value: Boolean): Unit = storage.writing(Users.enable(_, user, value))
       def purge(id: UUID): Unit = throw new NotBuilt("OwnerMutations.purge", "A5")
