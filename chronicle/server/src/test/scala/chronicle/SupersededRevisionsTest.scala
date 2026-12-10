@@ -1,5 +1,7 @@
 package chronicle
 
+import cats.effect.{Deferred,IO}
+import cats.effect.std.Queue
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import java.util.UUID
@@ -28,6 +30,9 @@ final class SupersededRevisionsTest extends munit.FunSuite {
     * has no published generation, or one of a revision that is not greater than the row's. */
   private val reading="SELECT count(*) FROM ch_revision_info r JOIN ch_sources s ON s.id=r.session_id LEFT JOIN ch_generations g ON g.id=s.published WHERE r.superseded AND (g.id IS NULL OR r.revision>=g.revision)"
   private def broken(db: Database): Long = db.transaction(c => Sql.one(c,reading)(_.getLong(1)).get)
+  /** What docs/operations.md gives the operator for a reading that is not 0: the rows that the reading counts are
+    * unmarked, and no other row is changed. */
+  private val unmarking="UPDATE ch_revision_info r SET superseded=false FROM ch_sources s LEFT JOIN ch_generations g ON g.id=s.published WHERE s.id=r.session_id AND r.superseded AND (g.id IS NULL OR r.revision>=g.revision)"
   /** A case on the runner's emptied archive. The invariant's reading is 0 when the case ends. */
   private def archive(run: Archive => Unit): Unit = PostgresAdapter.database(Fixtures.config()) { store =>
     val f=new Archive(store)
@@ -233,17 +238,71 @@ final class SupersededRevisionsTest extends munit.FunSuite {
     assertEquals((versions(f),marking(f).size),(after,2))
   }}
 
-  test("FR.R3 (b): a pass whose marking the store refuses fails at tune with the store's failure and has marked nothing of the refused statement; the pass after it marks") { archive { f =>
-    val (session,_)=publishedAtHead(f,4)
+  /** While `run` runs, the store refuses every marking statement but the first, as PostgreSQL refuses a statement
+    * that waited for a lock too long (PostgresFaults' way: a trigger that raises the SQLSTATE; here of the
+    * statement, counted by a sequence, which a refused statement does not give back). */
+  private def refusedAfterTheFirst[A](f: Archive)(run: => A): A = {
     f.db.transaction { c =>
-      Sql.exec(c,"CREATE FUNCTION ch_test_unmarkable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic storage fault' USING ERRCODE='55P03'; END $$")
-      Sql.exec(c,"CREATE TRIGGER ch_test_unmarkable BEFORE UPDATE ON ch_revision_info FOR EACH ROW WHEN (NEW.superseded AND NOT OLD.superseded AND NEW.revision=3) EXECUTE FUNCTION ch_test_unmarkable()")
+      Sql.exec(c,"CREATE SEQUENCE ch_test_markings")
+      Sql.exec(c,"CREATE FUNCTION ch_test_unmarkable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF nextval('ch_test_markings')>1 THEN RAISE EXCEPTION 'synthetic storage fault' USING ERRCODE='55P03'; END IF; RETURN NULL; END $$")
+      Sql.exec(c,"CREATE TRIGGER ch_test_unmarkable BEFORE UPDATE ON ch_revision_info FOR EACH STATEMENT EXECUTE FUNCTION ch_test_unmarkable()")
     }
-    val refused=try intercept[StorageFailure](tuned(f)) finally f.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_unmarkable() CASCADE"))
-    assertEquals(refused.failureClass,StorageFailureClass.LockTimeout)
-    assertEquals(rows(f,session),unmarked(4))
-    tuned(f)
-    assertEquals(rows(f,session),marked(4,4))
+    try run finally f.db.transaction { c => Sql.exec(c,"DROP FUNCTION ch_test_unmarkable() CASCADE"); Sql.exec(c,"DROP SEQUENCE ch_test_markings"); () }
+  }
+  /** The line of a marking that failed, as the code interpolates it: the failure as a failed pass's line has it. */
+  private val failed="marking of superseded revisions failed, left to the next pass: ponygirls.runtime.JdbcFailure: database-unavailable"
+  /** A pass of at most 4 marking statements of at most 3 rows, the production's other bounds, logging to the case's log. */
+  private def smallPass(f: Archive): PostgresMaintenance =
+    new PostgresMaintenance(f.db.maintenance,f.log.logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait,3,4)
+
+  test("FR ruling 2: a marking unit that fails ends the marking of that pass and not the step: tune ends normally, one line says that the marking failed, the rows that the pass's earlier units marked stay marked and have their line, and the next pass, the cause gone, marks the rest") { archive { f =>
+    val (session,_)=publishedAtHead(f,12)
+    val pass=smallPass(f)
+    val lines=f.log.lines.size
+    refusedAfterTheFirst(f) {
+      assertEquals(pass.tune.attempt.unsafeRunSync().left.map(StorageFailure.classOf),Right(()),"tune ends normally")
+    }
+    // The first unit marked its three rows; the second was refused and changed nothing; no third was made.
+    assertEquals((markings(f,session),f.log.lines.drop(lines)),(List(3L),List("superseded revisions marked rows=3",failed)))
+    pass.tune.unsafeRunSync()
+    assertEquals((markings(f,session),f.log.lines.drop(lines+2),rows(f,session)),(List(3L,3L,3L,2L),List("superseded revisions marked rows=8"),marked(12,12)))
+  }}
+
+  test("FR ruling 2: in the loop's own pass a marking that fails does not end the pass: the steps after tune run in that pass, the pass is not logged as failed, and the next pass marks the rest") { archive { f =>
+    val (session,_)=publishedAtHead(f,12)
+    /** The store's steps, each named once it has ended. */
+    final class Steps extends StorageMaintenance {
+      val ended=new java.util.concurrent.ConcurrentLinkedQueue[String]()
+      private val steps=smallPass(f)
+      private def step(name: String,work: IO[Unit]): IO[Unit] = work *> IO { ended.add(name); () }
+      def pruneCandidates: IO[Unit] = step("pruneCandidates",steps.pruneCandidates)
+      def deletePurged: IO[Unit] = step("deletePurged",steps.deletePurged)
+      def sweepUploads: IO[Unit] = step("sweepUploads",steps.sweepUploads)
+      def tune: IO[Unit] = step("tune",steps.tune)
+      def sweepStaged: IO[Unit] = step("sweepStaged",steps.sweepStaged)
+      def retire: IO[Unit] = step("retire",steps.retire)
+      def taken(): List[String] = Iterator.continually(ended.poll()).takeWhile(_!=null).toList
+    }
+    val steps=new Steps
+    val all=List("pruneCandidates","deletePurged","sweepUploads","tune","sweepStaged","retire")
+    val interval=11.seconds
+    val sleeps=Queue.unbounded[IO,(FiniteDuration,Deferred[IO,Unit])].unsafeRunSync()
+    val (_,stop)=EpochMaintenance.resource(steps,f.log.logger,interval,duration => Deferred[IO,Unit].flatMap(gate => sleeps.offer(duration -> gate) *> gate.get)).allocated.unsafeRunSync()
+    /** The loop asks for its next interval: the pass before it has ended. */
+    def asked(): Deferred[IO,Unit] = { val (waited,gate)=sleeps.take.timeout(90.seconds).unsafeRunSync(); assertEquals(waited,interval); gate }
+    try {
+      var waiting=asked()
+      /** One interval ends, the loop's pass runs, and it has ended when the loop asks for the next interval. */
+      def pass(): Unit = { waiting.complete(()).unsafeRunSync(); waiting=asked() }
+      val lines=f.log.lines.size
+      /** The lines of the marking since the case began, and those of a pass that the loop logged as failed. */
+      def ofTheMarking: List[String] = f.log.lines.drop(lines).filter(line => line.startsWith("superseded revisions marked") || line.startsWith("marking of superseded revisions"))
+      def failedPasses: List[String] = f.log.lines.drop(lines).filter(_.startsWith("epoch maintenance pass failed"))
+      refusedAfterTheFirst(f)(pass())
+      assertEquals((steps.taken(),failedPasses,markings(f,session),ofTheMarking),(all,Nil,List(3L),List("superseded revisions marked rows=3",failed)))
+      pass()
+      assertEquals((steps.taken(),failedPasses,rows(f,session),ofTheMarking.drop(2)),(all,Nil,marked(12,12),List("superseded revisions marked rows=8")))
+    } finally stop.unsafeRunSync()
   }}
 
   test("FR.R3: a marking waits for no row: it passes over a row that another transaction holds and marks the others while that transaction is open, in the pass and in the worker's retirement, and the pass after that transaction ended marks the row") { archive { f =>
@@ -289,7 +348,7 @@ final class SupersededRevisionsTest extends munit.FunSuite {
     assertEquals(rows(f,session),marked(2,2))
   }}
 
-  test("FR (g): the invariant's reading counts every mark that the invariant forbids and none that it allows: of a row below the published revision none; of the published revision's row, of a head ahead of it, of a row of a session without a publication, and of every marked row of a session whose published generation has no row") { archive { f =>
+  test("FR (g): the invariant's reading counts every mark that the invariant forbids and none that it allows: of a row below the published revision none; of the published revision's row, of a head ahead of it, of a row of a session without a publication, and of every marked row of a session whose published generation has no row; the operator's statement unmarks exactly the rows that the reading counts") { archive { f =>
     val (session,_)=headAhead(f)
     val other=request(steady(3),None,0)
     val unpublished=f.archive.ingest("b",other).sessionId
@@ -302,8 +361,13 @@ final class SupersededRevisionsTest extends munit.FunSuite {
       mark(session,2); assertEquals(counted,1L,"the published revision's row")
       mark(session,3); assertEquals(counted,2L,"a head ahead of its publication")
       mark(unpublished,1); assertEquals(counted,3L,"a row of a session without a publication")
+      def marks: List[String] = Sql.rows(c,"SELECT concat_ws('|',session_id=?,revision) FROM ch_revision_info WHERE superseded ORDER BY session_id=? DESC,revision",session,session)(_.getString(1))
+      assertEquals(marks,List("t|1","t|2","t|3","f|1"))
+      // The operator's statement: the three rows that the reading counts are unmarked, the allowed mark stays.
+      assertEquals((Sql.exec(c,unmarking),counted,marks),(3,0L,List("t|1")))
       assertEquals(Sql.exec(c,"UPDATE ch_sources SET published=? WHERE id=?",UUID.randomUUID(),session),1)
-      assertEquals(counted,4L,"a published generation that has no row")
+      assertEquals(counted,1L,"a published generation that has no row")
+      assertEquals((Sql.exec(c,unmarking),counted,marks),(1,0L,Nil))
       c.rollback()
     }
     assertEquals(rows(f,session)++rows(f,unpublished),unmarked(3)++unmarked(1))
