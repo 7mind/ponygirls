@@ -16,7 +16,7 @@ import ponygirls.storage.{Files as PayloadFiles,Store}
 
 private[manure] object TransferPostgresFixture:
   def resource: Resource[IO,(Config,String,String)] =
-    if !sys.env.contains("PONYGIRLS_OWNED_FIXTURE_ROOT") then BackendFixture.configuration
+    if !sys.env.contains("PONYGIRLS_OWNED_FIXTURE_ROOT") then BackendFixture.configurationInRoleSchema
     else for
       section <- Resource.eval(IO.blocking(descriptor))
       temp <- BackendFixture.temporary
@@ -29,14 +29,15 @@ private[manure] object TransferPostgresFixture:
         Files.writeString(path,base.mapObject(_.add("database",section)).noSpaces)
         Config.load(path)
       })
-      db <- JdbcDatabase.resource(config.database)
-      _ <- Resource.make(db.transaction(c => require(PostgresTransfer.tables(c).isEmpty,"transfer requires an empty owned source"))) { _ =>
-        db.transaction { c =>
-          val tables = PostgresTransfer.tables(c)
-          require(tables.subsetOf(PostgresTransfer.guardedTables),"unexpected table in owned source")
-          if tables.nonEmpty then Jdbc.exec(c,s"DROP TABLE ${tables.toVector.sorted.mkString(",")} CASCADE")
+      // Do not keep an idle fixture session in the database: root-identity commands require exclusive client access.
+      db = JdbcDatabase.resource(config.database)
+      _ <- Resource.make(db.use(_.transaction(c => require(PostgresTransfer.layout(c).tables.isEmpty,"transfer requires an empty owned source")))) { _ =>
+        db.use(_.transaction { c =>
+          val layout = PostgresTransfer.layout(c)
+          require(layout.unexpected.isEmpty,"unexpected table in owned source")
+          if layout.tables.nonEmpty then Jdbc.exec(c,s"DROP TABLE ${layout.tables.toVector.sorted.mkString(",")} CASCADE")
           Jdbc.exec(c,"DROP FUNCTION IF EXISTS manure.manure_store_retired() CASCADE; DROP FUNCTION IF EXISTS manure.manure_root_identity_immutable() CASCADE")
-        }
+        })
       }
     yield (config,token,other)
 
@@ -142,9 +143,9 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
           for
             result <- run(config,to,found => if found == step then IO.raiseError(Interrupted) else IO.unit).attempt
             found <- if result.left.toOption.contains(Interrupted) then IO.pure(Set.empty[String])
-              else JdbcDatabase.resource(config.database).use(_.transaction(PostgresTransfer.tables))
+              else JdbcDatabase.resource(config.database).use(_.transaction(c => PostgresTransfer.layout(c).unexpected))
             _ <- IO(assert(result.left.toOption.contains(Interrupted),
-              s"interrupting at $step gave $result; the source's tables outside the guarded set: ${(found -- PostgresTransfer.guardedTables).toVector.sorted}"))
+              s"interrupting at $step gave $result; the source's tables outside the guarded set: ${found.toVector.sorted}"))
             selected <- owner(config)
             (sourceBinding,retiredFor) <- sourceOwnership(config)
             state <- targetState(config,to)

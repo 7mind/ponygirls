@@ -48,21 +48,20 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
 
 private[manure] object PostgresTransfer:
   private val RetirementTable = "manure.store_retirement"
-  private val Ledger = "public.ponygirls_runtime_migrations"
+  private val Ledger = "ponygirls_runtime_migrations"
   private val Sentinel = Int.MaxValue
   private val RetiredSqlState = "PGM01"
   private val Guard = "manure_store_retired"
   private val Hex = HexFormat.of()
   private val optional = Set("manure_offline.destination","manure.root_identity_migrations",RetirementTable)
-  private val Metadata = Vector("artifacts","receipts","one_time_grants","content_grants","root_owner","external_passwords",
+  private val Metadata = Set("artifacts","receipts","one_time_grants","content_grants","root_owner","external_passwords",
     "artifact_tags","artifact_editing","artifact_values","artifact_edits","search_versions","payload_versions","payload_entries",
     "payload_pieces","payload_orphan_scan").map("manure." + _)
-  private val Accounts = Vector("account_schema","account_users","account_sessions","account_tokens","imperative_schema",
-    "imperative_users","imperative_enrollments","indexing_preferences","runtime_migrations").map("public.ponygirls_" + _)
-  private val Retrieval = Vector("profiles","sources","audience","attributes","head_chunks","jobs","accepted","generations","chunks",
-    "parked_chunks","manifests","model_minutes","model_hours","model_adoptions","migrations").map("public.pony_retrieval_" + _)
-  private val required = (Metadata ++ Accounts ++ Retrieval).toSet
-  private[manure] val guardedTables: Set[String] = required ++ optional
+  private val Accounts = Set("account_schema","account_users","account_sessions","account_tokens","imperative_schema",
+    "imperative_users","imperative_enrollments","indexing_preferences").map("ponygirls_" + _)
+  private val Retrieval = Set("profiles","sources","audience","attributes","head_chunks","jobs","accepted","generations","chunks",
+    "parked_chunks","manifests","model_minutes","model_hours","model_adoptions","migrations").map("pony_retrieval_" + _)
+  private val Shared = Accounts ++ Retrieval + Ledger
 
   def schemaLock(c: Connection): Unit = Jdbc.exec(c,"SELECT pg_advisory_xact_lock(71393722)")
   private def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =
@@ -88,18 +87,25 @@ private[manure] object PostgresTransfer:
       UploadBudget(stored,Math.addExact(stored,required-compatible),stored==compatible)
 
   private def exists(c: Connection,table: String): Boolean = Jdbc.rows(c,"SELECT to_regclass(?) IS NOT NULL",table)(_.getBoolean(1)).head
-  def tables(c: Connection): Set[String] = Jdbc.rows(c,"""SELECT n.nspname || '.' || r.relname FROM pg_class r
-    JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relkind IN ('r','p','f')
-    AND left(n.nspname,3)<>'pg_' AND n.nspname<>'information_schema'""")(_.getString(1)).toSet
+  final case class Layout(tables: Set[String],missing: Set[String],unexpected: Set[String])
+  def layout(c: Connection): Layout =
+    // Visibility is the libraries' unqualified name lookup. Use canonical qualified identifiers for locks and DDL.
+    val relations = Jdbc.rows(c,"""SELECT pg_catalog.format('%I.%I',n.nspname,r.relname),r.relname,pg_catalog.pg_table_is_visible(r.oid)
+      FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE r.relkind IN ('r','p','f')
+      AND pg_catalog.left(n.nspname,3)<>'pg_' AND n.nspname<>'information_schema'""")(r => (r.getString(1),r.getString(2),r.getBoolean(3)))
+    val tables = relations.map(_._1).toSet
+    val shared = relations.collect { case (qualified,name,true) if Shared(name) => name -> qualified }.toMap
+    // The source is dedicated: even a shadowed copy in another schema is an unexpected table, never guarded or read.
+    Layout(tables,(Metadata -- tables) ++ (Shared -- shared.keySet),tables -- Metadata -- optional -- shared.values)
   private def verifyLayout(c: Connection,retired: Boolean): Vector[String] =
-    val found = tables(c)
-    if !(required.subsetOf(found) && found.subsetOf(guardedTables) && AccountExportSql.current(c)) then throw TransferFailure.SourceLayout
+    val found = layout(c)
+    if found.missing.nonEmpty || found.unexpected.nonEmpty || !AccountExportSql.current(c) then throw TransferFailure.SourceLayout
     val migrations = Jdbc.rows(c,s"SELECT version,name,checksum FROM $Ledger WHERE namespace='manure' ORDER BY version") { r =>
       (r.getInt(1),r.getString(2),r.getString(3))
     }
     val expected = PostgresRootBinding.migrations.map(m => (m.version,m.name,m.checksum)).toVector
     if migrations != (if retired then expected :+ (Sentinel,Guard,Guard) else expected) then throw TransferFailure.SourceLayout
-    found.toVector.sorted
+    found.tables.toVector.sorted
 
   private def retirement(c: Connection): Option[ImportSource] = Option.when(exists(c,RetirementTable)) {
     Jdbc.rows(c,s"SELECT origin,digest,owner,target FROM $RetirementTable WHERE singleton") { r =>

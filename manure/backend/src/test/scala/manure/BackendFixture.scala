@@ -142,8 +142,8 @@ object BackendFixture:
   /** Every production-adapter scenario uses a real non-owner runtime role.
     * Administration exists only in this freshly created disposable fixture.
     */
-  private def runtimeRole(temp: Path,url: String): Resource[IO,(String,Path)] =
-    val user="manure_runtime_"+java.util.UUID.randomUUID().toString.replace("-","")
+  private def runtimeRole(temp: Path,url: String,roleSchema: Boolean): Resource[IO,(String,Path)] =
+    val user=if roleSchema then "manure" else "manure_runtime_"+java.util.UUID.randomUUID().toString.replace("-","")
     val password=SecretCodec.token();val file=temp.resolve("runtime-password")
     val admin=sys.env.getOrElse("MANURE_TEST_JDBC_USER","postgres")
     val adminPassword=Files.readString(Path.of(sys.env("MANURE_TEST_JDBC_PASSWORD_FILE"))).stripSuffix("\n")
@@ -200,12 +200,15 @@ object BackendFixture:
       "database" -> Json.obj("jdbcUrl" -> Json.fromString(url),"user" -> Json.fromString(sys.env.getOrElse("MANURE_TEST_JDBC_USER","postgres")),"passwordFile" -> Json.fromString(password),
         "limits" -> Json.obj("maxConnections" -> Json.fromInt(4),"maxQueued" -> Json.fromInt(16),"queueTimeoutMs" -> Json.fromInt(5000),"connectTimeoutMs" -> Json.fromInt(5000),"statementTimeoutMs" -> Json.fromInt(30000),"lockTimeoutMs" -> Json.fromInt(5000),"idleTransactionTimeoutMs" -> Json.fromInt(30000),"socketTimeoutMs" -> Json.fromInt(30000))))
     Files.writeString(configFile,json.noSpaces); Config.load(configFile)
-  def configuration: Resource[IO,(Config,String,String)] = for
+  def configuration: Resource[IO,(Config,String,String)] = configuration(roleSchema=false)
+  // Transfer suites run serially against an owned cluster and use the production role and its same-named schema.
+  def configurationInRoleSchema: Resource[IO,(Config,String,String)] = configuration(roleSchema=true)
+  private def configuration(roleSchema: Boolean): Resource[IO,(Config,String,String)] = for
     temp <- temporary
     url <- ownedDatabase
     token <- Resource.eval(IO(SecretCodec.token()))
     other <- Resource.eval(IO(SecretCodec.token()))
-    role <- runtimeRole(temp,url)
+    role <- runtimeRole(temp,url,roleSchema)
     base <- Resource.eval(IO.blocking(config(temp,url,token,other,21474836480L)))
     cfg = base.copy(database=base.database.copy(user=role._1,passwordFile=role._2))
   yield (cfg,token,other)
@@ -217,7 +220,7 @@ object BackendFixture:
     url <- if postgres then ownedDatabase else Resource.pure[IO,String]("jdbc:postgresql://127.0.0.1:1/unused")
     token <- Resource.eval(IO(SecretCodec.token()))
     otherToken <- Resource.eval(IO(SecretCodec.token()))
-    role <- if postgres then runtimeRole(temp,url).map(Some(_)) else Resource.pure[IO,Option[(String,Path)]](None)
+    role <- if postgres then runtimeRole(temp,url,roleSchema=false).map(Some(_)) else Resource.pure[IO,Option[(String,Path)]](None)
     base <- Resource.eval(IO.blocking(config(temp,url,token,otherToken,quota)))
     cfg = role.map(r => base.copy(database=base.database.copy(user=r._1,passwordFile=r._2))).getOrElse(base)
     bridge <- Resource.eval(IO.blocking(PosixNative.shared(sys.env("MANURE_POSIX_LIBRARY"))))

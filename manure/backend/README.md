@@ -116,6 +116,11 @@ For the operator's backup and cut-over procedure, see [Store cut-over](../README
 | Catalogue aids, grant lookup rows, search state | Artifact and grant records (not PostgreSQL projection rows) | Lookup rows derived during import; search sources/snapshots rebuilt on first `serve`. Search can take longer to start; embedding jobs run again and can use the configured provider |
 | Model measurements, payload tables, schema ledgers | Not transferred | PostgreSQL retains its model minutes, settled hours and adoption measurements; target adapters have no measurements store. Payload bytes remain on disk; target uses its own layout |
 
+The PostgreSQL source must be dedicated to the current Manure layout. Manure's own tables use their explicit
+schemas. The account, retrieval, model and runtime ledger tables follow the service role's PostgreSQL
+`search_path`: typically `manure` on a provisioned deployment, or `public` when the role has no schema of its own.
+Preflight refuses missing tables and any extra user table, including hidden copies in another schema.
+
 Preflight checks the source layout, stored receipts and the complete receipt set an unfinished upload would need
 (including the missing chunks) against the target's finish limit: 400,000 on ClickHouse, 20,904 on MongoDB. It
 refuses the first oversized artifact by ID before retirement, even if its current receipt count fits. Existing
