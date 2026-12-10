@@ -92,8 +92,8 @@ One process uses one store. `files` independently selects where the artifact byt
 - `"filesystem"` (default): staged and live bytes stay under `data_dir`, on every metadata store. For a durable
   deployment, back up the quiesced metadata store **and** payload root together, as before.
 - `"store"`: staged and live bytes belong to the selected store; a durable store's backup must include those bytes,
-  not a separate payload root. Supported with PostgreSQL (durable) and memory (metadata and bytes disappear when
-  the process ends). MongoDB and ClickHouse refuse this placement at startup before attempting a connection.
+  not a separate payload root. PostgreSQL and ClickHouse store them durably. With memory, metadata and bytes
+  disappear when the process ends. MongoDB refuses this placement at startup before attempting a connection.
   Changing either setting is not a data transfer.
 
 `Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
@@ -118,13 +118,88 @@ bounded offset reads and close, and remains readable after deletion.
 | `root_binding`, `root_authority` | Refused when present. No filesystem ownership adoption, inode/marker validation or Kubernetes volume authority. A recorded filesystem binding or import is refused, not adopted. |
 | `migration_receipt_dir`, `migration_manifest_max_bytes`, `migration_manifest_max_entries` | Refused when present. No offline receipt/inventory or root-identity migration; `plan-root-identity` and `migrate-root-identity` refuse this placement. |
 | PostgreSQL payloads | A database backup includes metadata and payloads. Versioned entries refer to sparse 64 KiB `bytea` pieces; publication switches the live version in one commit without copying bytes. |
-| Lease and single-writer rule | No physical lease. In memory the store is private to the process; its serialized units, process gate and lifetime lease still apply. A durable adapter must exclude competing service writers at the store, not via a directory. |
+| ClickHouse payloads | A database backup includes metadata and staged payload bytes. Store placement supports files up to 64 MiB, or `max_file_bytes` when lower. |
+| Lease and single-writer rule | No physical lease. In memory the store is private to the process. ClickHouse excludes competing processes with a database writer lease and refuses filesystem starts on a database assigned to store payloads. Its process gate still orders local payload operations. |
 | `migrate`, account/index initialization, recovery, sweeper, HTTP | Schema/bootstrap and service behavior still apply. `migrate` remains schema-only; `serve` recovers the selected payload namespaces. |
 
 A directory-only key is a configuration error even if explicitly `null` or set to its filesystem default; the
 error names the member, never its value. For memory, size the quota to available heap: received blocks and any
 older versions pinned by open downloads are held in memory. An upload whose full tree (including implicit parents
 and unwritten files) cannot fit the cleanup bound is refused as `invalid-manifest` before it is staged.
+
+**ClickHouse payloads.** Back up the quiesced database, including `control` (metadata, payload indices and
+retirement inventories and markers) and the staged `manure_payload_bytes` table, with the other service/index
+tables. A single server-clock writer claim lives in `control`: a second start cannot claim an unexpired lease.
+A persistent placement mark also refuses a filesystem start after the writer exits. A database already owned
+by a filesystem start cannot be claimed for store payloads. Every store-backed payload and metadata writing
+unit checks its owner and fences its commit at the server. It excludes other service writers between units too:
+finish hashes and checks the tree under the service gate, then revalidates the artifact in the publishing writer.
+Repair after a digest mismatch or on restart also reads the bytes outside the metadata writer and revalidates
+its artifact and receipt snapshot there before committing receipt changes. The lease lasts five minutes, renews
+on the same writer queue every 30 seconds, and is released on a clean stop after HTTP closes its handles. On
+process death the next start must wait for expiry; a failed heartbeat ends serving. The writer-exclusion case
+starts an independent service instance in the same JVM against the same database while the first is idle
+between units; it also checks rejection of filesystem placement, including after the first service stops.
+
+A PUT that writes bytes issues one staged INSERT of up to five 1 MiB pieces for a chunk of at most 4 MiB (five
+if unaligned). The URL-safe base64 form of a full piece is 1,398,104 bytes; five encoded pieces with row framing
+are under 7 MiB. The staged rows are separate from the metadata block and are durable before the references
+and receipt commit together. The stage opens and is recorded at the same unit stamp, so a PUT does not spend
+any of the one-hour staging horizon waiting for a later writer. The recording unit still has a 60-second commit
+bound. If the recorded collection floor already excludes the stage, the PUT fails as
+unavailable; a later PUT stages anew. Failed units leave no published reference; after an uncertain commit, read
+the receipt or replay the same chunk to establish whether it landed, not delete the bytes. A fetch or hash read
+asks for at most eight pieces (even the extra row used to detect a malformed answer stays under 13 MiB of the
+engine's 64 MiB response bound). Read scratch space is bounded independently of file size; this excludes the
+returned array, which is proportional to the requested range up to EOF. HTTP requests at most one 7 MiB block.
+Missing ranges are hashed and read as zeros; truncation masks old suffixes so
+that a later extension cannot resurrect them. Masked pieces remain physically referenced until overwritten or
+retired with the version.
+
+Publishing switches the staged and live version pointers in one control commit, without copying bytes. An open
+handle pins the immutable version in the process (and caches at most one piece); after deletion it still reads
+through that version until close. A crash drops the pins and leaves the retirement markers durable. A retirement
+scan revisits skipped versions when their last pin closes, or after restart, before reporting completion. Cleanup
+detaches a root and queues at most two versions in one unit. Orphan probes read up to 64 exact slots in the
+active-root directory, not a range of roots. A prune reads one numbered inventory page by exact key and deletes
+its at most 64 data names, then atomically deletes that page and advances the retirement cursor. The page holds
+just the names: the probe never scans a version or its preceding tombstones and never reads payload. Charging
+each name one full encoded piece plus 16 KiB for framing and both old and deleted key/index entries, and reserving
+1 MiB for the page and checkpoint, gives less than 88 MiB per unit. A later unit removes the marker only after the recorded cursor
+reaches the frozen inventory length. An orphan pass spends at most 16 units (including its initial metadata
+unit), with current metadata checked before each detach. If more work remains, it reports `CleanupIncomplete`
+after the last checkpoint commits. Startup continues immediately; a periodic sweep resumes on a later pass.
+Both get fresh known IDs. A refusal also leaves the last committed checkpoint to resume from. Disk space,
+including from unnamed failed INSERTs, is reclaimed only by engine collection, which no service schedules today.
+
+The supported store file bound is **64 MiB (67,108,864 bytes)**, or `max_file_bytes` if lower. `GetCapabilities`
+reports that effective bound. A larger file is refused as `invalid-manifest` before staging any entry. Use
+`files: filesystem` for larger files, on a deployment prepared for that placement: changing the setting on an
+existing store does not migrate bytes. The general quota, artifact and manifest limits still apply (default
+admission: at most 2 GiB per artifact).
+
+The file bound keeps the PUT writer's two receipt scans to at most 256 receipts each (one 256-row data page plus
+an empty probe), even at the 256 KiB minimum chunk size. Keep `chunk_bytes` fixed for uploads in progress. At a
+conservative 16 KiB per encoded receipt row, including its full path and framing, one page is at most 4 MiB of
+the 64 MiB answer bound. Staged piece rows fit the server's row ceiling; only their names, the receipt and small
+inventory updates go into the metadata block (limit: 1,048,448 rows, just under 256 MiB). Clearing that file's
+receipts writes at most 256 receipt tombstones. A full file has 64 pieces; reads and cleanup page them, so neither
+the answer limit nor cleanup's unit budget requires a whole-file read or block. These are computed work bounds,
+not a file size extrapolated from the engine's arithmetic maximum.
+
+`ClickHousePayloadMeasurements` on the owned local ClickHouse server used a deterministic, incompressible
+64 MiB file and a 4,096-byte UTF-8 path. It measured all 256 PUTs at the minimum chunk size, including staging
+and both receipt scans: the slowest was 1.14 s and the last was 0.40 s, versus the 60-second writer bound.
+Finish took 2.58 s and consuming and verifying the fetched body through the open payload took 2.15 s; both
+leave more than tenfold margin against the default 30-second request deadline in this local sample. Deletion
+took 0.72 s. This supports a one-page receipt budget rather than extrapolating through many receipt pages; it
+is not an HTTP or network benchmark, or a deadline guarantee for a busier database or a many-file artifact.
+
+At the default 1 MiB chunk size, one full file takes 64 PUTs, eight payload hash reads and one publication
+commit plus metadata and structure work, and ten payload reads for a sequential HTTP fetch. A single-file
+artifact with no truncation history or open handles needs one detach, two index-pruning commits and one
+marker-removal commit after metadata deletion. For many files the cost sums across files (inventory pages are
+shared across the version); the request deadline and store throughput still govern total finish time.
 
 **PostgreSQL store payloads.** `manure.storage.postgres` contains the payload adapter; the existing PostgreSQL
 metadata adapter stays in `manure`. The `manure` migration ledger creates `payload_versions`, `payload_entries`
