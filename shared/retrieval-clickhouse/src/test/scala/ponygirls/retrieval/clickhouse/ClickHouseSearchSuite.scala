@@ -153,7 +153,7 @@ final class ClickHouseSearchSuite extends ServerSuite {
     }
   }
 
-  store.test("the semantic leg, the hybrid legs and their fusion rank a corpus as the in-memory index ranks it: hits, totals, pending and scores, under scopes, windows and pages") { db =>
+  private def compareRanking(db: TestDatabase, mode: RetrievalMode): Int = {
     val dimensions = 8
     val window = 12
     val profile = RetrievalProfile(EmbeddingSpace("controlled-differential", "immutable-v1", dimensions, false, "", "", "cosine"), "controlled-metadata-v1")
@@ -181,7 +181,6 @@ final class ClickHouseSearchSuite extends ServerSuite {
       })
       val scopes = List(labels.toSet, Set("r:1"), Set("r:2", "r:3"))
       val asked = for {
-        mode <- List(RetrievalMode.Semantic, RetrievalMode.Hybrid, RetrievalMode.Lexical)
         principals <- scopes
         text <- List("alpha", "beta gamma", "!!!")
         (filters, archived) <- List((Vector.empty[AttributeFilter], false), (Vector(AttributeFilter.Equal(field, AttributeValue("controlled"))), true))
@@ -196,8 +195,15 @@ final class ClickHouseSearchSuite extends ServerSuite {
         here.hits.zip(there.hits).foreach((mine, theirs) => assertEqualsDouble(mine.score, theirs.score, 1e-6, q.toString))
         compared += here.hits.size
       }
-      // The comparison is of pages with hits: most of the 108 queries have a full window or a full page.
-      assert(compared > 400, compared)
+      compared
+    }
+  }
+
+  // Split the 400-hit floor across the measured mode counts (288, 370, 338), so no mode can compare only empty pages.
+  List(RetrievalMode.Semantic -> 115, RetrievalMode.Hybrid -> 150, RetrievalMode.Lexical -> 135).foreach { (mode, minimum) =>
+    store.test(s"$mode ranks a corpus as the in-memory index ranks it: hits, totals, pending and scores, under scopes, windows and pages") { db =>
+      val compared = compareRanking(db, mode)
+      assert(compared > minimum, s"$mode compared $compared hits, expected more than $minimum")
     }
   }
 
