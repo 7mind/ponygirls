@@ -72,7 +72,10 @@ abstract class EmbeddingStandingContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(port.status("a",shared.sessionId),ArchiveStatus.Complete)
     setEnabled(s,"b",false)
     assertEquals(port.visible("a"),Visible(false,one)); counts(port,one,one)
-    List("b","missing-reader").foreach(reader => assertEquals(intercept[DomainError](port.visible(reader)).code,"unauthorized"))
+    List("b","missing-reader").foreach { reader =>
+      val refused=intercept[DomainError](port.visible(reader))
+      assertEquals((refused.code,refused.detail),("unauthorized","owner disabled"),reader)
+    }
     setEnabled(s,"b",true)
     assertEquals(port.visible("a"),Visible(false,two))
     s.mutations.mutate("b")(_.removed(group,"a"))
@@ -82,24 +85,32 @@ abstract class EmbeddingStandingContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(intercept[DomainError](port.status("a",own.sessionId)).code,"not-found")
   }}
 
-  test("unknown target on an unpublished head and unknown publication can coexist with pending") { store { s =>
+  test("an unknown target leaves known publications counted, but an unknown publication does not count") { store { s =>
+    def publishEmpty(process: ContractStore): Unit = {
+      val taken=claim(process,"a")
+      val empty=ProblemPublicationFixtures.build(taken,(window,_) =>
+        ProblemPassages.Decision(Vector(ProblemPassages.Part.context(ProblemPassages.Point(0,0),window.terminal))))
+      assert(process.archive.publishProblems(taken,empty))
+    }
+    val own=ingest(s,"a"); publishEmpty(s)
     publish(s,"b")
-    val theirs=ingest(s,"c")
-    val taken=claim(s,"c")
-    val empty=ProblemPublicationFixtures.build(taken,(window,_) =>
-      ProblemPassages.Decision(Vector(ProblemPassages.Part.context(ProblemPassages.Point(0,0),window.terminal))))
-    assert(s.archive.publishProblems(taken,empty))
+    val theirs=publish(s,"c")
     val changed=s.under(space(s.config,"space-with-unknown"))
+    publishEmpty(changed)
     share(changed,"b","a"); share(changed,"c","a")
-    ingest(changed,"a")
+    ingest(changed,"c")
     val port=standing(changed)
-    val one=EmbeddingProgress(0,1,0); val two=EmbeddingProgress(0,2,0)
-    assertEquals(port.visible("a"),Visible(false,two))
-    changed.retarget("a",unknownProfile)
-    assertEquals(port.visible("a"),Visible(true,two)); counts(port,two,one)
-    changed.retarget("a",changed.config.profile)
-    unknownPublication(changed,theirs,"c")
-    assertEquals(port.visible("a"),Visible(true,one)); counts(port,one,one)
+    assertEquals(port.visible("a"),Visible(false,EmbeddingProgress(1,2,0)))
+    changed.retarget("c",unknownProfile)
+    val waiting=EmbeddingProgress(1,1,1)
+    assertEquals(port.visible("a"),Visible(true,waiting)); counts(port,waiting,EmbeddingProgress(0,1,1))
+    changed.mutations.mutate("c")(unit => assert(unit.purge(theirs.sessionId)))
+    val known=EmbeddingProgress(1,1,0); val pending=EmbeddingProgress(0,1,0)
+    assertEquals(port.visible("a"),Visible(true,known)); counts(port,known,pending)
+    chooseIndexing(changed,"c",false)
+    assertEquals(port.visible("a"),Visible(false,known))
+    unknownPublication(changed,own,"a")
+    assertEquals(port.visible("a"),Visible(true,pending)); counts(port,pending,pending)
   }}
 
   test("retarget and rebuild can make a publication pending, but failure and retry leave it waiting") { store { s =>
@@ -193,7 +204,9 @@ abstract class EmbeddingStandingContract(adapter: StoreAdapter) extends munit.Fu
     publish(s,"a"); publish(s,"c")
     val other=annotated(first,"foreign-annotation-identity")
     val foreign=s.under(other)
-    foreign.retarget("b",other.profile)
+    val plan=foreign.mutations.profileSwitchPlan("b")(_ => ())
+    assertEquals((plan.currentProfile,plan.targetProfile),(first.profile,other.profile))
+    foreign.mutations.mutate("b")(_.profileSwitch(OwnerProfileSwitch.Apply(UUID.randomUUID(),plan.targetProfile,plan.selectionHash)))
     val kept=publish(foreign,"b")
     foreign.mutations.mutate("b")(_.retryJob(kept.jobId))
     val changed=foreign.under(space(first,"space-with-foreign-target"))

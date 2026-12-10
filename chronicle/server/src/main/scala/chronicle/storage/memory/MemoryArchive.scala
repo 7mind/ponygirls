@@ -753,7 +753,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       }
       val rows=selection match {
         case Selection.Visible(reader) =>
-          Check(enabled(reader),"unauthorized","reader disabled")
+          Check(enabled(reader),"unauthorized","owner disabled")
           shownHeads(sources.valuesIterator.filter(readable(_,reader)))
         case Selection.Archive => shownHeads(sources.valuesIterator.filter(h => !removed(h.id) && enabled(h.owner)))
         case Selection.Head(reader,session) =>
