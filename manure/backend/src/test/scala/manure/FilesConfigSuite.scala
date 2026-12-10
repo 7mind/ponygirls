@@ -67,9 +67,15 @@ final class FilesConfigSuite extends munit.FunSuite:
     notBuilt(StoreConfig.Postgresql,"PostgreSQL")
   }
 
-  test("MongoDB refuses store payloads before database readiness") {
-    val endpoint = ponygirls.mongodb.MongoEndpoint("mongodb://127.0.0.1:1/?replicaSet=fixture","manure",None)
-    notBuilt(StoreConfig.Mongo(endpoint,oneSecond),"MongoDB")
+  test("MongoDB store placement validates without a directory or a database connection") {
+    configuration.use { (work,base,_) => IO.blocking {
+      val json = base.mapObject(_.add("files",Json.fromString("store")).add("storage",Json.fromString("mongodb"))
+        .add("mongodb",Json.obj("uri" -> Json.fromString("mongodb://127.0.0.1:1/?replicaSet=fixture"),
+          "database" -> Json.fromString("manure"))))
+      val config = Config.load(Files.writeString(work.resolve("server.json"),json.noSpaces))
+      assertEquals(config.files,PayloadFiles.InStore)
+      assertEquals(config.payloadDirectory,None)
+    }}.unsafeRunSync()
   }
 
   test("ClickHouse refuses store payloads before database readiness") {
