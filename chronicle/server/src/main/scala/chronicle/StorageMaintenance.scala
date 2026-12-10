@@ -62,7 +62,8 @@ import cats.effect.IO
   * [[StorageFailure]] and ends the pass it belongs to, whatever its class: a step that the store refused because
   * another writer committed first is not made again within the pass, and a unit that the store ended at its bound on
   * a unit's duration or size ([[StorageFailureClass.DeadlineExceeded]], [[StorageFailureClass.UnitTooLarge]]; a step's
-  * units are bounded so that none reaches either) left nothing. The next pass runs every step again. */
+  * units are bounded so that none reaches either) left nothing. The next pass runs every step again. One failure of
+  * the store fails no step: that of PostgreSQL's marking of superseded revisions, which `tune` says. */
 trait StorageMaintenance {
   /** The literal-search aids of revisions that are no longer a source's head: after a head moves to content that does
     * not continue it, what let the archive index find the old head's text by its fragments is switched off, then the
@@ -101,7 +102,9 @@ trait StorageMaintenance {
     * as for any other). And it marks the rows of the revisions that a later publication of their session has
     * superseded and that no worker marked right after its switch ([[SupersededRevisions]]; migration 045), a
     * bounded number of them a call: a mark takes its row out of the index of the rows that are not marked, and no
-    * port reads it. */
+    * port reads it. A failure of that marking does not fail the step, the store's own failure included: it is
+    * logged and the step ends normally, because a mark that is late changes no answer, and the steps after this one
+    * (below) are those that ''Search'' depends on. A failure of the merge fails the step as any other. */
   def tune: IO[Unit]
   /** Staged generations that no run will continue ([[SessionArchive]], ''A claim that is no longer current publishes
     * nothing''): one whose job ended (Complete, Failed) or was queued again as another run, and one that a

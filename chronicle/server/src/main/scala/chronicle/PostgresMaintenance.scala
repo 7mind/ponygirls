@@ -28,7 +28,9 @@ import scala.concurrent.duration.FiniteDuration
   * superseded revisions is bounded likewise, because each mark is a new version of its row: a statement marks at
   * most `marksPerStatement` rows, and a pass makes at most `markStatementsPerPass` such statements, so an archive
   * whose superseded rows are not marked (after the release that began to mark them) has them marked over several
-  * passes; a pass that marked any logs their number in one line.
+  * passes; a pass that marked any logs their number in one line. A marking that fails does not fail its step: a mark
+  * that is late costs time and never an answer, where the steps after it can decide whether a search is answered;
+  * the failure is logged in one line and the pass goes on (`tune`).
   *
   * How the port's guarantees are kept here: a writer's rows are passed by (`FOR UPDATE SKIP LOCKED`) or its source is
   * left for a later pass (the try of the source's ingest lock, `pg_try_advisory_xact_lock`); a retry and the sweep of a
@@ -92,7 +94,9 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     * cuts off fails the pass, and the next pass merges the list again.
     *
     * Then the marks of superseded revisions ([[markSuperseded]]), in transactions of their own behind the merge's:
-    * what changes is which rows the index of the unmarked rows holds, and no answer of any port. */
+    * what changes is which rows the index of the unmarked rows holds, and no answer of any port. A marking that
+    * fails does not fail the step: it is logged, and the step ends normally. So a pass whose merge fails marks
+    * nothing, and a pass whose marking fails runs its later steps. */
   def tune: IO[Unit] =
     transaction(c => Sql.one(c,"SELECT gin_clean_pending_list('ch_epoch_fragments_lower_trgm')")(_.getLong(1))).void *> markSuperseded
   /** The marks of superseded revisions, of every session ([[SupersededRevisions]]; migration 045): the rows below
@@ -102,16 +106,27 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     * over. Marking units ([[SupersededRevisions.mark]]) one after another, each a transaction of its own of at most
     * `marksPerStatement` rows, at most `markStatementsPerPass` of them, until one marks fewer rows than
     * `marksPerStatement` (none are left, or it passed some over); the next pass goes on. A pass so marks at most
-    * `marksPerStatement` times `markStatementsPerPass` rows. A unit that finds nothing to mark changes no row. A
-    * unit that fails changed nothing: it fails the step, which ends the pass (the steps after `tune` do not run in
-    * it), and is not made again within the pass. What the pass marked is logged in one line, also when a later unit
-    * of it failed. */
+    * `marksPerStatement` times `markStatementsPerPass` rows. A unit that finds nothing to mark changes no row.
+    * What the pass marked is logged in one line.
+    *
+    * A unit that fails has changed nothing. It ends the marking of this pass, and nothing else of the pass: no
+    * further unit is made, the line of what the earlier units marked is logged, then one line at WARN that names
+    * the marking and has the failure as the line of a failed pass has it ([[StorageFailure.reported]]), and the
+    * effect ends normally, so `tune` does and the pass goes on to its later steps; the next pass marks again. The
+    * marks are an optimisation (a late or missing one costs time and never an answer, [[SupersededRevisions]]),
+    * and the steps after `tune` are those whose delay can refuse a search by meaning ([[StorageMaintenance]],
+    * ''Search''): a marking that failed in every pass must not keep them from running. What is caught is what the
+    * loop's own handler catches of a step (EpochMaintenance): an error of the unit's effect; a cancellation and a
+    * fatal error are not. */
   private def markSuperseded: IO[Unit] = {
     def logged(rows: Int): IO[Unit] = IO.whenA(rows>0)(IO(logger.info(s"superseded revisions marked rows=$rows")))
     def units(left: Int,rows: Int): IO[Unit] =
       if(left==0) logged(rows)
-      else transaction(SupersededRevisions.mark(_,None,marksPerStatement)).handleErrorWith(failure => logged(rows) *> IO.raiseError(failure)).flatMap { marked =>
-        if(marked==marksPerStatement) units(left-1,rows+marked) else logged(rows+marked)
+      else transaction(SupersededRevisions.mark(_,None,marksPerStatement)).attempt.flatMap {
+        case Right(marked) => if(marked==marksPerStatement) units(left-1,rows+marked) else logged(rows+marked)
+        case Left(failure) =>
+          val error=StorageFailure.reported(failure)
+          logged(rows) *> IO(logger.warn(s"marking of superseded revisions failed, left to the next pass: $error"))
       }
     units(markStatementsPerPass,0)
   }
