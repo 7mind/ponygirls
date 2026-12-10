@@ -71,8 +71,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
       case Some(held) => RetrievalChecks(held == expected, "config", mismatch); true
       case None =>
         val direct = read(Sources, Query(Doc("ns" -> Doc.text(index.ns))).projected(Doc("_id" -> Doc.int(1))))
-        val facts = Vector(AdmissionAccounts, AdmissionEdges).exists(c => read(c, StagedKeys.prefix(index.ns + "/")).nonEmpty)
-        RetrievalChecks(direct.isEmpty && !facts && read(Staged, StagedKeys.prefix(s"l/${index.ns}/")).isEmpty, "config", mismatch)
+        RetrievalChecks(direct.isEmpty && read(Staged, StagedKeys.prefix(s"l/${index.ns}/")).isEmpty, "config", mismatch)
         false
     }
   }
@@ -114,7 +113,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
   override def stageStatus(value: StageToken): StageStatus = {
     checkRule()
     val held = stage(value)
-    val verification = Fields.nested(held, "verified").map(v => SealProgress(v.nested("progress").int("next"), v.flag("sealed")))
+    val verification = Fields.nested(held, "verified").map(v => SealProgress(v.int("cursor"), v.flag("sealed")))
     val receipt = installed(value.source).filter(rootId(_) == value.id).map(rootHead(_).pin)
     StageStatus(progress(held.nested("progress")), verification, receipt)
   }
@@ -142,10 +141,13 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     private def bson(value: org.bson.conversions.Bson): BsonDocument =
       value.toBsonDocument(classOf[BsonDocument], com.mongodb.MongoClientSettings.getDefaultCodecRegistry)
     def fetch(collection: String, query: Query): Vector[BsonDocument] = {
-      val from = snapshot.in(collection)
       val stages = Vector(Doc("$match" -> bson(query.filter))) ++ query.sort.map(x => Doc("$sort" -> bson(x))) ++
         Option.when(query.skip > 0)(Doc("$skip" -> Doc.int(query.skip))) ++ query.limit.map(x => Doc("$limit" -> Doc.int(x))) ++
         query.projection.map(x => Doc("$project" -> bson(x)))
+      aggregate(collection, stages)
+    }
+    def aggregate(collection: String, stages: Seq[BsonDocument]): Vector[BsonDocument] = {
+      val from = snapshot.in(collection)
       time.run(budget.fetchRank(from, stages)(pipeline => time.run(from.aggregate(pipeline, within()))))
     }
     def first(collection: String, query: Query): Option[BsonDocument] = fetch(collection, query.limited(1)).headOption
@@ -159,22 +161,33 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     val time = deadline.start()
     time.run(operation(new Read(time)))
   }
-  private def pairs(current: Stored, read: Read): Iterator[(String, Int, ProjectionAttribute)] = {
+  private def metadataRoot(current: Stored, read: Read): Stored = {
     val root = read.row(current.text("meta")).filterNot(_.flag("retired")).getOrElse(incomplete())
     if (root.text("root") != rootHead(current).metadataRevision || root.int("next") != root.int("count")) incomplete()
+    root
+  }
+  private def pairs(current: Stored, read: Read, fields: Option[Set[AttributeKey]]): Iterator[ProjectionAttribute] = {
+    val root = metadataRoot(current, read)
+    val project = fields.map { wanted =>
+      Doc("first" -> Doc.int(1), "count" -> Doc("$size" -> Doc.text("$pairs")), "pairs" -> Doc("$filter" -> Doc("input" -> Doc.text("$pairs"),
+        "as" -> Doc.text("pair"), "cond" -> Doc("$in" -> Doc.array(Vector(Doc.text("$$pair.k"), Doc.texts(wanted.map(_.value))))))))
+    }
     Iterator.unfold(0) { next =>
       read.time.check()
       Option.when(next < root.int("count")) {
-        val page = read.row(keys.page(root.text("root"), next)).getOrElse(incomplete())
+        val key = keys.page(root.text("root"), next)
+        val page = project.fold(read.row(key)) { projection =>
+          read.first(Staged, Query.id(key).projected(projection)).map(Stored(Staged, _))
+        }.getOrElse(incomplete())
         val found = attrs(page, "pairs")
-        if (page.int("first") != next || found.isEmpty || found.size > PageRows || next.toLong + found.size > root.int("count")) incomplete()
-        found.zipWithIndex.map((p, i) => (page.id, i, p)) -> (next + found.size)
+        val count = if (project.nonEmpty) page.int("count") else found.size
+        if (page.int("first") != next || count <= 0 || count > PageRows || next.toLong + count > root.int("count")) incomplete()
+        found -> (next + count)
       }
     }.flatten
   }
   protected def metadataMatches(current: Stored, expected: Vector[ProjectionAttribute]): Boolean = withRead() { read =>
-    val root = read.row(current.text("meta")).filterNot(_.flag("retired")).getOrElse(incomplete())
-    root.int("count") == expected.size && pairs(current, read).map(_._3).sameElements(expected.iterator)
+    metadataRoot(current, read).int("count") == expected.size && pairs(current, read, None).sameElements(expected.iterator)
   }
   private val EmptyAnalysis = LexDoc(LexicalRule.id, Vector.empty)
   private def analysis(row: Stored): LexDoc = LexicalPages.analysis(Iterator.single(row.bytes("analysis")))
@@ -290,22 +303,36 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
         page.lastOption.map(last => page -> Some(last.id))
       }.flatten.exists(edge => exists(AdmissionEdges, s"$to/${edge.text("group")}")))
     }
-    def holds(current: Stored, load: () => Vector[ProjectionAttribute]): Boolean = {
+    private def holds(current: Stored, atom: AttributeFilter.Leaf => Boolean): Boolean = {
       val h = header(current.nested("header"))
       val id = current.text("source")
       h.eligible && (scope.includeArchived || !h.archived) && h.expiresAt.forall(_.value > scope.now.value) &&
         scope.among.forall(_.values(id)) && readerEnabled && (scope.admission match {
           case p: Principals => h.audience.exists(p.values)
           case SourceAdmission.Reader(reader) => current.nested("identity").textOption("admissionOwner").exists(shares(reader, _))
-        }) && {
-          lazy val byKey = load().groupMap(_.key)(_.value)
-          program.holds(RetrievalScopePlan.leafHolds(_, byKey))
+        }) && program.holds(atom)
+    }
+    def admittedRoot(current: Stored): Option[Stored] = {
+      lazy val root = metadataRoot(current, read)
+      val accepted = holds(current, leaf => {
+        import AttributeFilter.{Equal, Range}
+        val pair = leaf match {
+          case Equal(key, value) => Doc("k" -> Doc.text(key.value), "v" -> Doc.text(value.value))
+          case Range(key, from, to) =>
+            val bounds = from.map(v => "$gte" -> Doc.text(v.value)).toVector ++ to.map(v => "$lte" -> Doc.text(v.value))
+            val matchKey = Doc("k" -> Doc.text(key.value))
+            if (bounds.nonEmpty) matchKey.append("v", Doc(bounds*)) else matchKey
         }
+        val predicate = queries.all(Vector(StagedKeys.prefixCondition(keys.pages(root.text("root"))), Doc("pairs" -> Doc("$elemMatch" -> pair))))
+        read.first(Staged, Query(predicate).projected(Doc("_id" -> Doc.int(1)))).nonEmpty
+      })
+      Option.when(accepted)(root)
     }
     def select(current: Stored, extra: Set[AttributeKey]): (() => Vector[ProjectionAttribute], Boolean) = {
       val needed = wanted ++ extra
-      lazy val data = if (needed.isEmpty) Vector.empty else pairs(current, read).map(_._3).filter(p => needed(p.key)).toVector
-      (() => data) -> holds(current, () => data)
+      lazy val data = if (needed.isEmpty) Vector.empty else pairs(current, read, Some(needed)).toVector
+      lazy val byKey = data.groupMap(_.key)(_.value)
+      (() => data) -> holds(current, RetrievalScopePlan.leafHolds(_, byKey))
     }
   }
 
@@ -366,13 +393,15 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     import RetrievalMode.*
     invalid(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1, "invalid retrieval query")
     val semantic = query.mode != Lexical
-    invalid(!semantic || query.offset.toLong < RankRequest.rankingLimit(query.mode, index.candidatesPerLeg), "offset exceeds candidate ranking window")
+    val limit = RankRequest.rankingLimit(query.mode, index.candidatesPerLeg)
+    invalid(!semantic || query.offset.toLong < limit, "offset exceeds candidate ranking window")
     val profile = Option.when(semantic) {
       val p = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
       Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), p.space.dimensions)
       p
     }
     invalid(!query.text.contains('\u0000'), "invalid retrieval query")
+    if (semantic && limit > Int.MaxValue.toLong) capacity()
     val plan = Option.when(query.mode != Semantic)(LexicalRule.compileWeb(query.text))
     val request = RankRequest(query.scope, query.mode, plan, Vector.empty, HybridReach.Embedded, WordCandidates.AllMatches,
       SemanticWindow.Sources, RankRequest.SemanticScan.BestEffort, SourceOrder.Encoded, 1,
@@ -384,7 +413,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
       val c = fromId(current, ref.chunkId, read).map(chunk).getOrElse(incomplete())
       RetrievalHit(ref.source, ref.version, rootHead(current).pin.id, profile.map(_.id), profile.map(_.space.id), c, ref.score)
     }.toList
-    RetrievalPage(hits, rank.total, rank.countScope, rank.rankingLimit.map(Math.toIntExact), 0L)
+    RetrievalPage(hits, rank.total, rank.countScope, Option.when(semantic)(limit.toInt), 0L)
   }
 
   override def visible(query: RetrievalQuery, id: String): Boolean = visible(query, id, None)
@@ -426,7 +455,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
           rootHead(current).pin.version == offered.version && owners(current) == offered.owners &&
             identity.textOption("admissionOwner") == offered.admissionOwner && identity.int("count") == offered.chunks.size &&
             (binding(current) == ManifestMode.WordsOnly || index.profile.exists(compatible(current, _))) &&
-            header(current.nested("header")) == desc.copy(attributes = Vector.empty) && pairs(current, read).map(_._3).sameElements(supplied.iterator) && {
+            header(current.nested("header")) == desc.copy(attributes = Vector.empty) && pairs(current, read, None).sameElements(supplied.iterator) && {
               var same = true
               val next = offered.chunks.iterator
               logical(read, rootId(current), 0, identity.int("count"), ChunkFields)((_, p) => if (chunk(p) != next.next()) same = false)
@@ -448,7 +477,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     read.scanned(page.limited(limit)).map { current =>
       val identity = current.nested("identity")
       ManifestRecord(current.text("source"), decodeLife(current.nested("incarnation")), rootHead(current), binding(current),
-        header(current.nested("header")).copy(attributes = pairs(current, read).map(_._3).toVector), owners(current),
+        header(current.nested("header")).copy(attributes = pairs(current, read, None).toVector), owners(current),
         identity.textOption("admissionOwner"), identity.int("count"), identity.text("digest"))
     }.toList
   }
@@ -472,77 +501,22 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
   override private[mongodb] def indexState(now: java.time.Instant, within: Option[FiniteDuration]): IndexState =
     throw RetrievalError("config", "manifest layouts have no retrieval jobs")
 
-  private final case class Bucket(source: String, revision: String, page: String, ordinal: Int, key: AttributeValue, count: Long)
   private def valueDeadline(budget: ValuesBudget): ReadDeadline = budget match {
     case ValuesBudget.Unrestricted => ReadDeadline.StoreDefault
     case ValuesBudget.Admitted(within, _) => ReadDeadline.Within(within)
   }
-  private def buckets(read: Read, scope: RetrievalScope, corpus: ValueCorpus, fields: Set[AttributeKey]): Map[AttributeKey, Vector[Bucket]] = {
-    val filter = new Scope(scope, read, envelope = true)
-    read.binding()
-    val found = scala.collection.mutable.Map.empty[(AttributeKey, AttributeValue), Bucket]
-    headers(scope, SourceOrder.Utf8, read).foreach { current =>
-      val (_, scoped) = filter.select(current, Set.empty)
-      if (scoped && (corpus == ValueCorpus.Heads || read.consent(owners(current)))) {
-        pairs(current, read).foreach { (page, ordinal, pair) =>
-          read.time.check()
-          if (fields(pair.key)) {
-            val key = pair.key -> pair.value
-            val next = found.get(key) match {
-              case Some(old) => old.copy(count = Math.addExact(old.count, 1L))
-              case None => Bucket(current.text("source"), rootHead(current).metadataRevision, page, ordinal, pair.value, 1L)
-            }
-            found.update(key, next)
-          }
+  private def valueReader(read: Read): StagedValues = new StagedValues(keys, read.time,
+    stages => read.aggregate(Staged, stages).map(Stored(Staged, _)), (scope, corpus) => {
+      val filter = new Scope(scope, read, envelope = true)
+      read.binding()
+      headers(scope, SourceOrder.Utf8, read).flatMap { current =>
+        filter.admittedRoot(current).filter(_ => corpus == ValueCorpus.Heads || read.consent(owners(current))).map { root =>
+          root.text("root") -> StagedValues.Root(current.id, root.int("count"))
         }
-      }
-    }
-    found.iterator.toVector.groupMap(_._1._1)(_._2)
-  }
-  private def compare(x: Bucket, y: Bucket, order: ValueOrder): Int = {
-    val count = if (order == ValueOrder.ByValue) 0 else java.lang.Long.compare(y.count, x.count)
-    if (count != 0) count else AttributeValue.byteOrder.compare(x.key, y.key)
-  }
-  private def hydrate(read: Read, bucket: Bucket, charged: Boolean): AttributeValue = {
-    if (charged && !read.row(keys.head(bucket.source)).exists(rootHead(_).metadataRevision == bucket.revision))
-      throw RetrievalError("invalid", "selected manifest value was replaced by the charge callback")
-    val row = read.row(bucket.page).getOrElse(incomplete())
-    attrs(row, "pairs").lift(bucket.ordinal).map(_.value).filter(_ == bucket.key).getOrElse(incomplete())
-  }
-  private def charge(read: Read, budget: ValuesBudget, bytes: => Long): Boolean = budget match {
-    case ValuesBudget.Unrestricted => false
-    case ValuesBudget.Admitted(_, accept) => read.time.run(accept(bytes)); true
-  }
-  override def values(query: ValuesQuery): List[ValueCount] = withRead(valueDeadline(query.budget)) { read =>
-    invalid(query.limit >= 1 && query.limit <= ValuesQuery.MaxLimit, "invalid retrieval values limit")
-    val after = query.after.map {
-      case ValueCursor.ByValue(value) if query.order == ValueOrder.ByValue => (value, 0L)
-      case ValueCursor.ByCount(count, value) if query.order == ValueOrder.ByCount && count > 0L => (value, count)
-      case _ => throw RetrievalError("invalid", "invalid retrieval values cursor")
-    }.map { (value, count) => RetrievalChecks.encodable(value.value); Bucket("", "", "", 0, value, count) }
-    query.contains.foreach(RetrievalChecks.encodable)
-    val needle = query.contains.map(LexicalRule.fold).filter(_.nonEmpty)
-    val rows = buckets(read, query.scope, query.corpus, Set(query.key)).getOrElse(query.key, Vector.empty)
-      .filter { row => read.time.check(); after.forall(compare(row, _, query.order) > 0) && needle.forall(LexicalRule.fold(row.key.value).contains) }
-      .sortWith((x, y) => compare(x, y, query.order) < 0).take(query.limit)
-    val charged = charge(read, query.budget, rows.iterator.map(x => ValueCount.bytes(x.key, x.count)).sum)
-    rows.map(b => ValueCount(if (charged) hydrate(read, b, charged) else b.key, b.count)).toList
-  }
-  override def facets(query: FacetsQuery): List[FacetValueCount] = withRead(valueDeadline(query.budget)) { read =>
-    val fields = query.fields
-    invalid(fields.nonEmpty && fields.forall(f => f.kind >= 0 && f.limit > 0) && fields.distinctBy(_.kind).size == fields.size &&
-      fields.iterator.map(_.limit.toLong).sum <= ValuesQuery.MaxLimit, "invalid retrieval facet fields")
-    val selected = buckets(read, query.scope, query.corpus, fields.map(_.key).toSet).view.mapValues { rows =>
-      rows.sortWith((x, y) => compare(x, y, ValueOrder.ByCount) < 0)
-    }.toMap
-    val rows = fields.sortBy(_.kind).flatMap { field =>
-      selected.getOrElse(field.key, Vector.empty).take(field.limit).zipWithIndex.map((b, i) => (field.kind, i + 1, b))
-    }
-    val charged = charge(read, query.budget, rows.iterator.map((k, o, b) => FacetValueCount.bytes(k, o, b.key, b.count)).sum)
-    val fetched = scala.collection.mutable.Map.empty[(String, Int), AttributeValue]
-    rows.map { (k, o, b) =>
-      val value = if (charged) fetched.getOrElseUpdate(b.page -> b.ordinal, hydrate(read, b, charged)) else b.key
-      FacetValueCount(k, o, value, b.count)
-    }.toList
-  }
+      }.toMap
+    }, (key, revision) => read.first(Staged, Query.id(key).projected(Doc("head.revision" -> Doc.int(1))))
+      .exists(r => Stored(Staged, r).nested("head").text("revision") == revision))
+
+  override def values(query: ValuesQuery): List[ValueCount] = withRead(valueDeadline(query.budget))(valueReader(_).values(query))
+  override def facets(query: FacetsQuery): List[FacetValueCount] = withRead(valueDeadline(query.budget))(valueReader(_).facets(query))
 }

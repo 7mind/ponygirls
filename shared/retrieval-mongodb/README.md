@@ -417,10 +417,12 @@ after each read and during the local scan and fold: a late success or failure is
 
 Construct a handle with the additional final argument `RetrievalLayout.Manifest`. A namespace's existing rule point
 marker now decides layout as well as rule: Direct keeps exactly the original document; Manifest adds its discriminator
-in the unit of the first data. Manifest checks that a namespace without a marker has no Direct sources or admission
-facts and no staged lifetimes. An incompatible open handle refuses `config` in its next view. Direct keeps its original
-collections, statements (including the same rule point check), vector conversion, ranking and jobs. Creating the
-library's catalog additionally ensures the empty staged collection. The ledger is unrelated to staged versions.
+in the unit of the first layout-bound data. Manifest checks that a namespace without a marker has no Direct sources
+or staged lifetimes. An incompatible open handle refuses `config` on a layout-bound call. Admission facts are shared:
+either handle can set or revoke them, before or after either layout binds, with no rule or layout check and no binding.
+Ordinary Direct reads keep their original statements (including the same rule point check), vector conversion and
+ranking. Direct retains its existing documents and jobs. Creating the catalog additionally ensures the empty staged
+collection. The ledger is unrelated to staged versions.
 
 `retrieval_staged` uses only the `_id` index. A lifetime (`l`) is keyed by namespace/source; a head (`h`) by namespace
 and the source's unsigned UTF-8 bytes encoded as hex. Source/incarnation prefixes locate version bindings (`i`),
@@ -455,8 +457,8 @@ A refusal caught inside the joint body is raised again on scope exit. Nothing ma
 and the unit's exit. A switch on a plain `on(unit)` view is a single-index operation in a unit of the adapter's own,
 not a joint-call recovery boundary. `units(store).unit` scopes its own writes. The default joint reservation covers
 one mutating switch per named namespace; the overload takes the caller's planned switch counts. Before the first
-switch mutation it admits the whole adapter reservation against the runtime counts and common bytes, including guards;
-replays consume no reservation. The adapter does not count the caller's own rows or BSON. The caller must declare
+switch mutation it admits the whole adapter reservation against the runtime counts and common bytes, including guards.
+A standalone mutating switch reserves one full slot too; replays consume no reservation. The adapter does not count the caller's own rows or BSON. The caller must declare
 its document/index entries to the same runtime and let any own failure escape; a combined `unit-too-large` aborts
 all participants. A local conditional guard changes the incarnation revision in the transaction; the runtime's common
 commit fence also conflicts with revocation, lease and preference writes from any same-store writing unit. Authority
@@ -473,10 +475,15 @@ instead of Direct addresses, with one global cut. Ordinary Manifest search uses 
 vector window and delivers pinned bodies, with `pending=0`. Cosine is computed in the process from the **stored**
 binary32 values widened to binary64, scaling before normalization as in T3 rank; Float16 accepts exactly widened
 half values. Near ties can differ from Direct. The hit visibility check looks up the checked id and its exact origin
-slot, independent of account control. Metadata-only reads do not visit any range or payload. Values and facets scan
-current raw pair keys under the same row budget, group in the process and admit once using the T2 byte measure;
-charged delivery refetches only the selected pointers and rejects a replaced metadata revision. Maintenance seeks
-heads in unsigned UTF-8 order and independently digests the actual pinned pieces and validates their positions.
+slot, independent of account control. Metadata-only reads do not visit any range or piece payload. Values and facets
+select the admitted current roots, then group, order and count raw buckets in MongoDB. The selected pointers contain
+no raw values. An oversized value cursor or an exact Unicode-folded substring can inspect one raw bucket key at a time;
+no backing page is delivered. For an admitted request, MongoDB measures the selected pointers using the stored T2
+raw-value byte costs plus actual count and facet widths. The callback is charged once; only on acceptance does
+hydration fetch precisely the selected values, refusing a replaced metadata revision. Maintenance seeks heads in
+unsigned UTF-8 order and independently digests actual pinned pieces and validates their positions. Unrestricted
+Encoded traversal sorts the namespace's head range for each bounded seek; the BSON budget measures replies, not the
+server work of those sorts.
 
 Staged resource bounds (in addition to the logical maximum of 100,000 pieces per version):
 
@@ -484,7 +491,7 @@ Staged resource bounds (in addition to the logical maximum of 100,000 pieces per
 |---|---:|---|
 | Append a part | N + 4 | N ≤ 1,024; 16 MiB total piece BSON, at most 8 MiB per piece; four headers at most 256 KiB each |
 | Seal a page | N + 2 | At most one part or one metadata page; checked identities ≤ 8 MiB total (preflighted at append); at most two 256 KiB headers |
-| Append metadata | 3 | At most 1,024 pairs and 8 MiB BSON per page, plus two 256 KiB headers; a header/receipt never inlines pairs |
+| Append metadata | 3 | At most 1,024 pairs and 8 MiB BSON per page, including raw-value byte costs, plus two 256 KiB headers; headers never inline pairs |
 | Collect | ≤ 1,027 | One range/part and up to 1,024 explicit piece deletes, or up to 1,024 checked ids (8 MiB key BSON), one metadata page, or one header/work step; discovery writes at most five 256 KiB headers including checkpoint |
 | Switch | Reserve 7 per namespace/source slot | ≤ 1.75 MiB reserved BSON per slot (7 × 256 KiB), independent of payload and pair count; caller's effects additionally declared to runtime |
 
@@ -495,7 +502,8 @@ without writing. Combined runtime count failures are `unit-too-large`. Metadata 
 batches, and the 64 MiB total measured BSON budget applies to Manifest scoped and maintenance scans; searches also
 bound their walked candidate pieces to 32,768. Maintenance samples or head pages are at most 1,024 items. T3 and T2
 admitted deadlines clip the runtime's 20 s statement allowance to the caller's remaining time, with the same
-interrupt-point, wire-time and failure-precedence rules as Direct. Runtime units are bounded at 45 s. There is no
+interrupt-point, wire-time and failure-precedence rules as Direct. Runtime units are bounded at 45 s. Ordinary Manifest
+search refuses a ranking window above `Int.MaxValue` before scanning; T3 `rank` retains the widened bound. There is no
 physical erasure latency promise.
 
 For T4D's 80,096-piece shape (1.3 kB bodies, 768 components in the prototype), 1,024-piece leaves take 79 append and

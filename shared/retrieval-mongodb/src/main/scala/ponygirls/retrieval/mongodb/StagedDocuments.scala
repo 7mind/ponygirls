@@ -45,7 +45,8 @@ private[mongodb] final class StagedKeys(ns: String) {
   def piece(origin: String, slot: Int): String = pieces(origin) + number(slot)
   def seen(root: String): String = s"u/$ns/$root/"
   def seen(root: String, id: String): String = seen(root) + Keys.base64(id)
-  def pages(root: String): String = s"a/$ns/$root/"
+  val pairPrefix = s"a/$ns/"
+  def pages(root: String): String = pairPrefix + root + "/"
   def page(root: String, first: Int): String = pages(root) + number(first)
   def stageWork(root: String): String = workPrefix + s"0/$root"
   def descriptionWork(root: String): String = workPrefix + s"1/$root"
@@ -100,6 +101,7 @@ private[mongodb] object StagedDocuments {
   def progress(p: StageProgress): BsonDocument = Doc("next" -> Doc.int(p.next), "digest" -> Doc.text(p.digest))
   def progress(s: Stored): StageProgress = StageProgress(s.int("next"), s.text("digest"))
   def attrs(pairs: Vector[ProjectionAttribute]): BsonValue = Doc.array(pairs.map(p => Doc("k" -> Doc.text(p.key.value), "v" -> Doc.text(p.value.value))))
+  def measuredAttrs(pairs: Vector[ProjectionAttribute]): BsonValue = Doc.array(pairs.map(SourceDoc.attributeDocument))
   def attrs(s: Stored, name: String): Vector[ProjectionAttribute] = Fields.documents(s, name).map(p => ProjectionAttribute(AttributeKey.parse(p.text("k")), AttributeValue(p.text("v"))))
   def header(value: ManifestDescription): BsonDocument = Doc("audience" -> Doc.texts(value.audience.toVector.sorted),
     "eligible" -> Doc.flag(value.eligible), "archived" -> Doc.flag(value.archived), "expires" -> Doc.optional(value.expiresAt)(s => Doc.text(s.value.bigDecimal.stripTrailingZeros.toPlainString)))

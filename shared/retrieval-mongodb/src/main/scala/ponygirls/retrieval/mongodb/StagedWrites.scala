@@ -94,8 +94,10 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     }
     if (switching && scope.nonEmpty) scope.get.reserve(index)
     else {
-      if (bytes > index.limits.unitBytes - UnitCounts.bytes(unit)) capacity()
-      UnitCounts.declare(unit, documents, entries, Zero, bytes, index.limits.unitBytes)
+      val (docs, keys, measured) = if (switching) (StagedWrites.SwitchDocuments, StagedWrites.SwitchDocuments, StagedWrites.SwitchBytes)
+      else (documents, entries, bytes)
+      if (measured > index.limits.unitBytes - UnitCounts.bytes(unit)) capacity()
+      UnitCounts.declare(unit, docs, keys, Zero, measured, index.limits.unitBytes)
     }
     writes.foreach(_.send())
   }
@@ -328,7 +330,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
           val page = get(keys.page(meta.text("root"), pairs)).getOrElse(throw RetrievalError("incomplete-generation", "manifest pair page is missing"))
           val found = attrs(page, "pairs")
           complete(found.nonEmpty && found.size <= PageRows && pairs.toLong + found.size <= meta.int("count") &&
-            ProjectionAttribute.canonical(found) == found && pairDigest(found) == page.text("digest"), "manifest pair page differs from its summary")
+            ProjectionAttribute.canonical(found) == found && pairDigest(found) == page.text("digest") &&
+            Fields.documents(page, "pairs").zip(found).forall((row, p) => row.long("b") == ValueCount.bytes(p.value, 1L)),
+            "manifest pair page differs from its summary")
           pairs += found.size
         }
         before -> Vector.empty[BsonDocument]
@@ -391,7 +395,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   }
   private def pairPage(root: String, first: Int, pairs: Vector[ProjectionAttribute]): BsonDocument = {
     if (pairs.iterator.map(p => p.key.value.length.toLong + p.value.value.length).sum > PageBytes) capacity()
-    row(keys.page(root, first), "first" -> Doc.int(first), "pairs" -> attrs(pairs), "digest" -> Doc.text(pairDigest(pairs)))
+    row(keys.page(root, first), "root" -> Doc.text(root), "first" -> Doc.int(first), "pairs" -> measuredAttrs(pairs), "digest" -> Doc.text(pairDigest(pairs)))
   }
   def appendDescription(value: DescriptionToken, first: Int, pairs: Vector[ProjectionAttribute]): Int = access {
     val root = description(value)
@@ -606,7 +610,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     }
     pairs.foreach { pair =>
       if (pair.value.value.length.toLong + pair.key.value.length > PageBytes) capacity()
-      val size = Encoded.bytes(Doc("onePair" -> attrs(Vector(pair)))).toLong
+      val size = Encoded.bytes(Doc("onePair" -> measuredAttrs(Vector(pair)))).toLong
       if (page.size == PageRows || bytes + size + framing > PageBytes) flush()
       page :+= pair; bytes += size
     }
@@ -635,12 +639,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   }
 
   private def admission(collection: String, doc: BsonDocument, enabled: Boolean, entries: Long): Unit = {
-    val bound = checkRule()
     val id = doc.getString("_id").getValue
-    if (unit.in(collection).get(id).nonEmpty != enabled) {
-      val boundNow = Option.unless(bound)(put(layoutRule(index.ns), Layouts)).toVector
-      execute(boundNow :+ (if (enabled) put(doc, collection, entries) else erase(id, collection, entries)))
-    }
+    if (unit.in(collection).get(id).nonEmpty != enabled)
+      execute(Vector(if (enabled) put(doc, collection, entries) else erase(id, collection, entries)))
   }
   def setAdmissionEnabled(account: String, enabled: Boolean): Unit = run {
     SourceAdmission.checkKey(account)

@@ -120,7 +120,6 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
   }
 
   private def admission(collection: String, document: BsonDocument, key: String, present: Boolean, entries: Long): Unit = {
-    checkRule()
     val facts = unit.in(collection)
     val held = facts.get(key)
     if (held.nonEmpty != present) {
