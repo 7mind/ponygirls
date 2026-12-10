@@ -1014,8 +1014,9 @@ interval if passes keep up, without running a mutation for every write. The pass
 tombstones and headers in `control`, and old stages that no remaining row names from `retrieval_chunks`,
 `retrieval_parked` and every `retrieval_vectors_<dimensions>` table in the database, including old dimensions.
 The staging horizon is one hour; its safety margin makes stages eligible after two hours at the production bounds.
-A pass does not erase live rows, logical history the application still keeps, backups or detached parts. Mutations
-rewrite whole parts; allow disk space for another copy of the largest affected part.
+Stages from engines that predate timestamped stage IDs are not collected. A pass does not erase live rows,
+logical history the application still keeps, backups or detached parts. Mutations rewrite whole parts; allow
+disk space for another copy of the largest affected part.
 
 The floor's unit joins the normal background writer queue. Passes do not overlap in the process. A stopping service
 waits for the pass in progress before closing the engine. A completed pass logs `Collected.line`: floors, conflict
