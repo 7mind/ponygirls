@@ -126,7 +126,7 @@ object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSe
     private val tags = 3
     private val runtime = ServerSuite.Limits.copy(unitDocuments = unit.documents, unitIndexEntries = unit.indexEntries)
     private val limited = Limits.production.copy(unit = unit, publications = PublicationLimits.production.copy(tags = tags))
-    val sizes = OwnerOperationSizes(rebuild = 4, switch = 5, bulkRetry = 6, sessionRevocation = 11, groupMembers = 13, retryWindows = 10, retirement = 4)
+    val sizes = OwnerOperationSizes(rebuild = 4, switch = 5, bulkRetry = 6, massRetry = 4, sessionRevocation = 11, groupMembers = 13, retryWindows = 10, retirement = 4)
     def store(initial: Config, deployed: Config)(run: BoundedOwnerStore => Unit): Unit = MongoFixture { fixture =>
       val seed = new MongoContractStore(initial, fixture)
       seed.lifecycle.start(seed.declaration(initial), _ => ())

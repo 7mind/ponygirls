@@ -20,7 +20,9 @@ import ponygirls.mongodb.{Doc, Query, Stored}
   * storage: the order of the refusals as far as one space shows it; the hash as the contract states its formula;
   * the form of the cohort's documents beside a rebuild's; that a renewed run takes no other run's work and reads no
   * publication, at target epoch 0 and above, and that no other run is treated so; that a later revision's ordinary
-  * publication fulfils a waiting member's retirement; and the purge of a source with members of two requests. */
+  * publication fulfils a waiting member's retirement; the purge of a source with members of two requests; what the
+  * apply counts of its unit before its first write; and that the reservation of a renewed session's switch counts
+  * every member that waits for it. */
 final class MongoMassRetryTest extends MongoCheckpointCases {
   private val unmatched = UnmatchedDecision.code
   private def take(storage: MongoStorage, owner: String = "a"): Claim =
@@ -288,5 +290,109 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
       Set((Rebuilds.requestKey("a", rebuilt), 1L, 0L), (Rebuilds.requestKey("a", applied.requestId), 0L, 1L)))
     assertEquals((status(storage, "a", rebuilt), status(storage, "a", applied.requestId)), expected, "and the requests count them as before")
     assertEquals(storage.reading(view => Rebuilds.members.in(view).first(Query.all)), None)
+  }}
+
+  test("the apply of a mass retry counts its unit before its first write: a document for each selected job with the index entries of its change, a document with its collection's index entries for each member and for the request, and no request where nothing is renewed; under bounds of one document or one index entry less it is refused unit-too-large by the storage's own count and writes nothing, and at the count it is applied") { MongoFixture { fixture =>
+    val seed = started(fixture)
+    def bounded(documents: Int, entries: Int): MongoStorage = fixture.storage(fixture.store(), config, Limits.production.copy(unit = UnitBounds(documents, entries)), UnitSeam.none)
+    val tooLarge = (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State))
+    // The owner a: two jobs to renew and one to re-queue. A job that is queued again changes its state and its
+    // place in the waiting order: two index entries more than its collection's.
+    val renewed = List.fill(2)(failing(seed, seed.ingest("a", Fixtures.snapshot()).jobId, unmatched))
+    val requeued = failing(seed, seed.ingest("a", Fixtures.snapshot()).jobId, "model-http")
+    val jobs = requeued :: renewed
+    val documents = jobs.size + renewed.size + 1
+    val entries = jobs.size * (JobDocs.collection.entries + 2) + renewed.size * Rebuilds.members.entries + Rebuilds.requests.entries
+    assertEquals((documents, entries), (6, 29))
+    val made = plan(seed)
+    val request = UUID.randomUUID()
+    def unchanged(clue: String): Unit = assertEquals((jobs.map(job => stored(seed, job.id)), cohorts(fixture)), (jobs, (Vector.empty, Vector.empty)), clue)
+    assertEquals(failed(apply(bounded(documents - 1, entries), "a", request, made.targetProfile, made.selectionHash, true)), tooLarge)
+    unchanged("a document beyond the bounds")
+    assertEquals(failed(apply(bounded(documents, entries - 1), "a", request, made.targetProfile, made.selectionHash, true)), tooLarge)
+    unchanged("an index entry beyond the bounds")
+    assertEquals(apply(bounded(documents, entries), "a", request, made.targetProfile, made.selectionHash, true).counts, MassRetryCounts(1L, 2L, 0L, 2L, RetryFailedCounts(3L, 0L, 0L, 0L, 0L, 0L, 0L)))
+    assertEquals((jobs.map(job => stored(seed, job.id).state), status(seed, "a", request).pending), (List.fill(3)(JobState.Queued), 2L))
+    // The owner b: one job to re-queue and none to renew, so no request: the job's document and its entries alone.
+    val alone = failing(seed, seed.ingest("b", Fixtures.snapshot()).jobId, "model-http")
+    val ofB = plan(seed, "b")
+    assertEquals(failed(apply(bounded(1, JobDocs.collection.entries + 1), "b", UUID.randomUUID(), ofB.targetProfile, ofB.selectionHash, true)), tooLarge)
+    assertEquals(apply(bounded(1, JobDocs.collection.entries + 2), "b", UUID.randomUUID(), ofB.targetProfile, ofB.selectionHash, true).counts.requeued, 1L)
+    assertEquals(stored(seed, alone.id).state, JobState.Queued)
+  }}
+
+  test("the reservation of a renewed session's switch counts every member that waits for it, where the apply admits it and where the publication starts: under bounds of 22 documents and 44 index entries a unit and three tags a switch, a session with four earlier publications is renewed a second time while its first member waits, and the second member's publication fulfils both retirements and retires the four; a third member is beyond the bounds: that mass retry is refused unit-too-large and writes nothing, and where a writer under larger bounds applied it, the publication of its job is refused before it stages anything") { MongoFixture { fixture =>
+    val seed = started(fixture)
+    val (bounds, tags) = (UnitBounds(22, 44), 3)
+    val limited = fixture.storage(fixture.store(), config, Limits.production.copy(unit = bounds, publications = PublicationLimits.production.copy(tags = tags)), UnitSeam.none)
+    // What the switch of a root reserves that retires `older` publications and writes `members` members
+    // (Publication.admitRetirement): its five documents, what it leaves, the members, a count and a staged change
+    // for each tag, and for each retired publication its document and what is left to remove of it.
+    def reserved(older: Int, members: Int): (Int, Int) = (5 + 1 + members + 2 * tags + 2 * older,
+      GenerationDocs.collection.entries + Sources.collection.entries + Published.collection.entries + StagedDocs.collection.entries + JobDocs.collection.entries +
+        members * Rebuilds.members.entries + Leftovers.collection.entries + tags * (TagCounts.counts.collection.entries + TagCounts.deltas.collection.entries) + older * Rebuilds.retirementEntries)
+    def fits(older: Int, members: Int): Boolean = { val (documents, entries) = reserved(older, members); documents <= bounds.documents && entries <= bounds.indexEntries }
+    val older = 4
+    assertEquals((fits(older, 1), fits(older, 2), fits(older, 3)), (true, true, false), "the case's sizes: two members fit the bounds with four publications, and three do not")
+    val tooLarge = (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State))
+    /** A session of the owner with `older` publications, each by a run of its own, and their pins; its job then
+      * failed as the kind that a mass retry renews. */
+    def renewable(owner: String): (IngestRequest, IngestReceipt, List[ContentView]) = {
+      val request = session
+      val receipt = seed.ingest(owner, request)
+      val pins = (0 until older).toList.map { number =>
+        if (number != 0) seed.mutations.mutate(owner)(_.retryJob(receipt.jobId))
+        publish(seed, take(seed, owner))
+        view(seed, owner, receipt.sessionId)
+      }
+      failing(seed, receipt.jobId, unmatched)
+      (request, receipt, pins)
+    }
+    /** The session's next revision, whose job fails as the first did. */
+    def failingAgain(owner: String, request: IngestRequest, head: Int): UUID = {
+      val job = seed.ingest(owner, request.copy(requestId = UUID.randomUUID(), expectedRevision = head)).jobId
+      failing(seed, job, unmatched)
+      job
+    }
+    def statuses(owner: String, requests: List[UUID]): List[ReindexStatusResult] = requests.map(status(seed, owner, _))
+
+    // The owner b: two members that wait for one publication, which the bounds hold.
+    val (ofB, receiptB, pinsB) = renewable("b")
+    val firstB = massRetry(limited, "b")
+    failingAgain("b", ofB, 1)
+    val secondB = massRetry(limited, "b")
+    assertEquals((firstB.counts.renewed, secondB.counts.renewed, statuses("b", List(firstB.requestId, secondB.requestId))),
+      (1L, 1L, List(oneMember(firstB.requestId, "superseded"), oneMember(secondB.requestId, "pending"))))
+    val publishing = take(seed, "b")
+    assertEquals(publishing.revision, 2)
+    publish(limited, publishing)
+    assertEquals((statuses("b", List(firstB.requestId, secondB.requestId)), pinsB.map(pin(seed, "b", receiptB.sessionId, _)), pin(seed, "b", receiptB.sessionId, view(seed, "b", receiptB.sessionId))),
+      (List(oneMember(firstB.requestId, "superseded"), oneMember(secondB.requestId, "complete")), List.fill(older)(retired), reads))
+    assertEquals(cohorts(fixture)._2.map(Stored(Rebuilds.members.name, _)).map(row => (row.int("revision"), row.flag("completed"), row.flag("retired"))).toSet, Set((1, false, true), (2, true, true)),
+      "the one publication wrote both members")
+
+    // The owner a: a third member is beyond the bounds.
+    val (ofA, receiptA, pinsA) = renewable("a")
+    val firstA = massRetry(limited, "a")
+    failingAgain("a", ofA, 1)
+    val secondA = massRetry(limited, "a")
+    val third = failingAgain("a", ofA, 2)
+    val made = plan(limited, "a")
+    val request = UUID.randomUUID()
+    val before = (stored(seed, third), cohorts(fixture), statuses("a", List(firstA.requestId, secondA.requestId)))
+    assertEquals(failed(apply(limited, "a", request, made.targetProfile, made.selectionHash, true)), tooLarge)
+    assertEquals(((stored(seed, third), cohorts(fixture), statuses("a", List(firstA.requestId, secondA.requestId))), code(status(seed, "a", request))), (before, "not-found"))
+    // A writer under production's bounds applies it: the job's publication under the smaller bounds is refused at its start.
+    assertEquals(apply(seed, "a", request, made.targetProfile, made.selectionHash, true).counts.renewed, 1L)
+    val claim = take(seed, "a")
+    assertEquals((claim.jobId, claim.revision), (third, 3))
+    val outline = Outline.root(claim.sessionId, pieces = 1, perPassage = 1, perWindow = 1, "synthetic")
+    assertEquals(failed(limited.publishProblems(claim, new OutlinedRows(outline, claim.runId, config.embedding.dimensions, config.indexing.metadataHorizonWindows, None, None))), tooLarge)
+    assertEquals((seed.reading(StagedDocs.get(_, claim.jobId, claim.runId)), pinsA.map(pin(seed, "a", receiptA.sessionId, _)), status(seed, "a", request)),
+      (None, List.fill(older)(reads), oneMember(request, "pending")), "nothing is staged and nothing retired")
+    // Under production's bounds the one publication writes the three members.
+    publish(seed, claim)
+    assertEquals((statuses("a", List(firstA.requestId, secondA.requestId, request)), pinsA.map(pin(seed, "a", receiptA.sessionId, _))),
+      (List(oneMember(firstA.requestId, "superseded"), oneMember(secondA.requestId, "superseded"), oneMember(request, "complete")), List.fill(older)(retired)))
   }}
 }
