@@ -133,7 +133,9 @@ A persistent placement mark also refuses a filesystem start after the writer exi
 by a filesystem start cannot be claimed for store payloads. Every store-backed payload and metadata writing
 unit checks its owner and fences its commit at the server. The lease lasts five minutes, renews
 on the same writer queue every 30 seconds, and is released on a clean stop after HTTP closes its handles. On
-process death the next start must wait for expiry; a failed heartbeat ends serving.
+process death the next start must wait for expiry; a failed heartbeat ends serving. The writer-exclusion case
+starts an independent service instance in the same JVM against the same database while the first is idle
+between units; it also checks rejection of filesystem placement, including after the first service stops.
 
 Each PUT writes a single staged INSERT of up to five 1 MiB pieces for a chunk of at most 4 MiB (five if unaligned).
 The URL-safe base64 form of a full piece is 1,398,104 bytes; five encoded pieces with their row framing are under
@@ -144,7 +146,9 @@ one-hour staging horizon. If the recorded collection floor already excludes the 
 unavailable; a later PUT stages anew. Failed units leave no published reference; after an uncertain commit, read
 the receipt or replay the same chunk to establish whether it landed, not delete the bytes. A fetch or hash read
 asks for at most eight pieces (even the extra row used to detect a malformed answer stays under 13 MiB of the
-engine's 64 MiB response bound). Missing ranges are hashed and read as zeros; truncation masks old suffixes so
+engine's 64 MiB response bound). Read scratch space is bounded independently of file size; this excludes the
+returned array, which is proportional to the requested range up to EOF. HTTP requests at most one 7 MiB block.
+Missing ranges are hashed and read as zeros; truncation masks old suffixes so
 that a later extension cannot resurrect them. Masked pieces remain physically referenced until overwritten or
 retired with the version.
 
