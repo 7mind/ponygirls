@@ -1,4 +1,6 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import chronicle.api.*
 import java.time.{Clock,Instant}
@@ -20,16 +22,16 @@ import java.util.UUID
   * text decodes to. An invitation's end is kept to the microsecond. */
 final class MemoryOwnerRows(clock: Clock,secured: () => Unit) {
   import MemoryOwnerRows.*
-  private var receipts=Map.empty[(String,UUID),Receipt]
+  private[chronicle] var receipts=Map.empty[(String,UUID),Receipt]
   private var groups=Map.empty[UUID,Group]
-  private var members=Set.empty[(UUID,String)]
-  private var invites=Map.empty[UUID,Invite]
+  private[chronicle] var members=Set.empty[(UUID,String)]
+  private[chronicle] var invites=Map.empty[UUID,Invite]
   /** What a unit may change of these rows, kept: the answer puts it back. */
   def kept(): () => Unit = {
     val held=(receipts,groups,members,invites)
     () => { receipts=held._1; groups=held._2; members=held._3; invites=held._4 }
   }
-  private def refused(what: String): Nothing = throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(s"the in-memory archive $what"))
+  private[chronicle] def refused(what: String): Nothing = throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(s"the in-memory archive $what"))
   private def open(invite: Invite): Boolean = !invite.accepted && invite.expires.isAfter(clock.instant())
   private def join(group: UUID,user: String): Unit = if(!members((group,user))) { members+=((group,user)); secured() }
 
@@ -40,9 +42,6 @@ final class MemoryOwnerRows(clock: Clock,secured: () => Unit) {
     if(receipts.contains((owner,request))) refused("holds one receipt under a request id of an owner")
     receipts=receipts.updated((owner,request),Receipt(digest,Wire.encode(Result.codecJson,OwnerMutations.kept(result)).noSpaces,token))
   }
-  /** How many receipts the archive keeps of the owner (ContractStore.receipts). */
-  def receiptsOf(owner: String): Int = receipts.keysIterator.count(_._1==owner)
-
   // ---- groups, members, invitations ----
   def memberships(user: String): Int = members.count(_._2==user)
   def create(group: UUID,owner: String,name: String): Unit = {
@@ -57,8 +56,6 @@ final class MemoryOwnerRows(clock: Clock,secured: () => Unit) {
     if(!groups.contains(group)) refused("holds no invitation to a group it does not keep")
     invites=invites.updated(invitation,Invite(group,target,clock.instant().truncatedTo(ChronoUnit.MICROS).plus(OwnerMutations.invitationHours.toLong,ChronoUnit.HOURS),false))
   }
-  /** The end of the invitation `invitation`, open or not (ContractStore.endInvitation). */
-  def end(invitation: UUID): Instant = invites.getOrElse(invitation,refused("holds no such invitation")).expires
   /** The group of the open invitation `invitation` to `target`. */
   def invitation(invitation: UUID,target: String): Option[UUID] = invites.get(invitation).filter(invite => invite.target==target && open(invite)).map(_.group)
   def accept(invitation: UUID,group: UUID,user: String): Unit = {
@@ -72,9 +69,6 @@ final class MemoryOwnerRows(clock: Clock,secured: () => Unit) {
     val gone=members.filter(_._1==group)
     groups-=group; members--=gone; gone.foreach(_ => secured()); invites=invites.filter((_,invite) => invite.group!=group)
   }
-  /** Every membership of every group removed, as a table of members that is emptied whole loses them
-    * (DummyArchive.revokeAllSharing): `secured` is told each one. The groups and the invitations stay. */
-  def dissolve(): Unit = { val gone=members.size; members=Set.empty; (1 to gone).foreach(_ => secured()) }
   /** Whether the two are members of one group: each then reads the other's sessions. */
   def together(one: String,other: String): Boolean = members.exists((group,user) => user==one && members((group,other)))
   /** OwnerMutations.groups: the first hundred groups of the user by id, of each the first hundred members by id, and
@@ -95,5 +89,5 @@ object MemoryOwnerRows {
     def answered: Result = Wire.decode(Result.codecJson,Wire.parse(result))
   }
   private final case class Group(owner: String,name: String)
-  private final case class Invite(group: UUID,target: String,expires: Instant,accepted: Boolean)
+  private[chronicle] final case class Invite(group: UUID,target: String,expires: Instant,accepted: Boolean)
 }

@@ -1,0 +1,38 @@
+package chronicle.storage.memory
+
+import chronicle.*
+import java.time.Clock
+
+/** Owns one Chronicle archive in the process. Its ports share sources, publications, jobs, authority and epochs;
+  * the request archive and the worker archive are two handles to the same state. Start `lifecycle` before serving.
+  * Nothing survives a restart. */
+final class MemoryStorage private[chronicle] (state: MemoryArchive,val collectors: CollectorProgressStore,config: Config,
+    val catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget) {
+  def this(config: Config,catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget) =
+    this(new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text),new MemoryCollectorProgress,config,catalog,clock,uploadPolicy,rawWindowBytes,jobs)
+
+  def archive: SessionArchive & SessionReads = state
+  def sessionReads: SessionReads = state
+  val workerArchive: WorkerArchive = WorkerArchive(state)
+  val raws: RawStore = rawsWithWindow(rawWindowBytes)
+  val uploads: UploadStore = uploadsFor(config,uploadPolicy)
+  def search: SearchIndex = state
+  def archiveIndex: ArchiveIndex = state
+  def epochs: AccessEpochs = state
+  def lifecycle: ArchiveLifecycle = state
+  def maintenance: StorageMaintenance = state
+  def accounts: AccountUnits = state.accounts
+  def mutations: OwnerMutations = state.accounts
+  def reindex: OwnerReindex = state
+  lazy val auth: Auth = authFor(config,jobs)
+  lazy val runAuthorization: RunAuthorization = authorize(auth,epochs)
+  lazy val activity: ActivityIndex = activityFor(catalog,ActivityClaimOrderView.of(config),clock)
+
+  private[chronicle] def rawsWithWindow(windowBytes: Int): RawStore = state.raws(windowBytes)
+  private[chronicle] def uploadsFor(settings: Config,policy: UploadPolicy): UploadStore = state.uploads(settings,policy)
+  private[chronicle] def authFor(declared: Config,budget: JobBudget): Auth = Auth.over(accounts,mutations,declared,budget,clock)
+  private[chronicle] def authorize(withAuth: Auth,readingEpochs: AccessEpochs): RunAuthorization =
+    new MemoryRunAuthorization(state,withAuth,readingEpochs)
+  private[chronicle] def activityFor(profiles: IndexProfileCatalog,view: ActivityClaimOrderView,observed: Clock): ActivityIndex =
+    new MemoryActivity(state,collectors,profiles,view,observed)
+}

@@ -1,4 +1,6 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import chronicle.api.*
 import java.nio.charset.StandardCharsets.UTF_8
@@ -8,17 +10,7 @@ import scala.collection.mutable
 
 /** A point inside a unit of work of the uploads' port, or of an ingest, at which a case can hold the unit
   * (ContractStore.held): the unit has read what it decides on and has decided, and nothing of it has taken effect. */
-enum UploadPoint {
-  /** An `open` that starts an attempt: after its checks and the count of its owner's live attempts. */
-  case Open
-  /** A part that the attempt accepts: after the attempt was read with its lease and the part's checks, before the
-    * part renews the lease. */
-  case Part
-  /** A commit whose content is the declared one: after its compare-and-set of the head, before the head moves. */
-  case Commit
-}
-
-/** What the in-memory archive ([[DummyArchive]]) keeps of part uploads (slice F6 of the storage ports): [[UploadStore]]
+/** What the in-memory archive ([[MemoryArchive]]) keeps of part uploads (slice F6 of the storage ports): [[UploadStore]]
   * as PostgresUploads keeps it, stated again by hand. Where the protocol decides without stored state the two apply
   * one function ([[Uploads]]: the checks of a declaration and of a part, the limits' arithmetic, the commit's
   * comparison, what an attempt answers); what PostgreSQL's statements and keys decide is stated again here, and
@@ -34,13 +26,17 @@ enum UploadPoint {
   * sweep. That is this archive's own way, the least it has to do, and it is not held to it: the port lets a store
   * remove them when the attempt ends, and no case asserts that an ended attempt still holds them here before the
   * sweep (StorageMaintenanceContract asserts that none is left after it). */
-final class MemoryUploads(archive: MemoryUploads.Archive) {
+private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
   import MemoryUploads.*
+  protected def opening(): Unit = ()
+  protected def appending(): Unit = ()
+  protected def committing(): Unit = ()
+  protected def leaseChanged(id: UUID,until: Option[Instant]): Unit = ()
   /** One accepted part: its stored messages and its raw lines. */
-  private final case class Part(messages: List[Message],raw: String)
+  private[chronicle] final case class Part(messages: List[Message],raw: String)
   /** The head an attempt appends to: its messages, its raw and the number of its records. */
-  private final case class Base(messages: List[Message],raw: String,rawBytes: Long,records: Int)
-  private final class Record(val id: UUID,val owner: String,val key: String,val requestId: UUID,val number: Int,val session: UUID,val declaration: UploadOpen,val digest: String,
+  private[chronicle] final case class Base(messages: List[Message],raw: String,rawBytes: Long,records: Int)
+  private[chronicle] final class Record(val id: UUID,val owner: String,val key: String,val requestId: UUID,val number: Int,val session: UUID,val declaration: UploadOpen,val digest: String,
       val epoch: UUID,base: Option[Base],var expires: Instant) extends UploadAttempt {
     var phase: UploadPhase = UploadPhase.Open
     var failure: Option[String] = None
@@ -77,16 +73,12 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
     def revision: IngestRequest = Uploads.envelope(declaration).copy(messages=base.toList.flatMap(_.messages)++received.flatMap(_.messages),
       files=List(RawFile(declaration.rawPath,declaration.digest,base.fold("")(_.raw)+received.map(_.raw).mkString)))
   }
-  private val attempts=mutable.LinkedHashMap.empty[UUID,Record]
-  /** The lease ends, readable without the archive's monitor: a case moves the store's clock past one while a unit is
-    * held inside the monitor (ContractStore.passLease). */
-  private val leases=new java.util.concurrent.ConcurrentHashMap[UUID,Instant]
-  def leaseEnd(id: UUID): Option[Instant] = Option(leases.get(id))
-  private def leased(a: Record,until: Instant): Unit = { a.expires=until; leases.put(a.id,until); () }
+  private[chronicle] val attempts=mutable.LinkedHashMap.empty[UUID,Record]
+  private def leased(a: Record,until: Instant): Unit = { a.expires=until; leaseChanged(a.id,Some(until)) }
 
   /** The lease has ended by the store's clock (`expires_at<=clock_timestamp()`), whatever the attempt's phase says. */
   private def ended(a: Record): Boolean = !a.expires.isAfter(archive.reading)
-  private def live(a: Record): Boolean = a.phase==UploadPhase.Open && !ended(a)
+  private[chronicle] def live(a: Record): Boolean = a.phase==UploadPhase.Open && !ended(a)
   private def expire(a: Record): Unit = { a.phase=UploadPhase.Expired; a.terminal=Some(archive.now) }
   private def of(owner: String,key: String): Iterator[Record] = attempts.valuesIterator.filter(a => a.owner==owner && a.key==key)
   private def state(config: Config,a: Record): UploadState = Uploads.state(a,UploadPolicy.limits(config))
@@ -134,7 +126,7 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
               }.getOrElse(throw Uploads.baseMismatch)
             }
             Uploads.withinOwnerBound(attempts.valuesIterator.count(a => a.owner==owner && live(a)),policy)
-            archive.at(UploadPoint.Open)
+            opening()
             // Nothing refuses the open from here on.
             standing.foreach(expire)
             val number=of(owner,key).filter(_.requestId==open.requestId).map(_.number).maxOption.getOrElse(0)+1
@@ -160,7 +152,7 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
           Uploads.admitted(config,a,part,content)
           // A message id is unique in the revision (PostgreSQL: the epoch's unique key).
           if(content.messages.exists(message => a.messageIds(message.id))) throw Uploads.duplicateIds
-          archive.at(UploadPoint.Part)
+          appending()
           // The renewal: only while the lease still runs when the part takes effect. Nothing of the part is written
           // before it, so a part that cannot renew leaves nothing.
           if(ended(a)) throw Uploads.expired
@@ -194,7 +186,7 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
       val source=archive.source(owner,a.key)
       Uploads.unpurged(source.exists(_.purged))
       Uploads.unmoved(source.fold(0)(_.revision),source.forall(_.id==a.session),a.declaration)
-      archive.at(UploadPoint.Commit)
+      committing()
       val receipt=archive.switch(owner,a.key,a.session,a.revision,a.epoch,a.declaration.requestId,a.digest)
       // What the attempt received is the revision's now: it owns nothing, and nothing of it is left to remove.
       a.received=Vector.empty; a.owns=false; a.cleaned=true
@@ -236,15 +228,11 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
     }
     val horizon=archive.now.minusNanos(Uploads.retention.toNanos)
     val retired=attempts.valuesIterator.filter(a => a.cleaned && Set(UploadPhase.Aborted,UploadPhase.Expired,UploadPhase.Failed)(a.phase) && a.terminal.exists(_.isBefore(horizon))).map(_.id).toList
-    attempts--=retired; retired.foreach(leases.remove)
+    attempts--=retired; retired.foreach(id => leaseChanged(id,None))
   }
 
-  // What a case reads of the attempts beside the port (ContractStore's upload hooks).
-  def record(id: UUID): Option[UploadRecord] = attempts.get(id).map(a => UploadRecord(a.number,a.phase,a.cleaned))
-  def receivedMessages(id: UUID): Int = attempts.get(id).filter(_.owns).fold(0)(_.received.map(_.messages.size).sum)
-  def liveOf(owner: String): Int = attempts.valuesIterator.count(a => a.owner==owner && live(a))
 }
-object MemoryUploads {
+private[chronicle] object MemoryUploads {
   /** A source as an attempt finds it: its id, its head revision, whether it is purged. */
   final case class Source(id: UUID,revision: Int,purged: Boolean)
   /** What the uploads read and change of the archive that keeps them. */
@@ -265,7 +253,5 @@ object MemoryUploads {
       * as `session` when it has none), stored in `epoch`; the jobs switch; the receipt is stored under the request id
       * with `digest`. */
     def switch(owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String): IngestReceipt
-    /** A case's hold of the unit at `point` (ContractStore.held). */
-    def at(point: UploadPoint): Unit
   }
 }
