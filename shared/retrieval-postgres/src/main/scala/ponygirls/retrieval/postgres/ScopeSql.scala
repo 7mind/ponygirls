@@ -13,7 +13,7 @@ private[postgres] object ScopeSql {
   }
   val audience = "EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=ANY(string_to_array(?,',')))"
 
-  private def filter(leaf: AttributeFilter.Leaf): RetrievalPlan = {
+  private[postgres] def filter(leaf: AttributeFilter.Leaf): RetrievalPlan = {
     def exists(key: AttributeKey,predicate: String,args: List[Value]): RetrievalPlan =
       RetrievalPlan(s"EXISTS(SELECT 1 FROM pony_retrieval_attributes f WHERE f.namespace=s.namespace AND f.source_id=s.id AND f.key=?$predicate)",key.value::args)
     leaf match {
@@ -25,9 +25,10 @@ private[postgres] object ScopeSql {
         exists(key,bounds.map(_._1).mkString,bounds.map(_._2))
     }
   }
-  private def filters(input: Vector[AttributeFilter]): RetrievalPlan = {
+  private def filters(input: Vector[AttributeFilter],batched: Boolean): RetrievalPlan = {
     import AttributeFilter.Step.*
     val program=AttributeFilter.compile(input)
+    if(batched) RankingRead.checkScopeOperands(program)
     if(program.steps.forall(_.isInstanceOf[Atom]) && program.roots.forall(_>0)) {
       val tests=program.steps.collect { case Atom(leaf) => filter(leaf) }
       RetrievalPlan(tests.map(t => " AND "+t.sql).mkString,tests.toList.flatMap(_.args))
@@ -73,20 +74,49 @@ private[postgres] object ScopeSql {
           AND sha256(peer.group_key)=sha256(m.group_key) AND peer.group_key=m.group_key
         WHERE m.namespace=r.namespace AND sha256(m.account)=sha256(r.account) AND m.account=r.account)))"""
 
-  def sources(ns: String,scope: RetrievalScope,byId: Boolean): RetrievalPlan = {
+  def sources(ns: String,scope: RetrievalScope,byId: Boolean): RetrievalPlan = sources(ns,scope,byId,batched=false)
+  def rankedSources(ns: String,scope: RetrievalScope): RetrievalPlan = sources(ns,scope,byId=false,batched=true)
+
+  private val KeysPerBatch=64
+  private val KeyBytesPerBatch=1024*1024
+  private def keyRelation(values: Set[String]): RetrievalPlan = {
+    val batches=Vector.newBuilder[String]
+    val batch=new StringBuilder
+    var keys=0
+    def flush(): Unit = if(keys!=0) { batches+=batch.result(); batch.clear(); keys=0 }
+    values.iterator.map(key).foreach { encoded =>
+      if(keys==KeysPerBatch || batch.length.toLong+1+encoded.length>KeyBytesPerBatch) flush()
+      if(keys!=0) batch.append(',')
+      batch.append(encoded); keys+=1
+    }
+    flush()
+    val args=batches.result()
+    if(args.isEmpty) RetrievalPlan("SELECT NULL::text WHERE false",Nil)
+    else RetrievalPlan(s"SELECT id FROM (VALUES ${args.map(_ => "(?::text)").mkString(",")}) batches(encoded)"+
+      " CROSS JOIN LATERAL unnest(string_to_array(encoded,',')) wanted(id)",args.toList)
+  }
+  private def sources(ns: String,scope: RetrievalScope,byId: Boolean,batched: Boolean): RetrievalPlan = {
     EpochSeconds.check(scope.now)
     val base="pony_retrieval_sources s"
     val (from,fromArgs,admission,admissionArgs)=scope.admission match {
+      case labels: Principals if batched =>
+        Principals.check(labels)
+        val keys=keyRelation(labels.values)
+        (base,Nil,s" AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal IN (${keys.sql}))",keys.args)
       case labels: Principals => (base,List.empty[Value]," AND "+audience,List[Value](principals(labels)))
       case SourceAdmission.Reader(reader) if byId || scope.among.nonEmpty => (base,Nil,targetedReader,List[Value](account(reader)))
       case SourceAdmission.Reader(reader) => (readerSources,List[Value](ns,account(reader)),"",Nil)
     }
-    val compiled=filters(scope.filters)
-    val among=scope.among.map { ids => RetrievalPlan(
-      " AND s.id IN (SELECT id FROM unnest(string_to_array(?,',')) AS wanted_ids(id))",
-      List(ids.values.iterator.map(key).toList.sorted.mkString(","))) }
-    RetrievalPlan(s"SELECT s.* FROM $from WHERE s.namespace=? AND s.head_generation<>'' AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?)"+
-      admission+compiled.sql+among.fold("")(_.sql),fromArgs++List[Value](ns,scope.includeArchived,scope.now.value)++admissionArgs++compiled.args++among.toList.flatMap(_.args))
+    val compiled=filters(scope.filters,batched)
+    val among=scope.among.map { ids =>
+      val relation=if(batched) keyRelation(ids.values) else RetrievalPlan("SELECT id FROM unnest(string_to_array(?,',')) AS wanted_ids(id)",
+        List(ids.values.iterator.map(key).toList.sorted.mkString(",")))
+      relation.copy(sql=s" AND s.id IN (${relation.sql})")
+    }
+    val predicate=RetrievalPlan(s"SELECT s.* FROM $from WHERE s.namespace=? AND s.head_generation<>'' AND s.eligible AND (? OR NOT s.archived) AND (s.expires_at IS NULL OR s.expires_at>?)"+
+      admission+compiled.sql,fromArgs++List[Value](ns,scope.includeArchived,scope.now.value)++admissionArgs++compiled.args)
+    val source=if(batched) RankingRead.indivisible(predicate) else predicate
+    RetrievalPlan(source.sql+among.fold("")(_.sql),source.args++among.toList.flatMap(_.args))
   }
 
   def setEnabled(c: Connection,ns: String,name: String,enabled: Boolean): Unit = {

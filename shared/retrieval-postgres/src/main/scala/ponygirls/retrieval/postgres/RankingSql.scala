@@ -1,0 +1,239 @@
+package ponygirls.retrieval.postgres
+
+import ponygirls.retrieval.*
+import ponygirls.retrieval.lexical.{Clause,Credit,LexPlan,Predicate,TermPlan,WordCandidates}
+
+/** The exact read baseline. All relations below are local to the same selection statement. */
+private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexing: Boolean,allowed: String => String) {
+  import Jdbc.*
+
+  private val tie="source_key,ordinal,chunk_key"
+  private val byOrdinal="ordinal,chunk_key"
+  private val byDistance=s"distance,$tie"
+  private val byCredit=s"credit DESC,$tie"
+  private val pieceColumns="source_id,source_key,version,publication,ordinal,chunk_id,chunk_key"
+  private val ClauseFramingBytes=64L
+  private def rawKey(col: String): String = s"decode(translate($col,'-_','+/')||repeat('=',(4-length($col)%4)%4),'base64')"
+  private def sourceKey(order: SourceOrder): String = order match {
+    case SourceOrder.Encoded => "convert_to(s.id,'UTF8')"
+    case SourceOrder.Utf8 => rawKey("s.id")
+  }
+  private def scoped(scope: RetrievalScope,order: SourceOrder): RetrievalPlan = {
+    val sources=ScopeSql.rankedSources(ns,scope)
+    sources.copy(sql=s"SELECT s.*,${sourceKey(order)} AS source_key FROM (${sources.sql}) s")
+  }
+  private val heads=s"SELECT s.* FROM scoped s WHERE ${allowed("s.owner_keys")}"
+  private def publications(compatible: String): String =
+    s"""SELECT s.*,g.id AS publication,g.version AS installed_version,g.profile AS installed_profile,$compatible AS compatible
+      FROM scoped s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published AND g.source_id=s.id
+      WHERE ${allowed("g.owner_keys")}"""
+
+  private final case class Pieces(table: String, sources: String, version: String, pin: String, joinOn: String) {
+    def from: String = s"pony_retrieval_$table ch JOIN $sources s ON ch.namespace=s.namespace AND ch.source_id=s.id AND $joinOn"
+    def identity: String = s"s.id AS source_id,s.source_key,$version AS version,$pin AS publication,ch.ordinal,ch.chunk_id,${rawKey("ch.chunk_id")} AS chunk_key"
+  }
+  private val headPieces=Pieces("head_chunks","heads","s.version","NULL::text",if(controlsIndexing) "NOT s.head_parked" else "true")
+  private val parkedPieces=Pieces("parked_chunks","heads","s.version","NULL::text","s.head_parked")
+  private val installedPieces=Pieces("chunks","publications","s.installed_version","s.publication","ch.generation=s.publication")
+  private val allHeads=List(headPieces)++Option.when(controlsIndexing)(parkedPieces)
+
+  private def union(branches: List[RetrievalPlan]): RetrievalPlan = RetrievalPlan(branches.map(_.sql).mkString(" UNION ALL "),branches.flatMap(_.args))
+  private def exclusion(terms: Vector[TermPlan]): RetrievalPlan = {
+    val effective=terms.map(_.plan).filter(_.effective).distinct
+    if(effective.isEmpty) RetrievalPlan("false",Nil)
+    else {
+      val branches=effective.flatMap(_.predicate match { case Predicate.AnyOf(clauses) => clauses; case _ => Vector.empty })
+      val programs=List.newBuilder[RetrievalPlan]
+      val batch=Vector.newBuilder[Clause]
+      var estimated=0L
+      def flush(): Unit = if(estimated!=0L) {
+        val program=new LexicalProgram(LexPlan(effective.head.rule,Predicate.AnyOf(batch.result()),Credit.Const(0)))
+        programs+=RetrievalPlan(s"(${program.narrow.sql} AND ${program.evaluation.sql} IS NOT NULL)",
+          program.narrow.args++program.evaluation.args)
+        batch.clear(); estimated=0L
+      }
+      branches.foreach { clause =>
+        val weight=ClauseFramingBytes+(clause.positive.iterator++clause.forbidden.iterator)
+          .flatMap(_.spellings).flatMap(_.terms).map(t => ClauseFramingBytes+4L*t.text.length).sum
+        if(estimated+weight>RankingRead.InputBatchBytes) flush()
+        batch+=clause; estimated+=weight
+      }
+      flush()
+      val individual=programs.result()
+      if(individual.isEmpty) RetrievalPlan("false",Nil)
+      else RetrievalPlan(individual.map(_.sql).mkString(" OR "),individual.flatMap(_.args))
+    }
+  }
+  private def matched(pieces: Pieces, word: LexicalProgram, columns: String, admissible: String, positive: Boolean): RetrievalPlan =
+    RetrievalPlan(s"""SELECT $columns,word.credit FROM ${pieces.from}
+      CROSS JOIN LATERAL(SELECT ${word.evaluation.sql} AS credit OFFSET 0) word
+      WHERE $admissible AND ${word.narrow.sql} AND word.credit ${if(positive) ">0" else "IS NOT NULL"}""",word.evaluation.args++word.narrow.args)
+
+  private def lexical(request: RankRequest,sources: RetrievalPlan): RetrievalPlan = {
+    val plan=request.plan.get
+    val word=new LexicalProgram(plan)
+    val matching=union(allHeads.map(p => matched(p,word,p.identity,"true",false)))
+    val bounded=if(request.policy==WordCandidates.BoundedPieces && plan.effective) {
+      s""",eligible AS (SELECT * FROM (
+        SELECT matched.*,row_number() OVER(PARTITION BY source_key ORDER BY $byOrdinal) AS first_match FROM matched
+      ) ordinals WHERE first_match<=${WordCandidates.PerSession} OR (SELECT count(*) FROM matched)<=${WordCandidates.LexicalLimit})"""
+    } else ",eligible AS (SELECT * FROM matched)"
+    val sql=s"""WITH scoped AS MATERIALIZED(${sources.sql}),heads AS MATERIALIZED($heads),matched AS MATERIALIZED(${matching.sql})$bounded,
+      scored AS (SELECT *,credit::float8 AS score,NULL::float8 AS distance,true AS matched FROM eligible),
+      vector_stats AS (SELECT true AS complete,NULL::bigint AS leg_rows)"""
+    page(request,RetrievalPlan(sql,sources.args++matching.args),"credit DESC","credit DESC")
+  }
+
+  private def semantic(request: RankRequest,sources: RetrievalPlan,profile: RetrievalProfile,wanted: VectorText): RetrievalPlan = {
+    val hybrid=request.mode==RetrievalMode.Hybrid
+    val compatible="g.profile=? AND g.space=?"
+    val pub=publications(s"($compatible)")
+    // pgvector's float accumulators can overflow or underflow on legal stored float32 values.
+    // Accumulate products in float8 (also for the norm); the full finite float32 range fits at this dimension bound.
+    val distance=s"""CASE WHEN ch.profile=s.installed_profile AND vector_dims(ch.embedding)=${profile.space.dimensions} THEN
+      (SELECT 1::float8-greatest(-1::float8,least(1::float8,dot/denom)) FROM (
+        SELECT sum(a::float8*b::float8) AS dot,sqrt(sum(a::float8*a::float8)*sum(b::float8*b::float8)) AS denom
+        FROM unnest(ch.embedding::real[],(SELECT coords FROM wanted)) ab(a,b)
+      ) norm WHERE denom>0) END"""
+    val vectorPool=request.window match {
+      case SemanticWindow.Chunks => "SELECT * FROM vector_universe WHERE distance IS NOT NULL"
+      case SemanticWindow.Sources => s"SELECT DISTINCT ON(source_key) * FROM vector_universe WHERE distance IS NOT NULL ORDER BY source_key,distance,$byOrdinal"
+    }
+    val complete=request.scan match {
+      case RankRequest.SemanticScan.BestEffort => "true"
+      case RankRequest.SemanticScan.Completed => "NOT EXISTS(SELECT 1 FROM vector_universe WHERE distance IS NULL)"
+    }
+    val vectors=s"""publications AS MATERIALIZED($pub),wanted AS MATERIALIZED(SELECT (?::vector)::real[] AS coords),
+      vector_universe AS MATERIALIZED(SELECT ch.id,${installedPieces.identity},$distance AS distance FROM ${installedPieces.from} WHERE s.compatible),
+      nearest AS MATERIALIZED(SELECT id FROM ($vectorPool) pool ORDER BY $byDistance LIMIT $legSize)"""
+    val plan=Option.when(hybrid)(request.plan).flatten
+    val program=plan.map(new LexicalProgram(_))
+    val words=program.filter(_ => plan.exists(_.effective)).map { word =>
+      val bounded=request.policy==WordCandidates.BoundedPieces
+      val reach=if(request.reach==HybridReach.Embedded) "s.compatible" else "true"
+      val found=matched(installedPieces,word,s"ch.id,${installedPieces.identity}",reach,!bounded)
+      val probe=if(bounded) s" LIMIT ${WordCandidates.HybridLimit+1}" else ""
+      val guard=if(bounded) s"WHERE (SELECT count(*) FROM word_matches)<=${WordCandidates.HybridLimit}" else ""
+      RetrievalPlan(s""",word_matches AS ${if(bounded) "MATERIALIZED" else "NOT MATERIALIZED"} (${found.sql}$probe),
+        words AS (SELECT id FROM word_matches $guard ORDER BY $byCredit LIMIT $legSize)""",found.args)
+    }
+    val unionIds="SELECT id FROM nearest"+words.fold("")(_ => " UNION SELECT id FROM words")
+    val evaluation=program.fold(RetrievalPlan("NULL::bigint",Nil))(_.evaluation)
+    val veto=exclusion(request.excluded)
+    val candidates=s"""candidates AS MATERIALIZED(
+      SELECT ${installedPieces.identity},s.compatible,v.distance,${evaluation.sql} AS word_credit
+      FROM ($unionIds) ids JOIN pony_retrieval_chunks ch ON ch.namespace=? AND ch.id=ids.id
+      JOIN publications s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.publication=ch.generation
+      LEFT JOIN vector_universe v ON v.id=ch.id
+      WHERE NOT (${veto.sql})),
+      credited AS (SELECT *,coalesce(word_credit,0) AS credit,word_credit IS NOT NULL AS matched FROM candidates)"""
+    val k=CandidatePolicy.reciprocalRankConstant
+    val score=if(hybrid) s"""numbered AS (
+        SELECT *,row_number() OVER(ORDER BY $byCredit) AS lr,row_number() OVER(ORDER BY distance NULLS LAST,$tie) AS vr FROM credited),
+      scored AS (SELECT *,CASE WHEN credit>0 THEN 1::float8/($k+lr) ELSE 0::float8 END +
+        CASE WHEN distance IS NOT NULL THEN 1::float8/($k+vr) ELSE 0::float8 END AS score FROM numbered)"""
+    else "scored AS (SELECT *,1::float8-distance AS score FROM credited)"
+    // A compatible word-only candidate must still have a real distance, even on a best-effort vector leg.
+    val wordDistances=if(hybrid) " AND NOT EXISTS(SELECT 1 FROM candidates WHERE compatible AND distance IS NULL)" else ""
+    val stats=s"vector_stats AS MATERIALIZED(SELECT $complete$wordDistances AS complete,(SELECT count(*) FROM nearest) AS leg_rows)"
+    page(request,RetrievalPlan(s"WITH scoped AS MATERIALIZED(${sources.sql}),$vectors${words.fold("")(_.sql)},$candidates,$score,$stats",
+      sources.args++List[Value](profile.id,profile.space.id,wanted)++words.toList.flatMap(_.args)++evaluation.args++List(ns)++veto.args),
+      if(hybrid) "score DESC" else "distance","score DESC")
+  }
+
+  private def page(request: RankRequest,ranked: RetrievalPlan,witness: String,group: String): RetrievalPlan = {
+    val cut=request.page match {
+      case RankPage.WholeWindow => ""
+      case RankPage.Page(offset,limit) => s" LIMIT $limit OFFSET $offset"
+    }
+    ranked.copy(sql=ranked.sql+s""",placed AS MATERIALIZED (
+        SELECT *,row_number() OVER(PARTITION BY source_key ORDER BY $witness,$byOrdinal) AS place FROM scored),
+      leaders AS MATERIALIZED (SELECT source_key,score,credit FROM placed WHERE place=1),
+      picked AS (SELECT source_key,row_number() OVER(ORDER BY $group,source_key) AS page_order
+        FROM leaders ORDER BY $group,source_key$cut),
+      result AS (SELECT $pieceColumns,matched,credit,distance,score,place,page_order FROM picked JOIN placed USING(source_key)
+        WHERE place<=${request.perSource})
+      SELECT stats.*,total,result.* FROM vector_stats stats CROSS JOIN (SELECT count(*) AS total FROM leaders) counted
+      LEFT JOIN result ON stats.complete""")
+  }
+
+  def rank(request: RankRequest,profile: Option[RetrievalProfile],vector: Option[List[Double]]): RetrievalPlan = {
+    val sources=scoped(request.scope,request.sourceOrder)
+    if(request.mode==RetrievalMode.Lexical) lexical(request,sources)
+    else {
+      val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
+      val values=vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed))
+      semantic(request,sources,p,VectorText(ponygirls.retrieval.postgres.Vectors.sql(values,p.space.dimensions)))
+    }
+  }
+
+  // One dependency-order program for scope and all clause filters, including shared routed roots. Keep each
+  // source's registers local to its row; project the flags once rather than evaluating shared atoms per clause.
+  private def memberScope(request: MembersRequest): RetrievalPlan = {
+    val groups=request.scope.filters +: request.clauses.map(_.filters)
+    if(groups.tail.forall(_.isEmpty)) {
+      val sources=scoped(request.scope,request.sourceOrder)
+      sources.copy(sql=s"SELECT selected.*,array_fill(true,ARRAY[${groups.size}]) AS permits FROM (${sources.sql}) selected")
+    } else {
+      import AttributeFilter.Step.*
+      val sources=scoped(request.scope.copy(filters=Vector.empty),request.sourceOrder)
+      val scopeProgram=AttributeFilter.compile(groups.head)
+      RankingRead.checkScopeOperands(scopeProgram)
+      val program=AttributeFilter.compile(groups.flatten)
+      val atoms=Vector.newBuilder[RetrievalPlan]
+      var number=0
+      val code=program.steps.map {
+        case Atom(leaf) => number+=1; atoms+=ScopeSql.filter(leaf); (number,0,0)
+        case Both(left,right) => (left,right,1)
+        case Either(left,right) => (left,right,0)
+      }
+      val clauseTests=atoms.result()
+      val scopeLeaves=scopeProgram.steps.collect { case Atom(leaf) => leaf }
+      val unionLeaves=program.steps.collect { case Atom(leaf) => leaf }
+      val tests=unionLeaves.zip(clauseTests).map { (leaf,test) =>
+        if(scopeLeaves.exists(_ eq leaf)) RankingRead.indivisible(test) else test
+      }
+      val grouped=groups.zipWithIndex.flatMap((fs,i) => Vector.fill(fs.size)(i+1))
+      val sql=s"""SELECT s.*,flags.permits FROM (${sources.sql}) s CROSS JOIN LATERAL (
+        WITH RECURSIVE input(atoms,lhs,rhs,is_and) AS MATERIALIZED (
+          SELECT ${tests.map(_.sql).mkString("ARRAY[",",","]")},${RankingRead.indivisible("?::int[],?::int[],?::int[]")}),
+        state(pc,regs) AS (SELECT 1,ARRAY[]::bool[] UNION ALL
+          SELECT pc+1,regs || CASE WHEN rhs[pc]=0 THEN atoms[lhs[pc]]
+            WHEN is_and[pc]=1 THEN (regs[abs(lhs[pc])]<>(lhs[pc]<0)) AND (regs[abs(rhs[pc])]<>(rhs[pc]<0))
+            ELSE (regs[abs(lhs[pc])]<>(lhs[pc]<0)) OR (regs[abs(rhs[pc])]<>(rhs[pc]<0)) END
+          FROM state CROSS JOIN input WHERE pc<=cardinality(lhs))
+        SELECT ARRAY(SELECT coalesce(bool_and(regs[abs(ref)]<>(ref<0)),true)
+          FROM generate_series(1,${groups.size}) AS g(i) LEFT JOIN unnest(${RankingRead.indivisible("?::int[],?::int[]")}) AS roots(kind,ref) ON kind=i
+          GROUP BY i ORDER BY i) AS permits
+        FROM state CROSS JOIN input WHERE pc=cardinality(lhs)+1 OFFSET 0) flags WHERE flags.permits[1]"""
+      RetrievalPlan(sql,sources.args++tests.toList.flatMap(_.args)++List(Ints(code.map(_._1)),Ints(code.map(_._2)),Ints(code.map(_._3)),Ints(grouped),Ints(program.roots)))
+    }
+  }
+
+  def members(request: MembersRequest): RetrievalPlan = {
+    val sources=memberScope(request)
+    val isHead=request.corpus==ValueCorpus.Heads
+    val selected=if(isHead) s"heads AS MATERIALIZED($heads)" else s"publications AS MATERIALIZED(${publications("false")})"
+    val tables=if(isHead) allHeads else List(installedPieces)
+    val clauses=request.clauses.zipWithIndex.collect { case (clause,i) if clause.plan.plan.effective =>
+      val word=new LexicalProgram(clause.plan.plan)
+      val excluded=exclusion(clause.excluded)
+      val branches=tables.map { t =>
+        val admitted=s"s.permits[${i+2}]"
+        val branch=matched(t,word,t.identity,admitted,false)
+        if(excluded.args.isEmpty) branch
+        else {
+          // A hit on any piece of the selected head vetoes the whole head for this clause.
+          val veto=if(isHead) s"""NOT EXISTS (SELECT 1 FROM pony_retrieval_${t.table} ch
+            WHERE ch.namespace=s.namespace AND ch.source_id=s.id AND (${excluded.sql}))""" else s"NOT (${excluded.sql})"
+          RetrievalPlan(s"${branch.sql} AND $veto",branch.args++excluded.args)
+        }
+      }
+      val matching=union(branches)
+      matching.copy(sql=s"(SELECT DISTINCT ON(source_key) $pieceColumns,$i AS clause FROM (${matching.sql}) matched ORDER BY source_key,$byOrdinal)")
+    }.toList
+    val choices=if(clauses.nonEmpty) union(clauses) else RetrievalPlan(
+      "SELECT NULL::text AS source_id,NULL::bytea AS source_key,NULL::text AS version,NULL::text AS publication,NULL::int AS ordinal,NULL::text AS chunk_id,NULL::bytea AS chunk_key,NULL::int AS clause WHERE false",Nil)
+    RetrievalPlan(s"WITH scoped AS MATERIALIZED(${sources.sql}),$selected ${choices.sql}",sources.args++choices.args)
+  }
+}

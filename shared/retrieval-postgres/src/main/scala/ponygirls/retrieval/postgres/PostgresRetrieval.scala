@@ -634,6 +634,59 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     RetrievalPlan(s"""WITH gate AS MATERIALIZED(${g.sql}) SELECT gate.rule_ok,page.* FROM gate
       LEFT JOIN LATERAL(SELECT * FROM (${page.sql}) selected $gatedLimit) page ON true""",g.args++page.args)
   }
+  def rank(c: Connection,request: RankRequest,vector: Option[List[Double]]): Ranked = {
+    val time=request.deadline.start()
+    time.run {
+      transaction(c)
+      val lexical=request.mode==RetrievalMode.Lexical
+      val limit=RankRequest.rankingLimit(request.mode,candidatesPerLeg)
+      request.check(limit)
+      val plan=guardedPage(new RankingSql(ns,candidatesPerLeg,controlsIndexing,allowed).rank(request,profile,vector))
+      val refs=List.newBuilder[RankedRef]
+      var totals=Option.empty[(Long,Long)]
+      RankingRead.stream(c,plan,"page.page_order,page.place",time) { r =>
+        requireRule(r.getBoolean("rule_ok"))
+        if(!r.getBoolean("complete")) throw RetrievalError.unavailable(UnavailableReason.Incomplete)
+        if(totals.isEmpty) totals=Some(r.getLong("total") -> r.getLong("leg_rows"))
+        Option(r.getString("source_id")).foreach { id =>
+          val d=r.getDouble("distance")
+          val distance=Option.unless(r.wasNull())(d)
+          refs+=RankedRef(unkey(id),unkey(r.getString("version")),Option(r.getString("publication")),r.getInt("ordinal"),
+            unkey(r.getString("chunk_id")),r.getBoolean("matched"),r.getLong("credit"),distance,r.getDouble("score"),r.getInt("place"))
+        }
+      }
+      val (total,rows)=totals.getOrElse(throw new IllegalStateException("ranking selection did not return its totals"))
+      Ranked(refs.result(),total,if(lexical) CountScope.ExactMatches else CountScope.CandidateWindow,
+        Option.unless(lexical)(limit),Option.unless(lexical)(rows))
+    }
+  }
+  def members[A](c: Connection,request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = {
+    val time=request.deadline.start()
+    time.run {
+      transaction(c)
+      request.check()
+      val plan=guardedPage(new RankingSql(ns,candidatesPerLeg,controlsIndexing,allowed).members(request))
+      var result=initial
+      var group=Option.empty[(String,String,Option[String])]
+      val matches=Vector.newBuilder[MemberMatch]
+      def deliver(): Unit = group.foreach { (id,version,pin) =>
+        result=time.run(append(result,MemberRef(unkey(id),version,pin,matches.result())))
+        matches.clear()
+      }
+      RankingRead.stream(c,plan,"page.source_key,page.clause",time) { r =>
+        requireRule(r.getBoolean("rule_ok"))
+        Option(r.getString("source_id")).foreach { id =>
+          if(!group.exists(_._1==id)) {
+            deliver()
+            group=Some((id,unkey(r.getString("version")),Option(r.getString("publication"))))
+          }
+          matches+=MemberMatch(r.getInt("clause"),r.getInt("ordinal"),unkey(r.getString("chunk_id")))
+        }
+      }
+      deliver()
+      result
+    }
+  }
   private[postgres] def valuesPlan(query: ValuesQuery): RetrievalPlan = guardedPage(ValuePages.values(ns,query,allowed("g.owner_keys")))
   def values(c: Connection,query: ValuesQuery): List[ValueCount] = {
     transaction(c)
@@ -754,8 +807,8 @@ object PostgresRetrieval {
   * reads the state at its own start; the calls of a claim lock the rows they read until the transaction ends, so they
   * wait for a transaction that writes those rows, and it for them. */
 private class ReadView(index: PostgresRetrieval,c: Connection) extends RetrievalReads {
-  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
-  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = index.rank(c,request,vector)
+  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = index.members(c,request,initial)(append)
 
   def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = index.accepted(c,claim,firstOrdinal,count)
   def requireCurrent(claim: WorkClaim): Unit = index.requireCurrent(c,claim)
