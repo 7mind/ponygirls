@@ -101,9 +101,10 @@ matched by substring, regular expression, literal sentence, length or hash.
   depending on state.
 - Keep a format that a program parses, and a limit that a consumer or a
   written convention sets (the maximal length of a command description): any
-  wording within the limit passes. The keys, flags and value lists of a
-  structure that a consumer outside the code under test reads (a model, a
-  client, a stored file) are such a format, not a mirror.
+  wording within the limit passes. The keys, flags and values that a
+  consumer outside the code under test requires (a model, a client, a stored
+  file) are such a format, not a mirror; a list that the consumer merely
+  shows or enumerates is not.
 - Keep a comparison of whole messages that tells one refusal from another:
   a rule is under test. Locate by a name where one exists; list the rest.
 - Before deleting a whole wording test, look inside for facts that are not
@@ -158,8 +159,9 @@ the source cleanup, and all nine had to be restored.
 
 - A receipt is a file written to a check's output only to be archived. Show
   that no process reads it by a search of every repository that consumes the
-  check's outputs. A search does not find a person who reads it: where one
-  may, ask the owner or leave it [hypothesis]. Remove it with the bookkeeping
+  check's outputs. A search finds neither a person who reads it nor a
+  consumer set up outside the repositories: where either may exist, ask the
+  owner or leave it [hypothesis]. Remove it with the bookkeeping
   that only fills it: lists of passed names, pinned counts, source hashes.
   Readers were found twice: a script read a counts file, and another check
   matched a log marker.
