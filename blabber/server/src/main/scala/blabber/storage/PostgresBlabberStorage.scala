@@ -12,7 +12,7 @@ import ponygirls.auth.{AccountSql, ConnectionTransactions, DeclaredInstallation,
 import ponygirls.retrieval.{AdoptedManifest, AdoptionHistory, EmbeddingSpace, IndexProbe, ManifestLedger, ModelReadingsStore, ModelReadingsWriter, RetrievalProfile,
   RetrievalStore}
 import ponygirls.retrieval.postgres.{PostgresLexicalRebuild, PostgresManifestLedger, PostgresModelReadings, PostgresRetrieval, RetrievalTransactions, SemanticScan}
-import ponygirls.runtime.{JdbcDatabase, Migration}
+import ponygirls.runtime.{JdbcDatabase, Migration, RuntimeFailure}
 import scala.util.Using
 
 /** Blabber's storage in one PostgreSQL database: the chat tables, the shared account tables and the shared retrieval
@@ -69,13 +69,14 @@ final class PostgresBlabberStorage(database: JdbcDatabase, retrieval: PostgresRe
     * `record` runs in the transaction that initialises the index, after the index's initialisation, so after the
     * transaction has taken the library's lock (the library's lock before the ledger's). The profile's row, its vector
     * index and what `record` writes are committed together or not at all. */
-  private def migrate(record: ManifestLedger => Unit, reportEmpty: Boolean): IO[Unit] =
-     PostgresBlabberStorage.schema(database) *> database.transaction(PostgresRetrieval.migrate) *>
-      PostgresLexicalRebuild.atStartup(retrieval.namespace,transactions(database),reportEmpty)(IO.println) *> database.transaction { c =>
-        PostgresTransfer.requireActive(c)
+  private def migrate(record: ManifestLedger => Unit, reportEmpty: Boolean): IO[Unit] = {
+    val start = PostgresBlabberStorage.startup(database)
+    PostgresBlabberStorage.schema(database) *> start.transaction(PostgresRetrieval.migrate) *>
+      PostgresLexicalRebuild.atStartup(retrieval.namespace, start, reportEmpty)(IO.println) *> start.transaction { c =>
         retrieval.initialize(c)
         record(PostgresBlabberStorage.ledger.on(c))
       }
+  }
 }
 
 object PostgresBlabberStorage {
@@ -104,15 +105,14 @@ object PostgresBlabberStorage {
   /** The models' readings of the index: the library's own tables (`pony_retrieval_model_*`) under its namespace. */
   private val modelReadings = new PostgresModelReadings(PostgresModelReadings.AdapterTables, SearchIndex.Namespace)
   /** The database as a start opens its index ([[StoreOpening]]), with the storages of [[apply]]. `saved` is one
-    * transaction that first brings the library's tables up to date as the library's README orders a start (the
-    * preferences' lock of an account-controlled index, then the library's), so that it finds the ledger's table
-    * whatever release laid the database out. `profiled` records in the transaction that registers the profile
+    * transaction that first brings the library's tables up to date, so that it finds the ledger's table whatever
+    * release laid the database out. All startup transactions take the schema lock before the preferences' lock.
+    * `profiled` records in the transaction that registers the profile
     * ([[PostgresBlabberStorage.migrate]]): from the index's initialisation on that transaction holds the library's
     * lock, so two starts make it one after the other, and the second reads what the first adopted. */
   def opening(database: JdbcDatabase, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing): StoreOpening = new StoreOpening {
     def unprofiled: IO[BlabberStorage] = { val built = PostgresBlabberStorage(database, policy, None, indexing, standing); built.migrate.as(built) }
-    def saved: IO[Option[AdoptedManifest]] = database.transaction { c =>
-      PostgresTransfer.requireActive(c)
+    def saved: IO[Option[AdoptedManifest]] = startup(database).transaction { c =>
       IndexingPreferenceSql.initialize(c)
       PostgresRetrieval.migrate(c)
       ledger.on(c).current
@@ -165,10 +165,20 @@ object PostgresBlabberStorage {
 
   private[storage] def schema(database: JdbcDatabase): IO[Unit] =
     database.transaction(PostgresTransfer.requireActive) *> IO.blocking(migrations)
-      .flatMap(database.migrate(Namespace, _)) *> database.transaction { c =>
-        PostgresTransfer.requireActive(c)
+      .flatMap(database.migrate(Namespace, _)).recoverWith {
+        // If retirement won the schema lock after the first check, the runtime refused its ledger marker.
+        case failure @ RuntimeFailure("migration-history-mismatch") =>
+          database.transaction(PostgresTransfer.requireActive) *> IO.raiseError(failure)
+      } *> startup(database).transaction { c =>
         AccountSql.initialize(c)
         ImperativeAccountSql.initialize(c)
         IndexingPreferenceSql.initialize(c)
       }
+
+  private def startup(database: JdbcDatabase): RetrievalTransactions = new RetrievalTransactions {
+    def transaction[A](run: Connection => A): IO[A] = database.transaction { c =>
+      PostgresTransfer.lockActive(c)
+      run(c)
+    }
+  }
 }
