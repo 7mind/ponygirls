@@ -55,7 +55,7 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
   }
   def checkpoint: Long = view.get(Checkpoint, ns).fold(0L)(_.columns.n1)
 
-  protected def preference(owners: Set[String]): (Map[String, Long], Boolean) = index.preferences match {
+  protected def preference(owners: Set[String]): (Map[String, Long], Boolean) = bounded { index.preferences match {
     case None => (Map.empty, true)
     case Some(wiring) =>
       val byKey = owners.iterator.map(owner => wiring.key(owner) -> owner).toMap
@@ -70,6 +70,8 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
       }.toMap
       val state = owners.iterator.map(o => o -> seen.getOrElse(o, (0L, wiring.defaultEnabled))).toVector
       (state.map((o, p) => o -> p._1).toMap, owners.nonEmpty && state.forall(_._2._2))
+  }
+
   }
 
   protected final case class Piece(chunk: InputChunk, vector: Option[List[Double]])

@@ -105,16 +105,21 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
 
   def visible(scope: Scope, key: String): SnapshotQuery = {
     val in = ScopeSql(scope, prefix)
-    SnapshotQuery(s"SELECT toUInt8(count() = 1) AS visible FROM sources WHERE key = {point:String} AND ${in.predicate}",
-      SnapshotTable("sources", Names.Source, key) :: in.tables, common ++ in.parameters ++ List("point" -> Parameter.Text(key)))
+    val pairs = manifest && scope.filters.steps.nonEmpty
+    val from = ManifestSql.heads("sources", pairs)
+    SnapshotQuery(s"SELECT toUInt8(count() = 1) AS visible FROM $from WHERE key = {point:String} AND ${in.predicate}",
+      SnapshotTable("sources", sourceKind, key) :: in.tables ++ Option.when(pairs)(ManifestSql.metadata(key + "/")).toList,
+      common ++ in.parameters ++ List("point" -> Parameter.Text(key)))
   }
   /** Only scoped head names may leave the server: denied and nonexistent ids contribute nothing to the reply. */
   def headNames(scope: Scope, ids: Vector[String], targeted: Boolean): SnapshotQuery = {
     val in = ScopeSql(scope.copy(among = Some(IdScope.Keys(ids))), prefix)
     // T3 binds each exact id once. Repeating it as a scan hint can exhaust the target even for a single id.
-    val sources = if (targeted) SnapshotTable.under("sources", Names.Source, ids.map(key).toList) else SnapshotTable("sources", Names.Source, prefix)
-    SnapshotQuery(s"SELECT JSONExtractString(body, 'generation') AS generation FROM sources WHERE ${in.predicate} AND generation != ''",
-      sources :: in.tables, common ++ in.parameters)
+    val sources = if (targeted) SnapshotTable.under("sources", sourceKind, ids.map(key).toList) else SnapshotTable("sources", sourceKind, prefix)
+    val pairs = manifest && scope.filters.steps.nonEmpty
+    val from = ManifestSql.heads("sources", pairs)
+    SnapshotQuery(s"SELECT JSONExtractString(body, 'generation') AS generation FROM $from WHERE ${in.predicate} AND generation != ''",
+      sources :: in.tables ++ Option.when(pairs)(ManifestSql.metadata(prefix)).toList, common ++ in.parameters)
   }
 
   /** For pages with their own deadline, every layout read is a statement that takes that bound. */
@@ -154,12 +159,14 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val in = ScopeSql(scope, prefix)
     val publications = corpus == ValueCorpus.Publications
     val readers = if (publications) {
-      s" AND key IN (SELECT key FROM publications WHERE ${allowedOr("a2", "1")})"
+      if (manifest) s" AND ${allowedOr("a2", "1")}"
+      else s" AND key IN (SELECT key FROM publications WHERE ${allowedOr("a2", "1")})"
     } else ""
-    val heads = s"${ValueSelection.Heads} AS (SELECT a1 FROM sources WHERE ${in.predicate}$readers)"
+    val from = ManifestSql.heads("sources", manifest)
+    val heads = s"${ValueSelection.Heads} AS (SELECT a1 FROM $from WHERE ${in.predicate}$readers)"
     val steps = (if (publications) marked else Nil) :+ heads
-    val tables = SnapshotTable("sources", Names.Source, prefix) :: in.tables ++
-      Option.when(publications)(SnapshotTable("publications", Names.Publication, prefix)).toList ++ (if (publications) preferenceTable.toList else Nil)
+    val tables = SnapshotTable("sources", sourceKind, prefix) :: in.tables ++ Option.when(manifest)(ManifestSql.metadata(prefix)).toList ++
+      Option.when(publications && !manifest)(SnapshotTable("publications", Names.Publication, prefix)).toList ++ (if (publications) preferenceTable.toList else Nil)
     val text = s"SELECT * FROM (WITH ${steps.mkString(", ")} SELECT * FROM (${selection.sql}))"
     SnapshotQuery(text, tables, common ++ in.parameters ++ selection.parameters)
   }
@@ -226,8 +233,9 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       |   WHERE measured.1 <= ${RetrievalStatements.SearchRows} AND measured.2 <= ${RetrievalStatements.SearchBytes}) AS candidates)
       |SETTINGS join_use_nulls = 0""".stripMargin
     (SnapshotQuery(text, tables ++ preferenceTable.toList, params), record => {
-      RetrievalChecks(record.whole("n") <= RetrievalStatements.SearchRows && record.whole("bytes") <= RetrievalStatements.SearchBytes,
-        "unavailable", "scoped retrieval candidates exceed the single-search read bound")
+      val fits = record.whole("n") <= RetrievalStatements.SearchRows && record.whole("bytes") <= RetrievalStatements.SearchBytes
+      if (manifest) ManifestWire.requireRoom(fits)
+      else RetrievalChecks(fits, "unavailable", "scoped retrieval candidates exceed the single-search read bound")
       val rows = record.texts("candidates").map { payload =>
         val in = new ChunkWire.Reader(ChunkWire.bytes(payload))
         val (source, ordinal, id, body, prov, segments) = (in.text(), in.ordinal(), in.text(), in.text(), in.text(), in.texts())
@@ -247,6 +255,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   }
 
   def lexical(scope: Scope, plan: LexPlan, offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
+    if (manifest) return manifestSearch(scope, Nil, Some(plan), RetrievalMode.Lexical, offset, limit, under)
     val (sourceTables, fromSources) = declared("sources", Names.Source, under)
     val in = ScopeSql(scope, prefix)
     val stage = if (controlled) "s1" else s"if($IsParked, JSONExtractString(body, 'indexed'), s1)"
@@ -262,6 +271,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   }
 
   def ranked(scope: Scope, vector: List[Float], plan: Option[LexPlan], offset: Int, limit: Int, under: Vector[String] = Vector.empty): (SnapshotQuery, Record => FoundPage) = {
+    if (manifest) return manifestSearch(scope, vector, plan, if (plan.isDefined) RetrievalMode.Hybrid else RetrievalMode.Semantic, offset, limit, under)
     val (sourceTables, fromSources) = declared("sources", Names.Source, under)
     val in = ScopeSql(scope, prefix)
     val (publicationTables, fromPublications) = declared("publications", Names.Publication, under)
@@ -287,6 +297,46 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong))
     candidates(steps, read, "toUInt64(scoped.5)", sourceTables ++ publicationTables ++ in.tables, params, plan,
       if (plan.isDefined) RetrievalMode.Hybrid else RetrievalMode.Semantic, offset, limit)
+  }
+
+  private def manifestSearch(scope: Scope, vector: List[Float], plan: Option[LexPlan], mode: RetrievalMode, offset: Int, limit: Int,
+    under: Vector[String]): (SnapshotQuery, Record => FoundPage) = {
+    val (heads, input) = declared("sources", sourceKind, under)
+    val (ranges, _) = declared(ManifestSql.Ranges, ManifestRows.Range, Vector.empty)
+    val pairs = scope.filters.steps.nonEmpty
+    val from = ManifestSql.heads(input, pairs)
+    val in = ScopeSql(scope, prefix)
+    val lexical = mode == RetrievalMode.Lexical
+    val compatible = if (lexical) "1" else "JSONExtractString(body, 'profile') = {profile:String}"
+    val label = if (lexical) "'generation'" else "'id'"
+    val names = s"toJSONString(map('version', JSONExtractString(body, 'version'), $label, JSONExtractString(body, 'id'), 'space', JSONExtractString(body, 'space')))"
+    val selected = s"SELECT $Id AS id, JSONExtractString(body, 'id') AS root, $names AS named FROM $from WHERE ${in.predicate} AND ${allowedOr("a2", "1")} AND $compatible"
+    val scoped = s"(SELECT (groupArray(id), groupArray(root), groupArray(named)) FROM ($selected)) AS scoped"
+    val roots = "SELECT arrayJoin(scoped.2)"
+    val keepAnalysis = plan.isDefined
+    val fields = if (keepAnalysis) "chunk_id, body, provenance, segments, rule, terms, posting_data, read_sizes, term_keys"
+      else "chunk_id, body, provenance, segments, read_sizes"
+    val body = ManifestSql.payload(Names.ManifestChunks.name, roots, vector = false, fields)
+    val projected = if (keepAnalysis) Fields else "source, ordinal, chunk_id, body, provenance, segments, '' AS rule, emptyArrayString() AS terms, emptyArrayUInt64() AS posting_data"
+    val (holds, parameters) = plan.fold(("0", List.empty[(String, Parameter)]))(filter(_, positiveOnly = !lexical))
+    val named = "transform(source, scoped.1, scoped.3, '')"
+    val width = s"read_sizes[${if (keepAnalysis) 2 else 1}] AS packed_width"
+    val sql = s"SELECT $projected, $width, length($named) AS name_width, $named AS named"
+    val base = heads ++ ranges ++ in.tables ++ Option.when(pairs)(ManifestSql.metadata(prefix)).toList
+    if (lexical) candidates(marked :+ scoped, s"$sql, toFloat64(0) AS d, toUInt8(0) AS nearby FROM ($body) WHERE $holds",
+      "toUInt64(0)", base, common ++ in.parameters ++ parameters, plan, mode, offset, limit)
+    else {
+      val vectors = ManifestSql.payload(this.vectors.get.name, roots, vector = true, "embedding")
+      val distances = s"SELECT source, ordinal, cosineDistance(${ManifestSql.components("embedding")}, wanted) AS d FROM ($vectors)"
+      val steps = marked ++ List("arrayMap(x -> toFloat64(x), {wanted:Array(Float32)}) AS wanted", scoped,
+        s"""(SELECT groupArray((source, first)) FROM (SELECT source, min(d) AS best, argMin(ordinal, (d, ordinal)) AS first FROM ($distances)
+           | GROUP BY source ORDER BY best ASC, source ASC LIMIT {window:UInt64})) AS nearest""".stripMargin)
+      val chunks = s"$sql, has(nearest, (source, ordinal)) AS nearby FROM ($body) WHERE nearby OR $holds"
+      val read = s"SELECT $Fields, packed_width, name_width, named, d, nearby FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
+      val params = common ++ in.parameters ++ parameters ++ List("profile" -> Parameter.Text(profile.get),
+        "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong))
+      candidates(steps, read, "toUInt64(0)", base, params, plan, mode, offset, limit)
+    }
   }
 
   /** The state of the index for the models' readings (`MemoryRetrieval.indexState` states the numbers): of the

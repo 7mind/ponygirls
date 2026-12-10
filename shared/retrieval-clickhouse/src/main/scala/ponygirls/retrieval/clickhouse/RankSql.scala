@@ -20,18 +20,22 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
     case SourceOrder.Utf8 => "base64URLDecode(id)"
   }
   private val source = "substring(key, {skip:UInt64})"
-  private val admitted = s"SELECT key, a1, a2, body, s1, n1 FROM rank_heads WHERE ${in.predicate}"
-  private val keys = s"SELECT key FROM rank_heads WHERE ${in.predicate}"
-  private val corpus = if (heads) s"($admitted)" else "rank_publications"
+  private val pairs = index.manifest && scope.filters.steps.nonEmpty
+  private val fromHeads = ManifestSql.heads("rank_heads", pairs)
+  private val admitted = s"SELECT key, a1, a2, body, s1, n1 FROM $fromHeads WHERE ${in.predicate}"
+  private val keys = s"SELECT key FROM $fromHeads WHERE ${in.predicate}"
+  private val corpus = if (heads || index.manifest) s"($admitted)" else "rank_publications"
   private val pin = if (heads) "''" else "JSONExtractString(body, 'id')"
-  private val origin = if (heads) s"toUInt8(bitAnd(n1, ${SourceRow.ParkedHead}) != 0)" else "toUInt8(0)"
+  private val origin = if (heads && !index.manifest) s"toUInt8(bitAnd(n1, ${SourceRow.ParkedHead}) != 0)" else "toUInt8(0)"
   private def chosen(embedded: Boolean): String = {
-    val compatibility = if (embedded) "s2 = {rank_profile:String} AND JSONExtractString(body, 'space') = {rank_space:String}" else "0"
-    val vector = if (embedded) "a1" else "emptyArrayString()"
-    val count = if (heads) "toUInt64(0)" else "toUInt64(n1)"
-    val present = if (heads) "1" else s"key IN ($keys)"
+    val profile = if (index.manifest) "JSONExtractString(body, 'profile')" else "s2"
+    val compatibility = if (embedded) s"$profile = {rank_profile:String} AND JSONExtractString(body, 'space') = {rank_space:String}" else "0"
+    val vector = if (embedded && !index.manifest) "a1" else "emptyArrayString()"
+    val count = if (index.manifest) "JSONExtractUInt(body, 'count')" else if (heads) "toUInt64(0)" else "toUInt64(n1)"
+    val present = if (heads || index.manifest) "1" else s"key IN ($keys)"
+    val root = if (index.manifest) "JSONExtractString(body, 'id')" else "s1"
     s"""(SELECT groupArray((id, $sourceKey, version, pin, chunk_stage, parked, vector_stages, compatible, piece_count)) FROM
-       |  (SELECT $source AS id, JSONExtractString(body, 'version') AS version, $pin AS pin, s1 AS chunk_stage, $origin AS parked,
+       |  (SELECT $source AS id, JSONExtractString(body, 'version') AS version, $pin AS pin, $root AS chunk_stage, $origin AS parked,
        |    $vector AS vector_stages, toUInt8($compatibility) AS compatible, $count AS piece_count FROM $corpus
        |    WHERE $present AND ${statements.allowedOr("a2", "1")})) AS serving""".stripMargin
   }
@@ -42,9 +46,12 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
        | WHERE namespace = {namespace:String} AND (source, stage) IN
        | (SELECT z.1, z.5 FROM (SELECT arrayJoin(serving) AS z) WHERE z.6 = $flag)""".stripMargin
   }
-  private val chunks = pieces(false) + (if (heads) " UNION ALL " + pieces(true) else "")
-  private val tables = SnapshotTable("rank_heads", Names.Source, statements.prefix) :: in.tables ++ statements.preferenceTable.toList ++
-    Option.when(!heads)(SnapshotTable("rank_publications", Names.Publication, statements.prefix)).toList
+  private val chunks = if (index.manifest) ManifestSql.payload(Names.ManifestChunks.name,
+    "SELECT z.5 FROM (SELECT arrayJoin(serving) AS z)", vector = false, "chunk_id, terms, posting_data")
+    else pieces(false) + (if (heads) " UNION ALL " + pieces(true) else "")
+  private val tables = SnapshotTable("rank_heads", statements.sourceKind, statements.prefix) :: in.tables ++ statements.preferenceTable.toList ++
+    Option.when(!heads && !index.manifest)(SnapshotTable("rank_publications", Names.Publication, statements.prefix)).toList ++
+    Option.when(index.manifest)(ManifestSql.ranges(statements.prefix)).toList ++ Option.when(pairs)(ManifestSql.metadata(statements.prefix)).toList
   private val identity = "source, source_key, version, pin, ordinal, chunk_id"
   private val refColumns = "source, version, pin, ordinal, chunk_id, toUInt8(matched), toUInt64(credit), toUInt8(isNotNull(distance)), ifNull(distance, 0.), score, toUInt32(place)"
   private val tie = "source_key, ordinal, chunk_id"
@@ -112,7 +119,10 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
     val table = index.vectors.get.name
     val operands = new ScopeParameters("rank_vector")
     val vector = operands.literal(wanted.iterator.map(java.lang.Float.toString).mkString("[", ",", "]"))
-    val distances = s"""SELECT source, ordinal, toNullable(least(2., greatest(0., d))) AS distance FROM
+    val distances = if (index.manifest) {
+      val origin = ManifestSql.payload(table, "SELECT z.5 FROM (SELECT arrayJoin(serving) AS z) WHERE z.8 = 1", vector = true, "embedding")
+      s"SELECT source, ordinal, toNullable(least(2., greatest(0., d))) AS distance FROM (SELECT source, ordinal, cosineDistance(${ManifestSql.components("embedding")}, wanted) AS d FROM ($origin) WHERE length(embedding) = length(wanted)) WHERE isFinite(d)"
+    } else s"""SELECT source, ordinal, toNullable(least(2., greatest(0., d))) AS distance FROM
        | (SELECT source, ordinal, cosineDistance(arrayMap(x -> toFloat64(x), embedding), wanted) AS d FROM $table
        |  WHERE namespace = {namespace:String} AND (source, stage) IN
        |  (SELECT z.1, arrayJoin(z.7) FROM (SELECT arrayJoin(serving) AS z) WHERE z.8 = 1)

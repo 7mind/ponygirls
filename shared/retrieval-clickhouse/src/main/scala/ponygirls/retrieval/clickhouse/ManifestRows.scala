@@ -36,6 +36,10 @@ private[clickhouse] object ManifestWire {
   val SwitchRows = 8
 
   def capacity(): Nothing = throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+  def bounded[A](work: => A): A = try work catch {
+    case error: IllegalArgumentException if ScopeParameters.exceedsRequestBound(error) => capacity()
+    case error: RetrievalError if error.code == "unavailable" && error.detail == ScopeParameters.RequestBound => capacity()
+  }
   def incomplete(): Nothing = throw RetrievalError.unavailable(UnavailableReason.Incomplete)
   def requireRoom(ok: Boolean): Unit = if (!ok) capacity()
   def bytes(text: String): Int = text.getBytes(UTF_8).length

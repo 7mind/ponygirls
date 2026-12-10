@@ -597,7 +597,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       else {
         // The sources' rows are read under the query's id prefixes where it gives some that fit the statement.
         val scope = withIds(checked, query.among, headNames, admitted = false)
-        val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = 1)
+        val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = if (index.manifest) 2 else 1)
         val page = candidatePage(under)(statements.lexical(scope, plan, query.offset, query.limit, _))
         RetrievalPage(page.hits.map { (found, score) =>
           val head = Bodies.parse(Names.Source, found.named)
@@ -626,6 +626,22 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = visibleSource(query, hit.id, Some(hit))
   private def visibleSource(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = {
     val scope = Scope.checked(query.scope)
+    if (index.manifest) {
+      SourceAdmission.checkKey(id)
+      checkRule()
+      val configured = index.profile
+      return !query.among.exists(ids => !ids.values(id)) && (query.mode == RetrievalMode.Lexical || configured.nonEmpty) &&
+        manifestState.installed(id).exists { row =>
+          val mode = ManifestWire.get[ManifestMode](row, "mode")
+          val binding = mode match {
+            case ManifestMode.Vectors(p, _) => configured.contains(p) && hit.forall(h => h.profile.contains(p.id) && h.embeddingSpace.contains(p.space.id))
+            case _ => false
+          }
+          (if (query.mode == RetrievalMode.Lexical) hit.forall(h => h.profile.isEmpty && h.embeddingSpace.isEmpty) else binding) &&
+            allowed(row.columns.a2) && hit.forall(manifestState.matches(row, _)) &&
+            ScopeParameters.bounded(statements.answer(view.select(statements.visible(scope, keyOf(id)))(_.whole("visible") == 1L)))
+        }
+    }
     def scoped(found: (String, () => SourceRow) => Boolean): Boolean = {
       sourceId(id)
       checkRule()
