@@ -96,18 +96,27 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   /** The executed plan of `statement` with `select` after its relations, as a read's transaction runs it: planned
     * with its values, or (`generic`) prepared and executed under `plan_cache_mode = force_generic_plan`; under
     * `memory` of `work_mem` and the scan's settings (ArchiveOneTermTest, TextVectorSearchTest.ranWith). */
-  private def plan(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String): String = IndexedRead.transaction(s.db) { c =>
+  private def plan(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String): String = explained(s,statement,select,generic,memory,"ANALYZE,FORMAT JSON",Nil)
+  /** The plan of that statement which the planner makes where it is not offered a sequential scan
+    * (`enable_seqscan` off), planned in the same way and under the same settings, and not executed: what it shows
+    * is whether a key can serve a condition, which the executed plan of a table of a few pages does not say (the
+    * case P1 of unit WF has the sizes). */
+  private def keyed(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String): String = explained(s,statement,select,generic,memory,"FORMAT JSON",List("SET LOCAL enable_seqscan = off"))
+  /** EXPLAIN with `options` of `statement` with `select` after its relations, in a read's transaction after
+    * `settings`. */
+  private def explained(s: PostgresStore,statement: SearchStatement,select: String,generic: Boolean,memory: String,options: String,settings: List[String]): String = IndexedRead.transaction(s.db) { c =>
     Sql.exec(c,s"SET LOCAL work_mem='$memory'")
     SemanticLeg.configure(c,SemanticLegBudget.production)
+    settings.foreach(Sql.exec(c,_))
     val sql=statement.sql+" "+select
-    if(!generic) Sql.one(c,"EXPLAIN (ANALYZE,FORMAT JSON) "+sql,statement.args*)(_.getString(1)).get else {
+    if(!generic) Sql.one(c,s"EXPLAIN ($options) "+sql,statement.args*)(_.getString(1)).get else {
       val parts=sql.split("\\?",-1)
       assertEquals(parts.size-1,statement.args.size,"one bound value a parameter")
       def constant(value: Sql.Param): String = value match { case text: String => "'"+text.replace("'","''")+"'"; case id: UUID => s"'$id'"; case other => other.toString }
       Sql.exec(c,"PREPARE piece_retrieval_case AS "+parts.head+parts.tail.zipWithIndex.map((part,index) => s"$$${index+1}$part").mkString)
       try {
         Sql.exec(c,"SET LOCAL plan_cache_mode = force_generic_plan")
-        Sql.one(c,s"EXPLAIN (ANALYZE,FORMAT JSON) EXECUTE piece_retrieval_case(${statement.args.map(constant).mkString(",")})")(_.getString(1)).get
+        Sql.one(c,s"EXPLAIN ($options) EXECUTE piece_retrieval_case(${statement.args.map(constant).mkString(",")})")(_.getString(1)).get
       } finally Sql.exec(c,"DEALLOCATE piece_retrieval_case")
     }
   }
@@ -152,6 +161,9 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
   private val ofOwners=Set("ch_users","ch_members","ponygirls_indexing_preferences")
   /** Nodes of a plan, for a finding: the kind of each, what it reads and how often it ran. */
   private def told(nodes: List[Json]): String = if(nodes.isEmpty) "none" else nodes.map(node => s"${str(node,"Node Type")} of ${List(str(node,"Relation Name"),str(node,"CTE Name"),str(node,"Index Name"),str(node,"Subplan Name")).filter(_.nonEmpty).mkString(" ")}, ${loops(node)} loops").mkString("; ")
+  /** What a test of one row reads of its session: the session's row, its published generation's, and the row of
+    * that generation's revision. */
+  private val ofOne=Set("ch_sources","ch_generations","ch_revision_info")
   /** Whether `node` reads a table by its primary key. */
   private def byKey(node: Json): Boolean = Set("Index Scan","Index Only Scan")(str(node,"Node Type")) && str(node,"Index Name")==s"${str(node,"Relation Name")}_pkey"
   /** What holds of the plan of the relation `relation` in `placed` where it tests each row itself, against the
@@ -159,8 +171,12 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     * the wide filter), `rows` being the rows that the plan gave the test at most; recorded in `found` where it does
     * not hold. (a) No node of it reads `admitted`. (b) The users, the members and the indexing preferences are read
     * there, each scan at most once a user, however many rows are tested: the owners are selected once. (c) A
-    * session's row and the row of its published revision are read there by their keys, at most once a tested row. */
-  private def testedItself(found: Findings,s: PostgresStore,placed: List[(String,Json)],relation: String,rows: Long,label: String,executed: => String): Unit = {
+    * session's row, its published generation's and the row of that generation's revision are each read there, each
+    * scan at most once a tested row; and in `planned`, the plan that the planner makes of the same statement where
+    * it is not offered a sequential scan ([[keyed]]), every scan of those three tables there is by the table's
+    * primary key: the keys can serve the test, which is what an archive of more than a few pages of sessions
+    * needs. */
+  private def testedItself(found: Findings,s: PostgresStore,placed: List[(String,Json)],planned: String,relation: String,rows: Long,label: String,executed: => String): Unit = {
     val nodes=of(placed,relation)
     val readers=nodes.filter(node => str(node,"CTE Name")=="admitted" && loops(node)>0)
     found.check(readers.isEmpty,"(a)",s"$label, $relation",s"the relation admitted is read: ${told(readers)}",executed)
@@ -168,9 +184,24 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     val owners=nodes.filter(node => ofOwners(str(node,"Relation Name")))
     found.check(Set("ch_users","ponygirls_indexing_preferences").subsetOf(owners.filter(loops(_)>0).map(str(_,"Relation Name")).toSet) && owners.forall(loops(_)<=users),"(b)",s"$label, $relation",
       s"the users, the members and the indexing preferences are not each read at most once a user, of $users users: ${told(owners.filter(loops(_)>0))}",executed)
-    val keyed=nodes.filter(node => Set("ch_sources","ch_revision_info")(str(node,"Relation Name")))
-    found.check(keyed.filter(loops(_)>0).map(str(_,"Relation Name")).toSet==Set("ch_sources","ch_revision_info") && keyed.forall(node => byKey(node) && loops(node)<=rows),"(c)",s"$label, $relation",
-      s"a session's row and the row of its published revision are not both read by their keys, at most once a tested row, of $rows rows: ${told(keyed)}",executed)
+    val read=nodes.filter(node => ofOne(str(node,"Relation Name")))
+    found.check(read.filter(loops(_)>0).map(str(_,"Relation Name")).toSet==ofOne && read.forall(loops(_)<=rows),"(c)",s"$label, $relation",
+      s"a session's row, its published generation's and the row of that generation's revision are not each read, at most once a tested row, of $rows rows: ${told(read)}",executed)
+    val served=of(RankedSearches.placed(planned),relation).filter(node => ofOne(str(node,"Relation Name")))
+    found.check(served.map(str(_,"Relation Name")).toSet==ofOne && served.forall(byKey),"(c), no sequential scan offered",s"$label, $relation",
+      s"a session's row, its published generation's and the row of that generation's revision are not each read by its key: ${if(served.isEmpty) "none" else served.map(node => s"${str(node,"Node Type")} of ${str(node,"Relation Name")} ${str(node,"Index Name")}".trim).mkString("; ")}",planned)
+  }
+  /** What holds of the executed plan `placed` of a statement of way `Index` whose walk tests each piece itself, the
+    * parts (a) to (c) of the case P1 of unit WF, recorded in `found` where it does not hold: (a) no relation of the
+    * admitted sessions is built, and none is read, by the walk or by anything else; (b), (c) the walk's own test of
+    * a piece ([[testedItself]], with `planned`), and nothing of the reader or of a session is read outside the
+    * walk. */
+  private def walkedItself(found: Findings,s: PostgresStore,placed: List[(String,Json)],planned: String,label: String,executed: => String): Unit = {
+    val built=placed.map(_._2).filter(node => (str(node,"Subplan Name")=="CTE admitted" || str(node,"CTE Name")=="admitted") && loops(node)>0)
+    found.check(built.isEmpty,"(a)",label,s"the relation admitted is built or read: ${told(built)}",executed)
+    testedItself(found,s,placed,planned,"ann",walkTested(s,placed),label,executed)
+    val outside=placed.collect { case (where,node) if where!="ann" && ofSession(str(node,"Relation Name")) && loops(node)>0 => node }
+    found.check(outside.isEmpty,"(c)",label,s"a relation of the reader or of a session is read outside the walk: ${told(outside)}",executed)
   }
   /** The rows that the walk of the vector index gave its test at most, in the plan of `ann`: in the form `piece`
     * the rows that the scan of the search rows returned or its filter removed; in the form `text` the search rows
@@ -734,23 +765,28 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals((rows("matched").toSet,rows("lexical").toSet),(truth.toSet,truth.take(window).toSet),s"a reader of few sessions, $memory")
       }
     },
-    "specified: unit WF (the wide filter), P1: in way Index under a filter without a scope the walked piece is tested itself and no relation of the admitted sessions is built: the statement executes no plan of admitted and no node reads one; the users, the members and the indexing preferences are read at most once a user, however many pieces the walk tests; a session's row and the row of its published revision are read by their keys, at most once a piece that the walk tests, and nothing of the reader or of a session is read outside the walk; and what OR.R6 holds of the walk holds beside that: the vector index is the ordered access path under the limit, with no sort between, and the leg has a window; by meaning and in hybrid mode without a word; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
+    "specified: unit WF (the wide filter), P1: in way Index under a filter without a scope the walked piece is tested itself and no relation of the admitted sessions is built: the statement executes no plan of admitted and no node reads one; the users, the members and the indexing preferences are read at most once a user, however many pieces the walk tests; a session's row, its published generation's and the row of that generation's revision are each read at most once a piece that the walk tests, and by their keys in the plan that the planner makes where it is not offered a sequential scan, and nothing of the reader or of a session is read outside the walk; and what OR.R6 holds of the walk holds beside that: the vector index is the ordered access path under the limit, with no sort between, and the leg has a window; by meaning and in hybrid mode without a word; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       // What the plan of this statement showed on production on 2026-12-09 under a project of 7,047 sessions: before
       // the unit the relation of those sessions was built and hashed before the walk's first row, 250 of the page's
       // 421 ms, where the release before tested the walk's rows alone.
       val form=stored(s); val module=retrieval(s); val (relation,index)=vectorAccess(s)
       val found=new Findings
       for(text <- List(semantic,wordless); (generic,memory) <- kinds) {
-        val executed=plan(s,module.candidates(admission(s,"a",project("rare")),text,form,VectorWay.Index),everything,generic,memory)
+        val statement=module.candidates(admission(s,"a",project("rare")),text,form,VectorWay.Index)
+        val executed=plan(s,statement,everything,generic,memory)
         val label=s"${text.mode}, generic $generic, $memory"
         val placed=RankedSearches.placed(executed)
-        // (a) No relation of the admitted sessions is built, and none is read, by the walk or by anything else.
-        val built=placed.map(_._2).filter(node => (str(node,"Subplan Name")=="CTE admitted" || str(node,"CTE Name")=="admitted") && loops(node)>0)
-        found.check(built.isEmpty,"(a)",label,s"the relation admitted is built or read: ${told(built)}",executed)
-        // (b), (c) The walk's own test of a piece.
-        testedItself(found,s,placed,"ann",walkTested(s,placed),label,executed)
-        val outside=placed.collect { case (where,node) if where!="ann" && ofSession(str(node,"Relation Name")) && loops(node)>0 => node }
-        found.check(outside.isEmpty,"(c)",label,s"a relation of the reader or of a session is read outside the walk: ${told(outside)}",executed)
+        // (a) No relation of the admitted sessions is built or read. (b), (c) The walk's own test of a piece. (c) has
+        // two parts, for the archive's sizes: its ch_sources has 108 rows in three pages and its ch_generations 110,
+        // and for one tested row the planner prices reading each whole (4.70 and 4.10) below a read by a key (two
+        // pages, about 8.3). So the executed plan reads both by a sequential scan once a tested row, and only the
+        // revision's row by its key; it holds how often each is read. On production the same text is planned with
+        // the three primary keys (the plan of 2026-12-09 under the project of 7,047 sessions: ch_sources_pkey on
+        // id = ch.session_id, ch_generations_pkey on id = s.published, ch_revision_info_pkey on
+        // session_id = ch.session_id and revision = g.revision). That the keys can serve the test is held on the
+        // plan that the planner makes of the same statement where it is not offered a sequential scan, which is not
+        // executed.
+        walkedItself(found,s,placed,keyed(s,statement,everything,generic,memory),label,executed)
         // (d) What the case of OR.R3 and OR.R6 holds of the walk itself, by its own assertions.
         found.check(Try(orderedWalk(placed,relation,index,label)).isSuccess,"(d)",label,"the vector index is not the ordered access path under the limit, with no sort between and a window of rows",executed)
       }
@@ -777,7 +813,9 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(passing.values.toList,List(3L,3L),"the reader's pieces that hold the words together")
       val found=new Findings
       for((text,together,few) <- texts; reach <- WordReach.values.toList; (generic,memory) <- kinds) {
-        val executed=plan(s,module.candidates(admission(s,"a",project("rare")),reaching(text,reach),form,VectorWay.Index),everything,generic,memory)
+        val statement=module.candidates(admission(s,"a",project("rare")),reaching(text,reach),form,VectorWay.Index)
+        val executed=plan(s,statement,everything,generic,memory)
+        val planned=keyed(s,statement,everything,generic,memory)
         val label=s"`$text`, $reach, generic $generic, $memory"
         val placed=RankedSearches.placed(executed)
         def root(relation: String): Option[Json] = placed.map(_._2).find(node => str(node,"Subplan Name")==s"CTE $relation")
@@ -804,14 +842,14 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
           val fetched=of(placed,"matched").filter(node => str(node,"Index Name")==key && loops(node)>0)
           found.check(again==List(1L) && listIndexes("matched",true)==Set(key) && listIndexes("matched",false)==Set(Database.wordIndex,key) && fetched.map(node => (str(node,"Node Type"),loops(node)))==List(("Index Scan",passing(text))),
             "matched",label,s"its rows are not the bounded read's, each list of a piece that passed read by its key, ${passing(text)} of them: the bounded read's rows read $again times; ${told(of(placed,"matched").filter(node => str(node,"Index Name").startsWith("ch_search_words")))}",executed)
-          testedItself(found,s,placed,"matched",root("lists").fold(0L)(RankedSearches.returned),label,executed)
+          testedItself(found,s,placed,planned,"matched",root("lists").fold(0L)(RankedSearches.returned),label,executed)
         } else {
           val byWords=together.isEmpty || memory==tight
           found.check((ran("admitted"),ran("form"),ran("reached"))==(Some(1L),Some(1L),Some(if(byWords) 0L else 1L)),"the relation's forms",label,s"the relation admitted, the choice of the form and the read through both indexes are executed ${(ran("admitted"),ran("form"),ran("reached"))} times, where the word index form reads: $byWords",executed)
           found.check(again==List(0L) && listIndexes("matched",true)==Set(if(byWords) Database.wordIndex else key),"matched",label,s"it is not read in today's form alone (the word index form: $byWords): the bounded read's rows read $again times; ${told(of(placed,"matched").filter(node => str(node,"Index Name").startsWith("ch_search_words")))}",executed)
         }
         // The walk beside the leg tests the piece itself, whichever read the word leg takes.
-        testedItself(found,s,placed,"ann",walkTested(s,placed),label,executed)
+        testedItself(found,s,placed,planned,"ann",walkTested(s,placed),label,executed)
       }
       found.assertNone()
       // The rows: the pieces that the exact search admits and whose words satisfy the text, and the best of them.
