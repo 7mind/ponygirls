@@ -76,8 +76,10 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     * fence (OFFSET 0): a scalar subquery, which the planner does not make a join, so that the scan that returns
     * `row` stays the access path. It reads no relation of the statement. For each row that comes to it it asks
     * for the session's row, its published generation's and the row of that generation's revision, each by the
-    * columns of its primary key; the owners inside it do not depend on the row and are selected once a
-    * statement. Its arguments are the select's. */
+    * columns of its primary key. The owners inside it do not depend on the row, and are selected once for each
+    * place of a statement that tests a row so, not once for each row: the walk's test, and in a statement whose
+    * word leg has a first branch over its bounded read that branch's own ([[wordLeg]]), each with a selection of
+    * its own. Its arguments are the select's. */
   private def admittedPiece(row: String,session: Option[String => SearchStatement]): (String,List[Sql.Param]) = session match {
     case None => (s"CASE WHEN $row.session_id IN (SELECT a.id FROM admitted a) THEN ${GenerationRows.publishedPiece(row)} END",Nil)
     case Some(of) =>
@@ -160,13 +162,15 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     * not for a text without an indexable part, which the index could answer only by a scan of the whole of it.
     * `few`: whether those rows are at most `ranking.hybridPieces`. Where they are, every list that satisfies
     * the text is one of them, and `matched` is its first branch alone: the rows of `lists` of the reach that are
-    * admitted pieces, each tested itself ([[admittedPiece]]), with the lists of those that pass read by their
-    * keys and tested against the query where the index was asked for less than the query (a text that is not
-    * plain). Those are the rows that either form gives, and they are at most the bound; `form`, `reached` and
-    * the relation `admitted` are not executed. Where they are more, and for a text without an indexable part,
-    * one of the two forms reads as it does without the bounded read, behind the same gate and `NOT few`. No
-    * answer depends on which reads: under a filter that admits many sessions a text that few lists hold pays
-    * neither for the relation of those sessions nor for their entries of the index of a list's place. */
+    * admitted pieces, each tested itself ([[admittedPiece]]: the test stands in this branch a second time in the
+    * statement, beside the walk's, with a selection of the owners of its own, made once for the branch and not
+    * once for each of its rows), with the lists of those that pass read by their keys and tested against the
+    * query where the index was asked for less than the query (a text that is not plain). Those are the rows that
+    * either form gives, and they are at most the bound; `form`, `reached` and the relation `admitted` are not
+    * executed. Where they are more, and for a text without an indexable part, one of the two forms reads as it
+    * does without the bounded read, behind the same gate and `NOT few`. No answer depends on which reads: under
+    * a filter that admits many sessions a text that few lists hold pays neither for the relation of those
+    * sessions nor for their entries of the index of a list's place. */
   private def wordLeg(stored: StoredVector,reach: WordReach,listed: Boolean,session: Option[String => SearchStatement]): (String,List[Sql.Param]) = {
     val asked="(SELECT a.query FROM asked a)"
     val every=reach==WordReach.Every

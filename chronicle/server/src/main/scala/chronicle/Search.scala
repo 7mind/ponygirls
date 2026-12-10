@@ -611,9 +611,10 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * them of each row. Without a filter and without a scope also the same sessions as a list of ids
     * ([[PostgresSearch.admittedIds]]). With a filter and without a scope also the relation's select for one
     * session ([[Admission.session]]): the relation's joins and its filter for the session whose id it is given,
-    * with what the visibility asks of an owner asked of the owners' array, which is selected once a statement
-    * (PostgresArchive.indexedOwners: a source passes exactly when its owner is one of them and it is no
-    * tombstone). It has a row for a session exactly where the relation has one. Arguments: the reader, three
+    * with what the visibility asks of an owner asked of the owners' array, which does not depend on the session
+    * and is selected once for each place of a statement that holds the select, not once for each session it is
+    * asked for (PostgresArchive.indexedOwners: a source passes exactly when its owner is one of them and it is
+    * no tombstone). It has a row for a session exactly where the relation has one. Arguments: the reader, three
     * times, then the filter's, as the relation has them. */
   private[chronicle] def admitted(reader: String,f: SearchFilter,scope: Option[String]): Admission = {
     val filtered=f.project.nonEmpty || f.gitBranch.nonEmpty || f.after.nonEmpty || f.before.nonEmpty || f.tags.nonEmpty

@@ -170,12 +170,13 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     * select of the admitted relation for the row's one session (unit WF of the campaign of the embedding models,
     * the wide filter), `rows` being the rows that the plan gave the test at most; recorded in `found` where it does
     * not hold. (a) No node of it reads `admitted`. (b) The users, the members and the indexing preferences are read
-    * there, each scan at most once a user, however many rows are tested: the owners are selected once. (c) A
-    * session's row, its published generation's and the row of that generation's revision are each read there, each
-    * scan at most once a tested row; and in `planned`, the plan that the planner makes of the same statement where
-    * it is not offered a sequential scan ([[keyed]]), every scan of those three tables there is by the table's
-    * primary key: the keys can serve the test, which is what an archive of more than a few pages of sessions
-    * needs. */
+    * there, each scan at most once a user, however many rows are tested: the owners are selected once for the
+    * test that stands in this relation, not once for each row (a statement that tests rows in two relations, the
+    * walk's and the word leg's, selects them in each). (c) A session's row, its published generation's and the
+    * row of that generation's revision are each read there, each scan at most once a tested row; and in
+    * `planned`, the plan that the planner makes of the same statement where it is not offered a sequential scan
+    * ([[keyed]]), every scan of those three tables there is by the table's primary key: the keys can serve the
+    * test, which is what an archive of more than a few pages of sessions needs. */
   private def testedItself(found: Findings,s: PostgresStore,placed: List[(String,Json)],planned: String,relation: String,rows: Long,label: String,executed: => String): Unit = {
     val nodes=of(placed,relation)
     val readers=nodes.filter(node => str(node,"CTE Name")=="admitted" && loops(node)>0)
@@ -719,8 +720,8 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         // reader's relations read inside it alone, it one sub-plan executed once, the membership one hashed
         // sub-plan read once from it) holds no longer there, and holds without a filter as it did. Under the filter
         // what holds in its place is the parts (a) to (c) of that unit's case P1: no relation is executed, the
-        // owners are selected once a statement, and a session's rows are read at most once a tested piece, by
-        // their keys where the planner is not offered a sequential scan.
+        // owners are selected once for the walk's test, and a session's rows are read at most once a tested piece,
+        // by their keys where the planner is not offered a sequential scan.
         val itself=filter!=none
         if(itself) { val found=new Findings; walkedItself(found,s,RankedSearches.placed(executed),keyed(s,statement,everything,generic,memory),label,executed); found.assertNone() }
         else decidedOnce(executed,ofReader,label)
