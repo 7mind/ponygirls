@@ -159,8 +159,8 @@ final class TextVectorSearchTest extends munit.FunSuite {
       }
       def browse(expression: String): ArchiveResult = { val (query,parsed,vectors)=operands(expression,100); index.browse("a",query,parsed,vectors) }
       assertEquals(browse("mode:semantic needle").rows.size,2)
-      val (query,parsed,vectors)=operands("mode:semantic needle",ArchiveSearchPolicy.maximumPageSize)
-      assertEquals(index.sourceSearch("a",query,parsed,vectors,ReadBudget.unrestricted).page.rows.size,2)
+      val (query,parsed,_)=operands("mode:semantic needle",ArchiveSearchPolicy.maximumPageSize)
+      assertEquals(index.sourceSearch("a",query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted).page.rows.size,2)
       assertEquals(browse("project:main needle").rows.size,2)
     }
     assertEquals(vectorStatements(recorded.taken()),PieceSearchStatements.sent)
@@ -456,7 +456,7 @@ final class TextVectorSearchTest extends munit.FunSuite {
       }.toMap
     }
     val query=ArchiveQuery("mode:semantic anything",ArchiveSort.LastTimestamp,SortDirection.Desc,None,ArchiveSearchPolicy.maximumPageSize,true); val parsed=ArchiveExpression.parse(query.expression)
-    val found=store.archiveIndex.sourceSearch("a",query,parsed,parsed.textOperands.map(ArchiveVector(_,asked)),ReadBudget.unrestricted)
+    val found=store.archiveIndex.sourceSearch("a",query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,asked)),ReadBudget.unrestricted)
     assertEquals(found.page.rows.map(_.head.id).toSet,sessions.toSet)
     found.page.rows.zip(found.evidence).foreach((row,evidence) => assertEquals(evidence.matches.map(_.span.messageId),nearest(row.head.id),s"the witnesses of ${row.head.id}"))
   }}

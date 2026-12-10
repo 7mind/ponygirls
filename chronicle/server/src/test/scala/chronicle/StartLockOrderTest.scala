@@ -320,7 +320,8 @@ final class StartLockOrderTest extends munit.FunSuite {
       val q=ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true); val parsed=ArchiveExpression.parse(expression)
       assertEquals(parsed.textOperands.size,operands,s"the operands of `$expression`")
       val vectors=parsed.textOperands.map(ArchiveVector(_,vector))
-      val taken=orders(transactions) { if(source) assert(index.sourceSearch("a",q,parsed,vectors,ReadBudget.unrestricted).page.rows.nonEmpty,expression) else assert(index.browse("a",q,parsed,vectors).rows.nonEmpty,expression) }
+      // A source search is given the vectors of its route's texts: of `needle AND own` the one of the clause `needle own`.
+      val taken=orders(transactions) { if(source) assert(index.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,vector)),ReadBudget.unrestricted).page.rows.nonEmpty,expression) else assert(index.browse("a",q,parsed,vectors).rows.nonEmpty,expression) }
       s"${if(source) "a source search" else "a browse"} of `$expression`, $budget" -> taken
     }
     val pinned=for((budget,_) <- budgets; (expression,_,order) <- expressions; source <- List(false,true)) yield

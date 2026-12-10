@@ -146,6 +146,8 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     private val archive=new PostgresArchive(db,s.config)
     def search(ranking: LexicalRanking,budget: SemanticLegBudget): PostgresSearch = new PostgresSearch(db,archive,s.config,budget,ranking)
     val product: PostgresSearch = search(LexicalRanking.production,SemanticLegBudget.production)
+    /** The web's door on the same pool, as the service builds it. */
+    val archiveIndex: PostgresArchiveIndex = new PostgresArchiveIndex(db,archive,s.config,SemanticLegBudget.production,LexicalRanking.production)
     /** `read`'s answer and every statement it sent, in order. */
     def sent[A](read: => A): (A,List[String]) = { recorded.taken(); val result=read; (result,recorded.taken()) }
     def close(): Unit = db.close()
@@ -968,6 +970,214 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         }
       }
     }
+  )
+
+  // ---- Both doors on one state (the specification's 10.4, OR.R1, OR.R37; OR.R17 for the web's door) ----
+
+  private val beside=6
+  private val doorSessions=14
+  /** `near`: a session of the project `wide`, six pieces fewer than a window, nearest the query. `found`: fourteen
+    * sessions of the project `main`, three pieces each, every piece at a distance of its own beyond `near`'s; the
+    * pieces of the first two are the window's last six, every other piece is outside it. */
+  private final case class Doors(near: UUID,found: List[UUID])
+  /** The texts that both doors are asked: one word; three words; a quoted phrase; a word that the store stems. */
+  private val doorTexts=List("copper","copper zinc alloy","\"copper pipe\"","kettles")
+  /** Reader `a` alone. The words of [[doorTexts]] stand in pieces inside the window and outside it, in several
+    * pieces of a session and in pieces of several sessions, a different number of times, so that the pieces'
+    * ranks by the words differ; no title and no project holds one of them; every session is published under the
+    * deployed embedding space. */
+  private def doors(s: PostgresStore): Doors = {
+    val (near,_)=publish(s,"a","nearest","wide",List.tabulate(window-beside)(index => s"plain nearest $index"),0.01,0.00005)
+    val texts=List(
+      List("a plain start","a copper pipe runs here","nothing more"),
+      List("plain again","more of the plain","the plain third"),
+      List("a copper zinc alloy is cast","a kettle on the stove","plain filling"),
+      List("zinc and copper make an alloy","the kettles boil","copper copper"),
+      List("a copper pipe beside a copper pipe","plain words","plain ends"),
+      List("a pipe of copper","an alloy","some zinc"),
+      List("kettle kettle kettle","a plain kettle","plain"),
+      List("copper copper copper copper","plain metal","plain ore"),
+      List("the copper zinc alloy and the copper zinc alloy","a zinc alloy","copper"),
+      List("plain talk","a copper pipe","kettles and a kettle"),
+      List("zinc","alloy","copper wire"),
+      List("the alloy of zinc with copper","copper pipe copper pipe copper pipe","plain close"),
+      List("a kettle","plain","copper copper copper"),
+      List("plain only","copper zinc","an alloy kettle"))
+    assertEquals(texts.size,doorSessions)
+    val found=texts.zipWithIndex.map((pieces,session) => publish(s,"a",s"notes $session","main",pieces,0.2+0.03*session,0.007)._1)
+    s.db.transaction { c => Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE") }
+    Doors(near,found)
+  }
+  /** A request of the web's Search for a typed text: by relevance, `rows` a page. */
+  private def card(expression: String,rows: Int,cursor: Option[String]=None): ArchiveQuery = ArchiveQuery(expression,ArchiveSort.LastTimestamp,SortDirection.Desc,cursor,rows,true)
+  private def searched(index: ArchiveIndex,q: ArchiveQuery): ArchiveSearchResult = {
+    val parsed=ArchiveExpression.parse(q.expression)
+    index.sourceSearch("a",q,parsed,SearchTexts.of(q,parsed).map(ArchiveVector(_,east)),ReadBudget.unrestricted)
+  }
+  private def expression(text: String,mode: SearchMode): String = if(mode==SearchMode.Semantic) s"mode:semantic $text" else text
+  /** A statement of the retrieval from its vector leg to the relation of the sessions: what both doors have of it. */
+  private val lastRelation="sessions AS(SELECT DISTINCT ON(session_id) * FROM scored ORDER BY session_id,score DESC,session_id,ordinal,id)"
+  private def legToSessions(sql: String): String = {
+    val (from,to)=(sql.indexOf("ann AS MATERIALIZED("),sql.indexOf(lastRelation))
+    assert(from>=0 && to>from,s"no statement of the retrieval: $sql")
+    sql.substring(from,to+lastRelation.length)
+  }
+  /** The way of a statement of the retrieval that was sent without a scope: through a vector index, or through the
+    * admitted sessions. */
+  private def wayOf(sql: String): VectorWay = if(sql.contains(" FROM admitted c CROSS JOIN LATERAL(SELECT ")) VectorWay.Sessions else VectorWay.Index
+
+  cases("both doors",walkable(doors))(
+    "specified: OR.R1: for one text, in one mode and one way, both doors send one statement from the vector leg to the sessions: by meaning the same text; in hybrid mode the web's is the retrieval's statement of that text under the wider reach of the word leg, which the web's door names, and the agents' the one under the reach of before; without a filter and under one" -> { (s,f) => door(s) { d =>
+      val module=new PieceRetrieval(s.config,SemanticLegBudget.production,LexicalRanking.production)
+      for(mode <- modes; (q,written) <- List(asked("copper",mode) -> expression("copper",mode),asked("copper",mode,project("main")) -> expression("project:main copper",mode))) {
+        val clue=s"$mode `$written`"
+        val (_,ofAgents)=d.sent(d.product.search("a",q,Some(east)))
+        val (_,ofWeb)=d.sent(searched(d.archiveIndex,card(written,10)))
+        val (agents,web)=(ofAgents.filter(_.contains("ann AS MATERIALIZED(")),ofWeb.filter(_.contains("ann AS MATERIALIZED(")))
+        assert(agents.nonEmpty && web.map(wayOf)==agents.map(wayOf),s"$clue: the ways sent, ${web.map(wayOf)} and ${agents.map(wayOf)}")
+        assertEquals(agents.map(wayOf).head,if(q.filter==none) VectorWay.Index else VectorWay.Sessions,clue)
+        // Each door's own relation of the admitted sessions stands before the leg, and its own final select after the sessions.
+        assert(web.zip(agents).forall((one,other) => one!=other),clue)
+        val admission=s.search.admitted("a",q.filter,None)
+        def built(reach: WordReach): List[String] = agents.map(statement => legToSessions(module.candidates(admission,typed(q).copy(reach=reach),stored(s),wayOf(statement)).sql))
+        assertEquals(agents.map(legToSessions),built(WordReach.Embedded),s"$clue: the agents' door")
+        if(mode==SearchMode.Semantic) assertEquals(web.map(legToSessions),agents.map(legToSessions),s"$clue: one text")
+        else {
+          assertEquals(web.map(legToSessions),built(WordReach.Every),s"$clue: the web's door, under the wider reach")
+          assertNotEquals(built(WordReach.Every),built(WordReach.Embedded),s"$clue: the reach is of the statement's text")
+        }
+      }
+    }},
+    "specified: OR.R37, 10.4: for a text under the bound, without a field and without an operator, that no metadata value of a head holds and no waiting piece matches, one clause of the web's Search and the agents' search give the same sessions in the same order with the same score and the same best piece, and the same total: one word, three words, a quoted phrase and a stemmed word, by meaning and in hybrid mode" -> { (s,f) => door(s) { d =>
+      def number(sql: String,args: Sql.Param*): Int = count(s,sql,args*)
+      for(text <- doorTexts; mode <- modes) {
+        val clue=s"$mode `$text`"
+        val q=asked(text,mode); val first=card(expression(text,mode),1); val parsed=ArchiveExpression.parse(first.expression)
+        val clause=ArchiveClauses.route(first,parsed) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"$clue: not one clause: $other") }
+        assertEquals((clause.text,clause.excluded,clause.filter),(text.replace("\"",""),Set.empty[TextTerm],ArchiveExpression.True),clue)
+        // What the comparison rests on, asserted of the fixture first: the two doors' word queries are one query;
+        // no metadata value of a head satisfies it; every piece is of the deployed space; the text is under the bound.
+        val words=OperandWords.query(TextTerm(clause.items)).getOrElse(fail(s"$clue: a text without a word"))
+        val one=s.db.transaction(c => Sql.one(c,s"SELECT websearch_to_tsquery('english',?)::text,(${words.text})::text",(List[Sql.Param](WordRule.websearch(text))++words.args)*)(r => (r.getString(1),r.getString(2))).get)
+        assertEquals(one._1,one._2,s"$clue: the agents' word query and the web's")
+        assertEquals(number(s"SELECT count(*) FROM ch_sources s JOIN ch_revision_info i ON i.session_id=s.id AND i.revision=s.revision WHERE EXISTS(SELECT 1 FROM unnest(i.words) value(list) WHERE value.list @@ (${words.text}))",words.args*),0,s"$clue: a head's metadata value holds the text")
+        assertEquals(number(s"SELECT count(*) FROM ch_search_chunks ch WHERE NOT ${IndexProfiles.compatibleSql("ch.profile")}",EmbeddingSpaceDescriptor.from(s.config.embedding).id),0,s"$clue: a waiting piece")
+        val matching=number(s"SELECT count(*) FROM ch_search_words w WHERE w.words @@ (${words.text})",words.args*)
+        assert(matching>=3 && matching<=SearchPolicy.hybridPieces,s"$clue: $matching pieces match")
+        // The agents' search.
+        val agents=d.product.search("a",q,Some(east))
+        assertEquals(agents.hits.map(_.score).distinct.size,agents.hits.size,s"$clue: two sessions of one score")
+        assert(agents.hits.size>=3 && agents.total==agents.hits.size,s"$clue: ${agents.hits.size} hits of ${agents.total}")
+        if(mode==SearchMode.Hybrid) assert(agents.hits.map(_.session.id).exists(f.found.drop(2).contains),s"$clue: a session is found by its words, outside the window")
+        // The web's chain of pages of one row, read to its end: each row, its first place, and of each but the last
+        // the score its page's cursor carries.
+        var cursor=Option.empty[String]; var rows=List.empty[(UUID,Option[ArchiveSourceMatch],Option[String])]; var more=true
+        while(more) {
+          assert(rows.size<=agents.hits.size,s"$clue: the web's chain is longer than the agents' page")
+          val page=searched(d.archiveIndex,first.copy(cursor=cursor))
+          assertEquals((page.page.rows.size,page.page.total),(1,agents.total.toLong),clue)
+          cursor=page.page.nextCursor; more=cursor.nonEmpty
+          val score=cursor.map(value => Wire.parse(new String(java.util.Base64.getUrlDecoder.decode(value),java.nio.charset.StandardCharsets.UTF_8)).hcursor.downField("last").downN(0).as[String].toOption.getOrElse(fail(s"$clue: a cursor without a score")))
+          rows:+=((page.page.rows.head.head.id,page.evidence.head.matches.headOption,score))
+        }
+        assertEquals(rows.map(_._1),agents.hits.map(_.session.id),s"$clue: the sessions and their order")
+        rows.zip(agents.hits).foreach { case ((session,place,score),hit) =>
+          score.foreach(text => assertEquals(new java.math.BigDecimal(text).doubleValue,hit.score,s"$clue: the score of $session"))
+          // The best piece: the web's first place is the piece's first span, or lies inside its one span.
+          val piece=hit.chunks.head; val found=place.getOrElse(fail(s"$clue: $session has no place"))
+          if(found.kind==ArchiveMatchKind.Semantic) assertEquals(Option(found.span),piece.spans.headOption,s"$clue: the piece of $session")
+          else assert(piece.spans.size==1 && piece.spans.head.messageId==found.span.messageId && piece.spans.head.start<=found.span.start && found.span.end<=piece.spans.head.end,s"$clue: the place $found of $session in the piece ${piece.spans}")
+        }
+        assertEquals(rows.last._3,None,s"$clue: the last page has no next")
+      }
+    }},
+    "specified: OR.R17, the web's door: every statement of a search by clauses runs in one snapshot: a publication that is committed after the count of a clause with a field and before its leg, of a piece nearer the query than every other and holding the word, changes nothing of the answer; the next search has it" -> { (s,f) =>
+      var published=Set.empty[UUID]
+      for(mode <- modes) {
+        val q=card(expression("project:main copper",mode),10)
+        val steady=searched(s.archiveIndex,q)
+        assert(steady.page.rows.nonEmpty && steady.page.rows.forall(row => f.found.contains(row.head.id) || published(row.head.id)),s"$mode: sessions of the project")
+        var late=Option.empty[UUID]
+        // The piece that is published meanwhile is the nearest of all and holds the word more often than any other:
+        // the first by both ranks, so the first row of the next search in either mode.
+        val (held,nearer)=if(mode==SearchMode.Semantic) ("copper copper copper copper copper late",0.003) else ("copper copper copper copper copper copper late",0.002)
+        val acting=new ActingOnce(_.endsWith("LIMIT ?) visible"),() => late=Some(publish(s,"a",s"late $mode","main",List(held),nearer,0.0)._1))
+        val db=Database.withFactory(s.config,IndexProfileCatalog.current(s.config),acting)
+        try {
+          val result=searched(new PostgresArchiveIndex(db,new PostgresArchive(db,s.config),s.config),q)
+          assertEquals((acting.acted.get()>=1,late.isDefined),(true,true),s"$mode: the count was sent, and the publication made after it")
+          assertEquals(result,steady,s"$mode: the answer of the snapshot")
+        } finally db.close()
+        assertEquals(searched(s.archiveIndex,q).page.rows.headOption.map(_.head.id),late,s"$mode: the next search")
+        published++=late
+      }
+    }
+  )
+
+  // ---- Who may be found, at the agents' door: two groups without a common pair (ruling 6 of unit D) ----
+
+  test("ruling 6 of unit D (who may be found), the agents' door on the state of ArchiveClauseSearchContract's case of the two groups: a member of one group finds nothing of an owner who is a member of another group alone: reader a, in a group with owner b, finds b's session and no session of owner c, who is in a group with d and in none with a, where c's pieces lie nearer the query and one holds the word; without a filter and under one, by meaning and in hybrid mode; d finds both of c's") {
+    PostgresAdapter.database(ClaimOrderFixtures.withUsers(Fixtures.config(),"d"),form) { s =>
+      // `share` makes a group of the two: a and b are the members of one, c and d of another; no group holds a and c.
+      s.share("b","a"); s.share("c","d")
+      assertEquals(count(s,"SELECT count(*) FROM ch_members x JOIN ch_members y ON x.group_id=y.group_id WHERE x.user_id='a' AND y.user_id='c'"),0)
+      assertEquals((count(s,"SELECT count(*) FROM ch_members WHERE user_id='a'"),count(s,"SELECT count(*) FROM ch_members WHERE user_id='c'")),(1,1),"each is a member of a group")
+      val (shared,_)=publish(s,"b","lamp notes","main",List("a copper lamp"),0.3,0.0)
+      val (pieced,_)=publish(s,"c","coin notes","main",List("a copper coin"),0.1,0.0)
+      val (titled,_)=publish(s,"c","copper ledger","main",List("an iron gate"),0.2,0.0)
+      val requests=for(mode <- modes; filter <- List(none,project("main"))) yield asked("copper",mode,filter)
+      def found(reader: String): List[Either[(String,String),(Int,Set[UUID])]] = requests.map(q => outcome(s.search.search(reader,q,Some(east))).map(result => (result.total,result.hits.map(_.session.id).toSet)))
+      // Reader a: b's session alone, as a hit and in the total, in each of the four requests.
+      assertEquals(found("a"),requests.map(_ => Right((1,Set(shared)))))
+      // The control, and the same rule from the other group: the member of c's group finds both of c's, and nothing of b's.
+      assertEquals(found("d"),requests.map(_ => Right((2,Set(pieced,titled)))))
+    }
+  }
+
+  /** After a change of the embedding space, made as the service makes it (a process of the next space, and each
+    * session's job claimed under it): `embedded` is embedded again, its one piece holding `copper` twice; `ahead`
+    * waits, its piece holds the word three times; `behind` waits, its piece holds it once. PostgreSQL ranks these
+    * pieces' words by their number, so by the words `ahead` is the first of the three, `embedded` the second and
+    * `behind` the third. No title holds the word. */
+  private final case class Changed(store: PostgresStore,embedded: UUID,ahead: UUID,behind: UUID)
+  private def changed(first: PostgresStore): Changed = {
+    val (embedded,request)=publish(first,"a","bridge notes","main",List("copper copper bridge"),0.01,0.0)
+    val (ahead,_)=publish(first,"a","kettle notes","main",List("copper copper copper kettle"),0.02,0.0)
+    val (behind,_)=publish(first,"a","lamp notes","main",List("a copper lamp"),0.03,0.0)
+    val s=first.under(EmbeddingSpaceCases.space(first.config,"space-2"))
+    Iterator.continually(s.postgres.claim(Set(s.config.profile),ClaimScope.Owner("a"),300)).takeWhile(_.nonEmpty).flatten.foreach { taken =>
+      if(taken.sessionId==embedded) assert(s.postgres.publish(taken,placed(embedded,request,0.01,0.0)))
+      else s.postgres.fail(taken,"annotation-decision-unmatched",IndexingStage.Annotation)
+    }
+    assertEquals(s.search.embeddingProgress("a"),EmbeddingProgress(1,0,2))
+    s.db.transaction { c => Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE") }
+    Changed(s,embedded,ahead,behind)
+  }
+
+  cases("the change of the space",changed)(
+    "specified: OR.R37, where its condition does not hold (the owner's answer Q142; ruling 3 of unit W): a waiting piece matches the text's words, and the doors differ as decided: the agents' search finds the embedded session alone, the first by its words and by its vector; the web's Search finds the two waiting sessions besides, each by its words alone, and there the embedded piece is the second by its words, after the waiting piece that holds the word more often, so that its session's score is lower than at the agents' door; by meaning both doors find the embedded session alone" -> { (_,f) => val s=f.store; door(s) { d =>
+      val k=SearchPolicy.reciprocalRankConstant
+      def near(score: Double,expected: Double,clue: String): Unit = assert(math.abs(score-expected)<1e-12,s"$clue: $score, expected $expected")
+      val agents=d.product.search("a",asked("copper",SearchMode.Hybrid),Some(east))
+      assertEquals((agents.total,agents.hits.map(_.session.id)),(1,List(f.embedded)),"the agents' door")
+      near(agents.hits.head.score,2.0/(k+1),"the agents' score of the embedded session")
+      val whole=searched(d.archiveIndex,card("copper",10))
+      assertEquals((whole.page.total,whole.page.rows.map(_.head.id)),(3L,List(f.embedded,f.ahead,f.behind)),"the web's door")
+      // The web's scores, from the cursors of the chain of pages of one row: the embedded session's two parts, of the
+      // second place by the words and the first by the vector; the waiting session's one part, of the first by the words.
+      var cursor=Option.empty[String]; var scores=List.empty[(UUID,Double)]
+      for(_ <- 0 until 2) {
+        val page=searched(d.archiveIndex,card("copper",1,cursor)); cursor=page.page.nextCursor
+        val score=cursor.flatMap(value => Wire.parse(new String(java.util.Base64.getUrlDecoder.decode(value),java.nio.charset.StandardCharsets.UTF_8)).hcursor.downField("last").downN(0).as[String].toOption).getOrElse(fail("a page without a cursor's score"))
+        scores:+=(page.page.rows.head.head.id -> new java.math.BigDecimal(score).doubleValue)
+      }
+      assertEquals(scores.map(_._1),List(f.embedded,f.ahead))
+      near(scores(0)._2,1.0/(k+2)+1.0/(k+1),"the web's score of the embedded session")
+      near(scores(1)._2,1.0/(k+1),"the web's score of the waiting session that holds the word most often")
+      val meant=d.product.search("a",asked("copper",SearchMode.Semantic),Some(east))
+      val shownByMeaning=searched(d.archiveIndex,card("mode:semantic copper",10))
+      assertEquals(((meant.total,meant.hits.map(_.session.id)),(shownByMeaning.page.total,shownByMeaning.page.rows.map(_.head.id))),((1,List(f.embedded)),(1L,List(f.embedded))),"by meaning")
+    }}
   )
 }
 class OneRetrievalTest extends OneRetrievalCases(SpaceForm.Text)

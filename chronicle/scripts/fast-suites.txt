@@ -5,6 +5,8 @@ chronicle.ActivityExpressionTest
 chronicle.AgentKindTest
 chronicle.AnnotationContinuationDummyTest
 chronicle.ApiVersionCompatibilityTest
+chronicle.ArchiveClauseSearchDummyPieceTest
+chronicle.ArchiveClauseSearchDummyTest
 chronicle.ArchiveClausesTest
 chronicle.ArchiveDummyTest
 chronicle.ArchiveExpressionTest

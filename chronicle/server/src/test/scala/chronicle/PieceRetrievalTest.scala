@@ -488,6 +488,34 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       try assertEquals((sessions("a"),sessions("b")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
       assertEquals(sessions("a"),f.admitted)
     },
+    "specified: OR.R2, the web's door (4.2): the relation of a clause of the web's Search has a row, once, for exactly the sessions the reader may read whose owner's indexing is on, that have a published generation and whose head passes the clause's fields; without a field it holds the sessions of the agents' relation and reads no revision's row; a field is of the head's revision, where the agents' filter is of the published one" -> { (s,f) =>
+      def sessions(reader: String,typed: String): Set[UUID] = {
+        val label=s"$reader, `$typed`"
+        val query=ArchiveQuery(typed,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+        val clause=ArchiveClauses.route(query,ArchiveExpression.parse(typed)) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"$label: not one clause: $other") }
+        val built=s.archiveIndex.admitted(reader,clause.filter)
+        val rows=admittedRows(s,built)
+        rows.foreach((session,generation) => assertEquals(generation,published(s,session),label))
+        val fielded=clause.filter!=ArchiveExpression.True
+        assertEquals((built.filtered,built.relation.sql.contains("ch_revision_info"),built.scope),(fielded,fielded,None),label)
+        assert(built.relation.sql.startsWith("admitted AS MATERIALIZED(SELECT c.id,c.published,c.lineage,c.lineage_version FROM (SELECT s.id,s.owner,g.id AS published,g.lineage,g.lineage_version"),built.relation.sql)
+        if(!fielded) assertEquals(rows,admittedRows(s,admission(s,reader)),s"$label: the agents' relation")
+        rows.keySet
+      }
+      assertEquals((sessions("a","needle"),sessions("b","needle"),sessions("c","needle")),(f.admitted,f.admitted,Set(f.unread)))
+      // A field is of the head: the head of `plain` is of the project `rare` and its publication of `main`, so the
+      // agents' filter has it under `main` (the case above) and the web's field under `rare`.
+      assertEquals((sessions("a","project:main needle"),sessions("a","project:rare needle"),sessions("a","tag:wordtag needle")),(Set(f.again,f.shared),Set(f.plain,f.rare,f.sharedRare),Set(f.grown,f.rewritten)))
+      assertEquals((sessions("a","project:main branch:nosuchbranch needle"),sessions("c","project:rare needle")),(Set.empty[UUID],Set.empty[UUID]))
+      // The owner's indexing off; the owner disabled; the reader disabled.
+      s.chooseIndexing("b",false)
+      try assertEquals((sessions("a","needle"),sessions("b","needle"),sessions("a","project:rare needle")),(f.own,f.own,Set(f.plain,f.rare))) finally s.chooseIndexing("b",true)
+      s.disable("b")
+      try assertEquals((sessions("a","needle"),sessions("b","needle")),(f.own,Set.empty[UUID])) finally s.enable("b")
+      s.disable("a")
+      try assertEquals((sessions("a","needle"),sessions("b","needle")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
+      assertEquals(sessions("a","needle"),f.admitted)
+    },
     "specified: unit AL (the admitted list), C1: the sessions that the statement of way Index has in admitted, without a filter and without a scope, are the sessions of the relation and of today's corpus, one row a session: by meaning, in hybrid mode without a word and with one; for each reader, with an owner's indexing off, with an owner disabled and with the reader disabled; and with an owner who is a member of another group alone, with a third user: nothing of that owner's is listed for the reader, is a candidate or is on the reader's page, by meaning and in hybrid mode with a word that the owner's pieces hold, and the third user, a member of both groups, has the sessions of both" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       /** The sessions `reader` is admitted to by the relation: those of today's corpus and, one row a session,

@@ -14,6 +14,13 @@ import scala.concurrent.duration.*
   * final select (the page form): a page carries the first [[ArchiveRows.shownTags]] tags of at most its limit and one
   * rows. The two forms answer alike.
   *
+  * A search that is answered by clauses (ArchiveClauses.route; unit D of the one retrieval, ruling 1 of that unit)
+  * sends neither: its one statement that sends `corpus` is the statement of its page's rows (here: the rows form),
+  * whose corpus is of the page's sessions alone and builds no tag list, and which builds the list of each row of the
+  * page from the row's own columns. Such a search is compared with the search of its expression joined to `NOT tag:`
+  * as any other read is, and both send that statement: there a `tag:` stands among a clause's fields, which the
+  * clause's admission reads, and in no corpus.
+  *
   * The cases hold them to that by the rule that chooses the form, and by nothing else of the product: a read is
   * compared with the read of its expression joined by a written AND to `NOT tag:` of a tag that no session carries
   * ([[inCorpus]]). That expression selects the same sessions through the same terms, and its statements have the
@@ -73,12 +80,14 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     val index=new PostgresArchiveIndex(db,archive,s.config)
     /** The stored form of the vectors of the case's embedding space, which a compiled statement is given. */
     lazy val stored: StoredVector = PostgresAdapter.stored(s.db,s.config)
-    /** What `read` returns, and the statements it sent that send the corpus, in the order they were prepared. */
-    def sent[A](read: => A): (A,List[Sent]) = {
+    /** What `read` returns, and every statement it sent, in the order they were prepared. */
+    def every[A](read: => A): (A,List[Sent]) = {
       statements.synchronized(statements.clear())
       val result=read
-      (result,statements.synchronized(statements.toList).collect { case (sql,values) if sql.contains(corpusRelation) => Sent(sql,values.values.toList) })
+      (result,statements.synchronized(statements.toList).map((sql,values) => Sent(sql,values.values.toList)))
     }
+    /** What `read` returns, and the statements it sent that send the corpus, in the order they were prepared. */
+    def sent[A](read: => A): (A,List[Sent]) = { val (result,all)=every(read); (result,all.filter(_.sql.contains(corpusRelation))) }
   }
   private def recorded(run: (PostgresStore,Recorded) => Unit): Unit = database { s => val r=new Recorded(s); try run(s,r) finally r.db.close() }
 
@@ -89,15 +98,23 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
   private val pageRelation="matched AS MATERIALIZED(SELECT "
   private val finalSelect=") SELECT counted.total,"
   private val visibleCount="SELECT count(*) FROM (SELECT 1 FROM corpus c JOIN ch_search_chunks ch"
+  /** The relation of a page's rows in the statement of a search that is answered by clauses, and the last condition
+    * of that statement's corpus: the sessions that the statement names. */
+  private val rowsRelation="page AS MATERIALIZED(SELECT "
+  private val rowsNamed=" AND s.id=ANY(?::uuid[])),"
   /** The tables of the generated tags: only the expression that builds a session's tag list names them. */
   private val tagTables=List("ch_lineage_tags","ch_generation_tags")
   private def named(text: String): Int = tagTables.count(text.contains)
-  private enum Form { case Corpus, Page }
+  private enum Form { case Corpus, Page, Rows }
   /** The form of a statement that sends the corpus. `Corpus`: the relation's columns build the tag list (they name both
     * tag tables and have the column `tags`) and nothing after them names a tag table. `Page`: the relation's columns
     * name no tag table and have no column `tags`, and the statement reads no `c.tags`; of a page statement, `matched`
     * has no `tag_values` and the final select builds the tag list as `tag_values`; any other statement names no tag
-    * table at all. A text of neither form fails the case. */
+    * table at all. `Rows`, the statement of the rows of a page of a search that is answered by clauses: the
+    * relation's columns name no tag table and have no column `tags`, the statement reads no `c.tags`, the relation
+    * is of the sessions that the statement names (its last condition) and names no tag table; the relation of the
+    * page's rows, which follows it, reads the corpus alone and builds the tag list of each of its rows, once, as
+    * `tag_values`; and nothing after that relation names a tag table. A text of no form fails the case. */
   private def form(statement: Sent): Form = {
     val sql=statement.sql
     val from=sql.indexOf(corpusRelation); val to=sql.indexOf(corpusSource,from)
@@ -109,9 +126,16 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
       source>0 && select>source && !relation.substring(0,source).contains("tag_values") && named(relation.substring(0,select))==0 &&
         named(relation.substring(select))==tagTables.size && relation.substring(select).contains(" AS tag_values")
     }
+    val rows=sql.indexOf(rowsRelation,to)
+    def rowsSelect: Boolean = {
+      val corpus=sql.substring(to,rows); val relation=sql.substring(rows); val source=relation.indexOf(" FROM corpus c) ")
+      corpus.endsWith(rowsNamed) && named(corpus)==0 && source>0 && named(relation.substring(0,source))==tagTables.size && relation.substring(0,source).contains(" AS tag_values") &&
+        relation.indexOf(" AS tag_values")==relation.lastIndexOf(" AS tag_values") && named(relation.substring(source))==0
+    }
     if(named(columns)==tagTables.size && columns.contains(" AS tags") && named(rest)==0) Form.Corpus
-    else if(named(columns)==0 && !columns.contains(" AS tags") && !sql.contains("c.tags") && (if(page<0) named(rest)==0 else pageSelect)) Form.Page
-    else fail(s"a statement of neither form: $sql")
+    else if(named(columns)==0 && !columns.contains(" AS tags") && !sql.contains("c.tags") && rows<0 && (if(page<0) named(rest)==0 else pageSelect)) Form.Page
+    else if(named(columns)==0 && !columns.contains(" AS tags") && !sql.contains("c.tags") && page<0 && rows>to && rowsSelect) Form.Rows
+    else fail(s"a statement of no form: $sql")
   }
   private def forms(statements: List[Sent]): Set[Form] = statements.map(form).toSet
   /** A tag that no session of a fixture carries. */
@@ -242,10 +266,14 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
       case Listed => Answer(r.index.browse(reader,query,parsed,vectors(parsed)),Nil,Nil)
       case Searched =>
         val charges=List.newBuilder[Long]
-        val result=r.index.sourceSearch(reader,query,parsed,vectors(parsed),ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes }))
+        val result=r.index.sourceSearch(reader,query,parsed,SearchTexts.of(query,parsed).map(ArchiveVector(_,east)),ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charges+=bytes }))
         Answer(result.page,result.evidence,charges.result())
     }
   }
+  /** Whether a read is a search that is answered by clauses: its statements are the route's, not the list's. */
+  private def byClauses(view: View,query: ArchiveQuery): Boolean = view==Searched && ArchiveClauses.route(query,ArchiveExpression.parse(query.expression))!=ClauseRoute.Statements
+  /** The statement of a page's rows without the cursor it is declared for: the select, as a plan is asked of. */
+  private def selectOf(statement: Sent): Sent = statement.copy(sql=statement.sql.substring(statement.sql.indexOf("WITH "+corpusRelation)))
   /** Every page of a query from its first, each after the cursor of the one before it, at most `most` of them; and the
     * statements sent for them that send the corpus. */
   private def pages(r: Recorded,view: View,reader: String,query: ArchiveQuery,most: Int=40): (List[Answer],List[Sent]) = r.sent(walk(r,view,reader,query,most))
@@ -288,9 +316,21 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     val rows=answered.flatMap(_.page.rows)
     assertEquals(rows.map(row => row.head.id -> row.tags),rows.map(row => row.head.id -> stored.shown(row.head.id)),s"$what: the tags of the rows")
     assertEquals((rows.map(_.head.id).distinct.size,rows.size.toLong),(rows.size,answered.head.page.total),s"$what: the pages hold every row of the total once")
-    compared(r,reader,query,expected)
-    assertEquals(forms(taggedSent),Set(Form.Corpus),s"$what: the statements sent for «${inCorpus(query.expression)}»")
-    assertEquals(forms(sent),Set(expected),s"$what: the statements sent for the expression itself")
+    if(byClauses(view,query)) {
+      // A search that is answered by clauses, as the search of its expression joined to NOT tag: is too: each read of
+      // a page sends the corpus in one statement, the statement of the page's rows, with the page's ids; a page
+      // without a row sends none. Whatever the expression's fields and the order's column: the corpus of that
+      // statement builds no tag list.
+      assert(byClauses(view,inCorpus(query)),s"$what: «${inCorpus(query.expression)}» is answered by clauses too")
+      for((read,statements) <- List(answered -> sent,tagged -> taggedSent)) {
+        assertEquals(statements.map(form),statements.map(_ => Form.Rows),what)
+        assertEquals(statements.map(_.args.last),read.filter(_.page.rows.nonEmpty).map(page => page.page.rows.map(_.head.id.toString).mkString("{",",","}"): Sql.Param),s"$what: one statement of rows for each page that has rows, of the page's ids")
+      }
+    } else {
+      compared(r,reader,query,expected)
+      assertEquals(forms(taggedSent),Set(Form.Corpus),s"$what: the statements sent for «${inCorpus(query.expression)}»")
+      assertEquals(forms(sent),Set(expected),s"$what: the statements sent for the expression itself")
+    }
     answered
   }
   private def query(expression: String,sort: ArchiveSort=ArchiveSort.LastTimestamp,direction: SortDirection=SortDirection.Desc,relevance: Boolean=false,limit: Int=5): ArchiveQuery =
@@ -361,12 +401,15 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
   /** Expressions that select no session of the fixture: a literal no head holds, a field no session has, a term
     * beside such a field, and a literal with its own negation. */
   private val nothing=List("mode:lexical absentliteral","project:absent","needle project:absent","mode:semantic needle AND user:nobody","mode:lexical needle AND NOT needle")
-  test("specified: a search that matches nothing is answered as before, an empty page of a total of zero, by a statement that returns one row of NULLs whose tags are NULL; the list and the search") { recorded { (s,r) =>
+  test("specified: a search that matches nothing is answered as before, an empty page of a total of zero: the list and a search that is not answered by clauses by a statement that returns one row of NULLs whose tags are NULL, a search that is answered by clauses without a statement of rows and without a charge") { recorded { (s,r) =>
     val stored=corpus(s)
     for(view <- views; expression <- nothing; relevance <- either) {
       val q=query(expression,relevance=relevance)
       val answered=same(r,stored,view,"a",q)
       assertEquals(answered.map(page => (page.page.rows,page.page.total,page.page.nextCursor,page.evidence)),List((Nil,0L,None,Nil)),described(view,"a",q))
+      // A search that is answered by clauses reads no row for an empty page (`same`: it sent no statement of rows) and
+      // is charged nothing.
+      if(byClauses(view,q)) assertEquals(answered.map(_.charges),List(Nil),described(view,"a",q))
     }
     // The row itself. Of the list, the statement's one row; a semantic leg is read through the index in both forms.
     for(expression <- nothing; relevance <- either) {
@@ -377,9 +420,9 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(rows,returned(s.db,tagged),what)
       assertEquals(rows.map(row => (row("total"),row("id"),row("metadata"),row("tag_values"),row("sort_value"))),List((Some("0"),None,None,None,None)),what)
     }
-    // Of the search, the row of the page relation, and what the page is charged for it.
-    for(expression <- nothing; relevance <- either) {
-      val q=query(expression,relevance=relevance); val what=described(Searched,"a",q)
+    // Of a search that is not answered by clauses, the row of the page relation, and what the page is charged for it.
+    for(expression <- nothing; relevance <- either; q=query(expression,relevance=relevance); if !byClauses(Searched,q)) {
+      val what=described(Searched,"a",q)
       val (columns,rows,charges)=relation(r,"a",q)
       assertEquals((columns,rows,charges),relation(r,"a",inCorpus(q)),what)
       assertEquals(rows.map(row => (row.hcursor.get[Long]("total").toOption,row.hcursor.downField("id").focus,row.hcursor.downField("tag_values").focus)),List((Some(0L),Some(Json.Null),Some(Json.Null))),what)
@@ -387,10 +430,14 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     }
   }}
 
-  test("specified: the page relation of a search has the same columns of the same types, the same rows and the same charge whether the tag lists are built for the page or in the corpus") { recorded { (s,r) =>
+  test("specified: the page relation of a search that is not answered by clauses has the same columns of the same types, the same rows and the same charge whether the tag lists are built for the page or in the corpus") { recorded { (s,r) =>
     val stored=corpus(s)
-    for(expression <- List("","needle","copper bridge","mode:semantic needle","mode:lexical (needle OR amber)","NOT needle"); relevance <- either) {
-      val q=query(expression,relevance=relevance,limit=ArchiveSearchPolicy.maximumPageSize); val what=described(Searched,"a",q)
+    // A search that is answered by clauses builds no page relation: what it reads of its page's rows and is charged
+    // for them is ArchiveRowTagsTest's, and the plan of its statement of rows ArchiveClauseSearchTest's.
+    val requests=for(expression <- List("","needle","copper bridge","mode:semantic needle","mode:lexical (needle OR amber)","NOT needle"); relevance <- either; q=query(expression,relevance=relevance,limit=ArchiveSearchPolicy.maximumPageSize); if !byClauses(Searched,q)) yield q
+    assertEquals(requests.size,9,"every expression where relevance is not preferred, and with it those without a text that is not negated and in mode:lexical")
+    for(q <- requests) {
+      val what=described(Searched,"a",q)
       val ((columns,rows,charges),sent)=r.sent(relation(r,"a",q))
       val (tagged,taggedSent)=r.sent(relation(r,"a",inCorpus(q)))
       assertEquals((columns,rows,charges),tagged,what)
@@ -405,13 +452,26 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
 
   /** The statements of a read that count a semantic leg's visible set. */
   private def counts(statements: List[Sent]): List[Sent] = statements.filter(statement => statement.sql.startsWith("WITH "+corpusRelation) && statement.sql.contains(visibleCount))
-  test("specified: the statement that counts a semantic leg's visible set builds no tag list for an expression without tag: and builds the corpus's for one with; every statement of a read that sends the corpus has the read's one form") { recorded { (s,r) =>
+  test("specified: the statement that counts a semantic leg's visible set builds no tag list for an expression without tag: and builds the corpus's for one with; every statement of a read that sends the corpus has the read's one form; a search that is answered by clauses sends no such count, and names a tag table in its statement of rows and, where its clauses' fields read the tags, in the statements that read the fields") { recorded { (s,r) =>
     val stored=corpus(s)
     def counted(view: View,q: ArchiveQuery): (List[Sent],List[Sent]) = { val sent=pages(r,view,"a",q,1)._2; (counts(sent),sent) }
     /** The relation `corpus` of a count's statement, whole. */
     def corpusOf(statement: Sent): String = statement.sql.substring(0,statement.sql.indexOf(") "+visibleCount)+1)
-    for(view <- views; expression <- List("needle","mode:semantic needle","copper bridge OR amber","needle project:alpha"); relevance <- either) {
-      val q=query(expression,relevance=relevance); val what=described(view,"a",q)
+    for(view <- views; expression <- List("needle","mode:semantic needle","copper bridge OR amber","needle project:alpha"); relevance <- either; q=query(expression,relevance=relevance); if byClauses(view,q)) {
+      // A search that is answered by clauses counts no visible set of a corpus: a clause counts its admitted sessions'
+      // pieces. Of all it sends, the statement of its page's rows alone names a tag table. Where its clauses' fields
+      // read the tags, the clauses' statements, which admit by them, and the statement of the heads, which matches by
+      // them, name the tag tables too; the corpus of the statement of rows builds no tag list all the same.
+      val what=described(view,"a",q)
+      val (_,all)=r.every(walk(r,view,"a",q,1)); val (_,allTagged)=r.every(walk(r,view,"a",inCorpus(q),1))
+      assertEquals(counts(all)++counts(allTagged),Nil,what)
+      assertEquals(all.filter(statement => named(statement.sql)>0).map(form),List(Form.Rows),what)
+      val (rows,byFields)=allTagged.filter(statement => named(statement.sql)>0).partition(_.sql.contains(corpusRelation))
+      assertEquals(rows.map(form),List(Form.Rows),what)
+      assert(byFields.nonEmpty && byFields.forall(statement => statement.sql.startsWith("WITH admitted AS MATERIALIZED(") || statement.sql.startsWith("WITH heads AS MATERIALIZED(")),s"$what: ${byFields.map(_.sql.take(60))}")
+    }
+    for(view <- views; expression <- List("needle","mode:semantic needle","copper bridge OR amber","needle project:alpha"); relevance <- either; q=query(expression,relevance=relevance); if !byClauses(view,q)) {
+      val what=described(view,"a",q)
       val (page,sent)=counted(view,q)
       val (tagged,taggedSent)=counted(view,inCorpus(q))
       assert(page.nonEmpty && tagged.size==page.size,s"$what: the read counts the visible set of its legs, which hold fewer pieces than a window")
@@ -432,10 +492,15 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     val reading=List(query("needle tag:common"),query("needle AND NOT tag:common",relevance=true),query("mode:semantic (needle OR tag:common)"),query("needle",sort=ArchiveSort.Tags),query("needle",sort=ArchiveSort.Tags,relevance=true))
     for(view <- views; q <- reading) {
       val what=described(view,"a",q)
-      val (tagged,sent)=counted(view,q)
-      assert(tagged.nonEmpty,what)
-      assertEquals(forms(sent),Set(Form.Corpus),what)
-      tagged.foreach(statement => assertEquals(named(statement.sql),tagTables.size,s"$what: ${statement.sql}"))
+      // A search that is answered by clauses sends the corpus in its statement of rows alone, which builds no tag list
+      // there whatever the expression's fields and the order's column.
+      if(byClauses(view,q)) assertEquals(pages(r,view,"a",q,1)._2.map(form),List(Form.Rows),what)
+      else {
+        val (tagged,sent)=counted(view,q)
+        assert(tagged.nonEmpty,what)
+        assertEquals(forms(sent),Set(Form.Corpus),what)
+        tagged.foreach(statement => assertEquals(named(statement.sql),tagTables.size,s"$what: ${statement.sql}"))
+      }
     }
     assertEquals(stored.tagged(common,Set("a","b","c")).size,8)
   }}
@@ -446,28 +511,39 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     * tree before the unit sent them (d1aec161f, before the stored form `text` too: a space of that form is searched
     * by those statements still), and for a space of the form `text`, as the tree of that form sent them before the
     * unit. An input without a semantic operand has one text for both. A digest that differs is printed with its
-    * input. */
+    * input. Three inputs are searched by clauses since unit D of the one retrieval (`needle tag:common` in the
+    * default mode and by meaning, and `needle` under the order by Tags, each with relevance): their digests are of
+    * the list's two pages alone, taken on the tree before that unit, where the digests of four pages held. */
   private val today=List[((String,ArchiveSort,Boolean),(String,String))](
     ("tag:common",ArchiveSort.LastTimestamp,false) -> ("f37ddef9b69f4c1990a9329fed076c43b5ed658ce8755b1b327857a8420d6bd8","f37ddef9b69f4c1990a9329fed076c43b5ed658ce8755b1b327857a8420d6bd8"),
     ("NOT tag:common",ArchiveSort.LastTimestamp,false) -> ("61ae4feaa950fc56443b5f2e8cf66ca0b2827e0bdb55ae9a53339be70d1b8fee","61ae4feaa950fc56443b5f2e8cf66ca0b2827e0bdb55ae9a53339be70d1b8fee"),
     ("(needle OR tag:common)",ArchiveSort.LastTimestamp,true) -> ("66b8f81b988fcebcc7ad94c20343b586db62e72601323dda177704eb09eef076","47c62bb1bacbb54bf0b582d543f314718cca84bd863af3e82b3842502cb6271d"),
-    ("needle tag:common",ArchiveSort.LastTimestamp,true) -> ("f2998d44e679220ba4e1401c30de5514b47a963ac7ce51ca06630b7b42663cb8","920bbec6e1012582a8190978ea6b03d0ef8e2c1c67d18bcffface26fcfd74f0a"),
-    ("mode:semantic needle tag:common",ArchiveSort.LastTimestamp,true) -> ("12fca1ad4f9a475c138f42d137e126055e9cbd558fefd59f0fbd1674b1f88092","cb47f9b857043ae533977b0021ad07acf32799b9bbeeddf200aca11fc94b368d"),
+    ("needle tag:common",ArchiveSort.LastTimestamp,true) -> ("91e9085dd684e9f7201aae0fc78ac81cfdfcfe9f7d9d1aca3554543f852b7118","76ea565d83f2f8f533800b5cae7ddcf058db47561eafe0c8b7bd74f98b21e3ae"),
+    ("mode:semantic needle tag:common",ArchiveSort.LastTimestamp,true) -> ("72da520395b66e71b8baa0ccc51d4e8d2f0c1787ef8cd865c34e4aeeb75ba446","a3ef3cc9f265bc154c89200f3e7369f854dfe51e758bd653e32c430c32547af1"),
     ("mode:lexical needle tag:common",ArchiveSort.LastTimestamp,true) -> ("8656594d4b849baf5ce30dcd98bbd65add42fdd6670ad8edfcf75ebd29373943","8656594d4b849baf5ce30dcd98bbd65add42fdd6670ad8edfcf75ebd29373943"),
     ("needle AND NOT tag:common",ArchiveSort.Title,false) -> ("ccd5fe83a79125407a52329ade302d0edb38bc3ee9c1955d0fa02dd739bb023d","3957e43eafd0628ab9f770400a0c3893f26c30e35fbce58041a53b222a216b0f"),
     ("",ArchiveSort.Tags,false) -> ("71a120e47ae61f1d32b8bc7d2e5219ada765da6c91f72158b82d2240eff5c858","71a120e47ae61f1d32b8bc7d2e5219ada765da6c91f72158b82d2240eff5c858"),
     ("project:alpha",ArchiveSort.Tags,true) -> ("15734b1c5114479db75a894f591b6ebd3bd0fc9ea1a1a44b245d844cbab69990","15734b1c5114479db75a894f591b6ebd3bd0fc9ea1a1a44b245d844cbab69990"),
     ("needle",ArchiveSort.Tags,false) -> ("e9f91f15fae94c0a9b96494c09ff7671b021c5e9b8e1f710dfa2b06fb336efe3","4f54e488f575535707a33c71cdc68980efc90fec8998ad5258761e303e946cf7"),
-    ("needle",ArchiveSort.Tags,true) -> ("0c737bd0cf5c469435f6e4c4e46dd4852fe97bb882362fba1450068e1fda6450","21bff61b5ec15dbc25138b5ca853e46fa2e9c6d38731a236b068024bb9b281e7"),
+    ("needle",ArchiveSort.Tags,true) -> ("d7e2e282012b0b2c34bc3a9fb5851220f3b28476723e248e14e6e01b6d6e08c1","9e1bf0594d5de1dcfd9cf5355ae3739773b5fb74b7506ce72605e543535675bb"),
     ("mode:lexical needle",ArchiveSort.Tags,true) -> ("5e1d6e48eb05a23d07dda6653261ec2a0c4b4add852164fd90109e4404437da5","5e1d6e48eb05a23d07dda6653261ec2a0c4b4add852164fd90109e4404437da5"))
   private def before(digests: (String,String)): String = form match { case SpaceForm.Piece => digests._1; case SpaceForm.Text => digests._2 }
   test("specified: an expression with tag: anywhere and the order by Tags send the statements of before the unit, byte for byte, which build the tag lists in the corpus; no statement reads c.tags of a corpus without them") { recorded { (s,r) =>
     val stored=corpus(s)
-    def twoPages(q: ArchiveQuery): (List[List[Answer]],List[Sent]) = r.sent(views.map(view => walk(r,view,"a",q,2)))
+    def twoPages(q: ArchiveQuery,read: List[View]): (List[List[Answer]],List[Sent]) = r.sent(read.map(view => walk(r,view,"a",q,2)))
     val digests=today.map { case ((expression,sort,relevance),_) =>
       val q=query(expression,sort,SortDirection.Asc,relevance,1); val what=described(Listed,"a",q)+", and searched"
-      val (answered,sent)=twoPages(q)
-      assertEquals(answered.map(_.map(_.page.rows.size)),List(List(1,1),List(1,1)),s"$what: a first page and a second")
+      // The statements of before are the list's, and a search's where it is not answered by clauses.
+      val read=views.filterNot(byClauses(_,q))
+      val (answered,sent)=twoPages(q,read)
+      assertEquals(answered.map(_.map(_.page.rows.size)),read.map(_ => List(1,1)),s"$what: a first page and a second")
+      // A search that is answered by clauses: its statements of rows build no tag list in the corpus, with tag: among
+      // a clause's fields and under the order by Tags too.
+      if(read!=views) {
+        val (searched,rows)=r.sent(walk(r,Searched,"a",q,2))
+        assertEquals((searched.map(_.page.rows.size),rows.map(form)),(List(1,1),List(Form.Rows,Form.Rows)),s"$what: searched by clauses, a first page and a second, each with its statement of rows")
+        assertEquals(searched.flatMap(_.page.rows).map(row => row.head.id -> row.tags),searched.flatMap(_.page.rows).map(row => row.head.id -> stored.shown(row.head.id)),s"$what: the tags of the rows")
+      }
       assertEquals(forms(sent),Set(Form.Corpus),what)
       // The reads of c.tags: every one is of a corpus that has the column (`form` refuses any other text).
       assert(sent.forall(statement => !statement.sql.contains(pageRelation) || statement.sql.contains("c.tags")),s"$what: a page statement reads the corpus's tags")
@@ -504,7 +580,7 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     assert(reads.nonEmpty,s"the plan reads the tag tables\n${plan.spaces2}")
     reads.map(_.hcursor.get[Double]("Actual Loops").toOption.get.toLong).sum
   }
-  test("specified: a page statement builds a tag list for the rows of its page with the lookahead and for no other session, where a statement of the corpus form builds one for every visible session; the list and the search") { recorded { (s,r) =>
+  test("specified: a page statement builds a tag list for the rows of its page with the lookahead and for no other session, where a statement of the corpus form builds one for every visible session; the list and the search; a search that is answered by clauses builds one for each row of its page") { recorded { (s,r) =>
     val bulk=List.tabulate(300)(number => Spec("a",f"bulk-$number%03d",List("bulk"),List(f"topic-$number%03d"),List(s"needle number $number"),Lineage,Some(f"2026-03-${1+number%28}%02dT00:${number%60}%02d:00Z")))
     val others=List.tabulate(6)(number => Spec("a",s"plain-$number",List("bulk"),List(s"plain-$number"),List(s"needle plain $number"),Plain,Some(f"2026-04-0${1+number}T00:00:00Z")))++
       List.tabulate(6)(number => Spec("b",s"shared-$number",Nil,List(s"shared-$number"),List(s"needle shared $number"),Lineage,Some(f"2026-05-0${1+number}T00:00:00Z")))++
@@ -521,12 +597,19 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
       assertEquals(page.map(content),tagged.map(content),what)
       assertEquals((page.head.page.rows.size,page.head.page.nextCursor.nonEmpty),(limit,true),s"$what: a full page that is not the last")
       assertEquals(page.head.page.rows.map(row => row.head.id -> row.tags),page.head.page.rows.map(row => row.head.id -> stored.shown(row.head.id)),what)
-      val (statements,taggedStatements)=(sent.filter(_.sql.contains(pageRelation)),taggedSent.filter(_.sql.contains(pageRelation)))
-      assert(statements.nonEmpty && statements.size==taggedStatements.size,what)
-      // Every execution of the page statement, the second of a leg that the first left short too.
-      assertEquals(taggedStatements.map(probes(s,_)),taggedStatements.map(_ => visible.toLong),s"$what: built in the corpus, a tag list for every visible session")
-      assertEquals(statements.map(probes(s,_)),statements.map(_ => limit+1L),s"$what: built for the page, a tag list for each of its rows and the lookahead")
-      compared(r,"a",q,Form.Page)
+      if(byClauses(view,q)) {
+        // A search that is answered by clauses: its statement of rows builds a tag list for each row of its page, and
+        // there is no lookahead. So does that of the expression joined to NOT tag:, whose clauses admit by the tags.
+        assertEquals((sent.map(form),taggedSent.map(form)),(List(Form.Rows),List(Form.Rows)),what)
+        assertEquals((probes(s,selectOf(sent.head)),probes(s,selectOf(taggedSent.head))),(limit.toLong,limit.toLong),s"$what: built for the page, a tag list for each of its rows, in both reads")
+      } else {
+        val (statements,taggedStatements)=(sent.filter(_.sql.contains(pageRelation)),taggedSent.filter(_.sql.contains(pageRelation)))
+        assert(statements.nonEmpty && statements.size==taggedStatements.size,what)
+        // Every execution of the page statement, the second of a leg that the first left short too.
+        assertEquals(taggedStatements.map(probes(s,_)),taggedStatements.map(_ => visible.toLong),s"$what: built in the corpus, a tag list for every visible session")
+        assertEquals(statements.map(probes(s,_)),statements.map(_ => limit+1L),s"$what: built for the page, a tag list for each of its rows and the lookahead")
+        compared(r,"a",q,Form.Page)
+      }
     }
   }}
 }
