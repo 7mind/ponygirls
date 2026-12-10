@@ -1684,10 +1684,11 @@ has a part of its own below):
   jobs"), and the apply refuses in the port's order (`OwnerUnit.massRetry`). A request id under which a cohort's
   request of the owner stands is, where a job is renewed, the storage's own failure of class `Fault` (state
   `cohort-request-held`), raised before the first write. `MongoMassRetryTest` holds what the contract cases cannot
-  show on this storage: the order of the refusals with one embedding space, the hash against the formula, the
-  cohort's documents beside a rebuild's, that failure, what a renewed run takes and reads at target epoch 0 and
-  above, a later revision's publication that fulfils a waiting member, the purge of a source with members of two
-  requests, and the two counts of the apply's bounds.
+  show on this storage: the order of the refusals and what a mass retry leaves, each with the one state planted that
+  the contract's case makes by a process of another embedding space, the hash against the formula, the cohort's
+  documents beside a rebuild's and the two kinds of job as the unit stores them, that failure, what a renewed run
+  takes and reads at target epoch 0 and above, a later revision's publication that fulfils a waiting member, the
+  purge of a source with members of two requests, and the two counts of the apply's bounds.
   The owner-wide write inventory is:
 
 | Operation | Class and deciding write | Production size ceiling | Owner/operator answer if refused |
@@ -2670,7 +2671,7 @@ is several cases.
 | `MongoJobsTest` | 24 |
 | `MongoKeysTest` | 5 |
 | `MongoLedgerTest` | 14 |
-| `MongoMassRetryTest` | 11 |
+| `MongoMassRetryTest` | 12 |
 | `MongoOwnerAttemptTest` | 2 |
 | `MongoOwnerRebuildCleanupTest` | 2 |
 | `MongoPublicationCostsTest` | 4 |
@@ -2688,8 +2689,8 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 77 suites and 914 cases with the parts Accounts, Uploads, Raw and UnchangedEpochCohort on: 38 suites that are
-legs of contracts with 564 cases, and 39 suites of the storage with 350 (five of these, `MongoIndexingReadPolicyTest`,
+The MongoDB lane registers 77 suites and 915 cases with the parts Accounts, Uploads, Raw and UnchangedEpochCohort on: 38 suites that are
+legs of contracts with 564 cases, and 39 suites of the storage with 351 (five of these, `MongoIndexingReadPolicyTest`,
 `MongoOwnerOperationBoundTest`, `MongoOwnerProfilesTest`, `MongoRebuildRetirementTest` and `MongoRunAuthorizationTest`,
 are counted with their contracts above). Counted from the JUnit XML of a
 run that the gate passed. The cases that still wait depend on parts this store lacks:
@@ -2703,9 +2704,10 @@ run that the gate passed. The cases that still wait depend on parts this store l
   `StorageMaintenanceContract` (SV.R20 and N4); and its SV.R17 purge-before-maintenance case, which also needs Archive.
 - SecondSpace, of the owner's mass retry: three cases of `OwnerMutationsContract`, each of which needs a second
   embedding space beside the mass retry's part (`UnchangedEpochCohort`, which this store has): that a mass retry
-  writes nothing but its selection, with a failed job of another profile among what it leaves (K9, MR.R1); the
-  whole order of the refusals of its apply (MR.R12), of which `MongoMassRetryTest` holds what one space shows; and
-  the apply of a plan made before a start under another embedding space moved the owner's target (MR.R12, MR.R16).
+  writes nothing but its selection, with a failed job of another profile among what it leaves (K9, MR.R1), and
+  the whole order of the refusals of its apply (MR.R12), both of which `MongoMassRetryTest` holds with that one
+  state planted; and the apply of a plan made before a start under another embedding space moved the owner's
+  target (MR.R12, MR.R16), a state that does not arise on this store, whose start retargets nobody.
 
 Contract suites without a leg on MongoDB: those that have none on ClickHouse (the list under its tables), except
 `RawStoreContract` and `UploadStoreContract`. Counts come from the JUnit XML for the MongoDB lane;
