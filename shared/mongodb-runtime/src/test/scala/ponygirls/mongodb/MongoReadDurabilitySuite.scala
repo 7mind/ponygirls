@@ -21,6 +21,9 @@ class MongoReadDurabilitySuite extends ServerSuite {
   private val Collection = "checkpoints"
   private val Id = "checkpoint"
 
+  private def classified[A](read: => A): A = try read catch {
+    case scala.util.control.NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.SnapshotRead, aged = false)
+  }
   private def checkpoint(version: Int): BsonDocument = Doc("_id" -> Doc.text(Id), "version" -> Doc.int(version))
   private def version(unit: ReadUnit): Int = unit.in(Collection).get(Id).get.getInt32("version").getValue
 
@@ -103,16 +106,16 @@ class MongoReadDurabilitySuite extends ServerSuite {
           def step(session: ClientSession, millis: Long): Int =
             Stored(Collection, readPoints.find(session, key).limit(1).maxTime(millis, MILLISECONDS).first()).int("version")
           val bound = ReaderLimits.statement
-          val stale = new Snapshot(secondary, secondary.getDatabase(db.name).withReadPreference(ReadPreference.secondary()), floor)
+          val stale = new Snapshot(secondary, secondary.getDatabase(db.name).withReadPreference(ReadPreference.secondary()), ReaderLimits, floor)
           try {
             var first = Option.empty[Int]
             val started = System.nanoTime()
             val refused = intercept[MongoFailure] {
-              stale.statement(bound.toMillis) { (session, millis) =>
+              classified(stale.statement(bound.toMillis) { (session, millis) =>
                 val found = step(session, millis)
                 first = Some(found)
                 found
-              }(_ => ())
+              }(_ => ()))
             }
             assertEquals(first, Some(1), "the secondary offered an older snapshot, but the unit did not return it")
             assertEquals(refused, MongoFailure(MongoFailure.Kind.Unavailable, Some(50), None))
@@ -120,7 +123,7 @@ class MongoReadDurabilitySuite extends ServerSuite {
             assert(elapsed >= bound - 1.milli && elapsed < bound + ReaderLimits.answerMargin, elapsed.toString)
           } finally stale.close()
 
-          val recovering = new Snapshot(secondary, secondary.getDatabase(db.name).withReadPreference(ReadPreference.secondary()), floor)
+          val recovering = new Snapshot(secondary, secondary.getDatabase(db.name).withReadPreference(ReadPreference.secondary()), ReaderLimits, floor)
           try {
             val found = recovering.statement(bound.toMillis) { (session, millis) =>
               val value = step(session, millis)
@@ -135,6 +138,40 @@ class MongoReadDurabilitySuite extends ServerSuite {
           } finally recovering.close()
         } finally snapshotting("off")
       } finally confirmed.close()
+    }
+  }
+
+  database.test("a later pinned read waiting for its time fails as unavailable, not as query expiry") { db =>
+    withMembers(db) { (primary, secondaries) =>
+      val points = primary.getDatabase(db.name).getCollection(Collection, classOf[BsonDocument]).withWriteConcern(MongoStore.Durable)
+      val confirmed = primary.startSession()
+      val client = MongoClients.create(db.server.uri)
+      val database = client.getDatabase(db.name)
+      val pause = "disableSnapshotting"
+      def snapshotting(mode: String): Unit = secondaries.foreach(member => admin(member, "configureFailPoint" -> Doc.text(pause), "mode" -> Doc.text(mode)))
+      try {
+        points.insertOne(confirmed, checkpoint(1))
+        secondaries.foreach { member =>
+          member.getDatabase(db.name).runCommand(Doc("find" -> Doc.text(Collection),
+            "readConcern" -> Doc("level" -> Doc.text("majority"), "afterClusterTime" -> confirmed.getOperationTime),
+            "maxTimeMS" -> Doc.long(ReplicationBound.toMillis)), ReadPreference.secondary())
+        }
+        snapshotting("alwaysOn")
+        try {
+          points.replaceOne(confirmed, Filters.eq("_id", Id), checkpoint(2))
+          val snapshot = new Snapshot(client, database, ReaderLimits, None)
+          def step(preference: ReadPreference)(session: ClientSession, millis: Long): Int =
+            Stored(Collection, database.getCollection(Collection, classOf[BsonDocument]).withReadPreference(preference)
+              .find(session, Filters.eq("_id", Id)).limit(1).maxTime(millis, MILLISECONDS).first()).int("version")
+          try {
+            assertEquals(snapshot.statement(ReaderLimits.statement.toMillis)(step(ReadPreference.primary()))(_ => ()), 2)
+            val failed = intercept[MongoFailure] {
+              classified(snapshot.statement(ReaderLimits.statement.toMillis)(step(ReadPreference.secondary()))(_ => ()))
+            }
+            assertEquals(failed, MongoFailure(MongoFailure.Kind.Unavailable, Some(50), None))
+          } finally snapshot.close()
+        } finally snapshotting("off")
+      } finally { client.close(); confirmed.close() }
     }
   }
 

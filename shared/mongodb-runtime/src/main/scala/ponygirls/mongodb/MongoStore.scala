@@ -79,9 +79,10 @@ private[mongodb] final class Gate(config: AdmissionConfig) {
   * The units are synchronous: [[read]] and [[write]] block the calling thread, which is a blocking thread of its
   * caller, and `work` runs on it. `work` uses nothing but its unit and must end; a unit inside a unit of the same
   * thread is refused (`IllegalStateException`). */
-final class MongoStore private (client: MongoClient, database: MongoDatabase, val limits: MongoLimits) extends AutoCloseable {
+final class MongoStore private (client: MongoClient, database: MongoDatabase, readClient: MongoClient, val limits: MongoLimits) extends AutoCloseable {
   private val writers = new Gate(limits.writers)
   private val readers = new Gate(limits.readers)
+  private val snapshotDatabase = readClient.getDatabase(database.getName)
   private val inside = new ThreadLocal[java.lang.Boolean]
   /** The latest operation time of a commit of this process: every later session reads no earlier state. */
   private val committed = new AtomicReference[Option[(BsonTimestamp, BsonDocument)]](None)
@@ -95,8 +96,8 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     * `work` threw, with a failure of the store ([[MongoFailure]]) or with the readers' `RuntimeFailure` (the unit did
     * not start). */
   def read[A](work: ReadUnit => A): A = alone(readers.run {
-    val snapshot = new Snapshot(client, database, committed.get)
-    val open = new OpenUnit(snapshot.session, database, limits, Some(snapshot))
+    val snapshot = new Snapshot(readClient, snapshotDatabase, limits, committed.get)
+    val open = new OpenUnit(snapshot.session, snapshotDatabase, limits, Some(snapshot))
     try {
       val answer = work(open)
       open.check()
@@ -221,7 +222,7 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     writers.drain(patience)
     readers.drain(patience)
     settle()
-    MongoFailure.driverCall(client.close())
+    try MongoFailure.driverCall(readClient.close()) finally MongoFailure.driverCall(client.close())
   }
 }
 
@@ -271,7 +272,11 @@ object MongoStore {
     }
     MongoFailure.driverCall {
       val client = MongoClients.create(settings)
-      new MongoStore(client, client.getDatabase(endpoint.database), limits)
+      // Retry policy is a client setting in the sync driver, not a session or collection setting.
+      try {
+        val readClient = MongoClients.create(MongoClientSettings.builder(settings).retryReads(false).maxAdaptiveRetries(0).build())
+        new MongoStore(client, client.getDatabase(endpoint.database), readClient, limits)
+      } catch { case NonFatal(error) => client.close(); throw error }
     }
   }
   def resource(endpoint: MongoEndpoint, limits: MongoLimits, application: String): Resource[IO, MongoStore] =

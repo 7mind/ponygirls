@@ -136,6 +136,42 @@ class MongoStoreSuite extends ServerSuite {
     } finally { reader.close(); proxy.close() }
   }
 
+  private def through[A](db: TestDatabase, limits: MongoLimits)(work: (MongoStore, CutProxy) => A): A = {
+    val connection = new ConnectionString(db.server.uri)
+    val proxy = new CutProxy(connection.getHosts.get(0).split(":")(1).toInt)
+    val store = MongoStore.open(MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true", db.name, None),
+      limits, "ponygirls-test")
+    try work(store, proxy) finally { store.close(); proxy.close() }
+  }
+
+  database.test("a lost snapshot reply does not repeat the read") { db =>
+    db.store().write(_.in("t").insert(row("a", 1)))
+    through(db, ServerSuite.Limits) { (store, proxy) =>
+      assertEquals(store.read(_.in("t").get("a")), Some(row("a", 1)))
+      val before = db.ran("find")
+      proxy.onReply("find")(throw new java.io.IOException("the fixture lost this find reply"))
+      assertEquals(kind(store.read(_.in("t").get("a"))), Some(MongoFailure.Kind.Unavailable))
+      assertEquals(db.ran("find") - before, 1L)
+    }
+  }
+
+  database.test("selecting and repeating a read share one client answer margin") { db =>
+    db.store().write(_.in("t").insert(row("a", 1)))
+    val limits = ServerSuite.Limits.copy(statement = 2.seconds, answerMargin = 1.second)
+    through(db, limits) { (store, proxy) =>
+      assertEquals(store.read(_.in("t").get("a")), Some(row("a", 1)))
+      val repeated = new CountDownLatch(1)
+      proxy.onReply("find")(Thread.sleep(1600))
+      proxy.onReply("find") { repeated.countDown(); Thread.sleep(2900) }
+      val started = System.nanoTime()
+      assertEquals(kind(store.read(_.in("missing").get("a"))), Some(MongoFailure.Kind.Unavailable))
+      val elapsed = (System.nanoTime() - started).nanos
+      assertEquals(repeated.getCount, 0L, "the pinned repeat was sent")
+      val clientBound = limits.statement + limits.answerMargin
+      assert(elapsed >= clientBound - 2.millis && elapsed < clientBound + 1.second, elapsed.toString)
+    }
+  }
+
   database.test("a read aggregate cannot write to an output collection") { db =>
     val store = db.store()
     store.write(_.in("t").insert(row("a", 0)))
@@ -251,6 +287,10 @@ class MongoStoreSuite extends ServerSuite {
     store.write(_.in("t").insertAll((1 to 20000).map(n => Doc("_id" -> Doc.text(n.toString), "v" -> Doc.array((1 to 64).map(i => Doc.double(i.toDouble)))))))
     val slow = List[org.bson.conversions.Bson](Doc("$project" -> Doc("s" -> Doc("$similarityCosine" -> Doc.array(List(Doc.text("$v"), Doc.text("$v")))))), Doc("$sort" -> Doc("s" -> Doc.int(1))), Doc("$limit" -> Doc.int(1)))
     assertEquals(failureClass(store.read(_.in("t").aggregate(slow, Some(1.milli)))), Some(StorageFailureClass.UnitTooLong))
+    assertEquals(failureClass(store.read { unit =>
+      assert(unit.in("t").get("1").isDefined)
+      unit.in("t").aggregate(slow, Some(1.milli))
+    }), Some(StorageFailureClass.UnitTooLong))
     assertEquals(store.read(_.in("t").aggregate(slow, None)).size, 1)
   }
 

@@ -90,8 +90,10 @@ command for an existing collection in the measurement). If the selection itself 
 A snapshot session is not causally consistent. At admission the store captures its last confirmed writing commit's
 operation time. If MongoDB selects an earlier time, the store discards the first answer and makes the statement at
 the commit's time in a fresh snapshot session; the member waits if it has not reached that time. The unit exposes
-nothing from the discarded snapshot. Selection and repetition both spend the first statement's original server
-time budget, which is capped by the remainder of the unit. This check is independent of which member is primary.
+nothing from the discarded snapshot. Selection and repetition share the first statement's server budget (capped by
+the remainder of the unit) and one client deadline including the answer margin. Cursor batches and cleanup do not
+restart that deadline. The read client disables automatic retries; a lost reply doesn't repeat the read. Writers and
+direct calls retain their own client and retry settings. The timestamp check is independent of which member is primary.
 
 The runtime closes its cursors on exhaustion or when iteration exits, and releases the session at the end of the
 unit, including failure. A read whose client went away or lost a reply can leave a cursor, not a transaction;
@@ -161,8 +163,9 @@ If a read's time has fallen out of history, MongoDB can return `SnapshotTooOld` 
 `store-unavailable`, which is retryable with a new snapshot. The server's `minSnapshotHistoryWindowInSeconds`
 defaults to 300 s, against the production unit bound of 45 s. The store does not check the window at open:
 if it is set below the unit bound, the same classification applies when the server no longer has the snapshot.
-An attempt to read at the store's confirmed commit that times out waiting for that time also returns retryable
-`store-unavailable` (50); an ordinary server statement timeout remains `unit-too-long`.
+A timeout waiting for the requested snapshot on any pinned statement is also retryable `store-unavailable`. MongoDB
+8.3 uses code 50 both for that wait and ordinary execution expiry; the runtime distinguishes them using the server's
+snapshot-wait diagnostic without returning its text. Ordinary server statement expiry remains `unit-too-long`.
 
 ## What a unit can hold
 
@@ -271,7 +274,8 @@ the new primary later returned checkpoint 1. Snapshot reads returned checkpoint 
 and after an initial missing-namespace read. The same store that confirmed checkpoint 1 read it after the election,
 without a barrier read first. A separate case freezes a secondary's snapshot while the primary confirms a newer
 write: the secondary's older answer is not returned, the pinned read times out, and when snapshotting resumes the
-pinned retry reads the requested time even though a newer state exists.
+pinned retry reads the requested time even though a newer state exists. Another case pins a time on the primary and
+then reads from a secondary with an older local commit point, exercising that same timeout on a later statement.
 
 Not covered: a login (the owned server has no access control). Not built: a start's bounded wait for the
 deployment.

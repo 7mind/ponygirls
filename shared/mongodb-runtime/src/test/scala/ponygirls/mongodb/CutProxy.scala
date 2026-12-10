@@ -4,7 +4,7 @@ import java.io.{InputStream, OutputStream}
 import java.net.{InetAddress, ServerSocket, Socket}
 import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets.US_ASCII
-import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.{ConcurrentHashMap, ConcurrentLinkedQueue}
 import java.util.concurrent.atomic.AtomicReference
 import org.bson.{BsonDocument, RawBsonDocument}
 import scala.jdk.CollectionConverters.*
@@ -19,6 +19,8 @@ final class CutProxy(serverPort: Int) extends AutoCloseable {
   import CutProxy.*
   private val armed = new AtomicReference[Option[Armed]](None)
   private val beforeDispatch = new AtomicReference[Option[(String, () => Unit)]](None)
+  private val awaited = new ConcurrentLinkedQueue[(String, () => Unit)]
+  private val replyActions = new ConcurrentHashMap[Int, () => Unit]
   private val recording = new AtomicReference[Option[ConcurrentLinkedQueue[BsonDocument]]](None)
   @volatile private var down = false
   /** From the moment a command is to be cut: nothing the server sends reaches a client any more. */
@@ -29,6 +31,8 @@ final class CutProxy(serverPort: Int) extends AutoCloseable {
   def armAfter(command: String, cut: Cut): Unit = armed.set(Some(Armed(cut, Some(command))))
   /** Runs once before forwarding a command with this name. */
   def before(command: String)(work: => Unit): Unit = beforeDispatch.set(Some(command -> (() => work)))
+  /** Queues an action for the reply to the next matching command, before it reaches the client. */
+  def onReply(command: String)(work: => Unit): Unit = { awaited.add(command -> (() => work)); () }
   /** Records the actual cursor replies to `work` before forwarding them. */
   def cursorReplies[A](work: => A): (A, Vector[BsonDocument]) = {
     val cursors = new ConcurrentLinkedQueue[BsonDocument]
@@ -58,6 +62,10 @@ final class CutProxy(serverPort: Int) extends AutoCloseable {
       case current @ Some((kind, work)) if command == kind && beforeDispatch.compareAndSet(current, None) => work()
       case _ => ()
     }
+    val awaiting = awaited.peek()
+    if (awaiting != null && command == awaiting._1 && awaited.remove(awaiting)) {
+      replyActions.put(ByteBuffer.wrap(message).order(ByteOrder.LITTLE_ENDIAN).getInt(4), awaiting._2)
+    }
     armed.get match {
       case current @ Some(Armed(cut, None)) if command == cut.command && armed.compareAndSet(current, None) =>
         mute = true
@@ -71,6 +79,7 @@ final class CutProxy(serverPort: Int) extends AutoCloseable {
   }
   private def replies(from: InputStream, to: OutputStream): Unit = messages(from) { (opcode, message) =>
     if (!mute) {
+      Option(replyActions.remove(ByteBuffer.wrap(message).order(ByteOrder.LITTLE_ENDIAN).getInt(8))).foreach(_())
       if (opcode == OpMsg) recording.get.foreach { cursors =>
         val reply = new RawBsonDocument(message, BodyOffset, ByteBuffer.wrap(message).order(ByteOrder.LITTLE_ENDIAN).getInt(BodyOffset))
         Option(reply.getDocument("cursor", null)).foreach(cursors.add)
