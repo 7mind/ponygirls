@@ -315,8 +315,9 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
   owner's indexed edges. Each edge probes the reader's exact group edge by `_id`; the join keeps at most one
   witness for a source. No owner or group list is expanded in the request or assembled in a result document.
   Scope tests exact expiry and the optional set of source ids. Range tests use one raw value and simple collation;
-  the Boolean program evaluates shared steps once per source. T2 and T3 preflight one indivisible scope against the
-  same BSON command envelope (see below). Wide representable predicates or preference lists use
+  the Boolean program evaluates shared steps once per source. Point visibility, values, facets and T3 preflight
+  one indivisible scope against the same BSON command envelope (see below). Ordinary `search` keeps its existing
+  local path for wide scopes. Wide predicates or preference lists use
   bounded internal reads of source ids and one cursor over projected metadata per batch. Search holds one such
   identity page at a time (up to 128 keys) and measures both that page and its projected metadata against the
   same 64 MiB limit before fetching either response, after reader admission. Only scoped ids enter
@@ -351,8 +352,9 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
 ## Ranking and membership
 
 `rank` and `members` use the caller's transaction, including its earlier writes. They check the layout and the
-namespace rule (two point reads, or a third to confirm an unbound namespace is empty). They use the T2 scope planner
-and, for reader scope, one enabled-account point read plus its indexed admission joins. The seek scans at most 128
+namespace rule (two point checks, or a third to confirm an unbound namespace is empty), and use the T2 scope
+planner plus, for reader scope, one enabled-account point check and the indexed admission joins. Each point check
+costs a measure and a fetch if present. The seek returns at most 128
 source keys per result batch, then projects metadata for those keys in a separate batch. Scope tests use the current
 head, even when the answer names an older publication. Consent uses the selected head's or publication's owners:
 a lookup returns at most one preference summary per source from the same snapshot. No owner list travels in a command.
@@ -363,7 +365,8 @@ Local scope rules and clause predicates are resolved before the source's chunks 
   the order restricted to each source's first eight matches, used only above 200,000 exact matches. The exact
   source total is independent of either cut.
 - **Semantic rank** reads the scoped, compatible publications' vector and chunk pages. It computes cosine from the
-  stored binary32 components in binary64, then makes one global chunk or source window. A completed scan checks
+  stored binary32 components in binary64, scaling before normalization so proportional vectors tie, then makes
+  one global chunk or source window. A completed scan checks
   the expected ordinals from the installed manifest, independently of the vectors returned. A missing or unreadable
   required vector refuses `unavailable/incomplete`; there is no retry or refill. `legRows` is measured before exclusions.
 - **Hybrid rank** uses the same vector scan and an independent global word chunk window over the requested reach.
@@ -374,23 +377,25 @@ Local scope rules and clause predicates are resolved before the source's chunks 
   second per-source search.
 - **Membership** reads chunk identities and postings of the chosen corpus, not vectors. One shared filter program
   evaluates scope and all clause filters on current attributes. The page scan finds the lowest ordinal for each
-  eligible clause and tests head-wide or per-chunk vetoes as appropriate. It orders all matched refs by the requested
-  source key and folds them only after the scan succeeds.
+  eligible clause and tests head-wide or per-chunk vetoes as appropriate. It seeks in the requested source order
+  and folds as it scans, retaining only the current batch and the caller's accumulator. A later refusal returns
+  no accumulator; the fold callback must only accumulate results.
 
 A source-key batch costs two aggregates (measure, fetch) and its metadata batch two more; the terminal empty seek
 costs just a measure. Chunk and vector pages are read in batches of eight pages per collection per source, each with
 one measure and one fetch when nonempty. Split posting slices are assembled across batches. All cuts, ranks and
 returned pages compare by the requested source order (`Encoded` or `Utf8`), ordinal and chunk id after the primary
-score or distance. Internal seeks use the physical `_id` order, never a per-batch ranking cut. No bodies or provenance
-are read. Refs name the selected version and, for installations, its pin. They are not delivery authority; callers
+score or distance. Ranking scans and `Encoded` membership seek in physical `_id` order. `Utf8` membership decodes
+source keys in MongoDB and sorts compact identities with simple collation; each seek can scan the scoped metadata.
+Explicit membership keys are split in the requested order before binding. No bodies or provenance are read. Refs name the selected version and, for installations, its pin. They are not delivery authority; callers
 must check the exact identity and admission for consumption as specified in T3. There is no hydration API.
 
 | Resource | Bound and split strategy |
 |---|---|
-| Indivisible scope command | `SearchLimits.scopeCommandBytes` (16 MiB in production): BSON size of the normalized standalone scope aggregate, including its scope and admission stages, UTF-8 literal bytes and a 1 KiB reserve for command metadata. The shared T2/T3 preflight excludes divisible `among` keys. Membership checks the shared scope and then each clause's conjunction with it separately, not the sum across clauses. Over the envelope is `unavailable/capacity-exceeded` before any read. |
+| Indivisible scope command | `SearchLimits.scopeCommandBytes` (16 MiB in production): BSON size of the normalized standalone scope aggregate, including its scope and admission stages, UTF-8 literal bytes and a 1 KiB reserve for command metadata. The shared T2/T3 preflight excludes divisible `among` keys. Membership checks the shared scope and each clause's own filters separately; it still applies their conjunction. The checked scope or clause refuses `unavailable/capacity-exceeded` before any read if it exceeds the envelope. Ordinary `search` still evaluates wide scopes locally. |
 | Batched commands | Group up to 1,000 encoded `among` keys and at most 4 MiB of key characters per T3 command. Within the hard scope envelope, the T2 planner uses a smaller inline threshold (2 MiB each for principal and predicate literals, and 256 filter steps/roots); wider representable scopes use its bounded scan path. Exclusions and lexical plans are evaluated locally, and clauses share the source scan. |
 | BSON documents and cursor replies | MongoDB documents are at most 16 MiB. Identity seeks and keyed metadata reads return individual documents, not a joined array of sources. Chunk pages are at most 8 MiB in production (configurable up to 16 MiB); vector pages hold at most 64 vectors (about 1 MiB at 4,000 dimensions). MongoDB and the driver split reply packets into cursor batches. |
-| Total read bytes | `SearchLimits.bytes` (64 MiB in production) charges BSON documents returned by every T3 read, including identities, layout and admission replies, consent summaries, projections, postings, vectors and the fixed-size measure replies. Fixed replies are charged on arrival; a measured payload beyond the remaining budget is not fetched. This is a whole-call budget, not a cap on rows, owners or membership. |
+| Total read bytes | `SearchLimits.bytes` (64 MiB in production) charges BSON documents returned by every T3 read, including identities, layout and admission replies, consent summaries, projections, postings, vectors and the fixed-size measure replies. The fixed-size (25 BSON bytes or empty) measure must fit before its command is sent and is charged at its actual size. Every payload, including point-check replies, is then admitted at its measured size before fetching. This is a whole-call budget, not a cap on rows, owners or membership. |
 
 An indivisible row beyond read capacity, or a scan beyond its total read byte budget, refuses
 `unavailable/capacity-exceeded`, with no partial result. Neither the ordinary search candidate cap nor the runtime's

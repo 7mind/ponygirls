@@ -42,7 +42,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, unit: ReadU
     val first = new Top[Vector[Piece]](prefix)(using lexicalGroupOrder)
     var (matches, total) = (0L, 0L)
     if (plan.predicate != Predicate.NoChunks) {
-      scan.selected(false, None, Set.empty, request.sourceOrder).foreach { (_, source) =>
+      scan.selected(false, None, Set.empty, request.sourceOrder, SourceOrder.Encoded).foreach { (_, source) =>
         val best = new Top[Piece](request.perSource)(using wordOrder)
         val retained = new Top[Piece](request.perSource)(using wordOrder)
         var seen = 0
@@ -78,7 +78,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, unit: ReadU
     val words = new Top[Piece](perLeg)(using wordOrder)
     val bounded = request.policy == WordCandidates.BoundedPieces
     var (wordMatches, expected) = (0L, 0L)
-    scan.selected(true, Option.unless(every)(profile), Set.empty, request.sourceOrder).foreach { (_, source) =>
+    scan.selected(true, Option.unless(every)(profile), Set.empty, request.sourceOrder, SourceOrder.Encoded).foreach { (_, source) =>
       val compatible = source.publication.exists(_.compatible(profile))
       val distances = Option.when(compatible)(scan.distances(source, wanted))
       distances.foreach { found =>
@@ -144,10 +144,10 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, unit: ReadU
       val scan = new RankingScan(index, unit, views, request.scope.copy(filters = Vector.empty), time)
       scan.checkScope(request.scope)
       request.clauses.iterator.filter(_.filters.nonEmpty).foreach { clause =>
-        scan.checkScope(request.scope.copy(filters = request.scope.filters ++ clause.filters))
+        time.run(RetrievalScopePlan.checkClause(clause.filters, index.searchLimits.scopeCommandBytes))
       }
       scan.checkRule()
-      val selected = if (clauses.isEmpty) Iterator.empty else scan.selected(!heads, None, filters.keys, request.sourceOrder)
+      val selected = if (clauses.isEmpty) Iterator.empty else scan.selected(!heads, None, filters.keys, request.sourceOrder, request.sourceOrder)
       val found = selected.flatMap { (row, source) =>
         val holds = filters.holds(row)
         val admitted = if (holds(0)) clauses.filter(c => holds(c.index + 1)) else Vector.empty
@@ -169,10 +169,9 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, unit: ReadU
           }
         }
         val matches = admitted.flatMap(clause => lowest.get(clause.index))
-        Option.when(matches.nonEmpty)(source.key -> MemberRef(source.id, source.version, source.pin, matches))
-      }.toVector
-      // Transport seeks the existing _id index; fold only after ordering by the caller's source key.
-      found.sortBy(_._1).foldLeft(initial) { case (acc, (_, row)) => time.run(append(acc, row)) }
+        Option.when(matches.nonEmpty)(MemberRef(source.id, source.version, source.pin, matches))
+      }
+      found.foldLeft(initial)((acc, row) => time.run(append(acc, row)))
     }
   }
 }

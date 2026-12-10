@@ -1,9 +1,13 @@
 package ponygirls.retrieval.mongodb
 
-import ponygirls.mongodb.ServerSuite
+import com.mongodb.client.MongoClients
+import java.time.Instant
+import org.bson.BsonDocument
+import ponygirls.mongodb.{Doc, ServerSuite, TestDatabase}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{LexicalRule, WordCandidates}
 import ponygirls.retrieval.contract.{ControlledFixtures, IndexUnderTest}
+import scala.util.Using
 
 final class MongoRankingSuite extends ServerSuite {
   import ControlledFixtures.{provenance, query, source}
@@ -30,10 +34,8 @@ final class MongoRankingSuite extends ServerSuite {
     assertEquals(capped.read(_.members(request, List.empty[String])((acc, row) => row.matches.head.chunkId :: acc)), List("short"))
     index.put(input.copy(id = "zz", chunks = List(InputChunk("i" * (2 * bytes), "alpha", provenance))))
     assertEquals(intercept[RetrievalError](capped.read(_.rank(ranked(scope, "alpha"), None))).reason, Some(UnavailableReason.CapacityExceeded))
-    var folded = false
-    val failure = intercept[RetrievalError](capped.read(_.members(request, ())((_, _) => folded = true)))
+    val failure = intercept[RetrievalError](capped.read(_.members(request, List.empty[String])((acc, row) => row.source :: acc)))
     assertEquals(failure.reason, Some(UnavailableReason.CapacityExceeded))
-    assert(!folded)
   }
 
   database.test("one lexical page and membership fold order across separate explicit-id command batches") { db =>
@@ -70,7 +72,9 @@ final class MongoRankingSuite extends ServerSuite {
     val facets = FacetsQuery(lexical.scope, ValueCorpus.Heads, Vector(FacetField(0, key, 1)), ValuesBudget.Unrestricted)
     def refused[A](work: => A): Unit =
       assertEquals(intercept[RetrievalError](work).reason, Some(UnavailableReason.CapacityExceeded))
-    refused(index.search(lexical))
+    index.put(source("source", "alpha", Set("reader")).copy(attributes = Vector.empty))
+    val legacy = lexical.copy(filters = Vector(AttributeFilter.Not(tooWide)))
+    assertEquals(index.search(legacy).hits.map(_.id), List("source"))
     refused(index.read(_.visible(lexical, "source")))
     refused(index.read(_.values(values)))
     refused(index.read(_.facets(facets)))
@@ -79,10 +83,70 @@ final class MongoRankingSuite extends ServerSuite {
     val clause = request.clauses.head
     refused(index.read(_.members(request.copy(scope = lexical.scope), ())((_, _) => ())))
     refused(index.read(_.members(request.copy(clauses = Vector(clause.copy(filters = Vector(tooWide)))), ())((_, _) => ())))
-    index.put(source("source", "alpha", Set("reader")))
     val clauses = Vector(a, b).map(filter => clause.copy(filters = Vector(AttributeFilter.Not(filter))))
+    val shared = scope.copy(filters = Vector(AttributeFilter.Not(a)))
+    val separate = index.read(_.members(request.copy(scope = shared, clauses = Vector(clauses(1))), Vector.empty[MemberRef])(_ :+ _))
+    assertEquals(separate.map(_.source), Vector("source"))
     val chosen = index.read(_.members(request.copy(clauses = clauses), Vector.empty[MemberRef])(_ :+ _))
     assertEquals(chosen.flatMap(_.matches.map(_.clause)), Vector(0, 1))
+  }
+
+  database.test("exact proportional vectors tie before the source-key cut") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val index = new IndexUnderTest(backend.index("proportional", Some(ControlledFixtures.profile), 1, None))
+    index.put(source("b", "alpha", Set("reader")))
+    index.put(source("a", "alpha", Set("reader")))
+    index.unit { unit =>
+      Iterator.continually(unit.claim(30, Instant.now())).takeWhile(_.nonEmpty).flatten.foreach { claim =>
+        val component = if (claim.sourceId == "a") 3d else 1d
+        unit.accept(claim, 0, List(List.fill(3)(component)))
+        unit.publish(claim)
+      }
+    }
+    val request = ranked(scope, "").copy(mode = RetrievalMode.Semantic, scan = RankRequest.SemanticScan.Completed, page = RankPage.WholeWindow)
+    assertEquals(index.read(_.rank(request, Some(List(1d, 0d, 0d)))).refs.map(_.source), List("a"))
+  }
+
+  private def checkNoRead(db: TestDatabase)(work: => Unit): Unit = Using.resource(MongoClients.create(db.server.uri)) { client =>
+    val database = client.getDatabase(db.name)
+    database.runCommand(Doc("profile" -> Doc.int(2)))
+    try work finally database.runCommand(Doc("profile" -> Doc.int(0)))
+    val reads = database.getCollection("system.profile", classOf[BsonDocument]).countDocuments(Doc("ns" -> Doc("$in" -> Doc.texts(
+      MongoRetrieval.Collections.map((name, _) => s"${db.name}.$name")))))
+    assertEquals(reads, 0L)
+  }
+
+  database.test("rank and members do not send a read whose bounded reply is unaffordable") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "pre-admit"
+    backend.adapter(namespace, None, 1, None)
+    val capped = new IndexUnderTest(new MongoRetrieval(namespace, None, 1, None, RetrievalLimits.production,
+      SearchLimits.production.copy(bytes = 1L)).units(backend.store))
+    checkNoRead(db) {
+      assertEquals(intercept[RetrievalError](capped.read(_.rank(ranked(scope, "alpha"), None))).reason, Some(UnavailableReason.CapacityExceeded))
+      assertEquals(intercept[RetrievalError](capped.read(_.members(membership(scope, "alpha"), 0L)((n, _) => n + 1L))).reason,
+        Some(UnavailableReason.CapacityExceeded))
+    }
+  }
+
+  database.test("membership folds across source pages in both orders without waiting for later reads") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val namespace = "ordered-fold"
+    val index = new IndexUnderTest(backend.index(namespace, None, 1, None))
+    val ids = Vector.tabulate(RetrievalViews.ScopeKeysPerRead + 1)(n => f"3a$n%04d") ++ Vector("\u0000", "z", "界", "😀")
+    index.unit(_.putAll(ids.map(id => source(id, "alpha", Set("reader")))))
+    val request = membership(scope, "alpha")
+    for (order <- SourceOrder.values) {
+      val ordered = ids.sortBy(order.key)
+      assertEquals(index.read(_.members(request.copy(sourceOrder = order), Vector.empty[String])((acc, row) => acc :+ row.source)), ordered)
+    }
+    val bytes = 64 * 1024
+    index.put(source("🫠", "", Set("reader")).copy(chunks = List(InputChunk("c" * (2 * bytes), "alpha", provenance))))
+    val capped = new IndexUnderTest(new MongoRetrieval(namespace, None, 1, None, RetrievalLimits.production,
+      SearchLimits.production.copy(bytes = bytes)).units(backend.store))
+    val first = new IllegalStateException("first member reached")
+    val result = intercept[RuntimeException](capped.read(_.members(request, ())((_, _) => throw first)))
+    assert(result eq first)
   }
 
   database.test("retained lexical evidence and membership reassemble postings split across chunk page batches") { db =>

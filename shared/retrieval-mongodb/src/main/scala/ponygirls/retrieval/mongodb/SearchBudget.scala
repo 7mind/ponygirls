@@ -24,21 +24,21 @@ private[mongodb] final class SearchBudget(limits: SearchLimits) {
   def probe: Int = limits.candidates + 1
   def check(count: Long): Unit = if (count > limits.candidates) exceeded("candidate")
 
-  private def consume(bytes: Long, refuse: => Nothing): Unit = {
+  private def requireRoom(bytes: Long, refuse: => Nothing): Unit =
     if (bytes > limits.bytes - read) refuse
+  private def consume(bytes: Long, refuse: => Nothing): Unit = {
+    requireRoom(bytes, refuse)
     read += bytes
   }
   private def capacity: Nothing = throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
 
-  /** The layout and reader checks return only fixed metadata or one bounded key. */
-  def account(row: BsonDocument): Unit = consume(Encoded.bytes(row), capacity)
-
   /** T3 uses the same BSON byte measure, including the summary itself; its windows and exact counts are
     * not limited by the ordinary search's candidate probe. `read` checks the remaining time on each command. */
   def fetchRank(from: Reads, rows: Seq[BsonDocument])(read: Seq[BsonDocument] => Vector[BsonDocument]): Vector[BsonDocument] = {
-    val totals = Doc("_id" -> BsonNull.VALUE, "bytes" -> Doc("$sum" -> Doc("$bsonSize" -> Doc.text("$$ROOT"))))
+    val totals = Doc("_id" -> BsonNull.VALUE, "bytes" -> Doc("$sum" -> Doc("$toLong" -> Doc("$bsonSize" -> Doc.text("$$ROOT")))))
+    requireRoom(SearchBudget.MeasureReplyBytes, capacity)
     read(rows :+ Doc("$group" -> totals)).headOption.fold(Vector.empty[BsonDocument]) { raw =>
-      account(raw)
+      consume(Encoded.bytes(raw), capacity)
       consume(Fields.number(Stored(from.name, raw), "bytes").longValue, capacity)
       read(rows)
     }
@@ -60,4 +60,9 @@ private[mongodb] final class SearchBudget(limits: SearchLimits) {
     admit(from, rows, candidates)
     from.aggregate(rows, None)
   }
+}
+
+private[mongodb] object SearchBudget {
+  // A measure is empty or one document with a null _id and a single int64/double byte total.
+  private val MeasureReplyBytes = Encoded.bytes(Doc("_id" -> BsonNull.VALUE, "bytes" -> Doc.long(0L))).toLong
 }

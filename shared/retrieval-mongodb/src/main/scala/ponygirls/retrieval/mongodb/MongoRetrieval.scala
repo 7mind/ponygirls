@@ -272,19 +272,21 @@ object MongoRetrieval {
   }
   /** Whether the namespace already has a compatible rule. Only a genuinely empty namespace can be unbound. */
   private[mongodb] def checkRule(unit: ReadUnit, namespace: String, ns: String, within: () => Option[FiniteDuration] = () => None): Boolean =
-    checkRuleWith(unit, namespace, ns)((rows, query) => rows.first(query.copy(within = within())))
+    checkRuleWith(unit, namespace, ns) { (rows, filter, projection) =>
+      rows.first(Query(filter).copy(projection = projection, within = within()))
+    }
 
-  private[mongodb] def checkRuleWith(unit: ReadUnit, namespace: String, ns: String)(first: (Reads, Query) => Option[BsonDocument]): Boolean = {
+  private[mongodb] def checkRuleWith(unit: ReadUnit, namespace: String, ns: String)(first: (Reads, BsonDocument, Option[BsonDocument]) => Option[BsonDocument]): Boolean = {
     val layouts = unit.in(Layouts)
-    RetrievalChecks(first(layouts, Query.id(LayoutId)).exists(doc => Doc.int(Layout) == doc.get(LayoutField)), "config", OtherLayout)
+    RetrievalChecks(first(layouts, Doc("_id" -> Doc.text(LayoutId)), None).exists(doc => Doc.int(Layout) == doc.get(LayoutField)), "config", OtherLayout)
     val expected = ruleDocument(ns)
     val message = s"the MongoDB retrieval namespace '$namespace' has a missing or incompatible lexical rule; rebuild the retrieval index"
-    first(layouts, Query.id(expected.getString("_id").getValue)) match {
+    first(layouts, Doc("_id" -> expected.get("_id")), None) match {
       case Some(found) =>
         RetrievalChecks(expected == found, "config", message)
         true
       case None =>
-        RetrievalChecks(first(unit.in(Sources), Query(Doc("ns" -> Doc.text(ns))).projected(Doc("_id" -> Doc.int(1)))).isEmpty, "config", message)
+        RetrievalChecks(first(unit.in(Sources), Doc("ns" -> Doc.text(ns)), Some(Doc("_id" -> Doc.int(1)))).isEmpty, "config", message)
         false
     }
   }

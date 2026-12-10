@@ -1,7 +1,7 @@
 package ponygirls.retrieval.mongodb
 
 import org.bson.{BSONException, BsonDocument, BsonNull, BsonValue}
-import ponygirls.mongodb.{Doc, MongoFailure, Query, ReadUnit, Reads, Stored}
+import ponygirls.mongodb.{Doc, MongoFailure, ReadUnit, Reads, Stored}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{LexDoc, LexicalRule}
 import scala.collection.mutable
@@ -19,8 +19,8 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
   private val sources = unit.in(Sources)
   private val plan = scopePlan(scope)
   private def scopePlan(selection: RetrievalScope): RetrievalScopePlan =
-    new RetrievalScopePlan(queries, index.ns, selection.copy(among = None), index.searchLimits.scopeCommandBytes, () => within(), key =>
-      first(unit.in(AdmissionAccounts), Query.id(key).projected(Doc("_id" -> Doc.int(1)))).nonEmpty)
+    new RetrievalScopePlan(queries, index.ns, selection.copy(among = None), Some(index.searchLimits.scopeCommandBytes), () => within(), key =>
+      first(unit.in(AdmissionAccounts), Doc("_id" -> Doc.text(key)), Some(Doc("_id" -> Doc.int(1)))).nonEmpty)
   def checkScope(selection: RetrievalScope): Unit = time.run { scopePlan(selection); () }
 
   private def within(): Option[FiniteDuration] = time.remainingNanos.map { nanos =>
@@ -29,17 +29,16 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
     if (left < 1.milli) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
     left.min(unit.statementLimit)
   }
-  private def first(from: Reads, query: Query): Option[BsonDocument] = {
-    val found = time.run(from.first(query.copy(within = within())))
-    found.foreach(budget.account)
-    found
-  }
+  private def first(from: Reads, filter: BsonDocument, projection: Option[BsonDocument]): Option[BsonDocument] =
+    fetch(from, Vector(matching(filter), Doc("$sort" -> queries.byKey), Doc("$limit" -> Doc.int(1))) ++
+      projection.map(fields => Doc("$project" -> fields))).headOption
   private def fetch(from: Reads, rows: Seq[BsonDocument]): Vector[BsonDocument] =
     budget.fetchRank(from, rows)(pipeline => time.run(from.aggregate(pipeline, within())))
 
   def checkRule(): Unit = { MongoRetrieval.checkRuleWith(unit, index.namespace, index.ns)(first); () }
 
-  def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey], order: SourceOrder): Iterator[(Stored, Selected)] = {
+  def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey],
+    order: SourceOrder, scanOrder: SourceOrder): Iterator[(Stored, Selected)] = {
     val field = if (publications) "pub" else "head"
     val owners = if (publications) "pub.owners" else "owners"
     val identity = if (publications) Vector("pub.id", "pub.version", "pub.job", "pub.profile", "pub.space", "pub.chunks") else Vector("head", "version")
@@ -54,16 +53,13 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
     }
     val runs = scope.among match {
       case None => Iterator.single(Vector.empty[BsonDocument])
-      case Some(ids) => views.runs(ids.values.iterator.map(Keys.source(index.ns, _)).toVector.sorted).iterator
+      case Some(ids) => views.runs(ids.values.toVector.sortBy(scanOrder.key).map(Keys.source(index.ns, _))).iterator
         .map(keys => Vector(queries.keyed(keys)))
     }
     runs.flatMap { run =>
       Iterator.unfold(Option.empty[String]) { after =>
-        val seek = after.toVector.map(key => Doc("_id" -> Doc("$gt" -> Doc.text(key))))
-        val predicate = plan.pipeline(fixed ++ run ++ seek)
-        // Keep the seek sort compact even for large source documents and pipelines with admission joins.
-        val keys = fetch(sources, predicate ++ Vector(keep("_id"), Doc("$sort" -> queries.byKey),
-          Doc("$limit" -> Doc.int(RetrievalViews.ScopeKeysPerRead)))).map(Stored(Sources, _).id)
+        val rows = identityPage(fixed ++ run, after, scanOrder)
+        val keys = fetch(sources, rows).map(Stored(Sources, _).id)
         keys.lastOption.map { last =>
           val rows = fetch(sources, Vector(matching(queries.keyed(keys))) ++ preferences :+ Doc("$project" -> projection))
             .map(Stored(Sources, _)).map(row => row.id -> row).toMap
@@ -83,6 +79,27 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
         } else Selected(id, order.key(id), row.text("version"), None, Head.of(row.nested("head")))
         row -> selected
       }
+    }
+  }
+
+  /** Seek compact identities. For UTF-8 order, decode only the source-key suffix and sort it with simple
+    * collation; partitioned explicit keys were already split in that same order. No result sort is retained locally. */
+  private def identityPage(clauses: Vector[BsonDocument], after: Option[String], order: SourceOrder): Vector[BsonDocument] = {
+    val limit = Doc("$limit" -> Doc.int(RetrievalViews.ScopeKeysPerRead))
+    def beyond(field: String, key: String): BsonDocument = Doc(field -> Doc("$gt" -> Doc.text(key)))
+    order match {
+      case SourceOrder.Encoded =>
+        plan.pipeline(clauses ++ after.map(beyond("_id", _))) ++ Vector(keep("_id"), Doc("$sort" -> queries.byKey), limit)
+      case SourceOrder.Utf8 =>
+        val key = Doc.text("$_id")
+        val prefix = Doc.int(index.ns.length + 1)
+        val encoded = op("$substrBytes", key, prefix, op("$subtract", Doc("$strLenBytes" -> key), prefix))
+        def convert(value: BsonValue, to: String, format: String): BsonDocument =
+          Doc("$convert" -> Doc("input" -> value, "to" -> Doc.text(to), "format" -> Doc.text(format)))
+        val raw = convert(convert(encoded, "binData", "base64url"), "string", "utf8")
+        val seek = after.map(key => matching(beyond("sourceOrder", Keys.id(index.ns, key))))
+        plan.pipeline(clauses) ++ Vector(keep("_id"), Doc("$set" -> Doc("sourceOrder" -> raw))) ++ seek ++
+          Vector(Doc("$sort" -> Doc("sourceOrder" -> Doc.int(1))), limit, keep("_id"))
     }
   }
 
@@ -184,14 +201,15 @@ private[mongodb] object RankingScan {
   private lazy val EmptyDoc = LexDoc(LexicalRule.id, Vector.empty)
   private def op(name: String, args: BsonValue*): BsonDocument = Doc(name -> Doc.array(args))
 
-  /** Widen the actual stored binary32 components before multiplying or summing. Even the square of a finite
-    * Float and the square of its smallest nonzero magnitude fit in Double. */
+  /** Scale the widened stored components before normalization, as the reference does. Proportional
+    * vectors then normalize identically rather than gaining a one-ULP advantage at a window cut. */
   def normal(vector: Array[Float]): Option[Array[Double]] = {
     val values = vector.map(_.toDouble)
-    val squared = values.iterator.map(v => v * v).sum
-    Option.when(squared > 0.0 && squared.isFinite) {
-      val norm = math.sqrt(squared)
-      values.map(_ / norm)
+    val scale = values.iterator.map(math.abs).maxOption.getOrElse(0.0)
+    Option.when(scale > 0.0 && scale.isFinite) {
+      val scaled = values.map(_ / scale)
+      val norm = math.sqrt(scaled.iterator.map(v => v * v).sum)
+      scaled.map(_ / norm)
     }
   }
   private def distance(row: Stored, wanted: Array[Double]): Option[Double] = {
