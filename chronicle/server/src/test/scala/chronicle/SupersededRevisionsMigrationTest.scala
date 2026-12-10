@@ -1,0 +1,243 @@
+package chronicle
+
+import chronicle.api.*
+import java.sql.{Connection,DriverManager,SQLException}
+import java.util.UUID
+import scala.concurrent.duration.*
+import scala.util.Using
+
+/** Migration 045 (unit FR, the filter's relation): the flag of a superseded revision on `ch_revision_info` and the
+  * index of the rows that are not marked, as a start makes them: on an empty archive and on one that the release
+  * before left, at a second start, above the bound of the index's build with the operator's commands, beside an
+  * invalid index, and for a row that a statement inserts without naming the flag.
+  *
+  * Each case has a database of its own in the runner's cluster (OwnedDatabase). No earlier release can be run here, so
+  * the archive of one is made from this release's: its start, and then what migration 045 made taken away by the
+  * statements of [[earlier]]. The revisions' rows are written by the product's ingest, on that database too: its
+  * statement names its columns and not the flag.
+  *
+  * Not held here: who marks a row and when (SupersededRevisionsTest), and the order of a start's locks beside a
+  * marking (StartLockOrderTest). */
+final class SupersededRevisionsMigrationTest extends munit.FunSuite {
+  import OwnedDatabase.{connected,service}
+  import VectorRetentionFixtures.{request,steady}
+  override val munitTimeout=5.minutes
+  /** The unit's migration file. Its number is written here and nowhere else in this suite. */
+  private val migration="045_superseded_revisions.sql"
+  private val version=migration.takeWhile(_.isDigit).toInt
+
+  private def exec(c: Connection,statements: String*): Unit = statements.foreach(sql => Using.resource(c.createStatement())(_.execute(sql)))
+  private def admin(config: Config,statements: String*): Unit = connected(config)(exec(_,statements*))
+  private def count(config: Config,sql: String,args: Sql.Param*): Long = connected(config)(c => Sql.one(c,sql,args*)(_.getLong(1)).get)
+  private def texts(config: Config,sql: String,args: Sql.Param*): List[String] = connected(config)(c => Sql.rows(c,sql,args*)(_.getString(1)))
+  private def resource(name: String): String = {
+    val stream=getClass.getResourceAsStream(s"/$name")
+    assert(stream!=null,s"no migration resource $name")
+    Using.resource(stream)(open => Using.resource(scala.io.Source.fromInputStream(open))(_.mkString))
+  }
+  /** A database of the case's own that this release started. */
+  private def started(run: (Config,Database) => Unit): Unit = OwnedDatabase.created("superseded_revisions")(config => service(config) { db => db.initialize(); run(config,db) })
+  /** What migration 045 made, taken away again: the database as the release before it leaves it. */
+  private def earlier(config: Config): Unit = admin(config,"DROP INDEX ch_revision_info_project","ALTER TABLE ch_revision_info DROP COLUMN superseded",s"DELETE FROM ch_schema_migrations WHERE version=$version")
+  /** A start of `db` with `bound` for the index of the rows that are not marked and the production's other bounds. */
+  private def start(config: Config,db: Database,bound: Long): Unit =
+    new PostgresLifecycle(db,config,EmbeddingResolution.declared(config,db.transaction(EmbeddingLedger.saved)),_ => (),Database.startupCandidateIndexBytes,Database.startupWordRows,Database.startupWordHeads,
+      Database.startupEmbeddingPartIndexBytes,Database.startupSearchIndexBytes,Database.startupPlaceIndexBytes,bound).start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())
+  /** The operator's psql session: autocommit, as CREATE INDEX CONCURRENTLY requires. */
+  private def operator(config: Config,statements: String*): Unit = Using.resource(DriverManager.getConnection(config.jdbcUrl,config.databaseUser,Fixtures.databasePassword))(exec(_,statements*))
+  /** The psql commands a refusal prints, as it prints them: what stands after the words that say where to run them,
+    * one command to each semicolon. */
+  private def printed(detail: String): List[String] = {
+    val where="in psql as the table's owner (the serving release may keep running): "
+    assert(detail.contains(where) && detail.endsWith(";"),detail)
+    detail.drop(detail.indexOf(where)+where.length).split(';').toList.map(_.trim)
+  }
+
+  /** The flag as the catalog has it: its type, whether it is NOT NULL, and its default. None: no such column. */
+  private def flag(config: Config): Option[(String,Boolean,String)] = connected(config)(c => Sql.one(c,"""SELECT format_type(a.atttypid,a.atttypmod),a.attnotnull,pg_get_expr(d.adbin,d.adrelid)
+    FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum WHERE a.attrelid='ch_revision_info'::regclass AND a.attname='superseded' AND NOT a.attisdropped""")(r =>
+    (r.getString(1),r.getBoolean(2),r.getString(3))))
+  private val made=Some(("boolean",true,"false"))
+  /** The index as the catalog prints it, with its validity. None: no such index. */
+  private def index(config: Config): Option[String] = texts(config,"SELECT concat_ws(' ',pg_get_indexdef(i.indexrelid),i.indisvalid) FROM pg_index i WHERE i.indexrelid=to_regclass('ch_revision_info_project')").headOption
+  private val built=Some("CREATE INDEX ch_revision_info_project ON public.ch_revision_info USING btree (((metadata ->> 'project'::text)), session_id, revision) WHERE (NOT superseded) t")
+  private def ledger(config: Config): Long = count(config,s"SELECT count(*) FROM ch_schema_migrations WHERE version=$version")
+  /** The revisions' rows and those of them that are marked. */
+  private def rows(config: Config): (Long,Long) = connected(config)(c => Sql.one(c,"SELECT count(*),count(*) FILTER (WHERE superseded) FROM ch_revision_info")(r => (r.getLong(1),r.getLong(2))).get)
+  /** Every row version of the revisions' rows, by its place and the transaction that wrote it: equal before and
+    * after what wrote none (a row's lock, also one that a transaction took and rolled back, is no version). */
+  private def versions(config: Config): List[String] = texts(config,"SELECT concat_ws('|',session_id,revision,ctid,xmin) FROM ch_revision_info ORDER BY session_id,revision")
+  /** `sessions` sessions of owner a with `revisions` revisions each, by the product's ingest. */
+  private def ingested(config: Config,db: Database,sessions: Int,revisions: Int): List[UUID] = {
+    val archive=new PostgresArchive(db,config)
+    List.fill(sessions) {
+      val first=request(steady(1),None,0)
+      val session=archive.ingest("a",first).sessionId
+      (1 until revisions).foreach(revision => archive.ingest("a",request(steady(revision+1),Some(first.source),revision)))
+      session
+    }
+  }
+  /** The locks that this session's transaction holds on tables of the archive, as `table mode`: a lock of an index
+    * is listed under its table. */
+  private def held(c: Connection): List[String] = Sql.rows(c,"""SELECT DISTINCT coalesce(t.relname,c.relname)||' '||l.mode FROM pg_locks l JOIN pg_class c ON c.oid=l.relation
+    LEFT JOIN pg_index i ON i.indexrelid=c.oid LEFT JOIN pg_class t ON t.oid=i.indrelid
+    WHERE l.pid=pg_backend_pid() AND l.locktype='relation' AND l.database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND c.relnamespace=current_schema()::regnamespace""")(_.getString(1)).sorted
+
+  test("FR (h): a start on an empty archive makes the flag, NOT NULL with the default false, and the index of the rows that are not marked, as the catalog prints them, and records the migration") { started { (config,_) =>
+    assertEquals(version,45)
+    assertEquals(Database.projectIndex,"ch_revision_info_project")
+    assertEquals((flag(config),index(config),ledger(config),rows(config)),(made,built,1L,(0L,0L)))
+  }}
+
+  test("FR (h): a start on an archive that the release before left makes both without rewriting the table: every row that exists is unmarked, and none has a new version") { started { (config,db) =>
+    earlier(config)
+    assertEquals((flag(config),index(config),ledger(config)),(None,None,0L))
+    // The release before writes its rows on such a database: the insert names no flag.
+    ingested(config,db,3,4)
+    val (before,file)=(versions(config),count(config,"SELECT pg_relation_filenode('ch_revision_info')::bigint"))
+    assertEquals(before.size,12)
+    db.initialize()
+    assertEquals((flag(config),index(config),ledger(config)),(made,built,1L))
+    assertEquals(rows(config),(12L,0L))
+    assertEquals((versions(config),count(config,"SELECT pg_relation_filenode('ch_revision_info')::bigint")),(before,file),"the table was rewritten, or a row was")
+    // And the index holds them: read through it alone, the rows are the table's.
+    connected(config) { c =>
+      c.setAutoCommit(false)
+      exec(c,"SET LOCAL enable_seqscan=off","SET LOCAL enable_bitmapscan=off")
+      val through=Sql.rows(c,"EXPLAIN (COSTS OFF) SELECT session_id,revision FROM ch_revision_info WHERE NOT superseded ORDER BY metadata->>'project',session_id,revision")(_.getString(1))
+      assert(through.exists(_.contains("using ch_revision_info_project")),through.mkString("\n"))
+      assertEquals(Sql.one(c,"SELECT count(*) FROM (SELECT session_id,revision FROM ch_revision_info WHERE NOT superseded ORDER BY metadata->>'project',session_id,revision) read")(_.getLong(1)),Some(12L))
+      c.rollback()
+    }
+  }}
+
+  test("FR (h): a second start finds the flag and the index and changes nothing, a mark included; the text of the migration, where both are there, takes no lock of the archive's relations but the ledger's, and where both are lacking it locks the revisions' table and its new index alone") { started { (config,db) =>
+    val sessions=ingested(config,db,2,3)
+    // A mark as a later publication leaves it (planted: nothing is published here, and no start reads a mark).
+    assertEquals(count(config,"WITH marked AS (UPDATE ch_revision_info SET superseded=true WHERE session_id=? AND revision=1 RETURNING 1) SELECT count(*) FROM marked",sessions.head),1L)
+    val (before,oid)=(versions(config),count(config,"SELECT 'ch_revision_info_project'::regclass::oid::bigint"))
+    db.initialize()
+    start(config,db,0L)
+    assertEquals((flag(config),index(config),ledger(config),rows(config)),(made,built,1L,(6L,1L)))
+    assertEquals((versions(config),count(config,"SELECT 'ch_revision_info_project'::regclass::oid::bigint")),(before,oid))
+    val text=resource(migration)
+    // Where both are there: beside a transaction that has read the table and one that has written it, under a lock
+    // timeout that a statement asking for the table's lock would meet.
+    connected(config) { reader =>
+      reader.setAutoCommit(false)
+      assertEquals(Sql.one(reader,"SELECT count(*) FROM ch_revision_info")(_.getLong(1)),Some(6L))
+      connected(config) { writer =>
+        writer.setAutoCommit(false)
+        assertEquals(Sql.exec(writer,"UPDATE ch_revision_info SET message_count=message_count WHERE session_id=? AND revision=2",sessions.head),1)
+        connected(config) { file =>
+          exec(file,"SET lock_timeout='250ms'")
+          // The arrangement does stop a statement that asks for the table's lock.
+          assertEquals(intercept[SQLException](exec(file,Database.supersededColumn)).getSQLState,"55P03")
+          file.setAutoCommit(false)
+          exec(file,text)
+          // The listing does read this transaction's locks: the ledger's, for the migration's last statement.
+          val locks=held(file)
+          assert(locks.contains("ch_schema_migrations RowExclusiveLock"),locks.toString)
+          assertEquals(locks.filterNot(_.startsWith("ch_schema_migrations ")),Nil)
+          file.rollback()
+        }
+        writer.rollback()
+      }
+      reader.rollback()
+    }
+    assertEquals(versions(config),before)
+    // Where both are lacking: the table, exclusively for the column and shared for the build, and the index it makes.
+    earlier(config)
+    connected(config) { file =>
+      file.setAutoCommit(false)
+      exec(file,text)
+      val locks=held(file)
+      assert(locks.contains("ch_revision_info AccessExclusiveLock") && locks.contains("ch_revision_info ShareLock"),locks.toString)
+      assertEquals(locks.map(_.takeWhile(_!=' ')).distinct,List("ch_revision_info","ch_schema_migrations"))
+      file.rollback()
+    }
+    assertEquals((flag(config),index(config),ledger(config)),(None,None,0L),"the transaction that was rolled back left nothing")
+  }}
+
+  test("FR (h): a table of revisions above the bound without the index refuses the start with the operator's commands, the column first and then the build; the refused start leaves nothing, and the commands as printed let the next start pass") { started { (config,db) =>
+    assertEquals(Database.startupProjectIndexBytes,1024L*1024*1024)
+    assertEquals((Database.supersededColumn,Database.projectIndexBuild),
+      ("ALTER TABLE ch_revision_info ADD COLUMN IF NOT EXISTS superseded boolean NOT NULL DEFAULT false",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info((metadata->>'project'),session_id,revision) WHERE NOT superseded"))
+    earlier(config)
+    ingested(config,db,3,4)
+    val bytes=count(config,"SELECT pg_table_size('ch_revision_info')")
+    assert(bytes>0)
+    def refused(bound: Long): String = {
+      val error=intercept[DomainError](start(config,db,bound))
+      assertEquals(error.code,"migration-required")
+      error.detail
+    }
+    val commands="SET statement_timeout=0; SET lock_timeout='5s'; ALTER TABLE ch_revision_info ADD COLUMN IF NOT EXISTS superseded boolean NOT NULL DEFAULT false; SET lock_timeout=0; "+
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info((metadata->>'project'),session_id,revision) WHERE NOT superseded;"
+    // No index, and the table above a bound of one byte less.
+    val missing=refused(bytes-1L)
+    assertEquals(missing,s"ch_revision_info has $bytes bytes, more than the ${bytes-1L} a start builds index ch_revision_info_project on; before starting this release, in psql as the table's owner (the serving release may keep running): $commands")
+    assertEquals((flag(config),index(config),ledger(config)),(None,None,0L),"the refused start made nothing")
+    // The commands as printed, beside the release before, which goes on writing its rows.
+    assertEquals(printed(missing).size,5)
+    val before=versions(config)
+    operator(config,printed(missing)*)
+    assertEquals((flag(config),index(config),ledger(config),versions(config)),(made,built,0L,before))
+    ingested(config,db,1,2)
+    assertEquals(rows(config),(14L,0L))
+    // A start above the bound passes, builds nothing and records the migration.
+    val oid=count(config,"SELECT 'ch_revision_info_project'::regclass::oid::bigint")
+    start(config,db,0L)
+    assertEquals((flag(config),index(config),ledger(config),count(config,"SELECT 'ch_revision_info_project'::regclass::oid::bigint")),(made,built,1L,oid))
+    // At the bound itself a start builds.
+    earlier(config)
+    start(config,db,count(config,"SELECT pg_table_size('ch_revision_info')"))
+    assertEquals((flag(config),index(config),ledger(config),rows(config)),(made,built,1L,(14L,0L)))
+  }}
+
+  test("FR (h): an invalid index, which an interrupted concurrent build leaves, refuses the start at any size with the drop and the build; the refused start leaves it as it was, and the commands as printed let the next start pass") { started { (config,db) =>
+    ingested(config,db,2,2)
+    def refused(bound: Long): String = {
+      val error=intercept[DomainError](start(config,db,bound))
+      assertEquals(error.code,"migration-required")
+      error.detail
+    }
+    // An interrupted operator build: it waits for an open writer of the table until its lock timeout ends it.
+    operator(config,"DROP INDEX CONCURRENTLY ch_revision_info_project")
+    connected(config) { writer =>
+      writer.setAutoCommit(false)
+      Sql.exec(writer,"UPDATE ch_revision_info SET message_count=message_count")
+      intercept[SQLException](operator(config,"SET lock_timeout='100ms'",Database.projectIndexBuild))
+      writer.rollback()
+    }
+    assertEquals(index(config).map(_.takeRight(1)),Some("f"))
+    // Refused at any size: with the production's bound, which is above the table, and with none.
+    val invalid=refused(Database.startupProjectIndexBytes)
+    assertEquals(invalid,"index ch_revision_info_project is invalid (an interrupted concurrent build); before starting this release, in psql as the table's owner (the serving release may keep running): "+
+      "SET statement_timeout=0; SET lock_timeout=0; DROP INDEX CONCURRENTLY ch_revision_info_project; "+
+      "CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info((metadata->>'project'),session_id,revision) WHERE NOT superseded;")
+    assertEquals(refused(0L),invalid)
+    assertEquals(index(config).map(_.takeRight(1)),Some("f"),"the refused start left the index as it was")
+    assertEquals(printed(invalid).drop(2).head,"DROP INDEX CONCURRENTLY ch_revision_info_project")
+    operator(config,printed(invalid)*)
+    start(config,db,0L)
+    assertEquals((flag(config),index(config),rows(config)),(made,built,(4L,0L)))
+  }}
+
+  test("FR (e): a row that a statement inserts without naming the flag is born unmarked: the product's insert, whose text is the one of the release before, and an insert that gives the table's first ten columns by their places") { started { (config,db) =>
+    // The product's one insert of a revision's row, as its pool sends it.
+    val transactions=new RecordedTransactions
+    val session=Using.resource(Database.withFactory(config,IndexProfileCatalog.current(config),transactions)) { pool =>
+      new PostgresArchive(pool,config).ingest("a",request(steady(1),None,0)).sessionId
+    }
+    assertEquals(transactions.taken().flatten.filter(_.contains("INTO ch_revision_info")),
+      List(s"INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,last_timestamp,last_timestamp_order,message_count,lexical_version) VALUES(?,?,?::jsonb,?::jsonb,?,?,?,?::numeric,?,${ArchiveProjection.lexicalVersion})"))
+    assertEquals(texts(config,"SELECT concat_ws(' ',revision,superseded) FROM ch_revision_info WHERE session_id=?",session),List("1 f"))
+    // By places: the row of the revision written again as a fixture of the test tree writes one.
+    admin(config,s"DELETE FROM ch_revision_info WHERE session_id='$session'",
+      s"INSERT INTO ch_revision_info VALUES('$session',1,'{}','{}','Quiescent',false,NULL,NULL,0,${ArchiveProjection.lexicalVersion})")
+    assertEquals(texts(config,"SELECT concat_ws(' ',revision,superseded) FROM ch_revision_info WHERE session_id=?",session),List("1 f"))
+    assertEquals(rows(config),(1L,0L))
+  }}
+}

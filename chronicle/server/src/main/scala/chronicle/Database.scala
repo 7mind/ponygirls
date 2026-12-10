@@ -118,6 +118,27 @@ object Database {
     * [[startupCandidateIndexBytes]]. The build reads the table's main heap; the lists are out of line unless they
     * are short. A threshold of cost. */
   val startupPlaceIndexBytes: Long = 1024L*1024*1024
+  /** The index of migration 045 over the rows of `ch_revision_info` that are not marked superseded: the project of
+    * a row's metadata, its session and its revision. A row is marked (`superseded`) only while a later revision of
+    * its session is the published one; the index holds the others: the row of each published revision, the rows of
+    * heads ahead of their publication, the rows of sessions without one, and what has not been marked yet. No
+    * statement of this release reads the flag or the index: both are made ahead of the statements of a search
+    * under a filter that will. No statement of a release before the migration names the flag, so none implies the
+    * index's predicate and none can use the index: the operator can build it beside a serving release. */
+  val projectIndex = "ch_revision_info_project"
+  /** The operator's command that adds the flag of migration 045 beside a serving release, before the build of
+    * [[projectIndex]], whose predicate names it (psql, autocommit). It changes the catalog alone: the default is a
+    * constant, which PostgreSQL keeps there, and no row is rewritten. It takes the table's `ACCESS EXCLUSIVE` lock
+    * for that moment, and waits for it behind every transaction that holds the table, with every later statement
+    * on the table behind itself: so the refusal that prints it gives it a lock timeout ([[PostgresLifecycle]]). */
+  val supersededColumn = "ALTER TABLE ch_revision_info ADD COLUMN IF NOT EXISTS superseded boolean NOT NULL DEFAULT false"
+  /** The operator's build of [[projectIndex]] beside a serving release (psql, autocommit), after [[supersededColumn]]. */
+  val projectIndexBuild = s"CREATE INDEX CONCURRENTLY IF NOT EXISTS $projectIndex ON ch_revision_info((metadata->>'project'),session_id,revision) WHERE NOT superseded"
+  /** The largest ch_revision_info, as `pg_table_size` measures it (the heap and the out-of-line values, without the
+    * indexes), on which a start builds [[projectIndex]] inside its transaction, by the rule of
+    * [[startupCandidateIndexBytes]]. The build evaluates the index's expression for every row that is not marked,
+    * which reads the row's `metadata`, stored out of line where the row is large. A threshold of cost. */
+  val startupProjectIndexBytes: Long = 1024L*1024*1024
   /** Startup diagnostics of imperative accounts: the active ones, which are suspended while the master switch
     * is off, and the rows whose TOTP secret was sealed with a key other than `keyId`. */
   def activeImperativeAccounts(c: Connection): Int = Sql.one(c,"SELECT count(*) FROM ponygirls_imperative_users WHERE status='active'")(_.getInt(1)).getOrElse(0)
