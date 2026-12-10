@@ -343,7 +343,7 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       try assertEquals((sessions("a"),sessions("b")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
       assertEquals(sessions("a"),f.admitted)
     },
-    "specified: unit AL (the admitted list), C1: the sessions that the statement of way Index has in admitted, without a filter and without a scope, are the sessions of the relation and of today's corpus, one row a session: by meaning, in hybrid mode without a word and with one; for each reader, with an owner's indexing off, with an owner disabled and with the reader disabled" -> { (s,f) =>
+    "specified: unit AL (the admitted list), C1: the sessions that the statement of way Index has in admitted, without a filter and without a scope, are the sessions of the relation and of today's corpus, one row a session: by meaning, in hybrid mode without a word and with one; for each reader, with an owner's indexing off, with an owner disabled and with the reader disabled; and with an owner who is a member of another group alone, with a third user: nothing of that owner's is listed for the reader, is a candidate or is on the reader's page, by meaning and in hybrid mode with a word that the owner's pieces hold, and the third user, a member of both groups, has the sessions of both" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       /** The sessions `reader` is admitted to by the relation: those of today's corpus and, one row a session,
         * those of `admitted` in the statement of way Index of each text. */
@@ -365,6 +365,36 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       s.disable("a")
       try assertEquals((sessions("a"),sessions("b")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
       assertEquals(sessions("a"),f.admitted)
+      // The same group, not any group (ruling 5 of unit AL). Owner c, enabled and with its indexing on, has a
+      // published session whose pieces hold the word and lie nearer the query than every piece the reader is
+      // admitted to. It becomes a member of a group with b. The reader a is a member of a group with b too, and of
+      // none with c: were an owner in any group listed for a reader in any group, c's pieces came first.
+      assertEquals(hidden(s,List(f.unread),oracle(s,"a").head.distance),(40,40),"the owner's pieces: nearer the query than every admitted piece, and holding the word")
+      val other=UUID.randomUUID()
+      s.db.transaction { c =>
+        Sql.exec(c,"INSERT INTO ch_groups VALUES(?,'c','synthetic')",other)
+        Sql.exec(c,"INSERT INTO ch_members VALUES(?,'c'),(?,'b')",other,other)
+      }
+      try {
+        val built=admission(s,"a")
+        /** The sessions of the rows of the page that a read of `text` answers the reader, as the agents' door runs
+          * it (the read's passes, `PieceRetrieval.run`, each with the door's page). */
+        def page(text: PieceText): List[UUID] = IndexedRead.transaction(s.db) { c =>
+          Sql.exec(c,s"SET LOCAL work_mem='$roomy'")
+          SemanticLeg.configure(c,SemanticLegBudget.production)
+          module.run(c,built,text,form)(s.search.pageStatement(_,SearchQuery("",text.mode,none,pageRows,0)))(r => (r.getLong("ann_rows"),r.getObject("session_id",classOf[UUID])))(_.head._1).map(_._2)
+        }
+        for((label,text) <- List("by meaning" -> semantic,"in hybrid mode with a word" -> hybrid("needle"))) {
+          val walk=module.candidates(built,text,form,VectorWay.Index)
+          val candidates=read(s,walk,"SELECT session_id FROM scored")(uuid(_,1))
+          assertEquals((ids(s,walk,"admitted").toSet,candidates.toSet,page(text).toSet),(f.admitted,f.admitted,f.admitted),
+            s"$label, the reader a: the sessions of the list, of the candidates and of the page, and none of them the session of the owner in another group")
+        }
+        // Who is listed, each list against the relation and the corpus: for a nothing of c; for b, a member of both
+        // groups, the sessions of both; for c the sessions of b and its own, and nothing of a.
+        assertEquals((sessions("a"),sessions("b"),sessions("c")),(f.admitted,f.admitted+f.unread,Set(f.unread,f.shared,f.sharedRare)))
+      } finally s.db.transaction(c => Sql.exec(c,"DELETE FROM ch_groups WHERE id=?",other))
+      assertEquals((sessions("a"),sessions("b"),sessions("c")),(f.admitted,f.admitted,Set(f.unread)))
     },
     "specified: unit AL (the admitted list), C1 (the member): an admission has a list of ids exactly where neither a filter nor a scope restricts; its rows are the relation's sessions, each with its published generation, one row a session, and its text names no generation and no revision; the statements of way Index have the list for their admitted relation, without a word leg and with one, and the count and the statements of way Sessions have the relation" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
