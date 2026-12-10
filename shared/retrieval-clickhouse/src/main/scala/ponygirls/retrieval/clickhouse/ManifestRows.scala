@@ -113,8 +113,8 @@ private[clickhouse] object ManifestWire {
   given Encoder[DescriptionSpec] = Encoder.forProduct6("source", "incarnation", "target", "request", "header", "count")(v =>
     (v.source, v.incarnation, v.target, v.request, v.header, v.pairCount))
   given Decoder[DescriptionSpec] = Decoder.forProduct6("source", "incarnation", "target", "request", "header", "count")(DescriptionSpec.apply)
-  given Encoder[StageSpec] = Encoder.forProduct13("source", "incarnation", "version", "expected", "authority", "rule", "mode", "count", "description", "owners", "admissionOwner", "parent", "digest")(v =>
-    (v.source, v.incarnation, v.version, v.expected, v.authority, v.rule, v.mode, v.chunkCount, v.description, v.owners, v.admissionOwner, v.parent, v.contentDigest))
+  given Encoder[StageSpec] = Encoder.forProduct14("source", "incarnation", "version", "expected", "authority", "rule", "mode", "count", "description", "owners", "admissionOwner", "parent", "digest", "replaces")(v =>
+    (v.source, v.incarnation, v.version, v.expected, v.authority, v.rule, v.mode, v.chunkCount, v.description, v.owners, v.admissionOwner, v.parent, v.contentDigest, v.replaces))
   given Decoder[StageSpec] = Decoder.instance { c =>
     for {
       source <- c.get[String]("source"); incarnation <- c.get[Incarnation]("incarnation"); version <- c.get[String]("version")

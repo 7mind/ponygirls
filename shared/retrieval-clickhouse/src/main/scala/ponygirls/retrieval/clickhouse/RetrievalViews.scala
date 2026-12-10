@@ -471,11 +471,13 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     Projecting(source, key, keys, target, digest, old, changed, projected)
   }
 
-  def values(query: ValuesQuery): List[ValueCount] = {
+  private def readCapacity[A](work: => A): A = if (index.manifest) ManifestWire.bounded(work) else work
+
+  def values(query: ValuesQuery): List[ValueCount] = readCapacity {
     val read = new ValueRead(view, query.budget)
     valuePage(Scope.checked(query.scope), query.scope.among, query.corpus, ValueSelection.values(query), read).map(row => ValueCount(row.value, row.count)).toList
   }
-  def facets(query: FacetsQuery): List[FacetValueCount] = {
+  def facets(query: FacetsQuery): List[FacetValueCount] = readCapacity {
     val read = new ValueRead(view, query.budget)
     valuePage(Scope.checked(query.scope), query.scope.among, query.corpus, ValueSelection.facets(query), read).toList
   }
@@ -581,7 +583,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     }
   }
 
-  def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
+  def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = readCapacity {
     RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
@@ -628,6 +630,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     val scope = Scope.checked(query.scope)
     if (index.manifest) {
       SourceAdmission.checkKey(id)
+      hit.foreach(h => ManifestWire.pin(ManifestPin(h.version, h.generation)))
       checkRule()
       val configured = index.profile
       return !query.among.exists(ids => !ids.values(id)) && (query.mode == RetrievalMode.Lexical || configured.nonEmpty) &&
@@ -639,7 +642,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
           }
           (if (query.mode == RetrievalMode.Lexical) hit.forall(h => h.profile.isEmpty && h.embeddingSpace.isEmpty) else binding) &&
             allowed(row.columns.a2) && hit.forall(manifestState.matches(row, _)) &&
-            ScopeParameters.bounded(statements.answer(view.select(statements.visible(scope, keyOf(id)))(_.whole("visible") == 1L)))
+            ManifestWire.bounded(statements.answer(view.select(statements.visible(scope, keyOf(id)))(_.whole("visible") == 1L)))
         }
     }
     def scoped(found: (String, () => SourceRow) => Boolean): Boolean = {

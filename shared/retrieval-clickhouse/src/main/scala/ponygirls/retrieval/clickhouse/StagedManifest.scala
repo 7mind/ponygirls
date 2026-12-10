@@ -264,9 +264,8 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
           get[DescriptionSpec](d, "spec").target == DescriptionTarget.Install(s.version, s.expected, s.owners) && get[Option[StageToken]](d, "assigned").isEmpty)
         stale(get[Map[String, Long]](d, "policy") == epochs)
         val t = StageToken(index.namespace, s.source, s.incarnation, s.version, id())
-        val spec = s.asJson.deepMerge(Json.obj("replaces" -> s.replaces.asJson))
         // Preflight every replacement row before retiring the old attempt.
-        val opened = room(row(Stage, stageKey(t), "token" -> t.asJson, "spec" -> spec, "policy" -> epochs.asJson,
+        val opened = room(row(Stage, stageKey(t), "token" -> t.asJson, "spec" -> s.asJson, "policy" -> epochs.asJson,
           "appended" -> StageProgress.Empty.asJson, "checked" -> Json.Null, "previous" -> (-1).asJson, "sealed" -> false.asJson))
         val v = room(row(Version, vk, "binding" -> binding(s), "latest" -> t.asJson, "installed" -> false.asJson))
         val attached = room(change(d, "assigned" -> Option(t).asJson))
@@ -316,6 +315,8 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
       check(first >= 0 && chunks.nonEmpty && chunks.size == offered.size && first.toLong + chunks.size <= s.chunkCount,
         "invalid", "invalid manifest part extent")
       requireRoom(chunks.size <= PartPieces)
+      val raw = chunks.iterator.flatMap(c => Iterator(c.id, c.text, c.provenance.field) ++ c.provenance.pointer ++ c.segments)
+      requireRoom(raw.map(_.length.toLong).sum <= PageBytes) // lower bound before analyzing or escaping the part
       chunks.foreach(pieceInput)
       val hash = RetrievalChecks.hash(chunks.zip(offered).map(offer).mkString)
       val rk = rangeKey(t, first)
@@ -325,9 +326,15 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
           cas(get[Option[StageProgress]](held, "checked").isEmpty && progress(held).next == first)
           val stored = offered.map(vectorValue(_, s.mode))
           val source = Names.base64(t.source)
-          val chunkRows = chunks.zipWithIndex.map((chunk, ordinal) => StagedRow(ordinal.toLong, ChunkRows.values(chunk)))
           val vecRows = stored.zipWithIndex.collect { case (Some(v), n) => StagedRow(n.toLong, List(StagedValue.Wholes(v.map(bits).toVector))) }
-          requireRoom((chunkRows.iterator ++ vecRows.iterator).map(stagedBytes(_, source)).sum <= PageBytes)
+          var available = PageBytes - vecRows.iterator.map(stagedBytes(_, source)).sum
+          requireRoom(available >= 0L)
+          val chunkRows = chunks.zipWithIndex.map { (chunk, ordinal) =>
+            val row = StagedRow(ordinal.toLong, ChunkRows.values(chunk))
+            available -= stagedBytes(row, source)
+            requireRoom(available >= 0L)
+            row
+          }
           def account(from: StageProgress): StageProgress = chunks.zip(stored).foldLeft(from)((p, c) => StageProgress.append(p, c._1, c._2))
           val next = account(progress(held))
           val range = row(Range, rk, "root" -> t.id.asJson, "partFirst" -> 0.asJson, "originSource" -> source.asJson,
