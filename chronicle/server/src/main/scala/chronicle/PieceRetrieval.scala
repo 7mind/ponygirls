@@ -13,9 +13,11 @@ private[chronicle] final case class WordQuery(sql: String,args: List[Sql.Param])
 private[chronicle] final case class ScopedSessions(ids: String,visible: SearchStatement)
 /** What a door renders: `relation` is `admitted AS MATERIALIZED(…)`, one row a session that is admitted, with the
   * columns id, published, lineage, lineage_version. `filtered`: the door's filter leaves sessions out. `ids`: where
-  * neither a filter nor a scope restricts, the same sessions as a relation of the same name with the columns id and
-  * published alone ([[PostgresSearch.admittedIds]]), which the statements of way `Index` take in the place of
-  * `relation` ([[PieceRetrieval.candidates]]); none where a filter or a scope restricts. `session`: where a filter
+  * neither a filter nor a scope restricts, a relation of the same name with the columns id and
+  * published alone, whose sessions are `relation`'s in every state in which each `published` that is
+  * set names a row of ch_generations ([[PostgresSearch.admittedIds]], which says what holds in the
+  * other state), and which the statements of way `Index` take in the place of `relation`
+  * ([[PieceRetrieval.candidates]]); none where a filter or a scope restricts. `session`: where a filter
   * restricts and no scope does, the relation's select for one session: given the SQL expression of a session's
   * id, "SELECT true FROM … WHERE …" with its arguments, which has a row exactly where that session has a row of
   * `relation`; it names the source `s` and its published generation `g` as the relation does, and has the owners

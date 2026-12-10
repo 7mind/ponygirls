@@ -608,8 +608,9 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * the scope. Without a filter it joins no revision's row: the sources, their published generations, the
     * visibility and the scope. With one it is [[corpus]]'s text less the column of the metadata. Under a scope
     * also what today's scoped leg tests of a piece's session: the visibility and the filter as [[statement]] reads
-    * them of each row. Without a filter and without a scope also the same sessions as a list of ids
-    * ([[PostgresSearch.admittedIds]]). With a filter and without a scope also the relation's select for one
+    * them of each row. Without a filter and without a scope also a list of ids, whose sessions are the relation's in
+    * every state in which each `published` that is set names a row of ch_generations ([[PostgresSearch.admittedIds]],
+    * which says what holds in the other state). With a filter and without a scope also the relation's select for one
     * session ([[Admission.session]]): the relation's joins and its filter for the session whose id it is given,
     * with what the visibility asks of an owner asked of the owners' array, which does not depend on the session
     * and is selected once for each place of a statement that holds the select, not once for each session it is
