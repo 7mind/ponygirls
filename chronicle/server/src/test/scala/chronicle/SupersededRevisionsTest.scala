@@ -202,14 +202,15 @@ final class SupersededRevisionsTest extends munit.FunSuite {
   }}
 
   /** A session of owner a of `head` revisions whose head the port published, so that no retirement ran: the rows
-    * below the head are not marked. */
-  private def publishedAtHead(f: Archive,head: Int): UUID = {
+    * below the head are not marked. With the claim of the head's job. */
+  private def publishedAtHead(f: Archive,head: Int): (UUID,Claim) = {
     val first=request(steady(1),None,0)
     val session=f.archive.ingest("a",first).sessionId
     (1 until head).foreach(revision => f.archive.ingest("a",request(steady(revision+1),Some(first.source),revision)))
-    assert(switched(f.store,claim(f.store,"a")))
-    assertEquals((f.archive.session("a",session).view.revision,rows(f,session)),(head,unmarked(head)))
-    session
+    val job=claim(f.store,"a")
+    assert(switched(f.store,job))
+    assertEquals((job.revision,f.archive.session("a",session).view.revision,rows(f,session)),(head,head,unmarked(head)))
+    (session,job)
   }
   /** The marks of the session by the transaction that wrote them, in the order of the transactions: how many rows each marked. */
   private def markings(f: Archive,session: UUID): List[Long] =
@@ -218,7 +219,7 @@ final class SupersededRevisionsTest extends munit.FunSuite {
 
   test("FR.R3 (b): a pass makes at most its bound of marking statements, each of at most its bound of rows, and the next pass goes on where it stopped; a pass that marked any row says how many in one line, and one that marked none says nothing; the production's pass marks 10,000 rows a statement in at most 8 statements") { archive { f =>
     assertEquals((PostgresMaintenance.rowsPerStatement,PostgresMaintenance.markStatementsPerPass),(10000,8))
-    val session=publishedAtHead(f,12)
+    val (session,_)=publishedAtHead(f,12)
     // A pass of at most 2 statements of at most 3 rows, the production's other bounds: of the 11 rows below the head.
     val pass=new PostgresMaintenance(f.db.maintenance,f.log.logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait,3,2)
     pass.tune.unsafeRunSync()
@@ -233,7 +234,7 @@ final class SupersededRevisionsTest extends munit.FunSuite {
   }}
 
   test("FR.R3 (b): a pass whose marking the store refuses fails at tune with the store's failure and has marked nothing of the refused statement; the pass after it marks") { archive { f =>
-    val session=publishedAtHead(f,4)
+    val (session,_)=publishedAtHead(f,4)
     f.db.transaction { c =>
       Sql.exec(c,"CREATE FUNCTION ch_test_unmarkable() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'synthetic storage fault' USING ERRCODE='55P03'; END $$")
       Sql.exec(c,"CREATE TRIGGER ch_test_unmarkable BEFORE UPDATE ON ch_revision_info FOR EACH ROW WHEN (NEW.superseded AND NOT OLD.superseded AND NEW.revision=3) EXECUTE FUNCTION ch_test_unmarkable()")
@@ -243,6 +244,25 @@ final class SupersededRevisionsTest extends munit.FunSuite {
     assertEquals(rows(f,session),unmarked(4))
     tuned(f)
     assertEquals(rows(f,session),marked(4,4))
+  }}
+
+  test("FR.R3: a marking waits for no row: it passes over a row that another transaction holds and marks the others while that transaction is open, in the pass and in the worker's retirement, and the pass after that transaction ended marks the row") { archive { f =>
+    val (session,job)=publishedAtHead(f,5)
+    OwnedDatabase.connected(f.config) { other =>
+      other.setAutoCommit(false)
+      // Another transaction holds the rows of revisions 2 and 4, as a purge's delete holds a row, or another marking.
+      assertEquals(Sql.rows(other,"SELECT revision FROM ch_revision_info WHERE session_id=? AND revision IN (2,4) ORDER BY revision FOR UPDATE",session)(_.getInt(1)),List(2,4))
+      val held=List(1->true,2->false,3->true,4->false,5->false)
+      // The worker's retirement of the session's job first, then a pass: each ends while the rows are held.
+      f.archive.retire(job)
+      assertEquals(rows(f,session),held)
+      val after=versions(f)
+      tuned(f)
+      assertEquals((rows(f,session),versions(f)),(held,after))
+      other.rollback()
+    }
+    tuned(f)
+    assertEquals(rows(f,session),marked(5,5))
   }}
 
   test("FR ruling 1: a marking that fails in the worker's retirement leaves the job Complete and its revision published, is logged as a retirement left to the maintenance, and leaves the row to the pass, which marks it") { archive { f =>

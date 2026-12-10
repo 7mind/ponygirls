@@ -376,6 +376,8 @@ final class StartLockOrderTest extends munit.FunSuite {
   test(s"A10: a maintenance pass, on a space of the form ${form.toString.toLowerCase}: every transaction of its six steps that the release before the forms had asks for the tables that a start locks in the order of that release; the erasure adds transactions of its own to deletePurged and to retire and to no other step: its read of the queue names none of those tables, and a unit names the registry of the spaces alone, after it has asked for its owner's lock; the marking of superseded revisions adds transactions of its own to tune and to no other step, each of which names ch_revision_info, ch_generations and ch_sources in that order and no other of those tables") { reading(form) { (store,db,transactions) =>
     val f=new Archive(store)
     worked(f)
+    def superseded: Long = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_revision_info WHERE superseded")(_.getLong(1)).get)
+    assertEquals(superseded,0L)
     transactions.taken()
     val pass=new PostgresMaintenance(db.maintenance,logstage.IzLogger())
     val units=steps.map { (name,step,pinned) =>
@@ -405,6 +407,8 @@ final class StartLockOrderTest extends munit.FunSuite {
     // A space of the form piece queues nothing, and no unit runs. On one of the form text the purge's keys meet
     // the first erasure of the pass, and those of the removed staged generation and of the retirements its second.
     assertEquals(units.map((name,count) => name -> (count>0)),steps.map((name,_,_) => name -> (form==SpaceForm.Text && (name=="deletePurged" || name=="retire"))))
+    // What tune's markings marked: the first revision's row of the session that `worked` revised and published again.
+    assertEquals(superseded,1L)
   }}
 
   test("FR.R6: the marking of superseded revisions by the worker's retirement, on a space of the form piece, is a transaction of its own that names ch_revision_info, ch_generations and ch_sources in the order in which a start locks them, and no other table that a start locks; it marks the row below the published revision") { recorded { (f,transactions) =>
