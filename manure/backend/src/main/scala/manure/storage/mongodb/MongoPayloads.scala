@@ -12,6 +12,13 @@ import ponygirls.mongodb.{Doc,MongoEndpoint,MongoLimits,MongoStore,Query,ReadUni
 object MongoPayloads:
   import MongoPayloadRows.*
 
+  // Bound both PUT's two receipt reads and the number of pieces to verify and retire. See the README measurement.
+  private val SmallestUploadChunkBytes = 256L * KiB
+  private val ProductionFileReceipts = 1024L
+  val MaximumFileBytes: Long = ProductionFileReceipts * SmallestUploadChunkBytes
+  private def maxFileBytes(limits: Limits): Long = MaximumFileBytes.min(limits.maxFileBytes)
+  private[mongodb] def receiptsPerFile(limits: Limits): Long = (maxFileBytes(limits)-1L)/SmallestUploadChunkBytes+1L
+
   /** A companion database has its own runtime head and writer. Payload commits never invalidate or wait for the
     * metadata transaction that called the port. Both use the same replica set and durability guarantees. */
   def resource(main: MongoEndpoint,limits: Limits): Resource[IO,MongoPayloads] =
@@ -69,7 +76,10 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     val version = versionPrefix(id) + UUID.randomUUID().toString
     Versions.insert(unit,Doc(Id -> Doc.text(version),Manifest -> Doc.text(a.manifestJson)))
     version
+  private def checkFileBound(entries: Vector[ManifestEntry]): Unit =
+    Require(entries.forall(e => e.directory || e.size <= MongoPayloads.maxFileBytes(limits)),"invalid-manifest")
   def stage(a: Artifact): Unit = synchronized {
+    checkFileBound(a.manifest)
     val id = artifactId(a.id)
     writing { unit => ensureStage(unit,a,id,pointers(unit,id)); () }
   }
@@ -93,7 +103,9 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     manure.Manifest.path(path)
     require(offset >= 0 && bytes.length <= limits.chunkBytes && offset <= limits.maxFileBytes - bytes.length,"invalid write range")
     val id = artifactId(a.id)
-    val entry = a.manifest.find(e => !e.directory && e.path == path).getOrElse(throw DomainError("invalid-path"))
+    val entries = a.manifest
+    checkFileBound(entries)
+    val entry = entries.find(e => !e.directory && e.path == path).getOrElse(throw DomainError("invalid-path"))
     Require(offset <= entry.size - bytes.length,"invalid-range")
     settleChunk((_,_) => true)
     val token = UUID.randomUUID().toString

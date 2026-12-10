@@ -23,6 +23,24 @@ final class MongoPayloadBoundsSuite extends ServerSuite:
   private def receipt(a: Artifact,offset: Long,bytes: Array[Byte]): Receipt =
     Receipt(a.id,path,offset,bytes.length,SecretCodec.sha256(bytes))
 
+  test("the production Mongo store placement admits at most 256 MiB and 1,024 receipts per file") {
+    assertEquals(MongoPayloads.MaximumFileBytes,268435456L)
+    assertEquals(MongoPayloads.receiptsPerFile(Limits()),1024L)
+  }
+
+  database.test("stage admits a file at the scaled bound and installs nothing for one more byte") { db =>
+    val bytes = 786432L
+    val at = specimen(bytes,"0" * 64)
+    val over = specimen(bytes+1,"0" * 64)
+    MongoPayloads.guarded(db.store(),Limits(maxFileBytes=bytes,chunkBytes=262144)).use { p => IO.blocking {
+      p.stage(at)
+      assert(p.structureComplete(at.copy(manifestJson="[]"),false),"the stage at the bound exists")
+      assertEquals(intercept[DomainError](p.stage(over)).code,"invalid-manifest")
+      assert(!p.structureComplete(over.copy(manifestJson="[]"),false),"no stage exists for the refused file")
+      assertEquals(db.rows(Versions.collection).size,1)
+    }}.unsafeRunSync()
+  }
+
   database.test("the largest chunk writes sixteen pieces aligned and seventeen unaligned, and one byte over is refused") { db =>
     val fresh = new Array[Byte](chunk)
     val data = Array.fill[Byte](chunk)(7)

@@ -1058,17 +1058,35 @@ retiring its version. An orphan pass spends at most 16 scan/deletion units plus 
 work. `manure_payload_orphan_scan` records its key range when it has more work; the service supplies fresh
 metadata IDs to the next pass. It never advances past a partially collected version.
 
-Default limits admit 2 GiB per artifact. With a single file, 4 MiB chunks and sufficiently raised file, artifact,
-request-body and quota limits, the receipt admission permits up to 87,677,730,815 bytes (`20,904 × 4 MiB − 1`).
-At that ceiling a dense upload uses 20,904 byte units and as many compact checkpoints, plus up to one fold per
-chunk. Verification checks lengths in pages of 128 and hashes the logical file in 4 MiB read units. An HTTP
-handle advertises 256 KiB streaming reads, so a full fetch would issue 334,464 read units, plus the open. Payload deletion of that one
-version needs a head detach, 5,395 base-piece batches, one length batch and one version deletion, plus a fold
-if the final chunk is still a candidate (and bounded probes); metadata units are separate. These are size limits and unit counts,
-not a throughput guarantee: the service's request deadline and MongoDB's metadata unit deadline still apply,
-including during verification and recovery.
+**File limit: 256 MiB (268,435,456 bytes), or `max_file_bytes` if lower.** Staging refuses a larger file as
+`invalid-manifest` before installing the stage. For larger files, choose `files: filesystem` for the deployment;
+changing an existing deployment's placement is not a transfer.
+
+The limit admits 1,024 pieces and 1,024 receipts at the smallest upload chunk (256 KiB). The metadata adapter
+also caps the stored receipt count per file because a restart may change chunk size and admit overlapping ranges.
+PUT reads the file's receipts twice: up to 2,048 rows, about 20 MiB of BSON across both reads at maximum path
+length. Dropping every receipt of one full file writes 1,024 documents and 2,048 index entries, below the
+25,000-document and 100,000-entry unit bounds. The separate 20,904-receipt bound for the whole artifact still
+applies.
+
+On an owned single-member replica set, three runs on a dense 256 MiB file and a 4,096-byte UTF-8 path measured
+worst times of 0.138 s for the final PUT (both receipt reads included), 1.231 s for reading and dropping 1,023
+receipts in one metadata unit, 0.879 s for hash and finish, 1.443 s for fetching 1,024 blocks from the payload
+port, and 0.414 s for deletion. Allowing ten times the measured elapsed times and rounding repair up to 1,024
+receipts, per-file repair metadata work takes about 12.4 s against 45 s and fetch takes about 14.5 s against the
+default 30 s HTTP deadline. The supported
+size is the exercised file size, not an extrapolation to that deadline or a throughput guarantee.
+
+A full-size file takes 64 to 1,024 chunk writes (each a byte unit, checkpoint, and at most one fold), 64 hash
+units of 4 MiB each, and 1,024 HTTP streaming reads of 256 KiB plus open. Length verification pages at 128 files.
+Deleting the last full file in a one-file artifact needs a head detach, 17 base-piece batches, one length batch
+and one version deletion, plus any pending fold. With default limits, a 2 GiB artifact needs at least eight files.
+With raised artifact and quota limits, 4 MiB chunks and 322 files, the arithmetic aggregate ceiling is
+86,331,359,231 bytes (`20,583 × 4 MiB − 1`). A dense layout with 321 full files and one tail would need 20,583
+chunks, 329,328 streaming reads and 5,312 piece-deletion batches plus the head, length and version units and
+any final fold. That aggregate ceiling was not exercised; request and metadata deadlines still apply.
 
 Run `nix develop .#chronicle --command bash manure/scripts/test-mongodb.sh` or the `mongodb` part of `test.sh`.
 The runner owns its replica set, each case uses a disposable database, and JUnit rejects failures, skips and empty
-runs. The fourteen contract legs are under `src/test/scala/manure/storage/mongodb/`. The cases specifically about
+runs. The contract legs are under `src/test/scala/manure/storage/mongodb/`. The cases specifically about
 sampling connected clients apply to the stores that offer that guard; MongoDB exercises its write fence instead.

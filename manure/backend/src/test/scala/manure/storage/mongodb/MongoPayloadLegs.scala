@@ -39,6 +39,58 @@ private[mongodb] object MongoPayloadHttpLeg extends PayloadHttpContract.Leg:
     configured.flatMap((config,token) => Main.resources(config).map(PayloadHttpContract.Running(_,token)))
 
 final class MongoPayloadHttpSuite extends PayloadHttpContract(MongoPayloadHttpLeg):
+  test("a file at the scaled bound uploads, honors its receipt limit across chunk-size changes, fetches and deletes") {
+    MongoPayloadHttpLeg.configured.use { (original,token) =>
+      val chunk = 262144
+      val limit = 786432
+      val file = Array.tabulate(limit)(i => (i % 251).toByte)
+      val path = "at-bound.bin"
+      val config = original.copy(limits=original.limits.copy(maxFileBytes=limit,chunkBytes=chunk))
+      val identity = new Auth(config.users).authenticate(token).getOrElse(fail("fixture token not accepted"))
+      def host = Header.Raw(CIString("Host"),PayloadHttpContract.authority)
+      Main.resources(config).use { r => for
+        made <- r.artifacts.init(identity,InitUpload("at bound",ArtifactKind.File,Visibility.Public,
+          Vector(ManifestEntry(path,false,limit,SecretCodec.sha256(file))),None,Vector.empty,None,None))
+        a = made.artifact
+        _ <- (0 until limit by chunk).foldLeft(IO.unit) { (prior,offset) =>
+          val bytes = file.slice(offset,offset+chunk)
+          val req = Request[IO](Method.PUT,Uri.unsafeFromString(s"/api/current/artifacts/${a.id}/chunks?path=$path&offset=$offset"))
+            .withBodyStream(fs2.Stream.chunk(fs2.Chunk.array(bytes)).covary[IO]).putHeaders(host,
+              Header.Raw(CIString("Authorization"),s"Bearer $token"),Header.Raw(CIString("Content-Type"),"application/octet-stream"),
+              Header.Raw(CIString("Content-Length"),bytes.length.toString),Header.Raw(CIString("X-Chunk-SHA256"),SecretCodec.sha256(bytes)))
+          prior *> r.http.app.run(req).flatMap { response => response.as[String].map { text =>
+            assertEquals(response.status,Status.Ok,clue(text))
+            val received = CurrentWire.decode(manure.api.ChunkReceipt.codecJson,CurrentWire.parse(text)).receivedBytes
+            assertEquals(received,(offset+chunk).toLong)
+          }}
+        }
+      yield a }.flatMap { a =>
+        val changedChunk = 393216
+        val changed = config.copy(limits=config.limits.copy(chunkBytes=changedChunk))
+        Main.resources(changed).use { r =>
+          val overlap = file.drop(changedChunk)
+          val fetch = Request[IO](Method.GET,Uri.unsafeFromString(s"/api/current/artifacts/${a.id}/files/$path/content")).putHeaders(host)
+          for
+            refused <- r.artifacts.putChunk(identity,a.id,path,changedChunk,overlap,SecretCodec.sha256(overlap)).attempt
+            receipts <- r.metadata.read(_.receipts(a.id,path))
+            ready <- r.artifacts.finish(identity,a.id)
+            response <- r.http.app.run(fetch)
+            bytes <- response.body.compile.toVector
+            _ <- r.artifacts.delete(identity,a.id)
+            gone <- r.http.app.run(fetch)
+            _ <- IO.blocking {
+              assertEquals(refused.left.toOption.collect { case e: DomainError => e.code },Some("restart-upload-required"))
+              assertEquals(receipts.map(_.offset),Vector(0L,262144L,524288L))
+              assertEquals(ready.state,UploadState.Ready)
+              assertEquals((response.status,bytes,gone.status),(Status.Ok,file.toVector,Status.NotFound))
+              assert(!r.payloads.structureComplete(a,true))
+            }
+          yield ()
+        }
+      }
+    }.unsafeRunSync()
+  }
+
   test("a second serving graph on independent Mongo clients is locked; after shutdown HTTP reads the same bytes") {
     MongoPayloadHttpLeg.configured.use { (config,token) =>
       val path = "restart.bin"
