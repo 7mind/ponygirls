@@ -103,11 +103,13 @@ session's end that unit fails `conflict-with-writer`. It also cuts the connectio
 after a write: the server holds that unit's transaction open, a unit of another store that changes the same document
 is refused, and the store's own next unit changes it at once.
 
-What the settling costs: one command more before the writing unit that follows an unsettled unit, even if the server
-had ended the transaction already. A failed read commit is also unsettled: it holds no changes against writers but
-may still hold a snapshot on the server. An unsettled unit's session stays open until `killSessions` is answered,
-so the driver cannot give it to another unit that the command would end. The store also settles at close. Nothing is
-asked for a unit aborted before it sent a write.
+A failed read commit is also unsettled: it holds no changes against writers but may still hold a snapshot on the
+server. The next reader can settle failed read commits even in a store that never writes. Writers and close can
+settle both kinds. Settlement sends one `killSessions` when there are sessions to settle, even if the server already
+ended those transactions. No settlement command is sent by a healthy read when there are no failed read commits.
+Settlement commands are serial and keep their sessions open until `killSessions` is answered. A failed read's
+session is then discarded rather than reused: even a late kill whose answer was lost cannot reach another unit.
+Nothing is asked for a unit aborted before it sent a write.
 
 What is left: a process that dies between a unit's last write and its commit holds the head until the server ends its
 transaction; every writing unit of every process fails `conflict-with-writer` until then. And what a unit whose abort
@@ -134,7 +136,9 @@ answer still leaves it open, a unit that wrote fails `outcome-unknown`: not at t
 was awaited at the bound has failed. A unit that only read instead fails `store-unavailable`: it wrote nothing,
 returned no result, and the caller can make the same read again. A timeout, lost primary, or transaction the server
 asks for again at read commit also fails `store-unavailable`; a definitive fault such as a privilege refusal fails
-`store-fault`. The store retries only the commit, never the caller's work.
+`store-fault`. Interruption of the pause before retrying a read commit also returns `store-unavailable`, with the
+thread's interruption signal preserved and the session retained for settlement. The store retries only the commit,
+never the caller's work.
 
 ## What a unit can hold
 
@@ -218,7 +222,8 @@ after 2,000 warm-up units per shape; the five-read unit makes five point reads i
 
 On the 128-CPU host, the one-minute load from start to finish was 19–29 and 29–28 before, 77–66 and 66–132
 after (one and three members respectively). These are observed elapsed costs, not isolated estimates of the
-commit's overhead under matched host load.
+commit's overhead under matched host load. With lagging secondaries a read can wait for majority acknowledgment
+up to the commit bound on a primary that stays up; the healthy-set medians do not measure that wait.
 
 ## Tests
 

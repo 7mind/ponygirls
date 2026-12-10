@@ -53,7 +53,7 @@ class MongoCommitSuite extends ServerSuite {
     assertEquals(MongoLimits.production.commit, 10.seconds)
   }
 
-  database.test("a read whose commit never reached the server returns no result and its session is settled") { db =>
+  database.test("read-only traffic settles a read whose commit never reached the server") { db =>
     db.store()
     val proxy = before(db)
     val store = through(db, proxy)
@@ -69,10 +69,12 @@ class MongoCommitSuite extends ServerSuite {
       }
       assertEquals(failed.kind, MongoFailure.Kind.Unavailable)
       proxy.heal()
+      val before = db.ran("killSessions")
       assertEquals(store.read(_.in("t").get("a")), Some(row("a")))
-      val settled = db.ran("killSessions")
-      store.write(_.in("t").insert(row("b")))
-      assertEquals(db.ran("killSessions") - settled, 1L)
+      // The next reader settles the failed session; with none left, a healthy read sends no killSessions.
+      assertEquals(db.ran("killSessions") - before, 1L)
+      assertEquals(store.read(_.in("t").get("a")), Some(row("a")))
+      assertEquals(db.ran("killSessions") - before, 1L)
     } finally { store.close(); proxy.close() }
   }
 
