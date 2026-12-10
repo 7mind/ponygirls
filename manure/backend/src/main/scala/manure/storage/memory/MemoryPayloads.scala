@@ -11,6 +11,8 @@ import manure.*
 final class MemoryPayloads(limits: Limits) extends Payloads:
   private sealed trait Entry
   private case object Directory extends Entry
+  /** A nonempty leaf reserved when admitting the stage, but not a file until bytes are written. */
+  private case object Unwritten extends Entry
   /** Missing blocks and bytes after a block's populated prefix read as zeros up to the logical size. Arrays are
     * never exposed or modified once installed. Block numbers and logical sizes are Longs, not array indices. */
   private final case class File(size: Long, blocks: Map[Long,Array[Byte]]) extends Entry:
@@ -65,7 +67,15 @@ final class MemoryPayloads(limits: Limits) extends Payloads:
   private def staged: Map[String,Tree] = namespaces.staged
   private def published: Map[String,Tree] = namespaces.live
   private def updateStage(key: String,tree: Tree): Unit =
+    requireCleanableStage(tree.size.toLong)
     namespaces = namespaces.copy(staged=staged.updated(key,tree))
+
+  private def requireCleanableStage(entries: Long): Unit =
+    Require(entries + stageContainers <= limits.cleanupEntries,"invalid-manifest")
+
+  private def withEntry(tree: Tree,path: String,entry: Entry): Tree =
+    if !tree.contains(path) then requireCleanableStage(tree.size.toLong + 1)
+    tree.updated(path,entry)
 
   private def visitBlocks(offset: Long,length: Int)(visit: (Long,Int,Int,Int) => Unit): Unit =
     var done = 0
@@ -86,9 +96,9 @@ final class MemoryPayloads(limits: Limits) extends Payloads:
     (1 to count).foldLeft(tree) { (entries,n) =>
       val name = parts.take(n).mkString("/")
       entries.get(name) match
-        case None => entries.updated(name,Directory)
+        case None => withEntry(entries,name,Directory)
         case Some(Directory) => entries
-        case Some(_: File) => throw DomainError("invalid-path")
+        case Some(_) => throw DomainError("invalid-path")
     }
 
   def initialize(): Unit = ()
@@ -98,9 +108,10 @@ final class MemoryPayloads(limits: Limits) extends Payloads:
     val key = id(a)
     val entries = a.manifest.foldLeft(staged.getOrElse(key,Map.empty)) { (tree,e) =>
       val prepared = withDirectories(tree,e.path,e.directory)
-      if e.directory || e.size != 0 then prepared
+      if e.directory then prepared
       else prepared.get(e.path) match
-        case None => prepared.updated(e.path,emptyFile)
+        case None | Some(Unwritten) => withEntry(prepared,e.path,if e.size == 0 then emptyFile else Unwritten)
+        case Some(_) if e.size != 0 => prepared
         case Some(file: File) if file.size == 0 => prepared
         case _ => throw DomainError("invalid-path")
     }
@@ -112,17 +123,17 @@ final class MemoryPayloads(limits: Limits) extends Payloads:
     val key = id(a)
     val tree = withDirectories(staged.getOrElse(key,Map.empty),path,false)
     val previous = tree.get(path) match
-      case None => emptyFile
+      case None | Some(Unwritten) => emptyFile
       case Some(file: File) => file
       case Some(Directory) => throw DomainError("invalid-path")
-    updateStage(key,tree.updated(path,previous.written(offset,bytes)))
+    updateStage(key,withEntry(tree,path,previous.written(offset,bytes)))
   }
 
   def receiptValid(a: Artifact,r: Receipt): Boolean = synchronized {
     r.artifactId == a.id && r.length > 0 && r.length <= limits.chunkBytes && r.offset >= 0 &&
       staged.get(id(a)).flatMap(_.get(r.path)).exists {
         case file: File => r.length <= file.size - r.offset && SecretCodec.sha256(file.read(r.offset,r.length.toInt)) == r.sha256
-        case Directory => false
+        case Directory | Unwritten => false
       }
   }
 
@@ -132,7 +143,7 @@ final class MemoryPayloads(limits: Limits) extends Payloads:
     staged.get(key).foreach { tree => tree.get(path) match
       case Some(file: File) => updateStage(key,tree.updated(path,file.truncated(end)))
       case Some(Directory) => throw DomainError("invalid-path")
-      case None => ()
+      case None | Some(Unwritten) => ()
     }
   }
 
@@ -143,6 +154,7 @@ final class MemoryPayloads(limits: Limits) extends Payloads:
       tree.size <= limits.cleanupEntries && a.manifest.forall { entry =>
         tree.get(entry.path).exists {
           case Directory => entry.directory
+          case Unwritten => false
           case file: File => !entry.directory && file.size == entry.size && (!hashes || file.sha256 == entry.sha256)
         }
       }

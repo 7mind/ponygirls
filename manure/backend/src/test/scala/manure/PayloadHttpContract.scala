@@ -115,6 +115,26 @@ abstract class PayloadHttpContract(leg: PayloadHttpContract.Leg) extends munit.F
     }
   yield () }}
 
+  test("identical paths and ranges do not share bytes across artifacts") { run { server =>
+    val other = Exact.utf8("moss")
+    val selected = header("Range","bytes=1-2")
+    def fetchPart(id: String,expected: Array[Byte]): IO[Unit] = for
+      part <- fetch(server,id,selected)
+      bytes <- read(part)
+      _ <- IO(assertEquals((part.status,range(part),bytes),
+        (Status.PartialContent,Some("bytes 1-2/4"),expected.slice(1,3).toVector)))
+    yield ()
+    for
+      first <- uploaded(server,wire.Visibility.Public)
+      second <- init(server,other,wire.Visibility.Public)
+      _ <- put(server,second.artifactId,0L,other)
+      _ <- finish(server,second.artifactId)
+      _ <- fetchPart(first.artifactId,last)
+      _ <- fetchPart(second.artifactId,other)
+      _ <- fetchPart(first.artifactId,last)
+    yield ()
+  }}
+
   test("external content refuses a wrong password and serves bytes with the artifact's password") { run { server => for
     made <- uploaded(server,wire.Visibility.External)
     id = made.artifactId

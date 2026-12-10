@@ -122,7 +122,8 @@ bounded offset reads and close, and remains readable after deletion.
 
 A directory-only key is a configuration error even if explicitly `null` or set to its filesystem default; the
 error names the member, never its value. For memory, size the quota to available heap: received blocks and any
-older versions pinned by open downloads are held in memory.
+older versions pinned by open downloads are held in memory. An upload whose full tree (including implicit parents
+and unwritten files) cannot fit the cleanup bound is refused as `invalid-manifest` before it is staged.
 
 For ClickHouse, `clickhouse` contains `url`, `database`, `user` and optional absolute `passwordFile`. For MongoDB,
 `mongodb` contains `uri`, `database` and optional `login` with `user`, absolute `passwordFile` and authentication
