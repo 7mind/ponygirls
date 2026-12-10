@@ -67,6 +67,52 @@ final class PostgresPayloadRuntimeSuite extends munit.FunSuite:
     }}
   }}
 
+  test("restart repairs valid receipts even when their first byte read outlasts the metadata idle bound") {
+    PostgresPayloadLeg.settings.use { settings => IO.blocking(Config.load(settings.path)).flatMap { base =>
+      val identity = new Auth(base.users).authenticate(settings.ownerToken).get
+      val chunk = base.limits.chunkBytes
+      val idle = 1.second
+      val config = base.copy(database=base.database.copy(limits=base.database.limits.copy(idleTransactionTimeout=idle)))
+      val locked = new CountDownLatch(1)
+      val release = new CountDownLatch(1)
+      assertEquals(base.database.limits.idleTransactionTimeout,30.seconds)
+      Main.resources(base).use(services => upload(services,identity,2 * chunk,chunk)).flatMap { a =>
+        JdbcDatabase.resource(base.database).use { locker => JdbcDatabase.resource(base.database).use { observer =>
+          def scanning: IO[Unit] = observer.transaction { c =>
+            Jdbc.rows(c,"""SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
+              AND wait_event_type='Lock' AND query LIKE 'SELECT piece,bytes FROM manure.payload_pieces%')""")(_.getBoolean(1)).head
+          }.flatMap(blocked => if blocked then IO.unit else IO.sleep(10.millis) *> IO.defer(scanning))
+          for
+            holding <- locker.transaction { c =>
+              Jdbc.exec(c,"LOCK TABLE manure.payload_pieces IN ACCESS EXCLUSIVE MODE")
+              locked.countDown()
+              if !release.await(10,TimeUnit.SECONDS) then fail("fixture never released the piece table")
+            }.start
+            _ <- IO.blocking { val entered = locked.await(5,TimeUnit.SECONDS); assert(entered) }
+            restarted <- Main.resources(config).use(services => services.artifacts.status(identity,a.id)).start
+            _ <- (scanning.timeout(5.seconds) *> IO.sleep(idle + 250.millis)).guarantee(IO(release.countDown()))
+            _ <- holding.joinWithNever
+            progress <- restarted.joinWithNever
+            _ <- IO(assertEquals(progress.files.map(_.receivedBytes),Vector(2L * chunk)))
+          yield ()
+        }}
+      }
+    }}.unsafeRunSync()
+  }
+
+  test("termination of the dedicated PostgreSQL writer session signals a permanent store fault") { run { (config,services,_) =>
+    JdbcDatabase.resource(config.database).use { db =>
+      for
+        killed <- db.transaction(c => Jdbc.rows(c,"""SELECT pg_terminate_backend(pid) FROM pg_locks
+          WHERE locktype='advisory' AND objsubid=2 AND granted
+            AND database=(SELECT oid FROM pg_database WHERE datname=current_database())""")(_.getBoolean(1)))
+        _ <- IO(assertEquals(killed,Vector(true)))
+        loss <- services.storeFault.signal.attempt.timeout(10.seconds)
+        _ <- IO(assertEquals(loss.left.toOption.collect { case e: DomainError => e.code },Some("payload-store-lost")))
+      yield ()
+    }
+  }}
+
   test("a full HTTP response reads one bounded database block per MiB and returns every byte") { run { (config,services,identity) =>
     JdbcDatabase.resource(config.database).use { db =>
       for

@@ -17,6 +17,8 @@ trait OpenedPayload extends AutoCloseable:
   /** Reads `maxBytes` from the byte offset, or the remaining bytes if fewer, without a shared cursor.
     * A read past or at the end returns an empty array, as does a zero-length read. The nonnegative
     * range must fit in a Long.
+    * [[PayloadExecution.ReadBlock]] lets the handle advertise a bounded block for HTTP streaming,
+    * still clipped to the selected response range.
     */
   def read(offset: Long, maxBytes: Int): Array[Byte]
   /** Releases the opened version. Closing again is harmless; a closed handle refuses size and read. */
@@ -33,12 +35,13 @@ trait OpenedPayload extends AutoCloseable:
   * ordering and visibility apply within the lifetime of the process.
   *
   * `stage` and `sidecar` run inside init's metadata writer unit; chunk puts use `receiptValid` and
-  * `write` inside theirs, and repair uses `stage`, `receiptValid` and `truncateTo` inside a writer
-  * unit. Finish checks `complete` and `structureComplete` with its writer exclusion. Ordinarily it checks
-  * them inside its writer unit, and the ready transition can also call `complete` there. When a store
-  * excludes competing processes across units, the process gate can protect the byte verification between
-  * units and the committing unit revalidates metadata. `cleanupOrphans` uses the caller's open writer unit
-  * to exclude an init that could claim a payload. These calls must return without waiting to enter
+  * `write` inside theirs. Finish and repair normally check and prepare bytes inside their writer unit;
+  * [[PayloadExecution.VerifyBetweenUnits]] lets a store with a writer guard do that work between units
+  * under the process gate, with the artifact and repair receipts revalidated before the metadata commit.
+  * `cleanupOrphans` uses the caller's open writer unit to exclude an init that could claim a payload.
+  * A backend may save bounded cleanup progress and throw [[PayloadExecution.CleanupIncomplete]] to
+  * continue with freshly read known IDs; it must not report success while unpinned work remains.
+  * These calls must return without waiting to enter
   * another unit on that same serialized metadata writer. `open` runs inside the authorization unit
   * with the same restriction: normally a read, but a writer unit if the declared directory must be
   * reconciled. The handle must remain usable after the unit and the gate have been released.

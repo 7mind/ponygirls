@@ -13,6 +13,7 @@ private[manure] object PostgresPayloads:
   private val ReadBytes = 1024 * 1024
   private val DeletePieces = 16
   private val VersionPage = 64
+  private val OrphanWorkUnits = 16
   private val Staged = 0
   private val Live = 1
   private val Retired = 2
@@ -237,21 +238,20 @@ private[manure] final class PostgresPayloads(session: PostgresPayloadSession,lim
 
   /** A deletion step either removes up to DeletePieces or proves the relevant piece range empty, then removes
     * one entry. Only an exhausted entry index allows deletion of the queue marker. No bytea is fetched. */
-  private def reap(version: Long): Unit =
-    def step(): Boolean = change { c =>
-      if pins.contains(version) || Jdbc.rows(c,"SELECT 1 FROM manure.payload_versions WHERE version=? AND state=?",version,Retired)(_.getInt(1)).isEmpty then false
-      else
-        Jdbc.rows(c,"SELECT entry FROM manure.payload_entries WHERE version=? ORDER BY entry LIMIT 1",version)(_.getLong(1)).headOption match
-          case Some(entry) =>
-            val batch = Jdbc.rows(c,"SELECT piece FROM manure.payload_pieces WHERE entry=? ORDER BY piece LIMIT ?",entry,DeletePieces)(_.getLong(1))
-            if batch.nonEmpty then deletePieces(c,entry,batch)
-            else Require(Jdbc.rows(c,"DELETE FROM manure.payload_entries WHERE entry=? RETURNING entry",entry)(_.getLong(1)) == Vector(entry),"unavailable")
-            true
-          case None =>
-            Require(Jdbc.rows(c,"DELETE FROM manure.payload_versions WHERE version=? RETURNING version",version)(_.getLong(1)) == Vector(version),"unavailable")
-            false
-    }
-    while step() do ()
+  private def reapStep(version: Long): Boolean = change { c =>
+    if pins.contains(version) || Jdbc.rows(c,"SELECT 1 FROM manure.payload_versions WHERE version=? AND state=?",version,Retired)(_.getInt(1)).isEmpty then false
+    else
+      Jdbc.rows(c,"SELECT entry FROM manure.payload_entries WHERE version=? ORDER BY entry LIMIT 1",version)(_.getLong(1)).headOption match
+        case Some(entry) =>
+          val batch = Jdbc.rows(c,"SELECT piece FROM manure.payload_pieces WHERE entry=? ORDER BY piece LIMIT ?",entry,DeletePieces)(_.getLong(1))
+          if batch.nonEmpty then deletePieces(c,entry,batch)
+          else Require(Jdbc.rows(c,"DELETE FROM manure.payload_entries WHERE entry=? RETURNING entry",entry)(_.getLong(1)) == Vector(entry),"unavailable")
+          true
+        case None =>
+          Require(Jdbc.rows(c,"DELETE FROM manure.payload_versions WHERE version=? RETURNING version",version)(_.getLong(1)) == Vector(version),"unavailable")
+          false
+  }
+  private def reap(version: Long): Unit = while reapStep(version) do ()
 
   def cleanupStage(a: Artifact): Unit = cleanupId(id(a),false)
   def cleanup(a: Artifact): Unit = cleanupId(id(a),true)
@@ -284,25 +284,36 @@ private[manure] final class PostgresPayloads(session: PostgresPayloadSession,lim
         OrphanScan(0L,tail.headOption.getOrElse(0L))
       }
     }
-    var remaining = limits.cleanupEntries
+    var versionsLeft = limits.cleanupEntries
+    var workLeft = OrphanWorkUnits
     var exhausted = false
-    while remaining > 0 && !exhausted do
-      val count = math.min(VersionPage,remaining)
-      val page = orphanPage(scan,count)
-      page.foreach { version =>
+    while versionsLeft > 0 && workLeft > 0 && !exhausted do
+      val count = math.min(VersionPage,versionsLeft)
+      val page = orphanPage(scan,count).iterator
+      workLeft -= 1
+      var pending = false
+      var visited = 0
+      while page.hasNext && !pending && workLeft > 0 do
+        val version = page.next()
         if version.state == Retired || !known(version.artifact) then
-          if version.state != Retired then change(c => Jdbc.exec(c,"UPDATE manure.payload_versions SET state=? WHERE version=?",Retired,version.id))
-          reap(version.id)
-      }
-      exhausted = page.size < count || page.lastOption.exists(_.id == scan.through)
-      remaining -= page.size
-      if !exhausted then
-        scan = scan.copy(after=page.last.id)
-        // A crash repeats at most this page. Never advance past work that has not been processed.
-        change(c => Jdbc.exec(c,"""INSERT INTO manure.payload_orphan_scan(singleton,after_version,through_version) VALUES (true,?,?)
-          ON CONFLICT (singleton) DO UPDATE SET after_version=EXCLUDED.after_version,through_version=EXCLUDED.through_version""",
-          scan.after,scan.through))
-    if !exhausted && orphanPage(scan,1).nonEmpty then throw new PayloadExecution.CleanupIncomplete
+          if version.state != Retired then
+            change(c => Jdbc.exec(c,"UPDATE manure.payload_versions SET state=? WHERE version=?",Retired,version.id))
+            workLeft -= 1
+          pending = true
+          while pending && workLeft > 0 do
+            pending = reapStep(version.id)
+            workLeft -= 1
+        if !pending then
+          scan = scan.copy(after=version.id)
+          visited += 1
+      versionsLeft -= visited
+      exhausted = !pending && !page.hasNext && (visited < count || scan.after == scan.through)
+    if !exhausted && orphanPage(scan,1).nonEmpty then
+      // A partially reaped version retains its marker and sorts after the checkpoint.
+      change(c => Jdbc.exec(c,"""INSERT INTO manure.payload_orphan_scan(singleton,after_version,through_version) VALUES (true,?,?)
+        ON CONFLICT (singleton) DO UPDATE SET after_version=EXCLUDED.after_version,through_version=EXCLUDED.through_version""",
+        scan.after,scan.through))
+      throw new PayloadExecution.CleanupIncomplete
     change(c => Jdbc.exec(c,"DELETE FROM manure.payload_orphan_scan WHERE singleton"))
 
   def open(a: Artifact,path: String): OpenedPayload = session.synchronized {

@@ -61,7 +61,7 @@ object StoreModules:
     make[Option[ModelMeasurements]].from((store: PostgresSearchStore) => Some(store): Option[ModelMeasurements])
     make[Option[PostgresDiagnostics]].from((database: JdbcTransactions,search: PostgresSearch) => Some(new PostgresDiagnostics(database,search)): Option[PostgresDiagnostics])
     make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
-    make[StoreFault].fromValue(noFault)
+    make[StoreFault].fromValue(noFault).tagged(Files.Filesystem)
   }
 
   val clickhouse: ModuleDef = new ModuleDef {
@@ -140,6 +140,7 @@ object StoreModules:
         tag(Store.Postgres,Files.InStore)
         make[PostgresPayloadSession].fromValue(session)
         make[Payloads].from[PostgresPayloads]
+        make[StoreFault].from((session: PostgresPayloadSession) => new StoreFault(session.faulted))
       })
     }
   }

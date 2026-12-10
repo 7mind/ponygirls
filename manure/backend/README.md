@@ -141,7 +141,9 @@ and checked against its SHA-256, took **1.95 s** and **1.56 s**, respectively. T
 not network guarantees.
 
 One additional PostgreSQL session holds a database-local advisory lock before migrations and recovery. It also
-runs the payload transactions, outside the metadata pool and never reconnecting on loss. Payload writes commit
+runs the payload transactions, outside the metadata pool. `serve` checks the same guarded session every five
+seconds: permanent loss ends serving with `payload-store-lost` for the supervisor to restart, never an unlocked
+reconnect. Payload writes commit
 synchronously before metadata acknowledges them. No directory identity is needed; the serialized process-local
 lease and gate still order work within one process. Do not switch a populated deployment just by changing `files`.
 Retired versions are invisible to new opens; open responses pin them in-process until the last close. A crash
@@ -156,15 +158,19 @@ rows (1 MiB at their maximum size) and their keys, or one entry/version after pr
 Truncation also reserves one entry's old/new size row and index values within that same unit; the final boundary
 shrink rewrites at most one piece. Including the probes and both sides of updates, these deletion/truncation steps
 fit 64 logical row values, 128 index values and 1.125 MiB. No cleanup probe loads a payload value. Version scans
-page at 64 keys and retain every retired marker until its children are gone. If a scan reaches the configured cleanup
-entry limit with versions left, it commits its cursor and reports an incomplete pass. Startup continues in a new
-metadata unit; a later sweep or a restart also resumes with freshly read known IDs.
+page at 64 keys. An orphan pass spends at most 16 page, retirement or reap transactions together, plus the
+initial cursor read, the final key probe and the cursor update. If this budget or the configured cleanup-entry
+limit is exhausted, the pass reports incomplete and commits its cursor before the unfinished version. Its
+retired marker stays until its children are gone. Startup continues in a new metadata unit; a later sweep or
+restart also resumes with freshly read known IDs.
 
 The byte ceiling is the least of quota, `max_artifact_bytes` and `max_file_bytes × max_files_per_artifact`
 (default **2 GiB** per artifact, **512 MiB** per file). For files of sizes `s`, uploads spend one transaction per
 write (`ceil(s / chunk_bytes)` writes per file), plus one stage-version transaction, one per tree entry and one
 publication. Completion hashes in 1 MiB blocks outside the metadata transaction, under the same payload writer
-exclusion. The metadata writer rechecks authorization, expiry and the artifact before publishing. HTTP fetches
+exclusion. Repair also stages, checks receipt bytes and truncates outside the metadata transaction. Its short
+writer revalidates the artifact and receipt snapshot before committing changes. The publishing writer rechecks
+authorization, expiry and the artifact. HTTP fetches
 read up to 1 MiB in one transaction, fetching only pieces that intersect the selected range. At defaults four full files take
 2,048 payload writes and 2,048 body reads, plus opens and close checks; fragmentation adds up to a partial block
 per file. At 5 ms PostgreSQL round-trip latency, 512 read units add about 5.1 s for a SELECT and commit per

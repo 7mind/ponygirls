@@ -152,6 +152,36 @@ final class PostgresPayloadBoundsSuite extends munit.FunSuite:
     }.unsafeRunSync()
   }
 
+  test("one large orphan leaves a retired marker at the work limit and resumes after close") {
+    val blocks = 257
+    val data = Array.fill(blocks * piece)(3.toByte)
+    val a = artifact(leaf,data)
+    PostgresPayloadLeg.migrated.use { config =>
+      val open = PostgresPayloadLeg.at(config,limits)
+      JdbcDatabase.resource(config.database).use { db =>
+        open.use { p => for
+          _ <- IO.blocking {
+            p.stage(a)
+            data.grouped(chunk).zipWithIndex.foreach((bytes,i) => p.write(a,leaf,i.toLong * chunk,bytes))
+            p.publish(a,NoFaults.apply)
+            intercept[PayloadExecution.CleanupIncomplete](p.cleanupOrphans(Set.empty))
+            assert(!p.structureComplete(a,true))
+          }
+          left <- pieceLengths(db)
+          versions <- db.transaction(c => Jdbc.rows(c,"SELECT state FROM manure.payload_versions")(_.getInt(1)))
+          _ <- IO { assertEquals(left.size,33); assertEquals(versions,Vector(2)) }
+        yield () } *> open.use { p => for
+          _ <- IO.blocking(p.cleanupOrphans(Set.empty))
+          left <- pieceLengths(db)
+          metadata <- db.transaction(c => Jdbc.rows(c,"""SELECT (SELECT count(*) FROM manure.payload_entries),
+            (SELECT count(*) FROM manure.payload_versions),(SELECT count(*) FROM manure.payload_orphan_scan)""")
+            (r => (r.getLong(1),r.getLong(2),r.getLong(3))))
+          _ <- IO(assertEquals((left,metadata),(Vector.empty,Vector((0L,0L,0L)))))
+        yield () }
+      }
+    }.unsafeRunSync()
+  }
+
   test("a replacement publishes atomically, and its retired predecessor remains pinned until the last close") {
     exercise(limits) { (p,db) =>
       val a = artifact(leaf,Array[Byte](1,2))
