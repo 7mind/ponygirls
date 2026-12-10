@@ -44,7 +44,7 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
     target <- IO.blocking {
       val control=Files.createDirectory(config.dataDir.getParent.resolve("destination"))
       Files.move(config.dataDir,control.resolve("data"))
-      config.copy(dataDir=control.resolve("data"),migrationReceiptDir=Some(control))
+      config.copy(payloadDirectory=Some(control.resolve("data")),migrationReceiptDir=Some(control))
     }
     legacy <- RootDirectories.resource(target,true).use { roots => IO.blocking {
       val control=roots.control.get
@@ -339,7 +339,7 @@ abstract class RootMigrationContract(leg: StoreLeg) extends munit.FunSuite:
             if Files.isDirectory(path,LinkOption.NOFOLLOW_LINKS) then Files.createDirectory(destination)
             else Files.copy(path,destination)
           }}
-          config.copy(dataDir=target)
+          config.copy(payloadDirectory=Some(target))
         }
         _ <- fails("authority-mismatch",deployment.store.start(copied,Some(authority)).use(_ => IO.unit))
         _ <- IO.blocking(Files.write(config.dataDir.resolve(RootMarker.Name.toString),plan.marker.map(byte => (byte ^ 1).toByte).toArray))

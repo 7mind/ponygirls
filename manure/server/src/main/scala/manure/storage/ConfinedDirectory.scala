@@ -51,6 +51,11 @@ sealed abstract class RootLease extends AutoCloseable:
   def validate(): Unit = run(())
   def close(): Unit
 
+object RootLease:
+  /** Lifetime and in-process exclusion for a private in-memory store, with no physical root to validate. This
+    * cannot claim a database against another process. */
+  private[manure] def processLocal(): RootLease = new ExclusiveRootLease(work => work(),() => ())
+
 /** The exclusive kind: the lease as it was before it had kinds, and what `ConfinedDirectory.lease()` makes.
   *
   * `run` holds this lease's monitor and, inside it, the directory's (`validated`), across the validation and the

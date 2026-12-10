@@ -1,4 +1,6 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import chronicle.api.*
 import io.circe.Json
@@ -22,7 +24,7 @@ final case class MemoryHead(id: UUID,owner: String,revision: Int,request: Ingest
   * profile and whether its indexing is on, and the sessions the reader may read. */
 final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean,heads: List[MemoryHead])
 
-/** [[SearchIndex]] and [[ArchiveIndex]] over the in-memory archive ([[DummyArchive]] mixes it in: one object, one lock,
+/** [[SearchIndex]] and [[ArchiveIndex]] over the in-memory archive ([[MemoryArchive]] mixes it in: one object, one lock,
   * every port), strict and written by hand. A read takes one reading of the archive under its lock ([[reading]]) and
   * answers from that alone, so a write that the read's own budget makes while it is charged is not in its answer; a
   * change of an owner's indexing during the read fails it, as the ports say: the read begins by reading the archive's

@@ -1,8 +1,10 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import java.util.UUID
 
-/** What the in-memory claim reads and changes of the archive that keeps the queue (DummyArchive). */
+/** What the in-memory claim reads and changes of the archive that keeps the queue (MemoryArchive). */
 trait MemoryQueue {
   /** The queue as it stands, at the instant by which this operation judges leases and holds. */
   def snapshot: QueueSnapshot

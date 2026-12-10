@@ -1,4 +1,6 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import chronicle.api.{GroupsResult,MassRetryPlan,MassRetryResult,ReindexStatusResult,Result,RetryFailedPlan,RetryFailedResult}
 import java.nio.file.Files
