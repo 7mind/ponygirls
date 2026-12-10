@@ -2,6 +2,7 @@ package chronicle
 
 import java.sql.{Connection,SQLException}
 import cats.effect.IO
+import AccountAdmission.Fact
 import ponygirls.auth.{AccountEffects,AccountFailure,AccountReads,AccountStore,ConnectionTransactions,SharedAccountStorage}
 
 /** [[AccountUnits]] on PostgreSQL: a unit is one transaction of `db`, a unit that only reads among them (under read
@@ -24,15 +25,17 @@ import ponygirls.auth.{AccountEffects,AccountFailure,AccountReads,AccountStore,C
   * transaction, which then leaves nothing. PostgreSQL makes the later of two units wait and refuses none for
   * another writer.
   *
-  * The statements are those `Auth` sent on its own transactions before the accounts had a port, each text as it
-  * was. */
-final class PostgresAccountUnits(private[chronicle] val db: Database) extends AccountUnits {
-  def write[A](work: AccountUnit => A): A = db.transaction(c => work(joined(c)))
+  * Serving units publish changed projection bits in both search namespaces before their transaction ends. */
+final class PostgresAccountUnits private[chronicle] (private[chronicle] val db: Database,search: () => PostgresSearchUnits) extends AccountUnits {
+  def this(db: Database) = this(db,() => db.searchUnits)
+  private[chronicle] def writeAdmission[A](work: (Connection,AccountAdmission.Pending) => A): A = search().writeAdmission(work)
+  def write[A](work: AccountUnit => A): A = writeAdmission((c,pending) => work(joined(c,pending.add)))
   def read[A](work: AccountReading => A): A = db.transaction(c => work(new PostgresAccountUnits.Reading(c)))
   /** The unit of the transaction its caller runs on `c`: for the PostgreSQL code that judges a credential inside a
     * transaction of its own (the run authority, until it has its port). No member of the port. Nothing is committed,
     * rolled back or closed here. */
-  private[chronicle] def joined(c: Connection): AccountUnit = new PostgresAccountUnits.Joined(c,db.profiles.preferred.profile)
+  private[chronicle] def joined(c: Connection): AccountUnit = joined(c,_ => throw new IllegalStateException("admission requires a joint search unit"))
+  private[chronicle] def joined(c: Connection,fact: Fact => Unit): AccountUnit = new PostgresAccountUnits.Joined(c,db.profiles.preferred.profile,fact)
   /** The view of a unit that only reads, on the transaction its caller runs on `c`: the view that [[read]] gives its
     * work, which has no call that writes or excludes whatever it is tested for. For the PostgreSQL adapter of a port
     * that has a credential judged inside the transaction of one of its reads (the raw store's reads of a browser
@@ -68,7 +71,7 @@ private object PostgresAccountUnits {
   }
   /** The unit of a transaction that may write. `profile`: the target of a new account's owner. The unit of an
     * owner's mutations is this unit with the owner's part (PostgresOwnerMutations). */
-  private[chronicle] class Joined(c: Connection,profile: => String) extends Projection(c) with AccountUnit {
+  private[chronicle] class Joined(c: Connection,profile: => String,fact: Fact => Unit) extends Projection(c) with AccountUnit {
     val accounts: AccountStore = SharedAccountStorage.store(c,identity,ChronicleAccounts.rules,AccountEffects.none)
     def shared(user: String): Boolean = Sql.one(c,"SELECT id FROM ch_users WHERE id=? AND enabled FOR SHARE",user)(_.getString(1)).nonEmpty
     def mutex(owner: String): Unit = Sql.lock(c,s"mutation:$owner")
@@ -79,10 +82,15 @@ private object PostgresAccountUnits {
       try Sql.exec(c,"INSERT INTO ch_users(id,login,enabled,credential) VALUES(?,?,true,?)",user,login,credential)
       catch { case failure: SQLException if PostgresFailures.uniqueViolation(failure) => throw AccountFailure("username-unavailable") }
       Sql.exec(c,"INSERT INTO ch_owner_targets(owner,profile) VALUES(?,?)",user,profile)
-      ()
+      fact(Fact.Enabled(user,true))
     }
     /** Update only, exactly the projection row. */
-    def updated(user: String,credential: String,enabled: Boolean): Boolean = Sql.exec(c,"UPDATE ch_users SET credential=?,enabled=? WHERE id=?",credential,enabled,user)==1
+    def updated(user: String,credential: String,enabled: Boolean): Boolean = {
+      Sql.one(c,"UPDATE ch_users SET credential=?,enabled=? WHERE id=? RETURNING old.enabled",credential,enabled,user)(_.getBoolean(1)).exists { before =>
+        if(before!=enabled) fact(Fact.Enabled(user,enabled))
+        true
+      }
+    }
     def retained(name: String): Boolean =
       Sql.one(c,s"SELECT 1 FROM ch_users WHERE ${asciiLower("id")}=? OR ${asciiLower("login")}=? LIMIT 1",name,name)(_ => true).nonEmpty
   }

@@ -33,7 +33,11 @@ final class MemoryOwnerRows(clock: Clock,secured: () => Unit) {
   }
   private[chronicle] def refused(what: String): Nothing = throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(s"the in-memory archive $what"))
   private def open(invite: Invite): Boolean = !invite.accepted && invite.expires.isAfter(clock.instant())
-  private def join(group: UUID,user: String): Unit = if(!members((group,user))) { members+=((group,user)); secured() }
+  private def join(group: UUID,user: String): Boolean = {
+    val added = !members((group,user))
+    if(added) { members+=((group,user)); secured() }
+    added
+  }
 
   // ---- receipts ----
   def receipt(owner: String,request: UUID): Option[Receipt] = receipts.get((owner,request))
@@ -46,7 +50,7 @@ final class MemoryOwnerRows(clock: Clock,secured: () => Unit) {
   def memberships(user: String): Int = members.count(_._2==user)
   def create(group: UUID,owner: String,name: String): Unit = {
     if(groups.contains(group)) refused("holds one group under an id")
-    groups=groups.updated(group,Group(owner,name)); join(group,owner)
+    groups=groups.updated(group,Group(owner,name)); join(group,owner); ()
   }
   def owner(group: UUID): Option[String] = groups.get(group).map(_.owner)
   def membersOf(group: UUID): Int = members.count(_._1==group)
@@ -58,16 +62,22 @@ final class MemoryOwnerRows(clock: Clock,secured: () => Unit) {
   }
   /** The group of the open invitation `invitation` to `target`. */
   def invitation(invitation: UUID,target: String): Option[UUID] = invites.get(invitation).filter(invite => invite.target==target && open(invite)).map(_.group)
-  def accept(invitation: UUID,group: UUID,user: String): Unit = {
+  def accept(invitation: UUID,group: UUID,user: String): Boolean = {
     if(!groups.contains(group)) refused("holds no member of a group it does not keep")
-    join(group,user)
+    val added=join(group,user)
     invites=invites.updatedWith(invitation)(_.map(_.copy(accepted=true)))
+    added
   }
-  def remove(group: UUID,user: String): Unit = if(members((group,user))) { members-=((group,user)); secured() }
+  def remove(group: UUID,user: String): Boolean = {
+    val removed=members((group,user))
+    if(removed) { members-=((group,user)); secured() }
+    removed
+  }
   /** The group with its members and its invitations, as the tables' cascades remove them. */
-  def delete(group: UUID): Unit = {
+  def delete(group: UUID): Set[String] = {
     val gone=members.filter(_._1==group)
     groups-=group; members--=gone; gone.foreach(_ => secured()); invites=invites.filter((_,invite) => invite.group!=group)
+    gone.map(_._2)
   }
   /** Whether the two are members of one group: each then reads the other's sessions. */
   def together(one: String,other: String): Boolean = members.exists((group,user) => user==one && members((group,other)))

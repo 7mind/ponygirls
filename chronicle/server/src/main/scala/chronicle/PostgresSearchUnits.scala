@@ -5,7 +5,8 @@ import ponygirls.auth.{IndexingPolicy,IndexingService}
 import ponygirls.retrieval.{RetrievalReads,RetrievalUnit}
 import ponygirls.retrieval.postgres.{ManifestNamespace,PostgresRetrieval}
 
-private[chronicle] final class PostgresSearchUnits(db: Database,indexing: IndexingPolicy) extends SearchUnits {
+private[chronicle] final class PostgresSearchUnits(db: Database,indexing: IndexingPolicy,afterMutation: (String,String) => Unit) extends SearchUnits {
+  def this(db: Database,indexing: IndexingPolicy) = this(db,indexing,(_,_) => ())
   private val accounts=new PostgresAccountUnits(db)
   private val control=Some(IndexingService.Chronicle -> indexing)
   private val pieces=PostgresRetrieval.manifest(SessionProjection.piecesNamespace,Some(SearchUnits.profile(db.profiles.preferred)),SearchPolicy.candidatesPerLeg,control)
@@ -37,10 +38,30 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
     writeJoined((_,account,pieces,heads) => work(account,pieces,heads))
   /** When switching a head or publication, take owner target and preference locks before Chronicle's source and job
     * locks, and those before retrieval guards. The caller knows the owner and takes the locks in this order. */
-  private[chronicle] def writeJoined[A](work: (Connection,AccountUnit,RetrievalUnit,RetrievalUnit) => A): A = db.transaction { c =>
+  private[chronicle] def writeJoined[A](work: (Connection,AccountUnit,RetrievalUnit,RetrievalUnit) => A): A =
+    jointWrite { (c,views,scope) =>
+      val (pieces,heads)=views()
+      val account=accounts.joined(c,fact => scope.mutate { fact.write(pieces); fact.write(heads) })
+      work(c,scope.writeAccount(account),pieces,heads)
+    }
+
+  private[chronicle] def writeAdmission[A](work: (Connection,AccountAdmission.Pending) => A): A = AccountAdmission.boundary {
+    jointWrite { (c,views,_) =>
+      val pending=new AccountAdmission.Pending
+      val answer=work(c,pending)
+      pending.flush(views())
+      answer
+    }
+  }
+
+  private def jointWrite[A](work: (Connection,() => (RetrievalUnit,RetrievalUnit),SearchUnitsViews.Scope) => A): A = db.transaction { c =>
     c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
     PostgresRetrieval.joint(c,List(pieces,heads)) { joint =>
-      SearchUnitsViews.scoped(scope => work(c,scope.writeAccount(accounts.joined(c)),scope.writes(joint.view(pieces)),scope.writes(joint.view(heads))))
+      SearchUnitsViews.scoped { scope =>
+        def views() = (scope.writes(joint.view(pieces),op => afterMutation(SessionProjection.piecesNamespace,op)),
+          scope.writes(joint.view(heads),op => afterMutation(SessionProjection.headsNamespace,op)))
+        work(c,() => views(),scope)
+      }
     }
   }
 }

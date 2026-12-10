@@ -39,9 +39,10 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private val lock=new ReentrantLock()
   private val units=new MemoryUnit.Scope
   private lazy val searchState=new MemorySearchUnits.State
-  private[memory] def searchUnits(profile: IndexProfile): MemorySearchUnits = new MemorySearchUnits(this,profile,clock,searchState)
+  private[memory] def searchUnits(profile: IndexProfile): MemorySearchUnits = new MemorySearchUnits(this,profile,clock,searchState,afterSearchMutation)
   private lazy val ingestSearchUnits=searchUnits(built.preferred)
   protected def afterHeadWrite(): Unit = ()
+  protected def afterSearchMutation(namespace: String,operation: String): Unit = ()
   private def writeHead[A](work: RetrievalUnit => A): A = HeadDualWrite.boundary {
     ingestSearchUnits.writeJoined((_,_,_,heads) => work(heads))
   }
@@ -509,6 +510,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     def indexingPreferences: IndexingPreferences = MemoryArchive.this.indexingPreferences
     def targeted(owner: String): Unit = { target(owner); () }
     def atomic[A](work: => A): A = undoArchive(work)
+    private[memory] def writeAdmission[A](work: AccountAdmission.Pending => A): A = ingestSearchUnits.writeAdmission(work)
     def owned: MemoryOwnerRows = MemoryArchive.this.owned
     def retryJob(owner: String,job: UUID): Unit = retryOwned(owner,job)
     def retryFailedPlan(owner: String): RetryFailedPlan = retryPlan(owner)

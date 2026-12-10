@@ -5,7 +5,7 @@ import java.time.Clock
 import ponygirls.retrieval.{MemoryRetrieval,RetrievalReads,RetrievalUnit}
 
 private[chronicle] final class MemorySearchUnits private[memory] (archive: MemoryArchive,profile: IndexProfile,clock: Clock,
-    state: MemorySearchUnits.State) extends SearchUnits {
+    state: MemorySearchUnits.State,afterMutation: (String,String) => Unit) extends SearchUnits {
   import MemoryRetrieval.Joint
   import state.{policy,rows}
   private val pieces=MemoryRetrieval.manifest(SessionProjection.piecesNamespace,Some(SearchUnits.profile(profile)),SearchPolicy.candidatesPerLeg,rows,() => clock.instant(),Some(policy))
@@ -34,11 +34,38 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
   private[chronicle] def writeJoined[A](work: (MemoryArchive,AccountUnit,RetrievalUnit,RetrievalUnit) => A): A = archive.committed {
     // The account row undo and the archive undo enclose Rows.unit. The joint exit (which can refuse even if
     // work returned) is their last action; nothing can refuse after the retrieval root has switched.
-    archive.accounts.joined[Joint,A](rows.unit)(refresh) { (account,joint) =>
+    def writeFact(scoped: ScopedJoint,fact: AccountAdmission.Fact): Unit = {
+      val (joint,scope)=scoped
+      scope.mutate {
+        val (pieces,heads)=views(joint,scope)
+        fact.write(pieces); fact.write(heads)
+      }
+    }
+    archive.accounts.joined[ScopedJoint,A](scopedRows)(scoped => refresh(scoped._1),writeFact) { (account,scoped) =>
+      val (joint,scope)=scoped
       refresh(joint)
-      SearchUnitsViews.scoped(scope => work(archive,scope.writeAccount(account),scope.writes(joint.view(pieces)),scope.writes(joint.view(heads))))
+      val (pieces,heads)=views(joint,scope)
+      work(archive,scope.writeAccount(account),pieces,heads)
     }
   }
+
+  /** Called under the account unit's existing archive lock and both undo scopes. No policy refresh is
+    * needed: the only index operations are admission facts, and the next seam read refreshes consent. */
+  private[memory] def writeAdmission[A](work: AccountAdmission.Pending => A): A = scopedRows { (joint,scope) =>
+    val pending=new AccountAdmission.Pending
+    val answer=work(pending)
+    pending.flush(views(joint,scope))
+    answer
+  }
+
+  private type ScopedJoint = (Joint,SearchUnitsViews.Scope)
+  private def scopedRows[A](work: ScopedJoint => A): A = rows.unit { joint =>
+    SearchUnitsViews.scoped(scope => work((joint,scope)))
+  }
+
+  private def views(joint: Joint,scope: SearchUnitsViews.Scope): (RetrievalUnit,RetrievalUnit) =
+    (scope.writes(joint.view(pieces),op => afterMutation(SessionProjection.piecesNamespace,op)),
+      scope.writes(joint.view(heads),op => afterMutation(SessionProjection.headsNamespace,op)))
 }
 
 private[chronicle] object MemorySearchUnits {

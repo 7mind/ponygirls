@@ -33,7 +33,7 @@ final class PostgresSearchUnitsTest extends SearchUnitsContract {
             def switchRevision(): Unit =
               Check(Sql.exec(c,"UPDATE ch_sources SET revision=? WHERE id=?",session.previous,session.id)==1,"test","fixture head was not updated")
             def joinMember(): Unit = {
-              val joining=new PostgresOwnerMutations.Owning(c,member,db)
+              val joining=new PostgresOwnerMutations.Owning(c,member,db,new AccountAdmission.Pending)
               joining.mutex(member)
               Check(joining.invitation(session.invitation).contains(session.group),"test","fixture invitation is not open")
               joining.accepted(session.invitation,session.group)
@@ -43,7 +43,7 @@ final class PostgresSearchUnitsTest extends SearchUnitsContract {
         class Rows(c: Connection) extends ReadingRows {
           def revision: Int = postgres.info(c,owner,session.id,None).revision
           def preference: IndexingPreference = IndexingPreferenceSql.store(c,IndexingService.Chronicle,indexing).get(owner)
-          def memberJoined: Boolean = new PostgresOwnerMutations.Owning(c,member,db).memberships(member)>0
+          def memberJoined: Boolean = new PostgresOwnerMutations.Owning(c,member,db,new AccountAdmission.Pending).memberships(member)>0
         }
         def observerAtBoundary(thread: Thread,inSnapshot: CountDownLatch): Unit = await(inSnapshot)
         def pauseBeforeFence[A](work: Reader[A])(hold: () => Unit): A = read { (rows,account,pieces,heads) =>

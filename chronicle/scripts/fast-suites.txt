@@ -49,6 +49,7 @@ chronicle.McpTestWireTest
 chronicle.MemoryEmbeddingStandingTest
 chronicle.MemorySearchRulesTest
 chronicle.MemoryHeadDualWriteTest
+chronicle.MemoryAccountAdmissionTest
 chronicle.MemorySearchUnitsTest
 chronicle.MessageContextDummyTest
 chronicle.MessageContextFailureTest
