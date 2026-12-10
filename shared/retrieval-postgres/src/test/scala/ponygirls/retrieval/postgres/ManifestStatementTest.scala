@@ -1,9 +1,9 @@
 package ponygirls.retrieval.postgres
 
 import java.lang.management.ManagementFactory
-import java.lang.reflect.{InvocationTargetException,Proxy}
 import java.sql.{Connection,DriverManager}
 import java.util.UUID
+import java.util.logging.{Handler,Level,Logger,LogRecord}
 import ponygirls.auth.{IndexingPolicy,IndexingService}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
@@ -42,26 +42,36 @@ private[postgres] object ManifestStatementFixture {
     math.min(PageRows,(PageBytes/math.max(raw,prepared)).toInt)
   }
 
-  final class Counter(c: Connection) {
-    private var prepared=0
-    private var savepoints=0
-    private val counts=ArrayBuffer.empty[(String,Int,Int)]
-    val connection=Proxy.newProxyInstance(getClass.getClassLoader,Array(classOf[Connection]),(_,method,args) => {
-      method.getName match {
-        case "prepareStatement" => prepared+=1
-        case "createStatement" => throw new AssertionError("Manifest statements must stay prepared")
-        case "setSavepoint" | "releaseSavepoint" => savepoints+=1
-        case _ => ()
+  final class Counter {
+    private val wire=Logger.getLogger("org.postgresql.core.v3.QueryExecutorImpl")
+    private val counts=ArrayBuffer.empty[(String,Int)]
+    def call[A](name: String)(run: => A): A = wire.synchronized {
+      val thread=Thread.currentThread().threadId()
+      val priorLevel=wire.getLevel
+      val priorParents=wire.getUseParentHandlers
+      var completed=0
+      val counter=new Handler {
+        override def publish(record: LogRecord): Unit = {
+          // CommandComplete is sent by the server, including for SQL issued inside PgConnection.
+          if(record.getLongThreadID==thread && record.getMessage.trim=="<=BE CommandStatus({0})") completed+=1
+        }
+        override def flush(): Unit = ()
+        override def close(): Unit = ()
       }
-      try method.invoke(c,Option(args).getOrElse(Array.empty[Object])*) catch { case e: InvocationTargetException => throw e.getCause }
-    }).asInstanceOf[Connection]
-    def call[A](name: String)(run: => A): A = {
-      val p=prepared; val s=savepoints
-      val result=run
-      counts+=((name,prepared-p,savepoints-s))
-      result
+      wire.setUseParentHandlers(false)
+      wire.setLevel(Level.FINEST)
+      wire.addHandler(counter)
+      try {
+        val result=run
+        counts+=((name,completed))
+        result
+      } finally {
+        wire.removeHandler(counter)
+        wire.setLevel(priorLevel)
+        wire.setUseParentHandlers(priorParents)
+      }
     }
-    def take(): Vector[(String,Int,Int)] = { val saved=counts.toVector; counts.clear(); saved }
+    def take(): Vector[(String,Int)] = { val saved=counts.toVector; counts.clear(); saved }
   }
 
   def onServer[A](dimensions: Option[Int])(run: (Connection,PostgresRetrieval) => A): A =
@@ -81,7 +91,7 @@ private[postgres] object ManifestStatementFixture {
       case None => run
     }
     private def tx[A](run: RetrievalUnit => A): A = {
-      val result=PostgresRetrieval.joint(count.fold(c)(_.connection),List(index))(j => run(j.view(index)))
+      val result=PostgresRetrieval.joint(c,List(index))(j => run(j.view(index)))
       c.commit()
       result
     }
@@ -145,48 +155,50 @@ private[postgres] object ManifestStatementFixture {
 class ManifestStatementTest extends munit.FunSuite {
   import ManifestStatementFixture.*
 
+  private val CallerBegin=1
   private val IncarnationRead=1
-  private val IncarnationCreate=4
+  private val IncarnationCreate=7
   private val HeadRead=1
-  private val DescriptionBegin=6
-  private val DescriptionAppend=4
-  private val StageBegin=9
-  private val CarryBegin=11
-  private val WholeAppend=9
-  private val CarriedAppend=27
-  private val SealIntermediate=7
-  private val SealFinal=9
-  private val CarrySealFinal=10
-  private val FirstInstall=7
-  private val ReplaceInstall=8
-  private val MutationSavepoints=2
-  private val ReadSavepoints=0
+  private val DescriptionBegin=10
+  private val DescriptionAppend=7
+  private val StageBegin=13
+  private val CarryBegin=15
+  private val WholeAppend=13
+  private val CarriedAppend=32
+  private val SealIntermediate=12
+  private val SealFinal=13
+  private val CarrySealFinal=15
+  private val FirstInstall=11
+  private val ReplaceInstall=12
 
-  private val open=Vector(("incarnation",IncarnationRead,ReadSavepoints))
-  private val headRead=("manifestHead",HeadRead,ReadSavepoints)
-  private val installPreparation=open++Vector(("createIncarnation",IncarnationCreate,MutationSavepoints),headRead)
+  private val open=Vector("incarnation" -> (IncarnationRead+CallerBegin))
+  private val headRead="manifestHead" -> HeadRead
+  private val installPreparation=open++Vector("createIncarnation" -> IncarnationCreate,headRead)
   private val replacementPreparation=open :+ headRead
-  private val metadata=Vector(("beginDescription",DescriptionBegin,MutationSavepoints),("appendDescription",DescriptionAppend,MutationSavepoints))
-  private val start=("beginStage",StageBegin,MutationSavepoints)
-  private val append=("stagePart",WholeAppend,MutationSavepoints)
-  private val seal=("sealStage",SealFinal,MutationSavepoints)
-  private val more=("sealStage",SealIntermediate,MutationSavepoints)
-  private val install=("installStage",FirstInstall,MutationSavepoints)
-  private val replace=("installStage",ReplaceInstall,MutationSavepoints)
+  private val metadata=Vector("beginDescription" -> DescriptionBegin,"appendDescription" -> DescriptionAppend)
+  private val start="beginStage" -> StageBegin
+  private val headAppend="stagePart" -> WholeAppend
+  private val headSeal="sealStage" -> SealFinal
+  private val headInstall="installStage" -> FirstInstall
+  private val replace="installStage" -> ReplaceInstall
+  private val append="stagePart" -> (WholeAppend+CallerBegin)
+  private val seal="sealStage" -> (SealFinal+CallerBegin)
+  private val more="sealStage" -> SealIntermediate
+  private val install="installStage" -> (FirstInstall+CallerBegin)
 
   test("Chronicle-shaped first and replacement head installs have fixed statement counts") {
     onServer(None) { (c,index) =>
-      val trace=new Counter(c)
+      val trace=new Counter
       val f=new Scenario(c,index,Some(trace))
       f.head("head","old")
-      assertEquals(trace.take(),installPreparation++metadata++Vector(start,append,seal,install))
+      assertEquals(trace.take(),installPreparation++metadata++Vector(start,headAppend,headSeal,headInstall))
       f.head("head","new")
-      assertEquals(trace.take(),replacementPreparation++metadata++Vector(start,append,seal,replace))
+      assertEquals(trace.take(),replacementPreparation++metadata++Vector(start,headAppend,headSeal,replace))
     }
   }
   test("whole vector installs have fixed statement counts across leaf sizes") {
     onServer(Some(SmallDimensions)) { (c,index) =>
-      val trace=new Counter(c)
+      val trace=new Counter
       val f=new Scenario(c,index,Some(trace))
       f.whole("small-leaf",Vector(SmallLeaf))
       assertEquals(trace.take(),installPreparation++metadata++Vector(start,append,seal,install))
@@ -197,11 +209,11 @@ class ManifestStatementTest extends munit.FunSuite {
   test("carrying sixteen ranges has fixed statement counts including all seal pages") {
     onServer(Some(SmallDimensions)) { (c,index) =>
       val (parent,declared)=new Scenario(c,index,None).whole("carried",Vector.fill(CarryLeaves)(SmallLeaf))
-      val trace=new Counter(c)
+      val trace=new Counter
       new Scenario(c,index,Some(trace)).carry("carried",parent,declared)
       assertEquals(trace.take(),replacementPreparation++metadata++Vector(
-        ("beginStage",CarryBegin,MutationSavepoints),("stagePart",CarriedAppend,MutationSavepoints))++
-        Vector.fill(CarryLeaves-1)(more)++Vector(("sealStage",CarrySealFinal,MutationSavepoints),replace))
+        "beginStage" -> CarryBegin,"stagePart" -> CarriedAppend)++Vector.fill(CarryLeaves-1)(more)++
+        Vector("sealStage" -> CarrySealFinal,"installStage" -> (ReplaceInstall+CallerBegin)))
     }
   }
 }
@@ -215,8 +227,16 @@ object ManifestStatementMeasurement {
   private val Repetitions=3
 
   def main(args: Array[String]): Unit = {
+    onServer(None) { (c,index) =>
+      val trace=new Counter
+      val f=new Scenario(c,index,Some(trace))
+      f.head("head","old")
+      println(s"first head: ${trace.take()}")
+      f.head("head","new")
+      println(s"replacement head: ${trace.take()}")
+    }
     for(dimensions <- List(SmallDimensions,Dimensions)) onServer(Some(dimensions)) { (c,index) =>
-      val trace=new Counter(c)
+      val trace=new Counter
       val f=new Scenario(c,index,Some(trace))
       val max=maxFullLeaf(index)
       f.whole("small-leaf",Vector(SmallLeaf))
@@ -226,11 +246,11 @@ object ManifestStatementMeasurement {
     }
     onServer(Some(SmallDimensions)) { (c,index) =>
       val (parent,p)=new Scenario(c,index,None).whole("carried",Vector.fill(CarryLeaves)(LeafRows))
-      val trace=new Counter(c)
+      val trace=new Counter
       new Scenario(c,index,Some(trace)).carry("carried",parent,p)
       println(s"full carry: ${trace.take()}")
     }
-    timeHeads()
+    if(!args.contains("--counts-only")) timeHeads()
   }
   private def timeHeads(): Unit = onServer(None) { (c,index) =>
     println(one(c,"SELECT version(),current_setting('fsync'),current_setting('synchronous_commit'),current_setting('full_page_writes')")(

@@ -136,7 +136,10 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   /** Keep stale-before-conflict for a token naming a different subject or a different incarnation. */
   private def draftJoin(id: String,t: DescriptionToken,known: Incarnation): String = {
     val subjectId=descriptionToken(t)
-    if(subjectId!=id) { live(subjectId,t.incarnation); conflict }
+    if(subjectId!=id) {
+      live(subjectId,t.incarnation)
+      throw RetrievalError("conflict","description names another source")
+    }
     if(t.incarnation==known) "" else draftLive
   }
   private def loadDraft(id: String,t: DescriptionToken,known: Incarnation): Draft = {

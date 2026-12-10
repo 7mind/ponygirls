@@ -133,32 +133,33 @@ synthetic shape, not a production latency guarantee.
 
 ### Statement counts for Manifest writes
 
-`ManifestStatementTest` counts prepared statements and savepoint commands in caller-owned joint scopes. A
-successful mutator adds two commands (`SAVEPOINT`, `RELEASE`); the two read calls add none. Transaction begin,
-commit, setup, and caller authority SQL are excluded. The initial head uses a namespace bound at startup, as
-Chronicle does. Its description has 20 pairs (12 tags) and its single leaf ten unembedded value chunks.
+`ManifestStatementTest` counts completed SQL statements from PostgreSQL's `CommandComplete` protocol events,
+as received by pgjdbc. This includes repeated executions, `SAVEPOINT` and `RELEASE`, pgjdbc's isolation-level
+queries, and implicit `BEGIN` in the first call of each caller transaction. Setup, commits between calls, and
+caller authority SQL are excluded. Chronicle's first head uses a namespace bound at startup, 20 description
+pairs (12 tags), and ten unembedded value chunks. Its calls all share one caller transaction. The vector
+versions commit after begin, each part, each seal, and install; their extra `BEGIN` commands are counted there.
 
-| Call | First head, before → after | Replacement, before → after | 1,024 pieces, before → after | 16-range carry, before → after |
-|---|---:|---:|---:|---:|
-| `incarnation` | 1 → 1 | 1 → 1 | 1 → 1 | 1 → 1 |
-| `createIncarnation` | 7 → 4 | — | 7 → 4 | — |
-| `manifestHead` | 1 → 1 | 1 → 1 | 1 → 1 | 1 → 1 |
-| `beginDescription` | 8 → 6 | 8 → 6 | 8 → 6 | 8 → 6 |
-| `appendDescription` | 9 → 4 | 9 → 4 | 9 → 4 | 9 → 4 |
-| `beginStage` | 12 → 9 | 12 → 9 | 12 → 9 | 14 → 11 |
-| `stagePart` | 12 → 9 | 12 → 9 | 12 → 9 each × 2 | 29 → 27 |
-| `sealStage`, intermediate | — | — | 10 → 7 | 10 → 7 each × 15 |
-| `sealStage`, final | 12 → 9 | 12 → 9 | 12 → 9 | 13 → 10 |
-| `installStage` | 12 → 7 | 18 → 8 | 12 → 7 | 18 → 8 |
-| Prepared subtotal | 74 → 50 | 73 → 47 | 96 → 66 | 243 → 173 |
-| Including savepoints | 88 → 64 | 85 → 59 | 114 → 84 | 285 → 215 |
+| Call | First head, before → after | Replacement, before → after | 16 vectors, before → after | 1,024 vectors, before → after | 16-range carry, before → after |
+|---|---:|---:|---:|---:|---:|
+| `incarnation` | 2 → 2 | 2 → 2 | 2 → 2 | 2 → 2 | 2 → 2 |
+| `createIncarnation` | 10 → 7 | — | 10 → 7 | 10 → 7 | — |
+| `manifestHead` | 1 → 1 | 1 → 1 | 1 → 1 | 1 → 1 | 1 → 1 |
+| `beginDescription` | 12 → 10 | 12 → 10 | 12 → 10 | 12 → 10 | 12 → 10 |
+| `appendDescription` | 12 → 7 | 12 → 7 | 12 → 7 | 12 → 7 | 12 → 7 |
+| `beginStage` | 16 → 13 | 16 → 13 | 16 → 13 | 16 → 13 | 18 → 15 |
+| `stagePart` | 16 → 13 | 16 → 13 | 17 → 14 | 17 → 14 each × 2 | 34 → 32 |
+| `sealStage`, intermediate | — | — | — | 15 → 12 | 15 → 12 each × 15 |
+| `sealStage`, final | 16 → 13 | 16 → 13 | 17 → 14 | 17 → 14 | 18 → 15 |
+| `installStage` | 16 → 11 | 22 → 12 | 17 → 12 | 17 → 12 | 23 → 13 |
+| Executed total | 101 → 77 | 97 → 71 | 104 → 80 | 136 → 106 | 345 → 275 |
 
 The 768-dimensional fixture uses exact `1.0` components and fixed-width IDs. At 9,641 prepared bytes per
 piece (6,144 offered bytes and 3,073 vector-text bytes), 870 fit the 8 MiB leaf; the 1,024-piece version uses
-870 + 154. A separate 16-piece vector version matched the first head's counts, including the 12 → 9 append.
-The 3- and 768-dimensional whole versions had identical counts. The 16,384-piece carry uses 3 dimensions:
-16 ordinary 1,024-piece origins would exceed the unchanged per-leaf cap at 768 dimensions. The lane pins
-that same 16-range SQL path with 16 pieces per origin; the full-size carry gave identical counts.
+870 + 154. The 3- and 768-dimensional versions had identical counts, as did vector leaves with 16, 154, and
+870 pieces. The 16,384-piece carry uses 3 dimensions: 16 ordinary 1,024-piece origins would exceed the unchanged
+per-leaf cap at 768 dimensions. The lane pins that same 16-range SQL path with 16 pieces per origin; the
+full-size carry gave identical counts.
 
 The lock order is unchanged. The lexical marker is locked before the mutation savepoint, then the source
 advisory guard, then any owner guards in key order. Fresh reads stay separate from the acquisition of those
@@ -183,7 +184,7 @@ scope failure paths are unchanged. Existing PostgreSQL and memory contract cases
 
 To reproduce, run `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestStatementMeasurement`
 via `bash scripts/backend-sbt.sh` in `nix develop .#chronicle`, pointing `CHRONICLE_TEST_JDBC` at an owned
-cluster with the lane's defaults. The program measures 1,000 new heads per repetition, one committed
+cluster with the lane's defaults. Pass `--counts-only` to omit the timing run. The program measures 1,000 new heads per repetition, one committed
 transaction per head on one connection after 200 warmup heads. On PostgreSQL 18.7 with `fsync`,
 `synchronous_commit`, and `full_page_writes` on, the before/after medians were 13.241/13.517 s; this did not
 show a wall-time improvement. Each sample includes its one-minute load at start and finish:
