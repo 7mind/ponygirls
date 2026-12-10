@@ -15,6 +15,13 @@ final class EngineSuite extends ServerSuite {
   private def head(db: TestDatabase): Long = db.rows("SELECT ifNull(max(seq), 0) AS head FROM control WHERE kind = 'commit'").head.whole("head")
   private def all(kind: String): KeyRange = KeyRange(kind, "", None, 1000, reverse = false)
 
+  store.test("a write view reports its own engine's configured unit limits") { db =>
+    val configured = Engines.config(db, Engines.Units.copy(rows = 9, bytes = 4096L, rowJson = 2048))
+    run(ClickHouseEngine.resource(configured).evalTap(_.createTables(Nil)).use { engine =>
+      engine.write(unit => unit.attempt(unit.unitLimits)).map(found => assertEquals(found, configured.units))
+    })
+  }
+
   store.test("the rows a unit wrote are committed together in one slot and read by the next unit; a unit that writes nothing takes no slot") { db =>
     run(Engines.engine(db, Engines.Units).use { engine =>
       for {

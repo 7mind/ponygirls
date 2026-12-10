@@ -154,6 +154,7 @@ final class ClickHouseStoreFault(operation: StoreOperation) extends RuntimeExcep
 /** A view of a unit that counts what the unit writes: how a double tells whether an operation's unit took anything. */
 final class CountingView(inner: ponygirls.clickhouse.WriteView) extends ponygirls.clickhouse.WriteView {
   var changes = 0
+  def unitLimits: ponygirls.clickhouse.UnitLimits = inner.unitLimits
   def head: Long = inner.head
   def stamp: Long = inner.stamp
   def get(kind: String, key: String): Option[ponygirls.clickhouse.Row] = inner.get(kind, key)

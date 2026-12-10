@@ -19,10 +19,10 @@ private[clickhouse] object ManifestSwitchBudget {
 }
 
 /** Scope over a caller-owned ClickHouse writing unit. Exit this scope at the exit of that unit. */
-final class ManifestJoint private[clickhouse](writing: WriteView, limits: UnitLimits) {
+final class ManifestJoint private[clickhouse](writing: WriteView) {
   // Admit the largest adapter envelope that fits this unit before accepting any switches. Charge
   // each plan before its first mutation; the engine admits the caller's effects beside ours.
-  private var left = ManifestSwitchBudget.forUnit(limits)
+  private var left = ManifestSwitchBudget.forUnit(writing.unitLimits)
   private var refusal = Option.empty[RetrievalError]
   private var open = true
   private def checkOpen(): Unit = require(open, "manifest joint scope has ended")

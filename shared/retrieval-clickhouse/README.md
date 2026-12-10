@@ -17,8 +17,7 @@ index.migrate(engine): IO[Unit]                      // the namespace's rows at 
 index.migrate(view: WriteView, beyond): Option[String] // one unit of the same, inside a unit of the caller
 index.on(view: WriteView): RetrievalUnit             // inside the caller's unit of work
 index.reads(view: ReadView): RetrievalReads          // inside a unit of the caller that only reads
-index.units(engine): RetrievalStore                  // Direct; unit, read, claim, failureCode for the worker
-index.units(engine, config.units): RetrievalStore    // Manifest; the limits of this very engine
+index.units(engine): RetrievalStore                  // unit, read, claim, failureCode for the worker
 PreferenceRows(kind, prefix, key: String => String, enabled: String, epoch: String, defaultEnabled)
 ```
 
@@ -102,8 +101,8 @@ can still inspect a fact but does not treat it as populated data.
 |---|---|
 | `life` | Live or detached incarnation fence by source |
 | `version` | Immutable version binding, latest attempt and installed bit; retained through attempt collection |
-| `attempt` | Stage spec, exact owner epochs, append and seal checkpoints, retirement flag |
-| `range` | One flat `(logicalFirst,count,originPart,partFirst)` identity slice; names its immutable chunk and optional vector blocks, with offered replay identity and stored digest summary |
+| `attempt` | Stage spec (including an optional exact parent), owner epochs, checkpoints, retirement flag and temporary inbound parent-pin count |
+| `range` | One flat `(logicalFirst,count,originPart,partFirst)` slice (identity for fresh pieces); names its immutable chunk and optional vector blocks, with offered replay identity and stored digest summary |
 | `piece-id` | Exact chunk ID key within the attempt, proved unique by seal; content digest for pinned visibility |
 | `head` | Install receipt/pin, version binding, count and current metadata root; logical publication, no jobs |
 | `description`, `pair-page` | Bounded header, owner epochs, preparation/attachment checkpoint and raw canonical pair pages with folded scope terms; retired request markers survive page collection |
@@ -128,19 +127,16 @@ old ranges and pair pages from the answer, not necessarily from ClickHouse's sna
 The logical publication exists even for an incompatible or WordsOnly install,
 but only compatible vector installs participate in ordinary semantic/Hybrid search; its pending is always zero.
 
-Wrap a caller-owned writing unit as `engine.write(view => ClickHouseRetrieval.joint(view, config.units) { joint => … })`.
+Wrap a caller-owned writing unit as `engine.write(view => ClickHouseRetrieval.joint(view) { joint => … })`.
 Use `joint.view(index)` for every participating namespace and the **same** `view` for service, authority and
 preference rows. Authority probes must read that view and not mutate it; use monotonic per-owner preference
 epochs; register the service claim's commit-time lease with `view.relyOnLease` where applicable. All guards
 and pointers are decided in one engine slot: a newer preference, authority or caller commit invalidates the
 slot. Do not mix earlier writers that bypass these guards. Make the joint exit the writing unit's exit: no user
 code or catch between them. The scope restores its starting overlay and raises any caught port refusal;
-the caller's final authority update likewise must fail the unit on refusal. `units(engine, config.units).unit`
-supplies a scope automatically for a Manifest handle. In both paths the explicit limits **must** be the
-`EngineConfig.units` used to construct that engine. Understating them can refuse a switch that would fit,
-with `unavailable/capacity-exceeded` before the switch writes. Overstating them cannot authorize an oversized
-commit: the engine refuses `unit-too-large` and commits nothing, including caller writes. The carried-ranges
-unit will replace the explicit parameter with a read-only engine accessor. Bare `on(view)` can prepare or read, but a new install, prepared
+the caller's final authority update likewise must fail the unit on refusal. `units(engine).unit`
+supplies a scope automatically for a Manifest handle. Both paths use the writing view's configured engine
+budget; admission of the combined unit at engine commit still includes caller effects. Bare `on(view)` can prepare or read, but a new install, prepared
 refresh or purge outside a scope refuses `config`; a read-only replay of a still-current receipt is not a switch.
 On `outcome-unknown`, ask for the same incarnation, token/checkpoint or receipt, never issue a fresh switch to
 replace an unknown result. Do not retry using a different authority/policy fence without re-preparing.
@@ -152,14 +148,34 @@ page, one exact-ID batch or one queued discovery step. Reachability is serialize
 writes. This is logical unlink only: the engine's pass over the configured stage tables reclaims unregistered
 payload after both recorded floors permit it (production snapshot/staging horizons: 10 min/1 h). The pass is
 not a bounded delete operation or a latency guarantee. For retained profiles, include their stage tables in the
-collector's inventory. Carried parents and `Carried` parts refuse `unavailable/carried-ranges-not-implemented`;
-carry must register secondary range edges to existing origin names and preserve them through their last pin.
+collector's inventory.
+
+### Carried ranges
+
+No tables, kinds or existing staged rows change. `beginStage` pins the same-incarnation current parent by
+incrementing the count on its attempt row (zero in existing whole-only rows), after checking owners, admission
+owner, rule, profile and form. A carried append resolves at most one bounded set of the parent's own flat ranges.
+It registers the same immutable stage names under the child, translating both the logical first slot and the
+starting offset within each original part. It digests the actual components in logical order and keeps an exact
+append replay receipt on the first child range. Seal verifies those ranges exactly like fresh ones, then releases
+the temporary parent pin; an abandoned attempt releases it at the end of its bounded drain instead. Supersession
+and purge can retire a pinned parent immediately, but its range map stays until the last temporary pin leaves.
+
+Every live range is an engine stage registration. The collector can unlink an old range without dropping the
+origin: it asks whether another flat range in that source incarnation still names the same physical stage. The
+step reads at most one match, drops one range and reports a reclaimed part only for the last registration. The
+lookup is scoped to the incarnation and may have to reconstruct its historical rows. The engine's slot CAS fences
+this check against new edges; its two collection floors still protect older readers. Purge detaches the whole
+incarnation, not just the parent. There is no chain traversal or origin metadata in a serving read. At versions 2
+and 5 of the chain test a lexical search sends exactly four requests: opening snapshot, lexical binding point,
+one selection over `retrieval.stage-head` and `retrieval.stage-range`, and the engine snapshot-floor check.
 
 | Operation | Adapter limit/accounting (production engine may impose smaller configured bounds) |
 |---|---|
 | Header, pair page, inline describe | 128 KiB per control row, charged as JSON-escaped key/body/typed strings and arrays plus 512 bytes framing. Up to 256 canonical pairs per append or inline description. A prepared description has no inline pairs in its header. Append reads the previous pair page to check ordering; neither install nor refresh reads a pair page. Header and page charges are independent. Header preparation admits fixed fields first and meters owner epochs in bounded batches. |
 | Whole append | Up to 1,024 pieces of at most 100,000 logical pieces/version. Up to 16 MiB combined staged JSON, with 512 bytes plus encoded namespace/source per staged row for framing; at most 1,024 chunk + 1,024 vector rows, two bounded control rows. The staged JSON is the INSERT **body**, not the 1 MiB request target; no oversized SQL literal or parameter is used. |
-| Seal | One range/page each step (or the empty version), at most 1,024 payload points per column family; exact ID queries of at most 16 keys apiece, at most 1,025 control rows, at most 128.125 MiB by the independent row ceilings. Last checked summary and complete metadata coverage decide seal; no total payload read. |
+| Carried append | Up to 4,096 logical pieces and 16 intersected parent ranges per append. It consumes one origin at a time (each bounded by the whole-part payload cap), writes at most 16 flat range registrations and one stage checkpoint, and stages no chunk/vector bytes. Before writing, it checks that set against the configured row, byte and row-JSON ceilings, including the engine header. Split larger or more fragmented slices into more appends; if calls share a unit, the engine also checks their combined writes at commit. |
+| Seal | One range/page each step (or the empty version), at most 1,024 payload points per column family; exact ID queries of at most 16 keys apiece, at most 1,025 control rows plus up to three to release a parent pin, at most 128.5 MiB by the independent row ceilings. Last checked summary and complete metadata coverage decide seal; no total payload read. |
 | Exact keys and readback | Keys for stored version/request/piece identity admit 16 KiB raw UTF-8 before base64url, a transport cap, not an `invalid` source-id rule. Source/account limits are the port's 8,192 raw UTF-8 bytes. Maintenance: 1,024 logical pieces/sample or 1,024 head records, 8 MiB combined charged head and metadata rows for a records page. |
 | Collection | One discovery, one range, one pair page or at most 256 exact-ID keys per step; at most 258 control rows plus the engine header. `reclaimedParts` counts unlinked origins, never claimed physical deletions. A lookup can scan historical rows beneath its prefix. |
 | Switch | At most 16 new CAS operations across the scope and 8 rows per CAS. At entry admit the smaller of 128 adapter rows and configured rows minus one; admit the smaller of that row budget times 128 KiB and configured block bytes minus the 512-byte engine header. At production limits that is 129 rows including the header and 16 MiB plus header. Before each mutation meter the complete switch plan against the remaining row/block budget and the configured per-row JSON cap (at most 128 KiB). Costs are fixed head, stage, receipt, metadata and retirement roots, plus actual owner checks in groups of at most 16. The engine is authoritative for combined adapter and caller changes. |
@@ -178,6 +194,25 @@ one install and one unit per metadata pair page: 162 plus those pages, or 160 pl
 headers. The largest payload-writing unit is one append, at most 16 MiB staged + 256 KiB control against the
 engine's roughly 256 MiB block ceiling, not the entire session. This is layout arithmetic, not a latency or
 compression measurement; more escaping/analysis or wider provenance can require smaller parts.
+
+
+**Measured on an owned server, 10 December 2026.** `nix develop .#chronicle --command bash
+shared/retrieval-clickhouse/scripts/measure-carried.sh` stages the fixed T4D shape: 80,096 pieces, three lexical
+segments (1,300/220/80 bytes, empty delivered body), 768 Float32 components. It seeds a whole parent, installs a
+child with 79,760 carried pieces in 20 slices and 336 fresh pieces in one part, then replaces it with a whole
+version of the exact same content and digest. The stage times include preparing the description and stage
+headers together (empty pair set); parent setup and precomputing the declared digest are outside the comparison.
+Bytes are acknowledged HTTP INSERT bodies (payload + control), not disk or read traffic. One run, starting
+one-minute load 76.60; no model, service-row, physical collection or production-latency claim.
+
+| Phase | Carried: units / bytes / seconds | Whole: units / bytes / seconds |
+|---|---:|---:|
+| Stage | 22 / 4,701,483 / 54.528 | 80 / 1,089,863,103 / 78.869 |
+| Seal | 79 / 45,034,626 / 177.597 | 79 / 45,026,992 / 182.680 |
+| Install | 1 / 6,906 / 0.238 | 1 / 7,107 / 0.230 |
+| Total | 102 / 49,743,015 / 232.363 | 160 / 1,134,897,202 / 261.779 |
+
+Both seals verify each logical piece and write exact ID witnesses; carrying saves payload writes, not verification.
 
 ## Scope and admission
 

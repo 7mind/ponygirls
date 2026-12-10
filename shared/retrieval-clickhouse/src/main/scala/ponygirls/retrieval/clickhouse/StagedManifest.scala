@@ -163,14 +163,23 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
       record(held, keep)
     }.toList
   }
+  protected def rangeAt(t: StageToken, ordinal: Int): Row =
+    view.range(KeyRange(Range, idPrefix(t), Some(rangeKey(t, ordinal + 1)), 1, reverse = true)).headOption.getOrElse(incomplete())
+
+  /** A flat range is a registration in its own right. The engine's stage floors protect older snapshots. */
+  private[clickhouse] def originNamed(source: String, incarnation: Incarnation, stage: String, excluding: String): Boolean = {
+    val query = SnapshotQuery("SELECT 1 AS named FROM edges WHERE s1 = {origin:String} AND key != {excluded:String} LIMIT 1",
+      List(SnapshotTable("edges", Range, subject(source, incarnation))),
+      List("origin" -> Parameter.Text(stage), "excluded" -> Parameter.Text(excluding)))
+    view.select(query)(_.whole("named")).nonEmpty
+  }
+
   private def checkInstalledPieces(held: Row, first: Int, count: Int)(accept: (Int, Piece) => Boolean): Boolean = {
     val t = get[StageToken](held, "token")
     val mode = get[ManifestMode](held, "mode")
     var next = first
     while (next < first + count) {
-      val prefix = idPrefix(t)
-      val end = Some(rangeKey(t, next + 1))
-      val range = view.range(KeyRange(Range, prefix, end, 1, reverse = true)).headOption.getOrElse(incomplete())
+      val range = rangeAt(t, next)
       val start = range.columns.n1.toInt
       val n = math.min(first + count - next, range.columns.n2.toInt - (next - start))
       if (start > next || n <= 0) incomplete()
@@ -273,10 +282,9 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     "count" -> s.chunkCount.asJson, "digest" -> s.contentDigest.asJson, "owners" -> s.owners.toVector.sorted.asJson, "owner" -> s.admissionOwner.asJson)
   private def versionKey(s: StageSpec): String = subject(s.source, s.incarnation) + indexed(s.version)
   def begin(s: StageSpec, observed: => Option[ManifestAuthority]): StageToken = {
-    if (s.parent.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.CarriedRangesNotImplemented)
     SourceAdmission.checkKey(s.source); identity(s.version); identity(s.authority.build); s.authority.claim.foreach(identity)
     s.owners.foreach(SourceAdmission.checkKey); s.admissionOwner.foreach(SourceAdmission.checkKey)
-    s.expected.foreach(head); s.replaces.foreach(token)
+    s.expected.foreach(head); s.replaces.foreach(token); s.parent.foreach(pin)
     check(s.chunkCount >= 0 && s.chunkCount <= RetrievalUnit.MaxSourceChunks && s.contentDigest.matches("[0-9a-f]{64}"),
       "invalid", "invalid manifest count or digest")
     token(s.description)
@@ -301,13 +309,32 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
           "appended" -> StageProgress.Empty.asJson, "checked" -> Json.Null, "previous" -> (-1).asJson, "sealed" -> false.asJson))
         val v = room(row(Version, vk, "binding" -> binding(s), "latest" -> t.asJson, "installed" -> false.asJson))
         val attached = room(change(d, "assigned" -> Option(t).asJson))
+        val parent = s.parent.map(p => pinParent(s, p))
         val (opened, epochs) = capturePolicy(header, s.owners)
         stale(get[Map[String, Long]](d, "policy") == epochs)
         previous.foreach(retireStage)
-        put(opened, v, attached)
+        put((Vector(opened, v, attached) ++ parent)*)
         t
     }
   }
+  private def parentToken(s: StageSpec, p: ManifestPin): StageToken = StageToken(index.namespace, s.source, s.incarnation, p.version, p.id)
+  private def pinParent(s: StageSpec, p: ManifestPin): Row = {
+    val expected = parentToken(s, p)
+    val current = installed(s.source).filter(r => get[StageToken](r, "token") == expected && get[ManifestHead](r, "head").pin == p)
+      .getOrElse(throw RetrievalError("conflict", "carried parent is not current in this incarnation"))
+    cas(get[Set[String]](current, "owners") == s.owners && get[Option[String]](current, "admissionOwner") == s.admissionOwner)
+    val held = stage(expected)
+    val parentSpec = get[StageSpec](held, "spec")
+    check(parentSpec.rule == s.rule && parentSpec.mode == s.mode, "config", "carried parent has incompatible rule, profile or form")
+    held.copy(columns = held.columns.copy(n2 = Math.addExact(held.columns.n2, 1L)))
+  }
+  private def releaseParent(s: StageSpec): Vector[Row] = s.parent.toVector.flatMap { pin =>
+    val parent = view.get(Stage, stageKey(parentToken(s, pin))).getOrElse(throw Bodies.unreadable(Stage))
+    if (parent.columns.n2 <= 0L) throw Bodies.unreadable(parent)
+    val next = parent.copy(columns = parent.columns.copy(n2 = parent.columns.n2 - 1L))
+    next +: queued(Option.when(isRetired(next) && next.columns.n2 == 0L)(Stage -> next.key).toVector)
+  }
+
   private def vectorValue(v: Option[List[Double]], mode: ManifestMode): Option[List[Double]] = v.map { values =>
     mode match {
       case ManifestMode.WordsOnly => throw RetrievalError("invalid", "words-only manifest cannot contain vectors")
@@ -342,7 +369,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     view.record(stage)
   }
   def append(t: StageToken, part: StagePart, observed: => Option[ManifestAuthority]): StageProgress = part match {
-    case StagePart.Carried(_, _, _) => throw RetrievalError.unavailable(UnavailableReason.CarriedRangesNotImplemented)
+    case StagePart.Carried(first, count, parentFirst) => carry(t, first, count, parentFirst, observed)
     case StagePart.Chunks(first, chunks, offered) =>
       val (held, s, _) = guarded(t, observed)
       stale(!current(t.source).exists(_.pin.id == t.id))
@@ -380,6 +407,57 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
           next
       }
   }
+  private def carry(t: StageToken, first: Int, count: Int, parentFirst: Int, observed: => Option[ManifestAuthority]): StageProgress = {
+    val (held, s, _) = guarded(t, observed)
+    stale(!current(t.source).exists(_.pin.id == t.id))
+    check(first >= 0 && parentFirst >= 0 && count > 0 && first.toLong + count <= s.chunkCount, "invalid", "invalid carried extent")
+    requireRoom(count <= CarryPieces)
+    val offered = s"carry:$count:$parentFirst"
+    view.get(Range, rangeKey(t, first)) match {
+      case Some(r) => cas(get[String](r, "offered") == offered); get[StageProgress](r, "progress")
+      case None =>
+        cas(get[Option[StageProgress]](held, "checked").isEmpty && progress(held).next == first)
+        val named = s.parent.map(parentToken(s, _)).getOrElse(throw RetrievalError("conflict", "carried append requires a parent pin"))
+        val parent = view.get(Stage, stageKey(named)).filter(_.columns.n2 > 0L).getOrElse(throw Bodies.unreadable(Stage))
+        val end = parentFirst.toLong + count
+        check(end <= get[StageSpec](parent, "spec").chunkCount, "invalid", "carried extent exceeds parent")
+        val slices = Vector.newBuilder[(Row, Int, Int)]
+        var at = parentFirst
+        var leaves = 0
+        while (at < end) {
+          requireRoom(leaves < CarryLeaves)
+          val r = rangeAt(named, at)
+          val size = math.min(end - at, r.columns.n1 + r.columns.n2 - at).toInt
+          if (r.columns.n1 > at || size <= 0 || size > PartPieces) incomplete()
+          slices += ((r, at, size))
+          at += size
+          leaves += 1
+        }
+        val limits = view.unitLimits
+        requireRoom(leaves + 2 <= limits.rows) // range versions, checkpoint, and engine header
+        var next = progress(held)
+        val flat = slices.result().map { (origin, offset, size) =>
+          val target = next.next
+          val partFirst = get[Int](origin, "partFirst") + offset - origin.columns.n1.toInt
+          var summary = StageProgress.Empty
+          pieces(origin, offset, size, s.mode, () => incomplete()).foreach { p =>
+            val digest = StageProgress.pieceDigest(p.chunk, p.vector)
+            summary = StageProgress.combine(summary, digest)
+            next = StageProgress.combine(next, digest)
+          }
+          row(Range, rangeKey(t, target), "root" -> t.id.asJson, "partFirst" -> partFirst.asJson,
+            "originSource" -> get[String](origin, "originSource").asJson, "offered" -> "".asJson,
+            "progress" -> next.asJson, "summary" -> summary.asJson).copy(columns = origin.columns.copy(n1 = target, n2 = size))
+        }
+        val replayable = change(flat.head, "offered" -> offered.asJson, "progress" -> next.asJson)
+        val writes = flat.updated(0, replayable) :+ change(held, "appended" -> next.asJson)
+        requireRoom(writes.forall(r => charge(r) <= math.min(ControlBytes, limits.rowJson.toLong)) &&
+          writes.iterator.map(blockCharge).sum + BlockRowOverhead <= limits.bytes)
+        writes.foreach(view.put)
+        next
+    }
+  }
+
   def seal(t: StageToken, expected: StageProgress, checked: Int, observed: => Option[ManifestAuthority]): SealProgress = {
     val (held, s, _) = guarded(t, observed)
     check(checked >= 0, "invalid", "negative manifest seal cursor")
@@ -409,7 +487,9 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
       val completeVersion = next.next == expected.next
       if (completeVersion) { enough(next == expected && next.digest == s.contentDigest); complete(s.description) }
       val ids = found.zip(keys).map((p, k) => row(PieceId, k, "chunk" -> ChunkRows.digest(List(p.chunk)).asJson))
-      put((ids :+ change(held, "checked" -> next.asJson, "previous" -> checked.asJson, "sealed" -> completeVersion.asJson))*)
+      val verified = change(held, "checked" -> next.asJson, "previous" -> checked.asJson, "sealed" -> completeVersion.asJson)
+      val release = if (completeVersion) releaseParent(s) else Vector.empty
+      put(((ids :+ verified) ++ release)*)
       SealProgress(next.next, completeVersion)
     }
   }
@@ -555,7 +635,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     val old = stage.filterNot(isRetired)
     val keys = (old.toVector.map(r => descriptionKey(get[StageSpec](r, "spec").description)) ++ roots).distinct
     val descriptions = keys.flatMap(key => view.get(Description, key)).filterNot(isRetired)
-    val queue = queued(descriptions.map(r => Description -> r.key) ++ old.toVector.map(r => Stage -> r.key))
+    val queue = queued(descriptions.map(r => Description -> r.key) ++ old.toVector.filter(_.columns.n2 == 0L).map(r => Stage -> r.key))
     // Keep an inexpensive receipt so the same request cannot be reused after its pages are unlinked.
     old.toVector.map(retired) ++ descriptions.map(r => retired(Row(Description, r.key, "", Columns.empty))) ++ queue
   }
@@ -564,7 +644,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
   def abandonStage(t: StageToken): Unit = {
     token(t)
     if (fence(t.source) == t.incarnation) view.get(Stage, stageKey(t)).filter(get[StageToken](_, "token") == t).foreach { r =>
-      cas(!current(t.source).exists(_.pin == ManifestPin(t.version, t.id)))
+      cas(!current(t.source).exists(_.pin == ManifestPin(t.version, t.id)) && r.columns.n2 == 0L)
       retireStage(r)
     }
   }
@@ -625,12 +705,21 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
               }
               0
             case Stage =>
+              val stage = view.get(Stage, target).filter(r => isRetired(r) && r.columns.n2 == 0L).getOrElse(throw Bodies.unreadable(Stage))
+              val t = get[StageToken](stage, "token")
               one(Range, target + "/", None) match {
-                case Some(r) => remove(r); 1
+                case Some(r) =>
+                  val named = originNamed(t.source, t.incarnation, r.columns.s1, r.key)
+                  remove(r)
+                  if (named) 0 else 1
                 case None =>
                   val ids = view.range(KeyRange(PieceId, target + "/", None, ReclaimIds, reverse = false))
                   if (ids.nonEmpty) ids.foreach(remove)
-                  else { view.delete(Stage, target); done() }
+                  else {
+                    if (!get[Boolean](stage, "sealed")) put(releaseParent(get[StageSpec](stage, "spec"))*)
+                    view.delete(Stage, target)
+                    done()
+                  }
                   0
               }
             case Description =>

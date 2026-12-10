@@ -298,6 +298,8 @@ trait ReadView {
   * ([[UnitLimits.rowJson]]: `unit-too-large`), and the unit's duration from the opening read (`unit-too-long`).
   */
 trait WriteView extends ReadView {
+  /** The configured budget of the engine unit, not its remaining allowance. */
+  def unitLimits: UnitLimits
   /** A new version of the row. A unit writes one version per kind and key: the last write wins.
     *
     * The kind and the key are ones that a read can name: as the value of a field of a read's request each travels in
@@ -1083,7 +1085,7 @@ private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, li
   * order of a unit's rows, in its block and beside a set read, is the order of each key's last write. A scope
   * ([[attempt]]) keeps the map it began with and puts it back when it is dropped, which restores versions and order at
   * once and at no cost to a unit without scopes. */
-private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging: Staging, writing: Boolean, limits: ReadLimits,
+private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging: Staging, writing: Boolean, limits: ReadLimits, val unitLimits: UnitLimits,
   stagingHorizon: FiniteDuration = CollectionLimits.production.stagingHorizon) extends WriteView {
   private var own = Map.empty[(String, String), UnitView.Written]
   private var writes = 0L
@@ -1273,7 +1275,7 @@ private[clickhouse] final class Reader(client: ClickHouseClient, limits: UnitLim
     fault.check()
     val at = Snapshot.open(clock, limits, pace)
     val reads = new Reads(client, at, readLimits, limits)
-    val view = new UnitView(reads, at, staging.within(at.stamp), writing = false, readLimits, collection.stagingHorizon)
+    val view = new UnitView(reads, at, staging.within(at.stamp), writing = false, readLimits, limits, collection.stagingHorizon)
     val result = try work(view) finally view.close()
     reads.failure.foreach(throw _)
     result
@@ -1312,7 +1314,7 @@ private[clickhouse] final class Writer(client: ClickHouseClient, statements: Sta
       if (session.isEmpty) register()
       val at = open()
       val reads = new Reads(client, at, readLimits, limits)
-      val view = new UnitView(reads, at, staging.within(at.stamp), writing = true, readLimits, collection.stagingHorizon)
+      val view = new UnitView(reads, at, staging.within(at.stamp), writing = true, readLimits, limits, collection.stagingHorizon)
       val result = try work(view) finally view.close()
       reads.failure.foreach(throw _)
       val changes = view.changes

@@ -24,7 +24,7 @@ private[clickhouse] object ManifestSql {
     s"""SELECT r.logical AS source, toUInt32(r.first_slot + toInt64(p.ordinal) - r.part_first) AS ordinal, $columns
        |FROM (SELECT source, stage, ordinal, $fields FROM $table WHERE namespace = {namespace:String}
        |  AND (source, stage) IN (SELECT origin, physical FROM ($resolved))) AS p
-       |INNER JOIN ($resolved) AS r ON p.source = r.origin AND p.stage = r.physical
+       |ALL INNER JOIN ($resolved) AS r ON p.source = r.origin AND p.stage = r.physical
        |WHERE toInt64(p.ordinal) >= r.part_first AND toInt64(p.ordinal) < r.part_first + r.slots""".stripMargin
   }
   def components(field: String): String = s"arrayMap(x -> toFloat64(reinterpretAsFloat32(toUInt32(x))), $field)"

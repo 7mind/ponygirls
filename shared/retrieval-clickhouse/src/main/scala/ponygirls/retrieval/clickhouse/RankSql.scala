@@ -55,6 +55,8 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
   private val identity = "source, source_key, version, pin, ordinal, chunk_id"
   private val refColumns = "source, version, pin, ordinal, chunk_id, toUInt8(matched), toUInt64(credit), toUInt8(isNotNull(distance)), ifNull(distance, 0.), score, toUInt32(place)"
   private val tie = "source_key, ordinal, chunk_id"
+  // An INNER ANY join can also discard multiple left-side witnesses of the same source.
+  private val joinWitnesses = if (index.manifest) "ALL INNER JOIN" else "INNER JOIN"
 
   private def query(steps: List[String], output: String, parameters: List[(String, Parameter)]): SnapshotQuery = SnapshotQuery(
     s"SELECT * FROM (WITH ${(statements.marked ++ steps).mkString(",\n")}\n$output) SETTINGS join_use_nulls = 0, short_circuit_function_evaluation = 'enable'",
@@ -66,7 +68,7 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
     s"""SELECT source, source_key, version, pin, ordinal, chunk_id, compatible,
        |  ops[${program.matched}] != 0 AS matched, if(matched, ops[${program.credit}], toInt64(0)) AS credit, ops[${program.veto}] != 0 AS veto
        |FROM (SELECT c.source AS source, h.2 AS source_key, h.3 AS version, h.4 AS pin, c.ordinal AS ordinal, c.chunk_id AS chunk_id,
-       |  h.8 AS compatible, $ops AS ops FROM ($chunks) AS c INNER JOIN (SELECT arrayJoin(serving) AS h) AS sv ON c.source = h.1)""".stripMargin
+       |  h.8 AS compatible, $ops AS ops FROM ($chunks) AS c $joinWitnesses (SELECT arrayJoin(serving) AS h) AS sv ON c.source = h.1)""".stripMargin
   }
 
   private def byBytes(from: String, data: String, total: String, leg: String, expected: String, stored: String): String = {
@@ -99,7 +101,7 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
       "groups AS (SELECT source_key, row_number() OVER (ORDER BY max(score) DESC, source_key) AS source_place FROM retained GROUP BY source_key)",
       s"source_page AS (SELECT * FROM groups $page)", "(SELECT count() FROM groups) AS source_total")
     val selected = s"""SELECT * EXCEPT source_place, (source_place - 1) * ${request.perSource} + place AS seq FROM
-       | (SELECT r.*, p.source_place AS source_place FROM retained AS r INNER JOIN source_page AS p USING source_key)""".stripMargin
+       | (SELECT r.*, p.source_place AS source_place FROM retained AS r $joinWitnesses source_page AS p USING source_key)""".stripMargin
     query(stepsWithPage, byBytes(selected, refColumns, "source_total", leg, expected, stored), parameters ++ frame(resume, bytes))
   }
 

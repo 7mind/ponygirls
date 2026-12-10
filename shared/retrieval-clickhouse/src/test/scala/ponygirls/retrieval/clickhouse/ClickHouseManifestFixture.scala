@@ -7,7 +7,7 @@ import ponygirls.clickhouse.*
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{ManifestCaller, ManifestCallerRows, ManifestFixture}
 
-private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engine: ClickHouseEngine, config: EngineConfig, profile: RetrievalProfile,
+private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engine: ClickHouseEngine, profile: RetrievalProfile,
   window: Int, initial: ManifestCallerRows) extends ManifestFixture {
   import ManifestWire.{get, given}
   private val owner = "owner"
@@ -16,7 +16,6 @@ private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engi
   private val preferencePrefix = callerKey + "/"
   private val pref = PreferenceRows(kind, preferencePrefix, Names.digest, "n1", "n2", defaultEnabled = true)
   private def index(): ClickHouseRetrieval = new ClickHouseRetrieval(UUID.randomUUID().toString, Some(profile), window, Some(pref), RetrievalLayout.Manifest)
-  val switchLimits: UnitLimits = config.units
   val left = index()
   val right = index()
   engine.createTables(left.tables).unsafeRunSync()
@@ -34,7 +33,7 @@ private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engi
     view.put(Row(kind, preferencePrefix + pref.key(owner), "", columns))
   }
   def unit[A](work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = engine.write { view =>
-    ClickHouseRetrieval.joint(view, switchLimits) { joint =>
+    ClickHouseRetrieval.joint(view) { joint =>
       val caller = new ManifestCaller {
         def get: ManifestCallerRows = getCaller(view)
         def set(value: ManifestCallerRows): Unit = ClickHouseManifestFixture.this.set(view, value)
@@ -49,8 +48,15 @@ private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engi
   private def subject(source: String, life: Incarnation): String = s"${left.statements.key(Names.base64(source))}/${ManifestWire.number(life.epoch)}/"
   def hasDescriptionPage(token: DescriptionToken, first: Int): Boolean = engine.read(_.get(ManifestRows.PairPage,
     subject(token.source, token.incarnation) + ManifestWire.indexed(token.request) + "/" + ManifestWire.digit(first)).nonEmpty).unsafeRunSync()
-  def hasPart(token: StageToken, first: Int): Boolean = engine.read(_.get(ManifestRows.Range,
-    subject(token.source, token.incarnation) + ManifestWire.indexed(token.id) + "/" + ManifestWire.digit(first)).nonEmpty).unsafeRunSync()
+  def hasPart(token: StageToken, first: Int): Boolean = {
+    val key = subject(token.source, token.incarnation) + ManifestWire.indexed(token.id) + "/" + ManifestWire.digit(first)
+    // The logical collector does not remove history in this fixture. Use it only to discover the original
+    // stage id: an origin may still be named even when its original range is no longer live.
+    val rawKey = java.util.HexFormat.of().formatHex(key.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+    val stage = db.rows(s"SELECT argMaxIf(s1, seq, deleted = 0) AS stage FROM control WHERE kind = '${ManifestRows.Range}' AND key = unhex('$rawKey')")
+      .head.text("stage")
+    stage.nonEmpty && engine.read(view => new ManifestState(left, view).originNamed(token.source, token.incarnation, stage, "")).unsafeRunSync()
+  }
   def omitPiece(source: String, ordinal: Int, wholePart: Boolean): Unit = {
     val range = engine.read { view =>
       val head = view.get(ManifestRows.Head, left.statements.key(Names.base64(source))).get

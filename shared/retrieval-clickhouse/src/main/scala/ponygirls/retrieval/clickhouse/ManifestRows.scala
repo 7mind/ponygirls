@@ -23,6 +23,8 @@ private[clickhouse] object ManifestWire {
   import java.nio.charset.StandardCharsets.UTF_8
 
   val PartPieces = 1024
+  val CarryPieces = 4096
+  val CarryLeaves = 16
   val PairPagePairs = 256
   val PageBytes = 16L * 1024 * 1024
   val ControlBytes = 128L * 1024
