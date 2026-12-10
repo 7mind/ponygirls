@@ -195,14 +195,20 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
     assertEquals(storage.readMessageContext("a", id, view(4), Span("n1", 2, 8), 4, 4).excerpts.map(_.text), List("xt", "a needle els"))
   }}
 
-  test("what Find and the context of a message cost: after the source's two statements the extent's and Find's one, or the anchor's and, where a side goes on, the one of the messages beside it; the storage's own statements of both end after 5 seconds whatever the budget, and a statement that the server ended is answered `deadline`; a large envelope adds nothing to either read") { ClickHouseFixture { fixture =>
+  test("what Find and the context of a message cost: after the source's two statements the extent's and Find's one, or the anchor's and, where a side goes on, the one of the messages beside it; the storage's own statements of both end after 5 seconds whatever the budget, and a statement that the server ended is answered `deadline`; a larger legal envelope adds nothing to either read") { ClickHouseFixture { fixture =>
     val (storage, wire) = measured(fixture)
     assertEquals(fixture.limits.admittedStatement, 5.seconds)
-    val all = (0 until 300).map(index => s"m$index" -> (s"message $index " + "lorem ipsum dolor " * 60 + (if (index % 50 == 0) "needle" else ""))).toList
+    // Put the 3 MiB in the last message of both sources, outside the tested excerpts. Only their legal titles differ in size.
+    val textBytes = 3 * 1024 * 1024
+    val titleBytes = 8192
+    val messageCount = 300
+    val all = (0 until messageCount).map { index =>
+      val text = if (index == messageCount - 1) "x" * textBytes else "lorem ipsum dolor " * 60
+      s"m$index" -> (s"message $index " + text + (if (index % 50 == 0) "needle" else ""))
+    }.toList
     val small = revision(identity(), 0, all)
     val id = storage.ingest("a", small).sessionId
-    val megabytes = 3 * 1024 * 1024
-    val large = storage.ingest("a", revision(identity(), 0, all).copy(metadata = small.metadata.copy(title = "t" * megabytes))).sessionId
+    val large = storage.ingest("a", revision(identity(), 0, all).copy(metadata = small.metadata.copy(title = "t" * titleBytes))).sessionId
     val (source, engines, own) = (List("opening read", "several reads"), BigDecimal(20), BigDecimal(5))
     val extent = "statement: extent of a revision"
     def cost(what: String, expected: List[String], bounds: List[BigDecimal])(read: UUID => Any): Unit = {
@@ -210,11 +216,11 @@ final class ClickHouseFindTest extends munit.FunSuite with SessionReadsFixtures 
       val (of, ofLarge) = (statements(wire)(read(id)), statements(wire)(read(large)))
       val started = System.nanoTime(); read(id); val millis = (System.nanoTime() - started) / 1000000
       def each(sent: List[MeasuredWire#Sent]): String = sent.map(statement => s"${statement.name} ${statement.answered}/${statement.read}").mkString(", ")
-      println(s"chronicle-clickhouse cost: $what: ${of.size} statements, bytes answered/read: ${each(of)}; under an envelope of $megabytes bytes: ${each(ofLarge)}; $millis ms (one run; load $at)")
+      println(s"chronicle-clickhouse cost: $what: ${of.size} statements, bytes answered/read: ${each(of)}; with a title of $titleBytes bytes: ${each(ofLarge)}; $millis ms (one run; load $at)")
       assertEquals(of.map(_.name), expected, what)
       assertEquals(of.map(_.bound), bounds, s"$what: the time bounds")
-      assertEquals(ofLarge.map(_.name), expected, s"$what, under a large envelope")
-      assert(math.abs(ofLarge.map(_.answered).sum - of.map(_.answered).sum) < 256, s"$what: a large envelope's answers")
+      assertEquals(ofLarge.map(_.name), expected, s"$what, under a larger legal envelope")
+      assert(math.abs(ofLarge.map(_.answered).sum - of.map(_.answered).sum) < 256, s"$what: a larger legal envelope's answers")
     }
     // The engine's statement follows each statement of the storage's own, under the engine's own bound.
     val find = source ++ List(extent, floor, "statement: find", floor)

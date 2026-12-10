@@ -365,13 +365,15 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
     assert(bytes > 100 * 1024 && bytes < 128 * 1024, s"a page of $bytes bytes")
   }}
 
-  test("a page of a session answers nothing of its revision's envelope: a revision whose envelope is megabytes is paged, located and asked for its chunks in answers of a few hundred bytes together, whoever asks and under any budget; the envelope travels for a description alone, by its row's key, once the reader may read the source and the description is charged") { ClickHouseFixture { fixture =>
+  test("a page of a session answers nothing of its revision's envelope: a revision with megabytes of text is paged, located and asked for its chunks in answers of a few hundred bytes together, whoever asks and under any budget; the envelope travels for a description alone, by its row's key, once the reader may read the source and the description is charged") { ClickHouseFixture { fixture =>
     val (engine, wire) = fixture.answered()
     val storage = started(fixture, engine)
-    // Three short messages under an envelope (the request without messages and files) of 3 MiB of title.
-    val megabytes = 3 * 1024 * 1024
-    val original = request(List("one", "two", "three"))
-    val id = storage.ingest("a", original.copy(metadata = original.metadata.copy(title = "t" * megabytes))).sessionId
+    // The 3 MiB are now in a fourth message, outside the short page, and the envelope has a legal 8 KiB title.
+    val textBytes = 3 * 1024 * 1024
+    val titleBytes = 8192
+    val pageSize = 3
+    val original = request(List("one", "two", "three", "x" * textBytes))
+    val id = storage.ingest("a", original.copy(metadata = original.metadata.copy(title = "t" * titleBytes))).sessionId
     val pinned = Some(view(1))
     /** How `read` ended, and what the server answered for it: each statement with the bytes of its answer. */
     def answered(read: => Any): (String, List[(String, Long)]) = {
@@ -383,15 +385,15 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
       println(s"chronicle-clickhouse answered: $what: $outcome; ${statements.map(_._2).sum} bytes in ${statements.size} statements: ${statements.map((name, bytes) => s"$name $bytes").mkString(", ")}")
     // What a page and a description charge: the session's view, then the page or the description.
     val (page, description) = (new Charged, new Charged)
-    storage.messages("a", id, 0, 100, None, page.budget); storage.readSession("a", id, None, description.budget)
+    storage.messages("a", id, 0, pageSize, None, page.budget); storage.readSession("a", id, None, description.budget)
     assertEquals((page.taken.size, description.taken.size), (2, 2))
     def short(charged: Charged): ReadBudget = limited(charged.taken.sum - 1)
     val (budget, noSession) = ("read-budget", "not-found")
     val small = List[(String, String, () => Any)](
-      ("messages, the default view, a budget that refuses the page", budget, () => storage.messages("a", id, 0, 100, None, short(page))),
-      ("messages, a pinned view, a budget that refuses the page", budget, () => storage.messages("a", id, 0, 100, pinned, short(page))),
-      ("messages, the default view, a budget of 0", budget, () => storage.messages("a", id, 0, 100, None, limited(0))),
-      ("messages, a pinned view, a budget of 0", budget, () => storage.messages("a", id, 0, 100, pinned, limited(0))),
+      ("messages, the default view, a budget that refuses the page", budget, () => storage.messages("a", id, 0, pageSize, None, short(page))),
+      ("messages, a pinned view, a budget that refuses the page", budget, () => storage.messages("a", id, 0, pageSize, pinned, short(page))),
+      ("messages, the default view, a budget of 0", budget, () => storage.messages("a", id, 0, pageSize, None, limited(0))),
+      ("messages, a pinned view, a budget of 0", budget, () => storage.messages("a", id, 0, pageSize, pinned, limited(0))),
       ("messages, the default view, a reader who may not read the source", noSession, () => storage.messages("b", id, 0, 100, None)),
       ("messages, a pinned view, a reader who may not read the source", noSession, () => storage.messages("b", id, 0, 100, pinned)),
       ("pageChunks, a pinned view, a budget of 0", budget, () => storage.pageChunks("a", id, 0, 100, pinned, limited(0))),
@@ -400,8 +402,8 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
       ("readSession, a pinned view, a reader who may not read the source", noSession, () => storage.readSession("b", id, pinned)),
       ("readSession, a pinned view, a budget that refuses the description", budget, () => storage.readSession("a", id, pinned, short(description))),
       ("readSession, a pinned view, a budget of 0", budget, () => storage.readSession("a", id, pinned, limited(0))),
-      ("messages, the default view, the owner's page", "answered", () => storage.messages("a", id, 0, 100, None)),
-      ("messages, a pinned view, the owner's page within its budget", "answered", () => storage.messages("a", id, 0, 100, pinned, limited(page.taken.sum))),
+      ("messages, the default view, the owner's page", "answered", () => storage.messages("a", id, 0, pageSize, None)),
+      ("messages, a pinned view, the owner's page within its budget", "answered", () => storage.messages("a", id, 0, pageSize, pinned, limited(page.taken.sum))),
       ("pageChunks, the default view, the owner's page", "answered", () => storage.pageChunks("a", id, 0, 100, None)),
       ("locateMessage, the owner's", "answered", () => storage.locateMessage("a", id, view(1), "m1")))
     val read = small.map { (what, expected, read) =>
@@ -411,6 +413,13 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
       what -> statements.map(_._2).sum
     }
     assertEquals(read.filter(_._2 >= 4096), Nil, "each of these reads is answered in less than 4 KiB")
+    // The last message's megabytes are also excluded from replies when its own page's charge is refused.
+    val lastPage = new Charged
+    val lastMessage = storage.messages("a", id, pageSize, 1, pinned, lastPage.budget).messages.head
+    assertEquals(lastMessage.text.length, textBytes)
+    val (outcome, statements) = answered(storage.messages("a", id, pageSize, 1, pinned, short(lastPage)))
+    assertEquals(outcome, budget)
+    assert(statements.map(_._2).sum < 4096, statements.toString)
     // The envelope travels for a description: one statement, the row by its key, after the statement that says whether
     // the reader may read the source and, in an admitted read, after the description's cost.
     val before = List("opening read", "several reads")
@@ -423,7 +432,7 @@ final class ClickHouseSessionReadsTest extends munit.FunSuite with SessionReadsF
       assertEquals(outcome, "answered", what)
       assertEquals(statements.map(_._1).take(first.size + 1), first ++ List("key of ch.rev"), what)
       assertEquals(statements.filter(_._2 >= 4096).map(_._1), List("key of ch.rev"), what)
-      assert(statements(first.size)._2 > megabytes, s"$what: the row was answered in ${statements(first.size)._2} bytes")
+      assert(statements(first.size)._2 > titleBytes, s"$what: the row was answered in ${statements(first.size)._2} bytes")
     }
   }}
 
