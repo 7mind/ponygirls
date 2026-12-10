@@ -51,11 +51,18 @@ private[chronicle] object SupersededRevisions {
     * exclusively, in that order, and keeps each to the end of its transaction (migrations 006, 008 and 009;
     * StartLockOrderTest's StartLocks). The statement names the three in that order, so it asks for their locks in
     * that order, and the caller's transaction names no other table before it: it waits for a start while it holds
-    * nothing, or a start waits for it at the first of the three. */
+    * nothing, or a start waits for it at the first of the three.
+    *
+    * Its bound is part of its text, as the bounds of the maintenance's other statements are
+    * (PostgresMaintenance.rowsPerStatement), and no argument: the statement of every session has no argument at
+    * all, so PostgreSQL plans it knowing how many rows it is to find, whether the driver has prepared it or not.
+    * Planned without that number, on the trial archive of the unit's measurement, it probed every session's rows
+    * by their key, the marked ones too, where the plan that knows the number reads the rows that are not marked
+    * once. */
   def mark(c: Connection,session: Option[UUID],rows: Int): Int = {
     val of=session.fold("")(_ => " AND s.id=?")
     Sql.exec(c,s"""WITH batch AS MATERIALIZED(SELECT r.session_id,r.revision FROM ch_revision_info r,ch_generations g,ch_sources s
-        WHERE s.id=r.session_id AND g.id=s.published AND r.revision<g.revision AND NOT r.superseded$of LIMIT ? FOR NO KEY UPDATE OF r SKIP LOCKED)
-      UPDATE ch_revision_info r SET superseded=true FROM batch b WHERE r.session_id=b.session_id AND r.revision=b.revision""",(session.toList++List[Sql.Param](rows))*)
+        WHERE s.id=r.session_id AND g.id=s.published AND r.revision<g.revision AND NOT r.superseded$of LIMIT $rows FOR NO KEY UPDATE OF r SKIP LOCKED)
+      UPDATE ch_revision_info r SET superseded=true FROM batch b WHERE r.session_id=b.session_id AND r.revision=b.revision""",session.toList*)
   }
 }
