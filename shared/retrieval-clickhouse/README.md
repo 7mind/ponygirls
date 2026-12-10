@@ -263,6 +263,23 @@ any adapter ceiling refuses `unavailable/capacity-exceeded`; callers may split i
 the independent T4 operation above. As elsewhere the engine admits the complete committing block including
 caller effects.
 
+**Measured on the ClickHouse lane's owned-server fixture, 10 December 2026.** Run
+`nix develop .#chronicle --command bash shared/retrieval-clickhouse/scripts/measure-held-publication.sh`.
+The target had no serving profile. The fixed 80,096-piece shape has the same 1,300/220/80-byte segments as
+above, 768 Float32 components (including signed zero) and explicit legacy ordinals. The measurement uses
+768-piece pages; readback compares every slot, ID, ordinal and component bit. One run, one-minute load
+70.70 at start and 40.23 at finish. Bytes are acknowledged HTTP INSERT bodies, not disk or read traffic;
+input construction, digest preparation and server startup are excluded.
+
+| Phase | Units | Payload bytes | Control bytes | Seconds |
+|---|---:|---:|---:|---:|
+| Incarnation and metadata | 2 | 0 | 2,283 | 0.602 |
+| Begin and append | 106 | 1,088,630,622 | 886,145 | 70.819 |
+| Seal | 105 | 0 | 44,833,083 | 160.505 |
+| Switch | 1 | 0 | 4,006 | 0.161 |
+| **Total restore** | **214** | **1,088,630,622** | **45,725,517** | **232.087** |
+| Readback | 105 | 0 | 0 | 22.958 |
+
 ## Scope and admission
 
 Direct layout 3 stores canonical raw attribute pairs on the head (`f` terms), with aligned whole-value Unicode 16
