@@ -204,6 +204,13 @@ def fingerprint(sql):
     for label, (table, order) in tables.items():
         columns = 'id,session_id,revision,profile,state,run_id' if label == 'jobs' else '*'
         state[label] = json.loads(sql(f"SELECT COALESCE(json_agg(row_to_json(t) ORDER BY {order}),'[]') FROM (SELECT {columns} FROM {table}) t;"))
+    # ch_revision_info.superseded (migration 045) is no published retrieval state either: upkeep that the server writes
+    # at its own time and derives wholly from rows read here (ch_sources.published, ch_generations.revision). It is
+    # dropped from each parsed row of that table, so the state is what it was before the migration on whatever columns
+    # the bound native's schema has, and a database prepared before the migration keeps its fingerprint under a server
+    # with it. workflow_v3.fingerprint leaves the same member out of the same table's rows.
+    for row in state['revisionInfo']:
+        row.pop('superseded', None)
     canonical = json.dumps(state, sort_keys=True, separators=(',', ':'), ensure_ascii=False)
     return {'sha256': hashlib.sha256(canonical.encode()).hexdigest(), 'state': state}
 

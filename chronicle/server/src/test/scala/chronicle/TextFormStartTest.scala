@@ -130,8 +130,9 @@ final class TextFormStartTest extends munit.FunSuite {
     assertEquals(db.transaction(made)._1,migrated,"a new database")
     db.transaction(before044)
     assertEquals(db.transaction(made),before)
-    // Of the two migrations that this tree's ledger records from 43 on, the release before has the first alone.
-    assertEquals(db.transaction(c => Sql.rows(c,"SELECT version FROM ch_schema_migrations WHERE version>=43 ORDER BY version")(_.getInt(1))),List(43))
+    // Of the three migrations that this tree's ledger records from 43 on, the release before has the first alone;
+    // the row of the third, migration 045, stays here: this case takes back migration 044 and no other.
+    assertEquals(db.transaction(c => Sql.rows(c,"SELECT version FROM ch_schema_migrations WHERE version>=43 ORDER BY version")(_.getInt(1))),List(43,45))
     db.initialize()
     val first=db.transaction(made)
     assertEquals(first._1,migrated,"a database of the release before")

@@ -193,6 +193,47 @@ class TrustedWorkflowContract(unittest.TestCase):
         self.assertNotIn('json_agg',statement)
         self.assertNotIn('ch_index_checkpoints',statement)
 
+    def test_fingerprint_leaves_the_flag_of_a_superseded_revision_out_of_a_revision_rows_hashed_text(self):
+        # ch_revision_info.superseded (migration 045) is upkeep that the server writes at its own time. The statement
+        # hashes a row of that table as the row's JSON text rebuilt from its own members without that one, and a row
+        # of every other table as row_to_json's text; it asks `*` of every table but the jobs', as before.
+        import ast
+        tree=ast.parse((Path(__file__).resolve().parents[1]/'run_real.py').read_text())
+        function=next(node for node in tree.body if isinstance(node,ast.FunctionDef) and node.name=='fingerprint')
+        legacy=ast.literal_eval(next(node for node in function.body if isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=='tables' for t in node.targets)).value)
+        whole="row_to_json(t)::text"
+        rebuilt=("(SELECT '{'||string_agg(to_json(m.key)::text||':'||m.value::text,',' ORDER BY m.ordinality)||'}' "
+                 "FROM json_each(row_to_json(t)) WITH ORDINALITY m WHERE m.key<>'superseded')")
+        def asked(label,table,order):
+            columns='id,session_id,revision,profile,state,run_id' if label=='jobs' else '*'
+            text=rebuilt if table=='ch_revision_info' else whole
+            return (f"'{label}',(SELECT json_build_object('table','{table}','count',count(*),'sha256',encode(sha256(convert_to(COALESCE(string_agg("
+                    f"encode(sha256(convert_to({text},'UTF8')),'hex'),'' ORDER BY {order}),''),'UTF8')),'hex')) FROM (SELECT {columns} FROM {table}) t)")
+        sql=MemoryFingerprint(); fingerprint(sql)
+        self.assertEqual(len(legacy),16)
+        self.assertEqual(sql.statements,['SELECT /* workflow-v3:fingerprint */ json_build_object('+','.join(asked(label,*legacy[label]) for label in legacy)+');'])
+
+    def test_fingerprint_is_the_same_with_and_without_the_flag_of_a_superseded_revision(self):
+        # The digest: the same for a row of ch_revision_info with the member `superseded`, true or false, and for the
+        # same row without it; another for a row that differs in any other member, a nested one of that name too;
+        # and a member of that name in a row of another table is hashed as every member is. (MemoryFingerprint
+        # leaves out of a row what the statement's text leaves out.)
+        row={'session_id':'s','revision':1,'metadata':{'project':'p','superseded':True},'source':{'format':'Pi'},'completion':'Quiescent','redacted':False,
+             'last_timestamp':None,'last_timestamp_order':None,'message_count':1,'lexical_version':1,'words':['a']}
+        def taken(label,rows):
+            sql=MemoryFingerprint(); sql.rows[label]=rows; return fingerprint(sql)
+        without=taken('revisionInfo',[row])
+        for flag in (False,True):
+            self.assertEqual(taken('revisionInfo',[dict(row,superseded=flag)]),without)
+        others=dict(session_id='t',revision=2,metadata={'project':'p','superseded':False},source={'format':'Codex'},completion='Open',redacted=True,
+                    last_timestamp='2026-01-01T00:00:00Z',last_timestamp_order=1,message_count=2,lexical_version=2,words=None)
+        self.assertEqual(set(others),set(row))
+        for member,value in others.items():
+            with self.subTest(member=member):
+                self.assertNotEqual(taken('revisionInfo',[dict(row,superseded=True,**{member:value})])['sha256'],without['sha256'])
+        plain=taken('sources',[{'id':'a'}])['sha256']
+        self.assertEqual(len({plain,taken('sources',[{'id':'a','superseded':False}])['sha256'],taken('sources',[{'id':'a','superseded':True}])['sha256']}),3)
+
     def test_fingerprint_row_order_hash_determinism_and_state_binding(self):
         sql=MemoryFingerprint(); sql.rows['sources']=[{'id':'b','published':'x'},{'id':'a','published':'y'}]
         first=fingerprint(sql); sql.rows['sources'].reverse(); self.assertEqual(first,fingerprint(sql))
