@@ -37,15 +37,15 @@ was measured.
   primary, 20 s a statement on the server and 25 s on the client, 45 s a unit, 10 s a commit on the server, 64 waiting
   writers and 8 readers at once.
 - `MongoStore.open(endpoint, limits, application)` (or `resource`): one for a process and a database.
-  - `read(work: ReadUnit => A): A`: a unit that only reads. Everything it reads is of one state, whatever commits
-    meanwhile. It does not queue behind a writer, but returns only after its transaction commits with the durable
-    write concern: that state is acknowledged by a majority of the replica set, from the journal. This does not
-    promise that a member stays primary after the answer, or that a later call succeeds or sees the same state.
-    On a one-member set there is no second copy; durability is that member's journal.
+  - `read(work: ReadUnit => A): A`: one majority-committed snapshot for all its reads, whatever commits meanwhile.
+    It does not queue behind a writer, open a transaction, commit or write. While secondaries lag, a read can
+    still return the last confirmed state, not the primary's newer unconfirmed writes. This does not promise
+    that a member stays primary after the answer, or that a later call succeeds or sees the same state.
   - `write(work: WriteUnit => A): A`: a unit that may write. Its writes take effect together, when `work` has
-    returned, or not at all, and are durable when the call returns (acknowledged by a majority, from the journal).
-    Writing units of one process run one at a time, in the order they arrive. If `work` only reads, its snapshot
-    must be confirmed just as in `read`; it does not change the head.
+    returned, or not at all, and are durable when the call returns (acknowledged by a majority, from the journal;
+    on one member, that member's journal). Writing units of one process run one at a time, in arrival order.
+    A writing unit whose `work` sent no writes still commits its transaction with the durable write concern to
+    confirm its snapshot; it does not change the head.
   - `direct`: calls outside any unit, for the layout alone. `prepare()` lays a database out as a store (its head,
     where it has none) and `ensure(collection, indexes)` makes collections and indexes where they are missing, and
     refuses a collection that exists with a collation of its own: a store's keys compare as their bytes. Supported
@@ -72,6 +72,30 @@ was measured.
 - `Doc` and `Stored`: the values of a stored document with explicit BSON types, and their reads, which fail
   `stored-row` for a field that is missing or of another type. An instant is a 64-bit number of microseconds. A vector of
   single-precision numbers is BSON's binary vector (`Doc.vector`), which the server's `$similarityCosine` reads.
+
+## How one read snapshot is chosen
+
+[MongoDB's `snapshot` read concern](https://www.mongodb.com/docs/manual/reference/read-concern-snapshot/) guarantees
+majority-committed data outside a transaction. The first read asks the primary to choose its latest confirmed
+snapshot; the driver's snapshot session sends that reply's `atClusterTime` on subsequent `find` or `aggregate`
+commands. `countDocuments` is an aggregate in the driver; `now` is a collectionless aggregate that evaluates the
+primary's clock, not the snapshot's timestamp. A `getMore` continues the cursor opened on that snapshot.
+
+MongoDB 8.3.17 can return an empty first reply without `atClusterTime` when the collection does not exist. The unit
+then selects the time with a collectionless `$documents` aggregate and repeats the first read at the selected time
+instead of using the empty reply. That costs two extra commands only on the missing-namespace path (no extra
+command for an existing collection in the measurement). If the selection itself returns no time, the unit fails
+`store-fault`. A reply without a time is fine once the request pins one.
+
+A snapshot session is not causally consistent. At admission the store captures its last confirmed writing commit's
+operation time. If MongoDB selects an earlier time, the store discards the first answer and makes the statement at
+the commit's time in a fresh snapshot session; the member waits if it has not reached that time. The unit exposes
+nothing from the discarded snapshot. Selection and repetition both spend the first statement's original server
+time budget, which is capped by the remainder of the unit. This check is independent of which member is primary.
+
+The runtime closes its cursors on exhaustion or when iteration exits, and releases the session at the end of the
+unit, including failure. A read whose client went away or lost a reply can leave a cursor, not a transaction;
+MongoDB can close it when its logical session ends or expires.
 
 ## How writing units are serial
 
@@ -103,13 +127,9 @@ session's end that unit fails `conflict-with-writer`. It also cuts the connectio
 after a write: the server holds that unit's transaction open, a unit of another store that changes the same document
 is refused, and the store's own next unit changes it at once.
 
-A failed read commit is also unsettled: it holds no changes against writers but may still hold a snapshot on the
-server. The next reader can settle failed read commits even in a store that never writes. Writers and close can
-settle both kinds. Settlement sends one `killSessions` when there are sessions to settle, even if the server already
-ended those transactions. No settlement command is sent by a healthy read when there are no failed read commits.
-Settlement commands are serial and keep their sessions open until `killSessions` is answered. A failed read's
-session is then discarded rather than reused: even a late kill whose answer was lost cannot reach another unit.
-Nothing is asked for a unit aborted before it sent a write.
+Settlement sends one `killSessions` when there are writing sessions to settle, even if the server already ended
+those transactions. Sessions are held open until settlement is confirmed; a failed commit of a writing unit that
+wrote nothing discards its session rather than reusing it. Nothing is asked for a unit aborted before it sent a write.
 
 What is left: a process that dies between a unit's last write and its commit holds the head until the server ends its
 transaction; every writing unit of every process fails `conflict-with-writer` until then. And what a unit whose abort
@@ -133,16 +153,20 @@ however long after the commit's bound: a commit that the server confirms late is
 Where a failure leaves the outcome open (the driver's label `UnknownTransactionCommitResult`), the store asks again,
 the same commit, until an answer tells the outcome or the bound has passed since the commit began. If the last
 answer still leaves it open, a unit that wrote fails `outcome-unknown`: not at the bound, but when the answer that
-was awaited at the bound has failed. A unit that only read instead fails `store-unavailable`: it wrote nothing,
-returned no result, and the caller can make the same read again. A timeout, lost primary, or transaction the server
-asks for again at read commit also fails `store-unavailable`; a definitive fault such as a privilege refusal fails
-`store-fault`. Interruption of the pause before retrying a read commit also returns `store-unavailable`, with the
-thread's interruption signal preserved and the session retained for settlement. The store retries only the commit,
-never the caller's work.
+was awaited at the bound has failed. A writing unit that sent no writes still reports an open or interrupted
+commit as retryable `store-unavailable` and a definitive refusal as `store-fault`. Only the commit of a writing
+unit is retried, never the caller's work.
+
+If a read's time has fallen out of history, MongoDB can return `SnapshotTooOld` (239); the runtime reports
+`store-unavailable`, which is retryable with a new snapshot. The server's `minSnapshotHistoryWindowInSeconds`
+defaults to 300 s, against the production unit bound of 45 s. The store does not check the window at open:
+if it is set below the unit bound, the same classification applies when the server no longer has the snapshot.
+An attempt to read at the store's confirmed commit that times out waiting for that time also returns retryable
+`store-unavailable` (50); an ordinary server statement timeout remains `unit-too-long`.
 
 ## What a unit can hold
 
-A unit is one transaction, and the server keeps everything a transaction wrote in its cache until the commit. What
+A writing unit is one transaction, and the server keeps everything a transaction wrote in its cache until the commit. What
 that allows was measured with a cache of 1 GiB (the owned test server's; a deployment's default is half of the
 machine's memory less 1 GiB, and the bounds grow with it):
 
@@ -193,7 +217,7 @@ experiments 05 and 07 to 11):
 - any failed statement ends its transaction, a time bound's among them: a unit does not go on after a failure;
 - a document of exactly 16 MiB is stored and one byte more is refused (`MongoStore.DocumentBytes`);
 - a writing unit (the head, a read, an insert, the commit from the journal) took 1.4 and 2.3 ms at the median in two
-  runs (host load 34 and 39), a reading unit of two reads 1.1 and 1.9 ms, through the Python driver;
+  runs (host load 34 and 39), an aborted transaction of two reads 1.1 and 1.9 ms, through the Python driver;
 - the settling of a unit that failed after a write took 0.4 ms in each of two runs, through the store: a writing unit
   of one write took 3.1 and 2.1 ms at the median of 300, and the one that follows a failed unit 3.5 and 2.5 ms (host
   load 82 and 59);
@@ -210,25 +234,27 @@ experiments 05 and 07 to 11):
 - the plain server does not start in the Nix build sandbox, which has no `/sys`: its allocator aborts
   (`nix/tests/sandboxed-mongod.nix` gives it the one file it reads).
 
-`nix develop .#chronicle --command bash shared/mongodb-runtime/scripts/measure-read-commit.sh` uses one driver JVM
-per healthy owned topology, the store's settings, 2,000 warm-up units per read shape, then 30 alternating A/B
-pairs of 500 units per round and 30 A/A control pairs. A aborts and B commits; timings are milliseconds, A/B are
-medians of round medians, differences are paired round-median differences (median [p10, p90]), and p99 is pooled
-across rounds for each variant.
+`nix develop .#chronicle --command bash shared/mongodb-runtime/scripts/measure-read-commit.sh` compares the aborted
+transaction (A), committed transaction (B) and `MongoStore.read` snapshot (S) in one driver JVM per healthy owned
+topology, on the same keys with the store's settings. Each read shape has 2,000 warm-up units, then 30 matched
+triplets of 500 units per variant per round (rotating A/B/S), and 30 A/A control pairs. Times are milliseconds.
+The medians are medians of round medians; differences are paired round-median differences (median [p10, p90]);
+p99 is pooled across rounds for each variant.
 
-| Members | Reads | A / B | B−A [p10, p90] | A/A difference [p10, p90] | p99 A / B | One-minute load, start → end |
-|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1 | 0.225 / 1.822 | 1.640 [1.341, 2.127] | 0.000 [−0.055, 0.033] | 0.836 / 20.993 | 78.07 → 72.52 |
-| 1 | 5 | 0.430 / 1.612 | 1.204 [0.809, 1.962] | 0.009 [−0.123, 0.123] | 1.565 / 17.804 | 72.52 → 68.16 |
-| 3 | 1 | 0.180 / 1.403 | 1.235 [1.096, 1.485] | −0.005 [−0.028, 0.016] | 0.565 / 9.429 | 62.87 → 51.33 |
-| 3 | 5 | 0.460 / 1.896 | 1.416 [1.219, 1.859] | 0.004 [−0.049, 0.073] | 1.316 / 13.961 | 51.33 → 52.06 |
+| Members | Reads | Median A / B / S | S−A [p10, p90] | S−B [p10, p90] | A/A difference [p10, p90] | p99 A / B / S | One-minute load, start → end |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 0.183 / 2.007 / 0.074 | −0.108 [−0.146, −0.089] | −1.918 [−3.018, −1.679] | −0.006 [−0.040, 0.028] | 0.685 / 15.762 / 0.306 | 83.59 → 69.22 |
+| 1 | 5 | 0.545 / 4.016 / 0.364 | −0.192 [−0.370, −0.077] | −3.640 [−4.727, −2.530] | −0.010 [−0.099, 0.065] | 1.531 / 22.766 / 1.087 | 69.22 → 75.16 |
+| 3 | 1 | 0.186 / 2.026 / 0.074 | −0.113 [−0.177, −0.079] | −1.934 [−2.563, −1.571] | 0.002 [−0.042, 0.037] | 0.713 / 13.750 / 0.278 | 74.27 → 52.63 |
+| 3 | 5 | 0.492 / 1.866 / 0.342 | −0.155 [−0.270, −0.084] | −1.522 [−2.155, −1.315] | −0.001 [−0.084, 0.089] | 1.189 / 9.528 / 0.776 | 52.63 → 44.62 |
 
-A read-only commit [writes an oplog no-op](https://github.com/mongodb/mongo/blob/r8.3.17/src/mongo/db/transaction/transaction_participant.cpp#L2299-L2301)
-and waits for its journal durability, triggering a flush rather than waiting for the 100 ms `journalCommitInterval`
-tick: single-member `serverStatus` reported 368 ms of write-concern wait and 348.910 ms in 500 WiredTiger log
-syncs for 500 commits, versus no wait or log syncs for 500 aborts in the diagnostic batch.
-With lagging secondaries a read can wait for majority acknowledgment up to the commit bound on a primary that
-stays up; the healthy-set medians do not measure that wait.
+A and B sent one or five `find` commands (the first starts the transaction), then `abortTransaction` or
+`commitTransaction` respectively. S sent only the one or five finds, with no extra command for snapshot selection.
+Single-member `serverStatus` confirmed those command counts in batches of 500. A read-only commit
+[writes an oplog no-op](https://github.com/mongodb/mongo/blob/r8.3.17/src/mongo/db/transaction/transaction_participant.cpp#L2299-L2301)
+and waits for journal durability rather than waiting for the 100 ms `journalCommitInterval` tick. The two commit
+batches each recorded 500 journal syncs and 1,591 / 2,064 ms of write-concern wait respectively, compared with
+zero syncs and zero milliseconds of write-concern wait in each abort and snapshot batch.
 
 ## Tests
 
@@ -238,8 +264,12 @@ the run). A suite accepts only the set whose URI the fixture's marker file names
 of its own. Only `MongoReadDurabilitySuite` runs with `--three-members`. On 8.3.17 an `fsyncLock` on each secondary
 stops the majority from advancing but leaves fetched changes buffered, which the survivors can apply after the
 primary stops. The fixture enables test commands for this suite so it can pause each secondary's oplog fetcher
-(`stopReplProducer`) instead. Before the fix a read returned a checkpoint the writer failed to confirm; after the
-primary shut down, the new primary returned the previous checkpoint.
+(`stopReplProducer`) instead. The aborted transaction returned checkpoint 2 while the secondaries were paused;
+the new primary later returned checkpoint 1. Snapshot reads returned checkpoint 1 both from an existing collection
+and after an initial missing-namespace read. The same store that confirmed checkpoint 1 read it after the election,
+without a barrier read first. A separate case freezes a secondary's snapshot while the primary confirms a newer
+write: the secondary's older answer is not returned, the pinned read times out, and when snapshotting resumes the
+pinned retry reads the requested time even though a newer state exists.
 
 Not covered: a login (the owned server has no access control). Not built: a start's bounded wait for the
 deployment.

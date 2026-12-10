@@ -1,5 +1,6 @@
 package ponygirls.mongodb
 
+import com.mongodb.ConnectionString
 import com.mongodb.client.model.{Collation, CollationStrength, Filters, Indexes, Updates}
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import org.bson.BsonDocument
@@ -85,6 +86,63 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(count, 2L)
     // A unit that starts after the writing unit returned reads its writes.
     assertEquals(store.read(unit => ns(unit.in("t").all(Query.all.sorted(Indexes.ascending("_id"))))), Vector("a" -> 2, "b" -> 1, "c" -> 2))
+  }
+
+  database.test("every first read pins the snapshot without a transaction, including count and the database clock") { db =>
+    val store = db.store()
+    val beside = db.store()
+    val matchAll = List(Doc("$match" -> Doc()))
+    val firstReads: Vector[ReadUnit => Any] = Vector(
+      _.in("t").get("a"), _.in("t").all(Query.all), _.in("t").count(Filters.empty(), None),
+      _.in("t").aggregate(matchAll, None), _.now, _.head, _.in("missing").get("absent"))
+    store.write(_.in("t").insert(row("a", 0)))
+    val commands = Vector("commitTransaction", "abortTransaction", "killSessions")
+    val before = commands.map(db.ran)
+    firstReads.zipWithIndex.foreach { case (first, n) =>
+      store.read { unit =>
+        first(unit)
+        beside.write(_.in("t").put(row("a", n + 1)))
+        assertEquals(unit.in("t").get("a"), Some(row("a", n)))
+        assertEquals(unit.in("t").count(Filters.eq("n", n), None), 1L)
+        assertEquals(unit.in("t").aggregate(matchAll, None), Vector(row("a", n)))
+      }
+    }
+    assertEquals(commands.map(db.ran).zip(before).map(_ - _), Vector(firstReads.size.toLong, 0L, 0L), "only the writers commit")
+  }
+
+  database.test("a first reply without a time is repeated after snapshot selection") { db =>
+    val writer = db.store()
+    writer.write(_.in("existing").insert(row("a", 1)))
+    val connection = new ConnectionString(db.server.uri)
+    val proxy = new CutProxy(connection.getHosts.get(0).split(":")(1).toInt)
+    val reader = MongoStore.open(MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true", db.name, None),
+      ServerSuite.Limits, "ponygirls-test")
+    val selecting = new CountDownLatch(1); val written = new CountDownLatch(1)
+    try {
+      proxy.before("$documents") {
+        selecting.countDown()
+        if (!written.await(20, TimeUnit.SECONDS)) throw new java.io.IOException("the fixture writer did not finish")
+      }
+      val pending = background(reader.read { unit =>
+        val first = unit.in("missing").get("a")
+        (first, unit.in("existing").get("a"), unit.in("missing").get("a"))
+      })
+      try {
+        assert(selecting.await(20, TimeUnit.SECONDS))
+        writer.write { unit => unit.in("missing").insert(row("a", 2)); unit.in("existing").put(row("a", 2)) }
+      } finally written.countDown()
+      val expected = Some(row("a", 2))
+      assertEquals(pending.get(20, TimeUnit.SECONDS), (expected, expected, expected))
+    } finally { reader.close(); proxy.close() }
+  }
+
+  database.test("a read aggregate cannot write to an output collection") { db =>
+    val store = db.store()
+    store.write(_.in("t").insert(row("a", 0)))
+    for (stage <- Vector("$out", "$merge")) {
+      assertEquals(kind(store.read(_.in("t").aggregate(List(Doc(stage -> Doc.text("output"))), None))), Some(MongoFailure.Kind.Fault))
+      assertEquals(db.rows("output"), Vector.empty)
+    }
   }
 
   database.test("every unit that starts after a writing unit returned reads its writes, through this store and another") { db =>

@@ -1,13 +1,13 @@
 package ponygirls.mongodb
 
-import com.mongodb.{ConnectionString, MongoSocketException}
-import com.mongodb.client.{MongoClient, MongoClients}
-import java.util.concurrent.{CompletableFuture, TimeUnit}
+import com.mongodb.{ConnectionString, MongoSocketException, ReadPreference}
+import com.mongodb.client.{ClientSession, MongoClient, MongoClients}
+import com.mongodb.client.model.Filters
+import java.util.concurrent.TimeUnit.MILLISECONDS
 import org.bson.BsonDocument
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 import scala.jdk.CollectionConverters.*
-import scala.util.control.NonFatal
 
 /** Snapshot reads while a primary has a write that neither secondary has applied. */
 class MongoReadDurabilitySuite extends ServerSuite {
@@ -16,12 +16,8 @@ class MongoReadDurabilitySuite extends ServerSuite {
   private val ReaderLimits = ServerSuite.Limits.copy(commit = CommitBound, statement = 3.seconds, answerMargin = 1.second)
   private val ReplicationBound = 8.seconds
   private val StopFetching = "stopReplProducer"
-  private val InjectFault = "failCommand"
   private val ReaderApp = "ponygirls-read-durability-test"
-  private val InterruptPoll = 1.milli
   private val MonitorPoll = 500.millis
-  private val InternalError = 1
-  private val MaxTimeMSExpired = 50
   private val Collection = "checkpoints"
   private val Id = "checkpoint"
 
@@ -52,15 +48,13 @@ class MongoReadDurabilitySuite extends ServerSuite {
     val connection = new ConnectionString(db.server.uri)
     assert(connection.getHosts.contains(host))
     val set = connection.getRequiredReplicaSetName
-    // A commit timeout can invalidate the driver's server description even if the primary never changed.
     val uri = s"mongodb://$host/?replicaSet=$set&directConnection=true&serverMonitoringMode=poll&heartbeatFrequencyMS=${MonitorPoll.toMillis}"
     val endpoint = MongoEndpoint(uri, db.name, None)
     val reader = MongoStore.open(endpoint, ReaderLimits, ReaderApp)
     try work(reader) finally reader.close()
   }
 
-  private def withUnreplicatedCheckpoint[A](db: TestDatabase, primary: MongoClient, secondaries: Vector[MongoClient])(work: => A): A = {
-    val writer = db.store(ServerSuite.Limits.copy(commit = CommitBound))
+  private def withUnreplicatedCheckpoint[A](db: TestDatabase, writer: MongoStore, primary: MongoClient, secondaries: Vector[MongoClient])(work: => A): A = {
     writer.direct.prepare()
     writer.direct.ensure(Collection, Seq.empty)
     writer.write(_.in(Collection).insert(checkpoint(1)))
@@ -88,16 +82,59 @@ class MongoReadDurabilitySuite extends ServerSuite {
     }
   }
 
-  private def answer(reader: MongoStore): Either[String, Int] = {
-    var snapshot = Option.empty[Int]
-    try Right(reader.read { unit =>
-      val found = version(unit)
-      snapshot = Some(found)
-      found
-    }) catch { case unavailable: MongoFailure =>
-      assertEquals(snapshot, Some(2), "failure must be from confirming the snapshot, not from reading it")
-      assertEquals(unavailable.server, Some(MaxTimeMSExpired), "the primary must time out waiting for the majority")
-      Left(unavailable.code)
+  database.test("a snapshot below the confirmed floor waits within the statement bound and exposes no older answer") { db =>
+    withMembers(db) { (primary, secondaries) =>
+      val secondary = secondaries.head
+      val points = primary.getDatabase(db.name).getCollection(Collection, classOf[BsonDocument]).withWriteConcern(MongoStore.Durable)
+      val readPoints = secondary.getDatabase(db.name).getCollection(Collection, classOf[BsonDocument]).withReadPreference(ReadPreference.secondary())
+      val key = Filters.eq("_id", Id)
+      val confirmed = primary.startSession()
+      try {
+        points.insertOne(confirmed, checkpoint(1))
+        secondary.getDatabase(db.name).runCommand(Doc("find" -> Doc.text(Collection),
+          "readConcern" -> Doc("level" -> Doc.text("majority"), "afterClusterTime" -> confirmed.getOperationTime),
+          "maxTimeMS" -> Doc.long(ReplicationBound.toMillis)), ReadPreference.secondary())
+        val pause = "disableSnapshotting"
+        def snapshotting(mode: String): Unit = { admin(secondary, "configureFailPoint" -> Doc.text(pause), "mode" -> Doc.text(mode)); () }
+        snapshotting("alwaysOn")
+        try {
+          points.replaceOne(confirmed, key, checkpoint(2))
+          val floor = Some(confirmed.getOperationTime -> confirmed.getClusterTime)
+          def step(session: ClientSession, millis: Long): Int =
+            Stored(Collection, readPoints.find(session, key).limit(1).maxTime(millis, MILLISECONDS).first()).int("version")
+          val bound = ReaderLimits.statement
+          val stale = new Snapshot(secondary, secondary.getDatabase(db.name).withReadPreference(ReadPreference.secondary()), floor)
+          try {
+            var first = Option.empty[Int]
+            val started = System.nanoTime()
+            val refused = intercept[MongoFailure] {
+              stale.statement(bound.toMillis) { (session, millis) =>
+                val found = step(session, millis)
+                first = Some(found)
+                found
+              }(_ => ())
+            }
+            assertEquals(first, Some(1), "the secondary offered an older snapshot, but the unit did not return it")
+            assertEquals(refused, MongoFailure(MongoFailure.Kind.Unavailable, Some(50), None))
+            val elapsed = (System.nanoTime() - started).nanos
+            assert(elapsed >= bound - 1.milli && elapsed < bound + ReaderLimits.answerMargin, elapsed.toString)
+          } finally stale.close()
+
+          val recovering = new Snapshot(secondary, secondary.getDatabase(db.name).withReadPreference(ReadPreference.secondary()), floor)
+          try {
+            val found = recovering.statement(bound.toMillis) { (session, millis) =>
+              val value = step(session, millis)
+              if (value == 1) {
+                snapshotting("off")
+                points.replaceOne(confirmed, key, checkpoint(3))
+              }
+              value
+            }(_ => ())
+            assertEquals(found, 2)
+            assertEquals(recovering.statement(bound.toMillis)(step)(_ => ()), 2)
+          } finally recovering.close()
+        } finally snapshotting("off")
+      } finally confirmed.close()
     }
   }
 
@@ -105,8 +142,13 @@ class MongoReadDurabilitySuite extends ServerSuite {
     withMembers(db) { (primary, secondaries) =>
       // This case keeps its primary: exclude topology rediscovery from the same reader's recovery.
       withPrimaryReader(db, primary) { reader =>
-        val writtenAt = withUnreplicatedCheckpoint(db, primary, secondaries) {
-          assertEquals(answer(reader), Left("store-unavailable"))
+        val writer = db.store(ServerSuite.Limits.copy(commit = CommitBound))
+        val writtenAt = withUnreplicatedCheckpoint(db, writer, primary, secondaries) {
+          assertEquals(reader.read(version), 1)
+          assertEquals(reader.read { unit =>
+            assertEquals(unit.in("missing").get(Id), None)
+            version(unit)
+          }, 1)
           admin(primary, "replSetGetStatus" -> Doc.int(1)).getDocument("optimes").getDocument("appliedOpTime").getTimestamp("ts")
         }
         // Turning the failpoint off resumes fetching; it does not wait for the majority to catch up.
@@ -118,67 +160,20 @@ class MongoReadDurabilitySuite extends ServerSuite {
     }
   }
 
-  database.test("interrupting the wait to retry an open read commit retains its session and reports an unconfirmed read") { db =>
-    val writer = db.store()
-    writer.direct.ensure(Collection, Seq.empty)
-    writer.write(_.in(Collection).insert(checkpoint(1)))
-    withMembers(db) { (primary, _) =>
-      withPrimaryReader(db, primary) { reader =>
-        assertEquals(reader.read(version), 1)
-        admin(primary, "configureFailPoint" -> Doc.text(InjectFault), "mode" -> Doc.text("alwaysOn"), "data" -> Doc(
-          "appName" -> Doc.text(ReaderApp), "failCommands" -> Doc.texts(List("commitTransaction")), "errorCode" -> Doc.int(InternalError),
-          "errorLabels" -> Doc.texts(List(com.mongodb.MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL))))
-        try {
-          val result = new CompletableFuture[(Either[Throwable, Int], Boolean)]()
-          val worker = new Thread(() => {
-            val answer = try Right(reader.read(version)) catch {
-              case error: InterruptedException => Left(error)
-              case NonFatal(error) => Left(error)
-            }
-            result.complete(answer -> Thread.currentThread().isInterrupted)
-            ()
-          })
-          worker.setDaemon(true)
-          worker.start()
-          try {
-            // Interrupt only the retry pause, not a command in the driver or the work callback.
-            def pausing: Boolean = {
-              val frames = worker.getStackTrace
-              frames.exists(frame => frame.getClassName == "java.lang.Thread" && frame.getMethodName == "sleep") &&
-                frames.exists(frame => frame.getClassName == classOf[MongoStore].getName && frame.getMethodName.startsWith("asked"))
-            }
-            val deadline = System.nanoTime() + CommitBound.toNanos
-            var waiting = pausing
-            while (!waiting && !result.isDone && System.nanoTime() < deadline) {
-              Thread.sleep(InterruptPoll.toMillis)
-              waiting = pausing
-            }
-            assert(waiting, "the commit must be waiting to retry")
-            worker.interrupt()
-            val (completed, interrupted) = result.get(CommitBound.toMillis, TimeUnit.MILLISECONDS)
-            assertEquals(completed, Left(MongoFailure(MongoFailure.Kind.Unavailable)))
-            assert(interrupted)
-          } finally worker.join(CommitBound.toMillis)
-        } finally admin(primary, "configureFailPoint" -> Doc.text(InjectFault), "mode" -> Doc.text("off"))
-        val before = db.ran("killSessions")
-        assertEquals(reader.read(version), 1)
-        assertEquals(db.ran("killSessions") - before, 1L)
-      }
-    }
-  }
-
   database.test("a reading unit gives out no checkpoint that a new primary loses") { db =>
+    val writer = db.store(ServerSuite.Limits.copy(commit = CommitBound, selection = ElectionBound))
     val observed = withMembers(db) { (primary, secondaries) =>
-      withUnreplicatedCheckpoint(db, primary, secondaries) {
-        val before = answer(db.store(ReaderLimits))
+      withUnreplicatedCheckpoint(db, writer, primary, secondaries) {
+        val before = db.store(ReaderLimits).read(version)
         // Stop only the primary from the marker-checked fixture, before either secondary starts fetching again.
         try admin(primary, "shutdown" -> Doc.int(1), "force" -> Doc.flag(true), "timeoutSecs" -> Doc.int(0))
         catch { case _: MongoSocketException => () }
         before
       }
     }
-    val after = db.store(ServerSuite.Limits.copy(selection = ElectionBound)).read(version)
+    // The original writer now selects the new primary; no barrier read first advances that member.
+    val after = writer.read(version)
     assertEquals(after, 1)
-    assertEquals(observed, Left("store-unavailable"), s"new primary returned checkpoint $after")
+    assertEquals(observed, 1, s"new primary returned checkpoint $after")
   }
 }

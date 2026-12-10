@@ -1,7 +1,8 @@
 package ponygirls.mongodb
 
-import java.io.{InputStream, OutputStream}
+import java.io.{InputStream, IOException, OutputStream}
 import java.net.{InetAddress, ServerSocket, Socket}
+import java.nio.{ByteBuffer, ByteOrder}
 import java.nio.charset.StandardCharsets.US_ASCII
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.atomic.AtomicReference
@@ -14,31 +15,43 @@ final class CutProxy(serverPort: Int) extends AutoCloseable {
   private val listener = new ServerSocket(0, 50, InetAddress.getLoopbackAddress)
   private val sockets = new ConcurrentLinkedQueue[Socket]
   private val armed = new AtomicReference[Option[CutProxy.Cut]](None)
+  private val beforeDispatch = new AtomicReference[Option[(String, () => Unit)]](None)
   @volatile private var down = false
   /** From the moment a command is to be cut: nothing the server sends reaches a client any more. */
   @volatile private var mute = false
   val port: Int = listener.getLocalPort
   def arm(cut: CutProxy.Cut): Unit = armed.set(Some(cut))
+  /** Runs once before forwarding a command of this kind. */
+  def before(command: String)(work: => Unit): Unit = beforeDispatch.set(Some(command -> (() => work)))
   def heal(): Unit = { mute = false; down = false }
 
   private def close(socket: Socket): Unit = try socket.close() catch { case _: java.io.IOException => () }
   private def cutAll(): Unit = { down = true; sockets.forEach(close) }
   private def pump(from: InputStream, to: OutputStream, client: Boolean): Unit = {
-    val buffer = new Array[Byte](1 << 16)
     try {
-      var read = from.read(buffer)
-      while (read >= 0) {
+      var header = from.readNBytes(CutProxy.HeaderBytes)
+      while (header.length == CutProxy.HeaderBytes) {
+        val size = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN).getInt() - header.length
+        if (size < 0 || size > CutProxy.MaxMessageBytes) throw new IOException("invalid fixture wire message length")
+        val body = from.readNBytes(size)
+        if (body.length != size) throw new IOException("short fixture wire message")
+        lazy val text = new String(body, US_ASCII)
+        def forward(): Unit = { to.write(header); to.write(body); to.flush() }
+        if (client) beforeDispatch.get match {
+          case current @ Some((command, work)) if text.contains(command) && beforeDispatch.compareAndSet(current, None) => work()
+          case _ => ()
+        }
         armed.get match {
           // The reference read is the one compared: an equal `Some` of its own would never be the one stored.
-          case current @ Some(cut) if client && new String(buffer, 0, read, US_ASCII).contains(cut.command) && armed.compareAndSet(current, None) =>
+          case current @ Some(cut) if client && text.contains(cut.command) && armed.compareAndSet(current, None) =>
             mute = true
-            if (cut.passed) { to.write(buffer, 0, read); to.flush(); Thread.sleep(CutProxy.ServerTime) }
+            if (cut.passed) { forward(); Thread.sleep(CutProxy.ServerTime) }
             cutAll()
-          case _ => if (client || !mute) { to.write(buffer, 0, read); to.flush() }
+          case _ => if (client || !mute) forward()
         }
-        read = from.read(buffer)
+        header = from.readNBytes(CutProxy.HeaderBytes)
       }
-    } catch { case _: java.io.IOException => () }
+    } catch { case _: IOException => () }
   }
   private def daemon(name: String)(work: => Unit): Unit = { val thread = new Thread(() => work, name); thread.setDaemon(true); thread.start() }
 
@@ -57,6 +70,8 @@ final class CutProxy(serverPort: Int) extends AutoCloseable {
   def close(): Unit = { listener.close(); sockets.forEach(close) }
 }
 object CutProxy {
+  private val HeaderBytes = 16
+  private val MaxMessageBytes = 48000000
   /** Where the proxy cuts: `command` is the name of the command as it travels in a client's message, and `passed`
     * says whether the server gets the message before the connections are cut. */
   enum Cut(val command: String, val passed: Boolean) {

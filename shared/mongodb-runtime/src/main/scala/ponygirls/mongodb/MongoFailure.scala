@@ -48,11 +48,12 @@ object MongoFailure {
     MongoFailure(Kind.StoredRow, None, Some(new IllegalStateException(s"a stored document of $collection cannot be read at $field")))
 
   /** Where in a unit a failure arose: at a statement before the commit was sent, or at the commit. */
-  private[mongodb] enum Phase { case Work, WriteCommit, ReadCommit }
+  private[mongodb] enum Phase { case Work, SnapshotRead, SnapshotFloor, WriteCommit, EmptyCommit }
 
   private val TransactionTooLarge = 388
   private val DocumentTooLarge = Set(10334, 17419, 17420)
   private val TimeLimit = 50
+  private val SnapshotErrors = Set(134, 239, 246) // ReadConcernMajorityNotAvailableYet, SnapshotTooOld, SnapshotUnavailable
   /** The server interrupted a statement because its transaction outlived the server's bound of a transaction. */
   private val TransactionLifetime = 290
   /** The server's codes for a member that is no primary now, is shutting down or cannot be reached. */
@@ -82,8 +83,9 @@ object MongoFailure {
     * | a document beyond the server's 16 MiB, or a transaction beyond what the server's cache takes (code 388) | `unit-too-large` |
     * | a statement that the server ended at its time bound (code 50), or interrupted because its transaction outlived the server's bound of a transaction (code 290) | `unit-too-long` |
     * | at the commit of a unit that wrote, a failure after which the server may have committed (the driver's label `UnknownTransactionCommitResult`) | `outcome-unknown` |
-    * | at the commit of a unit that only read, an open outcome, a timeout, a connection failure, or the server asks for the transaction again | `store-unavailable`: no result, no writes, and the same read can be made again |
-    * | any other failure at a read's commit | `store-fault` |
+    * | at the commit of a writing unit that sent no writes, an open outcome, a timeout, a connection failure, or the server asks for the transaction again | `store-unavailable`: no result, no writes, and the same unit can be made again |
+    * | any other failure at an empty writing commit | `store-fault` |
+    * | a snapshot that is unavailable (codes 134, 239, 246), or a timeout on the first statement made at the store's commit time | `store-unavailable` |
     * | a connection that failed or timed out, no primary within the selection bound, a member that is shutting down or stepping down | `store-unavailable` |
     * | the server ended the transaction and asks for it again (the driver's label `TransientTransactionError`: another writer changed a document this unit writes, or holds it; the transaction outlived the server's bound; the server rolled the transaction back to free its cache, code 112 as a writer's conflict) | `unit-too-long` for a unit older than its bound, else `conflict-with-writer` |
     * | anything else | `store-fault` |
@@ -101,11 +103,13 @@ object MongoFailure {
     def unknown: Boolean = phase == Phase.WriteCommit && !labelled(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)
     def timedOut(mongo: MongoException): Boolean = mongo.isInstanceOf[MongoExecutionTimeoutException] || codes.contains(TimeLimit) || codes.contains(TransactionLifetime)
     def unavailable: MongoFailure = MongoFailure(Kind.Unavailable, codes.headOption.filter(_ > 0), None)
-    if (phase == Phase.ReadCommit) error match {
+    if (phase == Phase.EmptyCommit) error match {
       case mongo: MongoException if labelled(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL) ||
         labelled(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL) || timedOut(mongo) || away(mongo, codes) => unavailable
       case _ => MongoFailure(Kind.Fault, codes.headOption.filter(_ > 0), None)
     } else error match {
+      case mongo: MongoException if (phase == Phase.SnapshotRead || phase == Phase.SnapshotFloor) &&
+        (codes.exists(SnapshotErrors) || (phase == Phase.SnapshotFloor && timedOut(mongo))) => unavailable
       case _: BsonMaximumSizeExceededException => if (phase == Phase.WriteCommit) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLarge)
       case mongo: MongoException =>
         if (labelled(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) common(StorageFailureClass.OutcomeUnknown)
