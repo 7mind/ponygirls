@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Full suites of shared/mongodb-runtime against a MongoDB server this run owns: a process of the flake's nixpkgs binary
-# (MONGODB_BIN, set by the pinned shell: nix develop .#backend or .#chronicle). Run from anywhere.
+# Full suites of shared/mongodb-runtime on owned MongoDB replica sets. The durability suite alone needs three
+# members; every other suite uses the original one-member fixture. Run from anywhere in the pinned shell.
 # scripts/junit-gate.py fails the run on any failure, error or skip and on an empty run.
 set -euo pipefail
 cd "$(dirname "$0")/../../.."
@@ -14,6 +14,15 @@ if [[ -d shared/mongodb-runtime/target/test-reports ]]; then
 fi
 echo "MongoDB runtime test report: $report"
 status=0
-python3 nix/tests/with-owned-mongodb.py bash scripts/backend-sbt.sh 'mongodbRuntime/testFull' 2>&1 | tee "$report/run.log" || status=$?
-python3 scripts/junit-gate.py --counts "$report/counts.json" shared/mongodb-runtime/target/test-reports || status=1
+suite=ponygirls.mongodb.MongoReadDurabilitySuite
+xml=shared/mongodb-runtime/target/test-reports
+report_setting='set mongodbRuntime / Test / testReportsDirectory := (mongodbRuntime / baseDirectory).value / "target" / "test-reports"'
+python3 nix/tests/with-owned-mongodb.py bash scripts/backend-sbt.sh \
+  "$report_setting / \"single-member\"" \
+  "set mongodbRuntime / Test / testOptions += Tests.Filter(_ != \"$suite\")" \
+  'mongodbRuntime/testFull' 2>&1 | tee "$report/run.log" || status=$?
+python3 nix/tests/with-owned-mongodb.py --three-members bash scripts/backend-sbt.sh \
+  "$report_setting / \"three-members\"" \
+  "mongodbRuntime/Test/testOnly $suite" 2>&1 | tee -a "$report/run.log" || status=$?
+python3 scripts/junit-gate.py --counts "$report/counts.json" "$xml/single-member" "$xml/three-members" || status=1
 exit "$status"

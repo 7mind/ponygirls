@@ -38,10 +38,14 @@ was measured.
   writers and 8 readers at once.
 - `MongoStore.open(endpoint, limits, application)` (or `resource`): one for a process and a database.
   - `read(work: ReadUnit => A): A`: a unit that only reads. Everything it reads is of one state, whatever commits
-    meanwhile; it waits for no unit that writes.
+    meanwhile. It does not queue behind a writer, but returns only after its transaction commits with the durable
+    write concern: that state is acknowledged by a majority of the replica set, from the journal. This does not
+    promise that a member stays primary after the answer, or that a later call succeeds or sees the same state.
+    On a one-member set there is no second copy; durability is that member's journal.
   - `write(work: WriteUnit => A): A`: a unit that may write. Its writes take effect together, when `work` has
     returned, or not at all, and are durable when the call returns (acknowledged by a majority, from the journal).
-    Writing units of one process run one at a time, in the order they arrive.
+    Writing units of one process run one at a time, in the order they arrive. If `work` only reads, its snapshot
+    must be confirmed just as in `read`; it does not change the head.
   - `direct`: calls outside any unit, for the layout alone. `prepare()` lays a database out as a store (its head,
     where it has none) and `ensure(collection, indexes)` makes collections and indexes where they are missing, and
     refuses a collection that exists with a collation of its own: a store's keys compare as their bytes. Supported
@@ -99,12 +103,11 @@ session's end that unit fails `conflict-with-writer`. It also cuts the connectio
 after a write: the server holds that unit's transaction open, a unit of another store that changes the same document
 is refused, and the store's own next unit changes it at once.
 
-What the settling costs: one command more before the writing unit that follows a unit that failed after a write, also
-where the server had ended the transaction already (the abort arrived, or the statement that failed ended it), which
-is every such unit but one whose abort was lost. The command ends nothing then, because the unit's session is no other
-unit's until the command is answered: the store keeps the session open until then, and the driver gives a session to
-another unit only once it is closed. A unit that failed before it sent a write holds no document, and nothing is asked
-for it.
+What the settling costs: one command more before the writing unit that follows an unsettled unit, even if the server
+had ended the transaction already. A failed read commit is also unsettled: it holds no changes against writers but
+may still hold a snapshot on the server. An unsettled unit's session stays open until `killSessions` is answered,
+so the driver cannot give it to another unit that the command would end. The store also settles at close. Nothing is
+asked for a unit aborted before it sent a write.
 
 What is left: a process that dies between a unit's last write and its commit holds the head until the server ends its
 transaction; every writing unit of every process fails `conflict-with-writer` until then. And what a unit whose abort
@@ -115,8 +118,8 @@ the server ends the transaction.
 
 `MongoFailure.classify` has the table. In short: a document beyond 16 MiB or a transaction beyond what the server's
 cache takes is `unit-too-large`; a statement the server ended at its time bound, and a unit older than
-`MongoLimits.unit`, is `unit-too-long`; another writer is `conflict-with-writer`; a commit whose outcome no answer
-told is `outcome-unknown` (below); a deployment that is away is `store-unavailable`
+`MongoLimits.unit`, is `unit-too-long`; another writer is `conflict-with-writer`; a writing commit whose outcome no
+answer told is `outcome-unknown` (below); a deployment that is away is `store-unavailable`
 (`MongoFailure`); a database that no `prepare` laid out is `store-layout`, and so is a collection that `ensure` finds
 with a collation of its own; the queue's refusals are the runtime's (`admission-full`, `admission-timeout`,
 `runtime-closed`).
@@ -126,9 +129,12 @@ with a collation of its own; the queue's refusals are the runtime's (`admission-
 a statement's (`statement` and `answerMargin`, 25 s in production), and an answer that arrives says the outcome,
 however long after the commit's bound: a commit that the server confirms late is committed, not `outcome-unknown`.
 Where a failure leaves the outcome open (the driver's label `UnknownTransactionCommitResult`), the store asks again,
-the same commit, until an answer tells the outcome or the bound has passed since the commit began. The unit fails
-`outcome-unknown` with the failure that leaves the outcome open then: not at the bound, but when the answer that was
-awaited at the bound has failed.
+the same commit, until an answer tells the outcome or the bound has passed since the commit began. If the last
+answer still leaves it open, a unit that wrote fails `outcome-unknown`: not at the bound, but when the answer that
+was awaited at the bound has failed. A unit that only read instead fails `store-unavailable`: it wrote nothing,
+returned no result, and the caller can make the same read again. A timeout, lost primary, or transaction the server
+asks for again at read commit also fails `store-unavailable`; a definitive fault such as a privilege refusal fails
+`store-fault`. The store retries only the commit, never the caller's work.
 
 ## What a unit can hold
 
@@ -200,12 +206,30 @@ experiments 05 and 07 to 11):
 - the plain server does not start in the Nix build sandbox, which has no `/sys`: its allocator aborts
   (`nix/tests/sandboxed-mongod.nix` gives it the one file it reads).
 
+On the same MongoDB version, the runtime's read-only commit replaced its abort (one command to end the
+transaction in either version). On healthy owned loopback sets, with no workload writes after setup, the table is
+milliseconds per unit through the Scala runtime. Each cell is the median of five batch medians of 1,000 units
+after 2,000 warm-up units per shape; the five-read unit makes five point reads in one snapshot.
+
+| Replica set | One read, abort | One read, commit | Five reads, abort | Five reads, commit |
+|---|---:|---:|---:|---:|
+| One member | 0.223 | 2.606 | 0.611 | 3.324 |
+| Three members | 0.163 | 4.396 | 0.460 | 5.340 |
+
+On the 128-CPU host, the one-minute load from start to finish was 19–29 and 29–28 before, 77–66 and 66–132
+after (one and three members respectively). These are observed elapsed costs, not isolated estimates of the
+commit's overhead under matched host load.
+
 ## Tests
 
 `nix develop .#chronicle --command shared/mongodb-runtime/scripts/test-mongodb.sh` runs the module's suites against a
-MongoDB server it owns (`nix/tests/with-owned-mongodb.py`: one member of a replica set of its own on a loopback port,
-data in a private temporary directory, removed with the run). A suite accepts only the server whose URI the fixture's
-marker file names, and each case works in a database of its own.
+MongoDB replica set it owns (`nix/tests/with-owned-mongodb.py`: loopback ports, private data directory, removed with
+the run). A suite accepts only the set whose URI the fixture's marker file names, and each case works in a database
+of its own. Only `MongoReadDurabilitySuite` runs with `--three-members`. On 8.3.17 an `fsyncLock` on each secondary
+stops the majority from advancing but leaves fetched changes buffered, which the survivors can apply after the
+primary stops. The fixture enables test commands for this suite so it can pause each secondary's oplog fetcher
+(`stopReplProducer`) instead. Before the fix a read returned a checkpoint the writer failed to confirm; after the
+primary shut down, the new primary returned the previous checkpoint.
 
 Not covered: a login (the owned server has no access control). Not built: a start's bounded wait for the
 deployment.

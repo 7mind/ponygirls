@@ -49,6 +49,33 @@ class MongoCommitSuite extends ServerSuite {
     assertEquals(lost(db, CutProxy.Cut.BeforeCommit), Vector("after", "before"))
   }
 
+  test("the production commit bound is ten seconds") {
+    assertEquals(MongoLimits.production.commit, 10.seconds)
+  }
+
+  database.test("a read whose commit never reached the server returns no result and its session is settled") { db =>
+    db.store()
+    val proxy = before(db)
+    val store = through(db, proxy)
+    try {
+      store.write(_.in("t").insert(row("a")))
+      val failed = intercept[MongoFailure] {
+        store.read { unit =>
+          val found = unit.in("t").get("a")
+          assertEquals(found, Some(row("a")))
+          proxy.arm(CutProxy.Cut.BeforeCommit)
+          found
+        }
+      }
+      assertEquals(failed.kind, MongoFailure.Kind.Unavailable)
+      proxy.heal()
+      assertEquals(store.read(_.in("t").get("a")), Some(row("a")))
+      val settled = db.ran("killSessions")
+      store.write(_.in("t").insert(row("b")))
+      assertEquals(db.ran("killSessions") - settled, 1L)
+    } finally { store.close(); proxy.close() }
+  }
+
   database.test("a unit that failed after a write and whose abort never reached the server holds its documents against no later unit of its store") { db =>
     def refusal(work: => Any): Option[StorageFailureClass] = try { work; None } catch { case failure: StorageFailure => Some(failure.failureClass) }
     val beside = db.store()

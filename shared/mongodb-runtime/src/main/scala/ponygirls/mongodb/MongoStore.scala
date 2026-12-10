@@ -49,17 +49,17 @@ private[mongodb] final class Gate(config: AdmissionConfig) {
   *    write: writing units are serial, in this process and across processes, and a unit decides on nothing that
   *    another has changed since.
   *  - '''Ordered.''' In this process, units that may write run one at a time, in the order they arrive. Units that only
-  *    read do not wait for them. A unit that starts after a writing unit of this process has returned reads that
+  *    read do not queue behind them. A unit that starts after a writing unit of this process has returned reads that
   *    unit's writes.
-  *  - '''Durable''' when [[write]] returns: the commit is acknowledged by a majority of the replica set from its
-  *    journal (one member: that member's journal).
+  *  - '''Durable.''' A successful unit commits with acknowledgment from a majority of the replica set, from
+  *    the journal (one member: that member's journal). A unit that only reads returns only from a confirmed snapshot.
   *
-  * What it does not: between processes nothing waits. Of two processes' units that are open at once the one that
+  * What it does not: writers do not queue across processes. Of two writing units that are open at once the one that
   * ends first commits; the other fails `conflict-with-writer` where it ends (or earlier, at a write of a document
   * the first one wrote) and nothing of it exists; made again, it reads the new state (the callers of the storage
   * ports make such a unit again, a bounded number of times). A unit that wrote nothing changes no head and cannot
-  * fail so. A unit can fail although its `work` succeeded ([[MongoFailure.classify]]); after `outcome-unknown` the
-  * caller does not learn the outcome from this call.
+  * fail so. A unit can fail although its `work` succeeded ([[MongoFailure.classify]]); `outcome-unknown` applies
+  * only to a unit that wrote.
   *
   * '''A transaction left open.''' The server keeps a transaction whose client went away until it is as old as its
   * `transactionLifetimeLimitSeconds` (60 by default), with the documents it changed held against every other
@@ -68,13 +68,12 @@ private[mongodb] final class Gate(config: AdmissionConfig) {
   * writing unit: the store ends the unit's session on the server (`killSessions`), so that the unit is whole or
   * absent for good and no writer waits for it. Such a unit is one whose commit failed, and every unit that failed
   * after it had sent a write, whatever became of its abort: the driver tells no caller whether an abort reached the
-  * server. So a unit that failed after a write costs the writing unit that follows it one command more, also where
-  * the server had ended the transaction already (the abort arrived, or the statement that failed ended it). The
-  * command ends nothing then: the unit's session is no other unit's until the command is answered, so it holds no
-  * transaction and no statement but the unit's own. A unit that failed before it sent a write holds no document,
-  * and nothing is asked for it. A process that dies between a unit's last write and its commit can do nothing: every
-  * writing unit of every process fails `conflict-with-writer` until the server ends that transaction, at most its
-  * lifetime limit later.
+  * server. So a failed commit or a unit that failed after a write costs the writing unit that follows it one command
+  * more, also where the server had ended the transaction already. The command ends nothing then: the unit's session
+  * is no other unit's until the command is answered, so it holds no transaction or statement but the unit's own.
+  * Nothing is asked for a unit aborted before it sent a write. If a process dies between a unit's last write and
+  * its commit, every writing unit of every process fails `conflict-with-writer` until the server ends that
+  * transaction, at most its lifetime limit later.
   *
   * The units are synchronous: [[read]] and [[write]] block the calling thread, which is a blocking thread of its
   * caller, and `work` runs on it. `work` uses nothing but its unit and must end; a unit inside a unit of the same
@@ -91,14 +90,15 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
   private val options = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(MongoStore.Durable).readPreference(ReadPreference.primary())
     .maxCommitTime(limits.commit.toMillis, TimeUnit.MILLISECONDS).build()
 
-  /** A unit of work that only reads. Succeeds with the result of `work`; fails with what `work` threw, with a failure
-    * of the store ([[MongoFailure]]) or with the readers' `RuntimeFailure` (the unit did not start). */
+  /** A unit of work that only reads. Returns the result of `work` after confirming the snapshot. Fails with what
+    * `work` threw, with a failure of the store ([[MongoFailure]]) or with the readers' `RuntimeFailure` (the unit did
+    * not start). */
   def read[A](work: ReadUnit => A): A = alone(readers.run(unit(writing = false)(work)))
 
   /** A unit of work that may write. `work` runs once, after every writing unit of this process that arrived before
-    * it has ended. Succeeds with the result of `work` once the unit's writes are committed and durable, or at once
-    * when `work` wrote nothing. Fails with what `work` threw (nothing is committed), with a failure of the store, or
-    * with the writers' `RuntimeFailure` (the unit did not start). */
+    * it has ended. Succeeds with the result of `work` once the unit's writes are committed and durable, or its
+    * snapshot is confirmed if `work` wrote nothing. Fails with what `work` threw (nothing is committed), with a
+    * failure of the store, or with the writers' `RuntimeFailure` (the unit did not start). */
   def write[A](work: WriteUnit => A): A = alone(writers.run { settle(); unit(writing = true)(work) })
 
   /** Ends on the server the sessions of the units whose end it did not confirm, so that no transaction of this process
@@ -144,8 +144,8 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
         if (open.wrote) unsettled.add(session)
         throw MongoFailure.classify(error, MongoFailure.Phase.Work, open.aged)
       }
-      // A unit that wrote nothing has nothing to commit: its transaction is ended, and no head moves.
-      if (open.wrote) commit(session, open) else abort(session)
+      // MongoDB guarantees a majority-committed snapshot only if the transaction commits with majority write concern.
+      commit(session, open)
       answer
     } finally if (!unsettled.contains(session)) MongoFailure.driverCall(session.close())
   }
@@ -161,9 +161,9 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     * the commit's bound, and a commit that the server confirms after it is committed. After a failure that the driver
     * marks as leaving the outcome open the driver asks once more by itself; the store goes on asking, the same commit
     * and never a new one, until an answer says what became of it or [[MongoLimits.commit]] has passed since the
-    * commit began: such a failure then fails the unit `outcome-unknown`, not before that bound and later than it by
-    * what the wait for the last answer took. Any other failure of the commit is told at once
-    * ([[MongoFailure.classify]]). */
+    * commit began: such a failure then fails the unit (`outcome-unknown` if it wrote, `store-unavailable` if it only
+    * read), not before that bound and later than it by what the wait for the last answer took. Any other failure of
+    * the commit is told at once ([[MongoFailure.classify]]). */
   private def commit(session: ClientSession, open: OpenUnit): Unit = {
     val deadline = System.nanoTime() + limits.commit.toNanos
     def asked(): Unit = try session.commitTransaction() catch {
@@ -173,10 +173,11 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
       case NonFatal(error) =>
         // Whatever the commit failed with, the server may still hold the transaction open.
         unsettled.add(session)
-        throw MongoFailure.classify(error, MongoFailure.Phase.Commit, open.aged)
+        val phase = if (open.wrote) MongoFailure.Phase.WriteCommit else MongoFailure.Phase.ReadCommit
+        throw MongoFailure.classify(error, phase, open.aged)
     }
     asked()
-    (Option(session.getOperationTime), Option(session.getClusterTime)) match {
+    if (open.wrote) (Option(session.getOperationTime), Option(session.getClusterTime)) match {
       case (Some(operation), Some(cluster)) => committed.updateAndGet(latest => if (latest.exists(_._1.compareTo(operation) >= 0)) latest else Some((operation, cluster))); ()
       case _ => ()
     }
