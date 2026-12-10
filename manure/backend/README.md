@@ -976,21 +976,32 @@ bytes. The version row remains until all dependent rows have been probed and rem
 its version in the process: deletion removes the heads immediately, but the sweeper reclaims detached bytes only
 after the last handle closes. A crash leaves no persistent pins.
 
-One upload chunk costs one payload write unit, up to 16 pieces and a length row for an aligned 4 MiB chunk
-(17 pieces for an arbitrary unaligned range). For an existing stage the write reservation counts both images of
-replaced documents. Payload writing units are capped at 16 MiB of BSON by conservative row sizes, besides the
-runtime limits above. All payload collections have only `_id` indexes; these keys do not change on replacement.
-Each physical deletion unit ends after its first nonempty batch: at most 62 piece rows, 2,048 file-length rows,
-or one version row, charging respectively 264 KiB, 8 KiB and 8 MiB + 512 bytes per row without fetching any
-piece bytes. Detaching a head costs its own unit; truncation removes up to 62 rightmost pieces and clips
-length in the same unit, then trims the boundary. An unfit row fails rather than retiring its version.
+One chunk writes up to 16 candidate pieces for an aligned 4 MiB range (17 for an unaligned range). A second
+unit accepts that candidate by committing a checkpoint. Only an accepted candidate overlays the base file.
+The singleton `manure_payload_chunk` record contains the attempt ID, version and file keys, first piece and
+piece count, resulting length, and flags for acceptance and attaching a new stage. It contains no file bytes.
+When a commit reply is lost, the writer reads back the attempt and phase before proceeding. When read-back
+is unavailable, that call fails closed. On restart the database checkpoint decides; no in-process receipt
+is needed. A later write or maintenance unit reads the checkpoint in its own fenced unit: it folds an accepted
+candidate into the base (preserving reads) and discards only candidates that were not accepted. The unsettled
+candidate is in `manure_payload_candidate_pieces`; include it and its checkpoint in backups.
+
+Payload writing units are capped at 16 MiB of BSON by conservative row sizes, besides the runtime limits above.
+Folding an accepted candidate reserves its deletion and both images of each replaced base piece. An unaccepted
+candidate is removed without fetching its bytes. All payload collections have only `_id` indexes; these keys
+do not change on replacement. Each physical deletion unit ends after its first nonempty batch: at most 62 base
+pieces, 2,048 file-length rows, or one version row, charging respectively 264 KiB, 8 KiB and 8 MiB + 512 bytes
+per row without fetching piece bytes. Detaching a head costs its own unit; truncation removes up to 62
+rightmost pieces and clips length in the same unit, then trims the boundary. An unfit row fails rather than
+retiring its version.
 
 Default limits admit 2 GiB per artifact. With a single file, 4 MiB chunks and sufficiently raised file, artifact,
 request-body and quota limits, the receipt admission permits up to 87,677,730,815 bytes (`20,904 × 4 MiB − 1`).
-At that ceiling a dense upload uses 20,904 chunk units; verification hashes the logical file in 4 MiB read
-units, and a full HTTP fetch issues 1,337,856 read units at 64 KiB each, in addition to opening the file.
-Payload deletion of that one version needs a head detach, 5,395 piece batches, one length batch and one
-version deletion (plus bounded probes); metadata units are separate. These are size limits and unit counts,
+At that ceiling a dense upload uses 20,904 byte units and as many compact checkpoints, plus up to one fold per
+chunk. Verification checks lengths in pages of 128 and hashes the logical file in 4 MiB read units. A full HTTP
+fetch issues 1,337,856 read units at 64 KiB each, in addition to opening the file. Payload deletion of that one
+version needs a head detach, 5,395 base-piece batches, one length batch and one version deletion, plus a fold
+if the final chunk is still a candidate (and bounded probes); metadata units are separate. These are size limits and unit counts,
 not a throughput guarantee: the service's request deadline and MongoDB's metadata unit deadline still apply,
 including during verification and recovery.
 

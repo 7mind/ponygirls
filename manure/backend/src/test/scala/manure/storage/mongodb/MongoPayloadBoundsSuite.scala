@@ -8,7 +8,7 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.util.Using
 
 final class MongoPayloadBoundsSuite extends ServerSuite:
-  import MongoPayloadRows.{Files as FileRows,Pieces,Versions}
+  import MongoPayloadRows.{CandidatePieces,Files as FileRows,Heads,Pieces,Versions,fileId,lengthRow,pointers}
 
   private val block = 256 * 1024
   private val chunk = 4 * 1024 * 1024
@@ -29,12 +29,12 @@ final class MongoPayloadBoundsSuite extends ServerSuite:
     val a = specimen(chunk.toLong+1,SecretCodec.sha256(Array[Byte](0) ++ data))
     val store = db.store()
     MongoPayloads.guarded(store,productionChunks).use { p => IO.blocking {
-      def rows = store.read(_.in(Pieces.collection).count(Query.all.filter,None))
+      def rows = store.read(_.in(CandidatePieces.collection).count(Query.all.filter,None))
       p.write(a,path,0L,fresh)
       assertEquals(rows,16L)
       val before = store.read(_.head)
       p.write(a,path,1L,data)
-      assertEquals(store.read(_.head)-before,1L)
+      assertEquals(store.read(_.head)-before,3L)
       assertEquals(rows,17L)
       intercept[IllegalArgumentException](p.write(a,path,0L,new Array[Byte](chunk+1)))
       assert(p.complete(a,false))
@@ -62,7 +62,7 @@ final class MongoPayloadBoundsSuite extends ServerSuite:
   database.test("sixty-two full pieces fit a deletion unit; sixty-three take two, before the file and version are removed") { db =>
     val store = db.store()
     MongoPayloads.guarded(store,productionChunks).use { p => IO.blocking {
-      for (pieces,units) <- Vector(62 -> 4L,63 -> 5L) do
+      for (pieces,units) <- Vector(62 -> 5L,63 -> 6L) do
         val size = block.toLong * pieces
         val a = specimen(size,"0" * 64)
         p.stage(a)
@@ -74,12 +74,63 @@ final class MongoPayloadBoundsSuite extends ServerSuite:
         val before = store.read(_.head)
         p.cleanup(a)
         assertEquals(store.read(_.head)-before,units)
-        for rows <- Vector(Pieces,FileRows,Versions) do assertEquals(store.read(_.in(rows.collection).count(Query.all.filter,None)),0L)
+        for rows <- Vector(Pieces,CandidatePieces,FileRows,Versions) do assertEquals(store.read(_.in(rows.collection).count(Query.all.filter,None)),0L)
+    }}.unsafeRunSync()
+  }
+
+  database.test("length verification checks the entries on both sides of a 128-file page") { db =>
+    val store = db.store()
+    val byte = Array[Byte](1)
+    val entries = Vector.tabulate(129)(n => ManifestEntry(s"folder/$n",false,1L,SecretCodec.sha256(byte)))
+    val a = specimen(129L,"0" * 64).copy(kind=ArtifactKind.Directory,fileCount=129,manifestJson=Manifest.encode(entries))
+    MongoPayloads.guarded(store,productionChunks).use { p => IO.blocking {
+      p.stage(a)
+      entries.take(128).foreach(e => p.write(a,e.path,0L,byte))
+      val exact = a.copy(manifestJson=Manifest.encode(entries.take(128)))
+      assert(p.structureComplete(exact,false))
+      assert(!p.structureComplete(a,false))
+      p.write(a,entries.last.path,0L,Array[Byte](2))
+      assert(p.structureComplete(a,false))
+      assert(!p.complete(a,false))
+      p.write(a,entries.last.path,0L,byte)
+      assert(p.complete(a,false))
+    }}.unsafeRunSync()
+  }
+
+  database.test("2,048 file lengths fit one cleanup step; 2,049 need two steps before retiring the version") { db =>
+    val store = db.store()
+    MongoPayloads.guarded(store,productionChunks).use { p => IO.blocking {
+      for (count,remainingByStep) <- Vector(2048 -> Vector(0L),2049 -> Vector(1L,0L)) do
+        val entries = Vector.tabulate(count)(n => ManifestEntry(s"file$n",false))
+          .map(_.copy(sha256=SecretCodec.sha256(Array.emptyByteArray)))
+        val a = specimen(0L,SecretCodec.sha256(Array.emptyByteArray))
+          .copy(kind=ArtifactKind.Directory,fileCount=count,manifestJson=Manifest.encode(entries))
+        p.stage(a)
+        // The metadata state after truncating these files to zero, then detaching the stage for collection.
+        val version = store.write { unit =>
+          val version = pointers(unit,a.id).stage.getOrElse(fail("no staged version"))
+          unit.admit(count,count)
+          unit.in(FileRows.collection).insertAll(entries.map(e => lengthRow(fileId(version,e.path),0L)))
+          Heads.delete(unit,a.id)
+          version
+        }
+        val before = store.read(_.head)
+        for remaining <- remainingByStep do
+          assert(p.collectStep(a.id,version))
+          store.read { unit =>
+            assertEquals(unit.in(FileRows.collection).count(Query.all.filter,None),remaining)
+            assert(unit.in(Versions.collection).get(version).nonEmpty)
+          }
+        assert(!p.collectStep(a.id,version))
+        store.read { unit =>
+          assertEquals(unit.in(Versions.collection).get(version),None)
+          assertEquals(unit.head-before,remainingByStep.size.toLong+1L)
+        }
     }}.unsafeRunSync()
   }
 
   database.test("truncation cannot delete a piece when its length update leaves no room; a later pass preserves the prefix") { db =>
-    val normal = ServerSuite.Limits.copy(unitDocuments=2,unitIndexEntries=2)
+    val normal = ServerSuite.Limits.copy(unitDocuments=4,unitIndexEntries=4)
     val cramped = normal.copy(unitDocuments=1,unitIndexEntries=1)
     val a = specimen(3L * block,"0" * 64)
     val data = Array.fill[Byte](block)(5)
@@ -91,6 +142,7 @@ final class MongoPayloadBoundsSuite extends ServerSuite:
     (run(normal) { p =>
       p.stage(a)
       (0L until a.totalBytes by block.toLong).foreach(p.write(a,path,_,data))
+      p.cleanupOrphans(Set(a.id))
     } *> run(cramped) { p =>
       val error = intercept[StorageFailure](p.truncateTo(a,path,block.toLong))
       assertEquals(StorageFailure.classOf(error),Some(StorageFailureClass.UnitTooLarge))

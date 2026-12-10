@@ -15,6 +15,8 @@ private[mongodb] object MongoPayloadRows:
   val Versions = new Documents("manure_payload_versions",Vector.empty)
   val Files = new Documents("manure_payload_files",Vector.empty)
   val Pieces = new Documents("manure_payload_pieces",Vector.empty)
+  val CandidatePieces = new Documents("manure_payload_candidate_pieces",Vector.empty)
+  val Chunks = new Documents("manure_payload_chunk",Vector.empty)
   val Claim = "writer"
   val Owner = "owner"
   val Stage = "stage"
@@ -31,7 +33,7 @@ private[mongodb] object MongoPayloadRows:
 
   def prepare(store: MongoStore): Unit =
     store.direct.prepare()
-    Vector(Claims,Heads,Versions,Files,Pieces).foreach(_.prepare(store))
+    Vector(Claims,Heads,Versions,Files,Pieces,CandidatePieces,Chunks).foreach(_.prepare(store))
 
   val KiB = 1024
   val MiB = KiB * KiB
@@ -45,6 +47,33 @@ private[mongodb] object MongoPayloadRows:
   val HeadRowBytes = 512L
   val VersionRowBytes = ManifestBytes + HeadRowBytes
   val PieceRowBytes = PieceBytes + PathRowBytes
+  val MaxChunkPieces = ReadBytes / PieceBytes + 1
+  val ChunkRowBytes = PathRowBytes
+
+  private val ChunkId = "chunk"
+  private val Token = "token"
+  private val Version = "version"
+  private val File = "file"
+  private val First = "first"
+  private val Count = "count"
+  private val Attach = "attach"
+  private val Accepted = "accepted"
+
+  final case class Chunk(token: String,version: String,file: String,first: Long,count: Int,
+                         length: Long,attach: Boolean,accepted: Boolean):
+    def row: BsonDocument = Doc(Id -> Doc.text(ChunkId),Token -> Doc.text(token),Version -> Doc.text(version),
+      File -> Doc.text(file),First -> Doc.long(first),Count -> Doc.int(count),Length -> Doc.long(length),
+      Attach -> Doc.flag(attach),Accepted -> Doc.flag(accepted))
+    def pieceIds: Vector[String] = Vector.tabulate(count)(i => pieceId(file,first+i))
+    def id: String = ChunkId
+  def chunk(unit: ReadUnit): Option[Chunk] = unit.in(Chunks.collection).get(ChunkId).map { doc =>
+    val row = Chunks.stored(doc)
+    val found = Chunk(row.text(Token),row.text(Version),row.text(File),row.long(First),row.int(Count),
+      row.long(Length),row.flag(Attach),row.flag(Accepted))
+    Require(found.file.startsWith(filePrefix(found.version)) && found.count >= 0 && found.count <= MaxChunkPieces &&
+      found.first >= 0 && found.first <= Long.MaxValue / PieceBytes && found.length >= 0,"unavailable")
+    found
+  }
 
   def tooLarge: StorageFailure = StorageFailure(StorageFailureClass.UnitTooLarge,None)
   def checkedManifest(json: String): Unit = Require(Exact.utf8(json).length <= ManifestBytes,"invalid-manifest")

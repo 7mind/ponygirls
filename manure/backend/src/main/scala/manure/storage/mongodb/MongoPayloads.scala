@@ -7,6 +7,8 @@ import java.security.MessageDigest
 import java.util.UUID
 import manure.*
 import org.bson.conversions.Bson
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
+import scala.util.control.NonFatal
 import ponygirls.mongodb.{Doc,MongoEndpoint,MongoLimits,MongoStore,Query,ReadUnit,WriteUnit}
 
 object MongoPayloads:
@@ -18,6 +20,10 @@ object MongoPayloads:
     MongoStore.resource(endpoint(main),MongoLimits.production,"manure-payloads").flatMap(guarded(_,limits))
 
   private[mongodb] def guarded(store: MongoStore,limits: Limits): Resource[IO,MongoPayloads] =
+    guarded(store,limits,() => (),() => ())
+
+  private[mongodb] def guarded(store: MongoStore,limits: Limits,beforeCheckpoint: () => Unit,
+      beforeReadback: () => Unit): Resource[IO,MongoPayloads] =
     Resource.make(IO.blocking {
       prepare(store)
       val owner = UUID.randomUUID().toString
@@ -25,16 +31,20 @@ object MongoPayloads:
         Require(unit.in(Claims.collection).get(Claim).isEmpty,"payload-store-locked")
         Claims.insert(unit,Doc(Id -> Doc.text(Claim),Owner -> Doc.text(owner)))
       }
-      new MongoPayloads(store,limits,owner)
+      new MongoPayloads(store,limits,owner,beforeCheckpoint,beforeReadback)
     })(payloads => IO.blocking(payloads.release()))
 
 /** A version owns a topology document, file lengths and sparse fixed-size byte blocks. Only the two pointers
   * are public; a version row also acts as the persistent retirement record until every dependent row is gone. */
-final class MongoPayloads private (store: MongoStore,limits: Limits,owner: String) extends Payloads:
+final class MongoPayloads private (store: MongoStore,limits: Limits,owner: String,
+    beforeCheckpoint: () => Unit,beforeReadback: () => Unit) extends Payloads:
   import MongoPayloadRows.*
 
   private var pins = Map.empty[String,Long]
   private var released = false
+  // If read-back itself failed, ordinary stage reads must not turn a failed call into observed progress.
+  // The next fenced maintenance/write unit reads the persistent decision before preserving or removing anything.
+  private var unresolvedCheckpoint = Option.empty[String]
   private def claimed(unit: ReadUnit): Unit =
     Require(unit.in(Claims.collection).get(Claim).exists(Claims.stored(_).text(Owner) == owner),"payload-store-locked")
   private def writing[A](work: WriteUnit => A): A =
@@ -53,12 +63,15 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
 
   private def ensureStage(unit: WriteUnit,a: Artifact,id: String,p: Pointers): String =
     p.stage.getOrElse {
-      checkedManifest(a.manifestJson)
-      val version = versionPrefix(id) + UUID.randomUUID().toString
-      Versions.insert(unit,Doc(Id -> Doc.text(version),Manifest -> Doc.text(a.manifestJson)))
+      val version = newVersion(unit,a,id)
       Heads.put(unit,p.copy(stage=Some(version)).row(id))
       version
     }
+  private def newVersion(unit: WriteUnit,a: Artifact,id: String): String =
+    checkedManifest(a.manifestJson)
+    val version = versionPrefix(id) + UUID.randomUUID().toString
+    Versions.insert(unit,Doc(Id -> Doc.text(version),Manifest -> Doc.text(a.manifestJson)))
+    version
   def stage(a: Artifact): Unit = synchronized {
     val id = artifactId(a.id)
     writing { unit => ensureStage(unit,a,id,pointers(unit,id)); () }
@@ -69,33 +82,48 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     manure.Manifest.decode(Versions.stored(marker).text(MongoPayloadRows.Manifest))
   private def manifestFile(unit: ReadUnit,version: String,path: String): Option[ManifestEntry] =
     versionManifest(unit,version).find(e => e.path == path && !e.directory)
-  private def size(unit: ReadUnit,version: String,entry: ManifestEntry): Option[Long] =
-    length(unit,fileId(version,entry.path)).orElse(Option.when(entry.size == 0)(0L))
+  private def visibleChunk(unit: ReadUnit): Option[Chunk] =
+    chunk(unit).filter(c => c.accepted && !unresolvedCheckpoint.contains(c.token))
+  private def size(unit: ReadUnit,file: String,entry: ManifestEntry,overlay: Option[Chunk]): Option[Long] =
+    overlay.filter(_.file == file).map(_.length).orElse(length(unit,file)).orElse(Option.when(entry.size == 0)(0L))
+
+  /** A byte unit may commit without returning. Its candidate is invisible until the compact checkpoint commits.
+    * After an unknown reply, confirm the exact attempt and phase instead of proceeding on a guess. */
+  private def observeCommit(token: String,accepted: Boolean)(work: => Unit): Unit =
+    try work
+    catch case error: StorageFailure if error.failureClass == StorageFailureClass.OutcomeUnknown =>
+      if accepted then unresolvedCheckpoint = Some(token)
+      val observed = try
+        beforeReadback()
+        store.read(unit => chunk(unit).exists(c => c.token == token && c.accepted == accepted))
+      catch case NonFatal(readFailure) =>
+        error.addSuppressed(readFailure)
+        false
+      if !observed then throw error
+      if accepted then unresolvedCheckpoint = None
 
   def write(a: Artifact,path: String,offset: Long,bytes: Array[Byte]): Unit = synchronized {
     manure.Manifest.path(path)
     require(offset >= 0 && bytes.length <= limits.chunkBytes && offset <= limits.maxFileBytes - bytes.length,"invalid write range")
     val id = artifactId(a.id)
-    writing { unit =>
+    val entry = a.manifest.find(e => !e.directory && e.path == path).getOrElse(throw DomainError("invalid-path"))
+    Require(offset <= entry.size - bytes.length,"invalid-range")
+    settleChunk((_,_) => true)
+    val token = UUID.randomUUID().toString
+    observeCommit(token,accepted=false) { writing { unit =>
       val p = pointers(unit,id)
-      val entry = a.manifest.find(e => !e.directory && e.path == path).getOrElse(throw DomainError("invalid-path"))
-      Require(offset <= entry.size - bytes.length,"invalid-range")
       val last = offset + bytes.length
-      val startBlock = offset / PieceBytes
-      val blocks = if bytes.isEmpty then 0L else (last-1L) / PieceBytes - startBlock + 1L
-      // New versions have no old piece images. For an existing stage count both images of any replacement.
-      // Piece keys and length-row keys never change, so each changed document costs only one index entry.
-      val byteCost = if p.stage.isEmpty then VersionRowBytes + 2 * HeadRowBytes + PathRowBytes + blocks * PieceRowBytes
-                     else 2 * (PathRowBytes + blocks * PieceRowBytes)
-      if byteCost > UnitBytes then throw tooLarge
-      val version = ensureStage(unit,a,id,p)
+      val first = offset / PieceBytes
+      val blocks = if bytes.isEmpty then 0 else ((last-1L) / PieceBytes - first + 1L).toInt
+      val byteCost = (if p.stage.isEmpty then VersionRowBytes else 0L) + ChunkRowBytes + blocks * PieceRowBytes
+      if blocks > MaxChunkPieces || byteCost > UnitBytes then throw tooLarge
+      val version = p.stage.getOrElse(newVersion(unit,a,id))
       val file = fileId(version,path)
-      val previousSize = size(unit,version,entry)
-      val nextSize = if bytes.isEmpty then previousSize.getOrElse(0L) else last.max(previousSize.getOrElse(0L))
-      val lengthWrite = !previousSize.contains(nextSize)
-      val changes = blocks + (if lengthWrite then 1L else 0L)
-      unit.admit(changes,changes)
+      val previousSize = size(unit,file,entry,None).getOrElse(0L)
+      val nextSize = if bytes.isEmpty then previousSize else last.max(previousSize)
+      unit.admit(blocks+1L,blocks+1L)
       val rows = unit.in(Pieces.collection)
+      val candidate = unit.in(CandidatePieces.collection)
       var done = 0
       while done < bytes.length do
         val at = offset + done
@@ -105,34 +133,75 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
         val previous = rows.get(key).fold(Array.emptyByteArray)(piece)
         val next = java.util.Arrays.copyOf(previous,math.max(previous.length,inPiece+count))
         Array.copy(bytes,done,next,inPiece,count)
-        rows.put(pieceRow(key,next))
+        candidate.insert(pieceRow(key,next))
         done += count
-      if lengthWrite then unit.in(Files.collection).put(lengthRow(file,nextSize))
-    }
+      unit.in(Chunks.collection).insert(Chunk(token,version,file,first,blocks,nextSize,p.stage.isEmpty,false).row)
+    }}
+    beforeCheckpoint()
+    observeCommit(token,accepted=true) { writing { unit =>
+      val c = chunk(unit).filter(c => c.token == token && !c.accepted).getOrElse(throw DomainError("unavailable"))
+      if c.attach then
+        val p = pointers(unit,id)
+        Require(p.stage.isEmpty,"unavailable")
+        Heads.put(unit,p.copy(stage=Some(c.version)).row(id))
+      Chunks.put(unit,c.copy(accepted=true).row)
+    }}
   }
 
-  private def fill(unit: ReadUnit,file: String,offset: Long,target: Array[Byte],start: Int,count: Int): Unit =
+  /** Read the persistent checkpoint in the same fenced unit that discards or folds in the candidate. A lost
+    * reply is not a deletion decision. Both the probe and the write budget are independent of file size. */
+  private def settleChunk(wanted: (ReadUnit,Chunk) => Boolean): Unit =
+    val settled = writing { unit =>
+      chunk(unit).filter(wanted(unit,_)).map { c =>
+        val expected = c.pieceIds
+        val found = unit.in(CandidatePieces.collection)
+          .all(keys(Query.all.filter,Sorts.ascending(Id),c.count+1)).map(CandidatePieces.stored(_).id)
+        Require(found == expected,"unavailable")
+        val docs = if c.accepted then 2L*c.count+2L else c.count+1L
+        // Accepted folding charges the candidate deletion and both images of the destination piece.
+        val bytes = (if c.accepted then 3L*c.count*PieceRowBytes+2*PathRowBytes else c.count*PieceRowBytes) + ChunkRowBytes
+        if bytes > UnitBytes then throw tooLarge
+        unit.admit(docs,docs)
+        val candidate = unit.in(CandidatePieces.collection)
+        if c.accepted then
+          val base = unit.in(Pieces.collection)
+          candidate.foreach(Query(Filters.in(Id,expected*))) { row => piece(row); base.put(row) }
+          unit.in(Files.collection).put(lengthRow(c.file,c.length))
+        if expected.nonEmpty then Require(candidate.deleteAll(Filters.in(Id,expected*)) == expected.size,"unavailable")
+        Require(unit.in(Chunks.collection).delete(c.id),"unavailable")
+        c.token
+      }
+    }
+    if settled == unresolvedCheckpoint then unresolvedCheckpoint = None
+
+  private def fill(unit: ReadUnit,file: String,offset: Long,target: Array[Byte],start: Int,count: Int,
+                   overlay: Option[Chunk]): Unit =
     if count > 0 then
       val until = offset + count
       val filter = between(pieceId(file,offset / PieceBytes),pieceId(file,(until-1L) / PieceBytes + 1L))
-      unit.in(Pieces.collection).foreach(Query(filter).sorted(Sorts.ascending(Id)).hinted(Sorts.ascending(Id))) { row =>
-        val base = pieceNumber(Pieces.stored(row).id) * PieceBytes
-        val bytes = piece(row)
-        val from = base.max(offset)
-        val end = (base + bytes.length).min(until)
-        if end > from then Array.copy(bytes,(from-base).toInt,target,start+(from-offset).toInt,(end-from).toInt)
-      }
+      def read(rows: Documents): Unit =
+        unit.in(rows.collection).foreach(Query(filter).sorted(Sorts.ascending(Id)).hinted(Sorts.ascending(Id))) { row =>
+          val base = pieceNumber(rows.stored(row).id) * PieceBytes
+          val bytes = piece(row)
+          val from = base.max(offset)
+          val end = (base + bytes.length).min(until)
+          if end > from then Array.copy(bytes,(from-base).toInt,target,start+(from-offset).toInt,(end-from).toInt)
+        }
+      read(Pieces)
+      if overlay.exists(_.file == file) then read(CandidatePieces)
 
   def receiptValid(a: Artifact,r: Receipt): Boolean = synchronized {
     if r.artifactId != a.id || r.length <= 0 || r.length > limits.chunkBytes || r.offset < 0 then false
     else store.read { unit =>
       pointers(unit,artifactId(a.id)).stage.exists { version =>
         manifestFile(unit,version,r.path).exists { entry =>
-          size(unit,version,entry).exists { length =>
+          val file = fileId(version,r.path)
+          val overlay = visibleChunk(unit)
+          size(unit,file,entry,overlay).exists { length =>
             if r.offset > length || r.length > length-r.offset then false
             else
               val bytes = new Array[Byte](r.length.toInt)
-              fill(unit,fileId(version,r.path),r.offset,bytes,0,bytes.length)
+              fill(unit,file,r.offset,bytes,0,bytes.length,overlay)
               SecretCodec.sha256(bytes) == r.sha256
           }
         }
@@ -146,6 +215,7 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     require(end >= 0,"invalid file size")
     manure.Manifest.path(path)
     val id = artifactId(a.id)
+    settleChunk((_,c) => artifactOf(c.version) == id && c.file == fileId(c.version,path))
     def step(unit: WriteUnit): Boolean = pointers(unit,id).stage.exists { version =>
       val file = fileId(version,path)
       length(unit,file).filter(_ > end).exists { size =>
@@ -179,42 +249,49 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     val entries = a.manifest
     val found = store.read { unit =>
       val p = pointers(unit,artifactId(a.id))
-      (if live then p.live else p.stage).flatMap { version =>
-        val declared = versionManifest(unit,version)
-        val byPath = declared.map(e => e.path -> e).toMap
-        val paths = scala.collection.immutable.TreeSet.from(byPath.keys)
-        def directory(path: String): Boolean =
-          val prefix = path + "/"
-          byPath.get(path).exists(_.directory) || paths.rangeFrom(prefix).headOption.exists(_.startsWith(prefix))
-        val lengths = unit.in(Files.collection).all(Query(within(filePrefix(version))).hinted(Sorts.ascending(Id)))
-          .map(Files.stored).map(row => row.id -> row.long(Length)).toMap
-        val matches = entries.forall { entry =>
-          if entry.directory then directory(entry.path)
-          else byPath.get(entry.path).exists { e =>
-            !e.directory && lengths.get(fileId(version,e.path)).orElse(Option.when(e.size == 0)(0L)).contains(entry.size)
-          }
-        }
-        Option.when(matches)(version)
+      (if live then p.live else p.stage).map { version =>
+        (version,versionManifest(unit,version),visibleChunk(unit).filter(_.version == version))
       }
     }
-    found.exists(version => !hashes || entries.forall(e => e.directory || digest(fileId(version,e.path),e.size) == e.sha256))
+    // The adapter monitor keeps this selected version unchanged across structure and digest read units.
+    found.exists { (version,declared,overlay) =>
+      val byPath = declared.map(e => e.path -> e).toMap
+      val paths = scala.collection.immutable.TreeSet.from(byPath.keys)
+      def directory(path: String): Boolean =
+        val prefix = path + "/"
+        byPath.get(path).exists(_.directory) || paths.rangeFrom(prefix).headOption.exists(_.startsWith(prefix))
+      val types = entries.forall(e => if e.directory then directory(e.path) else byPath.get(e.path).exists(!_.directory))
+      types && entries.iterator.filterNot(_.directory).grouped(ScanPage).forall { batch =>
+        val files = batch.map(e => fileId(version,e.path))
+        val lengths = store.read { unit =>
+          unit.in(Files.collection).all(Query(Filters.in(Id,files*)).hinted(Sorts.ascending(Id)))
+            .map(Files.stored).map(row => row.id -> row.long(Length)).toMap
+        }
+        batch.iterator.zip(files).forall { (entry,file) =>
+          overlay.filter(_.file == file).map(_.length).orElse(lengths.get(file))
+            .orElse(Option.when(byPath(entry.path).size == 0)(0L)).contains(entry.size)
+        }
+      } && (!hashes || entries.forall(e => e.directory || digest(fileId(version,e.path),e.size,overlay) == e.sha256))
+    }
   }
 
-  private def digest(file: String,size: Long): String =
+  private def digest(file: String,size: Long,overlay: Option[Chunk]): String =
     val sha = MessageDigest.getInstance("SHA-256")
     var offset = 0L
     while offset < size do
       val bytes = new Array[Byte](math.min(ReadBytes.toLong,size-offset).toInt)
-      store.read(fill(_,file,offset,bytes,0,bytes.length))
+      store.read(fill(_,file,offset,bytes,0,bytes.length,overlay))
       sha.update(bytes)
       offset += bytes.length
     SecretCodec.hex(sha.digest())
 
   def publish(a: Artifact,fault: String => Unit): Unit = synchronized {
+    val id = artifactId(a.id)
+    settleChunk((_,c) => !c.accepted && artifactOf(c.version) == id)
     writing { unit =>
-      val id = artifactId(a.id)
       val p = pointers(unit,id)
       Require(p.stage.nonEmpty,"unavailable")
+      Require(!chunk(unit).exists(c => p.stage.contains(c.version) && unresolvedCheckpoint.contains(c.token)),"unavailable")
       Heads.put(unit,Pointers(None,p.stage).row(id))
     }
   }
@@ -244,10 +321,12 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
       if next.empty then Heads.delete(unit,id)
       else Heads.put(unit,next.row(id))
   }
-  private def collect(id: String,version: String): Unit =
-    def step(unit: WriteUnit): Boolean =
+  private[mongodb] def collectStep(id: String,version: String): Boolean = synchronized {
+    writing { unit =>
+      Require(artifactOf(version) == id,"unavailable")
       if pins.contains(version) || pointers(unit,id).contains(version) then false
       else
+        Require(!chunk(unit).exists(_.version == version),"unavailable")
         val range = within(filePrefix(version))
         val order = Sorts.ascending(Id)
         def remove(rows: Documents,bytes: Long): Boolean =
@@ -259,7 +338,10 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
           unit.admit(1,Versions.entries)
           Require(unit.in(Versions.collection).delete(version),"unavailable")
           false
-    while writing(step) do ()
+    }
+  }
+  private def collect(id: String,version: String): Unit =
+    while collectStep(id,version) do ()
 
   private def scan(range: Bson)(each: String => Unit): Unit =
     var after = Option.empty[String]
@@ -275,10 +357,12 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
   def cleanup(a: Artifact): Unit = cleanup(a,live=true)
   private def cleanup(a: Artifact,live: Boolean): Unit = synchronized {
     val id = artifactId(a.id)
+    settleChunk((unit,c) => artifactOf(c.version) == id && (live || !c.accepted || !pointers(unit,id).live.contains(c.version)))
     detach(id,live)
     scan(within(versionPrefix(id)))(collect(id,_))
   }
   def cleanupOrphans(known: Set[String]): Unit = synchronized {
+    settleChunk((_,_) => true)
     scan(Query.all.filter) { version =>
       val id = artifactOf(version)
       if !known(id) then detach(id,true)
@@ -292,7 +376,7 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     val version = store.read { unit =>
       claimed(unit)
       pointers(unit,artifactId(a.id)).live.filter { version =>
-        manifestFile(unit,version,path).exists(e => size(unit,version,e).contains(entry.size))
+        manifestFile(unit,version,path).exists(e => size(unit,fileId(version,path),e,visibleChunk(unit)).contains(entry.size))
       }.getOrElse(throw DomainError("unavailable"))
     }
     pins = pins.updated(version,pins.getOrElse(version,0L) + 1L)
@@ -314,7 +398,7 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
       var done = 0
       while done < bytes.length do
         val count = math.min(ReadBytes,bytes.length-done)
-        store.read(fill(_,file,offset+done,bytes,done,count))
+        store.read(unit => fill(unit,file,offset+done,bytes,done,count,chunk(unit).filter(_.accepted)))
         done += count
       bytes
     }
