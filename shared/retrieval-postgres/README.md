@@ -97,7 +97,7 @@ An over-budget legal header/leaf/page/scope, or PostgreSQL's physical B-tree tup
 2,704 B B-tree entry limit on the pinned build; valid 8,192 B source keys need not fit after compression. The port's
 logical count cap remains 100,000 (`invalid` above it). PostgreSQL imposes no combined byte or change-count quota
 of its own; its role timeouts still apply (`nix/tests/shared-postgres.nix`: statement 1,000 ms, lock 250 ms, idle in
-transaction 1,000 ms). These budgets are logical input charges, not WAL/latency/TOAST measurements. Split a longer or more fragmented
+transaction 1,000 ms); the adapter adds no cumulative wall-clock limit to the bounded append. These budgets are logical input charges, not WAL/latency/TOAST measurements. Split a longer or more fragmented
 carry into consecutive units; an over-budget append does not pin new origins or advance the prefix.
 
 For T4D's largest observed shape (80,096 pieces), take its synthetic 1,300/220/80-byte, three-segment profile
@@ -111,7 +111,23 @@ postings, wider vectors/segments or metadata require charging the actual part an
 Run the comparative measurement with `nix develop .#chronicle --command bash shared/retrieval-postgres/scripts/measure-carry.sh`.
 It stages a 79,760-piece parent, then installs the same 80,096-piece child twice: five carries and one fresh leaf,
 versus 201 fresh leaves. Canonical digest preparation and parent setup are outside child timing. Both children still
-seal every range; digest and exact ID verification are not skipped.
+seal every range; digest and exact ID verification are not skipped. Four carry boundaries cut existing origin leaves,
+so the carried version seals 205 ranges, versus 201 for the whole version.
+
+Measured 10 December 2026 on an owned loopback PostgreSQL 18.7 cluster (GraalVM CE 25.0.5.0.3,
+`fsync` and `synchronous_commit` on), in that order. Times include commits; bytes are WAL inserted, including
+full-page images, not the size of the retained heap or a bound on physical I/O. Stage includes metadata and
+attempt begin and every append, but not the common incarnation creation.
+
+| Phase | Carried: units / WAL bytes / seconds | Whole: units / WAL bytes / seconds |
+|---|---:|---:|
+| Stage | 8 / 2,516,568 / 13.546 | 203 / 688,548,904 / 157.116 |
+| Seal | 205 / 73,443,480 / 51.084 | 201 / 84,486,072 / 55.590 |
+| Install | 1 / 2,160 / 0.017 | 1 / 9,968 / 0.016 |
+| Total | 214 / 75,962,208 / 64.646 | 405 / 773,044,944 / 212.722 |
+
+The carried child wrote 336 payload rows; the whole child wrote 80,096. This is a measurement of the stated
+synthetic shape, not a production latency guarantee.
 
 ## Lexical layout (v6)
 
