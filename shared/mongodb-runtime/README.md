@@ -210,20 +210,25 @@ experiments 05 and 07 to 11):
 - the plain server does not start in the Nix build sandbox, which has no `/sys`: its allocator aborts
   (`nix/tests/sandboxed-mongod.nix` gives it the one file it reads).
 
-On the same MongoDB version, the runtime's read-only commit replaced its abort (one command to end the
-transaction in either version). On healthy owned loopback sets, with no workload writes after setup, the table is
-milliseconds per unit through the Scala runtime. Each cell is the median of five batch medians of 1,000 units
-after 2,000 warm-up units per shape; the five-read unit makes five point reads in one snapshot.
+`nix develop .#chronicle --command bash shared/mongodb-runtime/scripts/measure-read-commit.sh` uses one driver JVM
+per healthy owned topology, the store's settings, 2,000 warm-up units per read shape, then 30 alternating A/B
+pairs of 500 units per round and 30 A/A control pairs. A aborts and B commits; timings are milliseconds, A/B are
+medians of round medians, differences are paired round-median differences (median [p10, p90]), and p99 is pooled
+across rounds for each variant.
 
-| Replica set | One read, abort | One read, commit | Five reads, abort | Five reads, commit |
-|---|---:|---:|---:|---:|
-| One member | 0.223 | 2.606 | 0.611 | 3.324 |
-| Three members | 0.163 | 4.396 | 0.460 | 5.340 |
+| Members | Reads | A / B | B−A [p10, p90] | A/A difference [p10, p90] | p99 A / B | One-minute load, start → end |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 0.225 / 1.822 | 1.640 [1.341, 2.127] | 0.000 [−0.055, 0.033] | 0.836 / 20.993 | 78.07 → 72.52 |
+| 1 | 5 | 0.430 / 1.612 | 1.204 [0.809, 1.962] | 0.009 [−0.123, 0.123] | 1.565 / 17.804 | 72.52 → 68.16 |
+| 3 | 1 | 0.180 / 1.403 | 1.235 [1.096, 1.485] | −0.005 [−0.028, 0.016] | 0.565 / 9.429 | 62.87 → 51.33 |
+| 3 | 5 | 0.460 / 1.896 | 1.416 [1.219, 1.859] | 0.004 [−0.049, 0.073] | 1.316 / 13.961 | 51.33 → 52.06 |
 
-On the 128-CPU host, the one-minute load from start to finish was 19–29 and 29–28 before, 77–66 and 66–132
-after (one and three members respectively). These are observed elapsed costs, not isolated estimates of the
-commit's overhead under matched host load. With lagging secondaries a read can wait for majority acknowledgment
-up to the commit bound on a primary that stays up; the healthy-set medians do not measure that wait.
+A read-only commit [writes an oplog no-op](https://github.com/mongodb/mongo/blob/r8.3.17/src/mongo/db/transaction/transaction_participant.cpp#L2299-L2301)
+and waits for its journal durability, triggering a flush rather than waiting for the 100 ms `journalCommitInterval`
+tick: single-member `serverStatus` reported 368 ms of write-concern wait and 348.910 ms in 500 WiredTiger log
+syncs for 500 commits, versus no wait or log syncs for 500 aborts in the diagnostic batch.
+With lagging secondaries a read can wait for majority acknowledgment up to the commit bound on a primary that
+stays up; the healthy-set medians do not measure that wait.
 
 ## Tests
 
