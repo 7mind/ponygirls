@@ -146,8 +146,10 @@ existing rows and postings; they add no row kinds and do not change ordinary `se
   the prepared predicate and integer credit on the exact stored frequencies and positions. For `BoundedPieces`
   it probes through 200,001 matches and takes eight by ordinal per source only above 200,000. It selects and
   pages groups using the best retained score; the cut preserves the exact source total.
-- **Semantic rank** joins compatible publications by stage to their stored Float32 vectors and compares widened
-  cosine distances exactly, without ANN. It cuts nearest chunks or nearest distinct sources. `Completed`
+- **Semantic rank** joins compatible publications by stage to their stored vectors, without ANN. It cuts nearest
+  chunks or nearest distinct sources. Both the stored and query Float32 components are widened to Float64 before
+  ClickHouse's `cosineDistance`, which accumulates the dot product and squared norms in Float64; every cut uses
+  that same computed distance (clamped to [0, 2]), so near-ties need not agree with another store. `Completed`
   independently compares the manifest's admitted piece count and the readable vector join in the same statement;
   the final leg is counted before exclusions. An unreadable required piece or short leg is `unavailable/incomplete`.
 - **Hybrid rank** also cuts an independent exact word window from the requested publication reach. The bounded
