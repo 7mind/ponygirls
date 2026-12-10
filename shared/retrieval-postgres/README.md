@@ -131,6 +131,70 @@ attempt begin and every append, but not the common incarnation creation.
 The carried child wrote 336 payload rows; the whole child wrote 80,096. This is a measurement of the stated
 synthetic shape, not a production latency guarantee.
 
+### Statement counts for Manifest writes
+
+`ManifestStatementTest` counts completed SQL statements from PostgreSQL's `CommandComplete` protocol events,
+as received by pgjdbc. This includes repeated executions, `SAVEPOINT` and `RELEASE`, pgjdbc's isolation-level
+queries, and implicit `BEGIN` in the first call of each caller transaction. Setup, commits between calls, and
+caller authority SQL are excluded. Chronicle's first head uses a namespace bound at startup, 20 description
+pairs (12 tags), and ten unembedded value chunks. Its calls all share one caller transaction. The vector
+versions commit after begin, each part, each seal, and install; their extra `BEGIN` commands are counted there.
+
+| Call | First head, before → after | Replacement, before → after | 16 vectors, before → after | 1,024 vectors, before → after | 16-range carry, before → after |
+|---|---:|---:|---:|---:|---:|
+| `incarnation` | 2 → 2 | 2 → 2 | 2 → 2 | 2 → 2 | 2 → 2 |
+| `createIncarnation` | 10 → 7 | — | 10 → 7 | 10 → 7 | — |
+| `manifestHead` | 1 → 1 | 1 → 1 | 1 → 1 | 1 → 1 | 1 → 1 |
+| `beginDescription` | 12 → 10 | 12 → 10 | 12 → 10 | 12 → 10 | 12 → 10 |
+| `appendDescription` | 12 → 7 | 12 → 7 | 12 → 7 | 12 → 7 | 12 → 7 |
+| `beginStage` | 16 → 13 | 16 → 13 | 16 → 13 | 16 → 13 | 18 → 15 |
+| `stagePart` | 16 → 13 | 16 → 13 | 17 → 14 | 17 → 14 each × 2 | 34 → 32 |
+| `sealStage`, intermediate | — | — | — | 15 → 12 | 15 → 12 each × 15 |
+| `sealStage`, final | 16 → 13 | 16 → 13 | 17 → 14 | 17 → 14 | 18 → 15 |
+| `installStage` | 16 → 11 | 22 → 12 | 17 → 12 | 17 → 12 | 23 → 13 |
+| Executed total | 101 → 77 | 97 → 71 | 104 → 80 | 136 → 106 | 345 → 275 |
+
+The 768-dimensional fixture uses exact `1.0` components and fixed-width IDs. At 9,641 prepared bytes per
+piece (6,144 offered bytes and 3,073 vector-text bytes), 870 fit the 8 MiB leaf; the 1,024-piece version uses
+870 + 154. The 3- and 768-dimensional versions had identical counts, as did vector leaves with 16, 154, and
+870 pieces. The 16,384-piece carry uses 3 dimensions: 16 ordinary 1,024-piece origins would exceed the unchanged
+per-leaf cap at 768 dimensions. The lane pins that same 16-range SQL path with 16 pieces per origin; the
+full-size carry gave identical counts.
+
+The lock order is unchanged. The lexical marker is locked before the mutation savepoint, then the source
+advisory guard, then any owner guards in key order. Fresh reads stay separate from the acquisition of those
+guards: a statement snapshot taken *before* successful acquisition might miss the previous writer's commit.
+The row-write order after those guards is also unchanged:
+
+- Create binds an unbound marker before the incarnation write; an already locked, compatible marker needs no second lookup.
+- Description writes the draft or writes page → pairs → draft progress. Begin-stage inserts the attempt, takes
+  the parent FK lock if applicable, records the latest version, then assigns the description. Replacement
+  attempts retire the old attempt first, as before.
+- Whole append writes origin → pieces → range → stage progress. Carry writes ranges (including their
+  existing-origin FK locks) → replay record (range FK) → stage progress. Carry still reads one origin slice
+  per statement rather than buffering up to the whole append. Seal inserts exact IDs before stage checkpoint
+  and parent release; the final metadata check stays after duplicate detection and before the checkpoint.
+- Install writes head → version receipt → old stage retirement → attached description retirement and its queue
+  record → stage queue record if unpinned; a distinct old head description is retired last. No pairs or pieces
+  are read by the switch. Expiry still uses the database clock after validation when a deadline exists.
+
+Probes and proofs remain at their original validation/write boundaries. Ordered `RETURNING` chains combine
+writes with dependencies without changing which rows are locked or the stored data; the savepoint and joint
+scope failure paths are unchanged. Existing PostgreSQL and memory contract cases run unchanged in the lane.
+
+To reproduce, run `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestStatementMeasurement`
+via `bash scripts/backend-sbt.sh` in `nix develop .#chronicle`, pointing `CHRONICLE_TEST_JDBC` at an owned
+cluster with the lane's defaults. Pass `--counts-only` to omit the timing run. The program measures 1,000 new heads per repetition, one committed
+transaction per head on one connection after 200 warmup heads. On PostgreSQL 18.7 with `fsync`,
+`synchronous_commit`, and `full_page_writes` on, the before/after medians were 13.241/13.517 s; this did not
+show a wall-time improvement. Each sample includes its one-minute load at start and finish:
+
+| Before seconds (load start → finish) | After seconds (load start → finish) |
+|---:|---:|
+| 12.879 (55.74 → 64.60) | 13.517 (48.53 → 48.85) |
+| 13.763 (64.60 → 58.36) | 15.593 (48.85 → 50.14) |
+| 13.241 (58.36 → 60.00) | 11.111 (50.14 → 49.55) |
+
 ## Held publication maintenance (E13 / v10)
 
 Migration 10 adds the restore binding to the stage header and the legacy tie flag and nullable ordinal to the

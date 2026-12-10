@@ -126,7 +126,13 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val g=guard(lock); requireRule(one(c,g.sql,g.args*)(_.getBoolean(1)).contains(true))
   }
   private[postgres] def checkManifest(c: Connection,lock: Boolean): Unit = {
-    transaction(c); RetrievalChecks(isManifest,"config","operation requires Manifest layout"); checkRule(c,lock)
+    manifestMarker(c,lock)
+    ()
+  }
+  private[postgres] def manifestMarker(c: Connection,lock: Boolean): Boolean = {
+    transaction(c); RetrievalChecks(isManifest,"config","operation requires Manifest layout")
+    val g=guard(lock)
+    one(c,g.sql,g.args*) { r => requireRule(r.getBoolean("rule_ok")); r.getBoolean("rule_bound") }.get
   }
   private[postgres] def checkedManifestOne[A](c: Connection,sql: String,args: Value*)(read: ResultSet => A): Option[A] = {
     transaction(c); checkedOne(c,false,sql,args*)(read)
