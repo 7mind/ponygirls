@@ -218,7 +218,8 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         exec(c,s"SET LOCAL search_path TO $schema,public")
         exec(c,"CREATE TEMP TABLE earlier_rank_write (n int)")
         exec(c,"INSERT INTO earlier_rank_write VALUES (1)")
-        val query=request(reader)
+        val r=request(reader)
+        val query=if(phase=="count") r.copy(scope=r.scope.copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("active"))))) else r
         val fault=RankCompletionTrace.connection(c,sql => {
           if(sql.startsWith("DECLARE ") && RankCompletionTrace.phase(sql)==phase) {
             assert(sql.contains(expression))
@@ -230,7 +231,8 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         assertEquals(rows(c,"SELECT n FROM earlier_rank_write")(_.getInt(1)),List(1))
         assertEquals(exec(c,"INSERT INTO earlier_rank_write VALUES (2)"),1)
         val found=approx.rank(c,query,Some(vector))
-        assertEquals(found.legRows,Some(if(phase=="finish") window.toLong else 0L))
+        if(phase=="count") assertEquals(found,exact.rank(c,query,Some(vector)))
+        else assertEquals(found.legRows,Some(window.toLong))
       }
     }
   }
