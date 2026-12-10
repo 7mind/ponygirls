@@ -17,6 +17,7 @@ private[chronicle] object PiecesPreparationContract {
   lazy val WidePiece: String = " "*(4*1024*1024)+"very wide piece"
   trait Fixture {
     def archive: SessionArchive & SessionReads
+    def competing: SessionArchive
     def read[A](work: PublicationPieces => A): A
     def joined[A](work: (Journal,RetrievalUnit) => A): A
     /** Test-only stops, on the actual retrieval mutation or just before the journal write. */
@@ -325,7 +326,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
           assert(!f.afterCommit(() => if(held.isEmpty) {
             held=history(f,Key(candidate.sessionId,f.staged(candidate))).lastOption
             val other=middle.get
-            assert(f.archive.publishProblems(other,rows(other,1,List(1.0,0.0,0.0))))
+            assert(f.competing.publishProblems(other,rows(other,1,List(1.0,0.0,0.0))))
           })(f.archive.publishProblems(candidate,supplied)))
           assertEquals(f.job(candidate.jobId),JobState.Running)
           assert(f.abandoned(held.get.key))
@@ -364,7 +365,7 @@ abstract class PiecesPreparationContract(backend: PiecesPreparationContract.Back
         f.archive.ingest(Owner,request(2,Some(source.source),1))
         val next=f.overlapping(old)(claim(f,config))
         assertEquals(next.revision,2)
-        assert(f.archive.publishProblems(next,rows(next,2,List(1.0,0.0,0.0))))
+        assert(f.competing.publishProblems(next,rows(next,2,List(1.0,0.0,0.0))))
         newer=Some(f.archive.session(Owner,receipt.sessionId).view)
       })(f.archive.publishProblems(old,supplied)))
       assertEquals((f.job(old.jobId),f.verdict(old.jobId)),(JobState.Failed,Some(Jobs.supersededRevision)))

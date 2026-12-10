@@ -81,6 +81,8 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
 
   private final class Fixture(store: PostgresStore,db: Database,probe: Probe) extends PiecesPreparationContract.Fixture {
     val archive=new PostgresArchive(db,store.config)
+    // The test observes physical COMMIT before the original callback releases its lane permit.
+    def competing: SessionArchive = store.postgres
     def read[A](work: PublicationPieces => A): A = store.db.transaction(c => work(new PostgresPublicationPieces(c)))
     def joined[A](work: (Journal,RetrievalUnit) => A): A = store.db.searchUnits.writePublicationJoined { (c,_,pieces,_) =>
       work(new PostgresPiecesPreparation(c),pieces)

@@ -25,6 +25,7 @@ private object MemoryPiecesPreparationFixture extends PiecesPreparationContract.
   private final class Archive(config: Config,catalog: IndexProfileCatalog,clock: StoreClock,form: MemoryVectorForm)
       extends MemoryArchive(config,catalog,clock,form) with PiecesPreparationContract.Fixture {
     def archive: SessionArchive & SessionReads = this
+    def competing: SessionArchive = this
     private var mutation: String => Unit = _ => ()
     private var committed: () => Unit = () => ()
     private var fault=Option.empty[ReaderFault]
