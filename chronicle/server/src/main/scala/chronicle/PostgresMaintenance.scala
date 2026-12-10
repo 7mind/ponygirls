@@ -8,8 +8,9 @@ import scala.concurrent.duration.FiniteDuration
 /** [[StorageMaintenance]] on PostgreSQL, the upkeep of the epoch layout and of the generations (append-only ingest spec
   * §3, §4.6; ingest-limits spec §5.2.4, §5.2.5, §5.6.2): clears the head-candidate mask of superseded epochs' fragments,
   * then marks them pruned; deletes the epochs of purged sources; sweeps part uploads (expires passed leases, deletes the
-  * staging of attempts that ended, deletes old terminal attempts); merges the fragment trigram index's pending list;
-  * deletes the staged generations no run will continue; completes the retirement of replaced lineages, replaced
+  * staging of attempts that ended, deletes old terminal attempts); merges the fragment trigram index's pending list
+  * and marks the revisions' rows that a later publication of their session superseded ([[SupersededRevisions]];
+  * migration 045); deletes the staged generations no run will continue; completes the retirement of replaced lineages, replaced
   * generations' search rows, explicitly retired generations' derived rows and superseded ranges of search rows; removes
   * the embedding parts of ended runs with the references that name them ([[IndexCheckpoints]], ''What is kept''). A
   * retirement of search rows takes the vectors of their chunks with them (`ch_chunks.embedding` becomes NULL; migration
@@ -23,7 +24,11 @@ import scala.concurrent.duration.FiniteDuration
   * parts has bounds of its own, because a part is large (its vectors as text, out of line): a statement removes at most
   * `partsPerStatement` parts, and a pass makes at most `statementsPerPass` such statements, so an archive that holds
   * many parts of ended runs (the first passes of the release that began to remove them) loses them over many passes,
-  * a bounded amount of write-ahead log a pass; a pass that removed any logs their number in one line.
+  * a bounded amount of write-ahead log a pass; a pass that removed any logs their number in one line. The marking of
+  * superseded revisions is bounded likewise, because each mark is a new version of its row: a statement marks at
+  * most `marksPerStatement` rows, and a pass makes at most `markStatementsPerPass` such statements, so an archive
+  * whose superseded rows are not marked (after the release that began to mark them) has them marked over several
+  * passes; a pass that marked any logs their number in one line.
   *
   * How the port's guarantees are kept here: a writer's rows are passed by (`FOR UPDATE SKIP LOCKED`) or its source is
   * left for a later pass (the try of the source's ingest lock, `pg_try_advisory_xact_lock`); a retry and the sweep of a
@@ -36,7 +41,9 @@ import scala.concurrent.duration.FiniteDuration
   * that meets a retirement naming such chunks leaves it queued and says so in one warning line (`retire`); a removal
   * of embedding parts locks no job and no source (a run that has ended
   * stays ended) and waits for no row: a part, or a reference to one, that another transaction holds is passed by for a
-  * later pass (`IndexCheckpoints.removeEnded`); the delete guard of migration 024 refuses the deletion of a row below a count
+  * later pass (`IndexCheckpoints.removeEnded`); a marking of superseded revisions locks no source and no generation
+  * (a mark that is right stays right, [[SupersededRevisions]]) and waits for no row either: a row that another
+  * transaction holds (another marking, a purge that deletes it) is passed by for a later pass; the delete guard of migration 024 refuses the deletion of a row below a count
   * of a revision of its epoch, behind the floors the sweeps compute; a merge that the statement timeout cuts off fails
   * the pass. The last statement of an abandoned staged generation's removal deletes its row of `ch_generations`, and
   * migration 009's trigger on that table advances the security epoch in that transaction: what the port says the
@@ -52,7 +59,10 @@ import scala.concurrent.duration.FiniteDuration
   * start locks none of those tables exclusively but in the transaction that creates them (migration 044 the queue
   * and, at its first application alone, `ch_embedding_spaces`; the start that registers a space its two tables), so a
   * unit's order of tables crosses no order of a start's. */
-final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration) extends StorageMaintenance {
+final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration,marksPerStatement: Int,markStatementsPerPass: Int) extends StorageMaintenance {
+  /** The production bounds of the marking of superseded revisions. */
+  def this(db: Database,logger: logstage.IzLogger,partsPerStatement: Int,statementsPerPass: Int,vectorsPerStatement: Int,vectorLockWait: FiniteDuration) =
+    this(db,logger,partsPerStatement,statementsPerPass,vectorsPerStatement,vectorLockWait,PostgresMaintenance.rowsPerStatement,PostgresMaintenance.markStatementsPerPass)
   /** The production bounds of the removal of embedding parts and of the erasure of unreferenced vectors. */
   def this(db: Database,logger: logstage.IzLogger) = this(db,logger,PostgresMaintenance.partsPerStatement,PostgresMaintenance.statementsPerPass,TextVectorErasure.vectorsPerStatement,TextVectorErasure.vectorLockWait)
   import PostgresMaintenance.rowsPerStatement
@@ -79,9 +89,32 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     * through the index scans that pending list: the pass merges it (with `maintenance_work_mem`) so that the cost ends one
     * interval after the last write. It merges until the list is empty, what writers append meanwhile included; a writer
     * whose insert crosses the limit meanwhile leaves its own merge to it instead of waiting. A merge the statement timeout
-    * cuts off fails the pass, and the next pass merges the list again. */
+    * cuts off fails the pass, and the next pass merges the list again.
+    *
+    * Then the marks of superseded revisions ([[markSuperseded]]), in transactions of their own behind the merge's:
+    * what changes is which rows the index of the unmarked rows holds, and no answer of any port. */
   def tune: IO[Unit] =
-    transaction(c => Sql.one(c,"SELECT gin_clean_pending_list('ch_epoch_fragments_lower_trgm')")(_.getLong(1))).void
+    transaction(c => Sql.one(c,"SELECT gin_clean_pending_list('ch_epoch_fragments_lower_trgm')")(_.getLong(1))).void *> markSuperseded
+  /** The marks of superseded revisions, of every session ([[SupersededRevisions]]; migration 045): the rows below
+    * their session's published revision that are not marked. They are what the worker's retirement did not mark
+    * right after its switch (PostgresArchive.retire): the publications of a release before the migration, a worker
+    * that stopped between its switch and its retirement, a retirement that failed, a row that a marking passed
+    * over. Marking units ([[SupersededRevisions.mark]]) one after another, each a transaction of its own of at most
+    * `marksPerStatement` rows, at most `markStatementsPerPass` of them, until one marks fewer rows than
+    * `marksPerStatement` (none are left, or it passed some over); the next pass goes on. A pass so marks at most
+    * `marksPerStatement` times `markStatementsPerPass` rows. A unit that finds nothing to mark changes no row. A
+    * unit that fails changed nothing: it fails the step, which ends the pass (the steps after `tune` do not run in
+    * it), and is not made again within the pass. What the pass marked is logged in one line, also when a later unit
+    * of it failed. */
+  private def markSuperseded: IO[Unit] = {
+    def logged(rows: Int): IO[Unit] = IO.whenA(rows>0)(IO(logger.info(s"superseded revisions marked rows=$rows")))
+    def units(left: Int,rows: Int): IO[Unit] =
+      if(left==0) logged(rows)
+      else transaction(SupersededRevisions.mark(_,None,marksPerStatement)).handleErrorWith(failure => logged(rows) *> IO.raiseError(failure)).flatMap { marked =>
+        if(marked==marksPerStatement) units(left-1,rows+marked) else logged(rows+marked)
+      }
+    units(markStatementsPerPass,0)
+  }
 
   /** A staged generation whose job ended, was retried as another run or completed elsewhere is marked abandoned under
     * its job row's lock (a retry waits, and its run starts a new generation), then deleted in bounded statements. */
@@ -201,6 +234,10 @@ object PostgresMaintenance {
   val partsPerStatement = 256
   /** Removal statements per pass: with a pass a minute, at most about 0.4 GB of WAL a minute. */
   val statementsPerPass = 8
+  /** Marking statements per pass, each of at most [[rowsPerStatement]] rows ([[SupersededRevisions]]): a pass marks
+    * at most 80,000 rows. A mark is a new version of its row and an entry for it in each index of the table that
+    * holds marked rows. */
+  val markStatementsPerPass = 8
   /** The epoch row tables with their keys besides the epoch, the first key being the one ordered along the epoch. */
   private val rowTables = List("ch_epoch_fragments"->List("position","part"),"ch_epoch_records"->List("record_index","record_key"),"ch_epoch_raw"->List("byte_offset"),"ch_epoch_messages"->List("position"))
   /** The first message position, raw byte offset and record index of rows to delete: rows below them stay. */

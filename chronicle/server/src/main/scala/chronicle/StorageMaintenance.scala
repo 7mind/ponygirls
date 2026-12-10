@@ -37,7 +37,7 @@ import cats.effect.IO
   *    rebuild retired) stay, whatever state the step finds beside them (an ended upload of the same source, a staged
   *    generation of the same job).
   *  - '''Bounded.''' A step is a sequence of units of work, each atomic and each bounded by the store (PostgreSQL: a
-  *    statement touches at most a fixed number of rows, in a transaction of its own; `tune`'s one statement is bounded
+  *    statement touches at most a fixed number of rows, in a transaction of its own; the merge of `tune` is bounded
   *    by the store's time limit for a statement alone): no unit holds what a writer or a reader needs for longer than
   *    its bound, however much the step has to do.
   *  - '''Idempotent and resumable.''' A step that finds nothing to do changes nothing, no epoch either. A step may
@@ -98,7 +98,10 @@ trait StorageMaintenance {
   /** What only this backend has to do: it changes no answer of any port, only what reads cost the store, and a store
     * without such work does nothing. PostgreSQL merges the pending list of the fragments' trigram index, which every
     * literal search otherwise scans (a search that the store bounds in time can be refused `deadline` for that cost
-    * as for any other). */
+    * as for any other). And it marks the rows of the revisions that a later publication of their session has
+    * superseded and that no worker marked right after its switch ([[SupersededRevisions]]; migration 045), a
+    * bounded number of them a call: a mark takes its row out of the index of the rows that are not marked, and no
+    * port reads it. */
   def tune: IO[Unit]
   /** Staged generations that no run will continue ([[SessionArchive]], ''A claim that is no longer current publishes
     * nothing''): one whose job ended (Complete, Failed) or was queued again as another run, and one that a

@@ -990,7 +990,17 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * goes on to the others. Then the embedding parts of the claim's own run, if
     * that run has ended (after its switch it has; IndexCheckpoints, ''What is kept''): removal units of at most
     * PostgresMaintenance.partsPerStatement parts, each a transaction of its own, until one removes fewer. Of the claim's
-    * run alone: the parts of the source's other ended runs are the maintenance's, which paces them. */
+    * run alone: the parts of the source's other ended runs are the maintenance's, which paces them.
+    *
+    * Last, the marks of the claim's session ([[SupersededRevisions]]; migration 045): the rows of its revisions that
+    * are below the revision of the generation that is published when the statement runs, whichever job published
+    * it and whatever became of the claim's own job, in statements of at most PostgresMaintenance.rowsPerStatement
+    * rows, each a transaction of its own behind the publication gate, until one marks fewer. Never in the switch's
+    * transaction, which names `ch_revision_info` nowhere. It is the last step so that the retirement before it does
+    * not depend on it. A marking that fails fails the call, as every step of it does, and nothing of the failed
+    * statement stays: the worker logs the failure and goes on (`retirement left to maintenance`), its job is
+    * Complete since the switch whatever the retirement does, and the row stays unmarked until the maintenance pass
+    * marks it. A step before it that fails leaves the marking to the pass as well. */
   def retire(claim: Claim): Unit = {
     def warn(kept: Option[PassageStorage.Kept]): Unit = kept.foreach(PassageStorage.warn(logger,_,Some(claim.jobId)))
     db.transaction(c => PassageStorage.retiringLineages(c,Some(claim.sessionId))).foreach(PassageStorage.retireLineage(db.maintenance,_))
@@ -998,6 +1008,8 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     db.transaction(c => PassageStorage.retiringRanges(c,Some(claim.sessionId))).foreach((origin,lo) => warn(PassageStorage.retireRange(db.maintenance,origin,lo)))
     val bound=PostgresMaintenance.partsPerStatement
     while(db.maintenance.transaction(IndexCheckpoints.removeEnded(_,Some((claim.jobId,claim.runId)),bound)).parts==bound) {}
+    val rows=PostgresMaintenance.rowsPerStatement
+    while(db.maintenance.transaction(SupersededRevisions.mark(_,Some(claim.sessionId),rows))==rows) {}
   }
   def fail(claim: Claim,code: String): Unit = failAt(claim,code,None)
   def fail(claim: Claim,code: String,stage: IndexingStage): Unit = failAt(claim,code,Some(stage))

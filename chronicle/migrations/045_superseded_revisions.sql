@@ -16,7 +16,10 @@
 -- 2. ch_revision_info_project: the project of a row's metadata, its session and its revision, over the rows that are
 --    not marked. No statement of a release before this migration names the flag, so none implies the index's predicate
 --    and none can use the index.
--- This file marks no row: but for its ledger row it is DDL only, as migration 042 is.
+-- This file marks no row: but for its ledger row it is DDL only, as migration 042 is. The marks are the server's
+-- (SupersededRevisions): the worker's retirement marks its session's rows right after a switch, and the maintenance
+-- pass marks what is left, a bounded number of rows a pass, the rows that a release before this one superseded
+-- among them.
 -- Each object is made only where the catalog lacks it, looked for in the schema where this session makes its
 -- relations, as migration 042 looks for its index: where both are there the file takes no lock but the ledger's. A
 -- start that has something to make holds ch_revision_info exclusively by then in any case: migration 006 takes that
