@@ -21,9 +21,12 @@ unmarked rule is not thereby proven. Nothing here grants authority.
 2. **Subtract** every value copied from the code under test: sentences,
    defaults, versions, hashes, lengths, lists, whole outputs.
 3. **Look at what remains.** Nothing that can fail: **remove**. A rule,
-   observed through a copied value: **repair**. A rule, an agreement or a
-   dependency, tested without a copy: **keep**. A class that is the owner's
-   to decide (section 4): **ask the owner**.
+   observed through a copied value: **repair**; where the copy cannot be
+   replaced without changing production code outside your task (no name is
+   exported, a refusal is known only by its message, a limit only by its
+   number): **keep and list** it. A rule, an agreement or a dependency,
+   tested without a copy: **keep**. A class that is the owner's to decide
+   (section 4): **ask the owner**.
 
 Repair is preferred to removal wherever a rule is under test: the copy was
 the fault, and a removal loses the test of the rule. Keep the test and
@@ -41,11 +44,16 @@ replace the copy:
   prompt = compose(token(policy="POLICY <7f3a> & more")).prompt
   assert "POLICY <7f3a> & more" in prompt
   ```
-- by a contrast of two cases that must differ (TypeScript):
+- by a contrast of two cases that must differ (TypeScript). A contrast
+  keeps what the copy knew about which case has what:
   ```ts
   // before: assert.equal(describe({ hybrid: true }), COPY_OF_DESCRIPTION);
-  assert.notEqual(describe({ hybrid: true }), describe({ hybrid: false }));
+  assert.equal(describe({ hybrid: true }), texts.hybrid);
+  assert.equal(describe({ hybrid: false }), texts.basic);
+  assert.notEqual(texts.hybrid, texts.basic);
   ```
+  A bare `notEqual` of the two cases passes when they are swapped: use it
+  only where the difference alone is required.
 
 - A reference serves a value that passes through the rule. The expected
   result of the rule itself comes from the requirement, worked out by hand or
@@ -53,10 +61,11 @@ replace the copy:
   cannot fail.
 - A named constant may itself be a copy kept among the test's fixtures: read
   where it is defined.
-- Where the code exports no name and a repair would change production code
-  outside your task, leave the copy and list it.
-- Control after a repair: break the rule and the test fails; reword the text
-  and it passes. When unsure, keep the test and list it as "left, unsure".
+- The list of what was kept with its copy names, per entry, the export that
+  would allow the repair.
+- Control after a repair: break the rule the test is for (select the wrong
+  branch, drop the condition) and the test fails; reword the text and it
+  passes. When unsure, keep the test and list it as "left, unsure".
 
 ## 2. Before any edit
 
@@ -82,14 +91,19 @@ replace the copy:
 prompts, skills, tool and command descriptions, notices, help, READMEs),
 matched by substring, regular expression, literal sentence, length or hash.
 
-- Remove, with assertions of the absence of a phrase that no source has.
+- Remove such a match. Remove also an assertion that an old wording is
+  absent, when no source holds it any more. An assertion that particular
+  data is absent from an output (a secret, a token, another user's text)
+  tests a rule: keep.
 - Keep, and repair where it holds a copy, a test of a mechanism that handles
   text: a placeholder is substituted; a toggle removes the section it owns; a
   message carries dynamic values (ids, counts, paths); a part appears
   depending on state.
 - Keep a format that a program parses, and a limit that a consumer or a
   written convention sets (the maximal length of a command description): any
-  wording within the limit passes.
+  wording within the limit passes. The keys, flags and value lists of a
+  structure that a consumer outside the code under test reads (a model, a
+  client, a stored file) are such a format, not a mirror.
 - Keep a comparison of whole messages that tells one refusal from another:
   a rule is under test. Locate by a name where one exists; list the rest.
 - Before deleting a whole wording test, look inside for facts that are not
@@ -104,8 +118,8 @@ setting and the asserted value.
 - Remove a test that consists of mirrors. A mirror line inside a test of
   behaviour goes alone and the test stays; where the edit costs more than
   the line (section 5, a file another session is editing), list it instead.
-- Keep a pin that a rule of the repository orders: ponygirls' `AGENTS.md`
-  requires a test of the production default of a timing that tests shorten.
+- Keep a pin that a rule of the repository orders, for example a test of
+  the production default of a timing that other tests shorten.
 - Keep an expected value computed independently of the code, and a value with
   an outside authority (a wire format, a standard's test vector).
 - Keep an agreement between two definitions that are edited separately: a
@@ -134,7 +148,8 @@ The baseline of a migration still under way stays until it ends.
   between two definitions, or of a property that running cannot show (the
   shared sources name no add-on implementation).
 - A test that cuts code out of a source by text and executes it runs the
-  code: keep.
+  code: the cutting is no ground for removal. Judge its assertions by
+  section 1.
 
 A rule about form ("text matched instead of run") removed nine real tests in
 the source cleanup, and all nine had to be restored.
@@ -142,35 +157,46 @@ the source cleanup, and all nine had to be restored.
 ### 3.3 Receipts, result flags, tests of test tooling
 
 - A receipt is a file written to a check's output only to be archived. Show
-  that it has no reader by a search of every repository that consumes the
-  check's outputs; a reader may be a person or a process [hypothesis]. Remove
-  it with the bookkeeping that only fills it: lists of passed names, pinned
-  counts, source hashes. Readers were found twice: a script read a counts
-  file, and another check matched a log marker.
+  that no process reads it by a search of every repository that consumes the
+  check's outputs. A search does not find a person who reads it: where one
+  may, ask the owner or leave it [hypothesis]. Remove it with the bookkeeping
+  that only fills it: lists of passed names, pinned counts, source hashes.
+  Readers were found twice: a script read a counts file, and another check
+  matched a log marker.
 - A result flag that nothing reads: end the test with plain success.
-- Remove tests of the test driver, of a fixture's catalogue, of a helper. A
-  controller that stored a case's exception as text for a receipt becomes a
-  loop that raises at once with the case's name.
+- Remove tests whose only subject is the suite's own scaffolding: its
+  driver, a fixture's catalogue, a helper. Where the tooling is what the
+  project ships, it is the product. A controller that stored a case's
+  exception as text for a receipt becomes a loop that raises at once with the
+  case's name.
 - Keep fixture safety interlocks (a fixture refuses a database or process it
   does not own): the mistake has an effect outside the test. Keep contract
   suites run against a real adapter and an in-memory double (`dual-tests`),
-  and a guard that keeps test classes from being skipped.
+  a guard that keeps test classes from being skipped, and an assertion on a
+  test's own fixture that keeps a loop or a comparison from passing on
+  nothing.
 
 ### 3.4 Obsolete guards, assertions that cannot fail, files no check runs
 
 - A guard of a name: search the repository and its dependencies for a
-  producer; none, remove. A guard of a migration: the issue is closed and the
-  configuration is in the new state; move its assertions of logic first.
+  producer, and rule out input from outside that may still carry the name
+  (stored data, a supported older client); none, remove. An assertion that
+  something stays disabled, closed or absent which a mistake elsewhere could
+  enable is an invariant, not such a guard: keep. A guard of a migration: the
+  issue is closed and the configuration is in the new state; move its
+  assertions of logic first.
 - A case named after something retired may be the only case of a live
   branch: keep it and rename it.
 - Cannot fail: the existence of a file that the install step just copied; a
-  default compared with itself; an expectation computed by the same call as
-  the result; a copy of a documented example that nothing compares with it.
+  default compared with itself; an expectation computed by the same call
+  with the same inputs as the result (two calls that differ in one input are
+  a contrast); a copy of a documented example that nothing compares with it.
   Where the subject is real and only the form cannot fail, repair it: the
   expectation comes from the requirement. [hypothesis]
 - Repeats: a case that a later helper re-runs more strictly (remove the
   weaker only when the command line is the same); substrings that an equality
-  already implies; a check that builds the same thing as another.
+  already implies; a check that builds the same thing as another and
+  forces no assertion of its own.
 - A test file no check runs: the evidence is the check's command line and a
   search for importers. Delete what is superseded; leave manual tools that a
   README names; report both.
@@ -179,10 +205,12 @@ the source cleanup, and all nine had to be restored.
 
 Read why the assertion exists; then ask once per class, with options and a
 recommendation. Land the rest meanwhile, and prepare the class as commits of
-its own. What one owner decided, not a default [one owner's decision]:
+its own. The classes, and what one owner decided for two of them, which is
+not a default [one owner's decision]:
 
-- A pin that a comment documents as a deliberate stop: removed. The comment
-  is then false: correct it or report it.
+- A pin that a comment documents as a deliberate stop. Not decided in the
+  source cleanup. Where it goes, the comment is false: correct it or report
+  it.
 - Assertions that repeat a real host's or deployment's configuration:
   removed. Tests of module logic, invariants across accounts and hosts, and
   the evaluation of every configuration stayed.
@@ -198,8 +226,8 @@ its own. What one owner decided, not a default [one owner's decision]:
   base and at the head, and tell the owner what changes.
 - [one cleanup, three repositories] The tests of a command-line tool were
   part of its source. Removing 35 junk lines changed the tool, a wrapper, a
-  generated configuration file, a provisioning script, and so the unit of a
-  long-running user service: the next activation replaces the service. The
+  generated configuration file, a provisioning script, and so the unit file
+  of a long-running user service, which an activation may then restart. The
   comparison came after the merge, when one host had activated the change.
   The edit was reverted and waits for the next real change of the package.
 - A merge into the main branch may be a publication: another process may
@@ -257,8 +285,9 @@ of the change; decisions open with the owner; found and not fixed.
 
 ## Appendix: Nix flakes
 
-1. Baseline before the first edit, and the same map after each merge. `null`:
-   the check fails evaluation. Any other error aborts the command.
+1. Baseline before the first edit, and the same map into a file of its own
+   after each merge; the baseline stays. `null`: the check fails evaluation.
+   Any other error aborts the command.
    ```
    nix eval --json .#checks.x86_64-linux --apply 'cs: builtins.mapAttrs
      (_: c: let r = builtins.tryEval c.drvPath; in
@@ -287,8 +316,9 @@ of the change; decisions open with the owner; found and not fixed.
    files need `git add -N`: a flake build does not see untracked files.
 6. What a Home Manager flake would deploy (section 5), with `$ref` once
    `git+file://<repo>?rev=<base>` and once the head: per profile the
-   activation package and every user unit file. A unit whose path differs is
-   replaced at the next activation.
+   activation package and every user unit file. A unit whose path differs
+   gets a new file at the next activation; whether the running service is
+   restarted then is the activation's and the unit's matter: report both.
    ```
    nix eval --json "$ref#homeConfigurations" --apply 'hs: builtins.mapAttrs
      (_: h: let files = h.config.xdg.configFile; in {
