@@ -519,7 +519,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val rankTie=if(isManifest) "rank_ordinal NULLS LAST,rank_id" else "ordinal"
     val tieFields=if(isManifest) ",rank_ordinal,rank_id" else ""
     val tieProjection=if(isManifest) ",CASE WHEN ch.legacy_tie THEN ch.tie_ordinal ELSE ch.ordinal END AS rank_ordinal,"+
-      "decode(translate(ch.chunk_id,'-_','+/')||repeat('=',(4-length(ch.chunk_id)%4)%4),'base64') AS rank_id" else ""
+      s"${ManifestEncoding.chunkTieKey("ch.chunk_id")} AS rank_id" else ""
     val (scope,scopeArgs)=if(scoped.isEmpty) authorization(query) else ("true",Nil)
     def scopedChunks(table: String,predicate: String): String =
       s"scoped s CROSS JOIN LATERAL(SELECT * FROM $table lookup WHERE lookup.namespace=s.namespace AND $predicate OFFSET 0) ch"

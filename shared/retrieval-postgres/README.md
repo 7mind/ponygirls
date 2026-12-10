@@ -141,7 +141,8 @@ exact stored float32 bit pattern represents both Float32 and widened Float16. Re
 component values; no normalizing or deduplication occurs. Since valid restore offers already equal the stored
 bits, their replay does not store a separate offered vector. Carry references the same origins; explicit ordinals
 (including unknown) stay with the origins while dense defaults resolve to the new logical slots. Logical slots
-still address payload; rank orders ties by the translated tie key, unknown last, then chunk ID.
+still address payload; rank and search order ties by the translated tie key, unknown last, then chunk ID in
+Scala/Java `String` order, including for supplementary Unicode characters.
 
 The reader starts with scope, current install and consent. The exact vector leg joins only compatible installs
 to the flat roots; optional HNSW may physically contain held origins, but admits only ranges of live, consented,
@@ -163,8 +164,10 @@ can replay after `describe` without authority or proof; a caught refusal still d
 | Restore part | 1,024 pieces, 8 MiB each of raw and prepared charge for a fresh leaf as above. A carried append touches at most 128 ranges and 1,024 logical pieces, charging actual stored raw fields and binary components plus 128 B/piece up to 8 MiB. |
 | `publishedVectors` | 1,024 logical pieces, 8 MiB of encoded chunk IDs, binary vector bytes and 128 B/piece framing. The database preflights this charge before returning components. `(0,0)` is reserved for an empty vector install. |
 
-Over-budget pages refuse `unavailable/capacity-exceeded`. Export takes the same source guard in shared
-non-waiting mode to keep its verified live header valid through the caller's proof and the page read. It checks
+Over-budget pages or headers/pages that exceed the connection's pgjdbc result buffer refuse
+`unavailable/capacity-exceeded`. Export takes the same source guard in shared
+non-waiting mode to keep its verified live header valid through the caller's proof and the page read. Even an
+untimed refusal rewinds its savepoint so it does not leave a newly acquired guard behind. It checks
 the exact pin, incarnation, stage binding and seal against the head and resolves one complete page through flat
 ranges. Missing required data refuses `unavailable/incomplete`. Caller deadlines cover proof and decoding as
 well as SQL; timed reads tighten the server statement timeout without loosening a stricter one. The trusted proof

@@ -1,8 +1,8 @@
 package ponygirls.retrieval.postgres
 
-import java.sql.Connection
+import java.sql.{Connection,DriverManager}
 import java.time.Instant
-import java.util.UUID
+import java.util.{Properties,UUID}
 import java.util.concurrent.{Callable,CountDownLatch,Executors,TimeUnit}
 import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql}
 import ponygirls.retrieval.*
@@ -10,6 +10,7 @@ import ponygirls.retrieval.contract.ControlledFixtures.{field,profile,provenance
 import ponygirls.retrieval.lexical.LexicalRule
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.concurrent.duration.*
+import scala.util.Using
 
 class ManifestRestoreTest extends munit.FunSuite {
   import Jdbc.*
@@ -253,6 +254,76 @@ class ManifestRestoreTest extends munit.FunSuite {
       verify(Nil,ann,true,true)
       assert(!db.work(_.visible(semantic,hit)))
       assertEquals(db.work(_.publishedVectors(id,parked,0,1,deadline)(approved)).pieces.head.components,vector)
+    }
+  }
+
+  test("tied legacy chunk IDs use String order for rank and search, not UTF-8 byte order") {
+    fixture { db =>
+      val bmp="\uE000"
+      val supplementary=new String(Character.toChars(0x10000))
+      for(key <- List(HeldOrdinal.Legacy(None),HeldOrdinal.Legacy(Some(7)))) {
+        val data=Vector(bmp,supplementary).map(name => RestorePiece(InputChunk(name,"alpha",provenance),key,Some(vector)))
+        val pin=db.work { u =>
+          u.setAdmissionEnabled(owner,true)
+          val s=spec(u,key.toString,data,mode,mode,None)
+          u.restore(prepare(u,s,data))(Some(authority),approved)
+        }
+        db.work { u =>
+          val q=request(owner)
+          val exact=u.rank(q,Some(vector))
+          assertEquals(exact.refs.map(r => (r.chunkId,r.ordinal,r.publication)),List((supplementary,1,Some(pin.id))))
+          for(m <- RetrievalMode.values) {
+            val components=Option.when(m!=RetrievalMode.Lexical)(vector)
+            assertEquals(u.search(query(m),components).hits.map(_.chunk.id),List(supplementary))
+          }
+        }
+      }
+    }
+  }
+
+  test("export refuses an indivisible vector row or header exceeding pgjdbc's result buffer") {
+    fixture { db =>
+      val dimensions=Vectors.maxDimensions
+      val largeBinding: ManifestMode.Vectors = ManifestMode.Vectors(profile.copy(space=profile.space.copy(dimensions=dimensions)),ManifestVectorForm.Float32)
+      val data=Vector(RestorePiece(body,HeldOrdinal.Dense,Some(List.fill(dimensions)(0.125))))
+      val bufferBytes=8192
+      for(largeHeader <- List(false,true)) {
+        val pin=db.work { u =>
+          val base=spec(u,s"buffer-$largeHeader",data,largeBinding,largeBinding,None)
+          val s=if(largeHeader) base.copy(checkpoint="x"*(2*bufferBytes)) else base
+          u.restore(prepare(u,s,data))(Some(authority),approved)
+        }
+        assertEquals(db.work(_.publishedVectors(id,pin,0,1,deadline)(approved)).pieces.head.components.size,dimensions)
+        val props=new Properties
+        props.setProperty("user","postgres")
+        props.setProperty("maxResultBuffer",bufferBytes.toString)
+        var proofRan=false
+        val error=Using.resource(DriverManager.getConnection(PostgresBackend.url,props)) { c =>
+          c.setAutoCommit(false)
+          exec(c,s"SET LOCAL search_path TO ${db.schema},public")
+          intercept[RetrievalError](db.exact.reads(c).publishedVectors(id,pin,0,1,deadline) { _ => proofRan=true; true })
+        }
+        assertEquals(error.reason,Some(UnavailableReason.CapacityExceeded))
+        assertEquals(proofRan,!largeHeader)
+      }
+    }
+  }
+
+  for(wrongPin <- List(true,false)) test(s"refused default export (wrong pin=$wrongPin) does not block purge while reader remains open") {
+    fixture { db =>
+      val data=Vector(RestorePiece(body,HeldOrdinal.Dense,Some(vector)))
+      val (pin,life)=db.work { u =>
+        val s=spec(u,"guarded",data,mode,mode,None)
+        u.restore(prepare(u,s,data))(Some(authority),approved) -> s.target.incarnation
+      }
+      db.tx { c =>
+        val read=db.exact.reads(c)
+        val name=if(wrongPin) pin.copy(id="wrong") else pin
+        val error=intercept[RetrievalError](read.publishedVectors(id,name,0,1,deadline)(_ => false))
+        assertEquals(error.code,if(wrongPin) "conflict" else "stale-claim")
+        db.work(_.purgeManifest(id,life))
+        assertEquals(read.manifestHead(id),None)
+      }
     }
   }
 

@@ -35,7 +35,8 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
 
   private def pieceIdentity(version: String,pin: String,ordinal: String): String = {
     val key=if(manifest) s",CASE WHEN ch.legacy_tie THEN ch.tie_ordinal ELSE $ordinal END AS tie_ordinal" else ""
-    s"s.id AS source_id,s.source_key,$version AS version,$pin AS publication,$ordinal AS ordinal,ch.chunk_id,${rawKey("ch.chunk_id")} AS chunk_key$key"
+    val chunkKey=if(manifest) ManifestEncoding.chunkTieKey("ch.chunk_id") else rawKey("ch.chunk_id")
+    s"s.id AS source_id,s.source_key,$version AS version,$pin AS publication,$ordinal AS ordinal,ch.chunk_id,$chunkKey AS chunk_key$key"
   }
   private final case class Pieces(table: String, sources: String, version: String, pin: String, joinOn: String) {
     def from: String = s"$table ch JOIN $sources s ON ch.namespace=s.namespace AND ch.source_id=s.id AND $joinOn"

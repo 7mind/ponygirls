@@ -2,6 +2,7 @@ package ponygirls.retrieval.postgres
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection,ResultSet,SQLException}
+import org.postgresql.util.{PSQLException,PSQLState}
 import ponygirls.retrieval.*
 import ponygirls.auth.IndexingPreferenceSql
 import ponygirls.runtime.ServerTimeout
@@ -129,12 +130,12 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
   }
   def published(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline,proof: HeldProof): PublishedVectors = {
     val time=deadline.start()
-    time.run {
+    locally {
       val encoded=source(id); validatePin(pin)
       check(first>=0 && (count>0 || (first==0 && count==0)),"invalid","invalid held vector range")
       capacity(count<=PageRows)
       check(!c.getAutoCommit,"config","retrieval requires caller transaction")
-      withDeadline(time) { bounded =>
+      exportScope(time) { bounded =>
         // Read committed must keep the header authorized by the proof current through the page query.
         // Like stage/collect, this only takes the source's guard and refuses rather than waiting on it.
         bounded(() => {
@@ -192,33 +193,45 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
       }
     }
   }
-  private def withDeadline[A](time: ReadDeadline.Running)(run: ([B] => (() => B) => B) => A): A = {
-    def checked[B](work: () => B): B = time.run(work())
-    if(time.remainingNanos.isEmpty) run([B] => (work: () => B) => checked(work))
-    else {
-      val point=c.setSavepoint()
-      try {
-        val original=checked(() => one(c,"SELECT current_setting('statement_timeout'),(extract(epoch FROM current_setting('statement_timeout')::interval)*1000)::bigint")(
+  private def resultBufferExceeded(error: SQLException): Boolean = error match {
+    case pg: PSQLException if pg.getServerErrorMessage==null && pg.getSQLState==PSQLState.COMMUNICATION_ERROR.getState =>
+      Option(pg.getMessage).exists(_.contains("maxResultBuffer"))
+    case _ => false
+  }
+  private def exportScope[A](time: ReadDeadline.Running)(run: ([B] => (() => B) => B) => A): A = {
+    time.check()
+    // Roll back an export refusal even with no deadline: the source guard is transaction-local.
+    val point=c.setSavepoint()
+    try {
+      val original=time.remainingNanos.map { _ =>
+        time.run(one(c,"SELECT current_setting('statement_timeout'),(extract(epoch FROM current_setting('statement_timeout')::interval)*1000)::bigint")(
           r => r.getString(1) -> r.getLong(2)).get)
-        def bounded[B](work: () => B): B = {
+      }
+      def bounded[B](work: () => B): B = original match {
+        case None => time.run(work())
+        case Some((_,limit)) =>
           time.check()
           val millis=((time.remainingNanos.get-1)/1.millis.toNanos+1).min(Int.MaxValue.toLong).max(1L)
-          val tightened=original._2==0 || millis<original._2
-          exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),if(tightened) millis else original._2)
-          try checked(work) catch {
+          val tightened=limit==0 || millis<limit
+          exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),if(tightened) millis else limit)
+          try time.run(work()) catch {
             case e: SQLException if tightened && e.getSQLState=="57014" && e.getMessage.contains("statement timeout") =>
               throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
           }
-        }
-        val result=run([B] => (work: () => B) => bounded(work))
-        exec(c,"SELECT set_config('statement_timeout',?,true)",original._1)
-        c.releaseSavepoint(point)
-        result
-      } catch {
-        case NonFatal(error) =>
-          try { c.rollback(point); c.releaseSavepoint(point) } catch { case NonFatal(cleanup) => error.addSuppressed(cleanup) }
-          throw error
       }
+      val result=run([B] => (work: () => B) => bounded(work))
+      original.foreach((setting,_) => exec(c,"SELECT set_config('statement_timeout',?,true)",setting))
+      time.check()
+      c.releaseSavepoint(point)
+      result
+    } catch {
+      case NonFatal(error) =>
+        val refused=error match {
+          case e: SQLException if e.getSQLState=="54000" || resultBufferExceeded(e) => RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+          case e => e
+        }
+        try { c.rollback(point); c.releaseSavepoint(point) } catch { case NonFatal(cleanup) => refused.addSuppressed(cleanup) }
+        throw refused
     }
   }
   // Compare exact raw fields in the store rather than hydrating a potentially larger retained piece.

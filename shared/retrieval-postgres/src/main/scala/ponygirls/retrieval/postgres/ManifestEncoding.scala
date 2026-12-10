@@ -149,6 +149,15 @@ private[postgres] object ManifestEncoding {
   def ordinal(r: ResultSet): HeldOrdinal = if(r.getBoolean("legacy_tie"))
     HeldOrdinal.Legacy(Option(r.getObject("tie_ordinal",classOf[java.lang.Integer])).map(_.intValue()))
   else HeldOrdinal.Dense
+  /** String compares UTF-16 code units: supplementary characters sort before BMP U+E000..U+FFFF.
+    * In valid UTF-8 only those BMP characters start with EE/EF. Move those two lead bytes above F4, preserving
+    * their internal order and every other byte. Hex separators make the substitutions byte-aligned, even for NUL IDs. */
+  def chunkTieKey(encoded: String): String = {
+    val raw=s"decode(translate($encoded,'-_','+/')||repeat('=',(4-length($encoded)%4)%4),'base64')"
+    val aligned=s"regexp_replace(encode($raw,'hex'),'(.{2})',E':\\\\1','g')"
+    val shifted=s"translate(replace(replace($aligned,':ee',':f5'),':ef',':f6'),':','')"
+    s"CASE WHEN position(decode('ee','hex') IN $raw)>0 OR position(decode('ef','hex') IN $raw)>0 THEN decode($shifted,'hex') ELSE $raw END"
+  }
   def provenance(value: ChunkProvenance): Array[Byte] = encode(Json.arr(str(value.field),opt(value.pointer)(str),opt(value.start)(int),opt(value.end)(int)))
   def chunk(r: ResultSet): InputChunk = {
     val p=array(json(r.getBytes("provenance")))
