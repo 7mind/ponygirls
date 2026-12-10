@@ -71,12 +71,15 @@ private[manure] final class PostgresPayloadSession(config: Config):
     }
   }
 
-private object PostgresPayloadSession:
+private[postgres] object PostgresPayloadSession:
   private val ProbeInterval = 5.seconds
   private val BackendShutdown = Set("57P01","57P02","57P03")
   // The two-int advisory lock space is distinct from the ledger's and metadata writer's bigint locks.
   private val LockClass = 0x4d4e5552 // MNUR
   private val LockNamespace = 0x5041594c // PAYL
+  def requireStopped(c: Connection): Unit =
+    Require(Jdbc.rows(c,"SELECT pg_try_advisory_xact_lock(?,?)",LockClass,LockNamespace)(_.getBoolean(1)) == Vector(true),
+      "payload-store-locked")
   private def sanitized[A](body: => A): A =
     try body catch case error: SQLException =>
       throw JdbcFailure("database-unavailable",Option(error.getSQLState).filter(_.matches("[A-Z0-9]{5}")))

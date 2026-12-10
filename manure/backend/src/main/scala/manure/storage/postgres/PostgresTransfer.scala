@@ -12,29 +12,48 @@ import ponygirls.runtime.{JdbcDatabase,JdbcFailure}
 
 private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Config) extends StoreRetirement:
   import PostgresTransfer.*
-  private def view(c: Connection): ExportView = new ExportView:
+  private val stored = config.files == ponygirls.storage.Files.InStore
+  private def view(run: JdbcTransactions): PayloadSourceView = new PayloadSourceView:
     val fence = None
-    def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = IO.blocking(sql(PostgresTransfer.page(c,kind,after)))
+    def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = run.transaction { c =>
+      if stored && kind == TransferKind.Root then TransferPage(Vector.empty,None)
+      else PostgresTransfer.page(c,kind,after)
+    }
+    def artifact(id: String): IO[Artifact] = run.transaction { c =>
+      val reads = new PostgresReads(c)
+      Jdbc.rows(c,"SELECT * FROM manure.artifacts WHERE id=?",Exact.utf8(id))(reads.readArtifact)
+        .headOption.getOrElse(throw TransferFailure.Invalid)
+    }
+    def tree(a: Artifact): IO[PayloadTree] = PostgresPayloadExport.tree(run,a)
+    def admission(a: Artifact,limits: Limits): IO[PayloadAdmission] = run.transaction(PostgresPayloadExport.admission(_,a,limits))
+    def storeAdmission(limits: Limits): IO[Vector[(PayloadLimit,Long)]] = run.transaction(PostgresPayloadExport.storeAdmission(_,limits))
+    def validateReceipts: IO[Unit] =
+      def loop(after: Option[String]): IO[Unit] = run.transaction { c =>
+        val p = PostgresTransfer.page(c,TransferKind.Receipts,after)
+        p.rows.foreach {
+          case TransferRow.ReceiptRow(r) => PostgresPayloadExport.validateReceipt(c,r)
+          case _ => throw TransferFailure.Invalid
+        }
+        p.next
+      }.flatMap(_.fold(IO.unit)(cursor => loop(Some(cursor))))
+      loop(None)
 
-  // The committed retirement makes the source immutable. Open a short transaction per page rather than
-  // keeping a PostgreSQL snapshot idle while a different database writes the page.
+  // Once guarded, use short read-only transactions; never let a borrow sit idle during a target write.
   def exporting[A](work: ExportView => IO[A]): IO[A] = database.transaction { c =>
     val source = verifyCatalog(c)
     if !source.tables(RetirementTable) then throw TransferFailure.Invalid
     requireGuards(source)
     (retirement(c),source.relations)
-  }.flatMap { (opened,relations) => work(new ExportView:
-    val fence = None
-    def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = database.transaction { c =>
+  }.flatMap { (opened,relations) => work(view(new JdbcTransactions:
+    def transaction[B](read: Connection => B): IO[B] = database.transaction { c =>
       Jdbc.exec(c,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-      // Each borrow resolves unqualified names anew. Compare identities before any library reader runs.
       val source = verifyCatalog(c)
       if source.relations != relations then throw TransferFailure.SourceLayout
       requireGuards(source)
       if retirement(c) != opened then throw TransferFailure.Invalid
-      PostgresTransfer.page(c,kind,after)
+      read(c)
     }
-  ) }
+  )) }
 
   def freeze(prepare: (String,Option[ImportSource],ExportView,Artifact => UploadBudget) => IO[ImportSource]): IO[ImportSource] =
     Dispatcher.sequential[IO].use { dispatcher => database.transaction { c =>
@@ -47,14 +66,19 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
       }
       // Drain DML before the export. New DML waits here and meets the triggers once the retirement commits.
       if held.isEmpty then
+        if stored then PostgresPayloadSession.requireStopped(c)
         Jdbc.exec(c,s"LOCK TABLE ${tables.mkString(",")} IN SHARE ROW EXCLUSIVE MODE")
         if verifyCatalog(c).relations != source.relations then throw TransferFailure.SourceLayout
       verifyVersions(c,held.nonEmpty)
       val store = PostgresRootSql.database(config,c)
       val origin = SecretCodec.sha256(Exact.utf8(Vector(store.url,store.user,store.name,store.oid.toString).asJson.noSpaces))
       def receipts(a: Artifact): UploadBudget = sql(uploadBudget(c,a,config.limits.chunkBytes))
-      if Jdbc.rows(c,"SELECT EXISTS (SELECT 1 FROM manure.payload_versions)")(_.getBoolean(1)).head then throw TransferFailure.Filesystem
-      val mark = dispatcher.unsafeRunSync(prepare(origin,held,view(c),receipts))
+      if stored then PostgresPayloadExport.requireStore(c)
+      else if Jdbc.rows(c,"SELECT EXISTS (SELECT 1 FROM manure.payload_versions)")(_.getBoolean(1)).head then throw TransferFailure.Filesystem
+      val snapshot = view(new JdbcTransactions:
+        def transaction[B](read: Connection => B): IO[B] = IO.blocking(sql(read(c)))
+      )
+      val mark = dispatcher.unsafeRunSync(prepare(origin,held,snapshot,receipts))
       if held.isEmpty then install(c,tables,mark)
       else if !held.contains(mark) then throw TransferFailure.Retired
       mark
@@ -80,11 +104,13 @@ private[manure] object PostgresTransfer:
   private val Shared = Accounts ++ Retrieval + Ledger
 
   def schemaLock(c: Connection): Unit = Jdbc.exec(c,"SELECT pg_advisory_xact_lock(71393722)")
-  private def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =
+  private[postgres] def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =
     val id = Exact.utf8(a.id)
     if a.state == UploadState.Ready then
-      val stored = Jdbc.rows(c,"SELECT count(*) FROM manure.receipts WHERE artifact_id=?",id)(_.getLong(1)).head
-      UploadBudget(stored,stored,true)
+      val (stored,maxLength) = Jdbc.rows(c,"SELECT count(*),coalesce(max(length),0) FROM manure.receipts WHERE artifact_id=?",id) { r =>
+        (r.getLong(1),r.getLong(2))
+      }.head
+      UploadBudget(stored,stored,true,maxLength)
     else
       val required = a.manifest.iterator.filterNot(_.directory).foldLeft(0L) { (count,file) =>
         val chunks = if file.size == 0 then 0L else 1 + (file.size - 1) / chunkBytes
@@ -93,14 +119,14 @@ private[manure] object PostgresTransfer:
       // The receipt key is (artifact,path,offset). Only receipts on the target's grid fill one of the required
       // slots; a changed grid can also leave a conflicting length at the same offset. Check it in one query,
       // without hydrating a large receipt set before checking the target's ceiling.
-      val (stored,compatible) = Jdbc.rows(c,"""WITH files AS (
+      val (stored,compatible,maxLength) = Jdbc.rows(c,"""WITH files AS (
         SELECT convert_to(path,'UTF8') AS path,size FROM jsonb_to_recordset(?::jsonb) AS f(path text,kind text,size bigint)
         WHERE kind='file'
       ) SELECT count(*), count(*) FILTER(WHERE CASE WHEN r."offset">=0 AND r."offset"<f.size
-        THEN mod(r."offset",?)=0 AND r.length=least(f.size-r."offset",?) ELSE false END)
+        THEN mod(r."offset",?)=0 AND r.length=least(f.size-r."offset",?) ELSE false END),coalesce(max(r.length),0)
         FROM manure.receipts r LEFT JOIN files f ON f.path=r.path WHERE r.artifact_id=?""",
-        a.manifestJson,chunkBytes,chunkBytes,id)(r => (r.getLong(1),r.getLong(2))).head
-      UploadBudget(stored,Math.addExact(stored,required-compatible),stored==compatible)
+        a.manifestJson,chunkBytes,chunkBytes,id)(r => (r.getLong(1),r.getLong(2),r.getLong(3))).head
+      UploadBudget(stored,Math.addExact(stored,required-compatible),stored==compatible,maxLength)
 
   private def exists(c: Connection,table: String): Boolean = Jdbc.rows(c,"SELECT to_regclass(?) IS NOT NULL",table)(_.getBoolean(1)).head
   final case class Layout(relations: Map[String,Long],missing: Set[String],unexpected: Set[String],guarded: Set[String]):

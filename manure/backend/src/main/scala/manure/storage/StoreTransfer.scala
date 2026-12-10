@@ -93,7 +93,7 @@ private[manure] enum ImportState:
   case Present(marker: ImportMarker)
 
 /** Receipt use when imported and when finished on the configured chunk grid. */
-private[manure] final case class UploadBudget(stored: Long,atFinish: Long,compatible: Boolean):
+private[manure] final case class UploadBudget(stored: Long,atFinish: Long,compatible: Boolean,maxReceiptBytes: Long):
   def required: Long = math.max(stored,atFinish)
 
 private[manure] trait StoreImport extends StoreExport:
@@ -115,6 +115,9 @@ private[manure] trait StoreRetirement extends StoreExport:
 private[manure] final class TransferFailure(val code: String,val detail: String) extends RuntimeException(code)
 private[manure] object TransferFailure:
   def Filesystem = new TransferFailure("configuration","migrate-store requires files: filesystem; payloads in the store are not supported")
+  def StorePlacement = new TransferFailure("payload-placement-conflict","migrate-store requires matching files placement; filesystem and store placements cannot be mixed")
+  def PayloadState = new TransferFailure("transfer-payload-state","the source has publishing or inconsistent payloads; serve PostgreSQL once to recover, then stop it and retry")
+  def PayloadChunks = new TransferFailure("transfer-upload-chunk-size","unfinished upload receipts do not fit the configured chunk grid")
   def Configuration = new TransferFailure("configuration","migrate-store requires a PostgreSQL database and storage: clickhouse or mongodb")
   def Retired = new TransferFailure("store-retired","this PostgreSQL store is retired; complete migrate-store or serve its completed target")
   def Pending = new TransferFailure("store-importing","this store has an unfinished import; resume with migrate-store")

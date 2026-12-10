@@ -22,7 +22,6 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
   require(orphanPassUnits > 0,"invalid orphan pass budget")
   private val fileLimit = effectiveFileBytes(limits)
 
-  private final case class File(version: String,id: String,size: Long,cut: Long)
   private final case class Pin(count: Int,skipped: Boolean)
   private val pins = scala.collection.mutable.Map.empty[String,Pin]
   // The persisted retirement cursor may have passed a pinned version. The last close invalidates that cursor
@@ -50,8 +49,6 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
   private def id(a: Artifact): String =
     Require(a.id.matches("[0-9a-f]{32}"),"unavailable")
     a.id
-  private def version(row: Option[Row],live: Boolean): Option[String] =
-    row.map(r => if live then r.columns.s2 else r.columns.s1).filter(_.nonEmpty)
   private def current(view: ReadView,a: Artifact,live: Boolean): Option[String] = version(view.get(Root,id(a)),live)
   private def fresh(view: WriteView,key: String,root: Option[Row]): String =
     val next = SecretCodec.artifactId()
@@ -62,15 +59,8 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
   def initialize(): Unit = session.run(session.engine.createTables(List(Table)))
   def sidecar(a: Artifact): Unit = ()
 
-  private def findEntry(view: ReadView,v: String,path: String): Option[Row] = view.get(Data,entry(v,path))
   private def implicitDirectory(view: ReadView,v: String,path: String): Boolean =
     view.range(KeyRange(Data,entry(v,path) + "/",None,1,false)).nonEmpty
-  private def file(v: String,row: Row): Option[File] =
-    Option.when(row.columns.n1 >= 0)(File(v,row.columns.s2,row.columns.n1,row.columns.n2))
-  private def fileAt(view: ReadView,v: String,path: String): Option[File] = findEntry(view,v,path).flatMap(file(v,_))
-  private def entryRow(v: String,path: String,size: Long): Row =
-    Row(Data,entry(v,path),"",Columns.empty.copy(n1=size))
-
   private def validateParents(view: ReadView,v: String,path: String): Unit =
     val parts = path.split("/")
     val keys = (1 until parts.length).map(n => Data -> entry(v,parts.take(n).mkString("/")))
@@ -152,84 +142,6 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
       index.seal()
     }
 
-  private def putFile(view: WriteView,path: String,f: File): Unit =
-    view.put(entryRow(f.version,path,f.size).copy(columns=Columns.empty.copy(s2=f.id,n1=f.size,n2=f.cut)))
-
-  private def inventoryNew(view: WriteView,index: Inventory.NewData,keys: Vector[String]): Unit =
-    val present = view.getAll(keys.map(Data -> _),Nil).rows
-    keys.zip(present).foreach { (key,row) => if row.isEmpty then index.add(key) }
-  private def record(view: WriteView,index: Inventory.NewData,f: File,pieces: Vector[(Long,Array[Byte])]): Unit =
-    if pieces.nonEmpty then
-      inventoryNew(view,index,pieces.map((n,_) => pieceKey(f,n)))
-      val stage = view.staging.open(Table,Namespace,f.version)
-      stage.insert(pieces.zipWithIndex.map { case ((_,bytes),i) =>
-        require(bytes.nonEmpty && bytes.length <= PieceBytes,"invalid payload piece")
-        StagedRow(i.toLong,List(StagedValue.Text(Encode.encodeToString(bytes))))
-      })
-      val name = view.record(stage)
-      pieces.zipWithIndex.foreach { case ((piece,bytes),i) =>
-        val key = pieceKey(f,piece)
-        view.put(Row(Data,key,i.toString,Columns.empty.copy(s1=name,n1=bytes.length,n2=f.cut)))
-      }
-
-  // Equal-width ordinals make each SnapshotTable prefix an exact key, including 1 versus 10.
-  private def pieceKey(f: File,piece: Long): String =
-    val digits = java.lang.Long.toString(piece)
-    f.version + "/p/" + f.id + "/" + ("0" * (PieceDigits - digits.length)) + digits
-  private def maskKey(f: File,node: Long): String = f.version + "/t/" + f.id + "/" + node.toString
-  // Prefix decomposition of a deleted suffix. A lookup needs at most one marker per level, even after many cuts.
-  private def masks(piece: Long): Vector[Long] = Iterator.iterate(PieceCount + piece)(_ >>> 1).takeWhile(_ != 0L).toVector
-  private def coverSuffix(start: Long): Iterator[Long] = Iterator.unfold(start) { at =>
-    Option.when(at < PieceCount) {
-      val size = if at == 0 then PieceCount else java.lang.Long.lowestOneBit(at)
-      ((PieceCount + at) / size,at + size)
-    }
-  }
-  private def visible(view: ReadView,f: File,pieces: Vector[Long]): Vector[(Long,Row)] =
-    val keys = pieces.map(piece => Data -> pieceKey(f,piece))
-    val found = view.getAll(keys,Nil).rows.zip(pieces).collect { case (Some(row),piece) => (piece,row) }
-    val beforeCut = found.filter(_._2.columns.n2 < f.cut)
-    val cut = beforeCut.grouped(MaskPage).flatMap { batch =>
-      val keys = batch.flatMap((p,_) => masks(p).map(n => Data -> maskKey(f,n))).distinct
-      view.getAll(keys,Nil).rows.flatten.map(row => row.key -> row.columns.n2)
-    }.toMap
-    found.filter((piece,row) => row.columns.n2 == f.cut || !masks(piece).exists(n => cut.get(maskKey(f,n)).exists(_ > row.columns.n2)))
-
-  private def load(view: ReadView,f: File,pieces: Vector[Long]): Map[Long,Array[Byte]] =
-    require(pieces.size <= ReadPieces,"too many payload pieces in one answer")
-    if pieces.isEmpty || f.id.isEmpty then Map.empty
-    else
-      val refs = visible(view,f,pieces)
-      if refs.isEmpty then Map.empty
-      else
-        val query = SnapshotQuery(s"""SELECT p.key AS k, b.payload AS payload FROM names AS p INNER JOIN
-          (SELECT stage, ordinal, payload FROM ${Table.name}
-           WHERE namespace = {namespace:String} AND source = {version:String} AND stage IN (SELECT s1 FROM names)) AS b
-          ON b.stage = p.s1 AND b.ordinal = toUInt32(p.body)
-          LIMIT {cap:UInt64}""",List(SnapshotTable.under("names",Data,refs.toList.map(_._2.key))),
-          List("namespace" -> Parameter.Text(Namespace),"version" -> Parameter.Text(f.version),"cap" -> Parameter.Whole(refs.size.toLong + 1)))
-        val rows = view.select(query)(r => r.text("k") -> Decode.decode(r.text("payload")))
-        val byKey = rows.toMap
-        Require(rows.size == refs.size && byKey.size == refs.size,"unavailable")
-        refs.map { (piece,row) =>
-          val bytes = byKey.getOrElse(row.key,throw DomainError("unavailable"))
-          Require(bytes.length == row.columns.n1 && bytes.length <= PieceBytes,"unavailable")
-          piece -> bytes
-        }.toMap
-
-  private def indices(offset: Long,length: Int): Vector[Long] =
-    val first = offset / PieceBytes
-    val last = (offset + length - 1) / PieceBytes
-    Vector.tabulate((last - first + 1).toInt)(n => first + n)
-  private def copyInto(pieces: Map[Long,Array[Byte]],offset: Long,target: Array[Byte],start: Int,length: Int): Unit =
-    val end = offset + length
-    pieces.foreach { (piece,bytes) =>
-      val base = piece * PieceBytes
-      val from = offset.max(base)
-      val until = end.min(base + bytes.length)
-      if until > from then Array.copy(bytes,(from-base).toInt,target,start+(from-offset).toInt,(until-from).toInt)
-    }
-  private def interval(offset: Long,left: Int): Int = left.min(ReadPieces * PieceBytes - (offset % PieceBytes).toInt)
   def receiptValid(a: Artifact,r: Receipt): Boolean =
     if r.artifactId != a.id || r.offset < 0 || r.length <= 0 || r.length > limits.chunkBytes then false
     else
@@ -471,7 +383,7 @@ private[manure] object ClickHousePayloads:
   private val Encode = Base64.getUrlEncoder
   private val Decode = Base64.getUrlDecoder
   private val PieceShift = 20
-  private val PieceBytes = 1 << PieceShift
+  private[clickhouse] val PieceBytes = 1 << PieceShift
   // At the minimum 256 KiB chunk size, a 64 MiB file has at most one full page of receipts per scan.
   val SupportedFileBytes: Long = 64L * PieceBytes
   def effectiveFileBytes(limits: Limits): Long = limits.maxFileBytes.min(SupportedFileBytes)
@@ -481,6 +393,96 @@ private[manure] object ClickHousePayloads:
   private val OrphanPassUnits = 16
   private val EntryPage = 32
   private val MaskPage = 4 // At most 4 * 44 keys (getAll permits 256).
-  private val Unwritten = -1L
-  private val Directory = -2L
-  private def entry(version: String,path: String): String = version + "/e/" + path
+  private[clickhouse] val Unwritten = -1L
+  private[clickhouse] val Directory = -2L
+  private[clickhouse] def entry(version: String,path: String): String = version + "/e/" + path
+
+  import ClickHousePayloadIndex as Inventory
+  private[clickhouse] final case class File(version: String,id: String,size: Long,cut: Long)
+  private[clickhouse] def version(row: Option[Row],live: Boolean): Option[String] =
+    row.map(r => if live then r.columns.s2 else r.columns.s1).filter(_.nonEmpty)
+  private[clickhouse] def findEntry(view: ReadView,v: String,path: String): Option[Row] = view.get(Data,entry(v,path))
+  private[clickhouse] def file(v: String,row: Row): Option[File] =
+    Option.when(row.columns.n1 >= 0)(File(v,row.columns.s2,row.columns.n1,row.columns.n2))
+  private def fileAt(view: ReadView,v: String,path: String): Option[File] = findEntry(view,v,path).flatMap(file(v,_))
+  private[clickhouse] def entryRow(v: String,path: String,size: Long): Row =
+    Row(Data,entry(v,path),"",Columns.empty.copy(n1=size))
+
+  private[clickhouse] def putFile(view: WriteView,path: String,f: File): Unit =
+    view.put(entryRow(f.version,path,f.size).copy(columns=Columns.empty.copy(s2=f.id,n1=f.size,n2=f.cut)))
+
+  private def inventoryNew(view: WriteView,index: Inventory.NewData,keys: Vector[String]): Unit =
+    val present = view.getAll(keys.map(Data -> _),Nil).rows
+    keys.zip(present).foreach { (key,row) => if row.isEmpty then index.add(key) }
+  private[clickhouse] def record(view: WriteView,index: Inventory.NewData,f: File,pieces: Vector[(Long,Array[Byte])]): Unit =
+    if pieces.nonEmpty then
+      inventoryNew(view,index,pieces.map((n,_) => pieceKey(f,n)))
+      val stage = view.staging.open(Table,Namespace,f.version)
+      stage.insert(pieces.zipWithIndex.map { case ((_,bytes),i) =>
+        require(bytes.nonEmpty && bytes.length <= PieceBytes,"invalid payload piece")
+        StagedRow(i.toLong,List(StagedValue.Text(Encode.encodeToString(bytes))))
+      })
+      val name = view.record(stage)
+      pieces.zipWithIndex.foreach { case ((piece,bytes),i) =>
+        val key = pieceKey(f,piece)
+        view.put(Row(Data,key,i.toString,Columns.empty.copy(s1=name,n1=bytes.length,n2=f.cut)))
+      }
+
+  // Equal-width ordinals make each SnapshotTable prefix an exact key, including 1 versus 10.
+  private def pieceKey(f: File,piece: Long): String =
+    val digits = java.lang.Long.toString(piece)
+    f.version + "/p/" + f.id + "/" + ("0" * (PieceDigits - digits.length)) + digits
+  private def maskKey(f: File,node: Long): String = f.version + "/t/" + f.id + "/" + node.toString
+  // Prefix decomposition of a deleted suffix. A lookup needs at most one marker per level, even after many cuts.
+  private def masks(piece: Long): Vector[Long] = Iterator.iterate(PieceCount + piece)(_ >>> 1).takeWhile(_ != 0L).toVector
+  private def coverSuffix(start: Long): Iterator[Long] = Iterator.unfold(start) { at =>
+    Option.when(at < PieceCount) {
+      val size = if at == 0 then PieceCount else java.lang.Long.lowestOneBit(at)
+      ((PieceCount + at) / size,at + size)
+    }
+  }
+  private def visible(view: ReadView,f: File,pieces: Vector[Long]): Vector[(Long,Row)] =
+    val keys = pieces.map(piece => Data -> pieceKey(f,piece))
+    val found = view.getAll(keys,Nil).rows.zip(pieces).collect { case (Some(row),piece) => (piece,row) }
+    val beforeCut = found.filter(_._2.columns.n2 < f.cut)
+    val cut = beforeCut.grouped(MaskPage).flatMap { batch =>
+      val keys = batch.flatMap((p,_) => masks(p).map(n => Data -> maskKey(f,n))).distinct
+      view.getAll(keys,Nil).rows.flatten.map(row => row.key -> row.columns.n2)
+    }.toMap
+    found.filter((piece,row) => row.columns.n2 == f.cut || !masks(piece).exists(n => cut.get(maskKey(f,n)).exists(_ > row.columns.n2)))
+
+  private[clickhouse] def load(view: ReadView,f: File,pieces: Vector[Long]): Map[Long,Array[Byte]] =
+    require(pieces.size <= ReadPieces,"too many payload pieces in one answer")
+    if pieces.isEmpty || f.id.isEmpty then Map.empty
+    else
+      val refs = visible(view,f,pieces)
+      if refs.isEmpty then Map.empty
+      else
+        val query = SnapshotQuery(s"""SELECT p.key AS k, b.payload AS payload FROM names AS p INNER JOIN
+          (SELECT stage, ordinal, payload FROM ${Table.name}
+           WHERE namespace = {namespace:String} AND source = {version:String} AND stage IN (SELECT s1 FROM names)) AS b
+          ON b.stage = p.s1 AND b.ordinal = toUInt32(p.body)
+          LIMIT {cap:UInt64}""",List(SnapshotTable.under("names",Data,refs.toList.map(_._2.key))),
+          List("namespace" -> Parameter.Text(Namespace),"version" -> Parameter.Text(f.version),"cap" -> Parameter.Whole(refs.size.toLong + 1)))
+        val rows = view.select(query)(r => r.text("k") -> Decode.decode(r.text("payload")))
+        val byKey = rows.toMap
+        Require(rows.size == refs.size && byKey.size == refs.size,"unavailable")
+        refs.map { (piece,row) =>
+          val bytes = byKey.getOrElse(row.key,throw DomainError("unavailable"))
+          Require(bytes.length == row.columns.n1 && bytes.length <= PieceBytes,"unavailable")
+          piece -> bytes
+        }.toMap
+
+  private[clickhouse] def indices(offset: Long,length: Int): Vector[Long] =
+    val first = offset / PieceBytes
+    val last = (offset + length - 1) / PieceBytes
+    Vector.tabulate((last - first + 1).toInt)(n => first + n)
+  private[clickhouse] def copyInto(pieces: Map[Long,Array[Byte]],offset: Long,target: Array[Byte],start: Int,length: Int): Unit =
+    val end = offset + length
+    pieces.foreach { (piece,bytes) =>
+      val base = piece * PieceBytes
+      val from = offset.max(base)
+      val until = end.min(base + bytes.length)
+      if until > from then Array.copy(bytes,(from-base).toInt,target,start+(from-offset).toInt,(until-from).toInt)
+    }
+  private def interval(offset: Long,left: Int): Int = left.min(ReadPieces * PieceBytes - (offset % PieceBytes).toInt)

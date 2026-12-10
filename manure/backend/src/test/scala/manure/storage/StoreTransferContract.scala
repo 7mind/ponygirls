@@ -373,9 +373,9 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
         yield ready.id }
         before <- read(id)
         storedBefore <- storedState
-        explicit <- StoreCommands.migrate(stored.copy(store=to.settings),activation).attempt
+        explicit <- Option.when(selected == Store.Mongo)(StoreCommands.migrate(stored.copy(store=to.settings),activation).attempt).sequence
         disguised <- run(config,to,_ => IO(fail("stored payload reached a transfer checkpoint"))).attempt
-        _ <- IO(Vector(explicit,disguised).foreach { result =>
+        _ <- IO((explicit.toVector :+ disguised).foreach { result =>
           assertEquals(code(result),TransferFailure.Filesystem.code)
           assert(result.left.toOption.exists { case failure: TransferFailure => failure.detail == TransferFailure.Filesystem.detail; case _ => false })
         })
