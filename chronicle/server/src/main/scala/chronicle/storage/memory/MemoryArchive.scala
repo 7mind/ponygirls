@@ -721,6 +721,47 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       head.id -> reported.iterator.filter(id => namespace==id || namespace.startsWith(id+"/")).maxByOption(_.length).getOrElse(namespace)
     }.toMap
   }
+  /** The standing projection has no search rows or view charges. Consume it under the archive's lock. */
+  private[memory] def readEmbeddingStanding[A](selection: MemoryEmbeddingStanding.Selection)
+      (read: Iterator[MemoryEmbeddingStanding.Row] => A): A = committed {
+    import MemoryEmbeddingStanding.*
+    requireStarted()
+    val deployment=catalog.preferred
+    val deploymentSpace=deployment.embedding.id
+    def row(h: Head,selected: Option[String],job: Option[Job],withPublication: Boolean): Row = {
+      val (allowed,epoch)=eligibility(h.owner)
+      val status=EmbeddingStanding.effective(job.map(j => (j.state,j.claim.indexingEpoch)),allowed,epoch)
+      val publication=if(!withPublication) None else published.get(h.id).map { (view,_,profile) =>
+        Published(registeredSpace(profile),view.revision==h.revision,() => {
+          val generation=view.generationId.getOrElse(throw DomainError("internal","publication missing generation"))
+          generations(generation).chunks.size.toLong
+        })
+      }
+      Row(selected.flatMap(registeredSpace).nonEmpty,deploymentSpace,selected.contains(deployment.profile),
+        publication,status,job.exists(j => annotationEpochs.getOrElse(j.claim.jobId,0L)>0L))
+    }
+    def shownHeads(heads: Iterator[Head]): Iterator[Row] = {
+      val selected=heads.filter(h => eligibility(h.owner)._1).map(h => h.id -> (h,targets.get(h.owner).map(_.profile))).toMap
+      val current=jobs.valuesIterator.flatMap { j =>
+        selected.get(j.claim.sessionId).collect {
+          case (h,target) if j.claim.revision==h.revision && target.contains(j.claim.profile) => h.id -> j
+        }
+      }.toMap
+      selected.valuesIterator.map((h,target) => row(h,target,current.get(h.id),true))
+    }
+    val rows=selection match {
+      case Selection.Visible(reader) =>
+        Check(enabled(reader),"unauthorized","reader disabled")
+        shownHeads(sources.valuesIterator.filter(readable(_,reader)))
+      case Selection.Archive => shownHeads(sources.valuesIterator.filter(h => !removed(h.id) && enabled(h.owner)))
+      case Selection.Head(reader,session) =>
+        val h=head(reader,session)
+        val selected=targets.get(h.owner).map(_.profile)
+        val job=jobs.valuesIterator.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && selected.contains(j.claim.profile))
+        Iterator.single(row(h,selected,job,false))
+    }
+    read(rows)
+  }
   /** The queue and the viewer's Activity corpus, authorized and copied under the same lock. */
   private[memory] def activityReading(owner: String,executed: Option[Set[String]]): ActivityReading = committed {
     // The clock may reenter the archive. Sample it before copying any part of the Activity state.
