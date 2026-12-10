@@ -282,19 +282,19 @@ object BackendFixture:
     yield Deployment(base,ownerToken,otherToken,new MemoryDeployment(new MemoryStore(MemoryChoices.asPostgres)))
   private def started(services: manure.plugins.RuntimeServices): Started =
     Started(services.artifacts,services.search,services.worker,services.metadata,services.accounts,services.embedding)
+  private[manure] def administrator[A](base: Config)(body: Connection => A): IO[A] = IO.blocking {
+    val owned = sys.env("MANURE_TEST_JDBC_URL")
+    val prefix = owned.substring(0,owned.lastIndexOf('/')+1)
+    Require(sys.env.get("MANURE_TEST_ALLOW_CREATEDB").contains("1") && base.database.jdbcUrl.startsWith(prefix) &&
+      base.database.jdbcUrl.stripPrefix(prefix).matches("manure_test_[0-9a-f]{32}") &&
+      base.database.user.matches("manure_runtime_[0-9a-f]{32}"),"owned-fixture-required")
+    val password = Files.readString(Path.of(sys.env("MANURE_TEST_JDBC_PASSWORD_FILE"))).stripSuffix("\n")
+    Using.resource(DriverManager.getConnection(base.database.jdbcUrl,sys.env("MANURE_TEST_JDBC_USER"),password))(body)
+  }
   /** The store of `base`'s database. Its arrangements run as the runtime role, except the import record, which the
     * converter's administrator writes: that one refuses any database but a disposable one of this fixture. */
   private final class PostgresDeployment(base: Config) extends DeploymentStore:
     private def runtime[A](body: Connection => A): IO[A] = JdbcDatabase.resource(base.database).use(_.transaction(body))
-    private def administrator[A](body: Connection => A): IO[A] = IO.blocking {
-      val owned = sys.env("MANURE_TEST_JDBC_URL")
-      val prefix = owned.substring(0,owned.lastIndexOf('/')+1)
-      Require(sys.env.get("MANURE_TEST_ALLOW_CREATEDB").contains("1") && base.database.jdbcUrl.startsWith(prefix) &&
-        base.database.jdbcUrl.stripPrefix(prefix).matches("manure_test_[0-9a-f]{32}") &&
-        base.database.user.matches("manure_runtime_[0-9a-f]{32}"),"owned-fixture-required")
-      val password = Files.readString(Path.of(sys.env("MANURE_TEST_JDBC_PASSWORD_FILE"))).stripSuffix("\n")
-      Using.resource(DriverManager.getConnection(base.database.jdbcUrl,sys.env("MANURE_TEST_JDBC_USER"),password))(body)
-    }
     def start(config: Config,authority: Option[RootAuthorityProvider]): Resource[IO,Started] =
       authority.fold(Main.resources(config))(Main.resourcesWithAuthority(config,_)).map(started)
     def watching(config: Config,watch: SearchEmbedding.Watch,lines: String => IO[Unit]): Resource[IO,Started] = Main.resourcesWatching(config,watch,lines).map(started)
@@ -339,7 +339,7 @@ object BackendFixture:
       Require(Jdbc.rows(c,"UPDATE manure.root_owner SET identity=? WHERE singleton RETURNING true",identity)(_.getBoolean(1)).size == 1,"fixture-unbound")
     }
     def unbind: IO[Unit] = runtime(c => Jdbc.exec(c,"DELETE FROM manure.root_owner"))
-    def imported(record: ImportedDestination): IO[Unit] = administrator { c =>
+    def imported(record: ImportedDestination): IO[Unit] = administrator(base) { c =>
       Jdbc.exec(c,"CREATE SCHEMA manure_offline; CREATE TABLE manure_offline.destination(id text PRIMARY KEY,root text NOT NULL,source text,writes_started boolean NOT NULL)")
       Jdbc.exec(c,"INSERT INTO manure_offline.destination VALUES(?,?,?,?)",record.id,record.root,record.source,record.writesStarted)
       Jdbc.exec(c,"GRANT USAGE ON SCHEMA manure_offline TO "+base.database.user)

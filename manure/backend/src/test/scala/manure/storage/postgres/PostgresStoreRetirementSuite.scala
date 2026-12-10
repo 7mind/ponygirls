@@ -60,3 +60,56 @@ final class PostgresStoreRetirementSuite extends munit.FunSuite:
       }
     }.unsafeToFuture()
   }
+
+  private def sourceLayoutRefused[A](result: Either[Throwable,A]): Unit = result match
+    case Left(failure: TransferFailure) => assertEquals(failure.code,TransferFailure.SourceLayout.code)
+    case other => fail(s"expected source-not-current, got $other")
+
+  test("a foreign table with a required shared name is refused before transfer preparation") {
+    BackendFixture.configuration.use { (config,_,_) =>
+      for
+        _ <- Main.resources(config).use(_ => IO.unit)
+        _ <- BackendFixture.administrator(config)(c => Jdbc.exec(c,"""DROP TABLE public.pony_retrieval_model_minutes;
+          CREATE FOREIGN DATA WRAPPER transfer_fixture;
+          CREATE SERVER transfer_fixture FOREIGN DATA WRAPPER transfer_fixture;
+          CREATE FOREIGN TABLE public.pony_retrieval_model_minutes(id integer) SERVER transfer_fixture"""))
+        refused <- JdbcDatabase.resource(config.database).use(db => new PostgresTransfer(db,config)
+          .freeze((_,_,_,_) => IO(fail("foreign table reached transfer preparation"))).attempt)
+        _ <- IO(sourceLayoutRefused(refused))
+      yield ()
+    }.unsafeToFuture()
+  }
+
+  test("a new export session refuses a view shadowing the guarded account table") {
+    BackendFixture.configurationInRoleSchema.use { (config,_,_) =>
+      for
+        _ <- Main.resources(config).use(_ => IO.unit)
+        _ <- JdbcDatabase.resource(config.database).use { db =>
+          db.transaction(c => Jdbc.exec(c,"CREATE VIEW public.ponygirls_account_users AS SELECT * FROM manure.ponygirls_account_users WHERE false")) *>
+            new PostgresTransfer(db,config).freeze { (origin,_,view,_) =>
+              TransferDigest.read(view,_ => ()).map(d => ImportSource(origin,TransferDigest.id(d),TransferRoot.token(),"0" * 64))
+            } *> db.transaction(c => Jdbc.exec(c,"ALTER ROLE CURRENT_USER SET search_path TO public,manure"))
+        }
+        refused <- JdbcDatabase.resource(config.database).use(db => new PostgresTransfer(db,config)
+          .exporting(_.page(TransferKind.Accounts,None)).attempt)
+        _ <- IO(sourceLayoutRefused(refused))
+      yield ()
+    }.unsafeToFuture()
+  }
+
+  test("the owned-source cleanup refuses a replacement table even with the original name") {
+    BackendFixture.configuration.use { (config,_,_) =>
+      Main.resources(config).use(_ => IO.unit) *> JdbcDatabase.resource(config.database).use { db =>
+        for
+          known <- db.transaction(c => PostgresTransfer.layout(c).relations)
+          _ <- db.transaction(c => Jdbc.exec(c,"""DROP TABLE public.pony_retrieval_manifests;
+            CREATE TABLE public.pony_retrieval_manifests(id integer);
+            INSERT INTO public.pony_retrieval_manifests VALUES (7)"""))
+          result <- db.transaction(c => TransferPostgresFixture.cleanup(c,known)).attempt
+          _ <- IO(assert(result.left.toOption.exists(_.getMessage.contains("unrecognized relation in owned source"))))
+          retained <- db.transaction(c => Jdbc.rows(c,"SELECT id FROM public.pony_retrieval_manifests")(_.getInt(1)))
+          _ <- IO(assertEquals(retained,Vector(7)))
+        yield ()
+      }
+    }.unsafeToFuture()
+  }

@@ -119,7 +119,8 @@ For the operator's backup and cut-over procedure, see [Store cut-over](../README
 The PostgreSQL source must be dedicated to the current Manure layout. Manure's own tables use their explicit
 schemas. The account, retrieval, model and runtime ledger tables follow the service role's PostgreSQL
 `search_path`: typically `manure` on a provisioned deployment, or `public` when the role has no schema of its own.
-Preflight refuses missing tables and any extra user table, including hidden copies in another schema.
+Preflight refuses missing tables, foreign tables and any extra user table, including hidden copies in another schema.
+After retirement, each export page rechecks table resolution and the retirement triggers before reading rows.
 
 Preflight checks the source layout, stored receipts and the complete receipt set an unfinished upload would need
 (including the missing chunks) against the target's finish limit: 400,000 on ClickHouse, 20,904 on MongoDB. It
