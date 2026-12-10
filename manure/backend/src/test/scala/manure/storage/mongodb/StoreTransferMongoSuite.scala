@@ -31,8 +31,8 @@ final class StoreTransferMongoSuite extends StoreTransferContract:
     Using.resource(MongoClients.create(db.server.uri))(client => work(client.getDatabase(db.name).withWriteConcern(WriteConcern.MAJORITY)))
   }
 
-  test("a reservation seen on a primary that rolls back cannot authorize PostgreSQL retirement") {
-    (TransferPostgresFixture.resource,mongo).tupled.use { case ((config,_,_),(to,db,_)) =>
+  transferTest("a reservation seen on a primary that rolls back cannot authorize PostgreSQL retirement") { source =>
+    (source,mongo).tupled.use { case ((config,_,_),(to,db,_)) =>
       val lostAnswer = to.copy(open = (cfg,root) => to.open(cfg,root).map { adapter =>
         new StoreImport:
           def state: IO[ImportState] = adapter.state
@@ -60,8 +60,8 @@ final class StoreTransferMongoSuite extends StoreTransferContract:
     }.unsafeToFuture()
   }
 
-  test("reusing a rolled-back numeric head cannot complete an unverified artifact") {
-    (TransferPostgresFixture.resource,mongo).tupled.use { case ((config,token,_),(to,db,store)) =>
+  transferTest("reusing a rolled-back numeric head cannot complete an unverified artifact") { source =>
+    (source,mongo).tupled.use { case ((config,token,_),(to,db,store)) =>
       val runtime = "ponygirls_store"
       val headKey = Filters.eq("_id","head")
       val probeKey = Filters.eq("_id","bump-head")

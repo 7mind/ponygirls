@@ -5,6 +5,8 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.{Files,Path}
 import java.time.{Clock,Instant}
+import java.sql.Connection
+import scala.concurrent.Future
 import manure.*
 import manure.storage.postgres.PostgresTransfer
 import io.circe.Json
@@ -15,9 +17,13 @@ import ponygirls.runtime.JdbcDatabase
 import ponygirls.storage.{Files as PayloadFiles,Store}
 
 private[manure] object TransferPostgresFixture:
-  def resource: Resource[IO,(Config,String,String)] =
-    if !sys.env.contains("PONYGIRLS_OWNED_FIXTURE_ROOT") then BackendFixture.configuration
-    else for
+  type Source = Resource[IO,(Config,String,String)]
+  def sources: Vector[(String,Source)] =
+    if sys.env.contains("PONYGIRLS_OWNED_FIXTURE_ROOT") then Vector("role schema" -> owned)
+    else Vector("public" -> BackendFixture.configuration,"role schema" -> BackendFixture.configurationInRoleSchema)
+
+  private def owned: Source =
+    for
       section <- Resource.eval(IO.blocking(descriptor))
       temp <- BackendFixture.temporary
       token <- Resource.eval(IO(SecretCodec.token()))
@@ -29,16 +35,42 @@ private[manure] object TransferPostgresFixture:
         Files.writeString(path,base.mapObject(_.add("database",section)).noSpaces)
         Config.load(path)
       })
-      db <- JdbcDatabase.resource(config.database)
-      _ <- Resource.make(db.transaction(c => require(PostgresTransfer.tables(c).isEmpty,"transfer requires an empty owned source"))) { _ =>
-        db.transaction { c =>
-          val tables = PostgresTransfer.tables(c)
-          require(tables.subsetOf(PostgresTransfer.guardedTables),"unexpected table in owned source")
-          if tables.nonEmpty then Jdbc.exec(c,s"DROP TABLE ${tables.toVector.sorted.mkString(",")} CASCADE")
-          Jdbc.exec(c,"DROP FUNCTION IF EXISTS manure.manure_store_retired() CASCADE; DROP FUNCTION IF EXISTS manure.manure_root_identity_immutable() CASCADE")
-        }
+      // No idle fixture session may remain open during the test's root-identity commands.
+      _ <- Resource.make(prepare(config)) { known =>
+        JdbcDatabase.resource(config.database).use(_.transaction(c => cleanup(c,known)))
       }
     yield (config,token,other)
+
+  private def prepare(config: Config): IO[Map[String,Long]] = JdbcDatabase.resource(config.database).use { db =>
+    val search = new PostgresSearch(PostgresSearch.ledger,config.indexingPolicy,new SearchProjection(config))
+    search.open(None)
+    val transactions = new JdbcTransactions:
+      def transaction[A](work: Connection => A): IO[A] = db.transaction(work)
+    val binding = new PostgresRootBinding(db,transactions,search)
+    db.transaction(c => require(PostgresTransfer.layout(c).tables.isEmpty,"transfer requires an empty owned source")) *>
+      // Establish the table identities with the product bootstrap, without claiming a filesystem root.
+      binding.migrate() *> binding.initialize(_ => ()) *> db.transaction { c =>
+        val layout = PostgresTransfer.layout(c)
+        require(layout.missing.isEmpty && layout.unexpected.isEmpty,"bootstrap did not establish the owned source")
+        layout.relations
+      }
+  }
+
+  private[manure] def cleanup(c: Connection,known: Map[String,Long]): Unit =
+    val layout = PostgresTransfer.layout(c)
+    require(layout.unexpected.isEmpty,"unexpected table in owned source")
+    val rootReceipt = "manure.root_identity_migrations"
+    val retirement = "manure.store_retirement"
+    // These two tables are created only within their product commands; prove their installed guards or receipt.
+    val newTables = layout.relations.filterNot((table,oid) => known.get(table).contains(oid)).keySet
+    require(newTables.forall {
+      case `retirement` => layout.tables.subsetOf(layout.guarded)
+      case `rootReceipt` => PostgresRootSql.read(c).nonEmpty
+      case _ => false
+    },"unrecognized relation in owned source")
+    if layout.tables.nonEmpty then Jdbc.exec(c,s"DROP TABLE ${layout.tables.toVector.sorted.mkString(",")}")
+    if newTables(retirement) then Jdbc.exec(c,"DROP FUNCTION manure.manure_store_retired()")
+    if newTables(rootReceipt) then Jdbc.exec(c,"DROP FUNCTION manure.manure_root_identity_immutable()")
 
   private def descriptor: Json =
     def refuse: Nothing = throw new IllegalStateException("transfer tests require the owned PostgreSQL fixture")
@@ -74,6 +106,11 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
   protected final case class Target(settings: StoreConfig,section: (String,Json),
     open: (Config,RootLease) => Resource[IO,StoreImport], bump: IO[Unit])
   protected def target: Resource[IO,Target]
+
+  protected final def transferTest(name: String)(run: TransferPostgresFixture.Source => Future[Unit])(using munit.Location): Unit =
+    TransferPostgresFixture.sources.foreach { (shape,source) =>
+      test(s"$name [$shape]")(run(source))
+    }
 
   protected def code(result: Either[Throwable,?]): String = result match
     case Left(error) =>
@@ -132,8 +169,8 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     yield Seed(id,uploading.artifact.id,identity,external.externalPassword.get,session)
   }
 
-  test("every step resumes; the verified head completes once, and the same files, credentials and metadata still work") {
-    (TransferPostgresFixture.resource,target).tupled.use { case ((config,token,_),to) =>
+  transferTest("every step resumes; the verified head completes once, and the same files, credentials and metadata still work") { source =>
+    (source,target).tupled.use { case ((config,token,_),to) =>
       val targetConfig = config.copy(store=to.settings)
       for
         seeded <- seed(config,token)
@@ -142,9 +179,9 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
           for
             result <- run(config,to,found => if found == step then IO.raiseError(Interrupted) else IO.unit).attempt
             found <- if result.left.toOption.contains(Interrupted) then IO.pure(Set.empty[String])
-              else JdbcDatabase.resource(config.database).use(_.transaction(PostgresTransfer.tables))
+              else JdbcDatabase.resource(config.database).use(_.transaction(c => PostgresTransfer.layout(c).unexpected))
             _ <- IO(assert(result.left.toOption.contains(Interrupted),
-              s"interrupting at $step gave $result; the source's tables outside the guarded set: ${(found -- PostgresTransfer.guardedTables).toVector.sorted}"))
+              s"interrupting at $step gave $result; the source's tables outside the guarded set: ${found.toVector.sorted}"))
             selected <- owner(config)
             (sourceBinding,retiredFor) <- sourceOwnership(config)
             state <- targetState(config,to)
@@ -209,8 +246,8 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
-  test("a write after verification cannot make an importing target servable") {
-    (TransferPostgresFixture.resource,target).tupled.use { case ((config,_,_),to) =>
+  transferTest("a write after verification cannot make an importing target servable") { source =>
+    (source,target).tupled.use { case ((config,_,_),to) =>
       for
         _ <- Main.resources(config).use(_ => IO.unit)
         attempted <- run(config,to,step => IO.whenA(step == TransferStep.Verified)(to.bump)).attempt
@@ -224,8 +261,8 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
-  test("a retired source cannot authorize an empty replacement target") {
-    (TransferPostgresFixture.resource,target,target).tupled.use { case ((config,_,_),reserved,replacement) =>
+  transferTest("a retired source cannot authorize an empty replacement target") { source =>
+    (source,target,target).tupled.use { case ((config,_,_),reserved,replacement) =>
       for
         _ <- Main.resources(config).use(_ => IO.unit)
         stopped <- run(config,reserved,step => IO.whenA(step == TransferStep.Retired)(IO.raiseError(Interrupted))).attempt
@@ -240,8 +277,8 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
-  test("the target holds the same portable binding and applied root-identity receipt") {
-    (TransferPostgresFixture.resource,target).tupled.use { case ((config,_,_),to) =>
+  transferTest("the target holds the same portable binding and applied root-identity receipt") { source =>
+    (source,target).tupled.use { case ((config,_,_),to) =>
       val provider = new RootAuthorityProvider:
         def resource(path: Path): Resource[IO,RootVolumeAuthority] = Resource.pure(new RootVolumeAuthority:
           def observe(root: ConfinedDirectory): RootVolumeWitness =
@@ -263,8 +300,8 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
-  test("oversized stored receipt sets are refused before PostgreSQL retirement") {
-    (TransferPostgresFixture.resource,target).tupled.use { case ((config,token,_),to) =>
+  transferTest("oversized stored receipt sets are refused before PostgreSQL retirement") { source =>
+    (source,target).tupled.use { case ((config,token,_),to) =>
       val capacity = to.settings match
         case _: StoreConfig.ClickHouse => UnitBound.Engine.receiptsPerArtifact
         case _: StoreConfig.Mongo => manure.storage.mongodb.MongoStorage.uploadReceiptCapacity
@@ -287,8 +324,8 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
-  test("an unfinished upload whose remaining chunks exceed the target budget is refused before retirement") {
-    (TransferPostgresFixture.resource,target).tupled.use { case ((config,token,_),to) =>
+  transferTest("an unfinished upload whose remaining chunks exceed the target budget is refused before retirement") { source =>
+    (source,target).tupled.use { case ((config,token,_),to) =>
       val capacity = to.settings match
         case _: StoreConfig.ClickHouse => UnitBound.Engine.receiptsPerArtifact
         case _: StoreConfig.Mongo => manure.storage.mongodb.MongoStorage.uploadReceiptCapacity
@@ -312,8 +349,8 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
-  test("a real PostgreSQL store-backed payload is refused, even if the transfer config claims filesystem placement") {
-    (TransferPostgresFixture.resource,target).tupled.use { case ((config,token,_),to) =>
+  transferTest("a real PostgreSQL store-backed payload is refused, even if the transfer config claims filesystem placement") { source =>
+    (source,target).tupled.use { case ((config,token,_),to) =>
       val stored = config.copy(files=PayloadFiles.InStore,payloadDirectory=None,nativeMode="linked",posixLibrary=None)
       val selected = to.settings match
         case _: StoreConfig.ClickHouse => Store.ClickHouse
@@ -353,8 +390,8 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
-  test("Main selects the configured target and reports success after completing") {
-    (TransferPostgresFixture.resource,target).tupled.use { case ((config,token,_),to) =>
+  transferTest("Main selects the configured target and reports success after completing") { source =>
+    (source,target).tupled.use { case ((config,token,_),to) =>
       for
         _ <- Main.resources(config).use(_ => IO.unit)
         settings <- MainHttpFixture.configure(config,token)(_.mapObject { json =>

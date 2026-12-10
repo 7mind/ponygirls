@@ -19,12 +19,19 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
   // The committed retirement makes the source immutable. Open a short transaction per page rather than
   // keeping a PostgreSQL snapshot idle while a different database writes the page.
   def exporting[A](work: ExportView => IO[A]): IO[A] = database.transaction { c =>
-    retirement(c).getOrElse(throw TransferFailure.Invalid)
-  }.flatMap { opened => work(new ExportView:
+    val source = verifyCatalog(c)
+    if !source.tables(RetirementTable) then throw TransferFailure.Invalid
+    requireGuards(source)
+    (retirement(c),source.relations)
+  }.flatMap { (opened,relations) => work(new ExportView:
     val fence = None
     def page(kind: TransferKind,after: Option[String]): IO[TransferPage] = database.transaction { c =>
       Jdbc.exec(c,"SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
-      if !retirement(c).contains(opened) then throw TransferFailure.Invalid
+      // Each borrow resolves unqualified names anew. Compare identities before any library reader runs.
+      val source = verifyCatalog(c)
+      if source.relations != relations then throw TransferFailure.SourceLayout
+      requireGuards(source)
+      if retirement(c) != opened then throw TransferFailure.Invalid
       PostgresTransfer.page(c,kind,after)
     }
   ) }
@@ -32,10 +39,17 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
   def freeze(prepare: (String,Option[ImportSource],ExportView,Artifact => UploadBudget) => IO[ImportSource]): IO[ImportSource] =
     Dispatcher.sequential[IO].use { dispatcher => database.transaction { c =>
       schemaLock(c)
-      val held = retirement(c)
-      val tables = verifyLayout(c,held.nonEmpty)
+      val source = verifyCatalog(c)
+      val tables = source.tables.toVector.sorted
+      val held = Option.when(source.tables(RetirementTable)) {
+        requireGuards(source)
+        retirement(c)
+      }
       // Drain DML before the export. New DML waits here and meets the triggers once the retirement commits.
-      if held.isEmpty then Jdbc.exec(c,s"LOCK TABLE ${tables.mkString(",")} IN SHARE ROW EXCLUSIVE MODE")
+      if held.isEmpty then
+        Jdbc.exec(c,s"LOCK TABLE ${tables.mkString(",")} IN SHARE ROW EXCLUSIVE MODE")
+        if verifyCatalog(c).relations != source.relations then throw TransferFailure.SourceLayout
+      verifyVersions(c,held.nonEmpty)
       val store = PostgresRootSql.database(config,c)
       val origin = SecretCodec.sha256(Exact.utf8(Vector(store.url,store.user,store.name,store.oid.toString).asJson.noSpaces))
       def receipts(a: Artifact): UploadBudget = sql(uploadBudget(c,a,config.limits.chunkBytes))
@@ -48,21 +62,22 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
 
 private[manure] object PostgresTransfer:
   private val RetirementTable = "manure.store_retirement"
-  private val Ledger = "public.ponygirls_runtime_migrations"
+  private val Ledger = "ponygirls_runtime_migrations"
   private val Sentinel = Int.MaxValue
   private val RetiredSqlState = "PGM01"
   private val Guard = "manure_store_retired"
+  private val GuardBody = s""" BEGIN
+      RAISE EXCEPTION 'store-retired' USING ERRCODE='$RetiredSqlState'; END """
   private val Hex = HexFormat.of()
   private val optional = Set("manure_offline.destination","manure.root_identity_migrations",RetirementTable)
-  private val Metadata = Vector("artifacts","receipts","one_time_grants","content_grants","root_owner","external_passwords",
+  private val Metadata = Set("artifacts","receipts","one_time_grants","content_grants","root_owner","external_passwords",
     "artifact_tags","artifact_editing","artifact_values","artifact_edits","search_versions","payload_versions","payload_entries",
     "payload_pieces","payload_orphan_scan").map("manure." + _)
-  private val Accounts = Vector("account_schema","account_users","account_sessions","account_tokens","imperative_schema",
-    "imperative_users","imperative_enrollments","indexing_preferences","runtime_migrations").map("public.ponygirls_" + _)
-  private val Retrieval = Vector("profiles","sources","audience","attributes","head_chunks","jobs","accepted","generations","chunks",
-    "parked_chunks","manifests","model_minutes","model_hours","model_adoptions","migrations").map("public.pony_retrieval_" + _)
-  private val required = (Metadata ++ Accounts ++ Retrieval).toSet
-  private[manure] val guardedTables: Set[String] = required ++ optional
+  private val Accounts = Set("account_schema","account_users","account_sessions","account_tokens","imperative_schema",
+    "imperative_users","imperative_enrollments","indexing_preferences").map("ponygirls_" + _)
+  private val Retrieval = Set("profiles","sources","audience","attributes","head_chunks","jobs","accepted","generations","chunks",
+    "parked_chunks","manifests","model_minutes","model_hours","model_adoptions","migrations").map("pony_retrieval_" + _)
+  private val Shared = Accounts ++ Retrieval + Ledger
 
   def schemaLock(c: Connection): Unit = Jdbc.exec(c,"SELECT pg_advisory_xact_lock(71393722)")
   private def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =
@@ -88,24 +103,44 @@ private[manure] object PostgresTransfer:
       UploadBudget(stored,Math.addExact(stored,required-compatible),stored==compatible)
 
   private def exists(c: Connection,table: String): Boolean = Jdbc.rows(c,"SELECT to_regclass(?) IS NOT NULL",table)(_.getBoolean(1)).head
-  def tables(c: Connection): Set[String] = Jdbc.rows(c,"""SELECT n.nspname || '.' || r.relname FROM pg_class r
-    JOIN pg_namespace n ON n.oid=r.relnamespace WHERE r.relkind IN ('r','p','f')
-    AND left(n.nspname,3)<>'pg_' AND n.nspname<>'information_schema'""")(_.getString(1)).toSet
-  private def verifyLayout(c: Connection,retired: Boolean): Vector[String] =
-    val found = tables(c)
-    if !(required.subsetOf(found) && found.subsetOf(guardedTables) && AccountExportSql.current(c)) then throw TransferFailure.SourceLayout
+  final case class Layout(relations: Map[String,Long],missing: Set[String],unexpected: Set[String],guarded: Set[String]):
+    def tables: Set[String] = relations.keySet
+  def layout(c: Connection): Layout =
+    // Visibility is the libraries' unqualified name lookup. Use canonical qualified identifiers for locks and DDL.
+    val relations = Jdbc.rows(c,"""SELECT pg_catalog.format('%I.%I',n.nspname,r.relname),r.oid::bigint,r.relname,
+      pg_catalog.pg_table_is_visible(r.oid),r.relkind<>'f',EXISTS (
+        SELECT FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_proc p ON p.oid=t.tgfoid
+        WHERE t.tgrelid=r.oid AND t.tgname=? AND p.oid=pg_catalog.to_regprocedure(?) AND p.prosrc=?
+        AND NOT t.tgisinternal AND t.tgenabled='A' AND t.tgtype=62
+      ) FROM pg_catalog.pg_class r JOIN pg_catalog.pg_namespace n ON n.oid=r.relnamespace WHERE r.relkind IN ('r','p','f')
+      AND pg_catalog.left(n.nspname,3)<>'pg_' AND n.nspname<>'information_schema'""",Guard,s"manure.$Guard()",GuardBody) { r =>
+      (r.getString(1),r.getLong(2),r.getString(3),r.getBoolean(4),r.getBoolean(5),r.getBoolean(6))
+    }
+    val tables = relations.map(r => r._1 -> r._2).toMap
+    val local = relations.collect { case (qualified,_,_,_,true,_) => qualified }.toSet
+    val shared = relations.collect { case (qualified,_,name,true,true,_) if Shared(name) => name -> qualified }.toMap
+    val guarded = relations.collect { case (qualified,_,_,_,true,true) => qualified }.toSet
+    // The source is dedicated: foreign tables and shadowed copies are unexpected, never guarded or read.
+    val allowed = ((Metadata ++ optional) intersect local) ++ shared.values
+    Layout(tables,(Metadata -- local) ++ (Shared -- shared.keySet),tables.keySet -- allowed,guarded)
+  private def verifyCatalog(c: Connection): Layout =
+    val found = layout(c)
+    if found.missing.nonEmpty || found.unexpected.nonEmpty then throw TransferFailure.SourceLayout
+    found
+  private def requireGuards(found: Layout): Unit =
+    if !found.tables.subsetOf(found.guarded) then throw TransferFailure.SourceLayout
+  private def verifyVersions(c: Connection,retired: Boolean): Unit =
+    if !AccountExportSql.current(c) then throw TransferFailure.SourceLayout
     val migrations = Jdbc.rows(c,s"SELECT version,name,checksum FROM $Ledger WHERE namespace='manure' ORDER BY version") { r =>
       (r.getInt(1),r.getString(2),r.getString(3))
     }
     val expected = PostgresRootBinding.migrations.map(m => (m.version,m.name,m.checksum)).toVector
     if migrations != (if retired then expected :+ (Sentinel,Guard,Guard) else expected) then throw TransferFailure.SourceLayout
-    found.toVector.sorted
 
-  private def retirement(c: Connection): Option[ImportSource] = Option.when(exists(c,RetirementTable)) {
+  private def retirement(c: Connection): ImportSource =
     Jdbc.rows(c,s"SELECT origin,digest,owner,target FROM $RetirementTable WHERE singleton") { r =>
       ImportSource(r.getString(1),r.getString(2),r.getString(3),r.getString(4))
     }.headOption.getOrElse(throw TransferFailure.Invalid)
-  }
   def requireActive(c: Connection): Unit = if exists(c,RetirementTable) then throw TransferFailure.Retired
   private def install(c: Connection,tables: Vector[String],mark: ImportSource): Unit =
     Jdbc.exec(c,"SET LOCAL synchronous_commit=on")
@@ -113,8 +148,7 @@ private[manure] object PostgresTransfer:
     Jdbc.exec(c,s"INSERT INTO $RetirementTable VALUES(true,?,?,?,?)",mark.origin,mark.digest,mark.owner,mark.target)
     // Older binaries refuse the extra ledger entry; newer binaries explain retirement before touching the ledger.
     Jdbc.exec(c,s"INSERT INTO $Ledger(namespace,version,name,checksum) VALUES('manure',?,?,?)",Sentinel,Guard,Guard)
-    Jdbc.exec(c,s"""CREATE FUNCTION manure.$Guard() RETURNS trigger LANGUAGE plpgsql AS $$guard$$ BEGIN
-      RAISE EXCEPTION 'store-retired' USING ERRCODE='$RetiredSqlState'; END $$guard$$""")
+    Jdbc.exec(c,s"CREATE FUNCTION manure.$Guard() RETURNS trigger LANGUAGE plpgsql AS $$guard$$$GuardBody$$guard$$")
     (tables :+ RetirementTable).foreach { table =>
       Jdbc.exec(c,s"CREATE TRIGGER $Guard BEFORE INSERT OR UPDATE OR DELETE OR TRUNCATE ON $table FOR EACH STATEMENT EXECUTE FUNCTION manure.$Guard()")
       Jdbc.exec(c,s"ALTER TABLE $table ENABLE ALWAYS TRIGGER $Guard")
