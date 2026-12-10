@@ -3624,10 +3624,13 @@ run" or "a run" without one of the two names is of an earlier run.
     asks for the session's row, its published generation's and the row of that generation's revision, each by the
     columns of its primary key, and tests there what the relation tests of a session (that the source is no
     tombstone and its owner one of the owners whose sessions the index shows the reader, and the filter) and that
-    the row is a piece of the published generation. Those owners are selected once a statement, as for the list of
-    ids below. Where a table of the three has only a few pages, PostgreSQL may read the whole of it for each row
-    and not ask by the key (seen on a test archive of 108 sessions); a typed statement with this test of a row was
-    planned on production with the three keys on 2026-12-09, before the release that has it.
+    the row is a piece of the published generation. Those owners, who are the owners of the list of ids below, are
+    selected once for each place of the statement that tests a row, not once for each row: for the walk's test,
+    and once more for the word leg's own test where a hybrid search tests the rows of its word lists itself
+    (below: a text whose words together at most 10,000 word lists hold). Where a table of the three has only a
+    few pages, PostgreSQL may read the whole of it for each row and not ask by the key (seen on a test archive of
+    108 sessions); a typed statement with this test of a row was planned on production with the three keys on
+    2026-12-09, before the release that has it.
     Without a filter and without a scope `search_sessions` in the semantic and in the hybrid mode first walks the
     vector index, and the statement of that walk holds the sessions that the reader is admitted to as a list of
     their ids: the sources that are no tombstone and whose published generation is set (the pointer is not null),
@@ -3647,9 +3650,10 @@ run" or "a run" without one of the two names is of an earlier run.
     modes (whether a session that the index shows the reader is being embedded again after a change of the
     embedding model) still asks the owner's conditions once a source.
     Under a filter and without a scope the count and the exact pass hold that relation, with the filter. The
-    statement of a walk there executes it in no semantic search, and in a hybrid search only for a text that more
-    than 10,000 word lists hold or that has no indexable part: each row that the walk is given is tested itself, as
-    said above. In the hybrid mode, where the typed text still has a word after its normalization and the walk has
+    statement of a walk there executes it in no semantic search, and in a hybrid search only for a text whose
+    words together more than 10,000 word lists hold, or that has no indexable part: each row that the walk is
+    given is tested itself, as said above. In the hybrid mode, where the typed text still has a word after its
+    normalization and the walk has
     filled its window of 1,000 rows, the statement first asks the word index for the lists that hold the text's
     words together (the words of a phrase wherever they stand in a list), whoever may read them, and for at most
     10,001 of them; for a text without an indexable part it does not ask. Where at most 10,000 lists hold them, it
