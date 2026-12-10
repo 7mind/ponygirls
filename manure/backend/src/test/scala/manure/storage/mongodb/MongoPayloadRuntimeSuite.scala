@@ -105,3 +105,25 @@ final class MongoPayloadRuntimeSuite extends munit.FunSuite:
       }
     }.unsafeRunSync()
   }
+
+  test("a finish with a mismatched digest repairs receipts outside the metadata unit before returning the mismatch") {
+    val pause = () => Thread.sleep((metadataUnit/2+overrun).toMillis)
+    MongoPayloadHttpLeg.configured.use { (config,token) =>
+      fixture(config,token,release,pause).use { r => for
+        a <- upload(r)
+        _ <- IO.blocking(r.payloads.write(a,path,first.length,Array.fill[Byte](last.length)(0)))
+        start <- IO.monotonic
+        refused <- r.artifacts.finish(r.identity,a.id).attempt
+        end <- IO.monotonic
+        stored <- r.metadata.read(tx => (tx.artifact(a.id),tx.receipts(a.id,path)))
+        _ <- IO.blocking {
+          assert(end-start > metadataUnit)
+          assertEquals(refused.left.toOption.collect { case e: DomainError => e.code },Some("hash-mismatch"))
+          val kept = Receipt(a.id,path,0L,first.length,SecretCodec.sha256(first))
+          assertEquals(stored._1.map(_.state),Some(UploadState.Uploading))
+          assertEquals(stored._2,Vector(kept))
+          assert(!r.payloads.structureComplete(a,false))
+        }
+      yield () }
+    }.unsafeRunSync()
+  }
