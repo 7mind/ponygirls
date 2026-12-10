@@ -337,6 +337,42 @@ abstract class ReindexCohortCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((recorded(db,second.requestId),pin(archive,moved,movedView),status(db,second.requestId)),((None,None),Right(true),ReindexStatusResult(second.requestId,config.profile,1,0,1,0,0)))
     assertEquals(recorded(db,first.requestId),(None,None))
   }}
+
+  // Two members of one session at one target epoch: a second mass retry of a session that an earlier one renewed. Its
+  // contract cases are RebuildRetirementContract's, by what a reader and the two requests' statuses are answered; here
+  // the same two states by the members' rows.
+  for((name,fulfilled) <- List("the first fulfilled" -> true,"neither fulfilled" -> false))
+  test(s"MR.R7, MR.R15 (A3.1), two members of one session at one target epoch, $name, by the members' rows: the second apply records nothing in the first member's row, and both rows hold the one target epoch; the publication by the second member's own run is that member's completion and its retirement; the first member's row keeps the completion and the retirement that its own run's publication recorded, and where it had neither it records that publication as its retirement and no completion; a further publication of the session changes no row and retires no generation") { withDatabase { (config,db,archive) =>
+    def publish(claim: Claim): Option[UUID] = { assert(archive.publishProblems(claim,publication(claim,false))); archive.session("a",claim.sessionId).view.generationId }
+    def retiredOf(session: UUID): Long = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_generations WHERE session_id=? AND retired",session)(_.getLong(1)).get)
+    val original=Fixtures.snapshot(); val receipt=archive.ingest("a",original)
+    publish(claimed(archive,config.profile))
+    fails(db,receipt.jobId,unmatched)
+    val first=massRetry(db)
+    // Where the first member is fulfilled, its own run publishes before the session's next revision.
+    val own=if(fulfilled) publish(claimed(archive,config.profile)) else None
+    assertEquals((own.nonEmpty,recorded(db,first.requestId),retiredOf(receipt.sessionId)),(fulfilled,(own,own),if(fulfilled) 1L else 0L))
+    val later=archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1))
+    fails(db,later.jobId,unmatched)
+    val second=massRetry(db)
+    assertEquals((second.counts.renewed,recorded(db,second.requestId),recorded(db,first.requestId),retiredOf(receipt.sessionId)),(1L,(None,None),(own,own),if(fulfilled) 1L else 0L),"the second apply records nothing and retires nothing")
+    assertEquals(db.transaction(c => Sql.one(c,"SELECT count(*),count(DISTINCT target_epoch),count(DISTINCT revision) FROM ch_reindex_members WHERE owner='a' AND session_id=?",receipt.sessionId)(r => (r.getLong(1),r.getLong(2),r.getLong(3))).get),(2L,1L,2L),
+      "two members of the session, of its two revisions, at one target epoch")
+    val claim=claimed(archive,config.profile)
+    assertEquals((claim.jobId,claim.revision),(later.jobId,2))
+    val replacement=publish(claim)
+    assert(replacement.nonEmpty && replacement!=own)
+    // The first member's row: what its own run's publication recorded stays; a member that had no retirement gets this one.
+    val rows=((replacement,replacement),(own,own.orElse(replacement)))
+    assertEquals((recorded(db,second.requestId),recorded(db,first.requestId),retiredOf(receipt.sessionId)),(rows._1,rows._2,if(fulfilled) 2L else 1L))
+    assertEquals((status(db,second.requestId),status(db,first.requestId)),
+      (ReindexStatusResult(second.requestId,config.profile,1,1,0,0,0),if(fulfilled) ReindexStatusResult(first.requestId,config.profile,1,1,0,0,0) else ReindexStatusResult(first.requestId,config.profile,1,0,1,0,0)))
+    // A further publication of the session, by its next revision's ordinary job.
+    archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=2))
+    val further=publish(claimed(archive,config.profile))
+    assert(further.nonEmpty && further!=replacement)
+    assertEquals((recorded(db,second.requestId),recorded(db,first.requestId),retiredOf(receipt.sessionId)),(rows._1,rows._2,if(fulfilled) 2L else 1L),"both retirements are spent")
+  }}
 }
 class ReindexCohortTest extends ReindexCohortCases(SpaceForm.Text)
 class ReindexCohortPieceTest extends ReindexCohortCases(SpaceForm.Piece)
