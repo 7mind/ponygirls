@@ -261,7 +261,10 @@ private[mongodb] object Rebuilds {
     * waits for its retirement: the renewed job is of its source's head, so each of them waits at its revision or an
     * earlier one. The reservation of each source's switch is admitted here by its own two numbers, since a source
     * with the most earlier publications need not be the one with the most waiting members: two statements for
-    * every [[SourcesPerStatement]] sources. */
+    * every [[SourcesPerStatement]] sources. A source without an earlier publication and without another member that
+    * waits has no reservation ([[Publication.admitRetirement]]): the publication of its renewed job retires nothing
+    * and writes the job's own member alone, an ordinary root's switch with one document more, which is checked at
+    * that switch as every publication's is. */
   def admitRenewals(view: ReadUnit, sources: Vector[UUID], target: OwnerTarget, limits: PublicationLimits, bounds: UnitBounds): Unit =
     sources.iterator.map(_.toString).grouped(SourcesPerStatement).foreach { batch =>
       val older = GenerationDocs.collection.in(view).aggregate(Seq(

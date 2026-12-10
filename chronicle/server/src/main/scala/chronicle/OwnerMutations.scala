@@ -258,9 +258,11 @@ trait OwnerUnit extends AccountUnit {
     * owner whose target profile this deployment does not execute; `invalid` without `confirm` or with a text that
     * is no hash; `forbidden` while the owner's indexing is off; and `conflict` when the selection is another, which
     * is the refusal to [[attempt]]. A store may bound this operation by what one unit of its work holds (for MongoDB,
-    * documents and index entries), and by what the unit of a renewed job's first publication will hold, which
-    * retires the earlier publications of the job's source and writes every member of the source that waits for
-    * it; beyond either bound it is refused `unit-too-large` and nothing is written. */
+    * documents and index entries), and by the retirement that a renewed job's first publication makes: the earlier
+    * publications of the job's source, and the members of the source that wait for that publication beside the
+    * job's own. Beyond either bound it is refused `unit-too-large` and nothing is written. Where that publication
+    * retires nothing and writes the job's own member alone, it is an ordinary publication's unit with one document
+    * more: nothing is reserved for it, and it is checked at its switch as every publication is. */
   def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult
   /** The owner's rebuild of its sources at `targetProfile`, when `selectionHash` is the hash of
     * [[OwnerMutations.reindexPlan]]'s selection now: the owner's target moves to the profile at its next epoch,

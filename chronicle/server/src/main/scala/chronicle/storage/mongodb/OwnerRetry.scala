@@ -124,8 +124,10 @@ private[mongodb] final class OwnerRetry(storage: StorageUnits, profiles: IndexPr
     * failure, and, where a job is renewed, the request and a member for each renewed job ([[Rebuilds.renewed]]): a
     * document and [[JobDocs.changeEntries]] index entries a job, a document and the collection's entries a member
     * and the request. Beyond the bounds of a unit it is refused `unit-too-large` and writes nothing; so it is where
-    * the first publication of a renewed job could not retire what its source publishes
-    * ([[Rebuilds.admitRenewals]]). Answers the counts that the selection had before the writes. */
+    * the reservation for a renewed job's first publication is beyond them ([[Rebuilds.admitRenewals]]): one is made
+    * where that publication retires an earlier publication of the job's source or writes a member of the source
+    * beside the job's own, and none where it does neither. Answers the counts that the selection had before the
+    * writes. */
   def mass(view: WriteUnit, changes: AccountWrites, owner: String, request: UUID, profile: String, hash: String, confirm: Boolean): MassRetryResult = {
     val target = targeted(view, owner)
     text(owner)

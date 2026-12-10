@@ -2915,18 +2915,22 @@ retargeting's own statement and with a job's own read of a published decision, o
   - *The two treatments.* A job that failed with any other code than `annotation-decision-unmatched` is *re-queued*
     exactly as **Retry failed** queues it: it keeps its run, its error and its failure stage, and takes what the
     run had accepted. A job that failed `annotation-decision-unmatched` is *renewed*: it gets another run and no
-    error, and is a member of a cohort under the request's id (`ch_reindex_requests`, `ch_reindex_members`, the
-    rows of an owner's rebuild) at the owner's target profile and epoch as they stand. A member's run takes no work
-    of another run and nothing of the publication: the annotation model is asked for every window of the session,
-    every piece is embedded again, and a whole generation is published. Where this text says of an owner's rebuild
-    what its members do (no other run's work, a root, the retirement of the earlier generations), the same is true
-    of a renewed job. The embedding parts of the run that had failed go as those of any ended run
-    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)).
+    error, and is a member of a cohort under the request's id (on the PostgreSQL storage `ch_reindex_requests` and
+    `ch_reindex_members`, the rows of an owner's rebuild) at the owner's target profile and epoch as they stand. A
+    member's run takes no work of another run and nothing of the publication: the annotation model is asked for
+    every window of the session, every piece is embedded again, and a whole generation is published. Where this
+    text says of an owner's rebuild what its members do (no other run's work, a root, the retirement of the earlier
+    generations), the same is true of a renewed job. On the PostgreSQL storage the embedding parts of the run that
+    had failed go as those of any ended run
+    ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)). The MongoDB storage, which no
+    configuration selects, removes the embedding parts of no ended run: neither its worker's retirement nor its
+    maintenance does.
   - *What ends.* Nothing of a published generation changes at the apply, while a job waits or runs, or when it
     fails. The first publication of a renewed session under the unchanged target profile and epoch, at the member's
     revision or a later one, retires every other generation of that session, once, and their exact pins then
     answer `indexed-view-retired`. Usually the member's own job publishes it. Where the session gets a new revision
-    first, the member counts as superseded, and where that revision's job publishes, its publication retires the
+    first, the member counts as superseded, unless its job is still running under a lease that has not ended: such a
+    member stays pending and may still complete. Where the new revision's job publishes, its publication retires the
     earlier generations all the same. It can where the session's content was replaced. After an append it depends
     on the window that did not verify ("The session meanwhile" above). For as long as that window holds published
     content alone, the new revision's job fails at it as before, and the next mass retry renews that job. Where
@@ -2958,9 +2962,12 @@ retargeting's own statement and with a job's own read of a published decision, o
     is `not-found`, and the page tracks and asks nothing for it; where the page still shows an earlier mass retry's
     status, that stays, under its own request id, and is read on while it has pending sessions. The re-queued jobs
     have no status of the request:
-    they are jobs in **Activity**. In the database a request with renewed jobs is the row of `ch_reindex_requests`
-    under its owner and its id (two owners can use one id), its members are the rows of `ch_reindex_members`, and
-    the receipt of the mass retry itself is the row of `ch_mutations` under the same owner and id. The members
+    they are jobs in **Activity**. In the database of the PostgreSQL storage, which is the one a deployment runs
+    on, a request with renewed jobs is the row of `ch_reindex_requests` under its owner and its id (two owners can
+    use one id), its members are the rows of `ch_reindex_members`, and the receipt of the mass retry itself is the
+    row of `ch_mutations` under the same owner and id. (The MongoDB storage, which no configuration selects, keeps
+    the same in documents: the request in `ch_rebuilds`, its members in `ch_rebuild_members`, where a member that
+    its own job has published has `completed` true, and the receipt in `ch_mutations`.) On PostgreSQL, the members
     that their own job has published, and all members:
 
     ```sql
