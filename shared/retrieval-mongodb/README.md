@@ -430,7 +430,7 @@ and the source's unsigned UTF-8 bytes encoded as hex. Source/incarnation prefixe
 stage attempts (`s`) and description requests (`d`). The head is a fixed root: install pin, metadata revision and
 header, immutable binding, and range-root id, with no lists of addresses. Each range (`r`) names its bounded logical
 start/count, independent origin id and `partFirst` (zero for a fresh whole part); the origin header (`p`) records count
-and incoming references. A whole part writes one origin row per piece (`b`), with raw body/segments/provenance,
+and incoming range references. A whole part writes one origin row per piece (`b`), with raw body/segments/provenance,
 lossless positions and optional binary32 vector. Exact append replay keeps original binary64 offer bits only when they
 cannot be reconstructed from the stored vector. Those bits are not used in scoring. Seal writes one exact checked
 identity/address (`u`) per piece, keyed by the complete chunk id, for uniqueness across parts and point delivery.
@@ -439,6 +439,9 @@ keyed by metadata root and dense offset. The seal checks one logical range or on
 and install both swap a prepared root without touching its pairs. Retired description requests keep only a compact
 anti-replay marker until their incarnation is detached. Queue (`w`) and checkpoint (`c`) survive restart; one step
 reclaims one range and its unreferenced origin, one metadata page, one checked-id batch, or advances discovery.
+Carry adds optional fields to existing stage, range and detach-work documents, not a collection, index or layout
+version. Whole-only data is readable and can be used as a parent in place. Fence out whole-only writers before
+allowing carried stages: they do not recognize temporary parent pins.
 
 Run a joint switch as the **entire** body of the caller's writing unit, for example:
 
@@ -494,10 +497,11 @@ Staged resource bounds (in addition to the logical maximum of 100,000 pieces per
 
 | Operation | Documents and `_id` entries | Counted new BSON and inputs |
 |---|---:|---|
-| Append a part | N + 4 | N ≤ 1,024; 16 MiB total piece BSON, at most 8 MiB per piece; four headers at most 256 KiB each |
-| Seal a page | N + 2 | At most one part or one metadata page; checked identities ≤ 8 MiB total (preflighted at append); at most two 256 KiB headers |
+| Append fresh part | N + 4 | N ≤ 1,024; 16 MiB total piece BSON, at most 8 MiB per piece; four headers at most 256 KiB each |
+| Append carried slice | ≤ 66 | ≤ 32 intersected ranges and 32,768 pieces; up to 66 headers of at most 256 KiB each; no payload writes |
+| Seal a page | N + 2, up to N + 4 on the last carried page | At most one range or one metadata page; checked identities ≤ 8 MiB total (preflighted by the fresh origin's append); up to four 256 KiB headers, including parent release and work record |
 | Append metadata | 3 | At most 1,024 pairs and 8 MiB BSON per page, including raw-value byte costs, plus two 256 KiB headers; headers never inline pairs |
-| Collect | ≤ 1,027 | One range/part and up to 1,024 explicit piece deletes, or up to 1,024 checked ids (8 MiB key BSON), one metadata page, or one header/work step; discovery writes at most five 256 KiB headers including checkpoint |
+| Collect | ≤ 1,027 | One range/part and up to 1,024 explicit piece deletes, or up to 1,024 checked ids (8 MiB key BSON), one metadata page, or one header/work step; discovery and parent-pin release write at most five 256 KiB headers including checkpoint |
 | Switch | Reserve 7 per namespace/source slot | ≤ 1.75 MiB reserved BSON per slot (7 × 256 KiB), independent of payload and pair count; caller's effects additionally declared to runtime |
 
 Documents and index entries limit the complete writing unit to 25,000 and 100,000 respectively; MongoDB allows
@@ -511,16 +515,48 @@ interrupt-point, wire-time and failure-precedence rules as Direct. Runtime units
 search refuses a ranking window above `Int.MaxValue` before scanning; T3 `rank` retains the widened bound. There is no
 physical erasure latency promise.
 
-For T4D's 80,096-piece shape (1.3 kB bodies, 768 components in the prototype), 1,024-piece leaves take 79 append and
-79 seal units. Add creation, begin-description, begin-stage and install: 162 units for an empty metadata root, or
-`162 + 2 × metadata pages` with prepared pairs (one append and seal per page). This is sizing, not a timing
-measurement of this implementation. At the maximum by construction a part writes 1,028 documents/entries and
-17 MiB, below the 25,000/100,000/32 MiB allowances. Actual encoded bytes depend on lexical position data and offer
-bits; callers split bytes-heavy parts further, and an indivisible piece beyond its limit is refused, not clipped.
+A carried stage must name the same-incarnation current parent, with the same attributed and admission owners,
+lexical rule, profile and vector form. Begin pins the parent's manifest. Append finds the intersected ranges
+with an `_id` seek, rejects a span over 32,768 pieces or 32 ranges, then reads each exact origin interval with
+body/segments/provenance and stored vector projected (at most one 16 MiB origin payload at a time, at most
+512 MiB over the call, plus headers). It hashes the actual pieces in child order, writes flat range summaries,
+and increments each origin's references in the same unit. A slice beyond either bound must be offered as
+several dense append units, also subject to the 45 s runtime deadline. Replaying a carried offer needs only its
+first range's saved receipt, not the parent. Final seal independently verifies the actual content one flattened
+range at a time and releases the parent pin; an abandoned attempt releases it at the end of its bounded drain.
 
-Carried ranges are not enabled: supplying a parent or a `Carried` part refuses `unavailable/carried-ranges-not-implemented`.
-The next unit can pin a parent, flatten translated ranges, and increment/decrement origin references without rewriting
-whole-origin pieces. Restore and stored-vector export are not provided.
+Supersession retires the parent immediately, but the collector does not queue its manifest while temporarily
+pinned. Purge detaches the incarnation in one switch. Discovery seeks past pinned manifests to retire the
+children that pin them; the last release queues the parent. Once unlinked, each origin survives until the last
+flat reference is drained. Neither reads nor switches follow ancestry. At versions 2 and 5 of the chain test,
+a one-hit lexical search of the two-range head sent the same 25 aggregates and no `find` or `getMore`: four for
+layout binding, three for the head scan (including its empty tail), ten for ranges, origin headers and projected
+pieces, eight for delivery through the child's head and checked id. Each nonempty read measures BSON before
+fetching. Restore and stored-vector export are not provided.
+
+### Carried versus whole at 80,096 pieces
+
+One run on an owned one-member MongoDB 8.3.17 with a 1 GiB cache, using synthetic 1,300-byte bodies and 768
+exactly widened binary32 components per piece. Each variant started with its own installed 79,760-piece parent
+and prepared the same child, adding 336 fresh pieces. Carry used three slices (32,768 + 32,768 + 14,224 pieces)
+and one fresh append. Stage includes begin-description and begin-stage; both use empty metadata. Seconds are
+sums of committed unit wall times, excluding parent setup, caller digest preparation, and cleanup. Bytes are
+uncompressed adapter BSON for inserts and replacement documents (including the incarnation guard), not wire,
+oplog, index or disk bytes; install counts its actual documents, not the fixed reservation.
+
+| Phase | Carried: units / bytes / s | Whole: units / bytes / s |
+|---|---:|---:|
+| Stage | 6 / 1,729,962 / 8.387 | 81 / 401,485,915 / 31.839 |
+| Seal | 79 / 10,998,224 / 31.792 | 79 / 10,990,203 / 27.124 |
+| Install | 1 / 3,184 / 0.025 | 1 / 3,174 / 0.011 |
+
+Seal still reads and verifies the whole version and writes its checked-id index. The write saving is at stage,
+not at seal; these timings are one run, not a latency bound. Reproduce from the repository root:
+
+```bash
+nix develop .#chronicle --command bash -c 'python3 nix/tests/with-owned-mongodb.py bash scripts/backend-sbt.sh \
+  "retrievalMongodb/Test/runMain ponygirls.retrieval.mongodb.MongoCarriedShapeMeasurement"'
+```
 
 ## Account-controlled indexing: the preference documents
 
@@ -667,6 +703,9 @@ own.
   a source's document, every named page of chunks exists, and each document's `queue` is what its job and scope
   imply.
 - **What only this store has:**
+  - `MongoCarriedRangesSuite`: fixed-cost search after collecting predecessors, sibling parent pins and independent origin
+    retention through purge and recreation, binding refusals without mutation, exact frozen replay, piece and leaf bounds,
+    and seal refusal on changed carried content.
   - `MongoSearchSuite`: shared lexical rules and fusion against the in-memory index, the port's longest text,
     long-term equality and negation, search refusal at its read bounds, and ordering of equal candidates.
   - `MongoRankingSuite`: T3 reference-byte accounting without bodies, explicit-id batches with one global page and
