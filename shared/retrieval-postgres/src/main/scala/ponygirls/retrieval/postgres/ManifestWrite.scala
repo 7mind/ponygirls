@@ -32,21 +32,6 @@ private[postgres] object ManifestWrite {
   private val CollectorGuardSeed = 71393782L
   private val BindingGuardSeed = 71393783L
 
-  // Mirror of shared/service-auth/src/main/scala/ponygirls/auth/IndexingPreferences.scala,
-  // IndexingPreferenceSql.lockKey and lockRead. The coordinator will replace this with an additive member there after merge.
-  private val OwnerGuardSeed = 71393725L
-  private def tryOwnerLocks(c: Connection,service: IndexingService,keys: String): Unit = {
-    val serviceKey=service match {
-      case IndexingService.Manure => "manure"
-      case IndexingService.Haystack => "haystack"
-      case IndexingService.Chronicle => "chronicle"
-      case IndexingService.Blabber => "blabber"
-    }
-    if(keys.nonEmpty) keys.split(',').distinct.sorted.foreach { key =>
-      val locked=Jdbc.one(c,"SELECT pg_try_advisory_xact_lock_shared(hashtextextended(?,?))",s"$serviceKey:$key",OwnerGuardSeed)(_.getBoolean(1)).get
-      if(!locked) busy()
-    }
-  }
   private def busy(): Nothing = throw StorageFailure(StorageFailureClass.ConflictWithWriter,None)
   private val CapacityState = "54000"
   private val StageWork = "stage"
@@ -120,7 +105,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     case None => (0L,true)
     case Some((service,p)) =>
       check(c.getTransactionIsolation==Connection.TRANSACTION_READ_COMMITTED,"config","manifest policy requires read committed")
-      tryOwnerLocks(c,service,keys)
+      if(keys.nonEmpty && !IndexingPreferenceSql.tryLockRead(c,service,keys.split(',').toVector)) busy()
       one(c,s"""SELECT ${IndexingPreferenceSql.epochSql(service,"keys")},${IndexingPreferenceSql.allowsAllSql(service,p.defaultEnabled,"keys")}
         FROM (SELECT string_to_array(?,',') AS keys) input""",keys)(r => (r.getLong(1),r.getBoolean(2))).get
   }
