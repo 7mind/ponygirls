@@ -47,12 +47,12 @@ private[chronicle] object PostgresStore extends ModuleDef {
   /** One session before the pool: the read reuses the wait's answer. The wait publishes the connection where the
     * finalizer can find it even if cancellation arrives as the wait returns. Neither a read nor its failure retries
     * the wait; the connection closes before the reported identity is asked. */
-  private def waited(file: ConfigFile): Resource[IO,IO[Option[AdoptedManifest]]] =
+  private def waited(file: ConfigFile): Resource[IO,() => Option[AdoptedManifest]] =
     Resource.make(IO(new AtomicReference[Option[Connection]](None)))(answered => IO.blocking(answered.get.foreach(connection => try connection.close() catch { case NonFatal(_) => () })))
       .evalMap(answered => stage("database-wait",IO.interruptibleMany {
         val connection=DatabaseWait.connection(file.jdbcConfig,file.databaseStartWait,line => System.err.println("chronicle " + line))
         answered.set(Some(connection))
-        IO.blocking(EmbeddingLedger.saved(connection,file.databaseLimits))
+        () => EmbeddingLedger.saved(connection,file.databaseLimits)
       }))
 
   private def command(config: Config,resolution: EmbeddingResolution,told: String => Unit): Resource[IO,CommandArchive] =

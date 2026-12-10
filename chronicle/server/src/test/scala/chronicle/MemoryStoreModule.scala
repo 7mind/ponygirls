@@ -9,7 +9,7 @@ import ponygirls.storage.Store
 
 private[chronicle] object MemoryStoreModule extends ModuleDef {
   tag(Store.Memory)
-  make[StoreProcess].fromValue(new StoreProcess(Resource.pure(IO.pure(None)),
+  make[StoreProcess].fromValue(new StoreProcess(Resource.pure(() => None),
     (_,_,_) => Resource.eval(IO.raiseError(DomainError("not-built","the memory test module has no command archive")))))
   make[MemoryStorage].from { (config: Config,catalog: IndexProfileCatalog,clock: Clock,uploads: UploadPolicy,raws: RawStream.Policy,jobs: JobBudget) =>
     new MemoryStorage(config,catalog,clock,uploads,raws.epochWindowBytes,jobs)

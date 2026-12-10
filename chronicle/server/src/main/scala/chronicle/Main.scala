@@ -102,14 +102,15 @@ object Main extends IOApp {
     * With neither a saved adoption nor an answer it fails `model-identity-unknown`. */
   private def identified(file: ConfigFile,store: StoreProcess,watch: EmbeddingIdentity.Watch,events: ManifestEvent => IO[Unit]): Resource[IO,Identified] = {
     file.embedding match {
-      case EmbeddingBlock.Declared(embedding) => Resource.eval(store.waited.use(read => stage("identity",for {
-        config <- IO.blocking(file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None)))
-        saved <- read
-        resolution <- IO(EmbeddingResolution.declared(config,saved))
-      } yield new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told))))))
+      case EmbeddingBlock.Declared(embedding) => Resource.eval(store.waited.use(read => stage("identity",IO.blocking {
+        // Once resolution starts, finish the identity step before honoring cancellation and closing the probe.
+        val config=file.resolved(EmbeddingManifest(EmbeddingSpaceDescriptor.from(embedding),None))
+        val resolution=EmbeddingResolution.declared(config,read())
+        new Identified(config,resolution,told => Resource.pure(EmbeddingIdentity.declared(resolution,told)))
+      })))
       case reported: EmbeddingBlock.Reported =>
         EmbeddingIdentity.service(reported,watch,events).adaptError(StartFailure.staged("config")).evalMap { service =>
-          stage("identity",EmbeddingIdentity.resolve(file,store.waited.use(identity),service)).map { resolved =>
+          stage("identity",EmbeddingIdentity.resolve(file,store.waited.use(read => IO.blocking(read())),service)).map { resolved =>
             new Identified(resolved.config,resolved.resolution,told => EmbeddingIdentity.bound(resolved,service,told).adaptError(StartFailure.staged("identity")))
           }
         }

@@ -5,10 +5,10 @@ import chronicle.*
 import distage.*
 import ponygirls.retrieval.AdoptedManifest
 
-/** Acquiring `waited` answers the readiness probe; its result reads the last saved adoption before the resource
-  * is released. The process reads it in the identity stage and releases the resource before asking the service
-  * or building anything. `command` opens a separate archive with the resolved configuration and identity. */
-private[chronicle] final class StoreProcess(val waited: Resource[IO,IO[Option[AdoptedManifest]]],
+/** Acquiring `waited` answers the readiness probe; its result is a synchronous read of the last saved adoption.
+  * The process runs the read in the identity stage's blocking step and releases the resource before asking the
+  * service or building anything. `command` opens a separate archive with the resolved configuration and identity. */
+private[chronicle] final class StoreProcess(val waited: Resource[IO,() => Option[AdoptedManifest]],
     val command: (Config,EmbeddingResolution,String => Unit) => Resource[IO,CommandArchive])
 
 private[chronicle] final class CommandArchive(val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,
