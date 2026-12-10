@@ -706,6 +706,100 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     }
   )
 
+  // ---- A session whose revisions differ in what a filter asks ----
+
+  /** `session`, of reader `a`: stored at an earlier revision under the project `early` and published there (`root`),
+    * then stored at a later revision under the project `late`, with more messages, and published again by a
+    * worker that leaves the pieces of the unchanged messages where they are: the published generation holds them
+    * as pieces of the earlier origin, whose search rows and lists keep the earlier generation and revision. It
+    * has `pieces` pieces, each within 0.96 rad of the query (the worker's vectors). Beside it two sessions of one
+    * revision each, their pieces from 1.2 rad on, so that a piece of `session` that passes a walk's test is in the
+    * walk's window: one under `late`, which with `session`'s pieces makes a window, and one of a window's pieces
+    * under `early`. So the exact search has a window of pieces under either project, and the word leg of today's
+    * reach reads. */
+  private final case class Moved(session: UUID,root: UUID,pieces: Int)
+  private def moved(s: PostgresStore): Moved = {
+    import SearchWordsFixtures.{drain,messages,request,worker}
+    val steady=worker(s.postgres,s.config,false)
+    def under(project: String,stored: IngestRequest): IngestRequest = stored.copy(metadata=stored.metadata.copy(project=Some(project)))
+    val (first,grown)=(130,200)
+    val session=s.postgres.ingest("a",under("early",request(messages(first,"needle thread moved"),None,0))).sessionId
+    drain(steady)
+    val root=published(s,session)
+    s.postgres.ingest("a",under("late",request(messages(grown,"needle thread moved"),Some(s.postgres.headSnapshot("a",session).source),1)))
+    drain(steady)
+    assertNotEquals(published(s,session),root)
+    publish(s,"a","beside late","late",window-grown,1.2,0.0002)
+    publish(s,"a","beside early","early",window,1.2,0.0002)
+    s.db.transaction { c => Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1)); Sql.exec(c,"ANALYZE") }
+    Moved(session,root,grown)
+  }
+
+  cases("a session whose revisions differ in their project",moved)(
+    "specified: unit WF (the wide filter), ruling 16, a piece of an earlier origin under a filter: where a session is published at a later revision that holds pieces of an earlier origin, and the two revisions differ in their project, way Index tests such a piece by the row of the published revision and not by that of the revision of the piece's own row: under the project of the published revision the pieces of the earlier origin are found, by the walk and by the word leg's bounded read of a text whose words few lists hold together, in each reach; under the project of the earlier revision nothing of the session is found; each answer is the exact search's" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      // The state. Two revisions, the earlier under `early`, the later under `late`; the published generation is of
+      // the later one and the root of the earlier; a search row, and its list, is of the earlier origin at the
+      // earlier revision or of the published generation at the later.
+      val revisions=s.db.transaction(c => Sql.rows(c,"SELECT revision,metadata->>'project' FROM ch_revision_info WHERE session_id=? ORDER BY revision",f.session)(r => r.getInt(1) -> r.getString(2)))
+      val (earlier,later)=revisions match { case List((one,"early"),(two,"late")) => (one,two); case other => fail(s"the revisions and their projects: $other") }
+      val current=published(s,f.session)
+      assertEquals(s.db.transaction(c => Sql.rows(c,"SELECT id,revision FROM ch_generations WHERE id=ANY(?::uuid[])",literal(List(f.root,current)))(r => uuid(r,1) -> r.getInt(2))).toMap,Map(f.root -> earlier,current -> later),"each generation's revision")
+      val rows=s.db.transaction(c => Sql.rows(c,"SELECT sc.id,sc.generation,sc.revision,w.generation,w.revision FROM ch_search_chunks sc JOIN ch_search_words w ON w.id=sc.id WHERE sc.session_id=?",f.session)(r => (uuid(r,1),(uuid(r,2),r.getInt(3)),(uuid(r,4),r.getInt(5)))))
+      assert(rows.forall((_,row,list) => row==list && (row==(f.root,earlier) || row==(current,later))),"each search row of the session and its list: of the earlier origin at its revision, or of the published generation at its own")
+      val ofRoot=rows.collect { case (id,(generation,_),_) if generation==f.root => id }.toSet
+      // The exact search: under the later project every piece of the session, those of the earlier origin among
+      // them; under the earlier project none of it, and pieces that all lie farther from the query than each of
+      // the session's, so that a piece of the session that passed a walk's test there would be in its window.
+      val (late,early)=(oracle(s,"a",project("late")),oracle(s,"a",project("early")))
+      val pieces=late.collect { case piece if piece.session==f.session => piece.id }.toSet
+      val held=pieces.intersect(ofRoot)
+      assertEquals((pieces.size,held.nonEmpty,(pieces--held).nonEmpty,early.count(_.session==f.session)),(f.pieces,true,true,0),s"the session's pieces by the exact search, ${held.size} of them of the earlier origin")
+      assert(early.nonEmpty && late.filter(_.session==f.session).forall(_.distance<early.head.distance),"each piece of the session lies nearer the query than every piece under the earlier project")
+      // A text whose words few lists hold together: lists of the session alone, those of pieces of the earlier
+      // origin among them.
+      val word="gateway"
+      val holding=s.db.transaction(c => Sql.rows(c,"SELECT w.id FROM ch_search_words w WHERE w.words @@ websearch_to_tsquery('english',?)",WordRule.websearch(word))(uuid(_,1))).toSet
+      assert(holding.subsetOf(rows.map(_._1).toSet) && holding.intersect(held).nonEmpty && holding.size<=LexicalRanking.production.hybridPieces,s"${holding.size} lists hold `$word`, ${holding.intersect(held).size} of them of pieces of the earlier origin")
+      // What is not the exact search's, cell by cell: the case fails with all of it.
+      val found=List.newBuilder[String]
+      def sized(ids: Iterable[UUID]): String = { val all=ids.toSet; s"${all.size} pieces, ${all.intersect(pieces).size} of the session, ${all.intersect(held).size} of its earlier origin" }
+      /** Under `filter`: the walk's pieces and the word leg's are the exact search's, in each mode, reach and
+        * memory, the session's pieces among them being `expected`; and the bounded read has the lists that hold
+        * the word, which are few, so that the leg's rows are those of its first branch, over that read. */
+      def compared(label: String,filter: SearchFilter,expected: Set[UUID]): Unit = {
+        val built=admission(s,"a",filter)
+        assert(built.session.isDefined,s"$label: the admission has the select for one session")
+        val truth=oracle(s,"a",filter)
+        val admitted=truth.map(_.id).toSet
+        assertEquals((truth.size,admitted.intersect(pieces)),(window,expected),s"$label: the exact search has a window of pieces, and these of the session")
+        // The walk's test: by meaning and in hybrid mode without a word.
+        for(text <- List(semantic,wordless)) {
+          val walked=scored(s,module.candidates(built,text,form,VectorWay.Index))
+          if(walked!=truth) found+=s"$label, the walk, ${text.mode}: ${sized(walked.map(_.id))}; the exact search: ${sized(admitted)}"
+        }
+        // The word leg: its bounded read, whose rows are tested as the walk's are.
+        val matches=matching(s,"a",filter,word)
+        assertEquals(matches.toSet,holding.intersect(expected),s"$label: the exact search's pieces that hold `$word`")
+        for(reach <- WordReach.values.toList; memory <- List(roomy,tight)) {
+          val clue=s"$label, the word leg, `$word`, $reach, $memory"
+          val statement=module.candidates(built,reaching(word,reach),form,VectorWay.Index)
+          val legs=relations(s,statement,memory,"ann","matched","lexical","scored")
+          val bounded=read(s,statement,"SELECT (SELECT count(*) FROM lists),(SELECT f.yes FROM few f)",memory)(r => (r.getInt(1),r.getBoolean(2)))
+          if(bounded!=List((holding.size,true))) found+=s"$clue: the bounded read's rows, and whether they are few: $bounded, of ${holding.size} lists that hold the word"
+          if((legs("matched").toSet,legs("lexical").toSet)!=(matches.toSet,matches.take(window).toSet)) found+=s"$clue: matched ${sized(legs("matched"))}, lexical ${sized(legs("lexical"))}; the exact search: ${sized(matches)}"
+          if(legs("ann").toSet!=admitted || legs("scored").toSet!=admitted) found+=s"$clue: the vector leg ${sized(legs("ann"))}, the candidates ${sized(legs("scored"))}; the exact search: ${sized(admitted)}"
+        }
+      }
+      // Under the project of the published revision every piece of the session is found, those of the earlier
+      // origin among them; under the project of the earlier revision, which the published one is not of, none.
+      compared("the project of the published revision",project("late"),pieces)
+      compared("the project of the earlier revision",project("early"),Set.empty)
+      val all=found.result()
+      assert(all.isEmpty,all.mkString(s"${all.size} answers are not the exact search's:\n","\n",""))
+    }
+  )
+
   cases("the archive",plant)(
     "specified: OR.R3, OR.R6: in way Index the vector index is the ordered access path under the limit; without a filter the admission is one hashed sub-plan read once from admitted and no join, and nothing of the reader is read outside admitted; under a filter the walk tests the piece itself and no relation of the admitted sessions is executed; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s); val (relation,index)=vectorAccess(s)
