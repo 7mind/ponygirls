@@ -794,5 +794,15 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   override def outstanding(sources: Seq[SourceProjection]): Outstanding = run(super.outstanding(sources))
   override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = run(super.manifestRecords(after, limit))
   override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = run(super.manifestPieces(id, pin, first, count))
+  override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken =
+    run(super.beginRestore(spec)(authority,proof))
+  override def restorePart(token: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress =
+    run(super.restorePart(token,part)(authority,proof))
+  override def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
+    run(super.sealRestore(token,expected,checked)(authority,proof))
+  override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
+    run(super.restore(token)(authority,proof))
+  override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+    run(super.publishedVectors(id,pin,first,count,deadline)(proof))
 
 }

@@ -787,4 +787,454 @@ private[retrieval] trait ManifestContract extends BackendSuite {
       assertEquals(f.unit((l,_,_) => l.search(q(Semantic),Some(vector)).hits.map(_.chunk)),grand.chunks)
     }
   }
+  private val readTime=ReadDeadline.StoreDefault
+  private val targetId="restored"
+  private def bits(xs: List[Double]): List[Long] = xs.map(java.lang.Double.doubleToRawLongBits)
+  private def heldProgress(data: Vector[RestorePiece]): StageProgress = data.foldLeft(StageProgress.Empty)(HeldProgress.append)
+
+  // Model the service's fenced legacy export: the caller row, not a head or a receipt at the target, owns the
+  // exact immutable publication. The closure also represents the service's authorization of this one mapping.
+  private def legacyHeld(f: ManifestFixture,pieces: Vector[RestorePiece],binding: ManifestMode.Vectors): HeldPublication = {
+    val held=HeldPublication("legacy-pieces",id,Incarnation(0L,true),ManifestPin("legacy-version",UUID.randomUUID().toString),
+      Set(owner),Some(owner),LexicalRule.id,binding,pieces.size,heldProgress(pieces).digest)
+    f.unit((_,_,c) => c.set(c.get.copy(rows=c.get.rows.updated(held.incarnation,RetrievalChecks.hash(held.toString)))))
+    held
+  }
+  private def imported(spec: RestoreSpec,c: ManifestCaller): HeldProof = {
+    case HeldAccess.Import(actual) =>
+      actual==spec && !c.get.detached(spec.held.incarnation) &&
+        c.get.rows.get(spec.held.incarnation).contains(RetrievalChecks.hash(spec.held.toString))
+    case _ => false
+  }
+  private def current(index: RetrievalReads,pin: ManifestPin): HeldProof = {
+    case HeldAccess.Export(held) => index.manifestRecords(None,10).exists { record =>
+      held.pin==pin && record.head.pin==pin && record.source==held.source && record.incarnation==held.incarnation &&
+        record.owners==held.owners && record.admissionOwner==held.admissionOwner && record.chunkCount==held.chunkCount &&
+        record.digest==held.contentDigest && held.rule==LexicalRule.id
+    }
+    case _ => false
+  }
+  private def exportPage(index: RetrievalReads,source: String,pin: ManifestPin,first: Int,count: Int): PublishedVectors =
+    index.publishedVectors(source,pin,first,count,readTime)(current(index,pin))
+  private def restoreSpec(f: ManifestFixture,held: HeldPublication,p: SourceProjection,mode: ManifestMode,
+    parent: Option[ManifestPin]=None,left: Boolean=false): RestoreSpec = f.unit { (l,r,c) =>
+    val target=stageSpec(if(left) l else r,p,c,mode,parent,StageProgress(held.chunkCount,held.contentDigest))
+    RestoreSpec(target,held,"sealed-export-checkpoint")
+  }
+  private def beginImport(f: ManifestFixture,s: RestoreSpec,left: Boolean=false): RestoreToken =
+    f.unit((l,r,c) => (if(left) l else r).beginRestore(s)(c.get.authority,imported(s,c)))
+  private def appendImport(f: ManifestFixture,s: RestoreSpec,token: RestoreToken,part: RestorePart,left: Boolean=false): StageProgress =
+    f.unit((l,r,c) => (if(left) l else r).restorePart(token,part)(c.get.authority,imported(s,c)))
+  private def sealImport(f: ManifestFixture,s: RestoreSpec,token: RestoreToken,content: StageProgress,left: Boolean=false): Unit = {
+    var result=SealProgress(0,false)
+    Iterator.range(0,f.maxSealSteps(content.next)).takeWhile(_ => !result.sealedVersion).foreach { _ =>
+      result=f.unit((l,r,c) => (if(left) l else r).sealRestore(token,content,result.checked)(c.get.authority,imported(s,c)))
+    }
+    assert(result.sealedVersion)
+  }
+  private def switchImport(f: ManifestFixture,s: RestoreSpec,token: RestoreToken,left: Boolean=false): ManifestPin =
+    f.unit((l,r,c) => (if(left) l else r).restore(token)(c.get.authority,imported(s,c)))
+  private def vectorPublication(version: String,source: String,data: Vector[RestorePiece]): SourceProjection =
+    projection(version,"restored",source).copy(chunks=data.map(_.chunk).toList,admissionOwner=Some(owner))
+  private def restoreUnavailable(reason: UnavailableReason)(run: => Any): Unit = {
+    val error=intercept[RetrievalError](run)
+    assertEquals((error.code,error.reason),("unavailable",Some(reason)))
+  }
+
+  if(!manifestCapabilities.e13) {
+    test("E13 unbuilt maintenance entrances refuse by name without evaluating authority or proof") {
+      val calls=Vector.fill(5)(new java.util.concurrent.atomic.AtomicInteger)
+      val p=projection("v","unbuilt")
+      val life=Incarnation(0L,true)
+      val pin=ManifestPin(p.version,"unbuilt-pin")
+      val desc=DescriptionToken("unbuilt",p.id,life,"request")
+      val stage=StageSpec(p.id,life,p.version,None,build,LexicalRule.id,vectorMode,p.chunks.size,desc,p.owners,
+        p.admissionOwner,None,declared(p,vectors).digest,None)
+      val held=HeldPublication("held",p.id,life,pin,p.owners,p.admissionOwner,LexicalRule.id,
+        ManifestMode.Vectors(profile,ManifestVectorForm.Float32),p.chunks.size,stage.contentDigest)
+      val spec=RestoreSpec(stage,held,"checkpoint")
+      val token=RestoreToken(StageToken(desc.namespace,p.id,life,p.version,pin.id))
+      def verifier(n: Int): HeldProof = _ => { calls(n).incrementAndGet(); true }
+      def authority(n: Int): Option[ManifestAuthority] = { calls(n).incrementAndGet(); Some(build) }
+      val operations=Vector[RetrievalUnit => Any](
+        _.beginRestore(spec)(authority(0),verifier(0)),
+        _.restorePart(token,RestorePart.Carried(0,1,0))(authority(1),verifier(1)),
+        _.sealRestore(token,StageProgress.Empty,0)(authority(2),verifier(2)),
+        _.restore(token)(authority(3),verifier(3)),
+        _.publishedVectors(p.id,pin,0,1,readTime)(verifier(4)))
+      if(manifestCapabilities.stagedVersions) {
+        val f=pair()
+        operations.foreach { op =>
+          val caught=() => f.unit { (l,r,c) =>
+            val born=r.createIncarnation(p.id,r.incarnation(p.id))(c.get.authority.nonEmpty)
+            c.set(c.get.copy(rows=Map(born -> "must roll back")))
+            restoreUnavailable(UnavailableReason.RestoreNotImplemented)(op(l))
+          }
+          if(unbuiltRestoreDoomsJoint) restoreUnavailable(UnavailableReason.RestoreNotImplemented)(caught())
+          else restoreUnavailable(UnavailableReason.RestoreNotImplemented)(f.unit((l,_,_) => op(l)))
+        }
+        f.unit { (l,r,c) =>
+          for(index <- List(l,r)) {
+            assertEquals(index.incarnation(p.id),Incarnation.Initial)
+            assertEquals(index.manifestHead(p.id),None)
+            assertEquals(index.collectionCheckpoint,0L)
+          }
+          assertEquals(c.get,ManifestCallerRows(Some(build),true,0L,Map.empty,Set.empty))
+        }
+      } else {
+        val index=backend().index("unbuilt",Some(profile),CandidatePolicy.candidatesPerLeg,None)
+        import cats.effect.unsafe.implicits.global
+        operations.foreach(op => restoreUnavailable(UnavailableReason.RestoreNotImplemented)(index.unit(op).unsafeRunSync()))
+      }
+      assertEquals(calls.map(_.get),Vector.fill(5)(0))
+    }
+  }
+
+  if(manifestCapabilities.e13) {
+    test("E13 exports an ordinary T4 publication and fences each step of a whole-page restore") {
+      val f=pair()
+      val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+      val source=projection("source","ordinary").copy(admissionOwner=Some(owner))
+      val stored=Vector(Some(List(0.75,-0.0,0.5)),Some(List(0.0,1.0,0.0)))
+      val ordinary=prepare(f,source,mode,stored)
+      refusalIs("conflict")(f.unit((l,_,c) => l.restore(RestoreToken(ordinary))(c.get.authority,_ => true)))
+      assertEquals(f.unit((l,_,_) => l.manifestHead(source.id)),None)
+      val pin=install(f,ordinary)
+      def exportProof(l: RetrievalReads,c: ManifestCaller): HeldProof = access =>
+        !c.get.detached(ordinary.incarnation) && current(l,pin).verify(access)
+      def readSource(): PublishedVectors = f.unit((l,_,c) => l.publishedVectors(source.id,pin,0,2,readTime)(exportProof(l,c)))
+      val page=readSource()
+      assertEquals(page.held.vectors,mode)
+      assertEquals(page.pieces.map(v => (v.slot,v.chunkId,v.ordinal,v.legacyOrdinal,bits(v.components))),
+        source.chunks.zip(stored).zipWithIndex.map { case ((chunk,components),n) => (n,chunk.id,HeldOrdinal.Dense,Some(n),bits(components.get)) }.toVector)
+      val pieces=page.pieces.zip(source.chunks).map((stored,chunk) => RestorePiece(chunk,stored.ordinal,Some(stored.components)))
+      val moved=source.copy(id=targetId,version="copy")
+      val s=restoreSpec(f,page.held,moved,mode)
+      def proof(l: RetrievalReads,c: ManifestCaller): HeldProof = {
+        case HeldAccess.Import(actual) => actual==s && exportProof(l,c).verify(HeldAccess.Export(actual.held))
+        case _ => false
+      }
+      def revoke(revoked: Boolean): Unit = f.unit { (_,_,c) =>
+        c.set(c.get.copy(detached=if(revoked) Set(ordinary.incarnation) else Set.empty))
+      }
+      val token=f.unit((l,r,c) => r.beginRestore(s)(c.get.authority,proof(l,c)))
+      def status(): StageStatus = f.unit((_,r,_) => r.stageStatus(token.stage))
+      def appendPage(): StageProgress = f.unit((l,r,c) => r.restorePart(token,RestorePart.Chunks(0,pieces))(c.get.authority,proof(l,c)))
+      val empty=status()
+      revoke(true)
+      refusalIs("stale-claim")(readSource())
+      refusalIs("stale-claim")(appendPage())
+      assertEquals(status(),empty)
+      assert(!f.hasPart(token.stage,0))
+      revoke(false)
+      val content=appendPage()
+      assertEquals(content,StageProgress(page.held.chunkCount,page.held.contentDigest))
+      val appended=status()
+      def sealPage(checked: Int): SealProgress = f.unit((l,r,c) => r.sealRestore(token,content,checked)(c.get.authority,proof(l,c)))
+      revoke(true)
+      refusalIs("stale-claim")(sealPage(0))
+      assertEquals(status(),appended)
+      revoke(false)
+      var sealing=SealProgress(0,false)
+      Iterator.range(0,f.maxSealSteps(content.next)).takeWhile(_ => !sealing.sealedVersion).foreach(_ => sealing=sealPage(sealing.checked))
+      assert(sealing.sealedVersion)
+      val restored=f.unit((l,r,c) => r.restore(token)(c.get.authority,proof(l,c)))
+      assertEquals(f.unit((_,r,_) => exportPage(r,moved.id,restored,0,2).pieces.map(v => (v.ordinal,bits(v.components)))),
+        page.pieces.map(v => (v.ordinal,bits(v.components))))
+    }
+
+    test("E13 imports exact Float32 while opted out and incompatible, then serves without jobs") {
+      val f=pair()
+      val data=Vector(
+        RestorePiece(piece("dense","first"),HeldOrdinal.Legacy(None),Some(List(0.123456789f.toDouble,-0.0,1e-20f.toDouble))),
+        RestorePiece(piece("legacy","second"),HeldOrdinal.Legacy(Some(Int.MaxValue)),Some(List(0.0,-0.0,1.0))))
+      val offered=data.map(p => bits(p.components.get))
+      val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+      val held=legacyHeld(f,data,mode)
+      val p=vectorPublication("import",targetId,data)
+      val other=profile.copy(space=profile.space.copy(revision="different"))
+      f.unit((_,_,c) => c.set(c.get.copy(allowed=false,policyEpoch=1L)))
+      val s=restoreSpec(f,held,p,mode)
+      val token=f.withTargetProfile(other)((_,r,c) => r.beginRestore(s)(c.get.authority,imported(s,c)))
+      val progress=appendImport(f,s,token,RestorePart.Chunks(0,data))
+      sealImport(f,s,token,progress)
+      val pin=f.withTargetProfile(other) { (_,r,c) =>
+        val pin=r.restore(token)(c.get.authority,imported(s,c))
+        assert(!r.visible(q(Lexical),p.id))
+        assertEquals(r.rank(requested(Hybrid,HybridReach.Every),Some(vector)).refs,Nil)
+        assertEquals(r.claim(30,t),None)
+        assertEquals(exportPage(r,p.id,pin,0,2).pieces.map(v => bits(v.components)),offered)
+        pin
+      }
+      f.unit { (_,r,c) =>
+        assertEquals(r.rank(requested(Semantic,HybridReach.Embedded),Some(vector)).refs,Nil)
+        c.set(c.get.copy(allowed=true,policyEpoch=2L))
+      }
+      f.withTargetProfile(other) { (_,r,_) =>
+        assert(r.visible(q(Lexical),p.id)); assert(!r.visible(q(Semantic),p.id))
+        assertEquals(r.rank(requested(Hybrid,HybridReach.Embedded),Some(vector)).refs,Nil)
+        val every=r.rank(requested(Hybrid,HybridReach.Every),Some(vector)).refs
+        assertEquals(every.map(_.chunkId),List("legacy","dense")); assert(every.forall(_.distance.isEmpty))
+        assertEquals(r.values(ValuesQuery(q(Lexical).scope,ValueCorpus.Publications,field,ValueOrder.ByValue,None,None,10,ValuesBudget.Unrestricted)),
+          List(ValueCount(AttributeValue("restored"),1L)))
+      }
+      f.unit { (_,r,_) =>
+        assert(r.visible(q(Semantic),p.id))
+        val reader=q(Semantic).withReader("reader")
+        assert(!r.visible(reader,p.id))
+        r.setAdmissionEnabled(owner,true); r.setAdmissionEnabled("reader",true)
+        r.setAdmissionMembership(owner,"group",true); r.setAdmissionMembership("reader","group",true)
+        assert(r.visible(reader,p.id))
+        val refs=r.rank(requested(Semantic,HybridReach.Embedded),Some(vector)).refs
+        assertEquals(refs.map(ref => (ref.ordinal,ref.chunkId)),List(0 -> "dense",1 -> "legacy"))
+        assertEquals(refs.last.distance,Some(1.0))
+        assert(refs.forall(_.publication.contains(pin.id)))
+        assertEquals(r.claim(30,t),None)
+        val reread=exportPage(r,p.id,pin,0,2)
+        assertEquals(reread.pieces.map(_.legacyOrdinal),data.zipWithIndex.map((p,n) => p.ordinal.at(n)))
+        assertEquals(reread.pieces.map(v => bits(v.components)),offered)
+      }
+      val parked=restoreSpec(f,held,p.copy(version="parked"),ManifestMode.WordsOnly)
+      val parking=beginImport(f,parked)
+      sealImport(f,parked,parking,appendImport(f,parked,parking,RestorePart.Chunks(0,data)))
+      val parkedPin=switchImport(f,parked,parking)
+      f.unit { (_,r,_) =>
+        assert(!r.visible(q(Semantic),p.id)); assert(r.visible(q(Lexical),p.id))
+        assertEquals(exportPage(r,p.id,parkedPin,0,2).pieces.map(v => bits(v.components)),offered)
+      }
+      if(manifestCapabilities.carriedRanges) refusalIs("config")(f.unit { (_,r,c) =>
+        val words=p.copy(version="not-a-held-import")
+        val spec=stageSpec(r,words,c,ManifestMode.WordsOnly,Some(parkedPin),declared(words,Vector.fill(words.chunks.size)(None)))
+        r.beginStage(spec)(c.get.authority)
+      })
+      val replacement=p.copy(version="words-with-no-held-vectors")
+      val next=f.unit { (_,r,c) =>
+        val words=Vector.fill(p.chunks.size)(None)
+        r.beginStage(stageSpec(r,replacement,c,ManifestMode.WordsOnly,None,declared(replacement,words)))(c.get.authority)
+      }
+      val words=f.unit((_,r,c) => r.stagePart(next,Chunks(0,p.chunks.toVector,Vector.fill(p.chunks.size)(None)))(c.get.authority))
+      seal(f,next,words,right=true)
+      val wordPin=f.unit((_,r,c) => r.installStage(next)(c.get.authority))
+      f.unit { (_,r,_) =>
+        assert(!r.visible(q(Semantic),p.id)); assert(r.visible(q(Lexical),p.id))
+        assertEquals(r.claim(30,t),None)
+      }
+      refusalIs("conflict")(f.unit((_,r,_) => exportPage(r,p.id,pin,0,1)))
+      refusalIs("conflict")(f.unit((_,r,_) => exportPage(r,p.id,parkedPin,0,1)))
+      refusalIs("conflict")(f.unit((_,r,_) => exportPage(r,p.id,wordPin,0,1)))
+    }
+
+    if(manifestCapabilities.carriedRanges) test("E13 restores a fixed tie ordinal that ordinary T4 can carry using only parent digest readback") {
+      val f=pair()
+      val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+      val data=Vector.tabulate(2)(n => RestorePiece(piece(s"piece-$n","mixed carry"),HeldOrdinal.Legacy(Some(n)),Some(vector)))
+      val p=vectorPublication("held-parent",id,data)
+      val s=restoreSpec(f,legacyHeld(f,data,mode),p,mode,left=true)
+      val restored=beginImport(f,s,left=true)
+      sealImport(f,s,restored,appendImport(f,s,restored,RestorePart.Chunks(0,data),left=true),left=true)
+      val parent=switchImport(f,s,restored,left=true)
+      val sampled=f.unit((l,_,_) => l.manifestPieces(id,parent,1,1)).head
+      val carried=StageProgress.combine(StageProgress.Empty,sampled.digest)
+      val child=p.copy(version="ordinary-child",chunks=List(p.chunks.last))
+      val token=f.unit((l,_,c) => l.beginStage(stageSpec(l,child,c,mode,Some(parent),carried))(c.get.authority))
+      append(f,token,Carried(0,1,1))
+      seal(f,token,carried)
+      val pin=install(f,token)
+      assertEquals(f.unit((l,_,_) => exportPage(l,id,pin,0,1).pieces.map(v => (v.slot,v.legacyOrdinal))),Vector(0 -> Some(1)))
+    }
+
+    test("E13 exact widened halves and absent ordinals round trip across pages and the carried-range capability") {
+      val f=pair()
+      val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float16)
+      val half=List(0x3555,0x8000,0x0401).map(n => java.lang.Float.float16ToFloat(n.toShort).toDouble)
+      val data=Vector.tabulate(4)(n => RestorePiece(piece(s"piece-$n","half"),HeldOrdinal.Legacy(Option.when(n!=2)(n+11)),Some(half)))
+      val p=vectorPublication("parent",id,data)
+      val s=restoreSpec(f,legacyHeld(f,data,mode),p,mode,left=true)
+      val parent=beginImport(f,s,left=true)
+      appendImport(f,s,parent,RestorePart.Chunks(0,data.take(3)),left=true)
+      val content=appendImport(f,s,parent,RestorePart.Chunks(3,data.drop(3)),left=true)
+      sealImport(f,s,parent,content,left=true)
+      val base=switchImport(f,s,parent,left=true)
+      def read(pin: ManifestPin,first: Int,count: Int): PublishedVectors = f.unit((l,_,_) => exportPage(l,id,pin,first,count))
+      val page=read(base,1,3)
+      assertEquals(read(base,0,2).pieces++read(base,2,2).pieces,read(base,0,4).pieces)
+      assertEquals(page.held.vectors,mode); assertEquals(page.held.owners,Set(owner)); assertEquals(page.held.admissionOwner,Some(owner))
+      assertEquals(page.pieces.map(v => (v.slot,v.legacyOrdinal,bits(v.components))),
+        data.zipWithIndex.drop(1).map((v,n) => (n,v.ordinal.at(n),bits(half))))
+      val (currentPin,count)=if(manifestCapabilities.carriedRanges) {
+        val same=restoreSpec(f,legacyHeld(f,data,mode),p.copy(version="same-slot"),mode,Some(base),left=true)
+        val sameStage=beginImport(f,same,left=true)
+        sealImport(f,same,sameStage,appendImport(f,same,sameStage,RestorePart.Carried(0,4,0),left=true),left=true)
+        val samePin=switchImport(f,same,sameStage,left=true)
+        val clipped=data.drop(1).take(2)
+        val next=restoreSpec(f,legacyHeld(f,clipped,mode),vectorPublication("clipped",id,clipped),mode,Some(samePin),left=true)
+        val child=beginImport(f,next,left=true)
+        sealImport(f,next,child,appendImport(f,next,child,RestorePart.Carried(0,2,1),left=true),left=true)
+        val pin=switchImport(f,next,child,left=true)
+        drain(f,0L)
+        assert(f.hasPart(parent.stage,0))
+        assertEquals(read(pin,0,2).pieces,page.pieces.take(2).zipWithIndex.map((v,n) => v.copy(slot=n)))
+        refusalIs("conflict")(read(base,0,1))
+        (pin,2)
+      } else {
+        val child=p.copy(version="no-carry")
+        val withParent=restoreSpec(f,s.held,child,mode,Some(base),left=true)
+        restoreUnavailable(UnavailableReason.CarriedRangesNotImplemented)(beginImport(f,withParent,left=true))
+        val whole=restoreSpec(f,s.held,child,mode,left=true)
+        val token=beginImport(f,whole,left=true)
+        val before=f.unit((l,_,_) => l.stageStatus(token.stage))
+        restoreUnavailable(UnavailableReason.CarriedRangesNotImplemented)(appendImport(f,whole,token,RestorePart.Carried(0,1,0),left=true))
+        assertEquals(f.unit((l,_,_) => l.stageStatus(token.stage)),before)
+        assert(!f.hasPart(token.stage,0))
+        (base,4)
+      }
+      f.omitPiece(id,0,wholePart=false)
+      restoreUnavailable(UnavailableReason.Incomplete)(read(currentPin,0,count))
+    }
+
+    test("E13 verified zero-piece header, widened range bounds, wrong pins and WordsOnly retention") {
+      val f=pair()
+      val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+      val data=Vector.empty[RestorePiece]
+      val words=ManifestMode.WordsOnly
+      val zero=vectorPublication("zero-held",id,data)
+      val s=restoreSpec(f,legacyHeld(f,data,mode),zero,words,left=true)
+      val token=beginImport(f,s,left=true)
+      sealImport(f,s,token,StageProgress.Empty,left=true)
+      val pin=switchImport(f,s,token,left=true)
+      f.unit { (l,_,_) =>
+        val header=exportPage(l,id,pin,0,0)
+        assertEquals(header.held.pin,pin); assertEquals(header.held.chunkCount,0); assertEquals(header.held.vectors,mode)
+        assertEquals(header.pieces,Vector.empty); assert(!l.visible(q(Semantic),id))
+      }
+      def read(named: ManifestPin,first: Int,count: Int): PublishedVectors = f.unit((l,_,_) => exportPage(l,id,named,first,count))
+      restoreUnavailable(UnavailableReason.CapacityExceeded)(read(pin,0,Math.addExact(f.publishedVectorPagePieces,1)))
+      refusalIs("invalid")(read(pin,Int.MaxValue,2)); refusalIs("invalid")(read(pin,1,0)); refusalIs("invalid")(read(pin,0,1))
+      refusalIs("conflict")(read(pin.copy(id="wrong"),0,0))
+      refusalIs("stale-claim")(f.unit((l,_,_) => l.publishedVectors(id,pin,0,0,readTime)(_ => false)))
+      val invalidDeadline=ReadDeadline.Within(scala.concurrent.duration.Duration.Zero)
+      refusalIs("invalid")(f.unit((l,_,_) => l.publishedVectors(id,pin,0,0,invalidDeadline)(current(l,pin))))
+      import cats.effect.unsafe.implicits.global
+      val direct=backend().index("direct-e13",Some(profile),CandidatePolicy.candidatesPerLeg,None)
+      refusalIs("config")(direct.read(_.publishedVectors(id,pin,0,0,readTime)(_ => false)).unsafeRunSync())
+      refusalIs("config")(direct.unit(_.beginRestore(s)(Some(build),_ => false)).unsafeRunSync())
+      val replacement=zero.copy(version="true-words-only")
+      val next=install(f,prepare(f,replacement,words,Vector.empty))
+      refusalIs("conflict")(read(pin,0,0)); refusalIs("conflict")(read(next,0,0))
+      refusalIs("stale-claim")(switchImport(f,s,token,left=true))
+    }
+
+    test("E13 checks exact attribution, checkpoint, offered bits and ordinals; ordinary staging cannot approve restore") {
+      val f=pair(); val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+      val data=Vector(RestorePiece(piece("x","proof"),HeldOrdinal.Legacy(None),Some(vector)))
+      val p=vectorPublication("target",targetId,data)
+      val held=legacyHeld(f,data,mode)
+      val s=restoreSpec(f,held,p,mode)
+      def beginWith(other: RestoreSpec): RestoreToken = f.unit((_,r,c) => r.beginRestore(other)(c.get.authority,imported(s,c)))
+      refusalIs("conflict")(beginWith(s.copy(held=held.copy(owners=Set("other")))))
+      refusalIs("conflict")(beginWith(s.copy(held=held.copy(admissionOwner=None))))
+      def targetMustRefuse(code: String,target: StageSpec): Unit = {
+        val different=s.copy(target=target)
+        refusalIs(code)(beginImport(f,different))
+      }
+      targetMustRefuse("config",s.target.copy(mode=mode.copy(form=ManifestVectorForm.Float16)))
+      targetMustRefuse("config",s.target.copy(mode=mode.copy(profile=profile.copy(space=profile.space.copy(revision="relabeled")))))
+      targetMustRefuse("incomplete-generation",s.target.copy(chunkCount=s.target.chunkCount+1))
+      targetMustRefuse("incomplete-generation",s.target.copy(contentDigest=StageProgress.Empty.digest))
+      // The target rule is executable. Only the source/target binding check knows this proof names another rule.
+      val foreignHeld=held.copy(rule=held.rule.copy(revision=held.rule.revision+1))
+      f.unit((_,_,c) => c.set(c.get.copy(rows=c.get.rows.updated(held.incarnation,RetrievalChecks.hash(foreignHeld.toString)))))
+      refusalIs("config")(beginImport(f,s.copy(held=foreignHeld)))
+      f.unit((_,_,c) => c.set(c.get.copy(rows=c.get.rows.updated(held.incarnation,RetrievalChecks.hash(held.toString)))))
+      val wrongProof=Vector(s.copy(checkpoint="other"),s.copy(held=held.copy(pin=held.pin.copy(id="newer"))),
+        s.copy(held=held.copy(namespace="another")),s.copy(held=held.copy(source="another")),
+        s.copy(held=held.copy(incarnation=Incarnation(1L,true))),s.copy(target=s.target.copy(admissionOwner=None),held=held.copy(admissionOwner=None)))
+      wrongProof.foreach(b => refusalIs("stale-claim")(beginWith(b)))
+      refusalIs("stale-claim")(f.unit((_,r,c) => r.beginRestore(s)(c.get.authority,_ => throw new IllegalStateException("export retired"))))
+      val token=beginImport(f,s)
+      refusalIs("conflict")(f.unit((_,r,c) => r.beginStage(s.target)(c.get.authority)))
+      refusalIs("conflict")(f.unit((_,r,c) => r.stagePart(token.stage,Chunks(0,p.chunks.toVector,Vector(Some(vector))))(c.get.authority)))
+      refusalIs("conflict")(f.unit((_,r,c) => r.sealStage(token.stage,StageProgress.Empty,0)(c.get.authority)))
+      refusalIs("conflict")(f.unit((_,r,c) => r.installStage(token.stage)(c.get.authority)))
+      refusalIs("invalid")(appendImport(f,s,token,RestorePart.Chunks(0,data.map(_.copy(components=Some(List(1.0,0.1,0.0)))))))
+      val wrongContent=appendImport(f,s,token,RestorePart.Chunks(0,data.map(_.copy(ordinal=HeldOrdinal.Legacy(Some(0))))))
+      assertNotEquals(wrongContent,heldProgress(data))
+      refusalIs("incomplete-generation")(sealImport(f,s,token,wrongContent))
+      refusalIs("incomplete-generation")(switchImport(f,s,token))
+      val replacement=restoreSpec(f,held,p,mode)
+      val fresh=replacement.copy(target=replacement.target.copy(replaces=Some(token.stage)))
+      val second=beginImport(f,fresh)
+      val wrongBits=appendImport(f,fresh,second,RestorePart.Chunks(0,data.map(_.copy(components=Some(List(0.0,1.0,0.0))))))
+      refusalIs("incomplete-generation")(sealImport(f,fresh,second,wrongBits))
+      assertEquals(f.unit((_,r,_) => r.manifestHead(p.id)),None)
+    }
+
+    test("E13 fresh CAS fences source retirement, target lease, metadata and off-on, preserving current replay and joint rollback") {
+      val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+      val data=Vector(RestorePiece(piece("x","held"),HeldOrdinal.Legacy(Some(0)),Some(vector)))
+      val p=vectorPublication("import",targetId,data)
+      def staged(): (ManifestFixture,ManifestPin,RestoreSpec,RestoreToken,StageToken) = {
+        val f=pair()
+        val before=f.unit { (_,r,c) =>
+          val old=p.copy(version="previous")
+          r.beginStage(stageSpec(r,old,c,mode,None,declared(old,Vector(Some(vector)))))(c.get.authority)
+        }
+        val old=f.unit((_,r,c) => r.stagePart(before,Chunks(0,p.chunks.toVector,Vector(Some(vector))))(c.get.authority))
+        seal(f,before,old,right=true)
+        val pin=f.unit((_,r,c) => r.installStage(before)(c.get.authority))
+        val left=prepare(f,projection("side","joint"),vectorMode,vectors)
+        val s=restoreSpec(f,legacyHeld(f,data,mode),p,mode)
+        val token=beginImport(f,s)
+        sealImport(f,s,token,appendImport(f,s,token,RestorePart.Chunks(0,data)))
+        (f,pin,s,token,left)
+      }
+      val (f,before,s,token,left)=staged()
+      val initial=f.unit((_,_,c) => c.get)
+      val leaseFailure=RetrievalError("stale-claim","lost final caller lease")
+      val finalFailure=intercept[RetrievalError] {
+        f.unit { (l,r,c) =>
+          l.installStage(left)(c.get.authority)
+          r.restore(token)(c.get.authority,imported(s,c))
+          c.set(c.get.copy(authority=None))
+          throw leaseFailure
+        }
+      }
+      assertEquals(finalFailure,leaseFailure)
+      def unchanged(): Unit = f.unit { (l,r,c) =>
+        assertEquals(l.manifestHead(id),None); assertEquals(r.manifestHead(p.id).map(_.pin),Some(before)); assertEquals(c.get,initial)
+      }
+      unchanged()
+      val caught=intercept[RetrievalError] {
+        f.unit { (l,r,c) =>
+          l.installStage(left)(c.get.authority)
+          c.set(c.get.copy(detached=Set(s.held.incarnation)))
+          refusalIs("stale-claim")(r.restore(token)(c.get.authority,imported(s,c)))
+        }
+      }
+      assert(Set("stale-claim","rollback-only")(caught.code)); unchanged()
+      f.unit((_,_,c) => c.set(c.get.copy(authority=Some(build.copy(claim=Some("new-lease"))))))
+      refusalIs("stale-claim")(switchImport(f,s,token))
+      f.unit((_,_,c) => c.set(initial))
+      val pin=switchImport(f,s,token)
+      val described=f.unit { (_,r,_) =>
+        r.describeManifest(p.id,r.manifestHead(p.id).get,description(p).copy(audience=Set("new-reader")))
+        r.manifestHead(p.id)
+      }
+      f.unit((_,_,c) => c.set(c.get.copy(detached=Set(s.held.incarnation))))
+      val replay=f.unit((_,r,_) => r.restore(token)(fail("current receipt evaluated target authority"),_ => fail("current receipt evaluated source proof")))
+      assertEquals(replay,pin)
+      assertEquals(f.unit((_,r,_) => r.manifestHead(p.id)),described)
+      val reset=f.unit { (_,r,_) => r.purgeManifest(p.id,token.stage.incarnation); r.incarnation(p.id) }
+      f.unit((_,r,c) => r.createIncarnation(p.id,reset)(c.get.authority.nonEmpty))
+      refusalIs("stale-claim")(switchImport(f,s,token))
+      refusalIs("conflict")(f.unit((_,r,_) => exportPage(r,p.id,pin,0,1)))
+      val (changed,_,m,mt,_)=staged()
+      changed.unit((_,r,_) => r.describeManifest(p.id,r.manifestHead(p.id).get,description(p).copy(archived=true)))
+      refusalIs("conflict")(switchImport(changed,m,mt))
+      val (epoch,_,e,et,_)=staged()
+      epoch.unit((_,_,c) => c.set(c.get.copy(allowed=false,policyEpoch=1L)))
+      epoch.unit((_,_,c) => c.set(c.get.copy(allowed=true,policyEpoch=2L)))
+      refusalIs("stale-claim")(switchImport(epoch,e,et))
+    }
+  }
 }

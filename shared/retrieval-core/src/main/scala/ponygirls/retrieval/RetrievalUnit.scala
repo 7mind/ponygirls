@@ -37,6 +37,13 @@ trait RetrievalReads {
   def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] =
     throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
 
+  /** Export one complete logical page of the exact current held pin, not a serving or admission query.
+    * The verifier sees the actual held header inside the read view. Positive count is bounded by the adapter;
+    * `(0,0)` is only for a verified zero-piece vector publication. Missing current payload is incomplete,
+    * not a short page; a replaced pin or a head with no held vectors conflicts. */
+  def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+    throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
+
   /** The vectors accepted for chunks `firstOrdinal` until `firstOrdinal + count` of the current claim's job, by this
     * claim or an earlier one; None unless every one of them was accepted. */
   def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]]
@@ -231,6 +238,20 @@ trait RetrievalUnit extends RetrievalReads {
   def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress
   /** Switch the head and publication within the caller's unit, returning its exact install pin. */
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin
+  /** Begin a separate held import after authorizing the exact source-to-target mapping under the guard. */
+  def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken =
+    throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
+  /** Append one bounded leaf under the original held binding and live proof. */
+  def restorePart(token: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress =
+    throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
+  /** Check one flattened range and advance the same bounded T4 seal under the restore guard. */
+  def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
+    throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
+  /** Switch an exactly sealed restore attempt, not new embeddings. Recheck the proof, incarnation, authority,
+    * target CAS, epochs, eligibility, prepared metadata and seal; positive consent and executable current vector
+    * profile are not write prerequisites. A still-current receipt replays without a switch or metadata rollback. */
+  def restore(token: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
+    throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
   /** CAS prepared metadata against both the installation and metadata fences, without copying its payload. */
   def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit
   /** Prepare a metadata header for an installation or refresh, before the joint switch. */

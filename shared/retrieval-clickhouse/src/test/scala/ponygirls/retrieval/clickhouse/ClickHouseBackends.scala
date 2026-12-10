@@ -126,7 +126,8 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   * was put under, and the row. */
 private[clickhouse] final case class QueueRow(source: String, profile: String, at: Long, due: DueRow)
 private[clickhouse] object ClickHouseBackend {
-  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = false)
+  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = false,
+    e13 = false)
   private val Page = 10000
   private val PastMillis = 1000L
   private def rows(view: ReadView, kind: String, namespace: String): Vector[Row] = {

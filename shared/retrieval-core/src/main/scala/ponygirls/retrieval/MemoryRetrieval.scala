@@ -164,6 +164,24 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
     override def collectionCheckpoint: Long = manifest.collected.next
     override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = manifest.records(after,limit)
     override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = manifest.sample(id,pin,first,count)
+    override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors = {
+      binding()
+      val state=manifest
+      val time=deadline.start()
+      time.run(state.published(namespace,id,pin,first,count,time,proof))
+    }
+    override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken =
+      staged(_.beginRestore(spec,authority,proof))
+    override def restorePart(token: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress =
+      staged(_.appendRestore(token,part,authority,proof))
+    override def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
+      staged(_.sealRestore(token,expected,checked,authority,proof))
+    override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin = {
+      val before=rows
+      val pin=staged(_.restore(token,authority,proof))
+      if(rows ne before) updateHead(token.stage.source)
+      pin
+    }
     def createIncarnation(id: String,expected: Incarnation)(authorized: => Boolean): Incarnation = staged(_.create(id,expected,authorized))
     def beginStage(spec: StageSpec)(authority: => Option[ManifestAuthority]): StageToken = staged(_.begin(spec,authority))
     def stagePart(token: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = staged(_.append(token,part,authority))
@@ -208,10 +226,14 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
       staged(_.purge(id,expected))
       if(rows ne before) rows=rows.copy(sources=rows.sources-id)
     }
-    private def manifestParts(id: String): Iterator[MemoryManifest.Piece] = manifest.pieces(manifest.heads(id))
+    private def manifestParts(id: String): Iterator[MemoryManifest.Located] = manifest.pieces(manifest.heads(id))
     private def analyzed(p: MemoryManifest.Piece): Analyzed = Analyzed(p.chunk,p.doc)
     private def headPieces(id: String,source: Source): Iterator[Analyzed] =
-      if(isManifest) manifestParts(id).map(analyzed) else source.input.iterator
+      if(isManifest) manifestParts(id).map(p => analyzed(p.piece)) else source.input.iterator
+    private def legacyTie(located: MemoryManifest.Located): Long = located.legacyOrdinal.fold(Long.MaxValue)(_.toLong)
+    private def rankedHead(id: String,source: Source): Iterator[(Analyzed,Int,Long)] =
+      if(isManifest) manifestParts(id).map(p => (analyzed(p.piece),p.slot,legacyTie(p)))
+      else source.input.iterator.zipWithIndex.map((p,n) => (p,n,n.toLong))
     private def compatible(record: ManifestRecord,p: RetrievalProfile): Boolean = record.mode match {
       case ManifestMode.Vectors(published,_) => published==p
       case ManifestMode.WordsOnly => false
@@ -337,7 +359,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
             val r=current.record
             r.head.pin.version==source.version && r.description==d && r.owners==source.owners && r.admissionOwner==source.admissionOwner &&
               (r.mode==ManifestMode.WordsOnly || profile.exists(compatible(r,_))) &&
-              manifest.pieces(current).map(_.chunk).sameElements(source.chunks.iterator)
+              manifest.pieces(current).map(_.piece.chunk).sameElements(source.chunks.iterator)
           }
         } catch { case _: RetrievalError => true }
       }.map(_.id).toSet,Set.empty)
@@ -493,10 +515,11 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
         val found=for {
           (id,source) <- scoped if readAllows(source.owners)
           // An account-controlled index reads a parked head as it was written; what was indexed before is another version.
-          chunks=if(isManifest) headPieces(id,source) else (if(controlsIndexing && source.headParked) source.input else source.indexed).iterator
-          (chunk,score,_) <- chunks.zipWithIndex.flatMap { (analyzed,n) =>
-            LexicalRule.evaluate(plan,analyzed.doc).map(credit => (analyzed.chunk,credit,n))
-          }.minByOption((_,credit,n) => (-credit,n))
+          chunks=if(isManifest) rankedHead(id,source).map((chunk,_,tie) => (chunk,tie))
+            else (if(controlsIndexing && source.headParked) source.input else source.indexed).iterator.zipWithIndex.map((p,n) => (p,n.toLong))
+          (chunk,score,_) <- chunks.flatMap { (analyzed,tie) =>
+            LexicalRule.evaluate(plan,analyzed.doc).map(credit => (analyzed.chunk,credit,tie))
+          }.minByOption((chunk,credit,tie) => (-credit,tie,chunk.id))
         } yield RetrievalHit(id,source.version,source.headGeneration,None,None,chunk,score.toDouble)
         val ordered=found.sortBy(hit => (-hit.score,key(hit.id)))
         RetrievalPage(ordered.drop(query.offset).take(query.limit),ordered.size.toLong,CountScope.ExactMatches,None,0L)
@@ -509,11 +532,16 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
         val published=if(isManifest) scoped.flatMap { (id,source) =>
           val record=manifest.heads(id).record
           if(!compatible(record,p) || !readAllows(record.owners)) Nil
-          else manifestParts(id).zipWithIndex.map { (piece,n) =>
-            val score=if(query.mode==RetrievalMode.Hybrid) LexicalRule.evaluate(plan,piece.doc).getOrElse(0L) else 0L
-            val rank=Fusion.Candidate(key(id),n,score,Vectors.cosineDistance(requiredVector(piece),wanted))
-            rank -> RetrievalHit(id,source.version,record.head.pin.id,Some(p.id),Some(p.space.id),piece.chunk,0.0)
-          }.toList
+          else {
+            val dense=manifestParts(id).toVector
+            val ordered=if(dense.exists(p => !p.legacyOrdinal.contains(p.slot))) dense.sortBy(p => (legacyTie(p),p.piece.chunk.id)) else dense
+            ordered.iterator.zipWithIndex.map { (found,n) =>
+              val piece=found.piece
+              val score=if(query.mode==RetrievalMode.Hybrid) LexicalRule.evaluate(plan,piece.doc).getOrElse(0L) else 0L
+              val rank=Fusion.Candidate(key(id),n,score,Vectors.cosineDistance(requiredVector(piece),wanted))
+              rank -> RetrievalHit(id,source.version,record.head.pin.id,Some(p.id),Some(p.space.id),piece.chunk,0.0)
+            }.toList
+          }
         } else for {
           (id,source) <- scoped
           (generationId,generation) <- served(source).toList
@@ -540,12 +568,11 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
       consent.foreach(_.verify())
       result
     }
-    private final case class RankPiece(source: String,key: String,version: String,publication: Option[String],ordinal: Int,
+    private final case class RankPiece(source: String,key: String,version: String,publication: Option[String],ordinal: Int,tieOrdinal: Long,
       analyzed: Analyzed,word: Option[Long],distance: Option[Double]) {
       def id: String = analyzed.chunk.id
-      def tie: (String,Int,String) = (key,ordinal,id)
+      def tie: (String,Long,String) = (key,tieOrdinal,id)
       def credit: Long = word.getOrElse(0L)
-      def pieceMatch: PieceMatch = PieceMatch(key,ordinal,id,credit)
     }
 
     private def installed(source: Source,consent: ConsentFence): Option[(Generation,Publication)] = source.published.flatMap { pin =>
@@ -580,9 +607,9 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
             val key=request.sourceOrder.key(id)
             if(mode==Lexical) {
               if(!consent.allows(source.owners)) Iterator.empty
-              else headPieces(id,source).zipWithIndex.flatMap { (chunk,n) =>
+              else rankedHead(id,source).flatMap { (chunk,n,tie) =>
                 time.check()
-                LexicalRule.evaluate(request.plan.get,chunk.doc).map(credit => RankPiece(id,key,source.version,None,n,chunk,Some(credit),None))
+                LexicalRule.evaluate(request.plan.get,chunk.doc).map(credit => RankPiece(id,key,source.version,None,n,tie,chunk,Some(credit),None))
               }
             } else if(isManifest) {
               val record=manifest.heads(id).record
@@ -592,10 +619,11 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
               if((!vectors && !words) || !consent.allows(record.owners)) Iterator.empty
               else {
                 if(vectors) manifestExpected=Math.addExact(manifestExpected,record.chunkCount.toLong)
-                manifestParts(id).zipWithIndex.map { (piece,n) =>
+                manifestParts(id).map { found =>
                   time.check()
+                  val piece=found.piece
                   val distance=Option.when(vectors)(Vectors.cosineDistance(requiredVector(piece),wanted))
-                  RankPiece(id,key,source.version,Some(record.head.pin.id),n,analyzed(piece),None,distance)
+                  RankPiece(id,key,source.version,Some(record.head.pin.id),found.slot,legacyTie(found),analyzed(piece),None,distance)
                 }
               }
             } else installed(source,consent).iterator.flatMap { (generation,publication) =>
@@ -606,16 +634,17 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
               else publication.chunks.iterator.zipWithIndex.map { (chunk,n) =>
                 time.check()
                 val distance=Option.when(compatible)(Vectors.cosineDistance(chunk.vector,wanted))
-                RankPiece(id,key,generation.version,Some(publication.generation),n,chunk.analyzed,None,distance)
+                RankPiece(id,key,generation.version,Some(publication.generation),n,n.toLong,chunk.analyzed,None,distance)
               }
             }
           }
         }.toVector
-        val byKey=pieces.iterator.map(piece => piece.tie -> piece).toMap
-        def wordPiece(p: PieceMatch): RankPiece = byKey((p.sourceKey,p.ordinal,p.pieceId))
-        def nearestOrder(piece: RankPiece): (Double,(String,Int,String)) = (piece.distance.get,piece.tie)
+        // The word selector uses Int indexes; preserve the relative order within each source, including unknown-last.
+        lazy val wordOrdered=if(pieces.exists(p => p.tieOrdinal!=p.ordinal.toLong)) pieces.sortBy(_.tie) else pieces
+        def wordPiece(p: PieceMatch): RankPiece = wordOrdered(p.ordinal)
+        def nearestOrder(piece: RankPiece): (Double,(String,Long,String)) = (piece.distance.get,piece.tie)
         val (candidates,legRows)=if(mode==Lexical) {
-          (request.policy.lexical(request.plan.get,pieces.map(_.pieceMatch)).map(wordPiece),None)
+          (request.policy.lexical(request.plan.get,wordOrdered.zipWithIndex.map((p,n) => PieceMatch(p.key,n,p.id,p.credit))).map(wordPiece),None)
         } else {
           val embedded=pieces.filter(_.distance.nonEmpty)
           val nearest=(request.window match {
@@ -624,9 +653,9 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
           }).sortBy(nearestOrder).take(candidatesPerLeg)
           request.scan.requireComplete(if(isManifest) manifestExpected else embedded.size.toLong,nearest.size.toLong,candidatesPerLeg)
           val words=if(mode==Hybrid) request.plan.toVector.flatMap { plan =>
-            val matching=pieces.iterator.flatMap { piece =>
+            val matching=wordOrdered.iterator.zipWithIndex.flatMap { (piece,n) =>
               time.check()
-              LexicalRule.evaluate(plan,piece.analyzed.doc).map(credit => piece.pieceMatch.copy(credit=credit))
+              LexicalRule.evaluate(plan,piece.analyzed.doc).map(credit => PieceMatch(piece.key,n,piece.id,credit))
             }
             // Every may include installed pieces without vectors, even when the vector leg was short.
             request.policy.hybrid(plan,matching,candidatesPerLeg,vectorCoversWordReach=nearest.size==pieces.size).map(wordPiece)
@@ -639,7 +668,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
           } else union
           (evaluated,Some(nearest.size.toLong))
         }
-        def number(ordered: Vector[RankPiece]): Map[(String,Int,String),Int] =
+        def number(ordered: Vector[RankPiece]): Map[(String,Long,String),Int] =
           ordered.iterator.zipWithIndex.map((piece,i) => piece.tie -> (i+1)).toMap
         val lexicalRanks=if(mode==Hybrid) number(candidates.sortBy(p => (-p.credit,p.tie))) else Map.empty
         val vectorRanks=if(mode==Hybrid) number(candidates.filter(_.distance.nonEmpty).sortBy(nearestOrder)) else Map.empty
@@ -654,7 +683,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
                 word+vectorRanks.get(piece.tie).fold(0.0)(CandidatePolicy.reciprocal)
             }
             piece -> score
-          }.sortBy((piece,score) => (if(mode==Semantic) piece.distance.get else -score,piece.ordinal,piece.id)).take(request.perSource)
+          }.sortBy((piece,score) => (if(mode==Semantic) piece.distance.get else -score,piece.tieOrdinal,piece.id)).take(request.perSource)
           (key,best)
         }.toVector.sortBy((key,best) => (-best.head._2,key))
         val page=request.page match {
@@ -693,6 +722,8 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
             val matches=clauses.flatMap { (plan,excluded,i,admits) =>
               def veto(chunk: Analyzed): Boolean = { time.check(); excluded.exists(LexicalRule.matches(_,chunk.doc)) }
               if(!admits(id,source) || (heads && excluded.nonEmpty && chunks().exists(veto))) None
+              else if(isManifest) rankedHead(id,source).filter { (chunk,_,_) => !veto(chunk) && LexicalRule.matches(plan,chunk.doc) }
+                .minByOption((chunk,_,tie) => (tie,chunk.chunk.id)).map((chunk,n,_) => MemberMatch(i,n,chunk.chunk.id))
               else chunks().zipWithIndex.collectFirst {
                 case (chunk,n) if !veto(chunk) && LexicalRule.matches(plan,chunk.doc) => MemberMatch(i,n,chunk.chunk.id)
               }
@@ -961,6 +992,16 @@ object MemoryRetrieval {
     override def collectionCheckpoint: Long = call(view.collectionCheckpoint)
     override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = call(view.manifestRecords(after,limit))
     override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = call(view.manifestPieces(id,pin,first,count))
+    override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+      call(view.publishedVectors(id,pin,first,count,deadline)(proof))
+    override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken =
+      call(view.beginRestore(spec)(authority,proof))
+    override def restorePart(token: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress =
+      call(view.restorePart(token,part)(authority,proof))
+    override def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
+      call(view.sealRestore(token,expected,checked)(authority,proof))
+    override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
+      call(view.restore(token)(authority,proof))
     def accepted(claim: WorkClaim,first: Int,count: Int): Option[List[List[Double]]] = call(view.accepted(claim,first,count))
     def requireCurrent(claim: WorkClaim): Unit = call(view.requireCurrent(claim))
     def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = call(view.search(query,vector))

@@ -163,13 +163,14 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
   }
 }
 private[mongodb] object MongoBackend {
-  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = true)
+  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = true, e13 = false)
   private val PastMicros = 1000000L
 }
 
 /** The cases of a contract suite on MongoDB: one database of the owned server and one store for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[mongodb] trait OnMongo extends BackendSuite {
+  override protected def unbuiltRestoreDoomsJoint: Boolean = true
   override protected def manifestCapabilities: ManifestCapabilities = MongoBackend.capabilities
   private var opened = Option.empty[MongoBackend]
   /** The suite's backend, opened by its first case. */

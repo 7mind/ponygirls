@@ -35,11 +35,11 @@ private[retrieval] final class ManualClock(start: Instant) {
   def advance(by: FiniteDuration): Unit = current.updateAndGet(_.plusNanos(by.toNanos))
 }
 
-private[retrieval] final case class ManifestCapabilities(stagedVersions: Boolean,carriedRanges: Boolean) {
-  require(stagedVersions || !carriedRanges,"carried ranges require staged versions")
+private[retrieval] final case class ManifestCapabilities(stagedVersions: Boolean,carriedRanges: Boolean,e13: Boolean) {
+  require(stagedVersions || (!carriedRanges && !e13),"carried ranges and E13 require staged versions")
 }
 private[retrieval] object ManifestCapabilities {
-  val Neither: ManifestCapabilities = ManifestCapabilities(false,false)
+  val Neither: ManifestCapabilities = ManifestCapabilities(false,false,false)
 }
 private[retrieval] final case class ManifestCallerRows(authority: Option[ManifestAuthority],allowed: Boolean,policyEpoch: Long,
   rows: Map[Incarnation,String],detached: Set[Incarnation])
@@ -49,6 +49,9 @@ private[retrieval] trait ManifestCaller {
 }
 private[retrieval] trait ManifestFixture {
   def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A
+  def withTargetProfile[A](profile: RetrievalProfile)(work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A =
+    throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
+  def publishedVectorPagePieces: Int = throw RetrievalError.unavailable(UnavailableReason.RestoreNotImplemented)
   def maxSealSteps(logicalPieces: Int): Int
   def maxCollectionSteps: Int
   def descriptionPagePairs: Int
@@ -91,7 +94,7 @@ private[retrieval] trait Backend {
 /** The in-memory index: rows of its own for each backend, preferences kept as the account library keeps them, and the
   * system clock moved ahead by what a case lets pass. */
 private[retrieval] object MemoryBackend {
-  val capabilities: ManifestCapabilities = ManifestCapabilities(true,true)
+  val capabilities: ManifestCapabilities = ManifestCapabilities(true,true,true)
 }
 private[retrieval] final class MemoryBackend extends Backend {
   def manifestCapabilities: ManifestCapabilities = MemoryBackend.capabilities
@@ -100,11 +103,14 @@ private[retrieval] final class MemoryBackend extends Backend {
     private val cell=rows.cell(initial)
     private def preference(value: ManifestCallerRows): ManifestPolicy = ManifestPolicy(OwnerPolicy(value.allowed,value.policyEpoch),Map.empty)
     private val policy=rows.cell(preference(initial))
-    private def index(): MemoryRetrieval = MemoryRetrieval.manifest(s"manifest-${UUID.randomUUID()}",Some(profile),window,
-      rows,() => now(),Some(policy))
-    private val left=index()
-    private val right=index()
-    def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A = rows.unit { joint =>
+    private def index(namespace: String,space: RetrievalProfile): MemoryRetrieval =
+      MemoryRetrieval.manifest(namespace,Some(space),window,rows,() => now(),Some(policy))
+    private val left=index(s"manifest-${UUID.randomUUID()}",profile)
+    private val right=index(s"manifest-${UUID.randomUUID()}",profile)
+    def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A = run(right)(work)
+    override def withTargetProfile[A](space: RetrievalProfile)(work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A =
+      run(index(right.namespace,space))(work)
+    private def run[A](target: MemoryRetrieval)(work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A = rows.unit { joint =>
       val caller=new ManifestCaller {
         def get: ManifestCallerRows = joint.get(cell)
         def set(value: ManifestCallerRows): Unit = {
@@ -112,8 +118,9 @@ private[retrieval] final class MemoryBackend extends Backend {
           joint.set(policy,preference(value))
         }
       }
-      work(joint.view(left),joint.view(right),caller)
+      work(joint.view(left),joint.view(target),caller)
     }
+    override def publishedVectorPagePieces: Int = MemoryManifest.MaxPage
     def maxSealSteps(logicalPieces: Int): Int = logicalPieces+1
     def maxCollectionSteps: Int = 128
     def descriptionPagePairs: Int = MemoryManifest.MaxPage
@@ -331,6 +338,8 @@ private[retrieval] abstract class BackendSuite extends munit.FunSuite {
   /** The backend of a case; rows of its own at each call where the implementation has them to give. */
   protected def backend(): Backend
   protected def manifestCapabilities: ManifestCapabilities = ManifestCapabilities.Neither
+  // PostgreSQL and MongoDB route even the inherited E13 refusal through their joint scope.
+  protected def unbuiltRestoreDoomsJoint: Boolean = false
   protected def fixture(profile: Option[RetrievalProfile],candidatesPerLeg: Int): IndexFixture = new IndexFixture(backend(),profile,candidatesPerLeg)
   protected def fixture(profile: Option[RetrievalProfile]): IndexFixture = fixture(profile,CandidatePolicy.candidatesPerLeg)
   protected def fixture(): IndexFixture = fixture(Some(ControlledFixtures.profile))
