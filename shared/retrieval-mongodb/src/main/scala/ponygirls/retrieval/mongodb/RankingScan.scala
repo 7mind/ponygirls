@@ -201,8 +201,9 @@ private[mongodb] object RankingScan {
   private lazy val EmptyDoc = LexDoc(LexicalRule.id, Vector.empty)
   private def op(name: String, args: BsonValue*): BsonDocument = Doc(name -> Doc.array(args))
 
-  /** Scale the widened stored components before normalization, as the reference does. Proportional
-    * vectors then normalize identically rather than gaining a one-ULP advantage at a window cut. */
+  /** Scale the exactly widened stored components before normalization: vectors whose widened components are
+    * exactly proportional then normalize identically rather than gaining a one-ULP advantage at a window cut.
+    * Vectors proportional only in decimal are a near-tie here (`T3.md`: scores are the store's). */
   def normal(vector: Array[Float]): Option[Array[Double]] = {
     val values = vector.map(_.toDouble)
     val scale = values.iterator.map(math.abs).maxOption.getOrElse(0.0)

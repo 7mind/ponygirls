@@ -365,7 +365,10 @@ Local scope rules and clause predicates are resolved before the source's chunks 
   the order restricted to each source's first eight matches, used only above 200,000 exact matches. The exact
   source total is independent of either cut.
 - **Semantic rank** reads the scoped, compatible publications' vector and chunk pages. It computes cosine from the
-  stored binary32 components in binary64, scaling before normalization so proportional vectors tie, then makes
+  stored binary32 components, widened exactly to binary64, scaling by the largest component before normalization,
+  so that vectors whose widened components are exactly proportional (for example integer multiples) score alike; vectors
+  proportional only in decimal, such as (1, 5) and (0.1, 0.5), are a near-tie and not a tie here (`T3.md`:
+  scores are the store's; the in-memory index reads a stored component as its shortest decimal). It then makes
   one global chunk or source window. A completed scan checks
   the expected ordinals from the installed manifest, independently of the vectors returned. A missing or unreadable
   required vector refuses `unavailable/incomplete`; there is no retry or refill. `legRows` is measured before exclusions.
