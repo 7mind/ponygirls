@@ -48,9 +48,13 @@ object SemanticLegBudget {
     *
     * An estimate that chooses the count's limit and nothing else: no constraint holds a recorded number equal to
     * the search rows, and a publication of a release before the number was recorded (migration 028) has none and
-    * counts as none. Where the numbers say less than the rows the count runs to the larger limit; where they say
-    * more it stops at the smaller one, and a set above that is walked, and completed where the walk comes back
-    * short. The count decides in every case. */
+    * counts as none. The numbers change the limit only where their sum and the rows lie on two sides of
+    * `gatePieces`. Where the sum is at most `gatePieces` and the rows are more (the numbers say less), the count
+    * runs to the larger limit, where a true sum would have stopped it at the smaller one. Where the sum is above
+    * `gatePieces` and the rows are within it (the numbers say more), the count stops at the smaller limit, and a
+    * set above that is walked, and completed where the walk comes back short. Numbers that say less or more than
+    * the rows on one side of `gatePieces` choose the limit that the rows would: numbers below the rows and above
+    * `gatePieces` still choose the smaller one. The count decides in every case. */
   val gatePieces = exactPieces
   /** The pieces up to which a leg that is still short after its second pass is ranked exactly (the same decision):
     * about 10 s at the measured rate of 16 to 20 µs a piece, a third of the 30 s of a session's statement timeout
