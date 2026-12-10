@@ -7,6 +7,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
 import scala.collection.mutable
+import ponygirls.retrieval.RetrievalUnit
 
 /** A point inside a unit of work of the uploads' port, or of an ingest, at which a case can hold the unit
   * (ContractStore.held): the unit has read what it decides on and has decided, and nothing of it has taken effect. */
@@ -192,12 +193,12 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
       }
     })
   }
-  def commit(owner: String,id: UUID): IngestReceipt = settled(archive.atomic {
+  def commit(owner: String,id: UUID): IngestReceipt = settled(archive.writeHead { heads =>
     val a=current(owner,id)
-    a.receipt.fold(Uploads.writable(a).toLeft(()).flatMap(_ => committing(owner,a)))(Right(_))
+    a.receipt.fold(Uploads.writable(a).toLeft(()).flatMap(_ => committing(heads,owner,a)))(Right(_))
   })
   /** The only visibility point (PostgresUploads.commit): the recorded refusal, or the archive's head switch. */
-  private def committing(owner: String,a: Record): Either[DomainError,IngestReceipt] = Uploads.failing(a,a.pending.size.toLong) match {
+  private def committing(heads: RetrievalUnit,owner: String,a: Record): Either[DomainError,IngestReceipt] = Uploads.failing(a,a.pending.size.toLong) match {
     case Some(refusal) =>
       a.phase=UploadPhase.Failed; a.failure=Some(refusal.code); a.terminal=Some(archive.now)
       Left(refusal)
@@ -207,10 +208,11 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
       Uploads.unpurged(source.exists(_.purged))
       Uploads.unmoved(source.fold(0)(_.revision),source.forall(_.id==a.session),a.declaration)
       committing()
-      val receipt=archive.switch(owner,a.key,a.session,a.revision,a.epoch,a.declaration.requestId,a.digest)
+      val receipt=archive.switch(heads,owner,a.key,a.session,a.revision,a.epoch,a.declaration.requestId,a.digest)
       // What the attempt received is the revision's now: it owns nothing, and nothing of it is left to remove.
       a.release()
       a.phase=UploadPhase.Committed; a.receipt=Some(receipt); a.terminal=Some(archive.now)
+      archive.afterHeadWrite()
       Right(receipt)
   }
   def abort(config: Config,owner: String,id: UUID): UploadState = updating(id) {
@@ -254,7 +256,8 @@ private[chronicle] object MemoryUploads {
   final case class Source(id: UUID,revision: Int,purged: Boolean)
   /** What the uploads read and change of the archive that keeps them. */
   trait Archive {
-    def atomic[A](work: => A): A
+    def writeHead[A](work: RetrievalUnit => A): A
+    def afterHeadWrite(): Unit
     /** The store's clock, and the instant at which an operation judges the ends of leases by it. */
     def now: Instant
     def reading: Instant
@@ -270,6 +273,6 @@ private[chronicle] object MemoryUploads {
     /** The archive's head switch, as its ingest makes it: `request` becomes the next revision of the source (created
       * as `session` when it has none), stored in `epoch`; the jobs switch; the receipt is stored under the request id
       * with `digest`. */
-    def switch(owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String): IngestReceipt
+    def switch(heads: RetrievalUnit,owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String): IngestReceipt
   }
 }

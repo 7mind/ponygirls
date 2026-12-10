@@ -17,14 +17,14 @@ abstract class SearchUnitsContract extends munit.FunSuite {
   private val value = "synthetic project"
   private val authority = ManifestAuthority("search-units-fixture",None)
 
-  protected final case class Session(id: UUID,previous: Int,current: Int,group: UUID,invitation: UUID)
+  protected final case class Session(id: UUID,indexId: String,previous: Int,current: Int,group: UUID,invitation: UUID)
   protected def seed(archive: SessionArchive,groups: OwnerMutations): Session = {
     val request=Fixtures.snapshot()
     val first=archive.ingest(owner,request)
     val second=archive.ingest(owner,request.copy(requestId=UUID.randomUUID(),expectedRevision=first.revision))
     val group=UUID.randomUUID(); val invitation=UUID.randomUUID()
     groups.mutate(owner) { unit => unit.created(group,"search-units group"); unit.invited(invitation,group,member) }
-    Session(first.sessionId,first.revision,second.revision,group,invitation)
+    Session(first.sessionId,UUID.randomUUID().toString,first.revision,second.revision,group,invitation)
   }
   protected trait ReadingRows {
     def revision: Int
@@ -60,12 +60,12 @@ abstract class SearchUnitsContract extends munit.FunSuite {
   private final case class State(revision: Int,choice: IndexingChoice,enabled: Boolean,memberJoined: Boolean,
       pieces: Option[ManifestPin],heads: Option[ManifestPin])
   private def inspect(f: JointStore): Reader[State] = (rows,account,pieces,heads) => {
-    val id=f.session.id.toString
+    val id=f.session.indexId
     State(rows.revision,rows.preference.choice,account.enabled(disabled),rows.memberJoined,
       pieces.manifestHead(id).map(_.pin),heads.manifestHead(id).map(_.pin))
   }
   private def prepare(f: JointStore,pieces: RetrievalUnit,heads: RetrievalUnit): Staged = {
-    val id=f.session.id.toString
+    val id=f.session.indexId
     val owners=Set(owner)
     val audience=Set(s"o:$owner")
     val version=f.session.previous.toString
@@ -112,7 +112,7 @@ abstract class SearchUnitsContract extends munit.FunSuite {
   }}
 
   test("account and retrieval views are restricted to their callback and thread") { fixture { f =>
-    val source=f.session.id.toString
+    val source=f.session.indexId
     val (readAgain,accountAgain,reads)=f.port.read { (account,pieces,heads) =>
       assert(!pieces.isInstanceOf[RetrievalUnit] && !heads.isInstanceOf[RetrievalUnit])
       val accounts=account.accounts
@@ -206,7 +206,7 @@ abstract class SearchUnitsContract extends munit.FunSuite {
     val error=intercept[RetrievalError] {
       f.write { (rows,account,pieces,heads) =>
         change(f,tokens)(rows,account,pieces,heads)
-        assertEquals(intercept[RetrievalError](heads.purge(f.session.id.toString)).code,"config")
+        assertEquals(intercept[RetrievalError](heads.purge(f.session.indexId)).code,"config")
       }
     }
     assertEquals(error.code,"config")
@@ -266,7 +266,7 @@ abstract class SearchUnitsContract extends munit.FunSuite {
     f.port.write { (_,_,heads) => heads.installStage(tokens.heads)(Some(authority)); () }
     val admission=Principals.one(s"o:$owner")
     val now=EpochSeconds.fromInstant(Instant.parse("2026-01-01T00:00:00Z"))
-    val among=Some(SourceIds.of(Set(f.session.id.toString)))
+    val among=Some(SourceIds.of(Set(f.session.indexId)))
     val query=RetrievalQuery(admission,word,RetrievalMode.Lexical,Vector.empty,false,0,1,now,among=among)
     val values=ValuesQuery(RetrievalScope(admission,Vector.empty,false,now,among),ValueCorpus.Heads,field.key,
       ValueOrder.ByValue,None,None,1,ValuesBudget.Unrestricted)

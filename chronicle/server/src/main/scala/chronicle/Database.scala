@@ -24,11 +24,19 @@ final class Database private (config: Config,val profiles: IndexProfileCatalog,r
   private[chronicle] val indexingDefaultEnabled: Boolean = config.indexingPolicy.defaultEnabled
   /** Keep the verified target on durable ingest receipts. The raw admission may park an obsolete target, but it
     * never changes it. Preference is read only for this admission decision; claim will check it independently. */
-  private[chronicle] def ingestTarget(c: Connection,owner: String): OwnerTarget = {
+  private[chronicle] def ingestTarget(c: Connection,owner: String): OwnerTarget =
+    verifyIngestTarget(c,owner,OwnerTargets.read(c,owner,true))
+  private[chronicle] def headIngestTarget(c: Connection,owner: String): OwnerTarget = {
     val target=OwnerTargets.read(c,owner,true)
+    import ponygirls.auth.{IndexingPreferenceSql,IndexingService}
+    IndexingPreferenceSql.lockRead(c,IndexingService.Chronicle,List(IndexingPreferenceSql.ownerKey(owner)))
+    verifyIngestTarget(c,owner,target)
+  }
+  private def verifyIngestTarget(c: Connection,owner: String,target: OwnerTarget): OwnerTarget = {
     if(!profiles.knownProfiles(target.profile) && ChronicleIndexing.allows(c,indexingDefaultEnabled,owner)) profiles.resolve(target.profile)
     target
   }
+  private[chronicle] lazy val searchUnits = new PostgresSearchUnits(this,config.indexingPolicy)
   /** The five transaction methods are the boundary of the PostgreSQL adapters (PostgresFailures.boundary): a failure of
     * the runtime or of the publication gate leaves each as a StorageFailure. A callback of `transactionWithin` opens no
     * other unit: the runtime turns only a driver failure caught after its deadline into the deadline's outcome, and an
@@ -339,9 +347,9 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   private[chronicle] val indexedOwners = s"SELECT ou.id FROM ch_users ou WHERE ou.enabled AND ${readerOf("ou.id")} AND ${ownerIndexingAllowed("ou.id")}"
   def sourceKey(r: IngestRequest): String = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson,r.source)))
   val knownProfiles: Set[String] = db.profiles.knownProfiles
-  def ingest(owner: String, r: IngestRequest): IngestReceipt = {
+  def ingest(owner: String, r: IngestRequest): IngestReceipt = HeadDualWrite.boundary {
     SnapshotValidation.validate(r,config)
-    db.transaction { c =>
+    db.searchUnits.writeJoined { (c,_,_,heads) =>
       OwnerTargets.enabled(c,owner,true)
       val key = sourceKey(r); val payload = Wire.encode(IngestRequest.codecJson,r); val digest = Wire.hash(Wire.canonical(payload))
       Sql.lock(c,s"ingest:$owner:$key")
@@ -351,7 +359,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
         case Some(receipt) => receipt
         case None =>
           PostgresUploads.admitIngest(c,owner,key)
-          val target=db.ingestTarget(c,owner)
+          val target=db.headIngestTarget(c,owner)
           Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key) VALUES(?,?,?) ON CONFLICT(owner,source_key) DO NOTHING",UUID.randomUUID(),owner,key)
           def source(lock: String): (UUID,Int) = Sql.one(c,s"SELECT id,revision,tombstone FROM ch_sources WHERE owner=? AND source_key=?$lock",owner,key) { x =>
             Check(!x.getBoolean("tombstone"),"gone","source purged; use a new collector namespace to restore")
@@ -365,12 +373,14 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
           val (id,head) = source("")
           Check(head<PostgresArchive.maxRevision,"too-large",PostgresArchive.revisionLimit)
           val next = head+1
-          val written=EpochWriter.write(c,layout,id,head,next,SnapshotProjection(r),() => source(""))
+          val snapshot=SnapshotProjection(r)
+          val written=EpochWriter.write(c,layout,id,head,next,snapshot,() => source(""))
           source(" FOR NO KEY UPDATE")
           Sql.exec(c,"UPDATE ch_sources SET revision=? WHERE id=?",next,id)
           EpochWriter.switched(c,written)
           val receipt = IngestReceipt(r.requestId,id,next,Jobs.switched(c,id,next,target.profile))
           Sql.exec(c,"INSERT INTO ch_ingest_receipts VALUES(?,?,?,?,?::jsonb)",owner,key,r.requestId,digest,Wire.encode(IngestReceipt.codecJson,receipt).noSpaces)
+          HeadDualWrite.install(heads,owner,id,next,snapshot,written.lastTimestamp)
           receipt
       }
     }

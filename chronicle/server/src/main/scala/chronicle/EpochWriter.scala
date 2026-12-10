@@ -22,7 +22,7 @@ object RevisionLayoutPolicy {
   * and the epoch writer, which appends only the delta to the head's epoch or writes the whole revision into a new epoch. */
 object EpochWriter {
   /** The head's epoch before the switch and the written revision's epoch; None is the legacy layout. */
-  final case class Written(previous: Option[UUID],epoch: Option[UUID])
+  final case class Written(previous: Option[UUID],epoch: Option[UUID],lastTimestamp: Option[Instant])
   /** An epoch revision: its epoch's raw path, its digest, counts, raw SHA-256 midstate and message chain. */
   private[chronicle] final case class Head(epoch: UUID,rawPath: String,digest: String,rawBytes: Long,messages: Int,records: Int,messageBytes: Long,fragments: Long,rawState: Array[Byte],chain: Array[Byte],messageTime: Option[Instant])
   /** What `append` wrote: the UTF-8 bytes of the message values, their fragment bound and the raw records. */
@@ -52,7 +52,7 @@ object EpochWriter {
     if(layout==RevisionLayoutPolicy.Legacy || !epochSafe(snapshot)) {
       Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) VALUES(?,?,?::jsonb)",id,next,Wire.encode(IngestRequest.codecJson,snapshot).noSpaces)
       ArchiveProjection.persist(c,id,next,snapshot)
-      Written(previous,None)
+      Written(previous,None,ArchiveProjection.latest(snapshot.metadata,snapshot.messages.iterator))
     } else {
       val file=snapshot.files.head
       val base=current.flatMap(head => prefixEnd(head,file,snapshot.messages).map(head -> _))
@@ -61,8 +61,7 @@ object EpochWriter {
         Sql.exec(c,"INSERT INTO ch_epochs(id,session_id,raw_path) VALUES(?,?,?)",epoch,id,file.path)
         epoch
       }(_._1.epoch)
-      epochRevision(c,id,next,epoch,snapshot,base)
-      Written(previous,Some(epoch))
+      Written(previous,Some(epoch),epochRevision(c,id,next,epoch,snapshot,base))
     }
   }
   /** The stored revision `revision` of source `id`: an epoch revision, or None for a legacy one. The caller read the
@@ -104,7 +103,7 @@ object EpochWriter {
 
   /** Writes the messages, raw lines and record keys past the base (the head in the same epoch, or nothing in a new epoch),
     * their fragments, and the revision row with its counts, raw SHA-256 midstate and message chain. */
-  private def epochRevision(c: Connection,id: UUID,next: Int,epoch: UUID,snapshot: IngestRequest,base: Option[(Head,Int)]): Unit = {
+  private def epochRevision(c: Connection,id: UUID,next: Int,epoch: UUID,snapshot: IngestRequest,base: Option[(Head,Int)]): Option[Instant] = {
     val head=base.map(_._1)
     val firstPosition=head.fold(0)(_.messages)
     val delta=snapshot.messages.drop(firstPosition)
@@ -122,7 +121,11 @@ object EpochWriter {
       s.executeUpdate()
     }
     ArchiveProjection.persistEpoch(c,id,next,snapshot,snapshot.messages.size,messageTime)
+    lastTimestamp(snapshot.metadata,messageTime)
   }
+  private[chronicle] def lastTimestamp(metadata: Metadata,messageTime: Option[Instant]): Option[Instant] =
+    messageTime.orElse(ArchiveProjection.parsedTime(metadata.endedAt)).orElse(ArchiveProjection.parsedTime(metadata.startedAt))
+
   /** Writes into `epoch` past its rows: `messages` at positions from `firstPosition`, the lines of `content` from
     * character `from` as raw segments at byte offset `offset` (`digest` continues over their bytes), the SHA-256 keys of
     * their records' `id`/`uuid` strings from record index `firstRecord`, and of each written message the fragments of its

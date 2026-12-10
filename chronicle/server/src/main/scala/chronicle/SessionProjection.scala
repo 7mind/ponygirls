@@ -7,15 +7,14 @@ import ponygirls.retrieval.{AttributeFilter, AttributeKey, AttributeValue, Chunk
 
 /** Pure preparation from one authoritative snapshot. Installation, hydration and live policy/guard reads are the caller's.
   *
-  * Key table (`p.*` only on pieces; `h.*` on both namespaces):
+  * Key table (`p.*` only on pieces; `h.*` only on heads):
   *   - `p.project`, `p.branch`, `p.tag`: exact raw publication spellings. Tags are the published revision's metadata
   *     tags and the named generation's generated tags, distinct as stored.
   *   - `p.started`: that revision's start, signed microseconds XOR Long.MinValue as 16 lowercase hex digits.
   *   - `h.project`, `h.branch`, `h.tag`, `h.producer`, `h.model`, `h.format`: TextFold comparison values. Tags are
-  *     the live head's metadata tags and (only with live consent) the named publication's generated tags, distinct
-  *     after folding. Format folds the source format's enum name.
+  *     the live head's own metadata tags, distinct after folding. Format folds the source format's enum name.
   *   - `h.owner`, `h.yolo-profile`: exact account id and recorded profile name.
-  *   - `h.agent`, `h.status`: exact AgentKind and effective ArchiveStatus enum names, including Unscheduled.
+  *   - `h.agent`: exact AgentKind enum name. Status and indexing consent are not stored.
   *   - `h.time`: the head's last timestamp, sign-flipped seconds as 16 hex digits followed by nine decimal nanos.
   * Missing optional values emit no pair. The two tag families deliberately differ: folding `p.tag` would change
   * both exact MCP filters and the catalogue's buckets.
@@ -44,11 +43,10 @@ private[chronicle] object SessionProjection {
     val owner = raw("h.owner")
     val yoloProfile = raw("h.yolo-profile")
     val agent = raw("h.agent")
-    val status = raw("h.status")
     val time = AttributeKey.parse("h.time")
   }
 
-  final case class Head(info: SessionInfo,lastTimestamp: Option[Instant],status: ArchiveStatus,indexingAllowed: Boolean,tombstoned: Boolean)
+  final case class Head(info: SessionInfo,lastTimestamp: Option[Instant],tombstoned: Boolean)
   final case class LineagePin(id: UUID,version: Int)
   /** Metadata is from `revision`, not from the source head or an origin of a carried piece. */
   final case class Publication(generation: UUID,revision: Int,lineage: Option[LineagePin],metadata: Metadata,generatedTags: List[String])
@@ -77,21 +75,14 @@ private[chronicle] object SessionProjection {
     */
   def project(head: Head,installed: Option[Installed]): Option[Projected] = Option.unless(head.tombstoned) {
     val info=head.info
-    val fields=headAttributes(head,installed.map(_.publication))
-    def source(version: String,chunks: List[InputChunk],attributes: Vector[ProjectionAttribute]): SourceProjection =
-      SourceProjection(info.id.toString,version,chunks,attributes,Set.empty,eligible=true,archived=false,expiresAt=None,
-        owners=Set(info.ownerId),admissionOwner=Some(info.ownerId))
-    val headChunks=ArchiveProjection.metadataValues(info.metadata,info.source).zipWithIndex.map { (value,ordinal) =>
-      InputChunk.withSegments(ordinal.toString,"",headProvenance,Vector(value))
-    }
     val pieces=installed.map { case Installed(publication,held) =>
       Check(held.forall(p => p.chunk.sessionId==info.id && p.pin.location.storageOrdinal>=0) && held.map(_.chunk.id).distinct.size==held.size,
         "internal","invalid pieces of named publication")
       val ordered=held.sortBy(p => (p.pin.location.storageOrdinal,p.chunk.id.toString))
-      val projection=source(publication.generation.toString,ordered.iterator.map(p => pieceChunk(p.chunk)).toList,publishedAttributes(publication)++fields)
+      val projection=source(info,publication.generation.toString,ordered.iterator.map(p => pieceChunk(p.chunk)).toList,publishedAttributes(publication))
       Pieces(projection,ContentView(publication.revision,Some(publication.generation)),publication.lineage,ordered.map(_.pin))
     }
-    Projected(source(info.revision.toString,headChunks,fields),pieces)
+    Projected(liveHead(info,head.lastTimestamp),pieces)
   }
 
   def publishedAttributes(publication: Publication): Vector[ProjectionAttribute] = {
@@ -101,16 +92,25 @@ private[chronicle] object SessionProjection {
       (metadata.tags.iterator++publication.generatedTags).map(Keys.publishedTag.pair).toVector.distinct
   }
 
-  def headAttributes(head: Head,publication: Option[Publication]): Vector[ProjectionAttribute] = {
-    val info=head.info
+  private def source(info: SessionInfo,version: String,chunks: List[InputChunk],attributes: Vector[ProjectionAttribute]): SourceProjection =
+    SourceProjection(info.id.toString,version,chunks,attributes,Set.empty,eligible=true,archived=false,expiresAt=None,
+      owners=Set(info.ownerId),admissionOwner=Some(info.ownerId))
+
+  def liveHead(info: SessionInfo,lastTimestamp: Option[Instant]): SourceProjection = {
+    val chunks=ArchiveProjection.metadataValues(info.metadata,info.source).zipWithIndex.map { (value,ordinal) =>
+      InputChunk.withSegments(ordinal.toString,"",headProvenance,Vector(value))
+    }
+    source(info,info.revision.toString,chunks,headAttributes(info,lastTimestamp))
+  }
+
+  private def headAttributes(info: SessionInfo,lastTimestamp: Option[Instant]): Vector[ProjectionAttribute] = {
     val metadata=info.metadata
-    val generated=if(head.indexingAllowed) publication.toList.flatMap(_.generatedTags) else Nil
     Vector(Keys.owner.pair(info.ownerId),Keys.producer.pair(metadata.producer),Keys.format.pair(info.source.format.toString),
-      Keys.agent.pair(AgentKind.classify(info.source).toString),Keys.status.pair(head.status.toString)) ++
+      Keys.agent.pair(AgentKind.classify(info.source).toString)) ++
       metadata.project.map(Keys.project.pair) ++ metadata.gitBranch.map(Keys.branch.pair) ++ metadata.model.map(Keys.model.pair) ++
       RecordedYoloProfile.fromRootId(info.source.discoveryRootId).map(Keys.yoloProfile.pair) ++
-      head.lastTimestamp.map(time => ProjectionAttribute(Keys.time,InstantAttribute.value(time))) ++
-      (metadata.tags.iterator++generated).map(Keys.tag.pair).toVector.distinct
+      lastTimestamp.map(time => ProjectionAttribute(Keys.time,InstantAttribute.value(time))) ++
+      metadata.tags.iterator.map(Keys.tag.pair).toVector.distinct
   }
 
   private def startedValue(text: String): Option[AttributeValue] =
@@ -136,7 +136,7 @@ private[chronicle] object SessionProjection {
     case ArchivePredicate.Format(value) => Keys.format.equal(value.toString)
     case ArchivePredicate.YoloProfile(value) => Keys.yoloProfile.equal(value)
     case ArchivePredicate.Agent(value) => Keys.agent.equal(value.toString)
-    case ArchivePredicate.Status(value) => Keys.status.equal(value.toString)
+    case ArchivePredicate.Status(_) => throw DomainError("internal","live status is not a stored head field")
     case ArchivePredicate.After(value) => AttributeFilter.Range(Keys.time,Some(InstantAttribute.value(value)),None)
     case ArchivePredicate.Before(value) => InstantAttribute.before(Keys.time,value)
   }

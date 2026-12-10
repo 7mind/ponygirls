@@ -427,6 +427,7 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
     migrate(c,"030_operate_jobs.sql")
     migrate(c,"031_annotation_provenance.sql")
     IndexingPreferenceSql.initialize(c)
+    db.searchUnits.initialize(c)
     migrate(c,"032_indexing_eligibility.sql")
     migrate(c,"033_claim_order.sql")
     migrate(c,"037_embedding_manifests.sql")
