@@ -136,17 +136,18 @@ class MongoStoreSuite extends ServerSuite {
     } finally { reader.close(); proxy.close() }
   }
 
-  private def through[A](db: TestDatabase, limits: MongoLimits)(work: (MongoStore, CutProxy) => A): A = {
+  private def through[A](db: TestDatabase, limits: MongoLimits, timeout: Option[FiniteDuration])(work: (MongoStore, CutProxy) => A): A = {
     val connection = new ConnectionString(db.server.uri)
     val proxy = new CutProxy(connection.getHosts.get(0).split(":")(1).toInt)
-    val store = MongoStore.open(MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true", db.name, None),
+    val clientTimeout = timeout.fold("")(bound => s"&timeoutMS=${bound.toMillis}")
+    val store = MongoStore.open(MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true$clientTimeout", db.name, None),
       limits, "ponygirls-test")
     try work(store, proxy) finally { store.close(); proxy.close() }
   }
 
   database.test("a lost snapshot reply does not repeat the read") { db =>
     db.store().write(_.in("t").insert(row("a", 1)))
-    through(db, ServerSuite.Limits) { (store, proxy) =>
+    through(db, ServerSuite.Limits, None) { (store, proxy) =>
       assertEquals(store.read(_.in("t").get("a")), Some(row("a", 1)))
       val before = db.ran("find")
       proxy.onReply("find")(throw new java.io.IOException("the fixture lost this find reply"))
@@ -158,7 +159,7 @@ class MongoStoreSuite extends ServerSuite {
   database.test("selecting and repeating a read share one client answer margin") { db =>
     db.store().write(_.in("t").insert(row("a", 1)))
     val limits = ServerSuite.Limits.copy(statement = 2.seconds, answerMargin = 1.second)
-    through(db, limits) { (store, proxy) =>
+    through(db, limits, None) { (store, proxy) =>
       assertEquals(store.read(_.in("t").get("a")), Some(row("a", 1)))
       val repeated = new CountDownLatch(1)
       proxy.onReply("find")(Thread.sleep(1600))
@@ -169,6 +170,32 @@ class MongoStoreSuite extends ServerSuite {
       assertEquals(repeated.getCount, 0L, "the pinned repeat was sent")
       val clientBound = limits.statement + limits.answerMargin
       assert(elapsed >= clientBound - 2.millis && elapsed < clientBound + 1.second, elapsed.toString)
+    }
+  }
+
+  private def expiresBeforeReply(store: MongoStore, proxy: CutProxy, bound: FiniteDuration, delay: FiniteDuration)(read: ReadUnit => Option[BsonDocument]): Unit = {
+    assertEquals(store.read(_.in("t").get("a")), Some(row("a", 1)))
+    proxy.onReply("find")(Thread.sleep(delay.toMillis))
+    val started = System.nanoTime()
+    val outcome = try Right(store.read(read)) catch { case failure: MongoFailure => Left(failure.kind) }
+    val elapsed = (System.nanoTime() - started).nanos
+    assertEquals(outcome, Left(MongoFailure.Kind.Unavailable), s"the delayed reply took $elapsed")
+    assert(elapsed >= bound - 2.millis && elapsed < delay, elapsed.toString)
+  }
+
+  database.test("a long query bound does not extend the store's client answer bound") { db =>
+    db.store().write(_.in("t").insert(row("a", 1)))
+    val limits = ServerSuite.Limits.copy(statement = 1.second, answerMargin = 500.millis)
+    through(db, limits, None) { (store, proxy) =>
+      expiresBeforeReply(store, proxy, limits.statement + limits.answerMargin, 3.seconds)(_.in("t").first(Query.all.within(5.seconds)))
+    }
+  }
+
+  database.test("a snapshot read honors a shorter positive timeoutMS on the endpoint") { db =>
+    db.store().write(_.in("t").insert(row("a", 1)))
+    val timeout = 1.second
+    through(db, ServerSuite.Limits, Some(timeout)) { (store, proxy) =>
+      expiresBeforeReply(store, proxy, timeout, 2.seconds)(_.in("t").get("a"))
     }
   }
 

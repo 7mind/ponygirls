@@ -91,8 +91,9 @@ A snapshot session is not causally consistent. At admission the store captures i
 operation time. If MongoDB selects an earlier time, the store discards the first answer and makes the statement at
 the commit's time in a fresh snapshot session; the member waits if it has not reached that time. The unit exposes
 nothing from the discarded snapshot. Selection and repetition share the first statement's server budget (capped by
-the remainder of the unit) and one client deadline including the answer margin. Cursor batches and cleanup do not
-restart that deadline. The read client disables automatic retries; a lost reply doesn't repeat the read. Writers and
+the remainder of the unit) and one client deadline. That deadline adds the answer margin once and is capped by
+`limits.statement + limits.answerMargin` and by any shorter positive endpoint `timeoutMS`. Cursor batches and
+cleanup do not restart it. The read client disables automatic retries; a lost reply doesn't repeat the read. Writers and
 direct calls retain their own client and retry settings. The timestamp check is independent of which member is primary.
 
 The runtime closes its cursors on exhaustion or when iteration exits, and releases the session at the end of the

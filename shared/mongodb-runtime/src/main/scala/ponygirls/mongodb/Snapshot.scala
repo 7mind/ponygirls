@@ -16,6 +16,10 @@ import scala.util.control.NonFatal
 /** Owns a reading unit's snapshot session. The driver fixes atClusterTime from its first command's reply. */
 private[mongodb] final class Snapshot(client: MongoClient, database: MongoDatabase, limits: MongoLimits, floor: Option[(BsonTimestamp, BsonDocument)]) extends AutoCloseable {
   private val options = ClientSessionOptions.builder().snapshot(true).build()
+  private val clientBoundMillis = {
+    val socketBound = (limits.statement + limits.answerMargin).toMillis
+    Option(database.getTimeout(MILLISECONDS)).map(_.longValue()).filter(_ > 0).fold(socketBound)(timeout => math.min(socketBound, timeout))
+  }
   private var current = start()
   private var failed = Option.empty[Throwable]
   def session: ClientSession = current
@@ -32,7 +36,7 @@ private[mongodb] final class Snapshot(client: MongoClient, database: MongoDataba
     val millis = bound
     val started = System.nanoTime()
     val deadline = started + millis.millis.toNanos
-    val clientMillis = millis + limits.answerMargin.toMillis
+    val clientMillis = math.min(millis + limits.answerMargin.toMillis, clientBoundMillis)
     val clientDeadline = started + clientMillis.millis.toNanos
     def sent[B](serverMillis: Long, serverDeadline: Option[Long])(work: (ClientSession, Long) => B)(abandon: B => Unit): B = {
       val timeout = new SnapshotTimeout(limits, clientDeadline, serverMillis, serverDeadline, 0)
