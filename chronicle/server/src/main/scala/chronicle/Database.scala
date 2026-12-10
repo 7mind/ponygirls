@@ -758,14 +758,40 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * the publication timeout, behind the publication gate, and it holds its job's staging lock (`PostgresArchive.stagingLock`)
     * shared until its end. */
   private def staging[A](claim: Claim,generation: UUID,lock: StagedLock)(f: Connection => A): A = db.publication { c =>
+    lockStagingJob(c,claim)
+    requireStaging(c,claim,generation,lock)
+    f(c)
+  }
+  private def lockStagingJob(c: Connection,claim: Claim): Unit = {
     Sql.exec(c,"SELECT pg_advisory_xact_lock_shared(hashtextextended(?,0))",PostgresArchive.stagingLock(claim))
+    ()
+  }
+  private def requireStaging(c: Connection,claim: Claim,generation: UUID,lock: StagedLock): Unit = {
     // The claim is checked after the staged row's lock is granted: a batch that waited for it while the job was claimed
     // again (whose phase W may have invalidated the staged chunks) stops there (read committed: the check sees the
     // claim's fence and lease as committed by then).
     if(!(ChronicleIndexing.locked(c,db.indexingDefaultEnabled,claim.owner).admits(claim) && Sql.one(c,s"SELECT 1 FROM ch_staged_generations WHERE generation=? AND job_id=? AND run_id=? FOR ${lock.sql}",generation,claim.jobId,claim.runId)(_ => true).contains(true) &&
       Sql.one(c,s"SELECT 1 FROM ch_jobs WHERE $validJob",jobArgs(claim)*)(_ => true).contains(true))) throw new StaleStaging
-    f(c)
   }
+  private def preparePieces(claim: Claim,generation: UUID): Unit = PiecesPreparation.prepare(claim,generation,new PiecesPreparation.Lane {
+    def unit[A](work: PiecesPreparation.Scope => A): A = db.searchUnits.writePublicationJoined { (c,_,pieces,_) =>
+      lockStagingJob(c,claim)
+      val reader=new PostgresPublicationPieces(c)
+      reader.lockTables()
+      val target=OwnerTargets.eligible(c,claim.owner)
+      PostgresArchive.this.requireStaging(c,claim,generation,StagedLock.Write)
+      // Owner, target and preference are held. Neither the immutable revision nor the source and job need a row lock.
+      val authorized=target.contains(OwnerTarget(claim.profile,claim.targetEpoch)) && claim.revisionBinding.matches(claim) &&
+        Sql.one(c,"SELECT 1 FROM ch_revisions WHERE session_id=? AND revision=? AND binding_id=?",claim.sessionId,claim.revision,claim.revisionBinding.id)(_ => true).contains(true)
+      work(PiecesPreparation.Scope(reader,pieces,db.searchUnits.publicationProfile,new PostgresPiecesPreparation(c),() => authorized))
+    }
+    def requireStaging(): Unit = staging(claim,generation,StagedLock.Share) { c =>
+      // Do not switch a candidate dirtied by W while a preparation unit was between commits.
+      if(!Sql.one(c,"""SELECT 1 FROM ch_staged_generations WHERE generation=? AND phase='Pieces'
+        AND NOT coalesce((resume->>'invalid')::boolean,false) AND (resume->>'step')::int=(resume->>'steps')::int""",generation)(_ => true).contains(true))
+        throw new StaleStaging
+    }
+  })
   private enum StagedLock(val sql: String) { case Write extends StagedLock("NO KEY UPDATE"); case Share extends StagedLock("SHARE") }
   /** Streamed publication (ingest-limits spec §5.2.4): P0 finds the run's staged generation or stages a new one; P1 writes
     * the passages, their spans and Context spans, P2 the chunks and pieces, each in committed batches of at most
@@ -782,6 +808,7 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
         val pieces=if(written.invalid) rewritePieces(claim,written) else written
         if(pieces.step<counts.steps) writePieces(claim,pieces,counts,rows)
         writeSearchRows(claim,staged.generation,counts.pieces,resumed)
+        preparePieces(claim,staged.generation)
         switch(claim,staged.generation,counts.passages,rows.parent)
     }
   } catch { case _: StaleStaging => false }

@@ -181,7 +181,7 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     def own(candidate: Slot): Boolean = candidate._1==claim.jobId && candidate._2==claim.runId && candidate._3==stage && candidate._4==window
     val removed=references.keys.filter(own).toList
     references--=removed; contents--=contents.keys.filter(own).toList
-    if(stage==IndexingStage.Embedding) staged(claim.jobId,claim.runId).filter(_.point.phase==StagedPhase.Pieces).foreach(staging => staging.point=staging.point.copy(step=0,invalid=true))
+    if(stage==IndexingStage.Embedding) staged(claim.jobId,claim.runId).filter(_.point.phase==StagedPhase.Pieces).foreach { staging => staging.point=staging.point.copy(step=0,invalid=true); staging.stamp=UUID.randomUUID() }
     removed.size
   }
   /** The own checkpoints that the references of the runs `by` selects name: what such a run reads by reference. */
@@ -268,6 +268,7 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
   /** One staged generation: where its run continues (`point`), the run that owns it (None once abandoned: no run resumes
     * it) and the rows written so far, each kept as its first write, a closed passage's final values over it. */
   private final class Staging(var point: StagedGeneration,val job: UUID,var run: Option[UUID]) {
+    var stamp=UUID.randomUUID()
     val passages=mutable.Map.empty[UUID,ProblemPassages.Passage]
     val spans=mutable.Map.empty[(UUID,Long),ProblemPassages.SpanUpdate]
     val context=mutable.Map.empty[Long,ProblemPassages.SourceSpan]
@@ -279,14 +280,15 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
   def kept(): () => Unit = {
     import MemoryUnit.{map,together}
     val points=stagings.valuesIterator.map { stage =>
-      val (point,run,cut)=(stage.point,stage.run,stage.cut)
-      together(() => { stage.point=point; stage.run=run; stage.cut=cut },map(stage.passages),map(stage.spans),map(stage.context),map(stage.pieces))
+      val (point,run,cut,stamp)=(stage.point,stage.run,stage.cut,stage.stamp)
+      together(() => { stage.point=point; stage.run=run; stage.cut=cut; stage.stamp=stamp },map(stage.passages),map(stage.spans),map(stage.context),map(stage.pieces))
     }.toList
     together(map(contents),map(references),map(entries),map(tagCounts),map(revisions),map(versions),map(stagings),
       map(textVectors),map(vectorReferences),together(points*))
   }
   private def staged(job: UUID,run: UUID): Option[Staging] = stagings.values.find(staging => staging.job==job && staging.run.contains(run))
   private[memory] final class PieceStage private[MemoryPublications](value: Staging) {
+    def stamp: UUID = value.stamp
     def point: StagedGeneration = value.point
     def piece(ordinal: Int): Option[ProblemRows.Piece] = value.pieces.get(ordinal)
     def searched(count: Int): Boolean = value.pieces.size==count && value.pieces.valuesIterator.forall(p => entries.get(p.chunk.id).contains(point.generation))
@@ -337,6 +339,11 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
         if(staging.point.invalid) archive.unit { owned(claim,staging); staging.pieces.clear(); entries.filterInPlace((_,origin) => origin!=staging.point.generation); staging.point=staging.point.copy(step=0,invalid=false) }
         if(staging.point.step<counts.steps) writePieces(claim,staging,counts,rows,attempt)
         writeSearchEntries(claim,staging,counts.pieces,resumed,attempt)
+        archive.preparePieces(claim,staging.point.generation,() => {
+          if(!stagings.get(staging.point.generation).contains(staging)) throw new Stale
+          owned(claim,staging)
+          if(staging.point.invalid || staging.point.phase!=StagedPhase.Pieces || staging.point.step!=counts.steps) throw new Stale
+        })
         archive.unit(switch(claim,staging,rows.parent))
     }
   } catch { case _: Stale => false }
@@ -577,6 +584,7 @@ private[chronicle] object MemoryPublications {
     def unit[A](work: => A): A
     /** The claim is current (SessionArchive): the authority of a publication's start and of its switch. */
     def current(claim: Claim): Boolean
+    def preparePieces(claim: Claim,generation: UUID,guard: () => Unit): Unit
     /** The claim's job is Running under the claim's fence and run with the lease not ended. */
     def leased(claim: Claim): Boolean
     /** Fails `invalid` unless the claim's profile publishes passages. */

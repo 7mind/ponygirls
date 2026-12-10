@@ -16,6 +16,8 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
   // As in PassageStorage.form, take these ahead of the registry; startup locks ch_chunks first.
   private lazy val tables: Unit = { Sql.exec(c,"LOCK TABLE ch_chunks,ch_search_chunks,ch_sources IN ACCESS SHARE MODE"); () }
 
+  def lockTables(): Unit = tables
+
   private def state(target: Target): Snapshot = {
     tables
     target match {
@@ -81,19 +83,30 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
         WHERE ch.generation=? AND s.generation=ch.generation""",publication.generation)(_.getLong(1)).get
       if(searched!=fresh) stale()
     }
-    val plan=Plan(target,publication,snapshot.parent,count,ranges,snapshot)
+    val plan=Plan(target,publication,snapshot.parent,count,ranges,Basis(snapshot.pointer,snapshot.staged.map((xmin,ctid) => s"$xmin/$ctid")),snapshot)
     recheck(plan)
     plan
   }
+
+  private var forms=Map.empty[String,Option[StoredVector]]
+  private def form(snapshot: Snapshot): StoredVector = {
+    val registered=forms.getOrElse(snapshot.profile,{
+      val found=StoredVector.ofProfile(c,snapshot.profile)
+      forms=forms.updated(snapshot.profile,found)
+      found
+    })
+    registered.getOrElse {
+      // As in PassageStorage, pre-registry publications stored their vectors on the piece rows.
+      if(snapshot.staged.isEmpty) StoredVector.Piece else throw DomainError("internal","publication profile is not registered")
+    }
+  }
+  def vectorForm(plan: Plan): ponygirls.retrieval.ManifestVectorForm = PublicationPieces.vectorForm(form(checked(plan)))
 
   def pieces(plan: Plan,first: Int,limit: Int,selection: Selection): Vector[Piece] = {
     val end=until(first,limit,plan.count); val snapshot=checked(plan)
     val ranges=windows(plan,first,end,selection).toVector
     if(ranges.isEmpty) Vector.empty else {
-      val stored=StoredVector.ofProfile(c,snapshot.profile).getOrElse {
-        // As in PassageStorage, pre-registry publications stored their vectors on the piece rows.
-        if(snapshot.staged.isEmpty) StoredVector.Piece else throw DomainError("internal","publication profile is not registered")
-      }
+      val stored=form(snapshot)
       val (bytes,refs)=stored match {
         case StoredVector.Piece => ("vector_send(ch.embedding)","")
         case text: StoredVector.Text => ("halfvec_send(v.embedding)",s"LEFT JOIN ${text.pieces} ref ON ref.chunk=ch.id LEFT JOIN ${text.vectors} v ON v.owner=ref.owner AND v.text_key=ref.text_key")

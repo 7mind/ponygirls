@@ -1,0 +1,306 @@
+package chronicle
+
+import java.nio.charset.StandardCharsets.UTF_8
+import java.security.MessageDigest
+import java.util.{HexFormat, UUID}
+import ponygirls.retrieval.*
+import ponygirls.retrieval.lexical.LexicalRule
+
+/** Prepare before (not during) the legacy switch. Each loop owns exactly one publication/index/journal transaction.
+  * Only an observed plan, a scalar pair seek and adapter-independent bounds cross a unit boundary. */
+private[chronicle] object PiecesPreparation {
+  import PiecesPreparationJournal.*
+
+  val WorkingRows=256
+  private val WorkingBytes=4L*1024*1024
+  private val PairEnvelope=128L
+  private val PieceEnvelope=512L
+  private val LexicalExpansion=6L
+  private val ComponentCharge=24L
+  private val TagKey=SessionProjection.Keys.publishedTag.key
+  private val Header=ManifestDescription(Vector.empty,Set.empty,true,false,None)
+
+  trait Lane {
+    def unit[A](work: Scope => A): A
+    /** The narrower legacy staging guard, checked anew after rolling back a refused preparation. */
+    def requireStaging(): Unit
+  }
+  final case class Scope(reader: PublicationPieces,index: RetrievalUnit,profile: RetrievalProfile,journal: Journal,
+    authorized: () => Boolean)
+  private final case class Plan(read: PublicationPieces.Plan,binding: Binding,skip: Option[Reason])
+  private final case class Cursor(first: Int,after: Option[ProjectionAttribute]) {
+    def advance(page: Vector[ProjectionAttribute]): Cursor = Cursor(first+page.size,page.lastOption.orElse(after))
+  }
+  private val Start=Cursor(0,None)
+  private final case class Continued(plan: Plan,cursor: Cursor,done: Boolean)
+  private enum Page { case Pairs, Leaf }
+  private final case class Capacity(page: Page,rows: Int,error: RetrievalError) extends RuntimeException(error)
+
+  def prepare(claim: Claim,candidate: UUID,lane: Lane): Unit = {
+    val key=Key(claim.sessionId,candidate)
+    var current=Option.empty[Continued]
+    var pairLimit=WorkingRows
+    var leafLimit=WorkingRows
+    var refused=false
+    try {
+      while(!current.exists(_.done)) {
+        try current=Some(lane.unit { scope => step(scope,claim,key,current,pairLimit,leafLimit,refused) })
+        catch {
+          // A joint refusal dooms that entire unit. Never retry a page in the failed scope.
+          case Capacity(_,1,_) => refused=true
+          case Capacity(Page.Pairs,rows,_) => pairLimit=rows/2
+          case Capacity(Page.Leaf,rows,_) => leafLimit=rows/2
+        }
+      }
+    } catch {
+      case error: DomainError if error.code=="stale-publication" => lane.requireStaging()
+      case error: RetrievalError => throw storageFailure(error)
+    }
+  }
+
+  private def storageFailure(error: RetrievalError): StorageFailure = {
+    val kind=error match {
+      case RetrievalError("unavailable",_,Some(UnavailableReason.DeadlineExceeded)) => StorageFailureClass.DeadlineExceeded
+      case RetrievalError("unavailable",_,Some(UnavailableReason.CapacityExceeded)) => StorageFailureClass.UnitTooLarge
+      case RetrievalError("unavailable",_,_) => StorageFailureClass.Unavailable
+      // CAS/replay conflicts, invalid input, config, incomplete generation, or an unexplained stale token are faults,
+      // not a writer-contention retry. Adapter StorageFailures (including unknown outcome) already speak our contract.
+      case _ => StorageFailureClass.Fault
+    }
+    StorageFailure(kind,None,error)
+  }
+
+  private def attributes(claim: Claim,key: Key): Vector[ProjectionAttribute] =
+    SessionProjection.publishedAttributes(SessionProjection.Publication(key.candidate,claim.revision,None,claim.snapshot.metadata,Nil))
+      .sorted(using ProjectionAttribute.ordering)
+
+  /** The reader's continuation, not a survivor, advances the underlying tag scan. A unit carries no buffered page. */
+  private def pairs(reader: PublicationPieces,plan: PublicationPieces.Plan,metadata: Vector[ProjectionAttribute],
+    after: Option[ProjectionAttribute]): Iterator[ProjectionAttribute] = {
+    val order=ProjectionAttribute.ordering
+    val fixed=metadata.iterator.filter(p => after.forall(order.lt(_,p))).buffered
+    val tags=Iterator.unfold(Option(Option.empty[String])) { next =>
+      next.map { cursor =>
+        val page=reader.tags(plan,cursor.orElse(after.filter(_.key==TagKey).map(_.value.value)),WorkingRows)
+        (page.tags,page.next.map(Some(_)))
+      }
+    }.flatten.map(SessionProjection.Keys.publishedTag.pair).buffered
+    Iterator.unfold(()) { _ =>
+      if(!fixed.hasNext && !tags.hasNext) None
+      else {
+        val p=if(!tags.hasNext || (fixed.hasNext && order.lteq(fixed.head,tags.head))) {
+          val p=fixed.next()
+          if(tags.hasNext && tags.head==p) tags.next()
+          p
+        } else tags.next()
+        Some((p,()))
+      }
+    }
+  }
+
+  private def vector(piece: PublicationPieces.Piece,form: ManifestVectorForm,dimensions: Int): Option[List[Double]] = {
+    import PublicationPieces.VectorBits.*
+    piece.vector match {
+      case Absent => return None
+      case _: Piece => Check(form==ManifestVectorForm.Float32,"internal","publication vector differs from registered form")
+      case _: Text => Check(form==ManifestVectorForm.Float16,"internal","publication vector differs from registered form")
+    }
+    val values=piece.vector.widened.map(_.toDouble).toList
+    if(values.exists(x => !java.lang.Double.isFinite(x)) || !values.exists(_!=0.0)) None else {
+      Check(values.size==dimensions,"internal","publication vector differs from registered dimensions")
+      Some(values)
+    }
+  }
+
+  private def preflight(scope: Scope,claim: Claim,key: Key,metadata: Vector[ProjectionAttribute],seek: Int): (Plan,Cursor) = {
+    val read=scope.reader.plan(PublicationPieces.candidate(claim))
+    if(read.publication.generation!=key.candidate) PublicationPieces.stale()
+    val binding=Binding(claim.jobId,claim.runId,claim.fence,claim.owner,claim.targetEpoch,claim.indexingEpoch,
+      claim.profile,claim.revision,claim.revisionBinding.id,read.basis,read.count,None)
+    def skip(reason: Reason)=(Plan(read,binding,Some(reason)),Start)
+    if(read.count>RetrievalUnit.MaxSourceChunks) skip(Reason.Count)
+    else if(scope.profile.policy!=claim.profile) skip(Reason.Profile)
+    else {
+      val form=scope.reader.vectorForm(read)
+      var content=StageProgress.Empty
+      var invalid=false
+      while(content.next<read.count && !invalid) {
+        val page=scope.reader.pieces(read,content.next,WorkingRows,PublicationPieces.Selection.Whole)
+        Check(page.nonEmpty,"internal","incomplete publication preflight")
+        val rows=page.iterator
+        while(rows.hasNext && !invalid) {
+          val piece=rows.next()
+          vector(piece,form,scope.profile.space.dimensions) match {
+            case None => invalid=true
+            case present => content=StageProgress.append(content,SessionProjection.pieceChunk(piece.value.chunk),present)
+          }
+        }
+      }
+      if(invalid) skip(Reason.Vector) else {
+        val digest=MessageDigest.getInstance("SHA-256")
+        var cursor=Start
+        var count=0
+        pairs(scope.reader,read,metadata,None).foreach { pair =>
+          // Length-framed raw UTF-8 keeps concatenation unambiguous (raw pairs may contain separators).
+          List(pair.key.value,pair.value.value).foreach { text =>
+            val bytes=text.getBytes(UTF_8)
+            digest.update(java.nio.ByteBuffer.allocate(Integer.BYTES).putInt(bytes.length).array())
+            digest.update(bytes)
+          }
+          count=Math.addExact(count,1)
+          if(count==seek) cursor=Cursor(count,Some(pair))
+        }
+        val before=scope.index.incarnation(key.session.toString)
+        val live=before.copy(live=true)
+        val expected=scope.index.manifestHead(key.session.toString)
+        val indexed=Indexed(live,expected,form,content.digest,count,HexFormat.of().formatHex(digest.digest()))
+        (Plan(read,binding.copy(indexed=Some(indexed)),None),cursor)
+      }
+    }
+  }
+
+  private def bounded[A](it: Iterator[A],limit: Int,bytes: Long,allowIndivisible: Boolean)(charge: A => Long): (Vector[A],Long) = {
+    val page=it.buffered
+    val items=Vector.newBuilder[A]
+    var size=0
+    var weight=0L
+    var room=true
+    while(size<limit && page.hasNext && room) {
+      val next=charge(page.head)
+      if((size>0 || !allowIndivisible) && weight+next>bytes) room=false
+      else { items+=page.next(); size+=1; weight+=next }
+    }
+    (items.result(),weight)
+  }
+  private def capacity[A](page: Page,n: Int)(work: => A): A = try work catch {
+    case error: RetrievalError if error.code=="unavailable" && error.reason.contains(UnavailableReason.CapacityExceeded) =>
+      throw Capacity(page,n,error)
+  }
+
+  private def step(scope: Scope,claim: Claim,key: Key,current: Option[Continued],pairLimit: Int,leafLimit: Int,refused: Boolean): Continued = {
+    val metadata=attributes(claim,key)
+    val history=scope.journal.history(key)
+    val previous=history.lastOption
+    def authorized(): Unit = if(!scope.authorized()) PublicationPieces.stale()
+    authorized()
+    val (plan,seek)=current.fold(preflight(scope,claim,key,metadata,previous.fold(0)(_.pairs)))(p => (p.plan,p.cursor))
+    var lost=false
+    def live(): Unit = {
+      try { authorized(); scope.reader.recheck(plan.read) }
+      catch { case e: DomainError if e.code=="stale-publication" => lost=true; throw e }
+    }
+    def probe: Option[ManifestAuthority] = try { live(); Some(plan.binding.authority) }
+      catch { case e: DomainError if e.code=="stale-publication" => None }
+    live()
+    val resume=previous.filter(p => p.binding==plan.binding && p.state!=State.Abandoned)
+    var attempt=resume.getOrElse {
+      if(history.size>=AttemptsPerCandidate) throw StorageFailure(StorageFailureClass.UnitTooLarge,None,
+        DomainError("internal","publication preparation history is full"))
+      pending(key,previous.fold(1)(a => Math.addExact(a.number,1)),plan.binding)
+    }
+    var cursor=if(attempt.pairs==seek.first) seek else if(attempt.pairs==0) Start else
+      Cursor(attempt.pairs,pairs(scope.reader,plan.read,metadata,None).drop(attempt.pairs-1).nextOption())
+    Check(cursor.first==0 || cursor.after.nonEmpty,"internal","incomplete publication pair checkpoint")
+    if(attempt.state==State.Preparing) {
+      plan.skip.orElse(Option.when(refused)(Reason.Piece)) match {
+        case Some(reason) => attempt=attempt.notIndexable(reason)
+        case None =>
+          val indexed=plan.binding.indexed.get
+          val expected=StageProgress(plan.binding.count,indexed.digest)
+          val source=key.session.toString
+          val version=attempt.version.get
+          val before=scope.index.incarnation(source)
+          val head=scope.index.manifestHead(source)
+          if(head!=indexed.expected || (before!=indexed.incarnation && (before.live || before.epoch!=indexed.incarnation.epoch))) PublicationPieces.stale()
+          try {
+            if(attempt.description.isEmpty) {
+              if(!before.live) {
+                val created=scope.index.createIncarnation(source,before)(probe.nonEmpty)
+                Check(created==indexed.incarnation,"internal","unexpected pieces index incarnation")
+              }
+              val target=DescriptionTarget.Install(version,indexed.expected,Set(claim.owner))
+              live()
+              val token=scope.index.beginDescription(DescriptionSpec(source,indexed.incarnation,target,attempt.request,Header,indexed.pairCount))
+              live()
+              attempt=attempt.copy(description=Some(token))
+            }
+            var rows=WorkingRows
+            var bytes=WorkingBytes
+            var room=true
+            while(attempt.pairs<indexed.pairCount && rows>0 && bytes>0 && room) {
+              val (page,charge)=bounded(pairs(scope.reader,plan.read,metadata,cursor.after),pairLimit.min(rows),bytes,rows==WorkingRows)(p =>
+                PairEnvelope+p.key.value.length+p.value.value.getBytes(UTF_8).length)
+              if(page.isEmpty) {
+                Check(rows<WorkingRows,"internal","empty description page before the declared count")
+                room=false
+              } else {
+                Check(attempt.pairs+page.size<=indexed.pairCount,"internal","incomplete publication description pairs")
+                live()
+                val end=capacity(Page.Pairs,page.size)(scope.index.appendDescription(attempt.description.get,attempt.pairs,page))
+                live()
+                cursor=cursor.advance(page)
+                Check(end==cursor.first,"internal","unexpected publication description progress")
+                attempt=attempt.copy(pairs=end)
+                rows-=page.size; bytes-=charge
+              }
+            }
+            if(attempt.pairs==indexed.pairCount) {
+              if(attempt.stage.isEmpty) {
+                val replaces=history.reverseIterator.filter(a => a.version==Some(version) && a.binding.indexed.exists(_.incarnation==indexed.incarnation))
+                  .flatMap(_.stage).nextOption()
+                val spec=StageSpec(source,indexed.incarnation,version,indexed.expected,plan.binding.authority,LexicalRule.id,
+                  ManifestMode.Vectors(scope.profile,indexed.form),expected.next,attempt.description.get,Set(claim.owner),Some(claim.owner),None,expected.digest,replaces)
+                attempt=attempt.copy(stage=Some(scope.index.beginStage(spec)(probe)))
+              } else {
+                val status=scope.index.stageStatus(attempt.stage.get)
+                Check(status.installed.isEmpty && status.appended==attempt.appended && status.verification.fold(0)(_.checked)==attempt.checked &&
+                  !status.verification.exists(_.sealedVersion),"internal","pieces index and journal checkpoints disagree")
+              }
+              val token=attempt.stage.get
+              while(attempt.appended.next<expected.next && rows>0 && bytes>0 && room) {
+                val before=attempt.appended.next
+                val offered=scope.reader.pieces(plan.read,before,leafLimit.min(rows),PublicationPieces.Selection.Whole)
+                Check(offered.nonEmpty,"internal","empty pieces page before the declared count")
+                val (page,charge)=bounded(offered.iterator,rows,bytes,rows==WorkingRows)(p => PieceEnvelope+LexicalExpansion*p.encodedBytes+
+                  ComponentCharge*scope.profile.space.dimensions)
+                if(page.isEmpty) room=false else {
+                  val chunks=page.map(p => SessionProjection.pieceChunk(p.value.chunk))
+                  val vectors=page.map(p => vector(p,indexed.form,scope.profile.space.dimensions))
+                  if(vectors.exists(_.isEmpty)) PublicationPieces.stale()
+                  val appended=capacity(Page.Leaf,page.size)(scope.index.stagePart(token,StagePart.Chunks(before,chunks,vectors))(probe))
+                  Check(appended.next==before+page.size,"internal","unexpected publication leaf progress")
+                  attempt=attempt.copy(appended=appended,largestLeaf=attempt.largestLeaf.max(page.size),largestLeafBytes=attempt.largestLeafBytes.max(charge))
+                  rows-=page.size; bytes-=charge
+                }
+              }
+              if(attempt.appended.next==expected.next) {
+                Check(attempt.appended==expected,"internal","prepared pieces differ from publication preflight")
+                var verifyRows=WorkingRows
+                var verifyBytes=WorkingBytes
+                var first=true
+                while(attempt.state==State.Preparing && (first || (verifyRows>=attempt.largestLeaf && verifyBytes>=attempt.largestLeafBytes))) {
+                  val seal=scope.index.sealStage(token,expected,attempt.checked)(probe)
+                  Check((seal.checked>attempt.checked || seal.sealedVersion) && seal.checked<=expected.next &&
+                    (!seal.sealedVersion || seal.checked==expected.next),"internal","unexpected publication seal progress")
+                  verifyRows-=seal.checked-attempt.checked
+                  verifyBytes-=attempt.largestLeafBytes
+                  first=false
+                  attempt=attempt.copy(checked=seal.checked,state=if(seal.sealedVersion) State.Sealed else State.Preparing)
+                }
+              }
+            }
+          } catch { case error: RetrievalError if error.code=="stale-claim" && lost => PublicationPieces.stale() }
+      }
+    } else if(attempt.state==State.Sealed) {
+      val indexed=plan.binding.indexed.get
+      val source=key.session.toString
+      if(scope.index.incarnation(source)!=indexed.incarnation || scope.index.manifestHead(source)!=indexed.expected) PublicationPieces.stale()
+      val status=scope.index.stageStatus(attempt.stage.get)
+      Check(status.installed.isEmpty && status.appended==attempt.appended && status.verification.contains(SealProgress(attempt.checked,true)),
+        "internal","sealed pieces index and journal checkpoints disagree")
+    }
+    if(!resume.contains(attempt)) scope.journal.record(attempt)
+    live()
+    Continued(plan,cursor,attempt.state!=State.Preparing)
+  }
+}

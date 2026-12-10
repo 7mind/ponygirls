@@ -3,6 +3,7 @@ package chronicle
 import chronicle.api.Chunk
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
+import ponygirls.retrieval.ManifestVectorForm
 
 /** Read only, over the caller's connection or under the archive's lock, including in a joined SearchUnits callback.
   * Do not retain the reader beyond that scope. A plan may travel between scopes: pass the same plan to every page
@@ -15,6 +16,7 @@ import java.util.UUID
 private[chronicle] trait PublicationPieces {
   import PublicationPieces.*
   def plan(target: Target): Plan
+  def vectorForm(plan: Plan): ManifestVectorForm
   def recheck(plan: Plan): Unit
   /** The window [first, first+limit) of logical slots, clipped at count. Fresh skips inherited slots inside the
     * window, so even an empty Fresh page advances by the slot width, not by the number of pieces returned. */
@@ -43,9 +45,15 @@ private[chronicle] object PublicationPieces {
   }
   enum RangeKind { case Fresh, Inherited }
   enum Selection { case Fresh, Whole }
+  /** Candidate tuple identity and legacy pointer, for durable attempt binding (not index CAS). */
+  final case class Basis(pointer: Option[UUID],staged: Option[String])
+  def vectorForm(stored: StoredVector): ManifestVectorForm = stored match {
+    case StoredVector.Piece => ManifestVectorForm.Float32
+    case _: StoredVector.Text => ManifestVectorForm.Float16
+  }
   /** Adapter-specific state identity; meaningful only to the same store. */
   trait State
-  final case class Plan(target: Target,publication: Identity,parent: Option[Identity],count: Int,ranges: Vector[Range],private[chronicle] val state: State)
+  final case class Plan(target: Target,publication: Identity,parent: Option[Identity],count: Int,ranges: Vector[Range],basis: Basis,private[chronicle] val state: State)
 
   enum VectorBits {
     case Absent
