@@ -97,7 +97,7 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
   private val corpusSource="FROM ch_sources s JOIN ch_revision_info i"
   private val pageRelation="matched AS MATERIALIZED(SELECT "
   private val finalSelect=") SELECT counted.total,"
-  private val visibleCount="SELECT count(*) FROM (SELECT 1 FROM corpus c JOIN ch_search_chunks ch"
+  private val visibleCount="SELECT count(*) FROM (SELECT 1 FROM corpus c CROSS JOIN LATERAL(SELECT 1 FROM ch_search_chunks ch"
   /** The relation of a page's rows in the statement of a search that is answered by clauses, and the last condition
     * of that statement's corpus: the sessions that the statement names. */
   private val rowsRelation="page AS MATERIALIZED(SELECT "
@@ -513,19 +513,23 @@ abstract class ArchivePageTagsCases(form: SpaceForm) extends munit.FunSuite {
     * unit. An input without a semantic operand has one text for both. A digest that differs is printed with its
     * input. Three inputs are searched by clauses since unit D of the one retrieval (`needle tag:common` in the
     * default mode and by meaning, and `needle` under the order by Tags, each with relevance): their digests are of
-    * the list's two pages alone, taken on the tree before that unit, where the digests of four pages held. */
+    * the list's two pages alone, taken on the tree before that unit, where the digests of four pages held. The
+    * six inputs with a semantic operand send the count of the operand's visible set, which since unit NF of the
+    * campaign of the embedding models asks for the search rows of the admitted sessions, session by session
+    * (PostgresArchiveIndex.visibleRows): their digests, of both forms, are of that unit's tree, and each is the
+    * digest that stood here before it once the count's rows are written as they were. */
   private val today=List[((String,ArchiveSort,Boolean),(String,String))](
     ("tag:common",ArchiveSort.LastTimestamp,false) -> ("f37ddef9b69f4c1990a9329fed076c43b5ed658ce8755b1b327857a8420d6bd8","f37ddef9b69f4c1990a9329fed076c43b5ed658ce8755b1b327857a8420d6bd8"),
     ("NOT tag:common",ArchiveSort.LastTimestamp,false) -> ("61ae4feaa950fc56443b5f2e8cf66ca0b2827e0bdb55ae9a53339be70d1b8fee","61ae4feaa950fc56443b5f2e8cf66ca0b2827e0bdb55ae9a53339be70d1b8fee"),
-    ("(needle OR tag:common)",ArchiveSort.LastTimestamp,true) -> ("66b8f81b988fcebcc7ad94c20343b586db62e72601323dda177704eb09eef076","47c62bb1bacbb54bf0b582d543f314718cca84bd863af3e82b3842502cb6271d"),
-    ("needle tag:common",ArchiveSort.LastTimestamp,true) -> ("91e9085dd684e9f7201aae0fc78ac81cfdfcfe9f7d9d1aca3554543f852b7118","76ea565d83f2f8f533800b5cae7ddcf058db47561eafe0c8b7bd74f98b21e3ae"),
-    ("mode:semantic needle tag:common",ArchiveSort.LastTimestamp,true) -> ("72da520395b66e71b8baa0ccc51d4e8d2f0c1787ef8cd865c34e4aeeb75ba446","a3ef3cc9f265bc154c89200f3e7369f854dfe51e758bd653e32c430c32547af1"),
+    ("(needle OR tag:common)",ArchiveSort.LastTimestamp,true) -> ("1b58d21b24b401c24b92194b968a3a82776d365aa611f9260338223d510f56aa","77c7962ef41d5634a4f7ae145a3f2ab6820fec24d8cad23b34e21f9f18a995fd"),
+    ("needle tag:common",ArchiveSort.LastTimestamp,true) -> ("bfa3e6116a897b7d7f59e0e79eee091006dd61ba1d340b4f164dca00790c0404","eb7dbaa4b8538cdfb51d65f7eb8ea02abe3ae08887c8a33eb39fc4289948f5eb"),
+    ("mode:semantic needle tag:common",ArchiveSort.LastTimestamp,true) -> ("7c91a7c76778b3fa2c44136f7ccb3fb11de093bed313078097217405f00c381f","38510947cc13ca303a04677f6b024990e6c8631b8847c7ee5f002d35060f9b3f"),
     ("mode:lexical needle tag:common",ArchiveSort.LastTimestamp,true) -> ("8656594d4b849baf5ce30dcd98bbd65add42fdd6670ad8edfcf75ebd29373943","8656594d4b849baf5ce30dcd98bbd65add42fdd6670ad8edfcf75ebd29373943"),
-    ("needle AND NOT tag:common",ArchiveSort.Title,false) -> ("ccd5fe83a79125407a52329ade302d0edb38bc3ee9c1955d0fa02dd739bb023d","3957e43eafd0628ab9f770400a0c3893f26c30e35fbce58041a53b222a216b0f"),
+    ("needle AND NOT tag:common",ArchiveSort.Title,false) -> ("5e85c0259b2c9549978baef11ca57dc588c96c3e11286165d41ee15075d52f43","2a3e6fe47d87e6b1a35612e033493f9a6d9a03a1ec70f3ca7ecafbf0f7b5b6a9"),
     ("",ArchiveSort.Tags,false) -> ("71a120e47ae61f1d32b8bc7d2e5219ada765da6c91f72158b82d2240eff5c858","71a120e47ae61f1d32b8bc7d2e5219ada765da6c91f72158b82d2240eff5c858"),
     ("project:alpha",ArchiveSort.Tags,true) -> ("15734b1c5114479db75a894f591b6ebd3bd0fc9ea1a1a44b245d844cbab69990","15734b1c5114479db75a894f591b6ebd3bd0fc9ea1a1a44b245d844cbab69990"),
-    ("needle",ArchiveSort.Tags,false) -> ("e9f91f15fae94c0a9b96494c09ff7671b021c5e9b8e1f710dfa2b06fb336efe3","4f54e488f575535707a33c71cdc68980efc90fec8998ad5258761e303e946cf7"),
-    ("needle",ArchiveSort.Tags,true) -> ("d7e2e282012b0b2c34bc3a9fb5851220f3b28476723e248e14e6e01b6d6e08c1","9e1bf0594d5de1dcfd9cf5355ae3739773b5fb74b7506ce72605e543535675bb"),
+    ("needle",ArchiveSort.Tags,false) -> ("4ab9f4e065a4b0f4af7ab4ea5b5778555d1757a3901670e3b80922230020a00d","10a9c361723e2eb494fc84773e12a394d4c19ae5f65ea8fb5493e048cccc5f54"),
+    ("needle",ArchiveSort.Tags,true) -> ("3c0f234684040b67aa65c7e5f1c266e060b2869cc5e98074a7e8b2b50903f9b9","fd562cee8e325c1d81a25089585e8089c100b1bc69d2937e75c161ce7436d3a6"),
     ("mode:lexical needle",ArchiveSort.Tags,true) -> ("5e1d6e48eb05a23d07dda6653261ec2a0c4b4add852164fd90109e4404437da5","5e1d6e48eb05a23d07dda6653261ec2a0c4b4add852164fd90109e4404437da5"))
   private def before(digests: (String,String)): String = form match { case SpaceForm.Piece => digests._1; case SpaceForm.Text => digests._2 }
   test("specified: an expression with tag: anywhere and the order by Tags send the statements of before the unit, byte for byte, which build the tag lists in the corpus; no statement reads c.tags of a corpus without them") { recorded { (s,r) =>

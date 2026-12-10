@@ -117,7 +117,7 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
       case (StoredVector.Piece,VectorWay.Sessions) =>
         (s"SELECT ${fields("ch.embedding")} FROM ${pieces(stored)} ORDER BY ch.embedding <=> ?::vector,$ties LIMIT $window",List[Sql.Param](space,queryVector))
       case (text: StoredVector.Text,VectorWay.Sessions) =>
-        val referred=s" CROSS JOIN LATERAL(SELECT p.owner,p.text_key FROM ${text.pieces} p WHERE p.chunk=ch.id OFFSET 0) referred CROSS JOIN LATERAL(SELECT t.embedding FROM ${text.vectors} t WHERE t.owner=referred.owner AND t.text_key=referred.text_key OFFSET 0) v"
+        val referred=text.keyed("ch.id")
         (s"SELECT ${fields("ch.embedding")} FROM ${text.exact(s"$listed,v.embedding",pieces(stored)+referred,ties,window)}",List[Sql.Param](queryVector,space))
       case (StoredVector.Piece,VectorWay.Scope) =>
         (s"SELECT ${fields("ch.embedding")} FROM ${visibleChunks(scoped.visible.sql,"")} AND vector_dims(ch.embedding)=$dimensions$within ORDER BY ch.embedding <=> ?::vector,$ties LIMIT $window",scoped.visible.args++List[Sql.Param](space,scoped.ids,queryVector))

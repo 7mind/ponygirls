@@ -47,7 +47,7 @@ QUERY = 'topicalpha'
 # the shortest that tells its statement from the others, and the same in both stored forms unless it names them;
 # and a statement that has one of the fragments is a statement of a leg whether it has a mark or not.
 LEG_MARKS = ('<=>', 'ch_search_chunks', 'ch_text_vectors_', 'ch_text_pieces_', 'hnsw.')
-# The statements of the script's five requests that have a mark and are of no leg, each whole: the lock statement of
+# The statements of the script's six requests that have a mark and are of no leg, each whole: the lock statement of
 # a search of pieces through MCP (PostgresSearch.pieceLocks, Search.scala) and of a search by clauses by meaning
 # (PostgresArchiveIndex.semanticLocks, ArchiveIndex.scala). The Archive's list sends none.
 OTHER_STATEMENTS = ('LOCK TABLE ch_search_chunks,ch_revision_info,ch_lineage_segments IN ACCESS SHARE MODE',
@@ -64,10 +64,12 @@ RETRIEVAL_COUNT = 'SELECT 1 FROM admitted c'
 # An operand of the Archive (ArchiveIndex.scala, PostgresArchiveIndex.compile), which answers the Archive's list and a
 # Search that is not answered by clauses. Through the index: PostgresArchiveIndex.indexPassTests.
 OPERAND_INDEX = 'ch.session_id IN (SELECT c.id FROM corpus c'
-# Exactly: the pass LegPass.Exact of compile, in both forms the distance selected of the corpus's pieces.
-OPERAND_EXACT = 'AS distance FROM corpus c JOIN'
-# The count of the operands' visible set: PostgresArchiveIndex.visibleCount.
-OPERAND_COUNT = 'SELECT 1 FROM corpus c JOIN'
+# Exactly: the pass LegPass.Exact of compile, in both forms the distance selected of the operand's visible set, which
+# is asked for from the sessions' side: of each admitted session of the corpus its search rows, in a lateral subquery
+# (PostgresArchiveIndex.visibleRows).
+OPERAND_EXACT = 'AS distance FROM corpus c CROSS JOIN LATERAL'
+# The count of the operands' visible set, the same rows: PostgresArchiveIndex.visibleCount.
+OPERAND_COUNT = 'SELECT 1 FROM corpus c CROSS JOIN LATERAL'
 # A setting of the index scan, `SET LOCAL hnsw.<name> = <value>`: CandidateSql.configureStatements, SemanticLeg.configure
 # and SemanticLeg.secondPass.
 SCAN_SETTING = 'SET LOCAL hnsw.'
@@ -336,12 +338,12 @@ class Browser:
                 self.send({'requestId': envelope['requestId'], 'operation': {'Pong': {'nonce': result['Ping']['nonce']}}}); continue
             if envelope['requestId'] == request: return result
 
-    def archive(self, operation):
-        """The query's word by meaning, as the web sends it: `ArchiveSearch`, its Search, which is answered by clauses
-        through the retrieval of pieces (ArchiveClauses.route: the request prefers relevance); or `Archive`, the
-        Archive's list, which the Archive's own operand statements answer. (seconds, result)."""
+    def archive(self, operation, expression):
+        """An expression with the query's word by meaning, as the web sends it: `ArchiveSearch`, its Search, which is
+        answered by clauses through the retrieval of pieces (ArchiveClauses.route: the request prefers relevance); or
+        `Archive`, the Archive's list, which the Archive's own operand statements answer. (seconds, result)."""
         t0 = time.monotonic()
-        result = self.call({operation: {'query': {'expression': f'mode:semantic {QUERY}', 'sort': 'LastTimestamp', 'direction': 'Desc', 'cursor': None, 'limit': 10, 'preferRelevance': True}}})
+        result = self.call({operation: {'query': {'expression': expression, 'sort': 'LastTimestamp', 'direction': 'Desc', 'cursor': None, 'limit': 10, 'preferRelevance': True}}})
         return round(time.monotonic() - t0, 3), result
 
 
@@ -435,13 +437,19 @@ def asked(log, where, request):
 def due(door, crowded, filtered):
     """What `legs` is to give for a request, by SemanticLeg under SemanticLegBudget.production. `door`: whose
     statements answer it, 'retrieval' or 'operand'. A request under a filter that leaves at most exactScanChunks
-    pieces (SemanticLeg.counted): the count, then the leg exactly, and no pass through the index. A request without
-    a filter (SemanticLeg.complete): the leg through the index under the first pass's scan settings and nothing
-    more where it came back full; where the invisible entries crowd it (`crowded`), then the count of its visible
-    set, which is above exactScanChunks, and the leg through the index again under the second pass's two scan
-    settings, whether the request is then answered or fails `unavailable`. Returns the statements and the sentence
-    of them."""
+    pieces, through the retrieval, which counts before it ranks (SemanticLeg.counted): the count, then the leg
+    exactly, and no pass through the index. The same filter on an operand of the Archive, whose passes keep the
+    order of a request without a filter (SemanticLeg.complete), in every phase: the leg through the index under the
+    first pass's scan settings, then the count, then the leg exactly. That holds the first pass to come back with
+    fewer pieces than the filter leaves: they are of other topics than the query's, so the walk is to end at its
+    bound before it has reached them all, and behind the invisible entries to reach none; a phase whose first pass
+    returned them all would send that pass alone, and fails the request's check. A request without a filter
+    (SemanticLeg.complete): the leg through the index under the first pass's scan settings and nothing more where it
+    came back full; where the invisible entries crowd it (`crowded`), then the count of its visible set, which is
+    above exactScanChunks, and the leg through the index again under the second pass's two scan settings, whether
+    the request is then answered or fails `unavailable`. Returns the statements and the sentence of them."""
     first, second = (f'{door} index ' + '/'.join(budget) for budget in (FIRST_PASS, SECOND_PASS))
+    if filtered and door == 'operand': return [first, f'{door} count', f'{door} exact'], 'its leg through the index, the count of its visible set and then the leg exactly'
     if filtered: return [f'{door} count', f'{door} exact'], 'the count of its visible set and then its leg exactly, with no pass through the index'
     if crowded: return [first, f'{door} count', second], 'its leg through the index, the count of its visible set and the leg again under the second pass\'s two scan settings'
     return [first], 'its leg once, through the index, with no count and no second execution'
@@ -609,7 +617,8 @@ def exact(project=None):
 # The requests of a phase, by the key of its record: its name in a check of what the service sent, whose statements
 # answer it (due), and whether it is under a filter.
 REQUESTS = {'semantic': ('semantic', 'retrieval', False), 'hybrid': ('hybrid', 'retrieval', False), 'rare': ('the project filter', 'retrieval', True),
-            'archive': ('Archive search', 'retrieval', False), 'list': ("the Archive's list", 'operand', False)}
+            'archive': ('Archive search', 'retrieval', False), 'list': ("the Archive's list", 'operand', False),
+            'rareList': ("the Archive's list under the project filter", 'operand', True)}
 
 
 def measure(label, server, log, crowded):
@@ -634,12 +643,17 @@ def measure(label, server, log, crowded):
     record['rare'] = dict(seconds=seconds, sent=sent, **({'failure': filtered['failure']} if 'failure' in filtered else dict(total=filtered['total'],
                           sessions=sorted(h['session']['id'] for h in filtered['hits']) == sorted(rare))))
     browser = Browser(server.origin)   # a fresh socket per phase: an idle one is closed by the server's heartbeat
-    seconds, archive, sent = sends('archive', lambda: browser.archive('ArchiveSearch'))
+    seconds, archive, sent = sends('archive', lambda: browser.archive('ArchiveSearch', f'mode:semantic {QUERY}'))
     page = archive.get('ArchiveSearch', {}).get('result', {}).get('page')
     record['archive'] = dict(seconds=seconds, sent=sent, **(dict(total=int(page['total'])) if page else {'failure': archive.get('Error', {}).get('failure', archive)}))
-    seconds, listed, sent = sends('list', lambda: browser.archive('Archive')); browser.socket.close()
+    seconds, listed, sent = sends('list', lambda: browser.archive('Archive', f'mode:semantic {QUERY}'))
     page = listed.get('Archive', {}).get('result')
     record['list'] = dict(seconds=seconds, sent=sent, **(dict(total=int(page['total'])) if page else {'failure': listed.get('Error', {}).get('failure', listed)}))
+    # The list's page holds ten rows, as many as the project has sessions: its rows are the project's sessions or not.
+    seconds, rare_listed, sent = sends('rareList', lambda: browser.archive('Archive', f'mode:semantic project:rare {QUERY}')); browser.socket.close()
+    page = rare_listed.get('Archive', {}).get('result')
+    record['rareList'] = dict(seconds=seconds, sent=sent, **(dict(total=int(page['total']), sessions=sorted(row['head']['id'] for row in page['rows']) == sorted(rare))
+                                                              if page else {'failure': rare_listed.get('Error', {}).get('failure', rare_listed)}))
     summary['phases'][label] = record
     print(json.dumps({'form': FORM, 'workMem': WORK_MEM, label: record}), flush=True)
 
@@ -650,6 +664,7 @@ def measure(label, server, log, crowded):
     check(f'{label}: a project filter of {len(rare)} sessions is exact', 'failure' not in record['rare'] and record['rare']['sessions'], record['rare'])
     check(f'{label}: Archive search, which the retrieval of pieces answers by clauses, is the complete window or unavailable', answered(record['archive'], lambda v: v['total'] >= 0.9 * len(window)), record['archive'])
     check(f'{label}: the Archive\'s list, which the Archive\'s own operand statements answer, is the complete window or unavailable', answered(record['list'], lambda v: v['total'] >= 0.9 * len(window)), record['list'])
+    check(f'{label}: the Archive\'s list under a project filter of {len(rare)} sessions is exact', 'failure' not in record['rareList'] and record['rareList']['sessions'] and record['rareList']['total'] == len(rare), record['rareList'])
     for key, (name, door, narrowed) in REQUESTS.items():
         statements, sentence = due(door, crowded, narrowed); sent = record[key]['sent']
         check(f'{label}: for {name} the service sent {sentence}', sent == statements, sent if sent == statements else f'it sent {sent}, not {statements}; the fragments: {named(key)[0]}')
