@@ -38,7 +38,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   /** The beginning of every key of this namespace. */
   val prefix: String = namespace + "/"
   private val jobs = SnapshotTable("jobs", Names.Job, prefix)
-  private val preferenceTable = preferences.map(rows => SnapshotTable("preferences", rows.kind, rows.prefix))
+  private[clickhouse] val preferenceTable = preferences.map(rows => SnapshotTable("preferences", rows.kind, rows.prefix))
   private val controlled = preferences.nonEmpty
 
   /** The key of a source's rows. */
@@ -95,7 +95,7 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   }
   /** Where the rest of a key begins after `beginning`, for the server's `substring`, which counts bytes from 1. */
   private def after(beginning: String): Parameter = Parameter.Whole(beginning.getBytes(UTF_8).length + 1L)
-  private def common: List[(String, Parameter)] = List("namespace" -> Parameter.Text(namespace), "skip" -> after(prefix)) ++
+  private[clickhouse] def common: List[(String, Parameter)] = List("namespace" -> Parameter.Text(namespace), "skip" -> after(prefix)) ++
     preferences.map(rows => "preference_skip" -> after(rows.prefix))
   private val Id = "substring(key, {skip:UInt64})"
 
@@ -127,13 +127,13 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
 
   /** The owners whose rows decide against the service's default: those that refuse where it allows, those that allow
     * where it refuses. An owner without a row, or whose row leaves the choice open, gets the default. */
-  private val marked: List[String] = preferences.toList.map(rows =>
+  private[clickhouse] val marked: List[String] = preferences.toList.map(rows =>
     s"(SELECT groupArray(owner) FROM (SELECT substring(key, {preference_skip:UInt64}) AS owner, (${rows.enabled}) AS setting FROM preferences) " +
       s"WHERE setting = ${if (rows.defaultEnabled) 0 else 1}) AS marked")
   /** Each of `owners` allows indexing, and there is one: a source without owners is not allowed. */
   private def allowed(rows: PreferenceRows, owners: String): String =
     if (rows.defaultEnabled) s"(notEmpty($owners) AND NOT hasAny($owners, marked))" else s"(notEmpty($owners) AND hasAll(marked, $owners))"
-  private def allowedOr(owners: String, otherwise: String): String = preferences.fold(otherwise)(allowed(_, owners))
+  private[clickhouse] def allowedOr(owners: String, otherwise: String): String = preferences.fold(otherwise)(allowed(_, owners))
   def valuePage(scope: Scope, corpus: ValueCorpus, selection: ValueSelection): SnapshotQuery = {
     val in = ScopeSql(scope, prefix)
     val publications = corpus == ValueCorpus.Publications

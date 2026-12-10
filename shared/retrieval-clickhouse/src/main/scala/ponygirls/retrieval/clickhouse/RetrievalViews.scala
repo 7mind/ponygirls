@@ -8,7 +8,7 @@ import java.time.temporal.ChronoUnit
 import java.util.UUID
 import ponygirls.clickhouse.{Columns, KeyRange, ReadView, Record, RequestLimits, Row, SnapshotQuery, SnapshotTable, StagedRow, StagedTable, StagedValue, WriteView}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.lexical.{LexicalRule, Predicate}
+import ponygirls.retrieval.lexical.{LexicalRule, Predicate, TermPlan}
 import scala.concurrent.duration.FiniteDuration
 
 /** Single-precision vectors, as the index keeps them. */
@@ -49,8 +49,126 @@ private[clickhouse] final case class Projecting(source: SourceProjection, key: S
 /** The calls of the index that write nothing, over a view of the engine that reads: one state for all of them, the
   * state at the head the view's unit opened at. */
 private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadView) extends RetrievalReads {
-  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
-  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+  def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = {
+    val read = new RankRead(view, request.deadline, index.rankReadLimits)
+    read.bounded {
+      val limit = RankRequest.rankingLimit(request.mode, index.candidatesPerLeg)
+      request.check(limit)
+      val lexical = request.mode == RetrievalMode.Lexical
+      val checked = Scope.checked(request.scope)
+      val wanted = Option.unless(lexical) {
+        val profile = index.profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
+        Singles.of(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)), profile.space.dimensions)
+      }
+      val plan = request.plan.filter(_ => request.mode != RetrievalMode.Semantic)
+      val exclusions = request.excluded.filter(_.plan.effective).distinctBy(_.plan.predicate)
+      ScopeSql(checked, statements.prefix) // scope preflight before any read
+      checkSelectionRule(read.select[Boolean])
+      val scope = selectionIds(checked, request.scope.among, read)
+      val sql = new RankSql(index, scope, lexical, request.sourceOrder)
+      val refs = List.newBuilder[RankedRef]
+      var resume = 0L
+      var more = true
+      var total = 0L
+      var leg = 0L
+      var program = RankWords.compile(plan, Vector.empty, score = true)
+      var vetoes = Option.empty[Array[Byte]]
+      def readFrame(): RankRead.Frame = read.frameWithin(wanted.fold(sql.lexical(request, program, resume, read.frameBytes))(
+        sql.vectorRank(request, program, _, resume, read.frameBytes, vetoes)))
+      def first(): RankRead.Frame = try {
+        if (exclusions.nonEmpty) program = RankWords.compile(plan, exclusions, score = true)
+        readFrame()
+      } catch {
+        case error if exclusions.nonEmpty && RankRead.requestBound(error) =>
+          var candidateCount = Option.empty[Long]
+          def collect(batch: Vector[TermPlan]): Unit = {
+            var after = 0L
+            var remaining = true
+            try {
+              val compiled = RankWords.compile(plan, batch, score = true)
+              while (remaining) {
+                val frame = read.frameWithin(sql.vectorVetoes(request, compiled, wanted.get, after, read.frameBytes))
+                if (candidateCount.exists(_ != frame.total)) throw Bodies.unreadable(Names.Publication)
+                candidateCount = Some(frame.total)
+                if (frame.payload.nonEmpty && vetoes.isEmpty) vetoes = Some(RankRead.capacity(sql.vetoMask(frame.total)))
+                frame.payload.foreach { payload =>
+                  read.check()
+                  val position = RankRead.position(payload) - 1L
+                  if (position < 0L || position >= frame.total) throw Bodies.unreadable(Names.Publication)
+                  val mask = vetoes.get
+                  val byte = (position / java.lang.Byte.SIZE).toInt
+                  mask(byte) = (mask(byte) | (1 << (position % java.lang.Byte.SIZE).toInt)).toByte
+                }
+                after = frame.next
+                remaining = frame.more
+              }
+            } catch {
+              // Only preflight refusals split; never run a failed store read again.
+              case refused if after == 0L && batch.size > 1 && RankRead.requestBound(refused) =>
+                val (first, rest) = batch.splitAt(batch.size / 2)
+                collect(first)
+                collect(rest)
+            }
+          }
+          collect(exclusions)
+          program = RankWords.compile(plan, Vector.empty, score = true)
+          readFrame()
+      }
+      while (more) {
+        val frame = if (resume == 0) first() else readFrame()
+        if (request.scan == RankRequest.SemanticScan.Completed && !lexical) {
+          if (frame.expected != frame.stored) throw RetrievalError.unavailable(UnavailableReason.Incomplete)
+          request.scan.requireComplete(frame.expected, frame.leg, index.candidatesPerLeg)
+        }
+        if (resume != 0L && (total != frame.total || leg != frame.leg)) throw Bodies.unreadable(Names.Publication)
+        total = frame.total
+        leg = frame.leg
+        frame.payload.foreach(ref => refs += RankRead.rankRef(ref))
+        resume = frame.next
+        more = frame.more
+      }
+      Ranked(refs.result(), total, if (lexical) CountScope.ExactMatches else CountScope.CandidateWindow,
+        Option.unless(lexical)(limit), Option.unless(lexical)(leg))
+    }
+  }
+
+  def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = {
+    val read = new RankRead(view, request.deadline, index.rankReadLimits)
+    read.run {
+      request.check()
+      val heads = request.corpus == ValueCorpus.Heads
+      val checked = Scope.checked(request.scope)
+      val feeds = read.bounded {
+        ScopeSql(checked, statements.prefix)
+        val clauses = request.clauses.zipWithIndex.collect { case (clause, ordinal) if clause.plan.plan.effective =>
+          val scope = checked.copy(filters = AttributeFilter.compile(request.scope.filters ++ clause.filters))
+          ScopeSql(scope, statements.prefix)
+          (scope, clause, ordinal)
+        }
+        checkSelectionRule(read.select[Boolean])
+        clauses.map { (scope, clause, ordinal) =>
+          val sql = new RankSql(index, selectionIds(scope, request.scope.among, read), heads, request.sourceOrder)
+          MemberFeed(sql, clause, ordinal, heads, request.sourceOrder, read)
+        }
+      }
+      def least() = read.bounded(feeds.iterator.filter(_.hasNext).map(_.head).minByOption(_._1))
+      var result = initial
+      var next = least()
+      while (next.nonEmpty) {
+        read.check()
+        val (key, chosen) = next.get
+        val coinciding = read.bounded(feeds.collect { case feed if feed.hasNext && feed.head._1 == key => feed.next()._2 })
+        if (!coinciding.forall(r => r.source == chosen.source && r.version == chosen.version && r.publication == chosen.publication))
+          throw Bodies.unreadable(if (heads) Names.Source else Names.Publication)
+        result = read.run(append(result, chosen.copy(matches = coinciding.flatMap(_.matches))))
+        next = least()
+      }
+      result
+    }
+  }
+
+  private def selectionIds(checked: Scope, among: Option[SourceIds], read: RankRead): Scope =
+    withIds(checked, among, statement => read.selectWithin(statement)(_.text("generation")), admitted = true)
 
   protected val statements: RetrievalStatements = index.statements
   protected val controls: Boolean = index.controlsIndexing
@@ -73,9 +191,10 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
         ClickHouseRetrieval.DataKinds.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty))
       false
   }
-  private def checkPageRule(read: ValueRead): Unit = if (!read.timed) checkRule() else {
-    def found(query: SnapshotQuery): Boolean = statements.answer(read.select(query)(_.whole("found") == 1L))
-    read.select(statements.ruleBinding)(_.whole("compatible") == 1L) match {
+  private def checkPageRule(read: ValueRead): Unit = if (!read.timed) checkRule() else checkSelectionRule(read.select[Boolean])
+  private def checkSelectionRule(select: SnapshotQuery => (Record => Boolean) => Vector[Boolean]): Unit = {
+    def found(query: SnapshotQuery): Boolean = statements.answer(select(query)(_.whole("found") == 1L))
+    select(statements.ruleBinding)(_.whole("compatible") == 1L) match {
       case Vector(compatible) => checkCompatibility(compatible)
       case Vector() => checkUnmarked(found(statements.hasLayout), found(statements.hasUnmarkedData))
       case _ => throw new IllegalStateException("retrieval invariant: more than one lexical binding")
@@ -341,7 +460,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   }
   private def valuePage(checked: Scope, among: Option[SourceIds], corpus: ValueCorpus, selection: ValueSelection, read: ValueRead): Vector[FacetValueCount] = {
     checkPageRule(read)
-    val scope = withIds(checked, among, statement => read.selectWithin(statement)(_.text("generation")))
+    val scope = withIds(checked, among, statement => read.selectWithin(statement)(_.text("generation")), admitted = false)
     val statement = statements.valuePage(scope, corpus, selection)
     ValueSelection.answer(statement, selection.facets, read)
   }
@@ -388,12 +507,12 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
 
   /** Direct ids fit one parameter in the common case. Otherwise resolve exact ids in transport batches and
     * apply all resulting head identities together, before the one ranking or grouping. No batch selects candidates. */
-  private def withIds(scope: Scope, among: Option[SourceIds], readNames: SnapshotQuery => Vector[String]): Scope = {
+  private def withIds(scope: Scope, among: Option[SourceIds], readNames: SnapshotQuery => Vector[String], admitted: Boolean): Scope = {
     val restricted = among.map { ids =>
       val encoded = ids.values.toVector.map(Names.base64).sorted
       def weight(id: String): Long = id.length + RetrievalViews.IdArrayItemBytes
       val most = RequestLimits.server.valueBytes - RetrievalViews.IdArrayBoundaryBytes
-      if (encoded.iterator.map(weight).sum <= most) IdScope.Keys(encoded)
+      if (!admitted && encoded.iterator.map(weight).sum <= most) IdScope.Keys(encoded)
       else {
         val found = Vector.newBuilder[String]
         def resolve(batch: Vector[String]): Unit = ScopeParameters.bounded {
@@ -418,7 +537,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
           bytes += cost
         }
         if (batch.nonEmpty) resolve(batch)
-        IdScope.Generations(found.result().sorted)
+        val selected = found.result().sorted
+        if (admitted) IdScope.AdmittedGenerations(selected) else IdScope.Generations(selected)
       }
     }
     scope.copy(among = restricted)
@@ -452,7 +572,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       if (plan.predicate == Predicate.NoChunks) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
       else {
         // The sources' rows are read under the query's id prefixes where it gives some that fit the statement.
-        val scope = withIds(checked, query.among, headNames)
+        val scope = withIds(checked, query.among, headNames, admitted = false)
         val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = 1)
         val page = candidatePage(under)(statements.lexical(scope, plan, query.offset, query.limit, _))
         RetrievalPage(page.hits.map { (found, score) =>
@@ -467,7 +587,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       checkRule()
       val hybrid = query.mode == RetrievalMode.Hybrid
       // The sources' rows and the publications, two kinds, are read under the query's id prefixes.
-      val scope = withIds(checked, query.among, headNames)
+      val scope = withIds(checked, query.among, headNames, admitted = false)
       val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = 2)
       val plan = Option.when(hybrid)(LexicalRule.compileWeb(query.text))
       val page = candidatePage(under)(statements.ranked(scope, wanted.toList, plan, query.offset, query.limit, _))

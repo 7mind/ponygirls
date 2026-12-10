@@ -134,6 +134,55 @@ per-row JSON size. Membership updates do not touch sources or indexing state.
   failure keeps its class. The engine's request envelope also bounds transported operands, not the number of
   sources an account may read.
 
+## Ranking and membership
+
+`rank` and `members` read the caller's `ReadView`, including its own writes. The current head supplies T2
+scope; the head or installed version selected by the read supplies indexing consent, stage and version. Neither
+API reads bodies or provenance. The references describe the selection snapshot, not delivery authority; use
+T3's revalidation rules if that snapshot or relevant state in the unit changes. These reads use layout 3's
+existing rows and postings; they add no row kinds and do not change ordinary `search`.
+
+- **Lexical rank** uses current admitted heads, including a parked head when now consented. ClickHouse evaluates
+  the prepared predicate and integer credit on the exact stored frequencies and positions. For `BoundedPieces`
+  it probes through 200,001 matches and takes eight by ordinal per source only above 200,000. It selects and
+  pages groups using the best retained score; the cut preserves the exact source total.
+- **Semantic rank** joins compatible publications by stage to their stored Float32 vectors and compares widened
+  cosine distances exactly, without ANN. It cuts nearest chunks or nearest distinct sources. `Completed`
+  independently compares the manifest's admitted piece count and the readable vector join in the same statement;
+  the final leg is counted before exclusions. An unreadable required piece or short leg is `unavailable/incomplete`.
+- **Hybrid rank** also cuts an independent exact word window from the requested publication reach. The bounded
+  policy probes through 10,001 exact matches (including zero-credit matches) and suppresses that leg above
+  10,000. ClickHouse removes vetoed chunks after the union, numbers the remaining ranks, fuses scores and retains
+  the requested evidence before selecting a page. All ties use the chosen source key, ordinal and chunk id.
+- **Membership** uses the stored postings to group the exact witnesses of each effective clause by source. A
+  veto at any chunk of a head suppresses its clause; installed-publication vetoes suppress only their own chunk.
+  The adapter merges the source-ordered clause feeds so that `append` runs once per matching source, in source
+  order, with matches in clause order. It retains a frame per active feed, not the membership of the namespace.
+
+Every call checks the lexical binding (one statement with a binding, up to three in an unbound namespace).
+An explicit id set takes additional scoped lookups in batches and contributes only compact admitted head
+identities to selection. One statement per answer frame selects from the full admitted universe, with no
+per-batch candidate cut. Additional rank frames seek by the prior evidence position in the same deterministic
+selection. Membership uses one statement per frame per effective clause, seeking by source key. If exclusions
+cannot travel with the main request, statements split the exclusions by the request preflight. For rank, those
+statements report dense veto positions in the identical pre-veto union, then one mask removes them in fusion.
+For membership, ordered veto feeds merge against head matches or against installed matching pieces before
+retaining the first surviving ordinal. Each adapter statement is followed by the engine's floor check.
+
+| Resource | Bound | How it splits or refuses |
+|---|---|---|
+| Request target, URL-encoded bytes | 1,048,576 total; 131,072 per field; 1,000 fields | Scope operands use unpadded base64url and split across fields. Scope itself is indivisible; e.g., sixteen 90,000-byte operands already take 1,920,000 encoded bytes before key prefixes and request framing. Use fewer or shorter operands. Explicit ids use measured batches, splitting on the engine's unsent-request preflight if scope leaves less room. Exclusions and independent membership clauses use the same preflight; a single scope or operand that cannot travel is `unavailable/capacity-exceeded`. |
+| SQL and external data | 262,144 statement UTF-8 bytes (also the field limit when SQL travels in the target with own writes); 1 GiB external data | The generated SQL uses bound data, not a clause per id or exclusion. The engine includes its snapshot definitions and overlay data; actual unit failures (e.g. its own-row budget) retain their engine classification. |
+| Rank veto mask | One bit per position of the globally selected union, in `ceil(N/8)` bytes, encoded in `ceil(4 × ceil(N/8)/3)` unpadded base64url bytes | Only sent for batched exclusions if at least one position is vetoed. The mask is indivisible; the same preflight checks it together with scope and the rest of the statement. In an empty scope the 1 MiB target would allow at most 6,291,456 positions even before field names and engine framing: about 6.29 million for Semantic, about 3.14 million per leg for a disjoint Hybrid union (actual threshold slightly lower). At legs of 1,000 and 20,000, disjoint Hybrid masks use at most 334 and 6,667 value bytes respectively. Even a normal leg can fail if a near-limit scope leaves less than the mask plus its field overhead. A smaller configured leg or a shorter scope can help; fewer exclusions do not shrink a mask if any veto remains in the same union. |
+| Answer frame | Adapter budget 8 MiB (engine's production limit is 64 MiB), including 256 bytes for framing | ClickHouse measures the actual base64url RowBinary bytes plus three JSON array bytes per item. It emits the longest consecutive prefix that fits, then seeks for the next frame. One ref or witness that cannot fit a frame is `unavailable/capacity-exceeded`. There is no logical row limit on complete membership or `WholeWindow`. |
+
+A caller's deadline is monotonic across all layout checks, scopes, cuts, frames and membership callbacks.
+Statements ask the server for the remaining time rounded up to milliseconds, subject to the engine's tighter bound.
+The server stops only at its execution interrupt points. HTTP request/answer waits and the separate floor
+check retain the engine's own bounds (20 s server execution and 25 s client wait in production); the adapter
+cannot interrupt them or a running callback. It checks the caller's clock after every read and callback,
+and `unavailable/deadline-exceeded` takes precedence over any failure arriving after expiry.
+
 ## The queue of the jobs that can be claimed
 
 A claim reads the queue, `retrieval.due`, and neither the jobs nor the sources of the namespace (slice R2, owner
