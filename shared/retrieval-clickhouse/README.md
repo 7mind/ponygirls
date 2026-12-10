@@ -291,17 +291,17 @@ caller effects.
 The target had no serving profile. The fixed 80,096-piece shape has the same 1,300/220/80-byte segments as
 above, 768 Float32 components (including signed zero) and explicit legacy ordinals. The measurement uses
 768-piece pages; readback compares every slot, ID, ordinal and component bit. One run, one-minute load
-39.25 at start and 36.48 at finish. Bytes are acknowledged HTTP INSERT bodies, not disk or read traffic;
+40.01 at start and 58.01 at finish. Bytes are acknowledged HTTP INSERT bodies, not disk or read traffic;
 input construction, digest preparation and server startup are excluded.
 
 | Phase | Units | Payload bytes | Control bytes | Seconds |
 |---|---:|---:|---:|---:|
-| Incarnation and metadata | 2 | 0 | 2,283 | 0.604 |
-| Begin and append | 106 | 1,088,630,622 | 886,145 | 73.470 |
-| Seal | 105 | 0 | 44,833,083 | 167.031 |
-| Switch | 1 | 0 | 4,006 | 0.198 |
-| **Total restore** | **214** | **1,088,630,622** | **45,725,517** | **241.303** |
-| Readback | 105 | 0 | 0 | 27.843 |
+| Incarnation and metadata | 2 | 0 | 2,283 | 0.734 |
+| Begin and append | 106 | 1,088,630,622 | 886,145 | 84.733 |
+| Seal | 105 | 0 | 44,833,083 | 189.486 |
+| Switch | 1 | 0 | 4,006 | 0.212 |
+| **Total restore** | **214** | **1,088,630,622** | **45,725,517** | **275.165** |
+| Readback | 105 | 0 | 0 | 33.905 |
 
 ## Scope and admission
 
