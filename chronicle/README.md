@@ -765,13 +765,13 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     `indexed-view-retired`, only under the marker `retired` of its row, which the switch of an explicit rebuild's
     publication sets for every other generation of its source (A5: no run of this store is a rebuild's yet, so only
     the suites' fixture sets it; a reader's unit reads the marker with the view it selects). **What a pass leaves
-    for the engine's collection**, which is not run here: the superseded versions and tombstones of the rows it
+    for the separate collection step**: the superseded versions and tombstones of the rows it
     deleted or rewrote, and the staged rows under stages that no row names any more (of a deleted staged generation,
     of a part whose record never committed, of discarded pieces, and the vectors of a replaced lineage). Not
     unnamed: the vectors of the pieces that a later version of a lineage wrote again, which share a stage with
     vectors that the latest version reads, until the lineage is replaced. The other steps have no work on this store
-    as built, except for `deletePurged` (below): there is no candidate mask, uploads are not built, and `tune` does
-    not run the engine's collection.
+    as built, except for `deletePurged` (below): there is no candidate mask, uploads are not built, and `tune` stays
+    a no-op; physical collection runs separately from logical upkeep.
   - **The passages and chunks of a view** (`Generations`): `pageChunks`, `passages` and `passageSpans` read what a
     version of a lineage holds by one statement each, which joins the lineage's segments valid at the version, the
     recorded parts of their origins and the staged table, and compares each row's point with both ranges. Both joins
@@ -1215,17 +1215,50 @@ generation and retirement cursor until its dependent keys are gone. The next pas
 retirement and sweep work leaves purged sources to this queue. Future uploads and raw-file work can add a bounded file
 step to `PurgedSources.eraseSource` before the entry is retired without changing the purge's admission gate.
 
-**Physical removal is not scheduled.** Chronicle's ClickHouse `tune` is still a no-op; neither it nor any other
-Chronicle step runs `engine.collect`. Even after `deletePurged`, physical versions and staged payloads remain in
-ClickHouse without a separate collection pass. For a future operator-run pass with the necessary grants, control
-versions become eligible when the floor reaches their logical deletion (production horizon 10 minutes); staged
-rows also need every retained naming version removed and their stage below the recorded stage floor (normally two
-hours behind the server clock). With in-flight staging this is not a deadline measured from the purge commit.
-`ChronicleTables.all` declares the content, publication, checkpoint and vector tables for that pass (the caller
-must supply all registered vector dimensions). A successful pass rewrites affected active parts; reclaiming their inactive copies is subject to
-ClickHouse's part cleanup, not the mutation receipt or the logical erasure result. An operator can check latest
-nondeleted `ch.purgeq` keys, the collection floor and pass results, `system.mutations`, and the active/inactive
-parts; an empty queue alone proves no disk erasure.
+**Physical removal.** `ClickHouseStorage.collect(logger)` runs one pass on the writer's engine: `control` and
+all staged tables in `ChronicleTables.all`, including vector dimensions registered by previous deployments. It is
+separate from `StorageMaintenance.tune`: even a persistent collection failure (such as missing privileges) must not
+prevent `sweepStaged` and `retire`, and a pass can keep running mutations long after the `tune` contract's bounded
+units. The wiring that makes the store selectable must schedule the pass in the writing process, once per
+`ClickHouseStorage.collectionInterval` (one control horizon, ten minutes or ten logical maintenance ticks, rather
+than rewriting parts every minute), log failures without stopping upkeep or the next invocation, and release the
+collection loop before closing its engine. The pass already logs; the scheduled caller should consume its error
+without logging the exception or its data again. An operator command at that wiring must invoke the same step,
+report failure with unsuccessful exit status, and not run a separate collector beside the serving one. The engine
+serializes passes on one engine; it does not coordinate collectors in different processes.
+
+A successful pass logs `Collected.line`. If the floor unit loses every attempt, the engine collects at the recorded
+floor and the line reports the conflicts. A table with an ended or unfinished mutation gets no further deletes in
+that pass; the other tables are still processed and the line is logged as incomplete. A failed statement stops the
+pass at that point (sent mutations are not rolled back). The first floor write after a server restart can fail
+`Unavailable` for an already registered writer; the next scheduled pass can register anew. Failures are logged by
+class, without server text or row data. A privilege failure names every missing grant before the engine records a
+floor: collection needs `ALTER DELETE` on the database's tables and `SELECT ON system.mutations`. No provider grant
+changes are made (owner decision Q565).
+
+The purge first hides the session; `deletePurged` then writes its remaining logical deletes. A control version
+can go once the slot floor reaches a newer version of that key (ten-minute horizon); the delete itself can go
+once it is alone at or below the floor. A stage can go as soon as the pass has removed every version naming it
+and its stamp is below the stage floor (two hours behind the server clock in production); an unnamed stage need
+not wait for logical cleanup. These conditions can be met before the rest of the source is eligible. The tombstone,
+source identity reservation and digest-only replay receipts remain. From purge, the time to finish reclaiming the
+whole source from active parts is `max(C + 10 min, S + 2 h) + W + R`: `C` is time to finish logical cleanup,
+`S` is the latest relevant stage's stamp relative to purge, `W` is the wait for the next successful pass
+and `R` is that pass's time to finish the deletes. For stages stamped by purge, cleanup by the next minute tick
+and a successful pass at the first opportunity, the worst scheduling window is 130 minutes plus pass time
+(`max(1 + 10, 120) + 10` minutes). There is no hard wall-clock maximum: ongoing staging, long cleanup, failed
+passes, unfinished mutations and delayed starts can add time. Removal from active parts is not a guarantee of disk
+erasure: ClickHouse reclaims inactive copies separately. Check `ch.purgeq`, the collection floor and pass results,
+`system.mutations`, and the active/inactive parts; an empty queue alone proves no disk erasure.
+
+Only the floor's unit competes for a write slot. In one process it queues with the writers. In another process a
+writer that loses can be told `conflict-with-writer` when the slot resolves to the pass (Worker repeats a claim or
+publication unit; HTTP repeats an ingest from its first read). If a constraint refuses the block or its deadline
+elapses without resolution, the normal constraint failure or `outcome-unknown` applies instead. An admitted
+snapshot at or above the floor keeps its rows, including stages still named by that snapshot, subject to the
+engine's slot-token invariant (see “What remains believed” in `shared/clickhouse-runtime/README.md`); a snapshot
+below the floor is refused rather than answered with a partial read. The engine's restart behavior is not a
+power-loss durability guarantee for mutations.
 
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. A publication's
 resume hint, which this store never has (it has no last phase: the port's sentence). Of a change of the embedding space
@@ -1259,9 +1292,8 @@ design's 5.3, which waits for the owner's answer to Q-C8;
 the archive index (A4b-2: `browse`, `sourceSearch`, the lookup by a producer's session id; the head's description,
 `ch.srcby`, holds no sort key yet; the search index is built, "`SearchIndex`" above); uploads and raw files (A6), so no
 ingest is refused `upload-busy` and a revision's raw is read by the suites' fixture alone; the configuration that
-selects the store, the wiring and the native image (A7); collection of what is replaced or unnamed (the engine's:
-the stages of a failed ingest and the values staged for a unit that did not commit stay in their tables, and so
-does every earlier version of a job's rows).
+selects the store, the wiring and the native image (A7), including the serving schedule and operator command for
+physical collection.
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-clickhouse.sh` (the part `clickhouse` of
 `scripts/test.sh`; the check `chronicle-clickhouse-jvm`, a member of `verify-chronicle`) runs the suites whose names

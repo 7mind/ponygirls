@@ -53,4 +53,4 @@ object ClickHouseStorage:
       PreferenceRows(IndexingPreferenceLayout.Kind,IndexingPreferenceLayout.prefix(IndexingService.Manure),IndexingPreferenceLayout.key,
         IndexingPreferenceLayout.Enabled,IndexingPreferenceLayout.Epoch,config.indexingPolicy.defaultEnabled)))
   /** The index's namespace, as on PostgreSQL. */
-  private val Namespace = "manure"
+  private[clickhouse] val Namespace = "manure"

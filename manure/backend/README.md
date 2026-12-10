@@ -232,7 +232,7 @@ reaches the frozen inventory length. An orphan pass spends at most 16 units (inc
 unit), with current metadata checked before each detach. If more work remains, it reports `CleanupIncomplete`
 after the last checkpoint commits. Startup continues immediately; a periodic sweep resumes on a later pass.
 Both get fresh known IDs. A refusal also leaves the last committed checkpoint to resume from. Disk space,
-including from unnamed failed INSERTs, is reclaimed only by engine collection, which no service schedules today.
+including from unnamed failed INSERTs, is not reclaimed with `files: store`; see [ClickHouse collection](#clickhouse-collection).
 
 The supported store file bound is **64 MiB (67,108,864 bytes)**, or `max_file_bytes` if lower. `GetCapabilities`
 reports that effective bound. A larger file is refused as `invalid-manifest` before staging any entry. Use
@@ -262,6 +262,64 @@ commit plus metadata and structure work, and ten payload reads for a sequential 
 artifact with no truncation history or open handles needs one detach, two index-pruning commits and one
 marker-removal commit after metadata deletion. For many files the cost sums across files (inventory pages are
 shared across the version); the request deadline and store throughput still govern total finish time.
+
+#### ClickHouse collection
+
+With `files: filesystem`, the serving process runs one pass ten minutes after startup and ten minutes after
+each pass ends. The floor update uses the serving engine's writer queue, alongside metadata, sweeper and indexing
+writes. Removal holds neither that queue nor the artifact gate. See the `manure collection` line on standard
+error for the slot and stage floors, conflicts, removed counts and `ended`/`unfinished` mutations. Partial or
+failed passes wait until the next interval; serving continues. After a ClickHouse restart, the first writer still
+registered with the old server can get `store-unavailable`; if that writer was the collector, it logs the
+failure and waits for the next interval. Shutdown drains an in-flight pass before releasing the engine and root
+claim. There is no single pass deadline: the ten-minute `deleteWait` cutoff applies to **each** mutation wait,
+plus polling and statement time. A pass has multiple waits per table and can outlast a supervisor's stop timeout.
+
+A pass reclaims old superseded versions, tombstones and headers in `control` (Manure, account and retrieval rows).
+It does not expire live grants or delete filesystem files; those are the service's own cleanup. For the `manure`
+index it also reclaims unnamed rows of `retrieval_chunks_v3`, `retrieval_parked_v3`, and all canonical
+`retrieval_vectors_<dimension>` tables found in this database, even from a retired profile. Production horizons
+are ten minutes for selecting the slot floor and one hour for admitting the recording of a stage; an unnamed
+stage becomes eligible after two hours. Both floors are recorded before removal. A reader below the slot floor
+fails, and the staged deletion keeps any stage still named by a remaining `control` row. See
+[the engine's guarantees and limitations](../../shared/clickhouse-runtime/README.md#collection).
+
+Run `manure-server collect-store CONFIG.json` for one pass, printing the same report to standard output. It does
+not migrate or initialize a store. It claims the configured physical root and any offline control directory,
+validates the store's ownership and transfer state, and refuses while a server or import holds that root. If
+the observed physical or portable binding cannot be matched (including `root_binding: {"mode":"unsafe-off"}`),
+the import is unfinished, or the layout is not current, it refuses with a fixed `code=config` line before
+collection writes. A filesystem-configured collector also checks the recorded payload placement before every
+pass and refuses a store with ClickHouse-backed bytes. Use the serving schedule to collect without stopping
+the server. A pass beside a writer that does not share the claim can lose every attempt at taking a slot; it
+then removes only at the recorded floor. A writer whose slot was taken gets `conflict-with-writer` when the
+engine confirms the conflict; its request is answered `503 unavailable` with `Retry-After`, and nothing of
+that metadata unit committed. A commit in doubt is not reported absent. Multiple hosts independently serving
+the same filesystem-backed store are not supported.
+
+A pass needs `ALTER DELETE` on `control` and each inventoried staged index table and `SELECT ON system.mutations`.
+Without them, both entry points report `stage=collect-store code=collection-not-permitted`, naming every missing
+privilege and saying deleted data stays until it is granted. The command exits nonzero. No floor or delete is
+written on that refusal. The managed provider's tenant identity deliberately holds neither mutation privilege
+nor access to `system.mutations`. Do not elevate it; use an isolated server where collection is required.
+
+**With `files: store`, collection is disabled for the whole database.** Serving logs
+`code=collection-store-payloads` once at startup, and `collect-store` fails nonzero with the same code before
+writing anything: it takes no writer lease, records no floor and sends no mutation. Superseded `control` rows
+and unreferenced `manure_payload_bytes` accumulate, including failed PUTs whose staged bytes never got a receipt.
+A deletion changes what can be read but does not free this disk space. There is no operator command to reclaim
+it until the fencing is built.
+
+A PUT stages bytes before publishing its piece names and receipt. Its normal action timeout is 30 seconds and
+its writer admits a commit within 60 seconds, but ClickHouse can judge that block and hold it while its slot is
+taken by another writer. After collection removes the old slot and its token and the stage is past the two-hour
+cutoff, the held block can still publish a receipt naming bytes that were removed. Moving or waiting past the
+floors alone does not fence that block.
+
+Separately, a standalone pass cannot guarantee exclusion merely by taking Manure's five-minute renewable payload
+lease. After a renewal failure the lease can expire while an uncancelable removal still waits for a mutation;
+the pass could then issue further deletes beside a newly admitted server. A future solution must fence such
+late publication and keep the necessary exclusion through the last delete, not just through admission to a pass.
 
 **PostgreSQL store payloads.** `manure.storage.postgres` contains the payload adapter; the existing PostgreSQL
 metadata adapter stays in `manure`. The `manure` migration ledger creates `payload_versions`, `payload_entries`

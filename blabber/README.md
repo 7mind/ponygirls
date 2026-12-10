@@ -685,9 +685,9 @@ meaning with a configured embedding endpoint (design section 8; rulings R37 to R
     count it in `pending`, and no vector of the earlier manifest is ranked; Lexical is unaffected. A first adoption
     of the space the index was built under already (a deployment that declared it before this record existed, or
     that switches from a declared to a reported identity with the same seven values) embeds nothing again. What the
-    store holds under an earlier manifest is not served, and the change removes none of it. What goes at all is
-    the shared index's own: on PostgreSQL a message's published vectors when it is published again, on ClickHouse
-    nothing (`shared/retrieval-clickhouse/README.md`, "Nothing is collected"), and on both what retention purges.
+    store holds under an earlier manifest is not served. PostgreSQL removes a message's published vectors when it is
+    published again. On ClickHouse, collection removes superseded rows and their unnamed stages once their floors allow
+    it (see "Collection"). Retention purges expired messages from the index on both stores.
   - *While the server runs*, the binding of the service to that manifest lasts as long as the process. When the
     service starts to report another manifest (a rollout of the model server), the server holds: `blabber: embedding
     service reports another manifest bound=… reported=… model="…" revision="…" dimensions=…: embedding is held;
@@ -1175,14 +1175,48 @@ kills and starts the suites' server under a serving process, unless it says othe
   admission, on PostgreSQL too (inferred, not run).
 - What the engine's own fault does is the row `serve` above: that process ends, by itself.
 
+### Collection
+
+With `storage: clickhouse`, the serving writer runs one collection pass ten minutes after it starts serving and ten
+minutes after each pass ends. Ten minutes is the normal slot horizon: eligible versions wait at most one more
+interval if passes keep up, without running a mutation for every write. The pass removes superseded versions, old
+tombstones and headers in `control`, and old stages that no remaining row names from `retrieval_chunks_v3`,
+`retrieval_parked_v3` and every `retrieval_vectors_<dimensions>` table in the database, including old dimensions.
+The staging horizon is one hour; its safety margin makes stages eligible after two hours at the production bounds.
+Stages from engines that predate timestamped stage IDs are not collected. A pass does not erase live rows,
+logical history the application still keeps, backups or detached parts. Mutations rewrite whole parts; allow
+disk space for another copy of the largest affected part.
+
+The floor's unit joins the normal background writer queue. Passes do not overlap in the process. A stopping service
+waits for the pass in progress before closing the engine. The ten-minute cutoff is per mutation wait, not per pass;
+a running pass can outlast an operator's stop timeout. A completed pass logs `Collected.line`: floors, conflict
+and removal counts, timings, `unfinished` tables and `ended` mutations. On `floorConflicts` the engine can finish at
+the recorded floor without moving it. An unfinished or ended mutation stops that table's work for this pass; the
+other tables continue. A failing statement stops the pass and logs a sanitized failure class, as does the first
+pass refused `store-unavailable` after a ClickHouse restart. All of these wait for the next scheduled pass; there
+is no service-level retry loop. A fatal store fault still stops the service as before.
+
+`blabber-server collect-store CONFIG.json` runs one pass on an already migrated ClickHouse store, without serving,
+and prints the same report to stdout (including partial results for `unfinished` or `ended`); errors go to stderr
+with a nonzero exit. Beside a writing process it may remove at the recorded floor without moving it. The serving
+writer's schedule is what normally advances the floor. Use one writer and stop older binaries before upgrading to
+layout 4; do not start an older binary on an upgraded store.
+
+The pass needs `ALTER DELETE` on `control` and every staged table (or on the service database) and `SELECT ON
+system.mutations`. The managed ClickHouse provider deliberately grants neither: mutation rights there would let
+one tenant read other tenants' rows during a delete. On that provider, or any other user missing a grant, the
+schedule and command name each missing privilege as `collection-not-permitted`; deleted data stays until the
+missing privileges are granted. The service keeps serving and checks again at the normal interval. Do not grant
+mutation rights to a tenant on a shared provider server; use an isolated server where the service can hold them.
+See [the engine's collection rules](../shared/clickhouse-runtime/README.md#collection).
+
 **What is not there yet: not for production.**
 
-- **The engine does not collect** (X1): every pull, post and read mark leaves row versions that every later read of
-  the room pays for ("Nothing that is replaced or deleted is collected yet" below), and the text of an expired
-  message stays in the table's files.
+- **Collection cannot run on the managed provider**: the necessary privileges are deliberately withheld (see
+  "Collection"). Without them, rewritten rows accumulate and expired data stays in ClickHouse.
 - **The keys of one ClickHouse server are not isolated from each other** (`nix/clickhouse/README.md`): a database of
   Blabber on a server that other services share is readable by whoever holds another key of that server, and a cold
-  copy of that server's state holds every message past its retention.
+  copy of that server's state can retain messages past their retention independently of collection.
 - **The reads are as the storage's first slice left them.** The room list and the members' read are a statement a
   room, a search page reads each of its hits, and a person's report is a unit in the queue of units that write at
   every ping of a tab, written or not (S2-B4). The pull in two parts and the admissions are built ("The pull, in
@@ -1280,7 +1314,7 @@ installing unit.
 
 | Kind | Key | Holds |
 |---|---|---|
-| `blabber.layout` | `version` | the layout's number (3), the size of a bucket of messages and the largest `limits.bodyBytes` the store was migrated with |
+| `blabber.layout` | `version` | the layout's number (4; 3 before collection), the size of a bucket of messages and the largest `limits.bodyBytes` the store was migrated with |
 | `blabber.room`, `blabber.head` | the room | the room; its head alone, because every post rewrites it |
 | `blabber.counter` | `participant` | the next participant id |
 | `blabber.participant`, `blabber.seen` | room, owner, and the session key or `human` | a participant's description, with a count of its writes that are no acknowledgement; what acknowledgements write of it, alone and without a body, because every pull rewrites it |
@@ -1387,16 +1421,16 @@ counted nothing else; its ten rows of such bodies were 70 MiB.
 - **The background's reads have an admission of their own** (8 at once in a serving process): the live hints' reads
   and retention's read of the room ids wait there, or are refused as the engine's admissions refuse, before they
   take a reader's place; the background's units that write are in the one queue with the requests'.
-- **Nothing that is replaced or deleted is collected yet** (the engine does not collect): every pull leaves a version
-  of its participant's `blabber.seen` row, and a read of a room's participants reads every version of them.
+- Every pull leaves a version of its participant's `blabber.seen` row, and a read of a room's participants reads
+  every remaining version. Collection removes the old superseded versions where it has privileges.
 
 **Costs**, measured through the service over this storage with production's shape of the store and production's bounds
 of the engine, on an owned server of the pinned ClickHouse on the shared host (128 cores; the 1-minute load was 43 to
 70 while the figures were taken, below 64 when each group began; medians of 30, with the least; the program is
 `blabber.storage.clickhouse.ClickHouseMeasurements` in the test sources). A caller whose credential is a row of the
 accounts (an issued token, a browser session) adds three statements of the account adapter to each unit that judges
-it; these figures are of callers that need none. Every figure holds only until collection exists: the versions that
-pulls leave are read by every read of a room's participants.
+it; these figures are of callers that need none. The figures were measured without collection: every version that
+pulls left was read by every read of a room's participants.
 
 | Operation | 2 participants | 64 active | 64 active and 1 000 that left |
 |---|---|---|---|
@@ -1635,8 +1669,8 @@ profile; loads 29 to 40):
   estimate (N²/8 for a part of 8) are read, 79 million more at N = 10 000, and cost too little a row to be seen.
   **The first pass after downtime** is such a start: its first part of a room read past the room's 10 000 deleted
   rows in 40 ms (104 000 rows read). What made a backlog long was the part of 8, 17.8 ms a message where a part of
-  256 is 0.5 ms. Nothing is collected yet: every deleted row stays in the log, a version and a delete, until the
-  engine collects.
+  256 is 0.5 ms. These measurements were made without collection: the expired versions and their tombstones were
+  still in `control`.
 
 *The worker's queue and a message that expires.* A message's source expires with its retention (its creation plus
 the room's `retentionDays`): from then on no search finds it and no claim takes its job. Retention deletes the message

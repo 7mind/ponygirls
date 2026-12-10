@@ -70,7 +70,11 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     *
     * The same unit validates or binds the index's lexical layout (`ClickHouseRetrieval.migrate`). An earlier
     * index is refused as a configuration fault, and the service layout and activity binding are not written.
-    * The service's own layout can still be raised from 2 where the index is empty or compatible. */
+    * The service's own layout can still be raised from 2 or 3 where the index is empty or compatible: layout 4
+    * marks a store that can be collected, which a binary that predates collection must not open.
+    *
+    * No process of an earlier binary runs beside this call or after it: the module's units stop it first, and by
+    * hand it is the operator's rule. */
   def migrate(activityProjectId: String): IO[Unit] = IO(QualifiedId.encodeComponent(activityProjectId)) *> engine.createTables(retrieval.tables) *> engine.write { view =>
     ClickHouseStorage.laidOut(view)
     ClickHouseStorage.settled(view, HaystackKinds.ActivityKey, activityProjectId, "activity namespace mismatch")
@@ -225,7 +229,7 @@ object ClickHouseStorage {
     view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
       case None => view.put(current)
       case Some(body) if body == current.body => ()
-      case Some(body) if body == HaystackKinds.PreviousLayout.toString => view.put(current)
+      case Some(body) if body == HaystackKinds.PreviousLayout.toString || body == HaystackKinds.BeforeCollection.toString => view.put(current)
       case Some(body) if body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
       case Some(body) if HaystackKinds.retiredLayout(body) => throw left(view)
       case Some(_) => throw Fault("config", UnknownLayout)
