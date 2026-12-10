@@ -1503,6 +1503,101 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       }
     }
   )
+
+  // ---- The many small sessions (unit MF, ruling 3: the gate of the count asks for the recorded pieces) ----
+
+  /** More sessions than the 1,000 by which the count's gate judged a filter before ruling 3, of so few pieces each
+    * that all of them together are within the product's exact bound. */
+  private val smallSessions=1001
+  private val smallPieces=21
+  /** [[smallSessions]] sessions of owner `a` in the project `small`, [[smallPieces]] pieces each, and nothing else,
+    * planted by SQL as [[PieceArchive.plant]] plants its groups: the pieces on a spiral around the query's vector,
+    * in the order of their sessions and places, each with a text of its own; a search row of the form `text`
+    * written without a vector; a thousand places a transaction. No generation has a row of
+    * `ch_generation_lineage`: no publication recorded a number of pieces here. Returns the sessions. */
+  private def small(s: PostgresStore): List[UUID] = {
+    val base=Fixtures.snapshot()
+    val metadata=Wire.encode(Metadata.codecJson,base.metadata.copy(tags=Nil)).noSpaces
+    val source=Wire.encode(SourceIdentity.codecJson,base.source).noSpaces
+    val chunk=Wire.encode(Chunk.codecJson,Chunk(new UUID(0,0),new UUID(0,0),"","",Nil,Nil,0.0)).noSpaces
+    val total=smallSessions*smallPieces
+    val (gap,atOnce)=(2000,1000L)
+    s.db.transaction { c =>
+      Sql.exec(c,s"""CREATE TABLE piece_small AS SELECT n,o,place,md5('piece-small-source-'||n)::uuid AS sid,md5('piece-small-generation-'||n)::uuid AS gid,md5('piece-small-chunk-'||place)::uuid AS cid,
+          ${1.3/math.sqrt(total.toDouble+gap)}*sqrt(place+$gap) AS theta,place*2.399 AS turn
+        FROM (SELECT n,o,row_number() OVER(ORDER BY n,o) AS place FROM generate_series(0,${smallSessions-1}) n CROSS JOIN generate_series(0,${smallPieces-1}) o) numbered""")
+      Sql.exec(c,"INSERT INTO ch_sources(id,owner,source_key,revision,published,tombstone) SELECT DISTINCT sid,'a','piece-small-'||n,1,gid,false FROM piece_small")
+      Sql.exec(c,"INSERT INTO ch_revisions(session_id,revision,snapshot) SELECT DISTINCT sid,1,'{}'::jsonb FROM piece_small")
+      Sql.exec(c,"""INSERT INTO ch_revision_info(session_id,revision,metadata,source,completion,redacted,message_count)
+        SELECT DISTINCT sid,1,jsonb_set(jsonb_set(?::jsonb,'{title}',to_jsonb('small '||n)),'{project}',to_jsonb('small'::text)),?::jsonb,'Quiescent',false,1 FROM piece_small""",metadata,source)
+      Sql.exec(c,"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format,retired) SELECT DISTINCT gid,sid,1,?,'ContextAwareProblems',false FROM piece_small",s.config.profile)
+    }
+    val served=form match { case SpaceForm.Text => "NULL::vector"; case SpaceForm.Piece => "ch.embedding" }
+    try (1L to total.toLong by atOnce).foreach { from =>
+      s.db.transaction { c =>
+        Sql.exec(c,"""INSERT INTO ch_chunks(id,generation,value,document,embedding,ordinal)
+          SELECT cid,gid,?::jsonb||jsonb_build_object('id',cid,'sessionId',sid,'text','needle small '||place),''::tsvector,ARRAY[cos(theta),sin(theta)*cos(turn),sin(theta)*sin(turn)]::vector,o FROM piece_small WHERE place>=? AND place<? ORDER BY place""",chunk,from,from+atOnce)
+        Sql.exec(c,s"INSERT INTO ch_search_chunks(id,generation,session_id,revision,profile,document,embedding,ordinal) SELECT ch.id,ch.generation,g.session_id,g.revision,g.profile,ch.document,$served,ch.ordinal FROM piece_small f JOIN ch_chunks ch ON ch.id=f.cid JOIN ch_generations g ON g.id=ch.generation WHERE f.place>=? AND f.place<? ORDER BY f.place",from,from+atOnce)
+        PostgresAdapter.settled(c,s.config)
+      }
+    } finally s.db.transaction { c => Sql.exec(c,"DROP TABLE IF EXISTS piece_small"); () }
+    s.db.transaction { c =>
+      Sql.one(c,"SELECT gin_clean_pending_list(?::regclass)",Database.wordIndex)(_.getLong(1))
+      Sql.exec(c,"ANALYZE")
+    }
+    val sessions=s.db.transaction(c => Sql.rows(c,"SELECT id FROM ch_sources WHERE source_key LIKE 'piece-small-%' ORDER BY id")(uuid(_,1)))
+    assertEquals((sessions.size,count(s,"SELECT count(*) FROM ch_search_chunks"),count(s,"SELECT count(*) FROM ch_search_words"),count(s,"SELECT count(*) FROM ch_generation_lineage")),(smallSessions,total,total,0))
+    sessions
+  }
+  /** A count's row, as a read takes it: the pieces counted, and what the statement says of its gate. */
+  private def countRow(s: PostgresStore,statement: SearchStatement): (Long,Boolean) = s.db.transaction(c => Sql.one(c,statement.sql,statement.args*)(r => (r.getLong(1),r.getBoolean(2))).get)
+  /** `work`, while the published generation of each of `sessions` has a row of `ch_generation_lineage` that says
+    * `pieces` pieces, as a publication records the number of its generation's pieces (PassageStorage.writeLineage);
+    * the rows are taken out afterwards. The table's statistics are taken with the rows and without them. */
+  private def recording[A](s: PostgresStore,sessions: Iterable[UUID],pieces: Long)(work: => A): A = {
+    s.db.transaction { c =>
+      assertEquals(Sql.exec(c,"INSERT INTO ch_generation_lineage(generation,parent,last_window,cut,pieces) SELECT s.published,NULL,NULL,NULL,? FROM ch_sources s WHERE s.id=ANY(?::uuid[])",pieces,literal(sessions)),sessions.size)
+      Sql.exec(c,"ANALYZE ch_generation_lineage")
+    }
+    try work finally s.db.transaction { c =>
+      Sql.exec(c,"DELETE FROM ch_generation_lineage l USING ch_sources s WHERE l.generation=s.published AND s.id=ANY(?::uuid[])",literal(sessions))
+      Sql.exec(c,"ANALYZE ch_generation_lineage"); ()
+    }
+  }
+
+  cases("the many small sessions",small)(
+    "unit MF (the medium filter), ruling 3, many small sessions: a filter that admits more than 1,000 sessions whose pieces are within the product's exact bound, here 1,001 sessions of 21 pieces under one project, each with the number of its pieces recorded, is counted whole and ranked exactly, with no walk of a vector index; its leg is the 1,000 nearest admitted pieces in the order of distance, session, place and id" -> { (s,f) => reading(s) { reads =>
+      val built=admission(s,"a",project("small"))
+      val every=oracle(s,"a",project("small"))
+      assertEquals((admittedRows(s,built).keySet,every.size,every.map(_.session).toSet),(f.toSet,smallSessions*smallPieces,f.toSet),"the fixture")
+      recording(s,f,smallPieces) {
+        assertEquals(countRow(s,retrieval(s).count(built,stored(s))),((smallSessions*smallPieces).toLong,true),"the count's row under the product's budget")
+        val (sent,leg)=reads.sent(SemanticLegBudget.production,built,semantic)
+        assertEquals(sent,List("count","Sessions"))
+        assertEquals(leg,Right(every.take(window)))
+      }
+    }},
+    "unit MF (the medium filter), ruling 3, the gate stops: where the publications of the same 1,001 sessions recorded 1,000 pieces each, the count's gate reads the admitted relation as far as the session that takes the sum of the recorded numbers past the product's 125,000 and no farther, at most 127 sessions in one scan; the count then stops at 20,001 and the set is walked; planned with values and generic, under 64 MB and 4 MB" -> { (s,f) => reading(s) { reads =>
+      val form=stored(s); val module=retrieval(s)
+      val built=admission(s,"a",project("small"))
+      val said=1000
+      // The sessions whose numbers take the sum past the bound, and the one that the window's node reads ahead.
+      val needed=SemanticLegBudget.production.exactScanChunks/said+1+1
+      assertEquals((admittedRows(s,built).size,needed),(smallSessions,127),"the fixture")
+      recording(s,f,said) {
+        assertEquals(countRow(s,module.count(built,form)),(ponygirls.retrieval.CandidatePolicy.exactScanChunks+1L,false),"the count's row under the product's budget")
+        val (sent,leg)=reads.sent(SemanticLegBudget.production,built,semantic)
+        assertEquals((sent,leg.map(_.size)),(List("count","Index"),Right(window)))
+        for((generic,memory) <- kinds) {
+          val label=s"generic $generic, $memory"
+          val executed=plan(s,module.count(built,form),"",generic,memory)
+          val read=of(RankedSearches.placed(executed),"gate").filter(node => str(node,"CTE Name")=="admitted")
+          assertEquals(read.map(loops),List(1L),s"$label: the gate reads admitted by one scan, executed once\n$executed")
+          assert(read.forall(node => num(node,"Actual Rows")<=needed),s"$label: the gate's scan of admitted returned ${read.map(node => num(node,"Actual Rows")).mkString(", ")} of the $smallSessions sessions, more than $needed\n$executed")
+        }
+      }
+    }}
+  )
 }
 class PieceRetrievalTest extends PieceRetrievalCases(SpaceForm.Text)
 class PieceRetrievalPieceTest extends PieceRetrievalCases(SpaceForm.Piece)
