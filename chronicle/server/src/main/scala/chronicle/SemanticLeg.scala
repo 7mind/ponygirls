@@ -11,13 +11,14 @@ import ponygirls.runtime.ServerTimeout
   *
   * `exactScanChunks`: the pieces up to which a visible set is ranked exactly, in the place of a walk of the index
   * where the set is counted first, and in the place of the second pass where a walk came back short.
-  * `gateSessions`, `gatedScanChunks`: the count that precedes a walk is sent by every request under a filter, so
-  * where the filter admits more than `gateSessions` sessions it stops at `gatedScanChunks`+1, and a set within
-  * `gatedScanChunks` is ranked exactly. `completedScanChunks`: the pieces up to which a leg that is still short
-  * after its second pass is ranked exactly ([[SemanticLeg.complete]]); a budget in which it is no more than the
-  * exact bound completes nothing. */
-final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,secondScanTuples: Int,secondScanMemoryMultiplier: Int,secondPassMillis: Int,gateSessions: Int,gatedScanChunks: Int,completedScanChunks: Int) {
-  Check(firstScanTuples>=1 && exactScanChunks>=0 && secondScanTuples>=firstScanTuples && secondScanMemoryMultiplier>=1 && secondPassMillis>=1 && gateSessions>=0 && gatedScanChunks>=0 && completedScanChunks>=0,
+  * `gatePieces`, `gatedScanChunks`: the count that precedes a walk is sent by every request under a filter, so
+  * where the pieces that the publications of the filter's sessions recorded under the served embedding space sum
+  * to more than `gatePieces` it stops at `gatedScanChunks`+1, and a set within `gatedScanChunks` is ranked
+  * exactly. `completedScanChunks`: the pieces up to which a leg that is still short after its second pass is
+  * ranked exactly ([[SemanticLeg.complete]]); a budget in which it is no more than the exact bound completes
+  * nothing. */
+final case class SemanticLegBudget(firstScanTuples: Int,exactScanChunks: Int,secondScanTuples: Int,secondScanMemoryMultiplier: Int,secondPassMillis: Int,gatePieces: Int,gatedScanChunks: Int,completedScanChunks: Int) {
+  Check(firstScanTuples>=1 && exactScanChunks>=0 && secondScanTuples>=firstScanTuples && secondScanMemoryMultiplier>=1 && secondPassMillis>=1 && gatePieces>=0 && gatedScanChunks>=0 && completedScanChunks>=0,
     "config","invalid semantic leg budget")
 }
 object SemanticLegBudget {
@@ -31,12 +32,26 @@ object SemanticLegBudget {
     * 3.3 to 3.9 s. 125,000 pieces are about 2.5 s of exact ranking, half of the shortest statement deadline that a
     * search meets (5 s), and about where the two routes cross on an archive of 6.8 million pieces. */
   val exactPieces = 125000
-  /** The admitted sessions up to which the count before a walk is taken to [[exactPieces]]. Measured on production
-    * (2026-12-09): under the two largest projects a count to 125,001 takes 0.25 to 0.47 s where the count to 20,001
-    * takes 0.03 to 0.05 s, on every request. The projects within about 300,000 pieces have at most 662 sessions;
-    * the two above have 1,276 and 6,993. An estimate of a filter's size, not a bound: a filter that it misjudges is
-    * walked, and completed where the walk comes back short. */
-  val gateSessions = 1000
+  /** The sum, over a filter's sessions, of the pieces that their publications recorded under the served embedding
+    * space up to which the count before a walk is taken to [[exactPieces]]: that bound itself, so that the long
+    * count is sent where the recorded numbers say that the set can be within the bound, and nowhere else.
+    * Measured on production (2026-12-09): under the two largest projects a count to 125,001 takes 0.25 to 0.47 s
+    * where the count to 20,001 takes 0.03 to 0.05 s, on every request. The limit was first chosen by the number of
+    * the filter's sessions (1,000), which made every count read the whole relation of the admitted sessions (about
+    * 200 ms of a count under a project of 663 sessions) and took a filter of many small sessions for a large one.
+    * Measured on production (2026-12-10, read-only, one reader, a diagnostic statement that puts this gate around
+    * the count of before): in the seven projects read the recorded numbers of the served space summed to the
+    * visible pieces exactly; the count took 43 ms under a project of 663 sessions where it took 38 to 39 without a
+    * gate, 58 to 66 ms under one of 1,281 sessions where it took 20, and 113 to 121 ms under one of 7,113 sessions
+    * where it took 23 to 27. The sum itself cost 1.5 ms there: the rest is the relation of the admitted sessions,
+    * which the gate reads as far as the sum needs (135 sessions) and the count alone 19 sessions far.
+    *
+    * An estimate that chooses the count's limit and nothing else: no constraint holds a recorded number equal to
+    * the search rows, and a publication of a release before the number was recorded (migration 028) has none and
+    * counts as none. Where the numbers say less than the rows the count runs to the larger limit; where they say
+    * more it stops at the smaller one, and a set above that is walked, and completed where the walk comes back
+    * short. The count decides in every case. */
+  val gatePieces = exactPieces
   /** The pieces up to which a leg that is still short after its second pass is ranked exactly (the same decision):
     * about 10 s at the measured rate of 16 to 20 µs a piece, a third of the 30 s of a session's statement timeout
     * and of the web's statement deadline. Under an admitted read's 5 s a statement the ranking of more than about
@@ -45,10 +60,10 @@ object SemanticLegBudget {
   /** The first pass is today's scan; a visible set of at most `exactScanChunks` is ranked exactly, before a walk
     * where it is counted first and after a short one otherwise; a larger one by an iterative scan of up to
     * 1,000,000 index entries with 64 times `work_mem` of scan memory (≈ 200 B per entry) for at most 5 s, which
-    * completes ≈ 600,000 rejected entries ahead of the visible ones; under a filter that admits more than
-    * `gateSessions` sessions the set is ranked exactly before a walk up to the shared exact bound, as it was; a
-    * leg that the second pass leaves short is ranked exactly up to `completedScanChunks`. */
-  val production: SemanticLegBudget = SemanticLegBudget(CandidatePolicy.maxScanTuples,exactPieces,1000000,64,5000,gateSessions,CandidatePolicy.exactScanChunks,completedPieces)
+    * completes ≈ 600,000 rejected entries ahead of the visible ones; under a filter whose sessions' recorded
+    * pieces sum to more than `gatePieces` the set is ranked exactly before a walk up to the shared exact bound, as
+    * it was; a leg that the second pass leaves short is ranked exactly up to `completedScanChunks`. */
+  val production: SemanticLegBudget = SemanticLegBudget(CandidatePolicy.maxScanTuples,exactPieces,1000000,64,5000,gatePieces,CandidatePolicy.exactScanChunks,completedPieces)
 }
 
 /** How one execution evaluates a leg: through the HNSW index (the first pass, or the second pass's iterative scan under
@@ -93,13 +108,14 @@ private[chronicle] object SemanticLeg {
   /** A leg whose visible set was counted before its first execution (a leg under a filter,
     * docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.8): `visible` of it, counted up to [[visibleCap]]
     * of `exact`, the exact bound that the count was taken against: the budget's `exactScanChunks`, or its
-    * `gatedScanChunks` where the count's statement found more admitted sessions than `gateSessions`. The statement
-    * says which limit it applied, and the caller gives the bound of that limit: a count that stopped at its limit
-    * is above that bound, and is never read as a set within another. `execute(pass)` runs the statement with the
-    * leg in that pass, `rows` reports the leg's rows, `recount(cap)` counts the set again up to `cap`. A set of at
-    * most `exact` is ranked exactly, and no index pass is sent. A larger one goes through the index, and where the
-    * leg came back short it is run again and completed as [[complete]] does ([[again]]). A leg that is short in
-    * its last execution fails the request: never a silently partial window. */
+    * `gatedScanChunks` where the count's statement found that the pieces which the admitted sessions' publications
+    * recorded sum to more than `gatePieces`. The statement says which limit it applied, and the caller gives the
+    * bound of that limit: a count that stopped at its limit is above that bound, and is never read as a set within
+    * another. `execute(pass)` runs the statement with the leg in that pass, `rows` reports the leg's rows,
+    * `recount(cap)` counts the set again up to `cap`. A set of at most `exact` is ranked exactly, and no index pass
+    * is sent. A larger one goes through the index, and where the leg came back short it is run again and completed
+    * as [[complete]] does ([[again]]). A leg that is short in its last execution fails the request: never a
+    * silently partial window. */
   def counted[A](c: Connection,budget: SemanticLegBudget,visible: Long,exact: Int)(recount: Int => Long)(execute: LegPass => A)(rows: A => Long): A =
     if(visible<=exact) {
       val only=execute(LegPass.Exact)

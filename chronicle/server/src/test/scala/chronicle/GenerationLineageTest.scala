@@ -602,14 +602,14 @@ abstract class GenerationLineageCases(form: SpaceForm) extends munit.FunSuite {
     // The leg comes back short (the control below holds that), and the second pass is exact (visible set within
     // the exact limit) or the wider index scan (exact limit 0). Under production's budget ("index") the first pass
     // goes on to the visible rows and is whole.
-    val passes=List("index"->SemanticLegBudget.production,"exact"->SemanticLegBudget(1,10000,10000,64,5000,SemanticLegBudget.gateSessions,10000,10000),"wider"->SemanticLegBudget(1,0,10000,64,5000,SemanticLegBudget.gateSessions,0,0))
+    val passes=List("index"->SemanticLegBudget.production,"exact"->SemanticLegBudget(1,10000,10000,64,5000,SemanticLegBudget.gatePieces,10000,10000),"wider"->SemanticLegBudget(1,0,10000,64,5000,SemanticLegBudget.gatePieces,0,0))
     // That each label's pass runs is proved twice. By a control: under a budget without an exact ranking and with a
     // second scan no wider than the first, the search is refused as incomplete, so the first pass through the index
     // is short on this fixture, and so is the control's second execution, the index pass again under that budget (a
     // fault of the second index execution that does not depend on the budget's size shows there too). And by what
     // each search sent (`r`'s pool keeps it): the executions of its page statement, each as the index pass or the
     // exact one, and the scan budgets set before and between them.
-    val control=SemanticLegBudget(1,0,1,64,5000,SemanticLegBudget.gateSessions,0,0)
+    val control=SemanticLegBudget(1,0,1,64,5000,SemanticLegBudget.gatePieces,0,0)
     def scanBudget(tuples: Int): String = s"SET LOCAL hnsw.max_scan_tuples = $tuples"
     /** What the search of a label sends under its budget: the policy's scan budget and the first pass's, the index
       * pass, and then nothing more ("index"), the exact pass ("exact"), or the second pass's scan budget and the

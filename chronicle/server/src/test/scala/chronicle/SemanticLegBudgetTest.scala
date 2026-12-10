@@ -23,7 +23,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
   override val munitTimeout=2.minutes
   private val query=List(1.0,0.0,0.0)
   private val exactLimit=50
-  private val budget=SemanticLegBudget(1,exactLimit,10000,64,5000,SemanticLegBudget.gateSessions,exactLimit,exactLimit)
+  private val budget=SemanticLegBudget(1,exactLimit,10000,64,5000,SemanticLegBudget.gatePieces,exactLimit,exactLimit)
   /** The chunks of each of the two hidden sessions: one batch of the index scan, so that the two hold twice a batch. */
   private val hiddenChunks=CandidatePolicy.efSearch
   private final case class Shared(config: Config,db: Database,archive: PostgresArchive,hidden: List[UUID],main: List[UUID],rare: List[UUID]) {
@@ -110,7 +110,7 @@ abstract class SemanticLegBudgetCases(form: SpaceForm) extends munit.FunSuite {
   }
 
   test("Blackbox-GoodCommunication: under a scope a semantic leg depends on no vector scan and no budget: where the unscoped and the filtered search fail unavailable, a scope answers, semantic and hybrid") {
-    val s=shared; val index=s.search(SemanticLegBudget(1,0,1,64,5000,SemanticLegBudget.gateSessions,0,0))
+    val s=shared; val index=s.search(SemanticLegBudget(1,0,1,64,5000,SemanticLegBudget.gatePieces,0,0))
     // No exact fallback and no wider pass: a leg that the first scan does not fill fails, the narrow filter's too.
     unavailable(index.search("a",semantic(SearchMode.Semantic,None),Some(query)))
     unavailable(index.search("a",semantic(SearchMode.Semantic,Some("rare")),Some(query)))

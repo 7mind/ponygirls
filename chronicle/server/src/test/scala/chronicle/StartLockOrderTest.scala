@@ -250,7 +250,7 @@ final class StartLockOrderTest extends munit.FunSuite {
   /** A budget whose first pass meets one tuple (SemanticLegBudgetTest's device): beside another owner's pieces nearest
     * the query a leg through the index of the search rows comes back short, and the transaction goes on to the count
     * of the visible set and the exact pass. */
-  private val onePass=SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gateSessions,50,50)
+  private val onePass=SemanticLegBudget(1,50,10000,64,5000,SemanticLegBudget.gatePieces,50,50)
   /** What the reads below read: two sessions of another owner whose pieces are nearest the query, twice a batch of the
     * index's scan; a session of the reader with three stored pieces, farther; a session of the reader that the worker
     * published. Returns the reader's two sessions. */
