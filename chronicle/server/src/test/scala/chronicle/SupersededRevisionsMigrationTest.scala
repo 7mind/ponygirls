@@ -89,11 +89,16 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
     assertEquals((flag(config),index(config),ledger(config),rows(config)),(made,built,1L,(0L,0L)))
   }}
 
-  test("FR (h): a start on an archive that the release before left makes both without rewriting the table: every row that exists is unmarked, and none has a new version") { started { (config,db) =>
+  test("FR (h): a start on an archive that the release before left makes both without rewriting the table: every row that exists is unmarked, the rows below a publication too (the migration marks none), and none has a new version") { started { (config,db) =>
     earlier(config)
     assertEquals((flag(config),index(config),ledger(config)),(None,None,0L))
     // The release before writes its rows on such a database: the insert names no flag.
-    ingested(config,db,3,4)
+    val sessions=ingested(config,db,3,4)
+    // One of the sessions is published at its head, as that release leaves a published session: three of its rows
+    // lie below its publication, which is what a marking marks. The migration is no marking.
+    admin(config,s"INSERT INTO ch_generations(id,session_id,revision,profile,passage_format) VALUES('${UUID.randomUUID()}','${sessions.head}',4,'${config.profile}','ContextAwareProblems')",
+      s"UPDATE ch_sources SET published=(SELECT id FROM ch_generations WHERE session_id='${sessions.head}') WHERE id='${sessions.head}'")
+    assertEquals(count(config,"SELECT count(*) FROM ch_revision_info r JOIN ch_sources s ON s.id=r.session_id JOIN ch_generations g ON g.id=s.published WHERE r.revision<g.revision"),3L)
     val (before,file)=(versions(config),count(config,"SELECT pg_relation_filenode('ch_revision_info')::bigint"))
     assertEquals(before.size,12)
     db.initialize()
