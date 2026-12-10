@@ -11,6 +11,9 @@ import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.util.control.NonFatal
 
 private[mongodb] object StagedWrites {
+  val CarryLeaves = 32
+  val CarryRows: Int = CarryLeaves * StagedView.PageRows
+
   // Incarnation guard, head, immutable identity, old stage and description, and both work records.
   val SwitchDocuments = 7L
   val SwitchBytes: Long = SwitchDocuments * StagedView.HeaderBytes
@@ -147,10 +150,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   }
 
   def beginStage(spec: StageSpec)(observed: => Option[ManifestAuthority]): StageToken = access {
-    if (spec.parent.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.CarriedRangesNotImplemented)
     SourceAdmission.checkKey(spec.source); opaque(spec.version); opaque(spec.authority.build); spec.authority.claim.foreach(opaque)
     spec.owners.foreach(SourceAdmission.checkKey); spec.admissionOwner.foreach(SourceAdmission.checkKey)
-    spec.expected.foreach(valid); spec.replaces.foreach(token); token(spec.description)
+    spec.expected.foreach(valid); spec.parent.foreach(valid); spec.replaces.foreach(token); token(spec.description)
     invalid(spec.chunkCount >= 0 && spec.chunkCount <= RetrievalUnit.MaxSourceChunks, "invalid manifest chunk count")
     invalid(spec.contentDigest.length == 64 && spec.contentDigest.forall(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')), "invalid manifest digest")
     live(spec.source, spec.incarnation)
@@ -170,19 +172,31 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
         stageToken(s.nested("token"))
       case None =>
         conflict(!registered.exists(_.flag("installed")) && previous == spec.replaces, "manifest attempt expectation changed")
-        conflict(installed(spec.source).map(rootHead) == spec.expected, "expected manifest head or metadata changed")
+        val current = installed(spec.source)
+        conflict(current.map(rootHead) == spec.expected, "expected manifest head or metadata changed")
         val meta = description(spec.description)
         conflict(spec.description.source == spec.source && spec.description.incarnation == spec.incarnation &&
           meta.nested("target").document == target(DescriptionTarget.Install(spec.version, spec.expected, spec.owners)), "description targets another installation")
         conflict(meta.textOption("assigned").isEmpty, "description already belongs to an attempt")
         stillLive(policyOf(spec.owners) == meta.text("policy"), "description owner policy changed")
+        val parent = spec.parent.map { named =>
+          val head = current.filter(h => rootHead(h).pin == named && life(h.nested("incarnation")) == spec.incarnation)
+            .getOrElse(throw RetrievalError("conflict", "manifest parent is not current in this incarnation"))
+          val old = head.nested("identity")
+          conflict(old.texts("owners").toSet == spec.owners && old.textOption("admissionOwner") == spec.admissionOwner,
+            "manifest parent has different owners")
+          RetrievalChecks(mode(old, "mode") == spec.mode && rule(old.nested("rule")) == spec.rule,
+            "config", "manifest parent has incompatible binding")
+          stage(parentToken(spec.source, spec.incarnation, named))
+        }
         val created = StageToken(index.namespace, spec.source, spec.incarnation, spec.version, uuid())
         val stageDoc = row(keys.stage(created), "token" -> stageToken(created), "identity" -> identity, "attempt" -> attemptDoc,
           "policy" -> Doc.text(meta.text("policy")), "progress" -> progress(StageProgress.Empty), "verified" -> BsonNull.VALUE,
           "retired" -> Doc.flag(false))
+        if (parent.nonEmpty) stageDoc.append("parentHeld", Doc.flag(true))
         val binding = row(key, "identity" -> identity, "latest" -> stageToken(created), "installed" -> Doc.flag(false))
         execute(Vector(guard(spec.source, spec.incarnation), put(stageDoc), put(binding), put(changed(meta, "assigned" -> Doc.text(created.id)))) ++
-          held.toVector.flatMap(retireStage(_, retireMetadata = true)))
+          held.toVector.flatMap(retireStage(_, retireMetadata = true)) ++ parent.map(pinParent))
         created
     }
   }
@@ -228,19 +242,32 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     row(keys.piece(origin, slot), fields*) -> vector.map(_.iterator.map(_.toDouble).toList)
   }
   def stagePart(value: StageToken, part: StagePart)(observed: => Option[ManifestAuthority]): StageProgress = access {
-    val (first, chunks, vectors) = part match {
-      case StagePart.Chunks(first, chunks, vectors) => (first, chunks, vectors)
-      case _: StagePart.Carried => throw RetrievalError.unavailable(UnavailableReason.CarriedRangesNotImplemented)
-    }
     val s = guarded(value, observed)
     stillLive(!isCurrent(s, value), "manifest stage has already installed")
-    val immutable = s.nested("identity")
+    part match {
+      case StagePart.Chunks(first, chunks, vectors) => appendChunks(value, s, first, chunks, vectors)
+      case StagePart.Carried(first, count, parentFirst) => appendCarry(value, s, first, count, parentFirst)
+    }
+  }
+  private def appendBounds(s: Stored, first: Int, count: Int): Unit =
+    invalid(count > 0 && first >= 0 && first.toLong + count <= s.nested("identity").int("count"), "invalid manifest part bounds")
+  private def prefixEnd(s: Stored, first: Int): StageProgress = {
+    conflict(Fields.nested(s, "verified").isEmpty, "manifest appends are frozen")
+    val before = progress(s.nested("progress"))
+    conflict(first == before.next, "manifest part is not the next dense append")
+    before
+  }
+  private def rangeRow(root: String, first: Int, count: Int, origin: String, offset: Int, after: StageProgress, summary: StageProgress): BsonDocument =
+    row(keys.range(root, first), "first" -> Doc.int(first), "count" -> Doc.int(count), "origin" -> Doc.text(origin),
+      "offset" -> Doc.int(offset), "progress" -> progress(after), "summary" -> progress(summary))
+  private def appendChunks(value: StageToken, s: Stored, first: Int, chunks: Vector[InputChunk], vectors: Vector[Option[List[Double]]]): StageProgress = {
     val n = chunks.size
-    invalid(n > 0 && first >= 0 && first.toLong + n <= immutable.int("count") && n == vectors.size, "invalid manifest part bounds")
+    appendBounds(s, first, n)
+    invalid(n == vectors.size, "invalid manifest part bounds")
     if (n > PageRows) capacity()
     get(keys.range(value.id, first)) match {
       case Some(held) =>
-        conflict(n == held.int("count"), "manifest part replay differs")
+        conflict(!held.document.containsKey("carry") && n == held.int("count"), "manifest part replay differs")
         val found = all(StagedKeys.scan(keys.pieces(held.text("origin"))).limited(n))
         complete(found.size == n, "manifest origin payload is missing")
         conflict(found.iterator.zip(chunks.iterator.zip(vectors.iterator)).forall { case (p, (c, v)) =>
@@ -248,11 +275,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
         }, "manifest part replay differs")
         progress(held.nested("progress"))
       case None =>
-        conflict(Fields.nested(s, "verified").isEmpty, "manifest appends are frozen")
-        val before = progress(s.nested("progress"))
-        conflict(first == before.next, "manifest part is not the next dense append")
+        val before = prefixEnd(s, first)
         val origin = uuid()
-        val binding = mode(immutable, "mode")
+        val binding = mode(s.nested("identity"), "mode")
         var payloadBytes = 0L
         var after = before
         var summary = StageProgress.Empty
@@ -268,10 +293,102 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
           summary = StageProgress.combine(summary, digest)
           doc
         }.toVector
-        val range = row(keys.range(value.id, first), "first" -> Doc.int(first), "count" -> Doc.int(n), "origin" -> Doc.text(origin),
-          "offset" -> Doc.int(0), "progress" -> progress(after), "summary" -> progress(summary))
+        val range = rangeRow(value.id, first, n, origin, 0, after, summary)
         val physical = row(keys.part(origin), "count" -> Doc.int(n), "references" -> Doc.int(1))
         execute(Vector(guard(value.source, value.incarnation), put(changed(s, "progress" -> progress(after))), put(range), put(physical), insertPages(pieces)))
+        after
+    }
+  }
+
+  private def parentToken(source: String, inc: Incarnation, named: ManifestPin): StageToken =
+    StageToken(index.namespace, source, inc, named.version, named.id)
+  private def pins(s: Stored): Int = {
+    val count = if (s.document.containsKey("pins")) s.int("pins") else 0
+    if (count < 0) bad("pins")
+    count
+  }
+  private def pinParent(s: Stored): Write = {
+    val n = pins(s)
+    if (n == Int.MaxValue) capacity()
+    put(changed(s, "pins" -> Doc.int(n + 1)))
+  }
+  private def pinnedParent(s: Stored, child: StageToken): Option[Stored] = Option.when(s.document.containsKey("parentHeld") && s.flag("parentHeld")) {
+    val named = parentToken(child.source, child.incarnation, pin(s.nested("attempt").nested("parent")))
+    get(keys.stage(named)).filter(p => stageToken(p.nested("token")) == named && pins(p) > 0).getOrElse(bad("parent pin"))
+  }
+  private def releaseParent(s: Stored): Vector[Write] = {
+    val left = pins(s) - 1
+    Vector(put(changed(s, "pins" -> Doc.int(left)))) ++ Option.when(left == 0 && s.flag("retired"))(stageWork(s))
+  }
+  private def interval(from: String, until: String): BsonDocument = Doc("_id" -> Doc("$gte" -> Doc.text(from), "$lt" -> Doc.text(until)))
+  private def pieceSlice(origin: String, start: Int, count: Int): Query =
+    Query(interval(keys.piece(origin, start), keys.piece(origin, start + count))).sorted(StagedKeys.ascending).limited(count)
+
+  private def appendCarry(value: StageToken, s: Stored, logicalFirst: Int, count: Int, parentFirst: Int): StageProgress = {
+    import StagedWrites.{CarryLeaves, CarryRows}
+    appendBounds(s, logicalFirst, count)
+    invalid(parentFirst >= 0, "invalid manifest parent range")
+    if (count > CarryRows) capacity()
+    get(keys.range(value.id, logicalFirst)) match {
+      case Some(held) =>
+        val replay = Option.when(held.document.containsKey("carry"))(Fields.nested(held, "carry")).flatten.filter(r => r.int("count") == count && r.int("parentFirst") == parentFirst)
+          .getOrElse(throw RetrievalError("conflict", "manifest part replay differs"))
+        progress(replay.nested("progress"))
+      case None =>
+        var after = prefixEnd(s, logicalFirst)
+        val parent = pinnedParent(s, value).getOrElse(throw RetrievalError("conflict", "manifest stage has no parent pin"))
+        val end = parentFirst.toLong + count
+        invalid(end <= parent.nested("identity").int("count"), "carried range outside parent")
+        val root = parent.nested("token").text("id")
+        val prefix = keys.ranges(root)
+        val from = keys.range(root, parentFirst)
+        val start = if (parentFirst == 0) from else first(StagedKeys.predecessor(prefix, from))
+          .getOrElse(throw RetrievalError("incomplete-generation", "manifest parent range is missing")).id
+        val leaves = all(Query(interval(start, keys.range(root, end.toInt))).sorted(StagedKeys.ascending).limited(CarryLeaves + 1))
+        if (leaves.size > CarryLeaves) capacity()
+        val origins = scala.collection.mutable.LinkedHashMap.empty[String, (Stored, Int)]
+        val projection = Doc(("slot" +: "vector" +: ChunkFields).map(_ -> Doc.int(1))*)
+        var next = parentFirst
+        val ranges = leaves.map { leaf =>
+          val n = leaf.int("count")
+          val logical = leaf.int("first")
+          val origin = leaf.text("origin")
+          val offset = leaf.int("offset")
+          val (physical, uses) = origins.getOrElse(origin, get(keys.part(origin))
+            .getOrElse(throw RetrievalError("incomplete-generation", "manifest origin is missing")) -> 0)
+          complete(n > 0 && n <= PageRows && logical >= 0 && leaf.id == keys.range(root, logical) &&
+            offset >= 0 && offset.toLong + n <= physical.int("count") && physical.int("count") <= PageRows && physical.int("references") > 0,
+            "invalid stored manifest parent range")
+          val lo = math.max(logical, parentFirst)
+          val hi = math.min(logical.toLong + n, end).toInt
+          complete(lo == next && hi > lo, "manifest parent range is not dense")
+          val startSlot = offset + lo - logical
+          val stopSlot = startSlot + hi - lo
+          val childFirst = after.next
+          var slot = startSlot
+          var summary = StageProgress.Empty
+          rows.foreach(pieceSlice(origin, slot, stopSlot - slot).projected(projection)) { raw =>
+            val p = Stored(Staged, raw)
+            complete(p.int("slot") == slot && p.id == keys.piece(origin, slot), "manifest origin slot differs")
+            val digest = StageProgress.pieceDigest(chunk(p), actualVector(p).map(_.iterator.map(_.toDouble).toList))
+            after = StageProgress.combine(after, digest)
+            summary = StageProgress.combine(summary, digest)
+            slot += 1
+          }
+          complete(slot == stopSlot, "manifest origin payload is missing")
+          origins(origin) = physical -> (uses + 1)
+          next = hi
+          rangeRow(value.id, childFirst, hi - lo, origin, startSlot, after, summary).append("carry", BsonNull.VALUE)
+        }
+        complete(next.toLong == end && after.next == logicalFirst + count, "manifest parent range is not covered")
+        // Only the first leaf accepts replay of this whole offer, even after the parent pin has gone.
+        ranges.head.put("carry", Doc("count" -> Doc.int(count), "parentFirst" -> Doc.int(parentFirst), "progress" -> progress(after)))
+        val references = origins.valuesIterator.map { (physical, uses) =>
+          val refs = physical.int("references")
+          if (refs > Int.MaxValue - uses) capacity()
+          put(changed(physical, "references" -> Doc.int(refs + uses)))
+        }.toVector
+        execute(Vector(guard(value.source, value.incarnation), put(changed(s, "progress" -> progress(after)))) ++ ranges.map(put(_)) ++ references)
         after
     }
   }
@@ -283,14 +400,15 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     val n = range.int("count")
     val lo = range.int("offset")
     complete(range.int("first") == before.next && n > 0 && n <= PageRows && lo >= 0 && lo.toLong + n <= physical.int("count"), "invalid stored manifest range")
-    val pieces = all(StagedKeys.scan(keys.pieces(range.text("origin"))).skipping(lo).limited(n))
+    val pieces = all(pieceSlice(range.text("origin"), lo, n))
     complete(pieces.size == n, "manifest range payload is missing")
     var summary = StageProgress.Empty
     var after = before
     val seen = pieces.zipWithIndex.map { (p, offset) =>
       val c = chunk(p)
       valid(c)
-      complete(p.int("slot") == lo + offset && analyzed(p) == LexicalRule.analyze(c.segments), "mismatched manifest slot or lexical analysis")
+      complete(p.int("slot") == lo + offset && p.id == keys.piece(range.text("origin"), lo + offset) &&
+        analyzed(p) == LexicalRule.analyze(c.segments), "mismatched manifest slot or lexical analysis")
       val vector = actualVector(p)
       binding match {
         case ManifestMode.WordsOnly => complete(vector.isEmpty, "unexpected manifest vector")
@@ -342,7 +460,10 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       if (checked == Int.MaxValue) capacity()
       val next = checked + 1
       val seal = Doc("cursor" -> Doc.int(next), "previous" -> Doc.int(checked), "sealed" -> Doc.flag(done), "progress" -> progress(after), "pairs" -> Doc.int(pairs))
-      execute(Vector(guard(value.source, value.incarnation), put(changed(s, "verified" -> seal)), insertPages(seen)))
+      val released = if (done) pinnedParent(s, value) else None
+      val updated = changed(s, "verified" -> seal)
+      if (released.nonEmpty) updated.remove("parentHeld")
+      execute(Vector(guard(value.source, value.incarnation), put(updated), insertPages(seen)) ++ released.toVector.flatMap(releaseParent))
       SealProgress(next, done)
     }
   }
@@ -423,9 +544,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     Vector(put(row(key, "root" -> Doc.text(old.text("root")), "retired" -> Doc.flag(true))),
       work(keys.descriptionWork(old.text("root")), "description", "key" -> Doc.text(key)))
   }
+  private def stageWork(s: Stored): Write = work(keys.stageWork(s.nested("token").text("id")), "stage", "key" -> Doc.text(s.id))
   private def retireStage(s: Stored, retireMetadata: Boolean): Vector[Write] = if (s.flag("retired")) Vector.empty else {
-    val t = stageToken(s.nested("token"))
-    Vector(put(changed(s, "retired" -> Doc.flag(true))), work(keys.stageWork(t.id), "stage", "key" -> Doc.text(s.id))) ++
+    Vector(put(changed(s, "retired" -> Doc.flag(true)))) ++ Option.when(pins(s) == 0)(stageWork(s)) ++
       (if (retireMetadata) retireDescription(keys.description(descriptionToken(s.nested("attempt").nested("description")))) else Vector.empty)
   }
   private def updatedHead(current: Stored, root: Stored, next: ManifestHead): BsonDocument = changed(current,
@@ -492,7 +613,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     token(value)
     if (fence(value.source) == value.incarnation) get(keys.stage(value)).foreach { s =>
       if (stageToken(s.nested("token")) == value) {
-        conflict(!isCurrent(s, value), "cannot abandon the current manifest stage")
+        conflict(!isCurrent(s, value) && pins(s) == 0, "cannot abandon the current or pinned manifest stage")
         val retirement = retireStage(s, retireMetadata = true)
         if (retirement.nonEmpty) execute(guard(value.source, value.incarnation) +: retirement)
       }
@@ -545,7 +666,12 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     case "detach" =>
       val id = task.text("source")
       val inc = life(task.nested("incarnation"))
-      val effects = first(StagedKeys.scan(keys.stages(id, inc))).map(retireStage(_, retireMetadata = true))
+      val prefix = keys.stages(id, inc)
+      val seek = if (task.document.containsKey("afterStage")) StagedKeys.seek(prefix, task.text("afterStage")) else StagedKeys.scan(prefix)
+      val effects = first(seek).map { s =>
+        // A pinned stage has no queued reclamation yet. Discover its children instead of waiting here.
+        retireStage(s, retireMetadata = true) ++ Option.when(pins(s) > 0)(put(changed(task, "afterStage" -> Doc.text(s.id))))
+      }
         .orElse(first(StagedKeys.scan(keys.descriptions(id, inc))).map(d => if (d.flag("retired")) Vector(erase(d.id)) else retireDescription(d.id)))
         .orElse(first(StagedKeys.scan(keys.identities(id, inc))).map(v => Vector(erase(v.id))))
         .getOrElse(Vector(erase(task.id)))
@@ -560,8 +686,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       }
     case "stage" =>
       val s = get(task.text("key")).filter(_.flag("retired")).getOrElse(bad("stage work"))
-      val root = stageToken(s.nested("token")).id
-      first(StagedKeys.scan(keys.ranges(root))) match {
+      if (pins(s) != 0) bad("pinned stage work")
+      val token = stageToken(s.nested("token"))
+      first(StagedKeys.scan(keys.ranges(token.id))) match {
         case Some(range) =>
           val origin = range.text("origin")
           val part = get(keys.part(origin)).getOrElse(bad("part"))
@@ -576,11 +703,11 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
           }
           (Vector(erase(range.id)) ++ gone) -> (if (refs == 1) 1 else 0)
         case None =>
-          val seen = checkedKeys(root)
+          val seen = checkedKeys(token.id)
           if (seen.nonEmpty) {
             runs(seen).map(batch => Write(batch.size, batch.size, 0L, () =>
               if (unit.in(Staged).deleteAll(queries.keyed(batch)) != batch.size.toLong) bad("seal identities"))) -> 0
-          } else Vector(erase(s.id), erase(task.id)) -> 0
+          } else (Vector(erase(s.id), erase(task.id)) ++ pinnedParent(s, token).toVector.flatMap(releaseParent)) -> 0
       }
     case _ => bad("collection work")
   }
