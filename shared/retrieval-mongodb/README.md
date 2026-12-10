@@ -419,7 +419,8 @@ Construct a handle with the additional final argument `RetrievalLayout.Manifest`
 marker now decides layout as well as rule: Direct keeps exactly the original document; Manifest adds its discriminator
 in the unit of the first layout-bound data. Manifest checks that a namespace without a marker has no Direct sources
 or staged lifetimes. An incompatible open handle refuses `config` on a layout-bound call. Admission facts are shared:
-either handle can set or revoke them, before or after either layout binds, with no rule or layout check and no binding.
+either handle uses the same fact statements and unit admission to set or revoke them, before or after either layout
+binds, with no rule or layout check and no binding.
 Ordinary Direct reads keep their original statements (including the same rule point check), vector conversion and
 ranking. Direct retains its existing documents and jobs. Creating the catalog additionally ensures the empty staged
 collection. The ledger is unrelated to staged versions.
@@ -476,7 +477,8 @@ vector window and delivers pinned bodies, with `pending=0`. Cosine is computed i
 binary32 values widened to binary64, scaling before normalization as in T3 rank; Float16 accepts exactly widened
 half values. Near ties can differ from Direct. The hit visibility check looks up the checked id and its exact origin
 slot, independent of account control. Metadata-only reads do not visit any range or piece payload. Values and facets
-select the admitted current roots, then group, order and count raw buckets in MongoDB. The selected pointers contain
+check pair coverage in MongoDB for every otherwise eligible current root before testing pair predicates, so a missing
+page cannot look like a negative match. They then group, order and count raw buckets in MongoDB. The selected pointers contain
 no raw values. An oversized value cursor or an exact Unicode-folded substring can inspect one raw bucket key at a time;
 no backing page is delivered. For an admitted request, MongoDB measures the selected pointers using the stored T2
 raw-value byte costs plus actual count and facet widths. The callback is charged once; only on acceptance does

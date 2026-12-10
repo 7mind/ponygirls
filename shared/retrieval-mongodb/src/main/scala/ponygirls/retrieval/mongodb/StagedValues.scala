@@ -7,6 +7,7 @@ import ponygirls.retrieval.lexical.LexicalRule
 
 private[mongodb] object StagedValues {
   final case class Root(head: String, pairs: Int)
+  final case class Candidates(roots: Map[String, Root], matchesPairs: String => Boolean)
   private final case class Pointer(root: String, page: String, ordinal: Int, count: Long)
   private final case class Result(pointer: Pointer, facet: Option[(Int, Int)])
   private val ScanRows = 128
@@ -17,7 +18,7 @@ private[mongodb] object StagedValues {
 /** Work only with current metadata roots admitted by the caller's snapshot. Raw bucket grouping,
   * order and count stay on the server. The charge is for the selected pointers, not the backing pages. */
 private[mongodb] final class StagedValues(keys: StagedKeys, time: ReadDeadline.Running,
-  read: Seq[BsonDocument] => Vector[Stored], admitted: (RetrievalScope, ValueCorpus) => Map[String, StagedValues.Root],
+  read: Seq[BsonDocument] => Vector[Stored], candidates: (RetrievalScope, ValueCorpus) => StagedValues.Candidates,
   current: (String, String) => Boolean) {
   import StagedValues.*
   import StagedView.{capacity, incomplete, invalid}
@@ -28,16 +29,22 @@ private[mongodb] final class StagedValues(keys: StagedKeys, time: ReadDeadline.R
   private def keyed(field: String, keys: Iterable[String]): BsonDocument = Doc(field -> Doc("$in" -> Doc.texts(keys)))
 
   private final class Selection(scope: RetrievalScope, corpus: ValueCorpus) {
-    private val roots = admitted(scope, corpus).filter(_._2.pairs > 0)
+    private val eligible = candidates(scope, corpus)
+    private val nonempty = eligible.roots.filter(_._2.pairs > 0)
     // These are short, engine-generated root ids, not user scope operands. The 64 MiB input budget
     // has already paid for the complete head and description header for each such id.
-    private val pages = matching(Doc("$and" -> Doc.array(Vector(StagedKeys.prefixCondition(keys.pairPrefix), keyed("root", roots.keys)))))
-    if (Encoded.bytes(pages) > MongoStore.DocumentBytes - CommandFramingBytes - InlineCursorBytes) capacity()
-    if (roots.nonEmpty) {
-      val covered = read(Vector(pages, Doc("$group" -> Doc("_id" -> field("root"),
+    private def pageMatch(ids: Iterable[String]): BsonDocument =
+      matching(Doc("$and" -> Doc.array(Vector(StagedKeys.prefixCondition(keys.pairPrefix), keyed("root", ids)))))
+    private val eligiblePages = pageMatch(nonempty.keys)
+    if (Encoded.bytes(eligiblePages) > MongoStore.DocumentBytes - CommandFramingBytes - InlineCursorBytes) capacity()
+    if (nonempty.nonEmpty) {
+      // A negative attribute match is authoritative only after checking coverage of every eligible root.
+      val covered = read(Vector(eligiblePages, Doc("$group" -> Doc("_id" -> field("root"),
         "n" -> Doc("$sum" -> Doc("$toLong" -> Doc("$size" -> field("pairs"))))))))
-      if (covered.size != roots.size || covered.exists(row => !roots.get(row.id).exists(_.pairs.toLong == row.long("n")))) incomplete()
+      if (covered.size != nonempty.size || covered.exists(row => !nonempty.get(row.id).exists(_.pairs.toLong == row.long("n")))) incomplete()
     }
+    private val roots = nonempty.filter((id, _) => eligible.matchesPairs(id))
+    private val pages = if (roots.size == nonempty.size) eligiblePages else pageMatch(roots.keys)
 
     def buckets(key: AttributeKey, order: ValueOrder, after: Option[(AttributeValue, Long)], needle: Option[String], limit: Int): Vector[Pointer] = {
       if (roots.isEmpty) return Vector.empty

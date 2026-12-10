@@ -303,36 +303,32 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
         page.lastOption.map(last => page -> Some(last.id))
       }.flatten.exists(edge => exists(AdmissionEdges, s"$to/${edge.text("group")}")))
     }
-    private def holds(current: Stored, atom: AttributeFilter.Leaf => Boolean): Boolean = {
+    def eligible(current: Stored): Boolean = {
       val h = header(current.nested("header"))
       val id = current.text("source")
       h.eligible && (scope.includeArchived || !h.archived) && h.expiresAt.forall(_.value > scope.now.value) &&
         scope.among.forall(_.values(id)) && readerEnabled && (scope.admission match {
           case p: Principals => h.audience.exists(p.values)
           case SourceAdmission.Reader(reader) => current.nested("identity").textOption("admissionOwner").exists(shares(reader, _))
-        }) && program.holds(atom)
+        })
     }
-    def admittedRoot(current: Stored): Option[Stored] = {
-      lazy val root = metadataRoot(current, read)
-      val accepted = holds(current, leaf => {
-        import AttributeFilter.{Equal, Range}
-        val pair = leaf match {
-          case Equal(key, value) => Doc("k" -> Doc.text(key.value), "v" -> Doc.text(value.value))
-          case Range(key, from, to) =>
-            val bounds = from.map(v => "$gte" -> Doc.text(v.value)).toVector ++ to.map(v => "$lte" -> Doc.text(v.value))
-            val matchKey = Doc("k" -> Doc.text(key.value))
-            if (bounds.nonEmpty) matchKey.append("v", Doc(bounds*)) else matchKey
-        }
-        val predicate = queries.all(Vector(StagedKeys.prefixCondition(keys.pages(root.text("root"))), Doc("pairs" -> Doc("$elemMatch" -> pair))))
-        read.first(Staged, Query(predicate).projected(Doc("_id" -> Doc.int(1)))).nonEmpty
-      })
-      Option.when(accepted)(root)
+    def matchesPairs(root: String): Boolean = program.holds { leaf =>
+      import AttributeFilter.{Equal, Range}
+      val pair = leaf match {
+        case Equal(key, value) => Doc("k" -> Doc.text(key.value), "v" -> Doc.text(value.value))
+        case Range(key, from, to) =>
+          val bounds = from.map(v => "$gte" -> Doc.text(v.value)).toVector ++ to.map(v => "$lte" -> Doc.text(v.value))
+          val matchKey = Doc("k" -> Doc.text(key.value))
+          if (bounds.nonEmpty) matchKey.append("v", Doc(bounds*)) else matchKey
+      }
+      val predicate = queries.all(Vector(StagedKeys.prefixCondition(keys.pages(root)), Doc("pairs" -> Doc("$elemMatch" -> pair))))
+      read.first(Staged, Query(predicate).projected(Doc("_id" -> Doc.int(1)))).nonEmpty
     }
     def select(current: Stored, extra: Set[AttributeKey]): (() => Vector[ProjectionAttribute], Boolean) = {
       val needed = wanted ++ extra
       lazy val data = if (needed.isEmpty) Vector.empty else pairs(current, read, Some(needed)).toVector
       lazy val byKey = data.groupMap(_.key)(_.value)
-      (() => data) -> holds(current, RetrievalScopePlan.leafHolds(_, byKey))
+      (() => data) -> (eligible(current) && program.holds(RetrievalScopePlan.leafHolds(_, byKey)))
     }
   }
 
@@ -509,11 +505,13 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     stages => read.aggregate(Staged, stages).map(Stored(Staged, _)), (scope, corpus) => {
       val filter = new Scope(scope, read, envelope = true)
       read.binding()
-      headers(scope, SourceOrder.Utf8, read).flatMap { current =>
-        filter.admittedRoot(current).filter(_ => corpus == ValueCorpus.Heads || read.consent(owners(current))).map { root =>
-          root.text("root") -> StagedValues.Root(current.id, root.int("count"))
-        }
+      val heads = headers(scope, SourceOrder.Utf8, read).filter(current =>
+        filter.eligible(current) && (corpus == ValueCorpus.Heads || read.consent(owners(current))))
+      val roots = heads.map { current =>
+        val root = metadataRoot(current, read)
+        root.text("root") -> StagedValues.Root(current.id, root.int("count"))
       }.toMap
+      StagedValues.Candidates(roots, filter.matchesPairs)
     }, (key, revision) => read.first(Staged, Query.id(key).projected(Doc("head.revision" -> Doc.int(1))))
       .exists(r => Stored(Staged, r).nested("head").text("revision") == revision))
 

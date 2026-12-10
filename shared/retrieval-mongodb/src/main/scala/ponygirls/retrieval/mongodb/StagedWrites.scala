@@ -51,7 +51,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     extends StagedView(index, unit) with RetrievalUnit {
   import StagedView.*
   import StagedDocuments.*
-  import MongoRetrieval.{AdmissionAccounts, AdmissionEdges, Layouts, Staged}
+  import MongoRetrieval.{Layouts, Staged}
 
   private val Zero = (0L, 0L)
   private def uuid(): String = UUID.randomUUID().toString
@@ -638,21 +638,8 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     }
   }
 
-  private def admission(collection: String, doc: BsonDocument, enabled: Boolean, entries: Long): Unit = {
-    val id = doc.getString("_id").getValue
-    if (unit.in(collection).get(id).nonEmpty != enabled)
-      execute(Vector(if (enabled) put(doc, collection, entries) else erase(id, collection, entries)))
-  }
-  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = run {
-    SourceAdmission.checkKey(account)
-    admission(AdmissionAccounts, row(keyOf(account)), enabled, 1L)
-  }
-  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = run {
-    SourceAdmission.checkKey(account); SourceAdmission.checkKey(group)
-    val a = keyOf(account)
-    val g = Keys.base64(group)
-    admission(AdmissionEdges, row(s"$a/$g", "account" -> Doc.text(a), "group" -> Doc.text(g)), member, 2L)
-  }
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = run(AdmissionWrites.enabled(index, unit, account, enabled))
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = run(AdmissionWrites.membership(index, unit, account, group, member))
   def put(value: SourceProjection): Unit = direct()
   def putAll(values: Seq[SourceProjection]): Unit = direct()
   def remove(id: String): Unit = direct()

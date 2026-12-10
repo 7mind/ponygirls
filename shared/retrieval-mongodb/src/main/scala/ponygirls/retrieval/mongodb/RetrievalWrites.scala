@@ -103,31 +103,9 @@ private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteU
     }
   }
 
-  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = {
-    SourceAdmission.checkKey(account)
-    val key = keyOf(account)
-    admission(MongoRetrieval.AdmissionAccounts, Doc("_id" -> Doc.text(key)), key, enabled, 1L)
-  }
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = AdmissionWrites.enabled(index, unit, account, enabled)
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = AdmissionWrites.membership(index, unit, account, group, member)
 
-  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = {
-    SourceAdmission.checkKey(account)
-    SourceAdmission.checkKey(group)
-    val owner = keyOf(account)
-    val encodedGroup = Keys.base64(group)
-    val key = s"$owner/$encodedGroup"
-    val edge = Doc("_id" -> Doc.text(key), "account" -> Doc.text(owner), "group" -> Doc.text(encodedGroup))
-    admission(MongoRetrieval.AdmissionEdges, edge, key, member, 2L)
-  }
-
-  private def admission(collection: String, document: BsonDocument, key: String, present: Boolean, entries: Long): Unit = {
-    val facts = unit.in(collection)
-    val held = facts.get(key)
-    if (held.nonEmpty != present) {
-      admit(1L, entries, if (present) Encoded.bytes(document).toLong else 0L, (0L, 0L))
-      if (present) facts.insert(document)
-      else if (!facts.delete(key)) throw MongoFailure.stored(collection, "_id")
-    }
-  }
   import MongoRetrieval.{Chunks, Layouts, Sources, Vectors}
   private val limits = index.limits
   private def newId(): String = UUID.randomUUID().toString
