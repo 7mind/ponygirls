@@ -28,6 +28,12 @@ private[postgres] object PostgresBackend extends Backend {
     tx(index.initialize)
     store(index)
   }
+  override def omitPublishedVector(namespace: String,source: String,ordinal: Int): Unit = tx { c =>
+    val changed=Jdbc.exec(c,"""UPDATE pony_retrieval_chunks ch SET embedding='[1]'::vector FROM pony_retrieval_sources s
+      WHERE s.namespace=? AND s.id=? AND ch.namespace=s.namespace AND ch.source_id=s.id AND ch.generation=s.published AND ch.ordinal=?""",
+      Jdbc.key(namespace),Jdbc.key(source),ordinal)
+    require(changed==1,"the fault fixture must find one installed piece")
+  }
   /** The transactions of a store's units: a connection and a transaction of the owned test database for each. */
   val transactions: RetrievalTransactions = new RetrievalTransactions {
     def transaction[A](run: Connection => A): IO[A] = IO.uncancelable(_ => IO.blocking(tx(run)))
