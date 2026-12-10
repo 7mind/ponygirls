@@ -433,6 +433,8 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
           at += size
           leaves += 1
         }
+        val limits = view.unitLimits
+        requireRoom(leaves + 2 <= limits.rows) // range versions, checkpoint, and engine header
         var next = progress(held)
         val flat = slices.result().map { (origin, offset, size) =>
           val target = next.next
@@ -448,7 +450,10 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
             "progress" -> next.asJson, "summary" -> summary.asJson).copy(columns = origin.columns.copy(n1 = target, n2 = size))
         }
         val replayable = change(flat.head, "offered" -> offered.asJson, "progress" -> next.asJson)
-        put((flat.updated(0, replayable) :+ change(held, "appended" -> next.asJson))*)
+        val writes = flat.updated(0, replayable) :+ change(held, "appended" -> next.asJson)
+        requireRoom(writes.forall(r => charge(r) <= math.min(ControlBytes, limits.rowJson.toLong)) &&
+          writes.iterator.map(blockCharge).sum + BlockRowOverhead <= limits.bytes)
+        writes.foreach(view.put)
         next
     }
   }

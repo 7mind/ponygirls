@@ -2,10 +2,10 @@ package ponygirls.retrieval.clickhouse
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, RecordingWire, ServerSuite, TestDatabase}
+import ponygirls.clickhouse.{ClickHouseEngine, Engines, KeyRange, RecordingWire, ServerSuite, TestDatabase, Wire, WireAnswer, WireRequest}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures
-import ponygirls.retrieval.lexical.LexicalRule
+import ponygirls.retrieval.lexical.{LexicalRule, WordCandidates}
 
 final class ClickHouseCarriedSuite extends ServerSuite with SentStatements {
   import ControlledFixtures.{field, profile, provenance, query, vector}
@@ -206,4 +206,58 @@ final class ClickHouseCarriedSuite extends ServerSuite with SentStatements {
       assertEquals(s.read(_.manifestPieces(source, pin, 0, pieces.size)).map(_.chunkId), pieces.map(_.id))
     }
   }
+
+  store.test("two disjoint slices of one physical part retain both child rank slots under default ANY join strictness") { db =>
+    val index = new ClickHouseRetrieval("any-origin", Some(profile), 10, None, RetrievalLayout.Manifest)
+    val inner = db.wire()
+    val any = new Wire {
+      def send(request: WireRequest): WireAnswer = inner.send(request.copy(query = request.query :+ ("join_default_strictness" -> "ANY")))
+    }
+    run(Engines.over(db, Engines.Units, any).evalTap(_.createTables(index.tables)).use { engine => IO.blocking {
+      val s = new Session(engine, index)
+      s.open()
+      val original = Vector(chunk(0), chunk(1), chunk(2))
+      val (_, parent) = s.whole("parent", original, words, original.size)
+      val child = s.begin("child", Vector(original(2), original(0)), words, Some(parent))
+      s.carry(child, 0, 1, 2)
+      s.seal(child, s.carry(child, 1, 1, 0))
+      val pin = s.install(child)
+      assertEquals(s.read(_.manifestPieces(source, pin, 0, 2)).map(p => (p.ordinal, p.chunkId)), Vector(0 -> original(2).id, 1 -> original(0).id))
+      val request = RankRequest(query(RetrievalMode.Lexical).scope, RetrievalMode.Lexical, Some(LexicalRule.compileWeb("alpha")),
+        Vector.empty, HybridReach.Embedded, WordCandidates.AllMatches, SemanticWindow.Chunks,
+        RankRequest.SemanticScan.BestEffort, SourceOrder.Utf8, 2, RankPage.Page(0, 10), ReadDeadline.StoreDefault)
+      assertEquals(s.read(_.rank(request, None)).refs.map(r => (r.ordinal, r.chunkId)), List(0 -> original(2).id, 1 -> original(0).id))
+    } })
+  }
+
+  store.test("carried append exceeds the engine row budget before mutating the caller's view") { db =>
+    val index = new ClickHouseRetrieval("carry-budget", None, 10, None, RetrievalLayout.Manifest)
+    val limits = Engines.Units.copy(rows = 8)
+    run(Engines.engine(db, limits).evalTap(_.createTables(index.tables)).use { engine => IO.blocking {
+      val s = new Session(engine, index)
+      s.open()
+      val pieces = Vector.tabulate(7)(chunk)
+      val (_, parent) = s.whole("parent", pieces, words, 1)
+      val child = s.begin("child", pieces, words, Some(parent))
+      val prefix = s"${index.statements.key(Names.base64(source))}/${ManifestWire.number(child.incarnation.epoch)}/${ManifestWire.indexed(child.id)}/"
+      val at = s.heldAt
+      var caughtInside = false
+      val error = intercept[RetrievalError](engine.write { view =>
+        ClickHouseRetrieval.joint(view) { joint =>
+          val u = joint.view(index)
+          val refused = intercept[RetrievalError](u.stagePart(child, StagePart.Carried(0, pieces.size, 0))(authority))
+          assertEquals(refused.reason, Some(UnavailableReason.CapacityExceeded))
+          assertEquals(u.stageStatus(child).appended, StageProgress.Empty)
+          assertEquals(view.range(KeyRange(ManifestRows.Range, prefix, None, pieces.size, reverse = false)), Vector.empty)
+          caughtInside = true
+        }
+      }.unsafeRunSync())
+      assert(caughtInside)
+      assertEquals(error.reason, Some(UnavailableReason.CapacityExceeded))
+      assertEquals(s.heldAt, at)
+      // Six range writes plus one checkpoint and the engine header fit this budget exactly.
+      assertEquals(s.carry(child, 0, pieces.size - 1, 0).next, pieces.size - 1)
+    } })
+  }
+
 }
