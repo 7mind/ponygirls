@@ -156,7 +156,7 @@ object IdentityCases extends munit.Assertions {
           if(line.startsWith("claim order mode=")) listening.complete(port.get).void.unsafeRunSync()
         }
       }))
-      module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+      module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
         make[logstage.IzLogger].fromValue(logger)
         make[ModelsTiming].fromValue(timing)
         make[Worker.FailureBackoff].fromValue(ModelFixtures.failureBackoff)
@@ -166,7 +166,7 @@ object IdentityCases extends munit.Assertions {
           override def claimInLane(profiles: Set[String],scope: ClaimScope,lease: Int,lane: ClaimLane): ClaimOutcome = { claims.incrementAndGet(); super.claimInLane(profiles,scope,lease,lane) }
         })}
       })
-      server <- Main.served(file,workersEnabled,watched,module).start
+      server <- Main.served(file,workersEnabled,watched,module,PostgresTestGraph.activation).start
       listened <- IO.race(listening.get,server.join).timeout(bound).flatMap {
         case Left(listened) => IO.pure(listened)
         case Right(outcome) => IO.raiseError(new AssertionError(s"the server ended before it listened: $outcome; its lines: ${logged.asScala.mkString(" | ")}"))

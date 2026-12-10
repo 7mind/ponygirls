@@ -26,12 +26,12 @@ final class ClaimOrderStartLineTest extends munit.FunSuite {
             if(line.startsWith("claim order ")) logged.complete(()).unsafeRunSync()
           }
         }))
-        module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+        module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
           make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config,db))
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
           make[logstage.IzLogger].fromValue(logger)
         })
-        _ <- ChronicleInjector().produceGet[RuntimeServices](module).use { services =>
+        _ <- PostgresTestGraph.produce[RuntimeServices](module).use { services =>
           (Main.start(services.lifecycle,services.declaration,_ => (),StoreUnits.Repeats.production) *> Main.serve(config,services,false)).start.flatMap(server => logged.get.timeout(30.seconds).guarantee(server.cancel))
         }
       } yield ()).unsafeRunSync()
