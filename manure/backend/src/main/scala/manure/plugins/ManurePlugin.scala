@@ -29,7 +29,7 @@ final class RuntimeServices(val artifacts: Artifacts,val http: Http,val search: 
   val projection: SearchProjection,val worker: SearchWorker,val accounts: Accounts,
   val metadata: Metadata,val searchStore: SearchStore,val binding: RootBindingStore,
   val embedding: SearchEmbedding,val measurements: Option[ModelMeasurements],val models: ServingModels,
-  val storeFault: StoreFault,val postgresDiagnostics: Option[PostgresDiagnostics],val payloads: Payloads)
+  val storeFault: StoreFault,val postgresDiagnostics: Option[PostgresDiagnostics],val payloads: Payloads,private[manure] val storeCollector: StoreCollector)
 
 /** Explicit plugin graph, no native classpath scanning or handwritten constructor
   * forwarding. Lifecycle resources are acquired once by Main in dependency order;
