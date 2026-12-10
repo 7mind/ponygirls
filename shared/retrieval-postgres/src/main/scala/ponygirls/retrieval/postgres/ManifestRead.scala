@@ -83,17 +83,16 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
             SELECT p.chunk_id,p.body,p.provenance,p.segments FROM pinned h JOIN pony_retrieval_mf_verified i
               ON i.namespace=h.namespace AND i.token=h.token AND i.chunk_id=?
             ${addresses("h","i.ordinal")} WHERE p.chunk_id=i.chunk_id${selectedProfile.fold("")(_ => " AND vector_dims(p.embedding)=?")}""",
-            args++List(key(h.version),h.generation,key(h.chunk.id))++selectedProfile.toList.map(_.space.dimensions)),"")(
+            args++List(key(h.version),lookupId(h.generation),key(h.chunk.id))++selectedProfile.toList.map(_.space.dimensions)),"")(
             r => Option(r.getString("chunk_id")).map(_ => chunk(r)==h.chunk)).contains(true)
         }
     }
   }
 
-  private def sample[A](id: String,pin: ManifestPin,first: Int,count: Int,analyze: Boolean)(row: (ResultSet,ManifestMode) => A): Vector[A] = {
+  def pieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = {
     val encoded=source(id); validatePin(pin)
     check(first>=0 && count>0 && first.toLong+count<=Int.MaxValue,"invalid","invalid manifest sample range")
     capacity(count<=PageRows)
-    val columns=if(analyze) s"$ReadPiece,$ReadAnalysis" else ReadPiece
     var mode=Option.empty[ManifestMode]
     val selected=read(RetrievalPlan(s"""WITH pinned AS MATERIALIZED(SELECT h.*,t.spec FROM pony_retrieval_mf_heads h
       LEFT JOIN pony_retrieval_mf_stages t ON t.namespace=h.namespace AND t.token=h.token
@@ -103,25 +102,52 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
       octet_length(p.offered)+coalesce(pg_column_size(p.embedding),0) AS charged
       FROM pinned h CROSS JOIN generate_series(?,?) i(n) ${addresses("h","i.n")} WHERE i.n<h.chunk_count),
     budget AS MATERIALIZED(SELECT coalesce(sum(charged),0)<=$PageBytes AS fits FROM addressed)
-    SELECT h.token,CASE WHEN a.n=? THEN h.spec END AS spec,h.chunk_count,a.n,b.fits,$columns FROM pinned h CROSS JOIN budget b
+    SELECT h.token,CASE WHEN a.n=? THEN h.spec END AS spec,h.chunk_count,a.n,b.fits,$ReadPiece,$ReadAnalysis FROM pinned h CROSS JOIN budget b
     LEFT JOIN addressed a ON b.fits LEFT JOIN pony_retrieval_mf_pieces p ON p.namespace=h.namespace AND p.part=a.part AND p.slot=a.slot
-    """,List(ns,encoded,pin.id,key(pin.version),first,first+count-1,first))," ORDER BY page.n") { r =>
+    """,List(ns,encoded,lookupId(pin.id),key(pin.version),first,first+count-1,first))," ORDER BY page.n") { r =>
       Option(r.getString("token")).map { _ =>
         check(first.toLong+count<=r.getInt("chunk_count"),"invalid","manifest sample lies outside the version")
         capacity(r.getBoolean("fits"))
         if(r.getString("chunk_id")==null) incomplete
         mode=mode.orElse(Option(r.getBytes("spec")).map(readStage(_).mode))
-        row(r,mode.getOrElse(incomplete))
+        val input=chunk(r); val v=readVector(r)
+        if(!analysisMatches(r,input) || !validStored(mode.getOrElse(incomplete),v)) incomplete
+        ManifestPiece(r.getInt("n"),input.id,StageProgress.pieceDigest(input,v),v.nonEmpty)
       }
     }.toVector
     if(selected.isEmpty) conflict
     if(selected.size!=count) incomplete
     selected
   }
-  def pieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = sample(id,pin,first,count,true) { (r,mode) =>
-    val input=chunk(r); val v=readVector(r)
-    if(!analysisMatches(r,input) || !validStored(mode,v)) incomplete
-    ManifestPiece(r.getInt("n"),input.id,StageProgress.pieceDigest(input,v),v.nonEmpty)
+  // Compare exact raw fields in the store rather than hydrating a potentially larger retained piece.
+  private def samePieces(id: String,pin: ManifestPin,chunks: List[InputChunk]): Boolean = {
+    val pending=chunks.iterator.zipWithIndex.map { (input,ordinal) =>
+      val p=input.provenance
+      RetrievalChecks.encodable(p.field); p.pointer.foreach(RetrievalChecks.encodable)
+      val fields=List[Value](ordinal,key(input.id),bytes(input.text),provenance(p),LexicalColumns.segmentBytes(input.segments))
+      val charge=RowFramingBytes+fields.iterator.map(rowBytes).sum
+      capacity(charge<=PageBytes)
+      (charge,fields)
+    }.buffered
+    var same=true
+    while(same && pending.hasNext) {
+      val args=List.newBuilder[Value]
+      var used=0L
+      var size=0
+      while(size<PageRows && pending.hasNext && used+pending.head._1<=PageBytes) {
+        val (charge,fields)=pending.next()
+        used+=charge; size+=1; args++=fields
+      }
+      val values=List.fill(size)("(?::int,?::text,?::bytea,?::bytea,?::bytea)").mkString(",")
+      same=read(RetrievalPlan(s"""WITH pinned AS MATERIALIZED(SELECT h.namespace,h.token FROM pony_retrieval_mf_heads h
+          WHERE h.namespace=? AND h.source_id=? AND h.token=? AND h.version=?),
+        wanted(n,chunk_id,body,provenance,segments) AS (VALUES $values)
+        SELECT coalesce(bool_and(coalesce((p.chunk_id,p.body,p.provenance,p.segments)=
+          (i.chunk_id,i.body,i.provenance,i.segments),false)),false) AS same
+        FROM pinned h CROSS JOIN wanted i ${addresses("h","i.n")}""",
+        List[Value](ns,id,pin.id,key(pin.version))++args.result()),"")(r => Some(r.getBoolean("same"))).contains(true)
+    }
+    same
   }
   def outstanding(sources: Seq[SourceProjection]): Outstanding = {
     check(sources.map(_.id).distinct.size==sources.size,"invalid","a source is asked for once")
@@ -133,11 +159,9 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
         !selectedRecords("SELECT * FROM pony_retrieval_mf_heads WHERE namespace=? AND source_id=?",List(ns,id)).headOption.exists { h =>
           val compatible=h.mode match { case ManifestMode.WordsOnly => true; case ManifestMode.Vectors(p,_) => index.profile.contains(p) }
           h.head.pin.version==input.version && h.description==metadata && h.owners==input.owners && h.admissionOwner==input.admissionOwner &&
-            h.chunkCount==input.chunks.size && compatible && input.chunks.grouped(PageRows).zipWithIndex.forall { (page,i) =>
-              sample(input.id,h.head.pin,i*PageRows,page.size,false)((r,_) => chunk(r)).sameElements(page)
-            }
+            h.chunkCount==input.chunks.size && compatible && samePieces(id,h.head.pin,input.chunks)
         }
-      } catch { case e: RetrievalError if e.code!="config" => true }
+      } catch { case e: RetrievalError if e.code=="invalid" || e.reason.contains(UnavailableReason.Incomplete) => true }
     }.map(_.id).toSet,Set.empty)
   }
 }

@@ -30,6 +30,8 @@ private[postgres] object ManifestEncoding {
   def source(value: String): String = { SourceAdmission.checkKey(value); key(value) }
   def validFence(fence: Incarnation,live: Boolean): Unit =
     check(fence.epoch>=0 && fence.live==live,"invalid","invalid manifest incarnation fence")
+  // Generated IDs are nonempty PostgreSQL text. NUL is legal on the port but cannot name one.
+  def lookupId(value: String): String = if(value.contains('\u0000')) "" else value
   def validatePin(value: ManifestPin): Unit = { opaque(value.version); opaque(value.id) }
   def validateHead(value: ManifestHead): Unit = { validatePin(value.pin); opaque(value.metadataRevision) }
   def validateOwners(value: Set[String]): Unit = { value.foreach(SourceAdmission.checkKey); capacity(value.size<=MaxOwners) }

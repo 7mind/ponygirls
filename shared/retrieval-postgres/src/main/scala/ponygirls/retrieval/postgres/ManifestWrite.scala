@@ -9,7 +9,8 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.util.control.NonFatal
 
 private[postgres] object ManifestWrite {
-  val ReadPiece = "p.chunk_id,p.body,p.provenance,p.segments,p.embedding::text AS embedding,p.offered"
+  val ReadChunk = "p.chunk_id,p.body,p.provenance,p.segments"
+  val ReadPiece = s"$ReadChunk,p.embedding::text AS embedding"
   val ReadAnalysis = """json_build_array(ARRAY(SELECT encode(t,'hex') FROM unnest(p.terms) t),p.frequencies,
     ARRAY(SELECT encode(k,'hex') FROM unnest(p.lex_keys) k),p.plain_starts,p.plain_places,p.parts_starts,p.parts_places)::text AS analysis"""
   def analysisMatches(r: ResultSet,chunk: InputChunk): Boolean = {
@@ -29,6 +30,24 @@ private[postgres] object ManifestWrite {
   }
   private val SourceGuardSeed = 71393781L
   private val CollectorGuardSeed = 71393782L
+  private val BindingGuardSeed = 71393783L
+
+  // Mirror of shared/service-auth/src/main/scala/ponygirls/auth/IndexingPreferences.scala,
+  // IndexingPreferenceSql.lockKey and lockRead. The coordinator will replace this with an additive member there after merge.
+  private val OwnerGuardSeed = 71393725L
+  private def tryOwnerLocks(c: Connection,service: IndexingService,keys: String): Unit = {
+    val serviceKey=service match {
+      case IndexingService.Manure => "manure"
+      case IndexingService.Haystack => "haystack"
+      case IndexingService.Chronicle => "chronicle"
+      case IndexingService.Blabber => "blabber"
+    }
+    if(keys.nonEmpty) keys.split(',').distinct.sorted.foreach { key =>
+      val locked=Jdbc.one(c,"SELECT pg_try_advisory_xact_lock_shared(hashtextextended(?,?))",s"$serviceKey:$key",OwnerGuardSeed)(_.getBoolean(1)).get
+      if(!locked) busy()
+    }
+  }
+  private def busy(): Nothing = throw StorageFailure(StorageFailureClass.ConflictWithWriter,None)
   private val CapacityState = "54000"
   private val StageWork = "stage"
   private val DescriptionWork = "description"
@@ -68,11 +87,12 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         }
     }
   }
+  private def guard(value: String,seed: Long): Unit = {
+    val acquired=one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,?))",value,seed)(_.getBoolean(1)).get
+    if(!acquired) busy()
+  }
   private def subject(raw: String): String = {
-    val id=source(raw)
-    val acquired=one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,?))",ns+":"+id,SourceGuardSeed)(_.getBoolean(1)).get
-    if(!acquired) throw StorageFailure(StorageFailureClass.ConflictWithWriter,None)
-    id
+    val id=source(raw); guard(ns+":"+id,SourceGuardSeed); id
   }
   def incarnation(id: String): Incarnation = {
     val encoded=source(id)
@@ -100,7 +120,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     case None => (0L,true)
     case Some((service,p)) =>
       check(c.getTransactionIsolation==Connection.TRANSACTION_READ_COMMITTED,"config","manifest policy requires read committed")
-      if(keys.nonEmpty) IndexingPreferenceSql.lockRead(c,service,keys.split(',').toList)
+      tryOwnerLocks(c,service,keys)
       one(c,s"""SELECT ${IndexingPreferenceSql.epochSql(service,"keys")},${IndexingPreferenceSql.allowsAllSql(service,p.defaultEnabled,"keys")}
         FROM (SELECT string_to_array(?,',') AS keys) input""",keys)(r => (r.getLong(1),r.getBoolean(2))).get
   }
@@ -113,7 +133,9 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     validFence(t.incarnation,true); opaque(t.id); opaque(t.version); source(t.source)
   }
   private def loadDraft(id: String,t: DescriptionToken): Draft = {
-    check(descriptionToken(t)==id,"conflict","description names another source")
+    val subjectId=descriptionToken(t)
+    live(subjectId,t.incarnation)
+    check(subjectId==id,"conflict","description names another source")
     one(c,"""SELECT root,spec,policy_epoch,next,assigned FROM pony_retrieval_mf_descriptions
       WHERE namespace=? AND source_id=? AND epoch=? AND request_key=? AND NOT retired""",ns,id,t.incarnation.epoch,RetrievalChecks.hash(t.request)) { r =>
       val spec=readDescription(r.getBytes("spec")); if(spec.request!=t.request) conflict
@@ -126,7 +148,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   private def loadStage(id: String,t: StageToken): Stage = {
     live(id,t.incarnation)
     one(c,"SELECT * FROM pony_retrieval_mf_stages WHERE namespace=? AND token=? AND source_id=? AND epoch=? AND NOT retired",
-      ns,t.id,id,t.incarnation.epoch)(stageRow).filter(_.spec.version==t.version).getOrElse(stale)
+      ns,lookupId(t.id),id,t.incarnation.epoch)(stageRow).filter(_.spec.version==t.version).getOrElse(stale)
   }
   private def guarded(id: String,t: StageToken,authority: => Option[ManifestAuthority]): Stage = {
     val s=loadStage(id,t); executable(s.spec)
@@ -138,7 +160,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     index.checkedManifestOne(c,"""SELECT s.*,h.token IS NOT NULL AS installed FROM pony_retrieval_mf_stages s
       JOIN pony_retrieval_mf_lives l ON l.namespace=s.namespace AND l.source_id=s.source_id AND l.epoch=s.epoch AND l.live
       LEFT JOIN pony_retrieval_mf_heads h ON h.namespace=s.namespace AND h.source_id=s.source_id AND h.token=s.token
-      WHERE s.namespace=? AND s.token=? AND s.source_id=? AND s.epoch=? AND NOT s.retired""",ns,t.id,id,t.incarnation.epoch) { r =>
+      WHERE s.namespace=? AND s.token=? AND s.source_id=? AND s.epoch=? AND NOT s.retired""",ns,lookupId(t.id),id,t.incarnation.epoch) { r =>
       val held=stageRow(r); if(held.spec.version!=t.version) stale
       StageStatus(held.appended,Option.when(held.previous>=0)(SealProgress(held.verified.next,held.sealedVersion)),
         Option.when(r.getBoolean("installed"))(ManifestPin(t.version,t.id)))
@@ -152,6 +174,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     val at=currentLife(id); val opened=expected.copy(live=true)
     if(at!=opened) {
       if(at!=expected) conflict
+      if(one(c,"SELECT 1 FROM pony_retrieval_lex_rules WHERE namespace=?",ns)(_ => true).isEmpty) guard(ns,BindingGuardSeed)
       index.bindRule(c)
       exec(c,"""INSERT INTO pony_retrieval_mf_lives VALUES(?,?,?,true)
         ON CONFLICT(namespace,source_id) DO UPDATE SET live=true""",ns,id,expected.epoch)
@@ -226,9 +249,11 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     slice(t.id,first) match {
       case Some(old) =>
         if(old.count!=chunks.size) conflict
-        val before=pieceRows(old,ReadPiece)(r => chunk(r) -> r.getBytes("offered")).toVector
-        if(before.size!=chunks.size || before.zip(chunks.zip(vectors)).exists { case ((held,bits),(input,v)) =>
-          held!=input || !java.util.Arrays.equals(bits,offered(v))
+        val before=pieceRows(old,s"$ReadChunk,p.offered,p.embedding IS NOT NULL AS vector_present") { r =>
+          (chunk(r),r.getBytes("offered"),r.getBoolean("vector_present"))
+        }.toVector
+        if(before.size!=chunks.size || before.zip(chunks.zip(vectors)).exists { case ((held,bits,present),(input,v)) =>
+          held!=input || present!=v.nonEmpty || !java.util.Arrays.equals(bits,offered(v))
         }) conflict
         StageProgress(first+old.count,old.endDigest)
       case None =>
@@ -479,7 +504,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   def collectionCheckpoint: Long = index.checkedManifestOne(c,checkpoint,ns)(_.getLong(1)).getOrElse(0L)
   def collect(cursor: Long): ManifestCollection = mutation {
     check(cursor>=0,"invalid","negative manifest collection cursor")
-    exec(c,"SELECT pg_advisory_xact_lock(hashtextextended(?,?))",ns,CollectorGuardSeed)
+    guard(ns,CollectorGuardSeed)
     val last=one(c,checkpoint,ns)(readCollection).getOrElse(ManifestCollection(0L,false,0))
     if(cursor==last.next-1) last
     else {

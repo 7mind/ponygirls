@@ -38,13 +38,21 @@ own savepoint. `on(c)` can prepare or read; install, prepared refresh and purge 
 `units(transactions)` creates a single-index scope. A lost commit response is reconciled with the same incarnation,
 token, cursor or install receipt, not a new switch.
 
-Acquire service authority/source and lease guards in the caller's common order **before** its index calls; the trusted
-probe only rechecks guarded state (including lease time). Within the adapter use the shared marker, then the incarnation
-advisory guard, then the current head/attempt and shared indexing owner guards in key order. Manifest never waits for a
-competing incarnation guard (another-writer refusal), and Direct's marker → source row → owner guards → job order
-never takes a Manifest guard. Readers take no writer guards. Preference-only writers take the owner guard without a
-retrieval lock. The collector serializes on its own checkpoint and works only on retired/detached data; its reachability
-check cannot race a new pin in the whole-only implementation. PostgreSQL MVCC preserves already-open snapshots.
+Acquire all blocking service authority/source, lease and caller policy guards in the caller's common transaction-wide
+order **before** its index calls; the trusted probe only rechecks guarded state (including lease time). Do not acquire
+more blocking policy locks or upgrade a shared policy lock during the switch. Any preference-only writer acquiring
+several owners uses the same service/key order for its whole transaction. Keep layout administration and DDL outside
+serving units, and don't race a Direct and a Manifest bootstrap for one namespace. If a scope includes writes of shared
+admission facts, serialize them with the caller's other row work in a common order.
+
+Within the adapter use the shared marker, then the incarnation guard, the current head/attempt and shared indexing owner
+guards (the same keys as Direct and the account writer). Manifest tries incarnation, first-binding, owner and collector
+advisory locks without waiting, even across scopes with different source, owner or namespace orders. A busy guard is
+`StorageFailure(conflict-with-writer)`: a competing unit holds the guard, so this scope does not decide against its
+uncommitted state, and nothing of it commits. Direct's marker → source row → owner guards → job order is unchanged and
+never takes a Manifest guard. Readers take no writer guards. The collector serializes on its own checkpoint and works
+only on retired/detached data; its reachability check cannot race a new pin in the whole-only implementation.
+PostgreSQL MVCC preserves already-open snapshots.
 Fence out old executables and revoke credentials that bypass the authority protocol before enabling Manifest.
 
 Reads scope the current head/root first (including empty heads); then use its flat ranges and range-local origin offsets
@@ -53,7 +61,9 @@ Publication membership and metadata include WordsOnly/incompatible installs unde
 counts compatible pieces independently of the payload join. `visible(hit)` checks the actual named pin, binding and
 content with an exact ID lookup and a logical predecessor seek. Maintenance head seek uses raw unsigned UTF-8 bytes,
 and maintenance sampling independently rehashes actual pieces. Values/facets and point source visibility do not expand
-pieces. Revalidate a selection if its snapshot is lost.
+pieces. `outstanding` compares exact raw piece fields in the store in batches of at most 1,024 pieces and 8 MiB of
+submitted encoded fields with framing; it does not fetch stored bodies or turn a read-capacity refusal into a mismatch.
+Revalidate a selection if its snapshot is lost.
 
 | Unit | Adapter admission and work bound |
 |---|---|
