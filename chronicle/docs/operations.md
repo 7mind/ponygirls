@@ -1021,7 +1021,14 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     (`CONTRACT.md`). Where the search admits less than half of the published sessions it reads them through both
     indexes, and only where its text has an indexable part (a text of negated terms alone has none: it reads through
     the word index whatever the share) and its session has at least 64 MB of `work_mem`, which it does not set; else
-    through the word index. Production's role has 64 MB. Keep it so, and give the
+    through the word index. Under a filter and without a scope, where the search goes through the vector index (more
+    than 20,000 pieces pass the filter), the leg first asks the word index for the lists that hold the text's words
+    together, whoever may read them, and for at most 10001 of them; it does not ask for a text without an indexable
+    part. Where at most 10000 lists hold them it tests the passage of each of those lists itself and reads in neither
+    of the two ways, whatever the share and the `work_mem`; where more do, it reads in one of the two as said here
+    ("What the timed rehearsal measured", *Where that time goes*, under
+    [Vectors of a `text` space](#vectors-of-a-text-space-migration-044)). Production's role has 64 MB. Keep it so,
+    and give the
     service's role 64 MB elsewhere: with less, the bitmaps of these statements keep whole pages and every list on such a
     page is read and tested again. On the copy, single runs: a hybrid search under 16 MB took 25.9 s through the index
     where the statement of the release before took 3.7 s, and did not end within 60 s for two more frequent words, which
@@ -3608,10 +3615,19 @@ run" or "a run" without one of the two names is of an earlier run.
     again and no exact pass. So under a filter that fewer pieces pass than the count's cap, what the two statements
     read follows what the reader may see and not what the filter leaves; the sample is a third of the team's archive,
     and what the statements take on the whole of it, and whether each stays under the statement timeout there, was not
-    measured. That is the release before the one retrieval of pieces: `search_sessions` now tests the filter once a
-    session, in the relation of the sessions it admits, and its count and its exact pass read the search rows of
-    those sessions alone, each session's by its id (the specification of the one retrieval, section 4.2, "The admitted
-    relation", and section 4.3, "The vector leg, in three ways").
+    measured. That is the release before the one retrieval of pieces: for its count and its exact pass
+    `search_sessions` now tests the filter once a session, in the relation of the sessions it admits, and the two
+    read the search rows of those sessions alone, each session's by its id (the specification of the one retrieval,
+    section 4.2, "The admitted relation", and section 4.3, "The vector leg, in three ways"). Where more than 20,000
+    pieces pass the filter and the search goes through the index, the statement of that walk builds no such
+    relation for the walk: it tests each row that the walk is given against the row's own session. For that row it
+    asks for the session's row, its published generation's and the row of that generation's revision, each by the
+    columns of its primary key, and tests there what the relation tests of a session (that the source is no
+    tombstone and its owner one of the owners whose sessions the index shows the reader, and the filter) and that
+    the row is a piece of the published generation. Those owners are selected once a statement, as for the list of
+    ids below. Where a table of the three has only a few pages, PostgreSQL may read the whole of it for each row
+    and not ask by the key (seen on a test archive of 108 sessions); a typed statement with this test of a row was
+    planned on production with the three keys on 2026-12-09, before the release that has it.
     Without a filter and without a scope `search_sessions` in the semantic and in the hybrid mode first walks the
     vector index, and the statement of that walk holds the sessions that the reader is admitted to as a list of
     their ids: the sources that are no tombstone and whose published generation is set (the pointer is not null),
@@ -3627,9 +3643,21 @@ run" or "a run" without one of the two names is of an earlier run.
     mode the statement reads in any case, by the row's id, the list of each row that the walk returns.) The
     relation named above, which joins each admitted session's generation and asks the owner's conditions once a
     session, is still what the count and the exact pass after a short walk hold, and what every statement under a
-    filter or a scope holds that has the admitted sessions; and the check that precedes every search in those two
+    scope holds that has the admitted sessions; and the check that precedes every search in those two
     modes (whether a session that the index shows the reader is being embedded again after a change of the
     embedding model) still asks the owner's conditions once a source.
+    Under a filter and without a scope the count and the exact pass hold that relation, with the filter. The
+    statement of a walk there executes it in no semantic search, and in a hybrid search only for a text that more
+    than 10,000 word lists hold or that has no indexable part: each row that the walk is given is tested itself, as
+    said above. In the hybrid mode, where the typed text still has a word after its normalization and the walk has
+    filled its window of 1,000 rows, the statement first asks the word index for the lists that hold the text's
+    words together (the words of a phrase wherever they stand in a list), whoever may read them, and for at most
+    10,001 of them; for a text without an indexable part it does not ask. Where at most 10,000 lists hold them, it
+    tests the row of each of those lists as it tests a row of the walk, reads the lists of the rows that pass by
+    their ids, tests the typed text on each where the text has a phrase, and reads the word lists in neither of the
+    two ways; the relation is not executed. Where more lists hold them, or the text has no indexable part, the
+    statement builds the relation and reads in one of the two ways over it: through the word index with a test of
+    each list row against the relation's ids, or through both indexes for the relation's sessions.
     The list's sessions are that relation's in every state in which each published generation that is set names a
     row of the generations, which every writer of the server keeps; the pointer itself has no constraint. In the
     other state the list holds such a source and the relation does not. No row of it is found with either; but the
