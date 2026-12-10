@@ -96,6 +96,54 @@ One process uses one store. `files` independently selects where the artifact byt
   bytes disappear when the process ends.
   Changing either setting is not a data transfer.
 
+#### Transfer a filesystem deployment from PostgreSQL
+
+`manure-server migrate-store CONFIG.json` selects an empty dedicated `clickhouse` or `mongodb` database from
+`storage`, and reads the old PostgreSQL database from `database`. The command does not move bytes or create a
+new payload directory. Use the same `data_dir`, `files: filesystem`, an enforced root binding, and the same control
+directory and authority settings if present. `files: store` is refused; changing that option is not a workaround.
+For the operator's backup and cut-over procedure, see [Store cut-over](../README.md#store-cut-over).
+
+| State | Read from PostgreSQL | On the target |
+| --- | --- | --- |
+| Artifact, manifest, visibility, expiry, upload state | `MetadataReads` (artifact rows) | Carried exactly, including times, metadata, reservations and creator |
+| Chunk receipts and both kinds of grants | Metadata receipt and grant row readers | Carried; staged bytes stay in place, so acknowledged chunks can be resent or the upload can continue under the normal TTL and limits |
+| Values, edit state and history | `MetadataReads` and the edit row reader | Carried independently; the current values are not reconstructed by replaying edits |
+| Recoverable external passwords | `MetadataReads.externalPassword` | Carried, never printed; keep both databases and backups private |
+| Account state | `AccountExportSql` / `AccountTransfer` | Directory fingerprints, sessions, tokens, imperative users, enrollments, indexing preferences |
+| Payload identity and receipts | PostgreSQL root binding, offline import destination, applied root-identity receipt | Carried byte-exact under the same payload-root identity and authority; pending root-identity migration must be finished first |
+| Adopted embedding manifest | `PostgresManifestLedger.current` | Latest adoption, including source and adoption time; earlier adoptions stay in PostgreSQL |
+| Catalogue aids, grant lookup rows, search state | Artifact and grant records (not PostgreSQL projection rows) | Lookup rows derived during import; search sources/snapshots rebuilt on first `serve`. Search can take longer to start; embedding jobs run again and can use the configured provider |
+| Model measurements, payload tables, schema ledgers | Not transferred | PostgreSQL retains its model minutes, settled hours and adoption measurements; target adapters have no measurements store. Payload bytes remain on disk; target uses its own layout |
+
+Preflight checks the source layout, stored receipts and the complete receipt set an unfinished upload would need
+(including the missing chunks) against the target's finish limit: 400,000 on ClickHouse, 20,904 on MongoDB. It
+refuses the first oversized artifact by ID before retirement, even if its current receipt count fits. Existing
+receipts of unfinished uploads must match the configured chunk size; keep the source's chunk size for the transfer.
+Finish or delete and restart a refused upload on the source before trying again. A ClickHouse
+manifest may use at most 16 MiB of UTF-8; a MongoDB artifact document must fit BSON's 16 MiB. MongoDB also
+checks the real projection and finish budget in a deliberately aborted unit for each artifact before retirement.
+Imports commit
+bounded pieces with their cursor: one artifact, one values set, one edit, one root/adoption, or at most 64 smaller
+rows. The command verifies counts and order-independent SHA-256 fingerprints of the transferred kinds through
+the target's own readers at one head; it does not compare the payload bytes, search results, projected lookup
+rows, measurement history or backend layouts. ClickHouse pins its committed head. MongoDB writes a fresh witness
+and waits for majority and journal acknowledgement before read-back; each page and the completing transaction
+check both the witnessed head and its identity. A reused numeric head after rollback cannot authorize completion.
+A rerun that finds the MongoDB target already complete reports it from a reading unit of the shared runtime, which
+answers only from majority-acknowledged state (`shared/mongodb-runtime/README.md`): a completion that a failover
+rolled back is not reported, and the rerun goes on from the reservation the target durably holds.
+
+The command holds the exclusive root lease. It validates and reserves the target while PostgreSQL is frozen,
+then installs retirement atomically. MongoDB confirms the matching reservation by a majority- and
+journal-acknowledged write even on resume; a reservation that disappears leaves PostgreSQL active. PostgreSQL's retirement blocks DML and truncate on the metadata, account,
+root, payload, retrieval/model and ledger tables. `serve` and `migrate` refuse before schema, account setup,
+recovery, worker or sweeper writes; root-identity apply and the store-backed payload session also check retirement
+before writes. `plan-root-identity` reads only. An incomplete target refuses startup. After read-back, one durable
+rename of `.manure-store-owner` selects the target instead of the retired source. The root always has one owner,
+although neither store is servable between retirement and verified completion. The root marker is independent of
+the portable root-identity marker: changing the physical identity is still a separate operation.
+
 `Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
 bounded offset reads and close, and remains readable after deletion.
 

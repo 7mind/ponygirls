@@ -18,7 +18,7 @@ import scala.util.control.NonFatal
 
 private[mongodb] object RootDocuments:
   import Collections.*
-  private val Layout = "layout"
+  val Layout = "layout"
   private val Version = 1
   private val Destination = "destination"
   private val Identity = "identity"
@@ -52,14 +52,17 @@ private[mongodb] object RootDocuments:
     StoredRootMigration(plan,status)
   def receipt(plan: RootMigrationPlan,status: String): BsonDocument =
     Doc("_id" -> Doc.text(Receipt),Plan -> Doc.bytes(plan.bytes),Digest -> Doc.text(plan.sha256),Status -> Doc.text(status))
+  def destination(record: ImportedDestination): BsonDocument = Doc("_id" -> Doc.text(Destination),
+    "id" -> Doc.text(record.id),"root" -> Doc.text(record.root),"source" -> Doc.text(record.source),"writesStarted" -> Doc.flag(record.writesStarted))
   def destination(view: ReadUnit): Option[ImportedDestination] = view.in(Root).get(Destination).map { document =>
     val stored = Stored(Root,document)
     fields("migration-required")(ImportedDestination(stored.text("id"),stored.text("root"),stored.text("source"),stored.flag("writesStarted")))
   }
   def observe(view: ReadUnit,receipt: Option[BsonDocument]): RootOwnershipState =
+    val owner = MongoTransfer.owner(view)
     number(view)
     RootOwnershipState(destination(view),view.in(Root).get(Binding).map(row => RootBinding.decode(binding(row))),
-      view.in(Artifacts).first(Query.all).isEmpty,receipt.map(RootDocuments.receipt))
+      view.in(Artifacts).first(Query.all).isEmpty,receipt.map(RootDocuments.receipt),owner)
   def put(view: WriteUnit,document: BsonDocument): Unit =
     view.admit(1,1)
     view.in(Root).put(document)
@@ -77,17 +80,22 @@ private[mongodb] final class MongoRootBinding(store: MongoStore,root: RootLease,
   }})
 
   def migrate(): IO[Unit] = IO.blocking {
+    if store.direct.prepared then store.read(MongoTransfer.requireServable)
     store.direct.prepare()
     store.direct.ensure(Root,Nil)
     prepareServiceCollections()
     MongoAccounts.prepareCollections(store)
     MongoRetrieval.prepareCollections(store)
-    store.write(RootDocuments.migrate)
+    store.write { view =>
+      MongoTransfer.requireServable(view)
+      RootDocuments.migrate(view)
+    }
   }
 
   def initialize(work: RootBindingUnit => Unit): IO[Unit] = IO.blocking {
     val (accepted,open) = store.write { view =>
       val result = root.run {
+        MongoTransfer.requireServable(view)
         if RootDocuments.number(view).isEmpty then throw MongoFailure(MongoFailure.Kind.Layout)
         val unit = new BindingUnit(view)
         val receipt = view.in(Root).get(Receipt)
@@ -131,6 +139,7 @@ final class MongoRootMigration(store: MongoStore,endpoint: MongoEndpoint) extend
     s"$scheme://${uri.getHosts.asScala.mkString(",")}/$replica"
   private def rows(view: ReadUnit): RootRows = RootRows(view.in(Root).get(Binding),view.in(Root).get(Receipt))
   private def found(view: ReadUnit,held: RootRows,unlaid: => Nothing): RootMigrationView =
+    MongoTransfer.requireServable(view)
     val number = RootDocuments.number(view).getOrElse(unlaid)
     val binding = held.binding.map(row => RootBinding.decode(RootDocuments.binding(row))).getOrElse(throw DomainError("migration-required"))
     RootMigrationView(RootMigrationDatabase(address,endpoint.login.fold("")(_.user),endpoint.database,number),binding,
