@@ -119,7 +119,7 @@ class MongoStoreSuite extends ServerSuite {
       ServerSuite.Limits, "ponygirls-test")
     val selecting = new CountDownLatch(1); val written = new CountDownLatch(1)
     try {
-      proxy.before("$documents") {
+      proxy.before("aggregate") {
         selecting.countDown()
         if (!written.await(20, TimeUnit.SECONDS)) throw new java.io.IOException("the fixture writer did not finish")
       }

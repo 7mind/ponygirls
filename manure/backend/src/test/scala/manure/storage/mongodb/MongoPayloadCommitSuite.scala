@@ -6,7 +6,7 @@ import com.mongodb.ConnectionString
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicBoolean
 import manure.*
-import ponygirls.mongodb.{CutProxy,MongoEndpoint,MongoStore,ServerSuite,TestDatabase}
+import ponygirls.mongodb.{CutProxy,MongoEndpoint,MongoFailure,MongoStore,ServerSuite,TestDatabase}
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -86,8 +86,8 @@ final class MongoPayloadCommitSuite extends ServerSuite:
     val armed = new AtomicBoolean(false)
     val lost = cuttable(db,proxy => if armed.getAndSet(false) then proxy.arm(cut)).use { (proxy,p) => IO.blocking {
       seed(p,a)
-      p.cleanupOrphans(Set(a.id)) // The byte unit must be the first writing commit after arming the proxy.
-      if atCheckpoint then armed.set(true) else proxy.arm(cut)
+      cleanup(p,db,a) // Make the initial settle unit read-only.
+      if atCheckpoint then armed.set(true) else proxy.armAfter("insert",cut)
       try
         val error = intercept[StorageFailure](p.write(a,path,offset,candidate))
         assertEquals(error.failureClass,StorageFailureClass.OutcomeUnknown)
@@ -111,6 +111,30 @@ final class MongoPayloadCommitSuite extends ServerSuite:
     losesReply(db,atCheckpoint=true,CutProxy.Cut.BeforeCommit,earlier)
   }
 
+  database.test("a lost reply at the read-only settle commit leaves the earlier range and receipts until resend") { db =>
+    val a = specimen()
+    def unchanged(p: MongoPayloads): Unit =
+      assert(db.rows(MongoPayloadRows.Chunks.collection).isEmpty,"no chunk checkpoint was created")
+      assert(db.rows(MongoPayloadRows.CandidatePieces.collection).isEmpty,"no candidate bytes were written")
+      sees(p,a,earlier)
+    val lost = cuttable(db,_ => ()).use { (proxy,p) => IO.blocking {
+      seed(p,a)
+      cleanup(p,db,a)
+      unchanged(p)
+      proxy.arm(CutProxy.Cut.AfterCommit)
+      try assertEquals(intercept[MongoFailure](p.write(a,path,offset,candidate)).code,"store-unavailable")
+      finally proxy.heal()
+      unchanged(p)
+      cleanup(p,db,a)
+      unchanged(p)
+    }}
+    (lost *> open(db).use { p => IO.blocking {
+      unchanged(p)
+      p.write(a,path,offset,candidate)
+      sees(p,a,candidate)
+    }}).unsafeRunSync()
+  }
+
   database.test("process loss between the two units leaves the earlier range, including after restart and cleanup") { db =>
     import MongoPayloadRows.{Claim,Claims}
     val a = specimen()
@@ -122,6 +146,7 @@ final class MongoPayloadCommitSuite extends ServerSuite:
         seed(p,a)
         armed.set(true)
         assert(intercept[IOException](p.write(a,path,offset,candidate)) eq interrupted)
+        assertEquals(db.rows(MongoPayloadRows.CandidatePieces.collection).size,2)
         sees(p,a,earlier)
       }} // Close the client's connections without releasing the process's claim.
     }
