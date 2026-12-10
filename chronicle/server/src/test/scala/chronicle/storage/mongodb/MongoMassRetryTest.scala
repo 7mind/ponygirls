@@ -24,9 +24,10 @@ import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored}
   * the state of the failure for a request id under which a cohort's request stands, and where it is raised; that a
   * renewed run takes no other run's work and reads no publication, at target epoch 0 and above, and that no other
   * run is treated so; that a later revision's ordinary publication fulfils a waiting member's retirement; the purge
-  * of a source with members of two requests; what the apply counts of its unit before its first write; and that the
+  * of a source with members of two requests; what the apply counts of its unit before its first write; that the
   * reservation of a renewed session's switch counts every member that waits for it, and no source of a job that is
-  * re-queued. */
+  * re-queued; and that nothing is reserved for a renewed job's publication that retires nothing and writes its own
+  * member alone, which is refused at its switch where the unit's bounds do not hold that one document more. */
 final class MongoMassRetryTest extends MongoCheckpointCases {
   private val unmatched = UnmatchedDecision.code
   private def take(storage: MongoStorage, owner: String = "a"): Claim =
@@ -495,5 +496,37 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     val ofC = massRetry(limited, "c")
     assertEquals((ofC.counts.requeued, ofC.counts.renewed, stored(seed, receiptC.jobId).state, code(status(seed, "c", ofC.requestId)), pinsC.map(pin(seed, "c", receiptC.sessionId, _))),
       (1L, 0L, JobState.Queued, "not-found", List.fill(older + 1)(reads)))
+  }}
+
+  test("nothing is reserved for the publication of a renewed job that retires nothing and writes its own member alone, an ordinary root's switch with one document more: under bounds of 11 documents a unit, which the switch of an ordinary job's first publication of such a session asks for, the mass retry of a never-published session's job that failed annotation-decision-unmatched is applied; the renewed job's publication records every part and is refused at its switch unit-too-large, so nothing of it is published and its member waits; under 12 documents the same claim's publication is published from the stage that it left and completes the member") { MongoFixture { fixture =>
+    val seed = started(fixture)
+    def under(documents: Int): MongoStorage = fixture.storage(fixture.store(), config, Limits.production.copy(unit = UnitBounds(documents, 100000)), UnitSeam.none)
+    val tooLarge = (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State))
+    def published(session: UUID): Option[PublishedGeneration] = seed.reading(Sources.get(_, session)).flatMap(_.published)
+    // The size of the case: the switch of an ordinary job's first publication of such a session asks for eleven
+    // documents. Under ten it is refused, and under eleven the same claim's publication is published.
+    val other = seed.ingest("b", session)
+    val ordinary = take(seed, "b")
+    assertEquals(failed(publish(under(10), ordinary)), tooLarge)
+    publish(under(11), ordinary)
+    assert(published(other.sessionId).nonEmpty)
+    // A never-published head whose job its claim failed as the kind that a mass retry renews. Its source has no
+    // earlier publication and no other member: the apply reserves nothing for the publication.
+    val inserted = seed.ingest("a", session)
+    seed.fail(take(seed), unmatched, IndexingStage.Annotation)
+    val before = stored(seed, inserted.jobId)
+    assertEquals((before.state, before.error), (JobState.Failed, Some(unmatched)))
+    val applied = massRetry(under(11))
+    assertEquals((applied.counts.renewed, status(seed, "a", applied.requestId)), (1L, oneMember(applied.requestId, "pending")))
+    val renewed = take(seed)
+    assertEquals((renewed.jobId, renewed.runId == before.run), (inserted.jobId, false))
+    // Its switch writes the member too, a twelfth document, and is checked as every switch is, before its first write.
+    assertEquals(failed(publish(under(11), renewed)), tooLarge)
+    val staged = seed.reading(StagedDocs.get(_, renewed.jobId, renewed.runId)).getOrElse(fail("the publication left no staged generation"))
+    assert(staged.phase == StagedPhase.Pieces && !staged.invalid && staged.counts.exists(_.steps <= staged.step), s"every part of the generation is recorded, so the refusal was the switch's: $staged")
+    assertEquals((published(inserted.sessionId), status(seed, "a", applied.requestId), stored(seed, inserted.jobId).state), (None, oneMember(applied.requestId, "pending"), JobState.Running),
+      "nothing of it is published, the member waits, and the claim holds its job")
+    publish(under(12), renewed)
+    assertEquals((published(inserted.sessionId).map(_.revision), status(seed, "a", applied.requestId), stored(seed, inserted.jobId).state), (Some(1), oneMember(applied.requestId, "complete"), JobState.Complete))
   }}
 }
