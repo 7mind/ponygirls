@@ -116,11 +116,13 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     * depends on where it failed. A unit whose statement the database refused, or that failed before its commit
     * was sent, has changed nothing: its transaction is rolled back. A unit can also be reported failed after its
     * commit was sent, when the answer to the commit is lost or the connection fails as it is given back
-    * (ponygirls.runtime.JdbcTransactionEngine commits inside what it reports as a failure and releases the
-    * connection after it): the unit's rows may then be marked, all of them, since the unit is one transaction, and
-    * rightly, since a mark is right whenever its statement makes it ([[SupersededRevisions]]). They are not in the
-    * logged count, which is of the units that answered. The next pass goes on from what it finds. The
-    * marks are an optimisation (a late or missing one costs time and never an answer, [[SupersededRevisions]]),
+    * (ponygirls.runtime.JdbcTransactionEngine reports an error of the commit itself as the unit's failure, and an
+    * error of releasing the connection after the commit too): the unit's rows may then be marked, all of them,
+    * since the unit is one transaction, and rightly, since a mark is right whenever its statement makes it
+    * ([[SupersededRevisions]]). They are not in the logged count, which is of the units that answered. The next
+    * pass goes on from what it finds.
+    *
+    * The marks are an optimisation (a late or missing one costs time and never an answer, [[SupersededRevisions]]),
     * and the steps after `tune` are those whose delay can refuse a search by meaning ([[StorageMaintenance]],
     * ''Search''): a marking that failed in every pass must not keep them from running. What is caught is what the
     * loop's own handler catches of a step (EpochMaintenance): an error of the unit's effect; a cancellation and a
