@@ -64,7 +64,7 @@ private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (Write
       if (producer.isEmpty) Stored.broken(Rev)
       remove(view, Producer, Producer.key(owner, producer, source), 1) || delete(view, Rev, firstRevision)
     } || remove(view, Pub, Pub.key(owner, source), 1) || remove(view, PubTag, PubTag.key(owner, source), 1) ||
-      List(Rev, Seg, JobKey, CkHash).exists(kind => remove(view, kind, kind.prefix(source), bound))
+      List(Rev, Seg, JobKey, CkHash).exists(kind => remove(view, kind, kind.prefix(source), if (kind == JobKey || kind == CkHash) 1 else bound))
   }
 
   private def eraseJob(view: WriteView, owner: String, job: UUID): Boolean =
