@@ -1497,13 +1497,16 @@ abstract class SearchManyMatchesCases(form: SpaceForm) extends munit.FunSuite {
       ("lexical, a scope",product.statement("a",lexical("-copper"),None,None,LegPass.Index,Some(literal),true),"dcc5e4230d093e826ae4ef827c8a74e7a559e55256dabb2787202eb994d541d2"),
       // The statement for few matches without a scope, and the count's first column, limit and source.
       ("few, lexical",product.statement("a",lexical("copper"),None,None),"965b4ac0c28cbe1effaeda99aa1c1d6bd695d2d060091960995c3b647041a69f"),
-      ("few, hybrid",product.statement("a",hybrid("copper",filtered),Some(east),searches.stored(hybrid("copper",filtered))),"b670cf94c56fdeb73f40c6ce531b172b4e8c9bc1882ec32ecf119809b5cb18e6"))
+      ("few, hybrid",product.statement("a",hybrid("copper",filtered),Some(east),searches.stored(hybrid("copper",filtered))),"384ebc7ba9498cf936530ff17d923d122daf090bbd2ef0425c403c89f1cbfae7"))
       // The hybrid statement is the retrieval's since the agents' door stands on it
       // (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 10.2: pinned again there; OneRetrievalTest keeps
       // the digest of the statement of before under the same arguments). Its digest is of a space of the form
       // `piece` (the unit of the stored vectors, SV.R22). Of the form `text` a hybrid statement has the space's own
       // leg and reaches a candidate's vector through its reference (SV.R10, SV.R11): another text, by that unit's
-      // purpose.
+      // purpose. Since unit WF of the campaign of the embedding models (the wide filter) this statement, a walk
+      // under a filter without a scope, tests each row itself and its word leg begins with a bounded read of the
+      // word index; PieceRetrievalTest (unit WF, the member) holds that without the admission's select for one
+      // session the retrieval builds the statement of the digest that stood here, b670cf94….
       .filter((name,_,_) => form==SpaceForm.Piece || !name.contains("hybrid"))
     assertEquals(pinned.map((name,statement,_) => name -> sha256(statement.sql)),pinned.map((name,_,digest) => name -> digest))
     assertEquals(product.statement("a",lexical("\"copper bridge\""),None,None,LegPass.Index,None,true).args,List[Sql.Param]("a","a","a","\"copper bridge\"",200000,200000,200000,200000,8,8,8,"\"copper bridge\""))

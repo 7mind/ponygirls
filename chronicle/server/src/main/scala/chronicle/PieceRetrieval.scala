@@ -13,11 +13,20 @@ private[chronicle] final case class WordQuery(sql: String,args: List[Sql.Param])
 private[chronicle] final case class ScopedSessions(ids: String,visible: SearchStatement)
 /** What a door renders: `relation` is `admitted AS MATERIALIZED(…)`, one row a session that is admitted, with the
   * columns id, published, lineage, lineage_version. `filtered`: the door's filter leaves sessions out. `ids`: where
-  * neither a filter nor a scope restricts, the same sessions as a relation of the same name with the columns id and
-  * published alone ([[PostgresSearch.admittedIds]]), which the statements of way `Index` take in the place of
-  * `relation` ([[PieceRetrieval.candidates]]); none where a filter or a scope restricts. A door names it for every
-  * admission; there is no default. */
-private[chronicle] final case class Admission(relation: SearchStatement,filtered: Boolean,scope: Option[ScopedSessions],ids: Option[SearchStatement])
+  * neither a filter nor a scope restricts, a relation of the same name with the columns id and
+  * published alone, whose sessions are `relation`'s in every state in which each `published` that is
+  * set names a row of ch_generations ([[PostgresSearch.admittedIds]], which says what holds in the
+  * other state), and which the statements of way `Index` take in the place of `relation`
+  * ([[PieceRetrieval.candidates]]); none where a filter or a scope restricts. `session`: where a filter
+  * restricts and no scope does, the relation's select for one session: given the SQL expression of a session's
+  * id, "SELECT true FROM … WHERE …" with its arguments, which has a row exactly where that session has a row of
+  * `relation`; it names the source `s` and its published generation `g` as the relation does, and has the owners
+  * whose sessions the index shows the reader as an array that does not depend on the session
+  * (PostgresArchive.indexedOwners). With it a statement of way `Index` tests each row itself, and its walk reads
+  * no relation of the admitted sessions ([[PieceRetrieval.candidates]]). None without a filter and under a scope;
+  * and where a door gives none under a filter, the walk asks `relation` for the row's session, as it does under a
+  * scope. A door names both for every admission; there is no default. */
+private[chronicle] final case class Admission(relation: SearchStatement,filtered: Boolean,scope: Option[ScopedSessions],ids: Option[SearchStatement],session: Option[String => SearchStatement])
 /** Which pieces the word leg of a text takes (unit W of the campaign of 2026-12-08; the owner's answer Q142).
   * `Embedded`: the admitted pieces of a profile of the deployed embedding space. `Every`: every admitted piece of a
   * published generation, whatever its profile. A door names one for every text it builds; there is no default. */
@@ -61,9 +70,24 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
   private val ties=SearchPolicy.tieBreakSql("ch.")
   private val listed=PostgresSearch.listed("ch")
   private def profile(row: String): String = IndexProfiles.compatibleSql(s"$row.profile")
-  /** Whether the row `row` of the vector index or of the word index is an admitted piece: its session is one of
-    * `admitted`, asked of the hashed ids, and then the row is a piece of that session's published generation. */
-  private def admittedPiece(row: String): String = s"CASE WHEN $row.session_id IN (SELECT a.id FROM admitted a) THEN ${GenerationRows.publishedPiece(row)} END"
+  /** Whether the row `row` of the vector index or of the word index is an admitted piece, and the test's arguments.
+    * Without `session`: its session is one of `admitted`, asked of the hashed ids, and then the row is a piece of
+    * that session's published generation; no argument. With `session`, the relation's select for one session
+    * ([[Admission.session]]): the row is tested itself, by that select for the row's session with one condition
+    * more, that the row is a piece of the session's published generation ([[GenerationRows.piece]]), behind a
+    * fence (OFFSET 0): a scalar subquery, which the planner does not make a join, so that the scan that returns
+    * `row` stays the access path. It reads no relation of the statement. For each row that comes to it it asks
+    * for the session's row, its published generation's and the row of that generation's revision, each by the
+    * columns of its primary key. The owners inside it do not depend on the row, and are selected once for each
+    * place of a statement that tests a row so, not once for each row: the walk's test, and in a statement whose
+    * word leg has a first branch over its bounded read that branch's own ([[wordLeg]]), each with a selection of
+    * its own. Its arguments are the select's. */
+  private def admittedPiece(row: String,session: Option[String => SearchStatement]): (String,List[Sql.Param]) = session match {
+    case None => (s"CASE WHEN $row.session_id IN (SELECT a.id FROM admitted a) THEN ${GenerationRows.publishedPiece(row)} END",Nil)
+    case Some(of) =>
+      val one=of(s"$row.session_id")
+      (s"(${one.sql} AND ${GenerationRows.piece("s.published","g.lineage","g.lineage_version",row)} OFFSET 0)",one.args)
+  }
   /** The admitted sessions' pieces, each session's search rows asked for by its id. Argument: the space. */
   private def pieces(stored: StoredVector): String = {
     val (vector,sized)=stored match {
@@ -85,9 +109,11 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     val within=" AND ch.session_id=ANY(?::uuid[])"
     (stored,way) match {
       case (StoredVector.Piece,VectorWay.Index) =>
-        (s"SELECT ${fields("ch.embedding")} FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${profile("ch")} AND ${admittedPiece("ch")} ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT $window",List[Sql.Param](space,queryVector))
+        val (admitted,tested)=admittedPiece("ch",admission.session)
+        (s"SELECT ${fields("ch.embedding")} FROM ch_search_chunks ch WHERE vector_dims(ch.embedding)=$dimensions AND ${profile("ch")} AND $admitted ORDER BY ${CandidateSql.annDistance(dimensions,"ch.embedding")} LIMIT $window",List[Sql.Param](space)++tested++List[Sql.Param](queryVector))
       case (text: StoredVector.Text,VectorWay.Index) =>
-        (s"SELECT ${fields("v.embedding")} FROM ${text.nearest(s"${profile("ch")} AND ${admittedPiece("ch")}",ties,window)}",List[Sql.Param](space,queryVector))
+        val (admitted,tested)=admittedPiece("ch",admission.session)
+        (s"SELECT ${fields("v.embedding")} FROM ${text.nearest(s"${profile("ch")} AND $admitted",ties,window)}",List[Sql.Param](space)++tested++List[Sql.Param](queryVector))
       case (StoredVector.Piece,VectorWay.Sessions) =>
         (s"SELECT ${fields("ch.embedding")} FROM ${pieces(stored)} ORDER BY ch.embedding <=> ?::vector,$ties LIMIT $window",List[Sql.Param](space,queryVector))
       case (text: StoredVector.Text,VectorWay.Sessions) =>
@@ -128,8 +154,27 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     * lineage: `reached` then joins `lineages`, a relation before it that it alone reads, the list's sessions each
     * joined with its generation's row. `lineages` has a row for a session exactly where the relation has one, so
     * `reached` has the rows it has over the relation. It is executed where `reached` is, at most once a
-    * statement, and not at all where the word index form reads. */
-  private def wordLeg(stored: StoredVector,reach: WordReach,listed: Boolean): (String,List[Sql.Param]) = {
+    * statement, and not at all where the word index form reads.
+    *
+    * `session`: the relation's select for one session, of an admission that a filter restricts and no scope does
+    * ([[Admission.session]]), in a statement of way `Index`; `admitted` is then the relation. The leg begins with
+    * a bounded read, `lists`: the list rows of every session, whoever may read it, that hold the text's words
+    * together (`asked.together`: a phrase's words as the index can answer for them without reading a list), read
+    * through the word index to one row past the bound and not tested; under the same gate as the two forms, and
+    * not for a text without an indexable part, which the index could answer only by a scan of the whole of it.
+    * `few`: whether those rows are at most `ranking.hybridPieces`. Where they are, every list that satisfies
+    * the text is one of them, and `matched` is its first branch alone: the rows of `lists` of the reach that are
+    * admitted pieces, each tested itself ([[admittedPiece]]: the test stands in this branch a second time in the
+    * statement, beside the walk's, with a selection of the owners of its own, made once for the branch and not
+    * once for each of its rows), with the lists of those that pass read by their keys and tested against the
+    * query where the index was asked for less than the query (a text that is not plain). Those are the rows that
+    * either form gives, and they are at most the bound; `form`, `reached` and the relation `admitted` are not
+    * executed. Where they are more, and for a text without an indexable part, one of the two forms reads as it
+    * does without the bounded read, behind the same gate and `NOT few`. No answer depends on which reads: under
+    * a filter that admits many sessions a text for which `few` holds, one with an indexable part whose words
+    * together at most `ranking.hybridPieces` lists hold, pays neither for the relation of those sessions nor for
+    * their entries of the index of a list's place. */
+  private def wordLeg(stored: StoredVector,reach: WordReach,listed: Boolean,session: Option[String => SearchStatement]): (String,List[Sql.Param]) = {
     val asked="(SELECT a.query FROM asked a)"
     val every=reach==WordReach.Every
     val worded="(SELECT a.worded FROM asked a)"
@@ -144,24 +189,39 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
       case (text: StoredVector.Text,true) => ("v.embedding",s" LEFT JOIN ${text.pieces} referred ON referred.chunk=best.id LEFT JOIN ${text.vectors} v ON v.owner=referred.owner AND v.text_key=referred.text_key",Nil)
     }
     // The profile's test of each form, with its argument: the one test that the wider reach drops.
-    val (ofProfile,listProfile,profiled)=if(every) ("","",Nil) else (PostgresSearch.compatibleProfiles,s" AND ${profile("w")}",List[Sql.Param](space,space))
+    val (ofProfile,listProfile,profiled)=if(every) ("","",Nil) else (PostgresSearch.compatibleProfiles,s" AND ${profile("w")}",List[Sql.Param](space))
+    val (member,_)=admittedPiece("w",None)
+    // Where a row is tested itself: the bounded read and whether its rows are few, the first branch of `matched`
+    // over them, what the gates of the two forms add, and the arguments of the two.
+    val (bounded,first,otherwise,boundedArgs,firstArgs)=session.fold(("","","",List.empty[Sql.Param],List.empty[Sql.Param])) { _ =>
+      val few="(SELECT f.yes FROM few f)"
+      val indexable=s"querytree($asked)<>'${PostgresSearch.unindexable}'"
+      val (itself,tested)=admittedPiece("w",session)
+      (s"lists AS MATERIALIZED(SELECT ${PostgresSearch.listed("w")},w.profile FROM ch_search_words w WHERE $gate AND $indexable AND w.words @@ (SELECT a.together FROM asked a) LIMIT ?),"+
+        s"few AS MATERIALIZED(SELECT $indexable AND count(*)<=? AS yes FROM lists),",
+        s"SELECT ${PostgresSearch.listed("w")},list.words FROM (SELECT w.* FROM lists w WHERE $few$listProfile AND $itself OFFSET 0) w JOIN ch_search_words list ON list.id=w.id WHERE CASE WHEN (SELECT a.plain FROM asked a) THEN true ELSE list.words @@ $asked END UNION ALL ",
+        s" AND NOT $few",List[Sql.Param](ranking.hybridPieces+1L,ranking.hybridPieces.toLong),profiled++tested)
+    }
     (s"form AS MATERIALIZED(SELECT 2*(SELECT count(*) FROM admitted)>=(SELECT count(*) FROM ch_sources p WHERE p.published IS NOT NULL) OR querytree($asked)='${PostgresSearch.unindexable}' OR pg_size_bytes(current_setting('work_mem'))<pg_size_bytes(?) AS by_words),"+
       (if(listed) "lineages AS MATERIALIZED(SELECT a.id,a.published,g.lineage,g.lineage_version FROM admitted a JOIN ch_generations g ON g.id=a.published)," else "")+
-      PostgresSearch.reached("reached","admitted","",ofProfile,if(listed) "lineages" else "admitted")+","+
-      s"matched AS MATERIALIZED(SELECT m.* FROM (SELECT w.id,w.generation,w.session_id,w.revision,w.ordinal,w.words FROM ch_search_words w WHERE $gate AND $byWords$listProfile AND w.words @@ $asked AND ${admittedPiece("w")} "+
-      s"UNION ALL SELECT r.id,r.generation,r.session_id,r.revision,r.ordinal,list.words FROM reached r JOIN ch_search_words list ON list.id=r.id WHERE $gate AND NOT $byWords AND (r.own OR ${GenerationRows.piece("NULL::uuid","r.lineage","r.lineage_version","r")})) m LIMIT ?),"+
+      PostgresSearch.reached("reached","admitted","",ofProfile,if(listed) "lineages" else "admitted")+","+bounded+
+      s"matched AS MATERIALIZED(SELECT m.* FROM (${first}SELECT w.id,w.generation,w.session_id,w.revision,w.ordinal,w.words FROM ch_search_words w WHERE $gate$otherwise AND $byWords$listProfile AND w.words @@ $asked AND $member "+
+      s"UNION ALL SELECT r.id,r.generation,r.session_id,r.revision,r.ordinal,list.words FROM reached r JOIN ch_search_words list ON list.id=r.id WHERE $gate$otherwise AND NOT $byWords AND (r.own OR ${GenerationRows.piece("NULL::uuid","r.lineage","r.lineage_version","r")})) m LIMIT ?),"+
       "worded AS MATERIALIZED(SELECT count(*)<=? AS own FROM matched),"+
       s"lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,$bestVector FROM (SELECT m.* FROM matched m WHERE (SELECT own FROM worded) ORDER BY ts_rank_cd(m.words,$asked) DESC,${SearchPolicy.tieBreakSql("m.")} LIMIT $window) best$bestJoin)",
-      List[Sql.Param](SearchPolicy.minimumListWorkMemory)++profiled++List[Sql.Param](ranking.hybridPieces+1L,ranking.hybridPieces.toLong)++joined)
+      List[Sql.Param](SearchPolicy.minimumListWorkMemory)++profiled++boundedArgs++firstArgs++profiled++List[Sql.Param](ranking.hybridPieces+1L,ranking.hybridPieces.toLong)++joined)
   }
-  /** "WITH admitted[, asked][, excluded], ann[, form[, lineages], reached, matched, worded, lexical], candidates,
-    * ranked, ranked2, scored, sessions": the relations of a search, without a final select. ann = true. In way
-    * `Scope` `admitted` stands in the statement only where a word leg reads it. In way `Index` `admitted` is the
-    * admission's list of ids where it has one ([[Admission.ids]]): the test of a row that the walk returns
+  /** "WITH [admitted][, asked][, excluded], ann[, form[, lineages], reached[, lists, few], matched, worded, lexical],
+    * candidates, ranked, ranked2, scored, sessions": the relations of a search, without a final select. ann = true.
+    * In way `Scope` `admitted` stands in the statement only where a word leg reads it. In way `Index` `admitted` is
+    * the admission's list of ids where it has one ([[Admission.ids]]): the test of a row that the walk returns
     * ([[admittedPiece]]) asks it for ids alone, and so does a word leg but for its read through both indexes,
-    * which then reads the generations' lineage from `lineages` ([[wordLeg]]). In every other statement `admitted`
-    * is the admission's relation: the count and way `Sessions` read each session's lineage with its search rows
-    * ([[pieces]]). Under [[WordReach.Every]] a row of
+    * which then reads the generations' lineage from `lineages` ([[wordLeg]]). Where the admission has the
+    * relation's select for one session ([[Admission.session]]), a statement of way `Index` tests each row that
+    * the walk returns itself and reads no relation for it: `admitted`, the admission's relation, stands in such a
+    * statement only with a word leg, which executes it only where its bounded read does not answer the text
+    * ([[wordLeg]]). In every other statement `admitted` is the admission's relation: the count and way `Sessions`
+    * read each session's lineage with its search rows ([[pieces]]). Under [[WordReach.Every]] a row of
     * `candidates`, `scored` and `sessions` may have no `embedding` and no `distance`, and its `vr` is not a rank
     * to read; that reach is refused, `internal`, for a text without a word query. */
   def candidates(admission: Admission,text: PieceText,stored: StoredVector,way: VectorWay): SearchStatement = {
@@ -178,14 +238,15 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     val relations=List.newBuilder[String]; val args=List.newBuilder[Sql.Param]
     def relation(sql: String,of: List[Sql.Param]): Unit = { relations+=sql; args++=of }
     val listed=admission.ids.filter(_ => way==VectorWay.Index)
+    val tested=admission.session.filter(_ => way==VectorWay.Index)
     val sessions=listed.getOrElse(admission.relation)
-    if(way!=VectorWay.Scope || text.words.isDefined) relation(sessions.sql,sessions.args)
+    if(text.words.isDefined || (way!=VectorWay.Scope && tested.isEmpty)) relation(sessions.sql,sessions.args)
     text.words.foreach { words =>
       relation(s"asked AS MATERIALIZED(SELECT t.query,t.together,t.query::text=t.together::text AS plain,numnode(t.query)>0 AS worded FROM (SELECT w.query,CASE WHEN ${PostgresSearch.phrased("w.query")} AND querytree(w.query)<>'${PostgresSearch.unindexable}' THEN ${PostgresSearch.together("querytree(w.query)")} ELSE w.query END AS together FROM (SELECT ${words.sql} AS query) w) t)",words.args)
     }
     if(text.excluded.nonEmpty) relation(s"excluded AS MATERIALIZED(SELECT x.query FROM (VALUES ${text.excluded.map(query => s"(${query.sql})").mkString(",")}) x(query) WHERE numnode(x.query)>0)",text.excluded.flatMap(_.args))
     relation(if(lists) s"ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM ($nearer) near JOIN ch_search_words list ON list.id=near.id)" else s"ann AS MATERIALIZED($nearer)",nearerArgs)
-    text.words.foreach { _ => val (leg,legArgs)=wordLeg(stored,text.reach,listed.isDefined); relation(leg,legArgs) }
+    text.words.foreach { _ => val (leg,legArgs)=wordLeg(stored,text.reach,listed.isDefined,tested); relation(leg,legArgs) }
     val query=if(text.words.isDefined) "(SELECT a.query FROM asked a)" else "NULL::tsquery"
     val legs=if(text.words.isDefined) "SELECT * FROM ann UNION SELECT * FROM lexical" else "SELECT * FROM ann"
     val kept=if(text.excluded.nonEmpty) " WHERE NOT EXISTS(SELECT 1 FROM excluded x WHERE u.document @@ x.query)" else ""
