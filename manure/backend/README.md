@@ -980,11 +980,12 @@ One chunk writes up to 16 candidate pieces for an aligned 4 MiB range (17 for an
 unit accepts that candidate by committing a checkpoint. Only an accepted candidate overlays the base file.
 The singleton `manure_payload_chunk` record contains the attempt ID, version and file keys, first piece and
 piece count, resulting length, and flags for acceptance and attaching a new stage. It contains no file bytes.
-When a commit reply is lost, the writer reads back the attempt and phase before proceeding. When read-back
-is unavailable, that call fails closed. On restart the database checkpoint decides; no in-process receipt
-is needed. A later write or maintenance unit reads the checkpoint in its own fenced unit: it folds an accepted
-candidate into the base (preserving reads) and discards only candidates that were not accepted. The unsettled
-candidate is in `manure_payload_candidate_pieces`; include it and its checkpoint in backups.
+`write` returns success only after the checkpoint commit is acknowledged by a majority from the journal; an
+unknown outcome of either unit fails the call and the same range can be sent again or rewritten. The durable
+checkpoint alone selects the whole new range or the unchanged earlier bytes, across cleanup and reopen, and
+receipts match only their exact range and digest. An unaccepted candidate is unreadable and cleanup discards
+it in a fenced unit, while accepted candidates are folded into the base without changing the bytes read.
+Backups include `manure_payload_candidate_pieces` and its checkpoint.
 
 Payload writing units are capped at 16 MiB of BSON by conservative row sizes, besides the runtime limits above.
 Folding an accepted candidate reserves its deletion and both images of each replaced base piece. An unaccepted

@@ -7,8 +7,6 @@ import java.security.MessageDigest
 import java.util.UUID
 import manure.*
 import org.bson.conversions.Bson
-import ponygirls.storage.{StorageFailure,StorageFailureClass}
-import scala.util.control.NonFatal
 import ponygirls.mongodb.{Doc,MongoEndpoint,MongoLimits,MongoStore,Query,ReadUnit,WriteUnit}
 
 object MongoPayloads:
@@ -20,10 +18,9 @@ object MongoPayloads:
     MongoStore.resource(endpoint(main),MongoLimits.production,"manure-payloads").flatMap(guarded(_,limits))
 
   private[mongodb] def guarded(store: MongoStore,limits: Limits): Resource[IO,MongoPayloads] =
-    guarded(store,limits,() => (),() => ())
+    guarded(store,limits,() => ())
 
-  private[mongodb] def guarded(store: MongoStore,limits: Limits,beforeCheckpoint: () => Unit,
-      beforeReadback: () => Unit): Resource[IO,MongoPayloads] =
+  private[mongodb] def guarded(store: MongoStore,limits: Limits,beforeCheckpoint: () => Unit): Resource[IO,MongoPayloads] =
     Resource.make(IO.blocking {
       prepare(store)
       val owner = UUID.randomUUID().toString
@@ -31,20 +28,17 @@ object MongoPayloads:
         Require(unit.in(Claims.collection).get(Claim).isEmpty,"payload-store-locked")
         Claims.insert(unit,Doc(Id -> Doc.text(Claim),Owner -> Doc.text(owner)))
       }
-      new MongoPayloads(store,limits,owner,beforeCheckpoint,beforeReadback)
+      new MongoPayloads(store,limits,owner,beforeCheckpoint)
     })(payloads => IO.blocking(payloads.release()))
 
 /** A version owns a topology document, file lengths and sparse fixed-size byte blocks. Only the two pointers
   * are public; a version row also acts as the persistent retirement record until every dependent row is gone. */
 final class MongoPayloads private (store: MongoStore,limits: Limits,owner: String,
-    beforeCheckpoint: () => Unit,beforeReadback: () => Unit) extends Payloads:
+    beforeCheckpoint: () => Unit) extends Payloads:
   import MongoPayloadRows.*
 
   private var pins = Map.empty[String,Long]
   private var released = false
-  // If read-back itself failed, ordinary stage reads must not turn a failed call into observed progress.
-  // The next fenced maintenance/write unit reads the persistent decision before preserving or removing anything.
-  private var unresolvedCheckpoint = Option.empty[String]
   private def claimed(unit: ReadUnit): Unit =
     Require(unit.in(Claims.collection).get(Claim).exists(Claims.stored(_).text(Owner) == owner),"payload-store-locked")
   private def writing[A](work: WriteUnit => A): A =
@@ -83,25 +77,15 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
   private def manifestFile(unit: ReadUnit,version: String,path: String): Option[ManifestEntry] =
     versionManifest(unit,version).find(e => e.path == path && !e.directory)
   private def visibleChunk(unit: ReadUnit): Option[Chunk] =
-    chunk(unit).filter(c => c.accepted && !unresolvedCheckpoint.contains(c.token))
+    chunk(unit).filter(_.accepted)
   private def size(unit: ReadUnit,file: String,entry: ManifestEntry,overlay: Option[Chunk]): Option[Long] =
     overlay.filter(_.file == file).map(_.length).orElse(length(unit,file)).orElse(Option.when(entry.size == 0)(0L))
 
-  /** A byte unit may commit without returning. Its candidate is invisible until the compact checkpoint commits.
-    * After an unknown reply, confirm the exact attempt and phase instead of proceeding on a guess. */
-  private def observeCommit(token: String,accepted: Boolean)(work: => Unit): Unit =
-    try work
-    catch case error: StorageFailure if error.failureClass == StorageFailureClass.OutcomeUnknown =>
-      if accepted then unresolvedCheckpoint = Some(token)
-      val observed = try
-        beforeReadback()
-        store.read(unit => chunk(unit).exists(c => c.token == token && c.accepted == accepted))
-      catch case NonFatal(readFailure) =>
-        error.addSuppressed(readFailure)
-        false
-      if !observed then throw error
-      if accepted then unresolvedCheckpoint = None
-
+  /** Success requires a checkpoint commit acknowledged by a majority from the journal; an unknown outcome of
+    * either unit fails the call and the same range may be sent again or rewritten. The durable checkpoint alone
+    * selects the whole new range or the unchanged earlier bytes, across cleanup and reopen, and receipts match
+    * only their exact range and digest. Cleanup preserves accepted bytes and removes unaccepted candidates,
+    * which are unreadable. */
   def write(a: Artifact,path: String,offset: Long,bytes: Array[Byte]): Unit = synchronized {
     manure.Manifest.path(path)
     require(offset >= 0 && bytes.length <= limits.chunkBytes && offset <= limits.maxFileBytes - bytes.length,"invalid write range")
@@ -110,7 +94,7 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     Require(offset <= entry.size - bytes.length,"invalid-range")
     settleChunk((_,_) => true)
     val token = UUID.randomUUID().toString
-    observeCommit(token,accepted=false) { writing { unit =>
+    writing { unit =>
       val p = pointers(unit,id)
       val last = offset + bytes.length
       val first = offset / PieceBytes
@@ -136,23 +120,23 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
         candidate.insert(pieceRow(key,next))
         done += count
       unit.in(Chunks.collection).insert(Chunk(token,version,file,first,blocks,nextSize,p.stage.isEmpty,false).row)
-    }}
+    }
     beforeCheckpoint()
-    observeCommit(token,accepted=true) { writing { unit =>
+    writing { unit =>
       val c = chunk(unit).filter(c => c.token == token && !c.accepted).getOrElse(throw DomainError("unavailable"))
       if c.attach then
         val p = pointers(unit,id)
         Require(p.stage.isEmpty,"unavailable")
         Heads.put(unit,p.copy(stage=Some(c.version)).row(id))
       Chunks.put(unit,c.copy(accepted=true).row)
-    }}
+    }
   }
 
   /** Read the persistent checkpoint in the same fenced unit that discards or folds in the candidate. A lost
     * reply is not a deletion decision. Both the probe and the write budget are independent of file size. */
   private def settleChunk(wanted: (ReadUnit,Chunk) => Boolean): Unit =
-    val settled = writing { unit =>
-      chunk(unit).filter(wanted(unit,_)).map { c =>
+    writing { unit =>
+      chunk(unit).filter(wanted(unit,_)).foreach { c =>
         val expected = c.pieceIds
         val found = unit.in(CandidatePieces.collection)
           .all(keys(Query.all.filter,Sorts.ascending(Id),c.count+1)).map(CandidatePieces.stored(_).id)
@@ -169,10 +153,8 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
           unit.in(Files.collection).put(lengthRow(c.file,c.length))
         if expected.nonEmpty then Require(candidate.deleteAll(Filters.in(Id,expected*)) == expected.size,"unavailable")
         Require(unit.in(Chunks.collection).delete(c.id),"unavailable")
-        c.token
       }
     }
-    if settled == unresolvedCheckpoint then unresolvedCheckpoint = None
 
   private def fill(unit: ReadUnit,file: String,offset: Long,target: Array[Byte],start: Int,count: Int,
                    overlay: Option[Chunk]): Unit =
@@ -291,7 +273,6 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     writing { unit =>
       val p = pointers(unit,id)
       Require(p.stage.nonEmpty,"unavailable")
-      Require(!chunk(unit).exists(c => p.stage.contains(c.version) && unresolvedCheckpoint.contains(c.token)),"unavailable")
       Heads.put(unit,Pointers(None,p.stage).row(id))
     }
   }
@@ -398,7 +379,7 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
       var done = 0
       while done < bytes.length do
         val count = math.min(ReadBytes,bytes.length-done)
-        store.read(unit => fill(unit,file,offset+done,bytes,done,count,chunk(unit).filter(_.accepted)))
+        store.read(unit => fill(unit,file,offset+done,bytes,done,count,visibleChunk(unit)))
         done += count
       bytes
     }
