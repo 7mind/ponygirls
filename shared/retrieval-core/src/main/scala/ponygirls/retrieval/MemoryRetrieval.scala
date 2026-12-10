@@ -1075,11 +1075,11 @@ object MemoryRetrieval {
   private val SinglePrecisionDigits = 9
   /** The vector as the index keeps it: each component the single-precision number nearest to its decimal form, read
     * back as PostgreSQL prints that number, by the shortest decimal that names it. */
-  private def stored(vector: List[Double],dimensions: Int): List[Double] = {
+  private[retrieval] def stored(vector: List[Double],dimensions: Int): List[Double] = {
     Vectors.validate(vector,dimensions)
     vector.map(component => decimalComponent(java.lang.Float.parseFloat(component.toString)))
   }
-  private[retrieval] def decimalComponent(single: Float): Double = {
+  private def decimalComponent(single: Float): Double = {
     if(single==0.0f) single.toDouble
     else {
       val exact=new java.math.BigDecimal(single.toDouble)

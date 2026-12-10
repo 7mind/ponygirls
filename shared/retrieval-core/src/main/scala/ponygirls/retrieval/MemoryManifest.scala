@@ -25,10 +25,8 @@ private[retrieval] object MemoryManifest {
   private val sourceOrder: Ordering[String] = (a,b) => AttributeValue.byteOrder.compare(AttributeValue(a),AttributeValue(b))
   private val tokenOrder: Ordering[StageToken] = Ordering.by(_.id)
 
-  final case class Piece(chunk: InputChunk,doc: LexDoc,vector: Option[List[Double]]) {
-    // The score uses the Direct decimal interpretation; the digest and carry still use the stored bits.
-    lazy val scoringVector: Option[List[Double]] = vector.map(_.map(x => MemoryRetrieval.decimalComponent(x.toFloat)))
-  }
+  // Digests use vector; scoringVector uses Direct's conversion of the offer. Carry references both unchanged.
+  final case class Piece(chunk: InputChunk,doc: LexDoc,vector: Option[List[Double]],scoringVector: Option[List[Double]])
   final case class Origin(stage: StageToken,first: Int)
   final case class Part(pieces: Vector[Option[Piece]],references: Int)
   final case class Range(first: Int,count: Int,origin: Origin,offset: Int,digest: StageProgress)
@@ -240,16 +238,20 @@ private[retrieval] object MemoryManifest {
           val origins=part match {
             case StagePart.Chunks(_,chunks,vectors) =>
               val value=chunks.zip(vectors).map { (chunk,vector) =>
-                val kept=vector.map { v => held.spec.mode match {
-                  case ManifestMode.Vectors(p,ManifestVectorForm.Float32) => { Vectors.validate(v,p.space.dimensions); v.map(_.toFloat.toDouble) }
-                  case ManifestMode.Vectors(p,ManifestVectorForm.Float16) =>
-                    Vectors.validate(v,p.space.dimensions)
-                    check(v.forall(x => java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x.toFloat)).toDouble==x),
-                      "invalid","manifest half components must be supplied as exact widened values")
-                    v
+                val (kept,scoring)=vector.map { v => held.spec.mode match {
+                  case ManifestMode.Vectors(p,form) =>
+                    val scoring=MemoryRetrieval.stored(v,p.space.dimensions)
+                    val kept=form match {
+                      case ManifestVectorForm.Float32 => v.map(_.toFloat.toDouble)
+                      case ManifestVectorForm.Float16 =>
+                        check(v.forall(x => java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x.toFloat)).toDouble==x),
+                          "invalid","manifest half components must be supplied as exact widened values")
+                        v
+                    }
+                    (kept,scoring)
                   case ManifestMode.WordsOnly => throw RetrievalError("invalid","words-only parts cannot contain vectors")
-                } }
-                Piece(chunk,analyzed(chunk),kept)
+                } }.unzip
+                Piece(chunk,analyzed(chunk),kept,scoring)
               }
               val origin=Origin(token,first)
               state=state.copy(parts=state.parts.updated(origin,Part(value.map(Some(_)),0)))

@@ -144,21 +144,26 @@ private[retrieval] trait ManifestContract extends BackendSuite {
           u.publish(claim)
         }
       }
-      val angle=corpus("1","same angle","angle")
-      val near=Vector(Some(List(1.0,0.1,0.0)),Some(List(10.0,1.0,0.0)))
-      install(f,prepare(f,angle,vectorMode,near))
-      direct.put(angle)
-      direct.unit { u =>
-        val claim=u.claim(60,t).get
-        u.accept(claim,0,near.map(_.get).toList)
-        u.publish(claim)
+      val midpoint=1.0+java.lang.Math.scalb(1.0,-24)
+      List(
+        "same angle" -> Vector(Some(List(1.0,0.1,0.0)),Some(List(10.0,1.0,0.0))),
+        "midpoint" -> Vector(Some(List(1.0,midpoint,0.0)),Some(List(1.0,1.0,0.0)))
+      ).foreach { (label,near) =>
+        val angle=corpus("1",label,"angle")
+        install(f,prepare(f,angle,vectorMode,near))
+        direct.put(angle)
+        direct.unit { u =>
+          val claim=u.claim(60,t).get
+          u.accept(claim,0,near.map(_.get).toList)
+          u.publish(claim)
+        }
+        val angleRank=requested(Semantic,HybridReach.Embedded).copy(perSource=1,
+          scope=q(Semantic).copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue(label)))).scope)
+        def winner(r: RetrievalReads): Int = r.rank(angleRank,Some(vector)).refs.head.ordinal
+        assertEquals(f.unit((l,_,_) => winner(l)),direct.read(winner),label)
+        f.unit((l,_,_) => l.purgeManifest(angle.id,l.incarnation(angle.id)))
+        direct.purge(angle.id)
       }
-      val angleRank=requested(Semantic,HybridReach.Embedded).copy(perSource=1,
-        scope=q(Semantic).copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("same angle")))).scope)
-      def winner(r: RetrievalReads): Int = r.rank(angleRank,Some(vector)).refs.head.ordinal
-      assertEquals(f.unit((l,_,_) => winner(l)),direct.read(winner))
-      f.unit((l,_,_) => l.purgeManifest(angle.id,l.incarnation(angle.id)))
-      direct.purge(angle.id)
 
       val other=corpus("1","other","b")
       publishParts(other)
@@ -393,6 +398,9 @@ private[retrieval] trait ManifestContract extends BackendSuite {
           val v=Option.when(mode!=Lexical)(vector)
           val expected=underDirect(_.search(query,v))
           val actual=l.search(query,v)
+          val pins=actual.hits.map(hit => hit.id -> hit.generation).toMap
+          if(mode==Semantic) assertEquals(pins,Map(neighbor.id -> vectorPin.id))
+          if(mode==Lexical) assertEquals(pins,Map(neighbor.id -> vectorPin.id,id -> words.id))
           assertEquals(actual.copy(hits=actual.hits.map(clearPin)),expected.copy(hits=expected.hits.map(clearPin),pending=0L))
           assertEquals(expected.pending,if(mode==Lexical) 0L else 1L)
           assertEquals(List(id,neighbor.id).map(l.visible(query,_)),underDirect(r => List(id,neighbor.id).map(r.visible(query,_))))
