@@ -17,7 +17,7 @@ import scala.util.Using
 final class ModelMeasurementsTest extends munit.FunSuite {
   override val munitTimeout=2.minutes
   import ArchiveStateFixtures.claim
-  import EmbeddingSpaceCases.{failed,headJob,space}
+  import EmbeddingSpaceCases.{annotated,failed,headJob,space,target}
   import EmbeddingSpaceSearchCases.{near,unmatched}
   import WindowReuseFixtures.{message,request}
   private def store(run: PostgresStore => Unit): Unit = PostgresAdapter.database(Fixtures.config())(run)
@@ -31,6 +31,11 @@ final class ModelMeasurementsTest extends munit.FunSuite {
     val taken=claim(s,owner)
     assertEquals(taken.jobId,receipt.jobId,"the owner's one claimable job")
     publish(s,taken); receipt.sessionId
+  }
+  /** The session's next revision, one message more, ingested by the process of `s`. */
+  private def appended(s: ContractStore,owner: String,session: UUID): IngestReceipt = {
+    val head=s.headSnapshot(owner,session)
+    s.archive.ingest(owner,request(head.messages:+message(s"m${head.messages.size}",head.messages.size,"one message more about the topic"),Some(head.source),s.archive.session(owner,session).revision))
   }
   /** The reader of every session of a case: the owner `a`, with whom the other owners share. */
   private val everyone="a"
@@ -67,17 +72,68 @@ final class ModelMeasurementsTest extends munit.FunSuite {
     held(changed,"a job failed for good")((2,3),(1,4),(1,3))
     publish(changed,claim(changed,"c"))
     held(changed,"the last pending session published")((3,7),(0,0),(1,3))
-    // The owner retries the failed job: its session is pending again.
+    // The owner retries the failed job: its session waits as before, and nothing is pending (the owner's decision of
+    // 2026-12-09).
     changed.retry(job)
-    held(changed,"the failed job retried")((3,7),(1,3),(0,0))
+    held(changed,"the failed job retried")((3,7),(0,0),(1,3))
     // A session that was never published is in no class.
     changed.archive.ingest("a",request(List(message("m0",0,"a new session about the topic"))))
-    held(changed,"a session that was never published")((3,7),(1,3),(0,0))
+    held(changed,"a session that was never published")((3,7),(0,0),(1,3))
     // Neither is a session of an owner whose indexing is off, nor one of a disabled owner.
     changed.chooseIndexing("b",false)
     held(changed,"an owner whose indexing is off")((3,7),(0,0),(0,0))
     changed.disable("c")
     held(changed,"a disabled owner")((2,3),(0,0),(0,0))
+  }}
+
+  test("WR (h), (i): a session whose failed job was retried, by the single retry or by Retry failed, one with a newer revision than its publication, and a retried one with a newer revision are of the class waiting, in sessions and in pieces, while their jobs are queued and while they run; the archive is not being embedded again for them, and is while a session that is published at its head has a job that no retry took") { store { s =>
+    val own=published(s,"a",1); val plain=published(s,"a",4); val single=published(s,"b",2); val every=published(s,"c",3)
+    s.share("b",everyone); s.share("c",everyone)
+    val changed=s.under(space(s.config,"space-2")); val profile=changed.config.profile
+    def head(session: UUID): UUID = headJob(changed,session,profile).getOrElse(fail(s"no job of the head of $session under the deployment's profile"))
+    held(changed,"published at their head, their jobs queued and never retried")((0,0),(4,10),(0,0))
+    // (c) Failed and retried by the single retry; (d) failed and retried by Retry failed.
+    failed(changed,"b",head(single),"model-http"); changed.retry(head(single))
+    held(changed,"a failed job retried by the single retry")((0,0),(3,8),(1,2))
+    failed(changed,"c",head(every),"model-http")
+    assertEquals(changed.retryFailed("c"),1L)
+    held(changed,"a failed job retried by Retry failed")((0,0),(2,5),(2,5))
+    // (b) A newer revision than the published one.
+    val newer=appended(changed,"a",own)
+    held(changed,"a newer revision than the published one")((0,0),(1,4),(3,6))
+    // The one session that waits to be embedded again as it stands is published; the job of the newer revision runs.
+    val taken=Iterator.continually(changed.archive.claim(Set(profile),ClaimScope.Owner("a"),300)).takeWhile(_.nonEmpty).flatten.toList
+    assertEquals(taken.map(_.jobId).toSet,Set(head(plain),newer.jobId))
+    taken.filter(_.sessionId==plain).foreach(publish(changed,_))
+    assertEquals(List(newer.jobId,head(single),head(every)).map(changed.job(_).state),List(JobState.Running,JobState.Queued,JobState.Queued))
+    held(changed,"every unfinished job is of a retried session or of one with a newer revision")((1,4),(0,0),(3,6))
+    // (f) A retried session gets a newer revision: the head's job is another row.
+    val retried=head(single)
+    val later=appended(changed,"b",single)
+    assertEquals((changed.job(retried).state,changed.job(later.jobId).state),(JobState.Failed,JobState.Queued),"the retried job ends superseded, and the head's job waits")
+    held(changed,"a retried session with a newer revision")((1,4),(0,0),(3,6))
+    assertEquals(List(claim(changed,"b").jobId,claim(changed,"c").jobId),List(later.jobId,head(every)))
+    held(changed,"their jobs running")((1,4),(0,0),(3,6))
+  }}
+
+  test("WR ruling 4, an owner whose target is another profile than the deployment's: its session that is published at its head under another embedding space, and whose head's job under the owner's own target no retry took, is of the class waiting, in sessions and in pieces, while that job is queued and while it runs; the archive is not being embedded again for it") { store { s =>
+    val first=s.config; val other=annotated(first,"another-annotation-model")
+    published(s,"a",1); val theirs=published(s,"b",3)
+    s.share("b",everyone)
+    // Owner b is rebuilt under another annotation identity, on the first embedding space: its target is that
+    // identity's profile, and the job of its session's head under that profile is a new row, queued.
+    val foreign=s.under(other)
+    foreign.rebuild("b")
+    val job=headJob(foreign,theirs,other.profile).getOrElse(fail("the rebuild queued no job under the other annotation identity's profile"))
+    val changed=s.under(space(first,"space-2"))
+    def retries: Long = changed.db.transaction(c => Sql.one(c,"SELECT annotation_retry_epoch FROM ch_jobs WHERE id=?",job)(_.getLong(1)).get)
+    assertEquals((target(changed,"b")._1,headJob(changed,theirs,changed.config.profile),changed.job(job).state,retries),(other.profile,None,JobState.Queued,0L),
+      "the owner of another annotation identity keeps its target and its queued job, which no retry took")
+    held(changed,"the job under the owner's own target queued")((0,0),(1,1),(1,3))
+    assertEquals((claim(foreign,"b").jobId,changed.job(job).state),(job,JobState.Running))
+    held(changed,"that job running")((0,0),(1,1),(1,3))
+    publish(changed,claim(changed,"a"))
+    held(changed,"the one pending session published")((1,1),(0,0),(1,3))
   }}
 
   test("a generation's pieces are the count that its publication recorded, and its own chunks where it recorded none") { store { s =>
