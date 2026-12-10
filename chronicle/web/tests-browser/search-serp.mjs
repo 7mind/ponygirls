@@ -329,7 +329,7 @@ try {
     assert.deepEqual(await sessionPinOf(page, published), pinOf(fixture.view)); assert.deepEqual(await sessionPinOf(page, archiveOnly), { revision: 1, generationId: null });
     assert.match(await link(first, TITLE(1)).getAttribute('href'), /\?at=m65&find=source&gen=[^&]+&rev=1&span=0-21$/, 'the title link keeps the published pin of its landing match'); await context.close();
   });
-  await group('the Search syntax help reads as the owner confirmed it, paragraph by paragraph and code span by code span; Search\'s note on texts joined by AND is its last paragraph before the first submit, with results and with a failure', async () => {
+  await group('the Search syntax help\'s paragraphs read as the owner confirmed them, paragraph by paragraph and code span by code span; Search\'s note on texts joined by AND, as it was corrected for truth afterwards (ruling 4 of unit SD), is its last paragraph before the first submit, with results and with a failure', async () => {
     const { page, fixture, context } = await scene();
     const help = searchMain(page).getByRole('button', { name: 'Search syntax', exact: true }), expected = [...SYNTAX_HELP, SEARCH_HELP_NOTE];
     assert.equal(await page.locator('[data-state="intro"]').count(), 1); await help.click();
