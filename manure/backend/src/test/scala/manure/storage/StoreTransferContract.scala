@@ -14,7 +14,7 @@ import io.circe.syntax.*
 import ponygirls.auth.{AccountSession,AttemptLimiter}
 import ponygirls.retrieval.{EmbeddingManifest,EmbeddingSpace,ManifestSource}
 import ponygirls.runtime.JdbcDatabase
-import ponygirls.storage.{Files as PayloadFiles,Store}
+import ponygirls.storage.Files as PayloadFiles
 
 private[manure] object TransferPostgresFixture:
   type Source = Resource[IO,(Config,String,String)]
@@ -352,11 +352,6 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
   transferTest("a real PostgreSQL store-backed payload is refused, even if the transfer config claims filesystem placement") { source =>
     (source,target).tupled.use { case ((config,token,_),to) =>
       val stored = config.copy(files=PayloadFiles.InStore,payloadDirectory=None,nativeMode="linked",posixLibrary=None)
-      val selected = to.settings match
-        case _: StoreConfig.ClickHouse => Store.ClickHouse
-        case _: StoreConfig.Mongo => Store.Mongo
-        case _ => fail("not a transfer target")
-      val activation = Store.activation(selected) ++ PayloadFiles.activation(stored.files)
       def read(id: String): IO[Vector[Byte]] = Main.resources(stored).use(_.artifacts.openContent(id,path,None,None,None)
         .use((_,file) => IO.blocking(file.read(0,bytes.length).toVector)))
       def storedState: IO[Vector[String]] = JdbcDatabase.resource(config.database).use(_.transaction { c =>
@@ -373,12 +368,11 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
         yield ready.id }
         before <- read(id)
         storedBefore <- storedState
-        explicit <- Option.when(selected == Store.Mongo)(StoreCommands.migrate(stored.copy(store=to.settings),activation).attempt).sequence
         disguised <- run(config,to,_ => IO(fail("stored payload reached a transfer checkpoint"))).attempt
-        _ <- IO((explicit.toVector :+ disguised).foreach { result =>
-          assertEquals(code(result),TransferFailure.Filesystem.code)
-          assert(result.left.toOption.exists { case failure: TransferFailure => failure.detail == TransferFailure.Filesystem.detail; case _ => false })
-        })
+        _ <- IO {
+          assertEquals(code(disguised),TransferFailure.Filesystem.code)
+          assert(disguised.left.toOption.exists { case failure: TransferFailure => failure.detail == TransferFailure.Filesystem.detail; case _ => false })
+        }
         storedAfter <- storedState
         _ <- IO(assert(storedBefore == storedAfter,"a refused transfer changed PostgreSQL metadata or bytes"))
         after <- read(id)

@@ -20,7 +20,7 @@ final class MongoStorage private[mongodb] (store: MongoStore,root: RootLease,con
   else storeReceiptCapacity
   val metadata: Metadata = new MongoMetadata(units,searching.on,projection,receiptCapacity,store.limits)
   val search: SearchStore = searching
-  val binding: RootBindingStore = new MongoRootBinding(store,root,fence,() => MetadataDocuments.prepare(store),searching.initialize)
+  val binding: RootBindingStore = new MongoRootBinding(store,root,fence,config.files == ponygirls.storage.Files.InStore,searching.initialize)
   /** Serving should end when a writing unit discovers that its root binding or migration receipt changed. */
   def fenced: IO[Unit] = fence.refused
 

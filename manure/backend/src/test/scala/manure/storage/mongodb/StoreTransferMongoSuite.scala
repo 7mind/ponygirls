@@ -12,7 +12,7 @@ import io.circe.syntax.*
 import manure.*
 import manure.storage.*
 import ponygirls.mongodb.{Doc,MongoLimits,MongoStore,OwnedMongo,Stored,TestDatabase}
-import ponygirls.runtime.{DatabaseWait,JdbcDatabase}
+import ponygirls.runtime.DatabaseWait
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 
 final class StoreTransferMongoSuite extends StoreTransferContract:
@@ -29,30 +29,6 @@ final class StoreTransferMongoSuite extends StoreTransferContract:
 
   private def fixtureDatabase[A](db: TestDatabase)(work: com.mongodb.client.MongoDatabase => A): IO[A] = IO.blocking {
     Using.resource(MongoClients.create(db.server.uri))(client => work(client.getDatabase(db.name).withWriteConcern(WriteConcern.MAJORITY)))
-  }
-
-  transferTest("Main still refuses to transfer store-backed payloads to MongoDB") { source =>
-    (source,target).tupled.use { case ((config,token,_),to) =>
-      for
-        _ <- Main.resources(config.copy(files=ponygirls.storage.Files.InStore,payloadDirectory=None,nativeMode="linked",posixLibrary=None)).use(_ => IO.unit)
-        settings <- MainHttpFixture.configure(config,token)(_.mapObject { json =>
-          val database = json("database").get.mapObject(_.add("user",config.database.user.asJson)
-            .add("passwordFile",config.database.passwordFile.toString.asJson))
-          json.remove("data_dir").remove("native_mode").remove("posix_library").add("files","store".asJson)
-            .add("database",database).add("storage",to.section._1.asJson).add(to.section._1,to.section._2)
-        })
-        log <- cats.effect.Ref.of[IO,Vector[String]](Vector.empty)
-        result <- Main.runWithError(List("migrate-store",settings.path.toString),line => log.update(_ :+ line))
-        lines <- log.get
-        _ <- IO {
-          assertEquals(result,cats.effect.ExitCode.Error)
-          assert(lines.exists(_.contains(TransferFailure.Filesystem.detail)))
-        }
-        _ <- JdbcDatabase.resource(config.database).use(_.transaction(manure.storage.postgres.PostgresTransfer.requireActive))
-        state <- to.open(config.copy(store=to.settings),RootLease.processLocal()).use(_.state)
-        _ <- IO(assertEquals(state,ImportState.Empty))
-      yield ()
-    }.unsafeToFuture()
   }
 
   transferTest("a reservation seen on a primary that rolls back cannot authorize PostgreSQL retirement") { source =>

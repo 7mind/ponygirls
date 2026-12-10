@@ -18,7 +18,7 @@ private[manure] trait PayloadExportView extends ExportView:
 
 private[manure] trait PayloadSourceView extends PayloadExportView:
   def artifact(id: String): IO[Artifact]
-  def admission(a: Artifact,limits: Limits): IO[PayloadAdmission]
+  def admission(a: Artifact,limits: Limits,receiptCapacity: Long): IO[PayloadAdmission]
   def storeAdmission(limits: Limits): IO[Vector[(PayloadLimit,Long)]]
   def validateReceipts: IO[Unit]
 
@@ -56,6 +56,9 @@ private[manure] enum PayloadChange:
 
 private[manure] trait PayloadStoreImport extends StoreImport:
   def payloadLimits: Limits
+  def payloadReceiptCapacity: Long = payloadLimits.receiptsPerArtifact
+  def artifactPayloadLimits(a: Artifact): Set[PayloadLimit] = Set.empty
+  def admissionDigest(view: ExportView): IO[TransferDigest.Content] = TransferDigest.read(view,_ => ())
   /** Repeatable physical preparation of the reserved target, before either copy phase. */
   def preparePayloads(mark: ImportMarker): IO[Unit]
   def payloadProgress(mark: ImportMarker): IO[PayloadProgress]
@@ -125,6 +128,10 @@ private[manure] object PayloadTransfer:
       }
     }
 
+  def directories(entries: Vector[ManifestEntry]): Set[String] = entries.iterator.flatMap { e =>
+    e.path.indices.iterator.filter(i => e.path.charAt(i) == '/').map(i => e.path.substring(0,i))
+  }.toSet
+
   private val Modulus = BigInt(1) << 256
   /** A tree fingerprint combines the hashes of independent topology records, since the two stores' bounded
     * inventories have different orderings. Each file record includes the SHA-256 of its full logical bytes. */
@@ -156,7 +163,7 @@ private[manure] object PayloadTransfer:
                 (seen + (if listed.isDefined then 1 else 0),Math.incrementExact(count),(sum + BigInt(1,fingerprint)).mod(Modulus))
               }}
           }.flatMap { (seen,count,sum) => IO {
-            if seen != manifest.size then throw refusal
+            if seen != manifest.size || count != manifest.size + directories(a.manifest).count(!manifest.contains(_)) then throw refusal
             add(a.id.asJson,(a.state == UploadState.Ready).asJson,count.asJson,String.format("%064x",sum.bigInteger).asJson)
           }} }
         }.as(hash).map(h => SecretCodec.hex(h.digest()))

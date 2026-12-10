@@ -25,7 +25,8 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
         .headOption.getOrElse(throw TransferFailure.Invalid)
     }
     def tree(a: Artifact): IO[PayloadTree] = PostgresPayloadExport.tree(run,a)
-    def admission(a: Artifact,limits: Limits): IO[PayloadAdmission] = run.transaction(PostgresPayloadExport.admission(_,a,limits))
+    def admission(a: Artifact,limits: Limits,receiptCapacity: Long): IO[PayloadAdmission] =
+      run.transaction(PostgresPayloadExport.admission(_,a,limits,receiptCapacity))
     def storeAdmission(limits: Limits): IO[Vector[(PayloadLimit,Long)]] = run.transaction(PostgresPayloadExport.storeAdmission(_,limits))
     def validateReceipts: IO[Unit] =
       def loop(after: Option[String]): IO[Unit] = run.transaction { c =>

@@ -20,7 +20,7 @@ private[mongodb] object RootDocuments:
   import Collections.*
   val Layout = "layout"
   private val Version = 1
-  private val Destination = "destination"
+  val Destination = "destination"
   private val Identity = "identity"
   private val Number = "number"
   private val Plan = "plan"
@@ -68,11 +68,12 @@ private[mongodb] object RootDocuments:
     view.in(Root).put(document)
 
 private[mongodb] final class MongoRootBinding(store: MongoStore,root: RootLease,fence: RootFence,
-    prepareServiceCollections: () => Unit,initializeSearch: WriteUnit => (() => Unit)) extends RootBindingStore:
+    stored: Boolean,initializeSearch: WriteUnit => (() => Unit)) extends RootBindingStore:
   import Collections.*
   private val observed = new AtomicReference(Option.empty[Option[BsonDocument]])
 
   def observe(): IO[RootOwnershipState] = IO.blocking(store.read { view => root.run {
+    MongoTransfer.requireServingPlacement(view,stored)
     val receipt = view.in(Root).get(Receipt)
     val state = RootDocuments.observe(view,receipt)
     observed.set(Some(receipt))
@@ -80,14 +81,10 @@ private[mongodb] final class MongoRootBinding(store: MongoStore,root: RootLease,
   }})
 
   def migrate(): IO[Unit] = IO.blocking {
-    if store.direct.prepared then store.read(MongoTransfer.requireServable)
-    store.direct.prepare()
-    store.direct.ensure(Root,Nil)
-    prepareServiceCollections()
-    MongoAccounts.prepareCollections(store)
-    MongoRetrieval.prepareCollections(store)
+    if store.direct.prepared then store.read(MongoTransfer.requireServingPlacement(_,stored))
+    MongoTransfer.prepareLayout(store)
     store.write { view =>
-      MongoTransfer.requireServable(view)
+      MongoTransfer.requireServingPlacement(view,stored)
       RootDocuments.migrate(view)
     }
   }
@@ -95,7 +92,7 @@ private[mongodb] final class MongoRootBinding(store: MongoStore,root: RootLease,
   def initialize(work: RootBindingUnit => Unit): IO[Unit] = IO.blocking {
     val (accepted,open) = store.write { view =>
       val result = root.run {
-        MongoTransfer.requireServable(view)
+        MongoTransfer.requireServingPlacement(view,stored)
         if RootDocuments.number(view).isEmpty then throw MongoFailure(MongoFailure.Kind.Layout)
         val unit = new BindingUnit(view)
         val receipt = view.in(Root).get(Receipt)

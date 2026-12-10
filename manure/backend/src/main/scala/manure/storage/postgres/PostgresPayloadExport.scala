@@ -47,7 +47,7 @@ private[postgres] object PostgresPayloadExport:
     val size = Option.unless(r.wasNull())(bytes)
     PayloadNode(Exact.string(path),r.getBoolean("directory"),size,r.getLong("entry").toString)
 
-  def admission(c: Connection,a: Artifact,limits: Limits): PayloadAdmission =
+  def admission(c: Connection,a: Artifact,limits: Limits,receiptCapacity: Long): PayloadAdmission =
     if a.state == UploadState.Publishing then throw TransferFailure.PayloadState
     val files = a.manifest.filterNot(_.directory)
     val id = Exact.utf8(a.id)
@@ -71,7 +71,7 @@ private[postgres] object PostgresPayloadExport:
       ("artifact size",limits.maxArtifactBytes,"bytes",actualTotal.max(declared).max(BigInt(a.reservedBytes)).max(BigInt(a.totalBytes)) > limits.maxArtifactBytes),
       ("manifest entries",limits.maxFilesPerArtifact.toLong,"entries",a.manifest.size.toLong.max(a.fileCount) > limits.maxFilesPerArtifact),
       ("manifest size",limits.maxRequestBodyBytes.toLong,"bytes",Exact.utf8(a.manifestJson).length > limits.maxRequestBodyBytes),
-      ("receipt count",limits.receiptsPerArtifact,"receipts",budget.required > limits.receiptsPerArtifact),
+      ("receipt count",receiptCapacity,"receipts",budget.required > receiptCapacity),
       ("receipt length",limits.chunkBytes.toLong,"bytes",budget.maxReceiptBytes > limits.chunkBytes),
       ("value count",limits.maxValueKeys.toLong,"keys",valueCount > limits.maxValueKeys),
       ("value size",limits.maxValueBytes.toLong,"bytes",valueMax > limits.maxValueBytes),
