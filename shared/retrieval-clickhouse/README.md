@@ -270,12 +270,15 @@ Timed export gives each layout, header, range, size and payload statement the re
 what the engine supports. It checks immediately after each read (including the engine's own floor check),
 around the caller's proof, and during decoding.
 
-Seal and carried append read the actual chunk and vector columns in separate packed frames per origin
-slice. Each frame measures the serialized RowBinary tuple widths (including the slots), charges base64url
-and JSON array syntax, and reserves 256 bytes for framing within the view's `maxAnswerBytes`. On overflow
-only the measured charge travels; the operation refuses `unavailable/capacity-exceeded`, not a transport
-failure. The 16 MiB staged write allowance is independent of this read allowance. Split carried appends or
-prepare smaller fresh parts if the reading engine has a smaller bound. The joint scope also remembers a
+Ordinary seal, ordinary carried append and `manifestPieces` use the engine's existing JSONEachRow
+staged reads. Restore seal and carried restore instead read the actual chunk and vector columns in
+separate packed frames per origin slice. Each frame measures the serialized RowBinary tuple widths
+(including the slots), charges base64url and JSON array syntax, and reserves 256 bytes for framing within
+the view's `maxAnswerBytes`. On overflow only the measured charge travels; the operation refuses
+`unavailable/capacity-exceeded`, not a transport failure. A piece whose packed form alone exceeds that
+answer bound cannot be restored on that engine. Split larger parts or carried slices on a smaller engine.
+On the production engine (64 MiB per answer, 16 MiB per staged part), no admitted part reaches the answer
+bound. The joint scope also remembers a
 stage-recording `StageTooOld` refusal: if caught inside the scope, the same failure escapes at scope exit
 and the companion switch is rolled back.
 

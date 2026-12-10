@@ -142,21 +142,27 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
     }
   }
 
-  protected def pieces(range: Row, first: Int, count: Int, mode: ManifestMode, report: () => Nothing): Vector[Piece] = {
+  protected def pieces(range: Row, first: Int, count: Int, mode: ManifestMode, packedRead: Boolean, report: () => Nothing): Vector[Piece] = {
     val c = range.columns
     val offset = get[Int](range, "partFirst") + first - c.n1.toInt
     val origin = get[String](range, "originSource")
-    val chunks = stagedFrame(range, Names.ManifestChunks, origin, c.s1, vector = false, offset.toLong, count, report) { (slot, in) =>
+    val chunks = if (packedRead) stagedFrame(range, Names.ManifestChunks, origin, c.s1, vector = false, offset.toLong, count, report) { (slot, in) =>
       in.staged(slot)
-    }
+    } else view.staged(Names.ManifestChunks, index.namespaceKey, origin, c.s1, offset.toLong, count)
     val vectors = if (c.s2.isEmpty) Map.empty[Long, List[Double]] else {
       val binding = mode match { case v: ManifestMode.Vectors => v; case _ => report() }
-      stagedFrame(range, vectorTable(range, binding), origin, c.s2, vector = true, offset.toLong, count, report) { (slot, in) =>
+      val table = vectorTable(range, binding)
+      val found = if (packedRead) stagedFrame(range, table, origin, c.s2, vector = true, offset.toLong, count, report) { (slot, in) =>
         val vector = components(in.wholes(), report)
         in.end()
         slot -> vector
-      }.toMap
+      } else view.staged(table, index.namespaceKey, origin, c.s2, offset.toLong, count).map {
+        case StagedRow(slot, List(StagedValue.Wholes(bits))) => slot -> components(bits, report)
+        case _ => report()
+      }
+      found.toMap
     }
+    if (chunks.size != count) report()
     val ordinal = ordinals(range, report)
     chunks.zipWithIndex.map {
       case (StagedRow(i, List(StagedValue.Text(chunkId), StagedValue.Text(body), StagedValue.Text(provenance), StagedValue.Texts(segments),
@@ -224,15 +230,18 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
 
   private def checkInstalledPieces(held: Row, first: Int, count: Int)(accept: (Int, Piece) => Boolean): Boolean = {
     val t = get[StageToken](held, "token")
-    val tRow = view.get(Stage, stageKey(t)).filterNot(isRetired).getOrElse(incomplete())
-    val mode = payloadMode(tRow, get[ManifestMode](held, "mode"))
+    val active = get[ManifestMode](held, "mode")
+    val mode = if (get[Option[Boolean]](held, "restored").contains(true)) {
+      val tRow = view.get(Stage, stageKey(t)).filterNot(isRetired).getOrElse(incomplete())
+      payloadMode(tRow, active)
+    } else active
     var next = first
     while (next < first + count) {
       val range = rangeAt(t, next)
       val start = range.columns.n1.toInt
       val n = math.min(first + count - next, range.columns.n2.toInt - (next - start))
       if (start > next || n <= 0) incomplete()
-      if (!pieces(range, next, n, mode, () => incomplete()).iterator.zipWithIndex.forall((piece, i) => accept(next + i, piece))) return false
+      if (!pieces(range, next, n, mode, packedRead = false, () => incomplete()).iterator.zipWithIndex.forall((piece, i) => accept(next + i, piece))) return false
       next += n
     }
     true
@@ -564,7 +573,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
   def append(t: StageToken, part: StagePart, observed: => Option[ManifestAuthority]): StageProgress = {
     val (held, s, _) = guarded(t, observed, None)
     part match {
-      case StagePart.Carried(first, count, parentFirst) => carry(t, held, s, first, count, parentFirst)
+      case StagePart.Carried(first, count, parentFirst) => carry(t, held, s, first, count, parentFirst, restoring = false)
       case StagePart.Chunks(first, chunks, offered) =>
         check(chunks.size == offered.size, "invalid", "missing manifest vector options")
         requireRoom(chunks.size <= PartPieces)
@@ -575,7 +584,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     val t = token.stage
     val (held, s, _) = guarded(t, observed, Some(proof))
     part match {
-      case RestorePart.Carried(first, count, parentFirst) => carry(t, held, s, first, count, parentFirst)
+      case RestorePart.Carried(first, count, parentFirst) => carry(t, held, s, first, count, parentFirst, restoring = true)
       case RestorePart.Chunks(first, pieces) => appendChunks(t, held, s, first, pieces, restoring = true)
     }
   }
@@ -633,7 +642,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
         next
     }
   }
-  private def carry(t: StageToken, held: Row, s: StageSpec, first: Int, count: Int, parentFirst: Int): StageProgress = {
+  private def carry(t: StageToken, held: Row, s: StageSpec, first: Int, count: Int, parentFirst: Int, restoring: Boolean): StageProgress = {
     stale(!current(t.source).exists(_.pin.id == t.id))
     check(first >= 0 && parentFirst >= 0 && count > 0 && first.toLong + count <= s.chunkCount, "invalid", "invalid carried extent")
     requireRoom(count <= CarryPieces)
@@ -663,7 +672,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
         val flat = slices.result().map { (origin, offset, size) =>
           val target = next.next
           val partFirst = get[Int](origin, "partFirst") + offset - origin.columns.n1.toInt
-          val found = pieces(origin, offset, size, payloadMode(held, s.mode), () => incomplete())
+          val found = pieces(origin, offset, size, payloadMode(held, s.mode), packedRead = restoring, () => incomplete())
           val digests = found.map(_.digest)
           val summary = digests.foldLeft(StageProgress.Empty)(StageProgress.combine)
           next = digests.foldLeft(next)(StageProgress.combine)
@@ -694,7 +703,8 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
       val found = range.toVector.flatMap { r =>
         val size = r.columns.n2
         enough(r.columns.n1 == checked && size > 0 && size <= PartPieces && checked.toLong + size <= expected.next)
-        pieces(r, checked, size.toInt, payloadMode(held, s.mode), () => throw RetrievalError("incomplete-generation", "invalid stored manifest piece"))
+        pieces(r, checked, size.toInt, payloadMode(held, s.mode), packedRead = proof.nonEmpty,
+          () => throw RetrievalError("incomplete-generation", "invalid stored manifest piece"))
       }
       val digests = found.map(_.digest)
       range.foreach(r => enough(digests.foldLeft(StageProgress.Empty)(StageProgress.combine) == get[StageProgress](r, "summary")))

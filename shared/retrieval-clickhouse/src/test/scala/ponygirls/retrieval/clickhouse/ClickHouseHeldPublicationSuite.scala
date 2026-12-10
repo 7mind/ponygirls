@@ -361,6 +361,24 @@ final class ClickHouseHeldPublicationSuite extends ServerSuite with SentStatemen
     }
   }
 
+  store.test("ordinary stages seal and sample a 900000-byte chunk on a 1 MiB answer engine") { db =>
+    val configured = Engines.config(db, Engines.Units).copy(maxAnswerBytes = 1024L * 1024)
+    val index = new ClickHouseRetrieval("ordinary", None, 10, Some(pref), RetrievalLayout.Manifest)
+    run(ClickHouseEngine.resource(configured).evalTap(_.createTables(index.tables)).use { engine => IO.blocking {
+      val s = new Session(engine, index)
+      s.unit(_.createIncarnation(source, Incarnation.Initial)(true))
+      val chunk = InputChunk.withSegments("large", "x" * 900000, provenance, Vector("alpha"))
+      val pieceDigest = StageProgress.pieceDigest(chunk, None)
+      val progress = StageProgress.combine(StageProgress.Empty, pieceDigest)
+      val spec = s.target("large", ManifestMode.WordsOnly, 1, progress.digest, None)
+      val token = s.unit(_.beginStage(spec)(authority))
+      assertEquals(s.unit(_.stagePart(token, StagePart.Chunks(0, Vector(chunk), Vector(None)))(authority)), progress)
+      assert(s.unit(_.sealStage(token, progress, 0)(authority)).sealedVersion)
+      val pin = s.unit(_.installStage(token)(authority))
+      assertEquals(s.read(_.manifestPieces(source, pin, 0, 1)), Vector(ManifestPiece(0, chunk.id, pieceDigest, false)))
+    } })
+  }
+
   store.test("fresh seal and carried restore admit staged verification replies against the reading engine") { db =>
     val bytes = 1024L * 1024
     val dimensions = 768
