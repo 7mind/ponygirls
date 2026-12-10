@@ -71,6 +71,17 @@ final class StoreProcessTest extends munit.FunSuite {
     failures.foreach { (content,message) => written(content)(path => assertEquals(command("serve",path),refusal("config","config",message))) }
   }
 
+  test("the PostgreSQL tool reader refuses a memory file even when it supplies valid PostgreSQL settings") {
+    val config=Fixtures.config()
+    val base=json(config,declared(config))
+    written(base)(path => assertEquals(Config.load(path),config))
+    written(base.mapObject(_.add("storage",Json.fromString("postgresql"))))(path => assertEquals(Config.load(path),config))
+    written(memory(config,declared(config),true)) { path =>
+      assertEquals(ConfigFile.read(path).storage,Store.Memory)
+      assertEquals(intercept[DomainError](Config.load(path)),DomainError("config","this configuration reader requires storage: postgresql"))
+    }
+  }
+
   test("unknown, malformed and unbuilt store selectors fail in config without requiring any other settings") {
     val invalid="storage must be one of: clickhouse, memory, mongodb, postgresql"
     val failures=List(Json.Null -> invalid,Json.fromInt(1) -> invalid,Json.fromString("unknown") -> invalid,

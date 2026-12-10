@@ -455,20 +455,23 @@ object Config {
     maxSmallJobBudgetBytes <- present[Long](cursor,"maxSmallJobBudgetBytes")
     maxRecordBytes <- optional(cursor,"maxRecordBytes",defaultMaxRecordBytes)
   } yield new Stated(storage,block,embedding => Config(listenHost,listenPort,allowedOrigin,secureCookies,db.url,db.user,db.passwordFile,users,maxBodyBytes,maxFiles,maxFileBytes,maxMessages,sessionTtlSeconds,annotation,embedding,allowInsecureHttp,staticTokens,indexing,db.limits,accounts,maxRawReadBytes,maxIndexingBudgetBytes,maxSmallJobBudgetBytes,maxRecordBytes,db.waitMs,db.request,db.background,indexingPolicy)) }
-  /** A configuration whose `embedding` block declares its identity; a reported block is a failure
-    * ([[EmbeddingBlock.unresolved]]): only a start resolves one ([[ConfigFile]]). */
-  given Decoder[Config] = stated.emap(file => file.block match {
-    case EmbeddingBlock.Declared(embedding) => Right(file.settings(embedding))
-    case _: EmbeddingBlock.Reported => Left(EmbeddingBlock.unresolved)
-  })
+  private val postgresRequired = "this configuration reader requires storage: postgresql"
+  /** Legacy tools use the JDBC settings from `Config` directly. Only the server's `ConfigFile` keeps the store
+    * choice, and only a start resolves a reported embedding block ([[EmbeddingBlock.unresolved]]). */
+  given Decoder[Config] = stated.emap { file =>
+    if(file.storage!=Store.Postgres) Left(postgresRequired)
+    else file.block match {
+      case EmbeddingBlock.Declared(embedding) => Right(file.settings(embedding))
+      case _: EmbeddingBlock.Reported => Left(EmbeddingBlock.unresolved)
+    }
+  }
   /** Decoding failures whose message names its keys (never a value), reported as they are. */
-  private val namedFailures: Set[String] = IndexingCapacity.namedFailures++EmbeddingBlock.namedFailures++StorageSelection.namedFailures
+  private val namedFailures: Set[String] = IndexingCapacity.namedFailures++EmbeddingBlock.namedFailures++StorageSelection.namedFailures+postgresRequired
   /** The failure of a configuration that cannot be decoded: `invalid configuration`, except a failure that names its
     * keys. */
   private[chronicle] def unreadable(failure: io.circe.DecodingFailure): DomainError =
     DomainError("config",if(namedFailures(failure.message)) failure.message else "invalid configuration")
-  /** A configuration file whose `embedding` block declares its identity, for a reader that resolves nothing (tools and
-    * fixtures); the server reads its file with [[ConfigFile.read]]. */
+  /** A PostgreSQL configuration file with a declared embedding identity; the server uses [[ConfigFile.read]]. */
   def load(path: String): Config = { val c = Wire.parse(Files.readString(Path.of(path))).as[Config].fold(failure => throw unreadable(failure), identity); c.validate(); c }
   def credential(path: String): String = BoundedSecretFile.read(Path.of(path),16384).stripTrailing()
 }
