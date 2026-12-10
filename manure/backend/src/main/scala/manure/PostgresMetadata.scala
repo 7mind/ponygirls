@@ -161,12 +161,8 @@ private[manure] sealed abstract class PostgresView(c: Connection) extends Metada
   def receipts(id: String, path: String): Vector[Receipt] = rows(c,"SELECT * FROM manure.receipts WHERE artifact_id=? AND path=? ORDER BY \"offset\"",Exact.utf8(id),Exact.utf8(path)) { r =>
     Receipt(text(r,"artifact_id"),text(r,"path"),r.getLong("offset"),r.getLong("length"),text(r,"sha256"))
   }
-  def oneTime(hash: String): Option[OneTimeGrant] = rows(c,"SELECT * FROM manure.one_time_grants WHERE grant_hash=? FOR UPDATE",Exact.utf8(hash)) { r =>
-    OneTimeGrant(text(r,"grant_hash"),text(r,"artifact_id"),text(r,"principal"),time(r,"expires_at"),r.getLong("used") != 0,optional(r,"user_id"),optional(r,"token_id"),optional(r,"token_digest"))
-  }.headOption
-  def content(hash: String): Option[ContentGrant] = rows(c,"SELECT * FROM manure.content_grants WHERE grant_hash=? FOR UPDATE",Exact.utf8(hash)) { r =>
-    ContentGrant(text(r,"grant_hash"),text(r,"artifact_id"),time(r,"expires_at"),time(r,"created_at"),optional(r,"user_id"),optional(r,"token_id"),optional(r,"token_digest"),optional(r,"pwd_hash"))
-  }.headOption
+  def oneTime(hash: String): Option[OneTimeGrant] = rows(c,"SELECT * FROM manure.one_time_grants WHERE grant_hash=? FOR UPDATE",Exact.utf8(hash))(PostgresView.readOneTime).headOption
+  def content(hash: String): Option[ContentGrant] = rows(c,"SELECT * FROM manure.content_grants WHERE grant_hash=? FOR UPDATE",Exact.utf8(hash))(PostgresView.readContent).headOption
   def editing(id: String): Option[Editing] = rows(c,"SELECT editable,revision,history_bytes,updated_at FROM manure.artifact_editing WHERE artifact_id=?",Exact.utf8(id)) { r =>
     Editing(id,r.getBoolean("editable"),r.getLong("revision"),optionalTime(r,"updated_at"),r.getLong("history_bytes"))
   }.headOption
@@ -174,10 +170,19 @@ private[manure] sealed abstract class PostgresView(c: Connection) extends Metada
     rows(c,"SELECT key,value FROM manure.artifact_values WHERE artifact_id=? ORDER BY key",Exact.utf8(id))(r => ValueEntry(text(r,"key"),text(r,"value")))
   def edits(id: String, before: Option[Long], limit: Int): Vector[Edit] =
     Require(limit > 0, "bad-envelope")
-    def edit(r: ResultSet): Edit = Edit(id,r.getLong("revision"),time(r,"created_at"),optional(r,"author"),EditRules.decode(text(r,"change")))
+    def edit(r: ResultSet): Edit = PostgresView.readEdit(id,r)
     before match
       case None => rows(c,"SELECT revision,created_at,author,change FROM manure.artifact_edits WHERE artifact_id=? ORDER BY revision DESC LIMIT ?",Exact.utf8(id),limit)(edit)
       case Some(revision) => rows(c,"SELECT revision,created_at,author,change FROM manure.artifact_edits WHERE artifact_id=? AND revision<? ORDER BY revision DESC LIMIT ?",Exact.utf8(id),revision,limit)(edit)
+
+private[manure] object PostgresView:
+  import Jdbc.*
+  def readOneTime(r: ResultSet): OneTimeGrant =
+    OneTimeGrant(text(r,"grant_hash"),text(r,"artifact_id"),text(r,"principal"),time(r,"expires_at"),r.getLong("used") != 0,optional(r,"user_id"),optional(r,"token_id"),optional(r,"token_digest"))
+  def readContent(r: ResultSet): ContentGrant =
+    ContentGrant(text(r,"grant_hash"),text(r,"artifact_id"),time(r,"expires_at"),time(r,"created_at"),optional(r,"user_id"),optional(r,"token_id"),optional(r,"token_digest"),optional(r,"pwd_hash"))
+  def readEdit(id: String,r: ResultSet): Edit =
+    Edit(id,r.getLong("revision"),time(r,"created_at"),optional(r,"author"),EditRules.decode(text(r,"change")))
 
 /** The view of a unit of work that only reads, on PostgreSQL: no call that writes. */
 private[manure] final class PostgresReads(c: Connection) extends PostgresView(c):

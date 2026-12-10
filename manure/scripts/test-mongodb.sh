@@ -16,7 +16,10 @@ if [[ ! -v MANURE_POSIX_LIBRARY ]]; then
    -I"$JAVA_HOME/include" -I"$JAVA_HOME/include/linux" manure/server/src/main/c/posix_native.c -o "$report/libmanure_posix.so"
   export MANURE_POSIX_LIBRARY="$report/libmanure_posix.so"
 fi
+# The exact-input Nix runner already provides PostgreSQL. The local lane owns one itself.
+postgres=()
+if [[ ! -v PONYGIRLS_OWNED_FIXTURE_ROOT ]]; then postgres=(bash manure/scripts/with-transfer-postgres.sh); fi
 status=0
-python3 nix/tests/with-owned-mongodb.py bash scripts/backend-sbt.sh 'manureServer/MongoSuites/testFull' 2>&1 | tee "$report/run.log" || status=$?
+"${postgres[@]}" python3 nix/tests/with-owned-mongodb.py bash scripts/backend-sbt.sh 'manureServer/MongoSuites/testFull' 2>&1 | tee "$report/run.log" || status=$?
 python3 scripts/junit-gate.py --counts "$report/counts.json" "$xml" || status=1
 exit "$status"

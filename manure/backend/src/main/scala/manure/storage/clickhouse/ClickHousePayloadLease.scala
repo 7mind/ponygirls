@@ -47,6 +47,7 @@ private[manure] object ClickHousePayloadLease:
   private[clickhouse] def requireFilesystem(view: ReadView): Unit =
     if placement(view).nonEmpty then throw DomainError(Conflict)
   private def chooseStore(view: WriteView): Unit =
+    ClickHouseTransfer.requireServable(view)
     import ManureKinds.*
     placement(view) match
       case Some(row) => require(row.body == StoreValue,"unknown ClickHouse payload placement")

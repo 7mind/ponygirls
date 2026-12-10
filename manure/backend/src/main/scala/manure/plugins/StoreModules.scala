@@ -6,9 +6,9 @@ import distage.*
 import izumi.distage.model.definition.Lifecycle
 import java.time.Clock
 import manure.*
-import manure.storage.{RootLease,RootLeaseKind}
-import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHousePayloads,ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
-import manure.storage.mongodb.{MongoRootMigration,MongoStorage,RootBindingChanged}
+import manure.storage.{RootLease,RootLeaseKind,StoreImport}
+import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHousePayloads,ClickHouseRootMigration,ClickHouseStorage,ClickHouseTransfer,StoreRefusal}
+import manure.storage.mongodb.{MongoRootMigration,MongoStorage,MongoTransfer,RootBindingChanged}
 import manure.storage.memory.{MemoryMetadata,MemoryPayloads,MemoryRootBinding,MemoryRootMigration,MemoryStore}
 import manure.storage.postgres.{PostgresPayloadSession,PostgresPayloads}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
@@ -83,6 +83,9 @@ object StoreModules:
       val endpoint = clickhouseConfig(config).endpoint
       resource(ClickHouseEngine.resource(EngineConfig.production(endpoint)).map(engine => new ClickHouseRootMigration(engine,endpoint): RootMigrationStore))
     }
+    make[StoreImport].fromResource { (config: Config,root: RootLease) =>
+      resource(ClickHouseEngine.resource(EngineConfig.production(clickhouseConfig(config).endpoint)).map(engine => new ClickHouseTransfer(engine,config,root): StoreImport))
+    }
     make[ClickHouseStorage].from { (engine: ClickHouseEngine,root: RootLease,config: Config,session: Option[ClickHousePayloadSession]) =>
       new ClickHouseStorage(engine,root,config,Clock.systemUTC(),session)
     }
@@ -115,6 +118,9 @@ object StoreModules:
     make[RootMigrationStore].fromResource { (config: Config) =>
       val endpoint = mongoConfig(config).endpoint
       resource(MongoStore.resource(endpoint,MongoLimits.production,"manure").map(store => new MongoRootMigration(store,endpoint): RootMigrationStore))
+    }
+    make[StoreImport].fromResource { (config: Config,root: RootLease) =>
+      resource(MongoStore.resource(mongoConfig(config).endpoint,MongoLimits.production,"manure").map(store => new MongoTransfer(store,config,root): StoreImport))
     }
     make[MongoStorage].from((store: MongoStore,root: RootLease,config: Config) => new MongoStorage(store,root,config,Clock.systemUTC()))
     make[Metadata].from((store: MongoStorage) => store.metadata)
@@ -213,6 +219,14 @@ object StoreModules:
     val graph = CatsIOInjector().produceGet[RootMigrationStore](new ModuleDef {
       include(stores)
       make[Config].fromValue(config)
+    },activation)
+    Resource.make(graph.acquire)(graph.release).evalMap(inner => graph.extract(inner).fold(identity,IO.pure))
+
+  private[manure] def transfer(config: Config,activation: Activation,root: RootLease): Resource[IO,StoreImport] =
+    val graph = CatsIOInjector().produceGet[StoreImport](new ModuleDef {
+      include(stores)
+      make[Config].fromValue(config)
+      make[RootLease].fromValue(root)
     },activation)
     Resource.make(graph.acquire)(graph.release).evalMap(inner => graph.extract(inner).fold(identity,IO.pure))
 

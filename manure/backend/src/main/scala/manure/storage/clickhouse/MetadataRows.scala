@@ -7,7 +7,7 @@ import manure.*
 import ponygirls.clickhouse.{Columns,Row}
 
 /** Codecs of the metadata kinds. The artifact header excludes the manifest so scans never have to hydrate it. */
-private[clickhouse] object MetadataRows:
+private[manure] object MetadataRows:
   given Codec[UploadState] = Codec.from(Decoder.decodeString.map(UploadState.parse),Encoder.encodeString.contramap(_.wire))
   given Codec[Visibility] = Codec.from(Decoder.decodeString.map(Visibility.parse),Encoder.encodeString.contramap(_.wire))
   given Codec[ArtifactKind] = Codec.from(Decoder.decodeString.map(ArtifactKind.parse),Encoder.encodeString.contramap(_.wire))

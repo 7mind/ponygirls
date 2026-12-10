@@ -19,7 +19,7 @@ private[mongodb] final class MongoMetadata(units: MongoUnits,search: WritingUnit
   }
   def read[A](body: MetadataReads => A): IO[A] = units.read(unit => body(new MongoMetadataReads(unit.view,unit.accounts)))
 
-private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extends MetadataReads:
+private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: => AuthReads) extends MetadataReads:
   import MetadataDocuments.*
   def accounts: AuthReads = auth
   private val CatalogueBatch = 256

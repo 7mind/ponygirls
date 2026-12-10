@@ -150,14 +150,14 @@ in {
     name = "manure-clickhouse-jvm";
     source = sources.manureClickhouseJvmTests;
     nativeBuildInputs = [ ];
-    runner = "env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse MANURE_POSIX_LIBRARY=${manurePosix.shared}/lib/libmanure_posix.so bash manure/scripts/test-clickhouse.sh";
+    runner = "${withOwnedPostgres} env CLICKHOUSE_BIN=${pkgs.clickhouse}/bin/clickhouse MANURE_POSIX_LIBRARY=${manurePosix.shared}/lib/libmanure_posix.so bash manure/scripts/test-clickhouse.sh";
     reports = [ "manure/backend/target/test-reports" ];
   };
   manure-mongodb-jvm = suite {
     name = "manure-mongodb-jvm";
     source = sources.manureMongodbJvmTests;
     nativeBuildInputs = [ ];
-    runner = "env MONGODB_BIN=${ownedMongod} MANURE_POSIX_LIBRARY=${manurePosix.shared}/lib/libmanure_posix.so bash manure/scripts/test-mongodb.sh";
+    runner = "${withOwnedPostgres} env MONGODB_BIN=${ownedMongod} MANURE_POSIX_LIBRARY=${manurePosix.shared}/lib/libmanure_posix.so bash manure/scripts/test-mongodb.sh";
     reports = [ "manure/backend/target/test-reports" ];
   };
   shared-jvm = suite {

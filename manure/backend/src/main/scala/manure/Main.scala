@@ -6,7 +6,7 @@ import cats.syntax.all.*
 import com.comcast.ip4s.{Host,Port}
 import distage.*
 import manure.plugins.{ManurePlugin,RuntimeServices,StorageWiring,StoreModules}
-import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked}
+import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked,TransferFailure,TransferRoot}
 import ponygirls.auth.CredentialGate
 import ponygirls.runtime.{CatsIOInjector,StartFailure}
 import ponygirls.runtime.StartFailure.{StageFailure,stage,staged,unstage}
@@ -23,6 +23,8 @@ object Main extends IOApp:
     case List("serve",path) => runServer(path).as(ExitCode.Success)
     case List("check-config",path) => stage("config",servingConfig(path)).flatMap(_ => IO.println("MANURE_CONFIG_OK")).as(ExitCode.Success)
     case List("migrate",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(config => buildResources(config,false,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)).as(ExitCode.Success)
+    case List("migrate-store",path) => stage("migrate-store",IO.blocking(Config.load(Path.of(path))).flatMap(config =>
+      StoreCommands.migrate(config,activation(config)) *> IO.println("MANURE_STORE_MIGRATION_COMPLETE"))).as(ExitCode.Success)
     case List("plan-root-identity",path,output,evidence) => stage("plan-root-identity",for
       config <- IO.blocking(Config.load(Path.of(path)))
       store <- migration(config)
@@ -38,7 +40,7 @@ object Main extends IOApp:
       _ <- IO.println(Json.obj("status" -> Json.fromString(if result.replayed then "replayed" else "applied"),"planSha256" -> Json.fromString(result.planSha256),"contextRefreshed" -> Json.fromBoolean(result.contextRefreshed)).noSpaces)
     yield ExitCode.Success)
     case List("--config",path) => runServer(path).as(ExitCode.Success)
-    case _ => IO.println("usage: manure-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json | --config CONFIG.json | plan-root-identity CONFIG.json PRIVATE_PLAN.json PRIOR_VOLUME_EVIDENCE | migrate-root-identity CONFIG.json PRIVATE_PLAN.json EXPECTED_SHA256").as(ExitCode.Error)
+    case _ => IO.println("usage: manure-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | check-config CONFIG.json | --config CONFIG.json | plan-root-identity CONFIG.json PRIVATE_PLAN.json PRIOR_VOLUME_EVIDENCE | migrate-root-identity CONFIG.json PRIVATE_PLAN.json EXPECTED_SHA256").as(ExitCode.Error)
   }(safeFailure)
   /** Enumerated category by exact failure type only; never message, path or cause detail. StartFailure walks causes and
     * suppressed exceptions: distage wraps any provisioning-step failure into izumi.* (ProvisioningException) with no
@@ -49,6 +51,7 @@ object Main extends IOApp:
   private val domainCategory: StartFailure.Known =
     case a: ponygirls.auth.AccountFailure => (a.code,a.code)
     // These configuration refusals name only fixed keys and adapters, never values.
+    case f: TransferFailure => (f.code,f.detail)
     case f: FilesConfigurationFailure => ("configuration",f.detail)
     case DomainError(EmbeddingIdentity.Refused,_) => (EmbeddingIdentity.Refused,EmbeddingIdentity.RefusedMessage)
     case d: DomainError => (d.code,d.code)
@@ -217,11 +220,12 @@ object Main extends IOApp:
     embedding: SearchEmbedding,lines: String => IO[Unit]): IO[Option[IndexOpening]] = for
     observation <- store.observe().adaptError(firstUse)
     check <- files match
-      case Some(value) => checkFilesystem(config,recover,provider,value,observation)
+      case Some(value) => IO.blocking(TransferRoot.requireOwner(value.payload,observation.transferOwner)) *>
+        checkFilesystem(config,recover,provider,value,observation)
       case None => IO {
         Require(provider.isEmpty,"root-binding-policy")
         // A filesystem binding or import cannot become store-backed merely by changing the setting.
-        Require(observation.binding.isEmpty && observation.destination.isEmpty && observation.migration.isEmpty,"migration-required")
+        Require(observation.binding.isEmpty && observation.destination.isEmpty && observation.migration.isEmpty && observation.transferOwner.isEmpty,"migration-required")
         (unit: RootBindingUnit) => Require(unit.stored.isEmpty,"migration-required")
       }
     _ <- stage("schema",IO.blocking(lease.validate()) *> store.migrate())
