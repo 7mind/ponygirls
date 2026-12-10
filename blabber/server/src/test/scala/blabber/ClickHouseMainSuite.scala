@@ -15,7 +15,7 @@ import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, Engines, O
 import ponygirls.retrieval.ManifestEvent
 import java.util.concurrent.{CompletableFuture, CountDownLatch, TimeUnit}
 import java.util.concurrent.atomic.AtomicLong
-import ponygirls.clickhouse.{CollectionLimits, Fault, FaultProxy, StagedRow, StagedValue}
+import ponygirls.clickhouse.{CollectionLimits, Fault, FaultProxy, StagedColumn, StagedRow, StagedValue}
 import ponygirls.retrieval.clickhouse.CollectionTables
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -215,7 +215,15 @@ final class ClickHouseMainSuite extends munit.FunSuite {
             chunks <- engine.read(CollectionTables.in(_, "blabber").find(_.name == "retrieval_chunks_v3").get)
             stagedAt <- engine.staging { stages =>
               val stage = stages.open(chunks, "fixture", "unnamed")
-              stage.insert(List(StagedRow(0, List("id", orphan, "", orphan).map(StagedValue.Text(_)))))
+              stage.insert(List(StagedRow(0, chunks.columns.map {
+                // One value a column of the adapter's table as it is declared here: the fixture follows its layout.
+                case StagedColumn.Text("chunk_id") => StagedValue.Text("id")
+                case StagedColumn.Text("body") => StagedValue.Text(orphan)
+                case StagedColumn.Text(_) | StagedColumn.SearchableText(_) => StagedValue.Text("")
+                case StagedColumn.Texts(_, _) => StagedValue.Texts(Vector.empty)
+                case StagedColumn.Wholes(_) => StagedValue.Wholes(Vector.empty)
+                case StagedColumn.Vector(_, dimension) => StagedValue.Vector(Vector.fill(dimension)(0f))
+              })))
               stage.id.takeWhile(_ != '-').toLong
             }
             _ <- engine.write(_.put(Row(kind, "key", "removed by schedule", Columns.empty)))

@@ -328,7 +328,15 @@ final class ClickHouseCollectionSuite extends munit.FunSuite:
                 table <- fixture.read(ponygirls.retrieval.clickhouse.CollectionTables.in(_,ClickHouseStorage.Namespace).find(_.name == Chunks).get)
                 abandoned <- fixture.staging { stages =>
                   val stage = stages.open(table,"manure",marker)
-                  stage.insert(List(StagedRow(0,List("id",marker,"",marker).map(StagedValue.Text(_)))))
+                  stage.insert(List(StagedRow(0, table.columns.map {
+                // One value a column of the adapter's table as it is declared here: the fixture follows its layout.
+                case StagedColumn.Text("chunk_id") => StagedValue.Text("id")
+                case StagedColumn.Text("body") => StagedValue.Text(marker)
+                case StagedColumn.Text(_) | StagedColumn.SearchableText(_) => StagedValue.Text("")
+                case StagedColumn.Texts(_, _) => StagedValue.Texts(Vector.empty)
+                case StagedColumn.Wholes(_) => StagedValue.Wholes(Vector.empty)
+                case StagedColumn.Vector(_, dimension) => StagedValue.Vector(Vector.fill(dimension)(0f))
+              })))
                   stageAge(stage.id)
                 }
                 _ <- fixture.write(_.put(Engines.row(kind,"replace","old")))
