@@ -1729,62 +1729,62 @@ class PieceRetrievalPieceTest extends PieceRetrievalCases(SpaceForm.Piece)
   * one digest of the count and of the statements of every text of the case in every way, texts and arguments.
   *
   * But for the count: since unit MF of the campaign of the embedding models (the medium filter) the count chooses
-  * its limit by the number of the admitted sessions and says which it applied ([[PieceRetrieval.count]]), so its
-  * text has the gate, and its arguments the gate's sessions and two limits where they had one. Each digest here is
-  * of that unit's tree, and is the digest that stood here before it once the gate is taken out of the count's text
-  * and the limit of before stands in the place of the gate's sessions and the two limits; the statements of every
-  * way are as they were. */
+  * its limit by the pieces that the publications of the admitted sessions recorded and says which it applied
+  * ([[PieceRetrieval.count]]), so its text has the gate, and its arguments the gate's two, the space and the
+  * gate's pieces, and two limits where they had one. Each digest here is of that unit's tree, and is the digest
+  * that stood here before it once the gate is taken out of the count's text with its two arguments and the limit
+  * of before stands in the place of the two limits; the statements of every way are as they were. */
 private[chronicle] object PieceRetrievalPins {
   def embedded(form: SpaceForm): List[(String,String)] = form match {
     case SpaceForm.Piece => List(
-      "the product's, no filter" -> "b48d2e1b1984cc59d57837d2be2563662c7d6a88677f11f71a2ab393168be14e",
-      "the product's, a project" -> "7c0a241c3964c7408be7267fc1a6f78c8231aa32192269ef4f2c28d3d0d699b2",
-      "the product's, a tag" -> "20dfc6f13a8d69e81361ddef108fe3f2f3d2228b0f605cf3a2926cfd29927442",
-      "the product's, a project and a branch" -> "94e8bdb491da54adc90be711c55f3dcfc881219bcb3c54ac19ab425181453eac",
-      "the product's, a scope" -> "2e5e40af8ca301be28f69e301f7d13bbfde1eb75df8fc90841c8a9176548dcb4",
-      "the product's, a scope and a filter" -> "bc52901602e1c64c77ae8136839a5fb0acf5b848890bca969d481fb8b640658d",
-      "the bound 3, no filter" -> "1090a0e7a2637b911e795dc8cea8e1b34381c4a181fbd5e20a5303e23d8739aa",
-      "the bound 3, a project" -> "db6488eab393b9a45a0401610060118f4bdd1ff67171d4acdd0b472b6f514e2d",
-      "the bound 3, a tag" -> "a956936338c8c8c6be5814fa9bd1e55d2ef7a3e92433e3f2f95cf890677c6415",
-      "the bound 3, a project and a branch" -> "993bf311281115330b58c56a0f92e97fc4559d68d6be83998e6d9063e18d1666",
-      "the bound 3, a scope" -> "486e717e412cd217f00ae52587999be1799890c1b80f90ef639187e25bca984a",
-      "the bound 3, a scope and a filter" -> "eb9f75a3a53e2cdafd5623f3249ad1e938099b1720eeeb3815a78fbdbc3ef426",
-      "the largest bound, no filter" -> "23b36fec189d07939bb7c5cdb8338b5052bbeadf0ca22d41861b3f637d9c16ae",
-      "the largest bound, a project" -> "3ced517d1b3ccd85e343a9652dc2ea008ab5e65037433616f03d01915de7d6e3",
-      "the largest bound, a tag" -> "bc5f3dd3a79d5e35ef5e6d89b9aadf17c752469fc0bee9b7cd1b17490852480c",
-      "the largest bound, a project and a branch" -> "7a4796158213a5b26d81e99269d6f8d1ee50814000e8adddd0ce31e389d0e22f",
-      "the largest bound, a scope" -> "2ad6ec6e184703374cde3056b279e1d2975f5aaf127f5ea7eb71dd414aa8eec0",
-      "the largest bound, a scope and a filter" -> "b24c4453dfa9b50e9f1a872602d57597cd0efb2fa965a159de7d2903a65bace5",
-      "an exact bound of 5000, no filter" -> "a9ddcafd0306ff99ec8f8288d04696e6f80ebae8c9d7a06a5f7895da0bfcf769",
-      "an exact bound of 5000, a project" -> "e376cfd3e2f9e965c4e52e8b661c8ca8acd4922291b9df2ad0d042d5af6a461f",
-      "an exact bound of 5000, a tag" -> "69f0191db91badc18ea200c0f7db264581269673a071ade1381a75385fb79bef",
-      "an exact bound of 5000, a project and a branch" -> "dd9e49e69fb58e38171b785bbb9eb0c0086702b5011520ab054ee8afcd83101c",
-      "an exact bound of 5000, a scope" -> "0ddfccbeb71761a3de6a42e26c3528c972448a60920f3f0c0d251f948d98d2a2",
-      "an exact bound of 5000, a scope and a filter" -> "3bd477f4696089180707a7de976b79d89b951db04a5a538843d35751a6612b91")
+      "the product's, no filter" -> "fc61bb66d87d45f578984e093f1085e60a6a2608b4fd69144defa1f0eca8e920",
+      "the product's, a project" -> "ff1145924f9cf872c99c110ac26fe2f19027241d91c3be1dd1fc6b73f8511e4b",
+      "the product's, a tag" -> "ba2d45e7c2b4ddef6352b1aff3f5d35c9fc07f4157e2dcdefca8629e708c9ab8",
+      "the product's, a project and a branch" -> "ff3548067903df81f97122db6f01e45db8204e5ec9900b7e62de8cf34cba7bd7",
+      "the product's, a scope" -> "e5ff3e81d3279686b88a5fff4bb53bc8c8d61b6b676e06869e8763977de22f89",
+      "the product's, a scope and a filter" -> "cc8d0e68eda6cbe506ec4395cb5bdac627a1ab8b9ad50e8d636f9d526b1bd512",
+      "the bound 3, no filter" -> "b6946971603165d7ffd23d414299a5c89f21d539e8e18c880b5760b030ced79e",
+      "the bound 3, a project" -> "a7c9f5c2da83c311e59ee810e4f7a39d78c0dec478c99f928564da03bf136c5e",
+      "the bound 3, a tag" -> "49b7980a729faaa781991a94e7c0c3ec734dccb1b93c3964cb9405c37123e12e",
+      "the bound 3, a project and a branch" -> "199d5fda8c3c776b22df41dbad26fbae37f9f0da47e60bc8879d0a2a735f3458",
+      "the bound 3, a scope" -> "f9939f80e0d8af4d5c284f763ab325743b37c18db80659964d057bda2fe0871d",
+      "the bound 3, a scope and a filter" -> "a06eb47f35905a0965f9fc309165d34016b57de6f21ac18e5392f83ae0ced380",
+      "the largest bound, no filter" -> "41bc4b2c7ba01f0517d6db2a46745c67b4c8b293b0f4cb5eebf9af216369fe6e",
+      "the largest bound, a project" -> "89eb955fb41931d05ad4a3df863b0b1e590bb6b9925ef701518d9da6eefb85d8",
+      "the largest bound, a tag" -> "23ad2f00659c7cbea1d613b21d48cbf363e60e9ffbdb7ec463d8992bf4ef6bfc",
+      "the largest bound, a project and a branch" -> "e4bd235181fb2f46e384d7c3c4851fc2e8c6984c8a826687dbbdfd37e81d7812",
+      "the largest bound, a scope" -> "e1a35310f250b00bfa653126c81d806a4e77c9a26195439fd97849facce6216e",
+      "the largest bound, a scope and a filter" -> "c6a43c60adf164deddb7efb41cfa70f5b6db1e968fb2e4102b0edb7439369a75",
+      "an exact bound of 5000, no filter" -> "aad1da85088dd32139cbf5c3d70cdaf4c4cc01938d7e26d85ceb3e2d89523ed9",
+      "an exact bound of 5000, a project" -> "9620fd7746d542e76ead2efd5901b121803e1f3ba66460665e759a0fec334d23",
+      "an exact bound of 5000, a tag" -> "4f4357461a84da5a3f4661fa9f3c6afdeccc672446e9815a4fc58e4782b71fb5",
+      "an exact bound of 5000, a project and a branch" -> "ff3539f0e1b196e1272f78f54d616e7fc9904b947f68f091dd697c6e0dd90447",
+      "an exact bound of 5000, a scope" -> "3a4a359d1eb00370f554acef03c6834a7c748562befbc9cae37fccd47001d92c",
+      "an exact bound of 5000, a scope and a filter" -> "b52ad998bfad6559b883dc42bb34b2f4c69d42c76857e8e35cf300c3b64c9ea2")
     case SpaceForm.Text => List(
-      "the product's, no filter" -> "6842510538aff98cbbf0e07870e92bdc95612f8fcb091d2d4a8eeb3d513eaa4b",
-      "the product's, a project" -> "33daac36e948dcb1c6b0c985e1bc442ed3d256f42da28d2f5ce1f0011a5ac1c2",
-      "the product's, a tag" -> "41a0fee6986246b54d7ce506f83ebfdb9fb276c7bd80fd191f29bd9864f7f53f",
-      "the product's, a project and a branch" -> "177d13bf19071ff31ad9e14912e1e2098676b794ae1dfd4b13bcdf8936b41870",
-      "the product's, a scope" -> "9519021289ecc4047be2b25f6180e16b92264e6bdc4fb7168c88d0beaf00a705",
-      "the product's, a scope and a filter" -> "d9eef0f9d1abe5432e6ce81ee590baef7b0817b4dde6c8df90b66e9817887c2b",
-      "the bound 3, no filter" -> "38949ab880302288c0c141234df7fd2c566bc1e76adf9c5e8ecc1af50a947d7f",
-      "the bound 3, a project" -> "eb47c303007d6901f88623aa89bef46a73b9437d0cfc1421153a2383e7eed340",
-      "the bound 3, a tag" -> "f51f553344a7e818d7a9838b05d7ced3c0e64382bf3d300caf24daddf800f8ef",
-      "the bound 3, a project and a branch" -> "bc0a305c5fad5f9e7ea65b6858e57cf2d943f8a0d219a899e1b0f9c19ac1ee87",
-      "the bound 3, a scope" -> "e4c11e21cee1853b497b015ad990b5e8c05a7ba309db5cf078141ccd2ab45f6f",
-      "the bound 3, a scope and a filter" -> "0de1670d335c34372a8849cf98fefaabd85cf6e835c61879e1407b079c2d21c2",
-      "the largest bound, no filter" -> "77d1859dd9c308c49cea7e7ad8b735fe3f3c38c266634fa6638abb7361b9251e",
-      "the largest bound, a project" -> "75ebeed4f2e801e3e27d179e05b93cb7f95843a5502d57f3f5f2f4e342f93825",
-      "the largest bound, a tag" -> "ee5398664fe427d9dc8d2a6cef0e23fa0ff223924240bfbffcd1b07c85688a3b",
-      "the largest bound, a project and a branch" -> "a89b5cc8d8a2801e110ee7282aa3de587e819097278a23066298e56d8e5232d8",
-      "the largest bound, a scope" -> "da2d7f860e606b113f3dff14e370e67353c59868399f94fc723ee3e61955ce5f",
-      "the largest bound, a scope and a filter" -> "4c1def86901570a59f79c14380523c273a8894d439ef72be1519ad1e52b9dd5f",
-      "an exact bound of 5000, no filter" -> "b0d69421d9a1441dd13636b0422788c6fa54a01d7ed4c5ac649171f632797858",
-      "an exact bound of 5000, a project" -> "bb83c24da3ce17e8ce13f4987db5393b6c8bf9ca801dae63d153acffd30bc74e",
-      "an exact bound of 5000, a tag" -> "49e6ca150b0a841f0cefc9f60f82dc362be71a42c93f4e00a4fd837a17fa8d56",
-      "an exact bound of 5000, a project and a branch" -> "84d0ace10b4c628ba9bc019bf4f15401927ac36c779ce05949cb77bca8d866cc",
-      "an exact bound of 5000, a scope" -> "f444415d3ff93ac8a2f2a0db2b2d2bcd1405da857ea38dceb191ddc365119df7",
-      "an exact bound of 5000, a scope and a filter" -> "b8e823603217cc193a6e0fb78011a8306792a0a72b11ecbc72198a17b40f64d7")
+      "the product's, no filter" -> "ba7667287724c95f767c3f77de8cd55a12e1394b53fdda6ad20540e82ab3c8a4",
+      "the product's, a project" -> "71defd23e404ded15eaa002e8ebf7d500de1291f5133f139c76888be13b305a0",
+      "the product's, a tag" -> "2dcd183d71c6c5a5457df43c251f8be405eb4ef2918c923ea1508aa43ceb7d41",
+      "the product's, a project and a branch" -> "7bfd0f8b0a346252963fdef9305952355891644d0a4236e1ea64cb16160e2d8a",
+      "the product's, a scope" -> "e25724a46b05a7f9f04e4e39eb10afd12b140d1a55327c07e763ff113ea35006",
+      "the product's, a scope and a filter" -> "2f89c162b53dd677153326b568adc71fd94c4106076235e4dcb56687249d38eb",
+      "the bound 3, no filter" -> "463bae0f770a3acce167d2df4f71e0db6c7a45f950a8608815345213fb7f9a7d",
+      "the bound 3, a project" -> "91a6a670d320013c0067340b0184efecc09576fe96099c90a0c926dd35d09a74",
+      "the bound 3, a tag" -> "811aa2921d54fe2ee23184080eadb4c2cd988e879a3a886b2a8cfe69c7b72a70",
+      "the bound 3, a project and a branch" -> "6e2565d5e03abdcb01cb6e24dfb7c2b292e1efc8e8a414b688d8ac51ab232a45",
+      "the bound 3, a scope" -> "63cb9fcef20a63d1cba08ca6eacd99fbdf68bca52a60090715f4fa03badfcd49",
+      "the bound 3, a scope and a filter" -> "d9f605e419b2c5c3ba42d3c45f7221780c4d67d027afaf441585bff95416cac4",
+      "the largest bound, no filter" -> "371de9c04a605dcacbbeafe2ed5292d79b9d8009cbb6c7f6dcd5dc39286cd5ca",
+      "the largest bound, a project" -> "72fceb56cee5903e9e1404c78236f1009a04f71f920cef688dcd45298f688473",
+      "the largest bound, a tag" -> "1693bfe51032675e66fc44b3d618895f4d960ce16718c973cdee671106bb8a5b",
+      "the largest bound, a project and a branch" -> "ac449a0ff46254a1090295288647a7da165fe2179b53a9c4ce50dcbfbe6c9f18",
+      "the largest bound, a scope" -> "386fdd53986e982f58530a9131124cbba882bdbe56f89a5570ea8c1dcdc6d6b3",
+      "the largest bound, a scope and a filter" -> "c1dfab875e0746ac8f903b8a86117042d375f1eb5b2e37f1b12f6583977e2901",
+      "an exact bound of 5000, no filter" -> "f446eb58a8d58eb36f9ec6f0b0c76a7bb4f0475af9316995ba134c719f2525fa",
+      "an exact bound of 5000, a project" -> "c4ddcc56658d5d42ba40ee1e3e9367381d655f3e6f6d746cf1db6868564a3d00",
+      "an exact bound of 5000, a tag" -> "ec22de116dee98ee584cb69aad301056c74222edf355f256ea3957dd8d9903e5",
+      "an exact bound of 5000, a project and a branch" -> "51b0ddc46bbbb903be0e0fe68efd0fb547c7cc88c8811e5e315f3bde50947630",
+      "an exact bound of 5000, a scope" -> "388b29f702439daf5c868876c637b694420b66b2f3ffe7e5832f125a170d4381",
+      "an exact bound of 5000, a scope and a filter" -> "24ad25b3ada92198ee47b9d23990d675d69b2a2cc5444b5870dd98feec84e9a3")
   }
 }
