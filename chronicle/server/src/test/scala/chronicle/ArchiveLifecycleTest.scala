@@ -32,6 +32,14 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
   import ArchiveStateFixtures.*
   import AccountFixtures.{Dispatcher,anotherPassword,bearerRefused,configured,everyScope,imperativePassword,refusal,rotate,sessionRefused,signIn,switchedOn,username}
   private def store(run: ContractStore => Unit): Unit = adapter.store(Fixtures.config())(run)
+  test("epoch reads and reseed refuse before the first successful start") {
+    adapter.unstarted(Fixtures.config()) { (lifecycle,epochs) =>
+      assertEquals(code(lifecycle.reseedClaimOrder()),"migration-required")
+      intercept[StorageFailure](epochs.security())
+      intercept[StorageFailure](epochs.indexing())
+    }
+  }
+
   private def code(body: => Any): String = intercept[DomainError](body).code
   /** A start of the store with what `declared` declares: the lines it reported. */
   private def started(s: ContractStore,declared: Config): List[String] = {
@@ -532,6 +540,12 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(listed.map(token => (token.info.id,token.source,token.info.revoked)),List((token.id,TokenSource.StaticConfig,false),(issued.token.id,TokenSource.Issued,false)))
   }}
 }
-final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter)
+final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter) {
+  test("the first start initializes both epoch counters and an empty claim order") {
+    MemoryAdapter.store(Fixtures.config()) { s =>
+      assertEquals((s.epochs.security(),s.epochs.indexing(),s.lifecycle.reseedClaimOrder().rows),(0L,0L,0))
+    }
+  }
+}
 final class ArchiveLifecyclePostgresTest extends ArchiveLifecycleContract(PostgresAdapter)
 final class ArchiveLifecycleClickHouseTest extends ArchiveLifecycleContract(chronicle.storage.clickhouse.ClickHouseAdapter)

@@ -1,4 +1,6 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import chronicle.api.*
 import io.circe.Json
@@ -20,7 +22,7 @@ final case class MemoryHead(id: UUID,owner: String,revision: Int,request: Ingest
   * profile and whether its indexing is on, and the sessions the reader may read. */
 final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean,heads: List[MemoryHead])
 
-/** [[SearchIndex]] and [[ArchiveIndex]] over the in-memory archive ([[DummyArchive]] mixes it in: one object, one lock,
+/** [[SearchIndex]] and [[ArchiveIndex]] over the in-memory archive ([[MemoryArchive]] mixes it in: one object, one lock,
   * every port), strict and written by hand. A read takes one reading of the archive under its lock ([[reading]]) and
   * answers from that alone, so a write that the read's own budget makes while it is charged is not in its answer; a
   * change of an owner's indexing during the read fails it, as the ports say: the read begins by reading the archive's
@@ -62,6 +64,7 @@ final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean
   * returned row (with the tags the row carries, [[ArchiveRows.shown]]) and, for a cursor's anchor, the key read again;
   * PostgreSQL charges the rows of its page relation. */
 trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
+  protected def locked[A](work: => A): A
   /** The configuration of the archive's process, of which a search reads the dimensions of the embedding space: a
     * query's vector and a piece's are of that many, as PostgresSearch and PostgresArchiveIndex take them from the
     * configuration of their own process (SearchPolicy.vector, SearchPolicy.dimensions). */
@@ -80,7 +83,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
 
   /** A read over one reading; `unavailable` when an owner's indexing was switched while it ran (IndexedRead): when the
     * archive's indexing epoch is no longer the one the read began with. */
-  private def read[A](reader: String)(answer: MemoryReading => A): A = synchronized {
+  private def read[A](reader: String)(answer: MemoryReading => A): A = locked {
     val observed=indexing()
     val result=answer(reading(reader))
     requireIndexing(observed)
@@ -167,7 +170,7 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   }
   def producerSessions(reader: String,producerSessionId: String,readBudget: ReadBudget): List[ProducerSession] = {
     SessionScopePolicy.validateProducerId(producerSessionId)
-    val names=synchronized(SessionScopePolicy.named(reader,carrying(reading(reader),producerSessionId)).sortBy(_.id.toString))
+    val names=locked(SessionScopePolicy.named(reader,carrying(reading(reader),producerSessionId)).sortBy(_.id.toString))
     SessionScopePolicy.lookupBounded(names.size)
     names
   }

@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.storage.memory.MemoryAccountUnits
 import java.time.{Clock,Duration,Instant,ZoneId,ZoneOffset}
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch,TimeUnit}
@@ -420,6 +421,17 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     val confirmed=unconfirmed.copy(operation=Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))
     assertEquals((auth.mutate(a,confirmed),s.receipts("a")),(Result.OwnerReindexed(OwnerReindexResult(confirmed.requestId,plan.targetProfile,1L,1L,0L,0L)),1))
   }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a refused first ingest cannot change rebuild selection or jobs") { store { s =>
+    val owner="a"
+    val before=s.reindex.preview(owner)
+    val request=Fixtures.snapshot().copy(expectedRevision=1)
+    assertEquals(intercept[DomainError](s.archive.ingest(owner,request)).code,"conflict")
+    val queue=s.queue
+    assertEquals(s.reindex.preview(owner),before)
+    assertEquals(s.reindex.apply(owner,UUID.randomUUID(),before.targetProfile,before.selectionHash,true).heads,0L)
+    assertEquals(s.queue.rows,queue.rows)
+  }}
+
   on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a request id that began a rebuild answers that rebuild's outcome again and changes nothing, whatever the owner's indexing is by then: asked again in a unit of its own while the indexing is off it is answered as at first, and for another selection it is refused conflict; a request under an id that began none is refused forbidden then, and so is a plan; an owner that is not enabled is refused unauthorized before its request id is looked up, the repeat and a plan") { store { s =>
     val auth=s.auth(s.config)
     val (_,a)=session(auth,"a")
@@ -639,6 +651,30 @@ object OwnerMutationsContract {
   * by name; and its hook that empties
   * the store's sharing whole (MemoryStore.revokeAllSharing) removes the members of the owners' groups as well. */
 final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter) {
+  test("a rebuild failure after advancing the target restores the target and running job") {
+    import java.time.{Clock,Instant,ZoneId,ZoneOffset}
+    val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+    final class ClockFailed extends RuntimeException
+    var refused=false
+    val clock=new Clock {
+      def getZone(): ZoneId = ZoneOffset.UTC
+      override def withZone(zone: ZoneId): Clock = Clock.fixed(MemoryStore.start,zone)
+      def instant(): Instant = if(refused) throw new ClockFailed else MemoryStore.start
+    }
+    val archive=new DummyArchive(config,catalog,clock,SpaceForm.registered(config))
+    val receipt=archive.ingest("a",Fixtures.snapshot())
+    val running=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+    assertEquals(running.jobId,receipt.jobId)
+    val plan=archive.preview("a"); val before=archive.queueSnapshot
+    val request=UUID.randomUUID()
+    refused=true
+    intercept[ClockFailed](archive.apply("a",request,plan.targetProfile,plan.selectionHash,true))
+    refused=false
+    assertEquals(archive.queueSnapshot,before)
+    assertEquals(archive.preview("a"),plan)
+    assertEquals(intercept[DomainError](archive.status("a",request)).code,"not-found")
+  }
+
   import AccountFixtures.{refusal,session}
   import ArchiveStateFixtures.{question,revision,source}
   import OwnerMutationsContract.{Abandoned,Refused}

@@ -715,8 +715,11 @@ where the composition has that option, which `nix/hm/pi.nix` declares). Other tu
 **Storage:** `storage` defaults to `postgresql`. For `clickhouse`, `mongodb` or `memory`, supply a server JSON
 with that choice and its [storage section](backend/README.md#storage-selection). The NixOS and Home Manager
 modules still generate PostgreSQL configurations; use an operator-supplied JSON to run a different adapter.
-Always use a fresh, disposable payload root for memory. For a durable store, back up its metadata and the payload
-root together; changing the setting does not move data.
+`files` defaults to `filesystem`: use a disposable payload root with memory and back up a durable metadata store
+and its payload root together. `"storage": "memory", "files": "store"` needs neither a database nor a payload
+root; all state is volatile. With `files: store`, bytes belong to the store (so a durable store backup would
+include them); the three database adapters do not yet support this placement. Changing either setting does not
+move data. See the [startup and configuration rules](backend/README.md#storage-selection).
 
 **Asset layout (release-critical):** UI sources live at `manure/web/{dashboard,unlock}/`
 and the viewer at `manure/web/viewer/`; the package copies them into

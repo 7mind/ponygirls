@@ -1,13 +1,15 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import java.util.UUID
 
-/** What the in-memory claim reads and changes of the archive that keeps the queue (DummyArchive). */
+/** What the in-memory claim reads and changes of the archive that keeps the queue (MemoryArchive). */
 trait MemoryQueue {
   /** The queue as it stands, at the instant by which this operation judges leases and holds. */
   def snapshot: QueueSnapshot
-  /** Ends the job superseded (Jobs.supersede). */
-  def supersede(job: UUID): Unit
+  /** Ends the selected jobs superseded in the claim’s first unit (Jobs.supersede). */
+  def supersede(jobs: List[UUID]): Unit
   /** Ends the job Failed `lease-exhausted` under a new fence. */
   def exhaust(job: UUID): Unit
   /** The take: the job Running under a new fence in the pair's epochs, `charge` attempts more, leased for
@@ -39,7 +41,7 @@ object MemoryClaims {
     applied(queue,plan,leaseSeconds,take).fold(if(plan.contended) ClaimOutcome.Contended else ClaimOutcome.Idle)(ClaimOutcome.Claimed(_))
   }
   private def applied(queue: MemoryQueue,plan: ClaimRule.Plan,leaseSeconds: Int,take: (=> Option[Claim]) => Option[Claim]): Option[Claim] = {
-    plan.superseded.foreach(job => queue.supersede(job.id))
+    if(plan.superseded.nonEmpty) queue.supersede(plan.superseded.map(_.id))
     take {
       plan.exhausted.foreach(job => queue.exhaust(job.id))
       plan.taken.map(taken => queue.take(taken.job.id,taken.pair,taken.charge,leaseSeconds,taken.facts))

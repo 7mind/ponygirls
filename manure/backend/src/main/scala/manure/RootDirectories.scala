@@ -20,7 +20,10 @@ object RootDirectories:
     * directory, under which no unit runs, is of the exclusive kind.
     */
   def resource(config: Config,rejectLegacySqlite: Boolean,kind: RootLeaseKind): Resource[IO,RootDirectories] = for
-    _ <- Resource.eval(IO(config.validate()))
+    _ <- Resource.eval(IO {
+      config.validate()
+      Require(config.files == ponygirls.storage.Files.Filesystem,"payload-directory-required")
+    })
     _ <- Resource.eval(if config.rootBinding == RootBindingMode.Strict then IO.unit
       else IO(System.err.println("manure warning root-binding-mode="+config.rootBinding.label)))
     bridge <- Resource.eval(IO.blocking {

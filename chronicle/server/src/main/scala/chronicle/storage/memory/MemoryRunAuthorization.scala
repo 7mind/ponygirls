@@ -1,4 +1,6 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import cats.effect.IO
 import chronicle.api.Scope
@@ -24,11 +26,11 @@ import chronicle.api.Scope
   *
   * A capture begins one unit and none inside another ([[AccountUnits]], ''No unit inside a unit''): the epoch is read
   * after the unit, by no unit's work, and no view of the unit is kept. */
-final class MemoryRunAuthorization(lock: AnyRef,auth: Auth,epochs: AccessEpochs) extends RunAuthorization {
+private[chronicle] final class MemoryRunAuthorization(lock: MemoryArchive,auth: Auth,epochs: AccessEpochs) extends RunAuthorization {
   def capture(identity: Identity): IO[RunAuthority] = IO.blocking {
     identity.requireBrowser()
     identity.requireScope(Scope.Read)
-    lock.synchronized {
+    lock.locked {
       val current=auth.currentBrowser(identity)
       RunAuthority(current,epochs.security())
     }

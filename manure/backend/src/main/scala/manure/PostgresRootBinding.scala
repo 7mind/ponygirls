@@ -1,6 +1,7 @@
 package manure
 
 import cats.effect.{IO,Resource}
+import manure.storage.postgres.PostgresPayloads
 import java.sql.Connection
 import ponygirls.runtime.{JdbcDatabase,Migration}
 import scala.util.Using
@@ -23,7 +24,7 @@ final class PostgresRootBinding(database: JdbcDatabase,transactions: JdbcTransac
     Require(input != null, "unavailable")
     Using.resource(scala.io.Source.fromInputStream(input,"UTF-8"))(_.mkString)
   def observe(): IO[RootOwnershipState] = transactions.transaction(PostgresRootSql.observe)
-  def migrate(): IO[Unit] = database.migrate("manure",List(Migration(1,"metadata-byte-exact",schema),Migration(2,"physical-root-binding","CREATE TABLE IF NOT EXISTS manure.root_owner(singleton boolean PRIMARY KEY CHECK(singleton),identity bytea NOT NULL)"),CatalogueProjection.migration,ExternalPasswords.migration,ArtifactMetadataProjection.migration,ArtifactValuesSchema.migration))
+  def migrate(): IO[Unit] = database.migrate("manure",List(Migration(1,"metadata-byte-exact",schema),Migration(2,"physical-root-binding","CREATE TABLE IF NOT EXISTS manure.root_owner(singleton boolean PRIMARY KEY CHECK(singleton),identity bytea NOT NULL)"),CatalogueProjection.migration,ExternalPasswords.migration,ArtifactMetadataProjection.migration,ArtifactValuesSchema.migration) ++ PostgresPayloads.migrations)
   def initialize(work: RootBindingUnit => Unit): IO[Unit] = transactions.transaction { c =>
     work(new PostgresRootBindingUnit(c))
     search.initialize(c)

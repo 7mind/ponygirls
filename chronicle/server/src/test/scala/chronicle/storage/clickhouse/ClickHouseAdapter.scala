@@ -129,7 +129,7 @@ object ClickHouseFixture {
       else if (selected.contains(" AS named, ") && selected.contains("SELECT named AS ids")) Some(if (selected.contains("FROM heads") || selected.contains("FROM producers")) "sessions of a scope" else "facts of the corpus")
       else if (selected.contains("{wanted:Array(Float32)}")) Some(if (selected.contains(" AS lexical")) "hybrid search" else if (selected.contains(" AS ordered")) "hybrid search without words" else "semantic search")
       else if (selected.contains(" AS matched,") && selected.contains(" AS page,")) Some("lexical search")
-      else if (selected.startsWith("SELECT source, toUInt64(ordinal) AS ordinal, value FROM ch_pieces")) Some("chunks of hits")
+      else if (selected.contains("SELECT source, toUInt64(ordinal) AS ordinal, value FROM ch_pieces")) Some("chunks of hits")
       else if (selected.contains(" AS tagged")) Some("facets")
       else if (selected.contains(" AS listed")) Some("tag page")
       else if (selected.contains(" AS fitting")) Some("published tags")
@@ -241,6 +241,11 @@ object ClickHouseAdapter extends StoreAdapter {
   override val parts: Set[StorePart] = Set(StorePart.Content, StorePart.Jobs, StorePart.Publications, StorePart.Find, StorePart.Context, StorePart.Search)
   /** A piece is found by a search when a published generation holds it: a publication has no last phase here. */
   override val lastPhase: Boolean = false
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = ClickHouseFixture { fixture =>
+    val storage=fixture.storage(fixture.recorded()._1,config)
+    run(storage,storage)
+  }
+
   def store(config: Config)(run: ContractStore => Unit): Unit = ClickHouseFixture { fixture =>
     // The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them.
     val faults = new StoreFaults

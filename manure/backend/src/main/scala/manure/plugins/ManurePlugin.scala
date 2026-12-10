@@ -8,6 +8,7 @@ import ponygirls.runtime.JdbcDatabase
 import ponygirls.retrieval.EmbeddingClient
 import manure.storage.RootLease
 import ponygirls.auth.PasswordHasher
+import ponygirls.storage.Files
 
 final class RuntimeTransactions(database: JdbcDatabase,root: RootLease) extends JdbcTransactions:
   def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction(c => root.run(body(c)))
@@ -27,7 +28,7 @@ final class RuntimeServices(val artifacts: Artifacts,val http: Http,val search: 
   val projection: SearchProjection,val worker: SearchWorker,val accounts: Accounts,
   val metadata: Metadata,val searchStore: SearchStore,val binding: RootBindingStore,
   val embedding: SearchEmbedding,val measurements: Option[ModelMeasurements],val models: ServingModels,
-  val storeFault: StoreFault,val postgresDiagnostics: Option[PostgresDiagnostics])
+  val storeFault: StoreFault,val postgresDiagnostics: Option[PostgresDiagnostics],val payloads: Payloads)
 
 /** Explicit plugin graph, no native classpath scanning or handwritten constructor
   * forwarding. Lifecycle resources are acquired once by Main in dependency order;
@@ -52,7 +53,7 @@ object ManurePlugin extends PluginDef:
   make[ServingModels].from { (measurements: Option[ModelMeasurements],embedding: SearchEmbedding) =>
     new ServingModels(measurements,embedding,IO.realTimeInstant,duration => IO.sleep(duration),line => IO(System.err.println("manure " + line)))
   }
-  make[Payloads].from[FilesystemPayloads]
+  make[Payloads].from[FilesystemPayloads].tagged(Files.Filesystem)
   make[LaterParts].fromValue(StorageWiring.laterParts(line => System.err.println(line)))
   make[Artifacts]
   make[Accounts]

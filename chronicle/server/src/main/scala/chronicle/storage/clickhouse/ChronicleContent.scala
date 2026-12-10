@@ -328,7 +328,12 @@ private[clickhouse] object Content {
   *
   * Each read is a unit of `storage` that only reads. */
 private[clickhouse] final class StagedMessages(storage: ClickHouseStorage, held: Content.Held) extends ClaimedMessages {
-  private def reading[A](work: ReadView => A): A = storage.reading(work)
+  private def reading[A](work: ReadView => A): A = storage.reading { view =>
+    import ChronicleKinds.Src
+    val live = view.get(Src.name, Src.key(held.revision.source)).map(SrcRow.value)
+    if (!live.exists(source => source.owner == held.owner && !source.tombstone)) Authority.stale
+    work(view)
+  }
   val count: Int = held.revision.messages
   /** What the row `{"value"}` of a message costs beyond the value: its braces, the key, the colon and the space. */
   private val RowBytes = 11L

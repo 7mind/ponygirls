@@ -244,6 +244,51 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
       assertEquals(claim(f).map(_.jobId),Some(head.jobId)); f.advance(delay(1)); assertEquals(claim(f),None)
     }
   }
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("both holds return at their deadline while a conflicting purge is still in flight") { withStore { f =>
+    val id=ingest(f); val current=claim(f).get; val running=f.job(id)
+    val locked=new java.util.concurrent.CountDownLatch(1)
+    val release=new java.util.concurrent.CountDownLatch(1)
+    val threads=java.util.concurrent.Executors.newFixedThreadPool(3)
+    val tryFor=250.millis
+    val clockTolerance=25.millis
+    val guard=5.seconds
+    val archive=f.archive
+    final class Rollback extends RuntimeException
+    val purge=threads.submit(new java.util.concurrent.Callable[Unit] {
+      def call(): Unit = try {
+        f.mutations.mutate("a") { unit =>
+          if(!unit.purge(current.sessionId)) throw new AssertionError("the purge did not find the claimed source")
+          locked.countDown()
+          if(!release.await(2*guard.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS)) throw new AssertionError("the purge was never released")
+          throw new Rollback
+        }
+      } catch { case _: Rollback => () }
+    })
+    var knownAbsent=true
+    try {
+      if(!locked.await(guard.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS)) {
+        if(purge.isDone) purge.get()
+        fail("the purge did not reach its callback")
+      }
+      val records=List[Deadline => Any](until => archive.holdTransient(current,Some(stage),until),until => archive.holdProvider(current,refused,until))
+      val ends=records.map(record => threads.submit(new java.util.concurrent.Callable[(StorageFailureClass,Deadline,Deadline)] {
+        def call(): (StorageFailureClass,Deadline,Deadline) = {
+          val until=Deadline.now+tryFor
+          try { record(until); throw new AssertionError("the hold took effect with the conflicting purge still open") }
+          catch { case scala.util.control.NonFatal(failure) => (StorageFailure.classOf(failure).getOrElse(throw failure),until,Deadline.now) }
+        }
+      }))
+      ends.foreach { result =>
+        val (failure,until,ended)=result.get(guard.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS)
+        assert(Set(StorageFailureClass.Unavailable,StorageFailureClass.LockTimeout,StorageFailureClass.DeadlineExceeded,StorageFailureClass.OutcomeUnknown,StorageFailureClass.ConflictWithWriter)(failure))
+        if(failure==StorageFailureClass.OutcomeUnknown) knownAbsent=false
+        if(failure!=StorageFailureClass.ConflictWithWriter) assert(ended+clockTolerance>=until,"the request was cut before its deadline")
+      }
+    } finally { release.countDown(); threads.shutdown() }
+    purge.get(guard.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS)
+    if(knownAbsent) assertEquals(f.job(id),running)
+  }}
+
   on(StorePart.Content,StorePart.Jobs)("a record whose deadline has passed is not tried: it fails Unavailable and writes nothing, and the same record is taken afterwards") { withStore { f =>
     val id=ingest(f); val current=claim(f).get; val running=f.job(id)
     def passed: Deadline = Deadline.now-1.second
@@ -304,6 +349,74 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
     assertEquals(claim(f).map(_.jobId),Some(head))
   }}
 }
-final class JobHoldsDummyTest extends JobHoldsContract(MemoryAdapter)
+final class JobHoldsDummyTest extends JobHoldsContract(MemoryAdapter) {
+  import java.time.{Clock,ZoneId,ZoneOffset}
+
+  for (provider <- List(false,true)) {
+    val kind=if(provider) "provider" else "transient"
+    test(s"a $kind hold that expires after admission leaves the running job unchanged") {
+      var beforeLeaseEnd=Option.empty[Deadline]
+      var clockReads=0
+      val clock=new Clock {
+        def getZone(): ZoneId = ZoneOffset.UTC
+        override def withZone(zone: ZoneId): Clock = Clock.fixed(MemoryStore.start,zone)
+        def instant(): Instant = {
+          beforeLeaseEnd.foreach { deadline =>
+            clockReads+=1
+            // Allow the lease check, then stop in the calculation of the hold end until the try has expired.
+            if(clockReads==2) while(deadline.hasTimeLeft()) java.util.concurrent.locks.LockSupport.parkNanos(deadline.timeLeft.toNanos)
+          }
+          MemoryStore.start
+        }
+      }
+      val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+      val archive=new DummyArchive(config,catalog,clock,SpaceForm.registered(config))
+      val receipt=archive.ingest("a",Fixtures.snapshot())
+      val claim=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+      val before=archive.queueRow(receipt.jobId)
+      val deadline=Deadline.now+250.millis
+      beforeLeaseEnd=Some(deadline)
+      val failure=intercept[StorageFailure] {
+        if(provider) archive.holdProvider(claim,ProviderFailure("model-http",IndexingStage.Annotation,ProviderFailureClass.Refunded,Some(1)),deadline)
+        else archive.holdTransient(claim,Some(IndexingStage.Annotation),deadline)
+      }
+      assertEquals(failure.failureClass,StorageFailureClass.DeadlineExceeded)
+      assertEquals(clockReads,2)
+      assert(deadline.isOverdue())
+      assertEquals(archive.queueRow(receipt.jobId),before)
+    }
+  }
+
+  test("a failed claim take restores the head job but keeps the earlier supersession") {
+    final class ClockFailed extends RuntimeException
+    val reading=new StoreClock(MemoryStore.start)
+    var untilFailure=Option.empty[Int]
+    val clock=new Clock {
+      def getZone(): ZoneId = ZoneOffset.UTC
+      override def withZone(zone: ZoneId): Clock = reading.withZone(zone)
+      def instant(): Instant = {
+        if(untilFailure.contains(0)) throw new ClockFailed
+        untilFailure=untilFailure.map(_-1)
+        reading.instant()
+      }
+    }
+    val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+    val archive=new DummyArchive(config,catalog,clock,SpaceForm.registered(config))
+    val original=Fixtures.snapshot()
+    val old=archive.ingest("a",original)
+    val taken=archive.claim(Set(config.profile),ClaimScope.Owner("a"),300).get
+    assertEquals(taken.jobId,old.jobId)
+    val head=archive.ingest("a",original.copy(requestId=UUID.randomUUID(),expectedRevision=1))
+    val before=archive.queueRow(head.jobId)
+    assertEquals(archive.queueRow(old.jobId).state,JobState.Running)
+    reading.advance(301.seconds)
+    // The selection's clock read succeeds; the lease's read in the second unit throws.
+    untilFailure=Some(1)
+    intercept[ClockFailed](archive.claim(Set(config.profile),ClaimScope.Owner("a"),300))
+    untilFailure=None
+    assertEquals(archive.queueRow(old.jobId).error,Some(Jobs.supersededRevision))
+    assertEquals(archive.queueRow(head.jobId),before)
+  }
+}
 final class JobHoldsPostgresTest extends JobHoldsContract(PostgresAdapter)
 final class JobHoldsClickHouseTest extends JobHoldsContract(chronicle.storage.clickhouse.ClickHouseAdapter)

@@ -7,17 +7,21 @@ import izumi.distage.model.definition.Lifecycle
 import java.time.Clock
 import manure.*
 import manure.storage.{RootLease,RootLeaseKind}
-import manure.storage.clickhouse.{ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
-import manure.storage.mongodb.{MongoRootMigration,MongoStorage,RootBindingChanged}
-import manure.storage.memory.{MemoryMetadata,MemoryRootBinding,MemoryRootMigration,MemoryStore}
+import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHousePayloads,ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
+import manure.storage.mongodb.{MongoPayloads,MongoRootMigration,MongoStorage,RootBindingChanged}
+import manure.storage.memory.{MemoryMetadata,MemoryPayloads,MemoryRootBinding,MemoryRootMigration,MemoryStore}
+import manure.storage.postgres.{PostgresPayloadSession,PostgresPayloads}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
 import ponygirls.mongodb.{MongoEndpoint,MongoFailure,MongoLimits,MongoStore}
 import ponygirls.retrieval.postgres.PostgresManifestLedger
 import ponygirls.runtime.{CatsIOInjector,DatabaseWait,JdbcDatabase,JdbcFailure,JdbcPoolSizing,StartFailure}
-import ponygirls.storage.Store
+import ponygirls.storage.{Files,Store}
 
 final class StoreProcess(val lease: RootLeaseKind,val await: IO[Unit],val connect: Resource[IO,ModuleDef],
   val persistent: Boolean)
+/** Store-backed payload wiring. The lease holds the writer exclusion; the module binds [[Payloads]] in the
+  * serving graph, where it can use the connected store. The choice is resolved before any database or root I/O. */
+final class StoreFiles(val lease: Resource[IO,RootLease],val bindings: ModuleDef)
 final class StoreFault(val signal: IO[Nothing])
 /** The PostgreSQL-specific diagnostics used by the PostgreSQL integration suites. */
 final class PostgresDiagnostics(val database: JdbcTransactions,val search: PostgresSearch)
@@ -57,7 +61,7 @@ object StoreModules:
     make[Option[ModelMeasurements]].from((store: PostgresSearchStore) => Some(store): Option[ModelMeasurements])
     make[Option[PostgresDiagnostics]].from((database: JdbcTransactions,search: PostgresSearch) => Some(new PostgresDiagnostics(database,search)): Option[PostgresDiagnostics])
     make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
-    make[StoreFault].fromValue(noFault)
+    make[StoreFault].fromValue(noFault).tagged(Files.Filesystem)
   }
 
   val clickhouse: ModuleDef = new ModuleDef {
@@ -66,22 +70,33 @@ object StoreModules:
       val section = clickhouseConfig(inputs.config)
       val engine = ClickHouseEngine.resource(EngineConfig.production(section.endpoint))
       new StoreProcess(RootLeaseKind.Shared,IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,line)),
-        engine.map(connected(Store.ClickHouse,_)),persistent = true)
+        engine.flatMap { connectedEngine =>
+          val session = if inputs.config.files == Files.InStore then ClickHousePayloadSession.resource(connectedEngine).map(Some(_))
+            else Resource.pure[IO,Option[ClickHousePayloadSession]](None)
+          session.map { payloads => new ModuleDef {
+            include(connected(Store.ClickHouse,connectedEngine))
+            make[Option[ClickHousePayloadSession]].fromValue(payloads)
+          }}
+        },persistent = true)
     }
     make[RootMigrationStore].fromResource { (config: Config) =>
       val endpoint = clickhouseConfig(config).endpoint
       resource(ClickHouseEngine.resource(EngineConfig.production(endpoint)).map(engine => new ClickHouseRootMigration(engine,endpoint): RootMigrationStore))
     }
-    make[ClickHouseStorage].from((engine: ClickHouseEngine,root: RootLease,config: Config) => new ClickHouseStorage(engine,root,config,Clock.systemUTC()))
+    make[ClickHouseStorage].from { (engine: ClickHouseEngine,root: RootLease,config: Config,session: Option[ClickHousePayloadSession]) =>
+      new ClickHouseStorage(engine,root,config,Clock.systemUTC(),session)
+    }
     make[Metadata].from((store: ClickHouseStorage) => store.metadata)
     make[SearchStore].from((store: ClickHouseStorage) => store.search)
     make[RootBindingStore].from((store: ClickHouseStorage) => store.binding)
     make[Option[ModelMeasurements]].fromValue(None)
     make[Option[PostgresDiagnostics]].fromValue(None)
     make[Gate].fromEffect(() => Gate.shared)
-    make[StoreFault].from { (engine: ClickHouseEngine,storage: ClickHouseStorage) =>
-      new StoreFault((engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault))).race(
-        storage.fenced *> IO.raiseError[Nothing](StoreRefusal(StoreRefusal.Reason.RootBindingChanged))).map(_.fold(identity,identity)))
+    make[StoreFault].from { (engine: ClickHouseEngine,storage: ClickHouseStorage,session: Option[ClickHousePayloadSession]) =>
+      val engineFault = engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault))
+      val rootFault = storage.fenced *> IO.raiseError[Nothing](StoreRefusal(StoreRefusal.Reason.RootBindingChanged))
+      val faults = engineFault.race(rootFault).map(_.fold(identity,identity))
+      new StoreFault(session.fold(faults)(value => faults.race(value.failed).map(_.fold(identity,identity))))
     }
   }
 
@@ -127,6 +142,67 @@ object StoreModules:
     make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
     make[StoreFault].fromValue(noFault)
   }
+
+  private val postgresFiles: ModuleDef = new ModuleDef {
+    tag(Store.Postgres,Files.InStore)
+    make[StoreFiles].from { (config: Config) =>
+      val session = new PostgresPayloadSession(config)
+      new StoreFiles(session.lease,new ModuleDef {
+        tag(Store.Postgres,Files.InStore)
+        make[PostgresPayloadSession].fromValue(session)
+        make[Payloads].from[PostgresPayloads]
+        make[StoreFault].from((session: PostgresPayloadSession) => new StoreFault(session.faulted))
+      })
+    }
+  }
+  private val mongoFiles: ModuleDef = new ModuleDef {
+    tag(Store.Mongo,Files.InStore)
+    make[StoreFiles].from { () =>
+      new StoreFiles(Resource.make(IO(RootLease.processLocal()))(RootDirectories.close),new ModuleDef {
+        tag(Store.Mongo,Files.InStore)
+        make[Payloads].fromResource { (config: Config) =>
+          resource[Payloads](MongoPayloads.resource(mongoConfig(config).endpoint,config.limits))
+        }
+      })
+    }
+  }
+  private val clickHouseFiles: ModuleDef = new ModuleDef {
+    tag(Store.ClickHouse,Files.InStore)
+    make[StoreFiles].from { () =>
+      // The store writer lease is acquired by ClickHouse's connected resource, before startup uses metadata.
+      new StoreFiles(Resource.make(IO(RootLease.processLocal()))(RootDirectories.close),new ModuleDef {
+        tag(Store.ClickHouse,Files.InStore)
+        make[Payloads].from((storage: ClickHouseStorage) => storage.payloads)
+      })
+    }
+  }
+  private val memoryFiles: ModuleDef = new ModuleDef {
+    tag(Store.Memory,Files.InStore)
+    make[StoreFiles].from { () =>
+      new StoreFiles(Resource.make(IO(RootLease.processLocal()))(RootDirectories.close),new ModuleDef {
+        tag(Store.Memory,Files.InStore)
+        make[Payloads].from[MemoryPayloads]
+      })
+    }
+  }
+
+  private val fileStores: ModuleDef = new ModuleDef {
+    include(postgresFiles)
+    include(mongoFiles)
+    include(clickHouseFiles)
+    include(memoryFiles)
+  }
+  /** Apply the placement limit to the serving graph so admission and advertised capabilities agree. */
+  private[manure] def withPayloadLimits(config: Config): Config = config.store match
+    case _: StoreConfig.ClickHouse if config.files == Files.InStore =>
+      config.copy(limits=config.limits.copy(maxFileBytes=ClickHousePayloads.effectiveFileBytes(config.limits)))
+    case _ => config
+
+  def storeFiles(config: Config,activation: Activation): IO[StoreFiles] =
+    CatsIOInjector().produceGet[StoreFiles](new ModuleDef {
+      include(fileStores)
+      make[Config].fromValue(config)
+    },activation).use(IO.pure)
 
   val stores: ModuleDef = new ModuleDef {
     include(postgres)
