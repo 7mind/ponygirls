@@ -428,7 +428,7 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     }
   }}
 
-  test("FR2.R5 (b), (g): a search, a facet list and a tag catalog under a project, a branch, a tag, a time bound and two fields together answer what the statement of before answers and find the sessions by their published revisions, never by a superseded one: with nothing marked, after a publication's retirement by the port and one by a worker marked their sessions' rows, after each row that a pass marks, and after a pass of the product's bounds; a marking marks exactly the rows below a published revision, and the invariant's reading is 0 in each state") { archive { planted => door(planted.s) { d =>
+  test("FR2.R5 (b), (g): a search, a facet list and a tag catalog under a project, a branch, a tag, a time bound and two fields together answer what the statement of before answers and find the sessions by their published revisions, never by a superseded one: with nothing marked, after the retirement of a publication by the port marked its session's rows, after that of a publication by a worker, after each row that a pass marks, and after a pass of the product's bounds; a marking marks exactly the rows below a published revision, and the invariant's reading is 0 in each state") { archive { planted => door(planted.s) { d =>
     val s=planted.s
     s.share("b","a")
     // A worker's session first, while no other job waits: published twice by a worker that stops after its switch,
@@ -475,15 +475,18 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals((marked(s),below(s)),(Set.empty[(UUID,Int)],Set((grown,1),(first,1),(first,2),(second,1),(third,1),(shared,1))))
     val before=List(Set(first,third,shared),Set(second,ahead),Set.empty[UUID],Set(second,third),Set(first,second),Set(grown),Set(third,shared,grown),Set(first),Set(first),Set(first,shared))
     state("nothing marked",before,true)
-    // A publication with its retirement, by the port and by a worker: each marks its own session's rows.
+    // A publication with its retirement, by the port and by a worker: each marks its own session's rows. In each
+    // state the answers are read before the marks: a mark that is wrong shows as a session that a filter loses.
+    val after=List(Set(first,second,third,shared),Set(ahead),Set.empty[UUID],Set(third),Set(first),Set(grown),Set(second,third,shared,grown),Set(first),Set(first),Set(first,second,shared))
     planted.revision("a",Some(second),"second",said("alpha","main","06-10","green"))
     planted.published("a",second)
+    state("after the retirement of a publication by the port",after,true)
     assertEquals(marked(s),Set((second,1),(second,2)))
     planted.revision("a",Some(grown),"grown",said("omega","main","09-10","amber"))
     SearchWordsFixtures.drain(SearchWordsFixtures.worker(s.postgres,s.config,false))
-    assertEquals((planted.publication(grown),marked(s)),(Some(3),Set((second,1),(second,2),(grown,1),(grown,2))))
-    val after=List(Set(first,second,third,shared),Set(ahead),Set.empty[UUID],Set(third),Set(first),Set(grown),Set(second,third,shared,grown),Set(first),Set(first),Set(first,second,shared))
-    state("after two retirements marked",after,true)
+    assertEquals(planted.publication(grown),Some(3))
+    state("after the retirement of a publication by a worker",after,true)
+    assertEquals(marked(s),Set((second,1),(second,2),(grown,1),(grown,2)))
     // During a marking by the pass: after each row that it marks.
     val pass=rowByRow(s)
     var passes=0
@@ -491,14 +494,14 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
       passes+=1; assert(passes<=16,"the passes do not end")
       val had=marked(s)
       pass.tune.unsafeRunSync()
-      assertEquals((marked(s).size,had.subsetOf(marked(s)),marked(s).subsetOf(below(s))),(had.size+1,true,true),s"pass $passes")
       state(s"after pass $passes of one row",after,passes==1)
+      assertEquals((marked(s).size,had.subsetOf(marked(s)),marked(s).subsetOf(below(s))),(had.size+1,true,true),s"pass $passes")
     }
     assertEquals((passes,marked(s)),(4,Set((second,1),(second,2),(grown,1),(grown,2),(first,1),(first,2),(third,1),(shared,1))))
     // A pass of the product's bounds finds nothing more to mark.
     s.maintenance.tune.unsafeRunSync()
-    assertEquals(marked(s),below(s))
     state("after a pass of the product's bounds",after,true)
+    assertEquals(marked(s),below(s))
   }}}
 
   test("FR2.R5 (c), (g): a session whose head is ahead of its publication is found under its published revision's project, branch and tag and not under the head's, before and after a pass; once the head is published, under the head's and not under the earlier revision's, before a marking and after a pass marked the earlier revision's row; and again where a later head is ahead of a publication whose earlier rows are marked, and after that head is published with its retirement") { archive { planted => door(planted.s) { d =>
@@ -513,8 +516,9 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
       "the project delta and the branch dev" -> project("delta").copy(gitBranch=Some("dev")))
     def state(name: String,expected: List[Set[UUID]],marks: Set[(UUID,Int)]): Unit = {
       assertEquals(expected.size,filters.size)
-      assertEquals(marked(s),marks,s"$name: the marked rows")
+      // The answers before the marks: a mark that is wrong shows as a session that a filter loses.
       for(((label,filter),sessions) <- filters.zip(expected)) answers(s,d,filter,sessions,Set(ahead),s"$name, $label")
+      assertEquals(marked(s),marks,s"$name: the marked rows")
       assertEquals(broken(s),0L,s"$name: the invariant's reading")
     }
     def passed(): Unit = s.maintenance.tune.unsafeRunSync()
