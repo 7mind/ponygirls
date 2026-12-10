@@ -188,6 +188,38 @@ final class MongoPayloadBoundsSuite extends ServerSuite:
     }}.unsafeRunSync()
   }
 
+  database.test("an orphan scan saves progress after sixteen work units and resumes against freshly known IDs") { db =>
+    val observer = db.store()
+    val resource = MongoStore.resource(db.endpoint,ServerSuite.Limits,"manure-payloads-test")
+      .flatMap(MongoPayloads.guarded(_,productionChunks))
+    val bytes = Array[Byte](1)
+    def seed(p: MongoPayloads,n: Int): Vector[Artifact] = Vector.tabulate(n) { i =>
+      val a = specimen(1L,SecretCodec.sha256(bytes)).copy(id=f"$i%032x")
+      p.stage(a)
+      p.write(a,path,0L,bytes)
+      a
+    }
+    def checkpoints: Int = observer.read(_.in(MongoPayloadRows.OrphanScan.collection).count(Query.all.filter,None)).toInt
+    resource.use { p => IO.blocking {
+      val exact = seed(p,4)
+      // A page, twelve units for three file versions, and three units for the version without pieces.
+      p.truncateTo(exact.last,path,0L)
+      p.cleanupOrphans(Set.empty)
+      assertEquals(checkpoints,0)
+      assertEquals(db.rows(Versions.collection).size,0)
+      val extra = seed(p,5)
+      intercept[PayloadExecution.CleanupIncomplete](p.cleanupOrphans(Set.empty))
+      assertEquals(checkpoints,1)
+      assert(p.structureComplete(extra.last,false))
+      extra.last
+    }}.flatMap { keep => resource.use { p => IO.blocking {
+      p.cleanupOrphans(Set(keep.id))
+      assertEquals(checkpoints,0)
+      assertEquals(db.rows(Versions.collection).size,1)
+      assert(p.complete(keep,false))
+    }}}.unsafeRunSync()
+  }
+
   database.test("closing a crashed writer's client does not release its durable claim") { db =>
     val resource = MongoStore.resource(db.endpoint,ServerSuite.Limits,"manure-payloads-test")
       .flatMap(MongoPayloads.guarded(_,productionChunks))

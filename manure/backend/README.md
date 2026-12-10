@@ -1020,11 +1020,13 @@ runtime head so a payload commit can become durable inside an open metadata writ
 head or writer admission. Back up both databases together with the service stopped and restore them as a pair.
 
 The companion's `manure_payload_claims` document `_id: "writer"` is acquired before migrations and recovery.
-An independent service using the same namespace is refused (`payload-store-locked`). An orderly shutdown
-releases the claim after HTTP closes its streams. A process killed before release, or an uncertain claim outcome,
-can leave the claim in place: there is no timeout or automatic takeover. Confirm the former writer is stopped
-and its transactions have ended before removing **only** that claim document, then start normally to recover.
-Do not clear the claim merely because a server is unreachable.
+An independent service using the same namespace is refused (`payload-store-locked`). MongoDB payload verification
+and receipt repair therefore run between metadata units under the process gate; the committing metadata writer
+revalidates the artifact and, for repair, its receipts. The durable claim survives loss of a database session.
+An orderly shutdown releases it after HTTP closes its streams. Process loss before release or an uncertain claim
+outcome can leave it in place, with no expiry or automatic takeover. Confirm the former writer is stopped and its
+transactions have ended before removing **only** that claim document, then start normally to recover. Do not clear
+the claim merely because a server is unreachable.
 
 `manure_payload_versions` holds up to 8 MiB of manifest JSON per version, including the declarations that
 supply directories and empty files. `manure_payload_files` holds written file lengths. `manure_payload_pieces`
@@ -1052,13 +1054,15 @@ do not change on replacement. Each physical deletion unit ends after its first n
 pieces, 2,048 file-length rows, or one version row, charging respectively 264 KiB, 8 KiB and 8 MiB + 512 bytes
 per row without fetching piece bytes. Detaching a head costs its own unit; truncation removes up to 62
 rightmost pieces and clips length in the same unit, then trims the boundary. An unfit row fails rather than
-retiring its version.
+retiring its version. An orphan pass spends at most 16 scan/deletion units plus fixed checkpoint and candidate
+work. `manure_payload_orphan_scan` records its key range when it has more work; the service supplies fresh
+metadata IDs to the next pass. It never advances past a partially collected version.
 
 Default limits admit 2 GiB per artifact. With a single file, 4 MiB chunks and sufficiently raised file, artifact,
 request-body and quota limits, the receipt admission permits up to 87,677,730,815 bytes (`20,904 × 4 MiB − 1`).
 At that ceiling a dense upload uses 20,904 byte units and as many compact checkpoints, plus up to one fold per
-chunk. Verification checks lengths in pages of 128 and hashes the logical file in 4 MiB read units. A full HTTP
-fetch issues 1,337,856 read units at 64 KiB each, in addition to opening the file. Payload deletion of that one
+chunk. Verification checks lengths in pages of 128 and hashes the logical file in 4 MiB read units. An HTTP
+handle advertises 256 KiB streaming reads, so a full fetch would issue 334,464 read units, plus the open. Payload deletion of that one
 version needs a head detach, 5,395 base-piece batches, one length batch and one version deletion, plus a fold
 if the final chunk is still a candidate (and bounded probes); metadata units are separate. These are size limits and unit counts,
 not a throughput guarantee: the service's request deadline and MongoDB's metadata unit deadline still apply,

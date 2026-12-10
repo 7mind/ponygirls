@@ -4,7 +4,7 @@ import com.mongodb.client.model.{Filters,Projections,Sorts}
 import manure.{DomainError,Exact,Require,SecretCodec}
 import org.bson.BsonDocument
 import org.bson.conversions.Bson
-import ponygirls.mongodb.{Doc,MongoEndpoint,MongoStore,Query,ReadUnit}
+import ponygirls.mongodb.{Doc,MongoEndpoint,MongoStore,Query,ReadUnit,Stored}
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import java.util.Locale
 
@@ -17,6 +17,7 @@ private[mongodb] object MongoPayloadRows:
   val Pieces = new Documents("manure_payload_pieces",Vector.empty)
   val CandidatePieces = new Documents("manure_payload_candidate_pieces",Vector.empty)
   val Chunks = new Documents("manure_payload_chunk",Vector.empty)
+  val OrphanScan = new Documents("manure_payload_orphan_scan",Vector.empty)
   val Claim = "writer"
   val Owner = "owner"
   val Stage = "stage"
@@ -33,7 +34,7 @@ private[mongodb] object MongoPayloadRows:
 
   def prepare(store: MongoStore): Unit =
     store.direct.prepare()
-    Vector(Claims,Heads,Versions,Files,Pieces,CandidatePieces,Chunks).foreach(_.prepare(store))
+    Vector(Claims,Heads,Versions,Files,Pieces,CandidatePieces,Chunks,OrphanScan).foreach(_.prepare(store))
 
   val KiB = 1024
   val MiB = KiB * KiB
@@ -42,6 +43,7 @@ private[mongodb] object MongoPayloadRows:
   val ManifestBytes = 8 * MiB
   val ReadBytes = 4 * MiB
   val ScanPage = 128
+  val OrphanWorkUnits = 16
   // A 1,024-code-point path needs at most 4,096 UTF-8 bytes. The rest covers IDs and BSON framing.
   val PathRowBytes = 8L * KiB
   val HeadRowBytes = 512L
@@ -82,14 +84,14 @@ private[mongodb] object MongoPayloadRows:
     def contains(version: String): Boolean = stage.contains(version) || live.contains(version)
     def empty: Boolean = stage.isEmpty && live.isEmpty
     def row(id: String): BsonDocument = Doc(Id -> Doc.text(id),Stage -> Doc.optional(stage)(Doc.text),Live -> Doc.optional(live)(Doc.text))
-  def pointers(unit: ReadUnit,id: String): Pointers = unit.in(Heads.collection).get(id).fold(Pointers(None,None)) { row =>
-    val p = Heads.stored(row)
+  def pointers(unit: ReadUnit,id: String): Pointers =
+    unit.in(Heads.collection).get(id).fold(Pointers(None,None))(row => pointers(Heads.stored(row)))
+  def pointers(p: Stored): Pointers =
     def version(slot: String) = p.textOption(slot).map { found =>
-      Require(found.startsWith(versionPrefix(id)),"unavailable")
+      Require(found.startsWith(versionPrefix(p.id)),"unavailable")
       found
     }
     Pointers(version(Stage),version(Live))
-  }
   def artifactId(id: String): String =
     Require(id.matches("[0-9a-f]{32}"),"unavailable")
     id

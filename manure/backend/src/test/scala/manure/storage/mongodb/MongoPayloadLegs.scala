@@ -21,7 +21,7 @@ private[mongodb] object MongoPayloadLeg extends PayloadsContract.Persistent:
 
 final class MongoPayloadsSuite extends PayloadsContract(MongoPayloadLeg)
 
-private object MongoPayloadHttpLeg extends PayloadHttpContract.Leg:
+private[mongodb] object MongoPayloadHttpLeg extends PayloadHttpContract.Leg:
   def configured: Resource[IO,(Config,String)] = for
     db <- MongoPayloadLeg.database
     payloads = MongoPayloadRows.endpoint(db.endpoint)

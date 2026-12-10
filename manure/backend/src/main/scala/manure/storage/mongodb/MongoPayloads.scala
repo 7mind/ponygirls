@@ -32,9 +32,12 @@ object MongoPayloads:
     })(payloads => IO.blocking(payloads.release()))
 
 /** A version owns a topology document, file lengths and sparse fixed-size byte blocks. Only the two pointers
-  * are public; a version row also acts as the persistent retirement record until every dependent row is gone. */
+  * are public; a version row also acts as the persistent retirement record until every dependent row is gone.
+  * Verification can run between metadata units: the process gate stays held, and the companion's single durable
+  * writer claim excludes another serving process even across units. Losing a database session does not release
+  * the claim; only an orderly release or explicit removal after the former writer has stopped makes it available. */
 final class MongoPayloads private (store: MongoStore,limits: Limits,owner: String,
-    beforeCheckpoint: () => Unit) extends Payloads:
+    beforeCheckpoint: () => Unit) extends Payloads,PayloadExecution.VerifyBetweenUnits:
   import MongoPayloadRows.*
 
   private var pins = Map.empty[String,Long]
@@ -342,12 +345,61 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     detach(id,live)
     scan(within(versionPrefix(id)))(collect(id,_))
   }
+  private val OrphanScanId = "scan"
+  private val After = "after"
+  private val Through = "through"
+  private final case class Scan(after: String,through: String):
+    def row = Doc(Id -> Doc.text(OrphanScanId),After -> Doc.text(after),Through -> Doc.text(through))
+  private def readScan(unit: ReadUnit): Option[Scan] =
+    unit.in(OrphanScan.collection).get(OrphanScanId).map { doc =>
+      val row = OrphanScan.stored(doc)
+      Scan(row.text(After),row.text(Through))
+    }
+  private def orphanPage(scan: Scan): Vector[(String,Boolean)] = store.read { unit =>
+    val range = Filters.and(Filters.gt(Id,scan.after),Filters.lte(Id,scan.through))
+    val versions = unit.in(Versions.collection).all(keys(range,Sorts.ascending(Id),ScanPage)).map(Versions.stored(_).id)
+    val ids = versions.map(artifactOf).distinct
+    val attached = if ids.isEmpty then Map.empty else unit.in(Heads.collection).all(Query(Filters.in(Id,ids*)))
+      .map(Heads.stored).map(row => row.id -> pointers(row)).toMap
+    versions.map(version => (version,attached.get(artifactOf(version)).exists(_.contains(version))))
+  }
   def cleanupOrphans(known: Set[String]): Unit = synchronized {
     settleChunk((_,_) => true)
-    scan(Query.all.filter) { version =>
-      val id = artifactOf(version)
-      if !known(id) then detach(id,true)
-      collect(id,version)
+    val starting = store.read { unit =>
+      readScan(unit).orElse {
+        unit.in(Versions.collection).first(keys(Query.all.filter,Sorts.descending(Id),1))
+          .map(row => Scan("",Versions.stored(row).id))
+      }
+    }
+    starting.foreach { initial =>
+      var scan = initial
+      var work = OrphanWorkUnits
+      var done = false
+      while !done && work > 0 do
+        val page = orphanPage(scan)
+        work -= 1
+        var visited = 0
+        var pending = false
+        while !pending && visited < page.size && work > 0 do
+          val (version,attached) = page(visited)
+          val id = artifactOf(version)
+          if !known(id) && attached then
+            detach(id,true)
+            work -= 1
+          if (!attached || !known(id)) && !pins.contains(version) then
+            pending = true
+            while pending && work > 0 do
+              pending = collectStep(id,version)
+              work -= 1
+          if !pending then
+            scan = scan.copy(after=version)
+            visited += 1
+        done = !pending && visited == page.size && (visited < ScanPage || scan.after == scan.through)
+      if !done then
+        // The current version stays after the checkpoint until every dependent range has been probed.
+        writing(unit => OrphanScan.put(unit,scan.row))
+        throw new PayloadExecution.CleanupIncomplete
+      writing(unit => OrphanScan.delete(unit,OrphanScanId))
     }
   }
 
@@ -368,7 +420,8 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     val count = pins(version)
     pins = if count == 1L then pins - version else pins.updated(version,count-1L)
   }
-  private final class Opened(version: String,file: String,length: Long) extends OpenedPayload:
+  private final class Opened(version: String,file: String,length: Long) extends OpenedPayload,PayloadExecution.ReadBlock:
+    val readBlockBytes: Int = PieceBytes
     private var closed = false
     private def check(): Unit = if closed then throw new ClosedChannelException
     def size(): Long = synchronized { check(); length }
@@ -378,7 +431,7 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
       val bytes = new Array[Byte](math.min(maxBytes.toLong,math.max(0L,length-offset)).toInt)
       var done = 0
       while done < bytes.length do
-        val count = math.min(ReadBytes,bytes.length-done)
+        val count = math.min(readBlockBytes,bytes.length-done)
         store.read(unit => fill(unit,file,offset+done,bytes,done,count,visibleChunk(unit)))
         done += count
       bytes
