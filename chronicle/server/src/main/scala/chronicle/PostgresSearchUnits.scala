@@ -41,7 +41,7 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
   private[chronicle] def writeJoined[A](work: (Connection,AccountUnit,RetrievalUnit,RetrievalUnit) => A): A =
     jointWrite { (c,views,scope) =>
       val (pieces,heads)=views()
-      val account=accounts.joined(c,fact => { fact.write(pieces); fact.write(heads) })
+      val account=accounts.joined(c,fact => scope.mutate { fact.write(pieces); fact.write(heads) })
       work(c,scope.writeAccount(account),pieces,heads)
     }
 

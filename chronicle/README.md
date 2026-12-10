@@ -266,7 +266,7 @@ PostgreSQL prepares the retrieval schema at startup. Its one head part and one p
 adapter's 8 MiB encoded limit, including framing and (for the part) lexical analysis; the largest field varies
 with the rest of the head. Capacity refusal leaves both stores of the revision unchanged and returns store
 unavailability, without truncating fields. Memory has no encoded-byte ceiling. Neither search door reads the
-new index yet; publication pieces, admission updates, purge and filling existing sources are separate work.
+new index yet; publication pieces, the startup directory mirror, purge and filling existing sources are separate work.
 
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |

@@ -2,26 +2,44 @@ package chronicle
 
 import java.time.Instant
 import ponygirls.retrieval.*
+import scala.util.control.NonFatal
 
 /** Do not let retained views observe memory outside the archive lock or use a returned JDBC connection.
   * A read view is not a castable write view (MemoryRetrieval.Joint.view is writable). */
 private[chronicle] object SearchUnitsViews {
   def scoped[A](work: Scope => A): A = {
     val scope=new Scope
-    try work(scope) finally scope.end()
+    try {
+      val answer=work(scope)
+      scope.checkRefusal()
+      answer
+    } finally scope.end()
   }
   final class Scope private[SearchUnitsViews] () {
     private val thread=Thread.currentThread()
     private var open=true
+    private var refusal=Option.empty[Throwable]
     private[SearchUnitsViews] def end(): Unit = open=false
-    private def check(): Unit =
+    private[SearchUnitsViews] def checkRefusal(): Unit = refusal.foreach(throw _)
+    private def check(): Unit = {
       if(Thread.currentThread()!=thread || !open) throw new IllegalStateException("search unit view used outside its callback")
+      checkRefusal()
+    }
+    // The adapter cannot see a refusal raised after its view returned. Check this guard at the
+    // enclosing joint callback's exit, so a caught refusal cannot commit a partial logical write.
+    def mutate[A](work: => A): A = {
+      check()
+      try work catch { case NonFatal(failure) =>
+        if(refusal.isEmpty) refusal=Some(failure)
+        throw failure
+      }
+    }
     private def checked[A](view: A): A = { check(); view }
     private val accounts=new SearchUnitsAccountViews(() => check())
     def readAccount(view: AccountReading): AccountReading = accounts.read(view)
     def writeAccount(view: AccountUnit): AccountUnit = accounts.write(view)
     def reads(view: RetrievalReads): RetrievalReads = new Reading(checked(view))
-    def writes(view: RetrievalUnit,afterMutation: String => Unit): RetrievalUnit = new Writing(checked(view),afterMutation)
+    def writes(view: RetrievalUnit,afterMutation: String => Unit): RetrievalUnit = new Writing(checked(view),this,afterMutation)
   }
 
   private class Reading(view: => RetrievalReads) extends RetrievalReads {
@@ -43,9 +61,9 @@ private[chronicle] object SearchUnitsViews {
     def values(query: ValuesQuery): List[ValueCount] = view.values(query)
     def facets(query: FacetsQuery): List[FacetValueCount] = view.facets(query)
   }
-  private final class Writing(unit: => RetrievalUnit,afterMutation: String => Unit) extends Reading(unit) with RetrievalUnit {
+  private final class Writing(unit: => RetrievalUnit,scope: Scope,afterMutation: String => Unit) extends Reading(unit) with RetrievalUnit {
     // Observe successful calls, including idempotent no-ops, before the owning unit can commit.
-    private def mutation[A](name: String)(write: => A): A = {
+    private def mutation[A](name: String)(write: => A): A = scope.mutate {
       val answer=write
       afterMutation(name)
       answer

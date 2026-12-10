@@ -26,14 +26,15 @@ final class PostgresAccountAdmissionTest extends AccountAdmissionContract {
         db.initialize()
         val budget=new JobBudget(JobLimits.production,testClock)
         val seam=new PostgresSearchUnits(db,indexing,observer.seen)
-        val accounts=new PostgresAccountUnits(db,() => seam)
-        val owners=new PostgresOwnerMutations(accounts)
+        val accountUnits=new PostgresAccountUnits(db,() => seam)
+        val owners=new PostgresOwnerMutations(accountUnits)
         run(new Store {
           val setup=initial
           val clock=testClock
-          def authFor(config: Config): Auth = Auth.over(accounts,owners,config,budget,clock)
-          val auth=authFor(initial)
+          val accounts=accountUnits
           val mutations=owners
+          def authFor(config: Config): Auth = Auth.over(accounts,mutations,config,budget,clock)
+          val auth=authFor(initial)
           val archive=new PostgresArchive(db,initial)
           val port=seam
           val profile=SearchUnits.profile(catalog.preferred)
@@ -43,14 +44,38 @@ final class PostgresAccountAdmissionTest extends AccountAdmissionContract {
             work(account,members,pieces,heads)
           }
           def readerAtSnapshot(thread: Thread,snapshot: CountDownLatch): Unit = await(snapshot)
-          def waitingForWriter(thread: Thread): Unit = {
+          def firstLegacyHold(group: UUID,invitation: UUID,step: LegacyStep): Unit = {
+            def groupNowait(): Unit = db.transaction { c =>
+              assert(Sql.one(c,"SELECT 1 FROM ch_groups WHERE id=? FOR UPDATE NOWAIT",group)(_ => true).contains(true))
+            }
+            def invitationNowait(): Unit = db.transaction { c =>
+              assert(Sql.one(c,"SELECT 1 FROM ch_invites WHERE id=? FOR UPDATE NOWAIT",invitation)(_ => true).contains(true))
+            }
+            def held(attempt: => Unit): Unit = assertEquals(intercept[StorageFailure](attempt).failureClass,StorageFailureClass.LockTimeout)
+            step match {
+              case LegacyStep.InvitationHeld => held(invitationNowait()); groupNowait()
+              case LegacyStep.GroupHeld => held(groupNowait()); invitationNowait()
+              case other => fail(s"not a first lock: $other")
+            }
+          }
+          def waitingForWriter(thread: Thread,winner: Thread,step: LegacyStep): Unit = {
+            val expected=step match {
+              case LegacyStep.GroupHeld => "SELECT 1 FROM ch_groups WHERE id=$1 AND owner=$2 FOR UPDATE"
+              case LegacyStep.InvitationHeld => "SELECT group_id FROM ch_invites WHERE id=$1 AND target=$2 AND NOT accepted AND expires>now() FOR UPDATE"
+              case other => fail(s"not a contended lock: $other")
+            }
+            val holder=backends.get(winner)
+            assert(holder>0,"the winner must hold an active backend")
             val deadline=System.nanoTime()+UploadHooks.patience.toNanos
             def blocked: Boolean = Option(backends.get(thread)).filter(_>0).exists(pid => db.transaction { c =>
-              Sql.one(c,"SELECT cardinality(pg_blocking_pids(?))>0",pid)(_.getBoolean(1)).contains(true)
+              Sql.one(c,"SELECT query,? = ANY(pg_blocking_pids(pid)) FROM pg_stat_activity WHERE pid=?",holder,pid) { r =>
+                val statement=r.getString(1)
+                r.getBoolean(2) && statement==expected
+              }.contains(true)
             })
             var waiting=blocked
             while(!waiting && thread.isAlive && System.nanoTime()<deadline) { Thread.onSpinWait(); waiting=blocked }
-            assert(waiting,"the contender must wait on the first transaction's group or invitation lock")
+            assert(waiting,s"the contender must wait on the winner at $step: $expected")
           }
           def beforeFence[A](run: => A)(pause: () => Unit): A = {
             atFence.set(Some(pause))
@@ -63,6 +88,13 @@ final class PostgresAccountAdmissionTest extends AccountAdmissionContract {
             ()
           }
           def epoch: Long = db.transaction(SecurityEpoch.current)
+          def underDefault[A](enabled: Boolean)(work: SearchUnits => A): A = {
+            val config=initial.copy(indexingPolicy=initial.indexingPolicy.copy(defaultEnabled=enabled))
+            // The namespace is already initialized. The PostgreSQL default belongs to the deployed handle.
+            Using.resource(Database.withFactory(config,catalog,connections)) { handle =>
+              work(new PostgresSearchUnits(handle,config.indexingPolicy,observer.seen))
+            }
+          }
           def deployNext(): Auth = {
             deployed.initialize()
             val units=new PostgresSearchUnits(deployed,indexing,observer.seen)
