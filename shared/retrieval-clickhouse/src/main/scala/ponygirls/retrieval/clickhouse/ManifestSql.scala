@@ -1,6 +1,6 @@
 package ponygirls.retrieval.clickhouse
 
-import ponygirls.clickhouse.{Parameter, SnapshotQuery, SnapshotTable}
+import ponygirls.clickhouse.{Parameter, SnapshotQuery, SnapshotTable, StagedTable}
 
 /** Relational inputs for the existing ClickHouse cuts. Scope selects current metadata independently of
   * payload; only piece-consuming statements declare ranges. All callers use the same ordinal translation. */
@@ -53,6 +53,27 @@ private[clickhouse] object ManifestSql {
        |FROM (SELECT key, body, s1, s2, n1, n2 FROM held_lookup WHERE $filter)
        |SETTINGS short_circuit_function_evaluation = 'enable'""".stripMargin
     SnapshotQuery(sql, List(SnapshotTable("held_lookup", kind, prefix)), List("lookup" -> Parameter.Text(key), "bytes" -> Parameter.Whole(bytes)))
+  }
+
+  /** Verify actual staged widths rather than trusting a stored size witness. A reply that cannot fit contains only
+    * its measured charge and an empty payload, not a truncated row or an oversized exchange. */
+  def stagedFrame(table: StagedTable, namespace: String, source: String, range: String, stage: String, vector: Boolean,
+    offset: Long, count: Int, bytes: Long): SnapshotQuery = {
+    val names = table.columns.map(_.name).mkString(", ")
+    val registration = if (vector) "s2" else "s1"
+    val sql = s"""SELECT * FROM (WITH staged_page AS (
+      | SELECT ordinal AS slot, formatRow('RowBinary', tuple(ordinal, $names)) AS packed FROM ${table.name}
+      | WHERE namespace = {namespace:String} AND source = {source:String} AND stage = {stage:String}
+      | AND ordinal >= {first:UInt32} AND ordinal < {end:UInt32}
+      | AND (SELECT count() FROM addressed WHERE key = {range:String} AND $registration = {stage:String}) = 1
+      | LIMIT {rows:UInt64}
+      |), (SELECT sum(intDiv(4 * length(packed) + 2, 3) + 3) FROM staged_page) AS measured
+      | SELECT measured, (SELECT arrayMap(t -> base64URLEncode(t.2), arraySort(t -> t.1, groupArray(tuple(slot, packed))))
+      | FROM staged_page WHERE measured <= {bytes:UInt64}) AS payload)""".stripMargin
+    SnapshotQuery(sql, List(SnapshotTable("addressed", ManifestRows.Range, range)), List("namespace" -> Parameter.Text(namespace),
+      "source" -> Parameter.Text(source), "range" -> Parameter.Text(range), "stage" -> Parameter.Text(stage),
+      "first" -> Parameter.Whole(offset), "end" -> Parameter.Whole(offset + count), "rows" -> Parameter.Whole(count.toLong + 1L),
+      "bytes" -> Parameter.Whole(bytes)))
   }
 
   /** Measure a flat slice without returning components, or send its admitted frame. */

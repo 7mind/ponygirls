@@ -123,20 +123,41 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
   protected final case class Piece(chunk: InputChunk, vector: Option[List[Double]], ordinal: HeldOrdinal) {
     def digest: String = HeldProgress.pieceDigest(RestorePiece(chunk, ordinal, vector))
   }
+  private def stagedFrame[A](range: Row, table: StagedTable, origin: String, stage: String, vector: Boolean,
+    offset: Long, count: Int, report: () => Nothing)(decode: (Long, ChunkWire.Reader) => A): Vector[A] = {
+    val budget = view.maxAnswerBytes - HeldReplyFraming
+    requireRoom(budget >= 0L)
+    val query = ManifestSql.stagedFrame(table, index.namespaceKey, origin, range.key, stage, vector, offset, count, budget)
+    view.select(query)(r => (r.whole("measured"), r.texts("payload"))) match {
+      case Vector((measured, payload)) =>
+        requireRoom(measured <= budget)
+        if (payload.size != count) report()
+        payload.zipWithIndex.map { (raw, i) =>
+          val in = new ChunkWire.Reader(ChunkWire.bytes(raw))
+          val ordinal = Integer.toUnsignedLong(in.ordinal())
+          if (ordinal != offset + i) report()
+          decode(ordinal, in)
+        }
+      case _ => report()
+    }
+  }
+
   protected def pieces(range: Row, first: Int, count: Int, mode: ManifestMode, report: () => Nothing): Vector[Piece] = {
     val c = range.columns
     val offset = get[Int](range, "partFirst") + first - c.n1.toInt
     val origin = get[String](range, "originSource")
-    val chunks = view.staged(Names.ManifestChunks, index.namespaceKey, origin, c.s1, offset.toLong, count)
+    val chunks = stagedFrame(range, Names.ManifestChunks, origin, c.s1, vector = false, offset.toLong, count, report) { (slot, in) =>
+      in.staged(slot)
+    }
     val vectors = if (c.s2.isEmpty) Map.empty[Long, List[Double]] else {
       val binding = mode match { case v: ManifestMode.Vectors => v; case _ => report() }
-      view.staged(vectorTable(range, binding), index.namespaceKey, origin, c.s2, offset.toLong, count).map {
-        case StagedRow(i, List(StagedValue.Wholes(bits))) => i -> components(bits, report)
-        case _ => report()
+      stagedFrame(range, vectorTable(range, binding), origin, c.s2, vector = true, offset.toLong, count, report) { (slot, in) =>
+        val vector = components(in.wholes(), report)
+        in.end()
+        slot -> vector
       }.toMap
     }
     val ordinal = ordinals(range, report)
-    if (chunks.size != count) report()
     chunks.zipWithIndex.map {
       case (StagedRow(i, List(StagedValue.Text(chunkId), StagedValue.Text(body), StagedValue.Text(provenance), StagedValue.Texts(segments),
           StagedValue.Text(rule), StagedValue.Texts(terms), StagedValue.Wholes(postings), StagedValue.Texts(termKeys), StagedValue.Wholes(sizes))), at)

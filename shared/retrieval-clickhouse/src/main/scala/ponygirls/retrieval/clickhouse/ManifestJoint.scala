@@ -1,7 +1,7 @@
 package ponygirls.retrieval.clickhouse
 
 import java.time.Instant
-import ponygirls.clickhouse.{Columns, Row, UnitLimits, WriteView}
+import ponygirls.clickhouse.{Columns, Row, StageTooOld, UnitLimits, WriteView}
 import ponygirls.retrieval.*
 
 private[clickhouse] final case class ManifestSwitch(puts: Vector[Row], deletes: Vector[(String, String)]) {
@@ -23,7 +23,7 @@ final class ManifestJoint private[clickhouse](writing: WriteView) {
   // Admit the largest adapter envelope that fits this unit before accepting any switches. Charge
   // each plan before its first mutation; the engine admits the caller's effects beside ours.
   private var left = ManifestSwitchBudget.forUnit(writing.unitLimits)
-  private var refusal = Option.empty[RetrievalError]
+  private var refusal = Option.empty[RuntimeException]
   private var open = true
   private def checkOpen(): Unit = require(open, "manifest joint scope has ended")
   private def reserve(plan: ManifestSwitch): Unit = {
@@ -45,10 +45,11 @@ final class ManifestJoint private[clickhouse](writing: WriteView) {
   } finally open = false
 }
 
-private[clickhouse] final class ManifestJointView(view: RetrievalUnit, checkOpen: () => Unit, refused: RetrievalError => Unit) extends RetrievalUnit {
+private[clickhouse] final class ManifestJointView(view: RetrievalUnit, checkOpen: () => Unit, refused: RuntimeException => Unit) extends RetrievalUnit {
   private def call[A](work: => A): A = {
     checkOpen()
-    try work catch { case error: RetrievalError => refused(error); throw error }
+    // StageTooOld leaves the raw engine unit usable; a caught refusal must still abort this joint switch.
+    try work catch { case error: (RetrievalError | StageTooOld) => refused(error); throw error }
   }
   override def layout: RetrievalLayout = view.layout
   override def incarnation(id: String): Incarnation = call(view.incarnation(id))

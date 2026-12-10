@@ -361,6 +361,95 @@ final class ClickHouseHeldPublicationSuite extends ServerSuite with SentStatemen
     }
   }
 
+  store.test("fresh seal and carried restore admit staged verification replies against the reading engine") { db =>
+    val bytes = 1024L * 1024
+    val dimensions = 768
+    val wide = profile.copy(space = profile.space.copy(dimensions = dimensions))
+    val binding: ManifestMode.Vectors = ManifestMode.Vectors(wide, ManifestVectorForm.Float32)
+    val components = Some(List.fill(dimensions)(0.75))
+    val input = Vector.tabulate(256)(n => RestorePiece(InputChunk(s"id-$n", "alpha", provenance), HeldOrdinal.Dense, components))
+    session(db, Some(wide)) { (s, _) =>
+      val configured = Engines.config(db, Engines.Units).copy(maxAnswerBytes = bytes)
+      val http = HttpWire(configured.endpoint, configured.connectTimeout, configured.maxAnswerBytes)
+      val oversized = new java.util.concurrent.atomic.AtomicInteger
+      val disconnected = new java.util.concurrent.atomic.AtomicBoolean(false)
+      val wire: Wire = request => {
+        if (disconnected.get() && statement(request).contains(s"FROM ${Names.HeldVectors.name}")) throw WireLost(WireLost.Reason.Connection)
+        val answer = http.send(request)
+        if (answer.beyond) oversized.incrementAndGet()
+        answer
+      }
+      try HeldReadEngine.over(wire, configured).use { engine => IO.blocking {
+        val small = new Session(engine, s.index)
+        def capacity(body: => Any): Unit =
+          assertEquals(intercept[RetrievalError](body).reason, Some(UnavailableReason.CapacityExceeded))
+
+        val spec = small.spec("fresh", input, binding, binding)
+        val fresh = small.begin(spec)
+        val progress = small.unit(_.restorePart(fresh, RestorePart.Chunks(0, input))(authority, imported(spec)))
+        def seal(on: Session): SealProgress = on.unit(_.sealRestore(fresh, progress, 0)(authority, imported(spec)))
+        capacity(seal(small))
+        assertEquals(small.read(_.stageStatus(fresh.stage)).verification, None)
+        disconnected.set(true)
+        assertEquals(intercept[ClickHouseFailure](seal(small)).kind, ClickHouseFailure.Kind.Unavailable)
+        disconnected.set(false)
+        assertEquals(small.read(_.stageStatus(fresh.stage)).verification, None)
+        assert(seal(s).sealedVersion)
+        val parent = s.unit(_.restore(fresh)(authority, imported(spec)))
+
+        val child = small.spec("carry", input, binding, binding)
+        val fromParent = child.copy(target = child.target.copy(parent = Some(parent)))
+        val carried = small.begin(fromParent)
+        def append(count: Int): StageProgress = small.unit(_.restorePart(carried, RestorePart.Carried(0, count, 0))(authority, imported(fromParent)))
+        capacity(append(input.size))
+        assertEquals(small.read(_.stageStatus(carried.stage)).appended, StageProgress.Empty)
+        assertEquals(append(64), input.take(64).foldLeft(StageProgress.Empty)(HeldProgress.append))
+
+        val bulky = Vector(input.head.copy(chunk = InputChunk.withSegments("large-body", "x" * (bytes.toInt + 1), provenance, Vector("alpha"))))
+        val body = small.spec("bulky", bulky, binding, binding)
+        val t = small.begin(body)
+        val p = small.unit(_.restorePart(t, RestorePart.Chunks(0, bulky))(authority, imported(body)))
+        capacity(small.unit(_.sealRestore(t, p, 0)(authority, imported(body))))
+        assertEquals(small.read(_.stageStatus(t.stage)).verification, None)
+        assertEquals(oversized.get(), 0)
+      } }.unsafeRunSync() finally http.close()
+    }
+  }
+
+  store.test("a caught stage-recording refusal rolls back the companion switch and escapes joint scope unchanged") { db =>
+    val real = db.wire()
+    val ahead = new java.util.concurrent.atomic.AtomicLong
+    val transport: Wire = request => {
+      val floor = ahead.get()
+      if (floor != 0L && named(request) == key("engine.floor"))
+        Engines.answered(request, s"""{"seq":1,"key":"floor","deleted":0,"body":"2","s1":"3600000","s2":"$floor","n1":0,"n2":600000,"t1":0,"a1":[],"a2":[]}""")
+      else real.send(request)
+    }
+    sessionOn(db, Some(profile), transport) { (left, wire) =>
+      val right = new Session(left.engine, new ClickHouseRetrieval("right", Some(profile), 10, Some(pref), RetrievalLayout.Manifest))
+      right.unit(_.createIncarnation(source, Incarnation.Initial)(true))
+      val ready = left.ordinaryPrepared("companion")
+      val spec = right.spec("open", data, mode, mode)
+      val target = right.begin(spec)
+      val before = wire.commits.size
+      val floor = left.engine.read(_.stamp).unsafeRunSync() + 1.hour.toMillis
+      ahead.set(floor)
+      var caught = Option.empty[StageTooOld]
+      val refused = intercept[StageTooOld](left.engine.write { view => ClickHouseRetrieval.joint(view) { joint =>
+        joint.view(left.index).installStage(ready)(authority)
+        assert(joint.view(left.index).manifestHead(source).nonEmpty)
+        caught = Some(intercept[StageTooOld](joint.view(right.index).restorePart(target, RestorePart.Chunks(0, data))(authority, imported(spec))))
+      } }.unsafeRunSync())
+      assert(caught.exists(_ eq refused))
+      assertEquals(refused.stageFloor, Some(floor))
+      assert(refused.ahead > Duration.Zero)
+      assertEquals(wire.commits.size, before)
+      assertEquals(left.head, None)
+      assertEquals(right.head, None)
+      assertEquals(right.read(_.stageStatus(target.stage)).appended, StageProgress.Empty)
+    }
+  }
+
   store.test("restore append admits checkpoint and range before inserting either staged payload") { db =>
     session(db, Some(profile)) { (s, _) =>
       val spec = s.spec("budget", data, mode, mode)
