@@ -93,4 +93,17 @@ CREATE VIEW pony_retrieval_mf_read_chunks AS
     JOIN pony_retrieval_mf_pieces p ON p.namespace=r.namespace AND p.part=r.part
     AND p.slot>=r.part_first AND p.slot<r.part_first+r.count;
 """
+
+  val carriedDdl = """
+ALTER TABLE pony_retrieval_mf_stages ADD COLUMN parent_pin text,
+  ADD FOREIGN KEY(namespace,parent_pin) REFERENCES pony_retrieval_mf_stages(namespace,token) NOT VALID;
+CREATE INDEX pony_retrieval_mf_parent_pins ON pony_retrieval_mf_stages(namespace,parent_pin) WHERE parent_pin IS NOT NULL;
+ALTER TABLE pony_retrieval_mf_ranges ADD COLUMN carry_digest text;
+CREATE TABLE pony_retrieval_mf_carried_appends (
+  namespace text NOT NULL, token text NOT NULL, first int NOT NULL,
+  count int NOT NULL CHECK(count>0), parent_first int NOT NULL, end_digest text NOT NULL,
+  PRIMARY KEY(namespace,token,first),
+  FOREIGN KEY(namespace,token,first) REFERENCES pony_retrieval_mf_ranges(namespace,token,first) ON DELETE CASCADE
+);
+"""
 }

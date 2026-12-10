@@ -5,6 +5,7 @@ import io.circe.parser.parse
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.ResultSet
+import java.util.UUID
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.RuleId
 
@@ -12,6 +13,8 @@ private[postgres] object ManifestEncoding {
   import Jdbc.*
 
   val PageRows = 1024
+  val CarryRows = 16*PageRows
+  val CarryLeaves = 128
   val PageBytes = 8*1024*1024L
   val HeaderBytes = 256*1024L
   val ChunkIdBytes = 1024
@@ -32,6 +35,7 @@ private[postgres] object ManifestEncoding {
     check(fence.epoch>=0 && fence.live==live,"invalid","invalid manifest incarnation fence")
   // Generated IDs are nonempty PostgreSQL text. NUL is legal on the port but cannot name one.
   def lookupId(value: String): String = if(value.contains('\u0000')) "" else value
+  def partId(token: String,first: Int): String = UUID.nameUUIDFromBytes(bytes(s"$token:$first")).toString
   def validatePin(value: ManifestPin): Unit = { opaque(value.version); opaque(value.id) }
   def validateHead(value: ManifestHead): Unit = { validatePin(value.pin); opaque(value.metadataRevision) }
   def validateOwners(value: Set[String]): Unit = { value.foreach(SourceAdmission.checkKey); capacity(value.size<=MaxOwners) }
@@ -55,8 +59,9 @@ private[postgres] object ManifestEncoding {
   private def life(j: Json): Incarnation = Incarnation(j.asNumber.flatMap(_.toLong).get,true)
   private def pin(p: ManifestPin): Json = Json.arr(str(p.version),str(p.id))
   private def head(h: ManifestHead): Json = Json.arr(pin(h.pin),str(h.metadataRevision))
+  private def readPin(value: Json): ManifestPin = { val p=array(value); ManifestPin(string(p(0)),string(p(1))) }
   private def readHead(value: Json): ManifestHead = {
-    val a=array(value); val p=array(a(0)); ManifestHead(ManifestPin(string(p(0)),string(p(1))),string(a(1)))
+    val a=array(value); ManifestHead(readPin(a(0)),string(a(1)))
   }
   private def root(t: DescriptionToken): Json = Json.arr(str(t.namespace),str(t.source),fence(t.incarnation),str(t.request))
   private def rootToken(j: Json): DescriptionToken = {
@@ -76,13 +81,13 @@ private[postgres] object ManifestEncoding {
   }
   def binding(s: StageSpec): Json = Json.arr(str(s.version),str(s.rule.name),int(s.rule.revision),str(s.rule.specSha256),
     mode(s.mode),int(s.chunkCount),str(s.contentDigest),strings(s.owners),opt(s.admissionOwner)(str))
-  def stage(s: StageSpec): Json = Json.arr(binding(s),str(s.source),fence(s.incarnation),opt(s.expected)(head),
-    str(s.authority.build),opt(s.authority.claim)(str),root(s.description),opt(s.replaces)(token))
+  def stage(s: StageSpec): Json = Json.arr((Vector(binding(s),str(s.source),fence(s.incarnation),opt(s.expected)(head),
+    str(s.authority.build),opt(s.authority.claim)(str),root(s.description),opt(s.replaces)(token))++s.parent.map(pin))*)
   def readStage(data: Array[Byte]): StageSpec = {
     val a=array(json(data)); val b=array(a(0))
     StageSpec(string(a(1)),life(a(2)),string(b(0)),some(a(3))(readHead),ManifestAuthority(string(a(4)),some(a(5))(string)),
       RuleId(string(b(1)),number(b(2)),string(b(3))),readMode(b(4)),number(b(5)),rootToken(a(6)),set(b(7)),some(b(8))(string),
-      None,string(b(6)),some(a(7))(stageToken))
+      a.lift(8).map(readPin),string(b(6)),some(a(7))(stageToken))
   }
   def description(s: DescriptionSpec): Json = {
     val target=s.target match {
