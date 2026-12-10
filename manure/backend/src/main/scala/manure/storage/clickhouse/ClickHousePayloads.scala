@@ -13,11 +13,13 @@ import ponygirls.clickhouse.*
   * The session owns the database writer lease for the lifetime of the service, not just for individual units.
   * The placement mark excludes filesystem services; the lease token and server expiry fence store services at
   * each commit. Together with the service's local gate this keeps the verified tree stable between units. */
-private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession,limits: Limits)
+private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession,limits: Limits,orphanPassUnits: Int)
   extends Payloads with PayloadExecution.VerifyBetweenUnits:
   import ClickHousePayloads.*
   import ClickHousePayloadIndex as Inventory
 
+  def this(session: ClickHousePayloadSession,limits: Limits) = this(session,limits,ClickHousePayloads.OrphanPassUnits)
+  require(orphanPassUnits > 0,"invalid orphan pass budget")
   private val fileLimit = limits.maxFileBytes.min(SupportedFileBytes)
 
   private final case class File(version: String,id: String,size: Long,cut: Long)
@@ -390,10 +392,16 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
         if checkpoint.isDefined then Inventory.clearCheckpoint(view)
         false
 
+  private def cleanupPass(known: Set[String],left: Int): IO[Unit] =
+    if left == 0 then IO.raiseError(new PayloadExecution.CleanupIncomplete)
+    else session.writing(cleanupStep(_,known)).flatMap(more => if more then cleanupPass(known,left - 1) else IO.unit)
+
   def cleanupOrphans(known: Set[String]): Unit = session.scope match
     case Some(scope) =>
       val view = scope.writer.getOrElse(throw new IllegalStateException("orphan cleanup within a read"))
-      if cleanupStep(view,known) then scope.markCleanupIncomplete()
+      // Small sweeps finish in one pass. Its remaining bounded units run after the metadata writer releases
+      // the queue, while the service still holds the gate. Each detach also checks the current artifact row.
+      if cleanupStep(view,known) then scope.afterCommit(cleanupPass(known,orphanPassUnits - 1))
     case None =>
       // Direct port callers have no metadata writer. Each unit still checks metadata before detaching a root.
       def step: IO[Unit] = session.writing(cleanupStep(_,known)).flatMap(more => if more then IO.defer(step) else IO.unit)
@@ -451,6 +459,7 @@ private[manure] object ClickHousePayloads:
   private val PieceCount = 1L << (java.lang.Long.SIZE - 1 - PieceShift)
   private val PieceDigits = (PieceCount - 1).toString.length
   private val ReadPieces = 8
+  private val OrphanPassUnits = 16
   private val EntryPage = 32
   private val MaskPage = 4 // At most 4 * 44 keys (getAll permits 256).
   private val Unwritten = -1L

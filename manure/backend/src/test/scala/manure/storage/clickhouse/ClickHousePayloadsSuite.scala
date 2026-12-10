@@ -209,7 +209,8 @@ final class ClickHousePayloadsSuite extends PayloadsContract(ClickHousePayloadLe
     }.unsafeRunSync()
   }
 
-  test("an orphan pass commits its checkpoint and revisits a root moved before that checkpoint") { run { (_,session,p) =>
+  test("an orphan pass commits its checkpoint and revisits a root moved before that checkpoint") { run { (_,session,_) =>
+    val p = new ClickHousePayloads(session,limits,orphanPassUnits=1)
     val known = Vector.fill(64)(specimen(Vector(ManifestEntry("dir",true))))
     val orphan = specimen(Vector(ManifestEntry("dir",true)))
     session.run(session.writing { _ =>
