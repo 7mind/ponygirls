@@ -29,6 +29,9 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
   import MemoryPublications.*
   protected def beforePart(selects: MemoryWrite => Boolean): Unit = ()
 
+  /** Open under the same archive lock as these rows. */
+  def publicationPieces: PublicationPieces = new MemoryPublicationPieces(this,archive)
+
   // Accepted work shared between runs (IndexCheckpoints).
   /** The content hash of each own checkpoint that has one (`content_hash`). */
   private val contents=mutable.Map.empty[Slot,String]
@@ -239,8 +242,11 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
   // Published generations: lineage, version and cut (ch_generations.lineage, lineage_version; ch_generation_lineage).
   /** `job` and `run` published it; `first`: the window at which its run's decisions begin (0 for a root, its parent's
     * last window for a later version). */
-  private final case class Version(session: UUID,job: UUID,run: UUID,lineage: UUID,version: Int,first: Int,cut: Option[Json],pieces: Int)
+  private[memory] final case class Version(session: UUID,job: UUID,run: UUID,lineage: UUID,version: Int,first: Int,cut: Option[Json],pieces: Int)
   private val versions=mutable.Map.empty[UUID,Version]
+  private[memory] def pieceVersion(generation: UUID): Option[Version] = versions.get(generation)
+  private[memory] def previousPieceVersion(pin: SessionProjection.LineagePin): Option[(UUID,Version)] =
+    versions.iterator.find((_,value) => value.lineage==pin.id && value.version==pin.version-1)
   /** The latest version of the parent's lineage must be the parent (PassageStorage.latest). */
   private def latest(parent: PublicationParent): Unit =
     Check(versions.get(parent.generation).exists(value => value.lineage==parent.lineage && value.version==versions.values.filter(_.lineage==value.lineage).map(_.version).max),"stale-claim","the parent is no longer its lineage's latest version")
@@ -280,6 +286,12 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
       map(textVectors),map(vectorReferences),together(points*))
   }
   private def staged(job: UUID,run: UUID): Option[Staging] = stagings.values.find(staging => staging.job==job && staging.run.contains(run))
+  private[memory] final class PieceStage private[MemoryPublications](value: Staging) {
+    def point: StagedGeneration = value.point
+    def piece(ordinal: Int): Option[ProblemRows.Piece] = value.pieces.get(ordinal)
+    def searched(count: Int): Boolean = value.pieces.size==count && value.pieces.valuesIterator.forall(p => entries.get(p.chunk.id).contains(point.generation))
+  }
+  private[memory] def pieceStage(job: UUID,run: UUID): Option[PieceStage] = staged(job,run).map(new PieceStage(_))
   private[chronicle] def stagingPoints: Iterator[(UUID,Option[UUID],StagedGeneration)] =
     stagings.valuesIterator.map(value => (value.job,value.run,value.point))
   /** The run's staged generation no longer belongs to it, or the claim's job is no longer Running under the claim with a
@@ -404,7 +416,7 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
   /** By chunk: the space, the owner and the key that the chunk's reference names (ch_text_pieces_<s>), written with
     * the piece. A chunk has its reference for as long as it is staged or has a search entry: a retirement, a purge
     * and the removal of a staged generation take the reference with what they remove ([[erase]] reads it so). */
-  private val vectorReferences=mutable.Map.empty[UUID,(String,String,String)]
+  private[chronicle] val vectorReferences=mutable.Map.empty[UUID,(String,String,String)]
   /** The erasure of a maintenance pass (TextVectorErasure; SV.R19, SV.R20, SV.R24): every stored vector that no
     * reference names goes, those of an owner's text that no staged piece and no piece with a search entry of that
     * owner has in the space. PostgreSQL erases what its queue names, and every reference that went left its key

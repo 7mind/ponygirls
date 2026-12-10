@@ -71,6 +71,7 @@ chronicle.ProviderCoolDownStateTest
 chronicle.ProviderHoldDummyTest
 chronicle.ProviderUsageTest
 chronicle.PublicationDummyTest
+chronicle.MemoryPublicationPiecesTest
 chronicle.PublishedDecisionDummyTest
 chronicle.RawStoreDummyTest
 chronicle.ReadBudgetTest

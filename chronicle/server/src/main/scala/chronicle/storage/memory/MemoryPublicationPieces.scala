@@ -1,0 +1,152 @@
+package chronicle.storage.memory
+
+import chronicle.*
+import java.util.UUID
+
+/** Under the archive lock. A page copies only its own rows; seeking into the existing published linked list costs
+  * O(first). Staged tag pages stream the logical sequence (O(count) scans, at most limit tags retained), since memory
+  * does not maintain a staged tag index. Published tag pages scan the existing tag index with the same bounded heap. */
+private[memory] final class MemoryPublicationPieces(publications: MemoryPublications,archive: MemoryPublications.Archive) extends PublicationPieces {
+  import PublicationPieces.*
+  import MemoryPublicationPieces.*
+
+  private def state(target: Target): (Snapshot,Option[publications.PieceStage]) = {
+    val published=archive.published(target.session)
+    def identity(value: MemoryPublications.Published): Identity = Identity(value.generation,value.revision,
+      publications.pieceVersion(value.generation).map(v => SessionProjection.LineagePin(v.lineage,v.version)))
+    target match {
+      case Target.Candidate(claim) =>
+        if(!archive.leased(claim) || !archive.admitted(claim) || published.exists(_.revision>claim.revision)) stale()
+        val stage=current(publications.pieceStage(claim.jobId,claim.runId))
+        val point=stage.point
+        val counts=current(point.counts.filter(counts => point.phase==StagedPhase.Pieces && !point.invalid && point.step==counts.steps))
+        val parent=point.parent.map(generation => identity(current(published.filter(p => p.generation==generation && !p.retired && p.current))))
+        val lineage=parent.fold(SessionProjection.LineagePin(point.generation,0)) { p =>
+          val pin=current(p.lineage); pin.copy(version=pin.version+1)
+        }
+        (Snapshot(publications,Identity(point.generation,claim.revision,Some(lineage)),claim.profile,parent,counts.pieces,published.map(_.generation),Some(point)),Some(stage))
+      case Target.Published(_,generation) =>
+        val p=current(published.filter(p => p.generation==generation && !p.retired && p.current))
+        val version=current(publications.pieceVersion(generation))
+        (Snapshot(publications,identity(p),p.profile,None,version.pieces,Some(generation),None),None)
+    }
+  }
+  private def checked(plan: Plan): (Snapshot,Option[publications.PieceStage]) = {
+    val found=state(plan.target)
+    plan.state match {
+      case expected: Snapshot if found._1==expected && found._1.point.zip(expected.point).forall((a,b) => a eq b) => found
+      case _ => stale()
+    }
+  }
+  def recheck(plan: Plan): Unit = { checked(plan); () }
+  def plan(target: Target): Plan = {
+    val (snapshot,staged)=state(target)
+    val parent=snapshot.parent.orElse {
+      snapshot.publication.lineage.filter(_ => staged.isEmpty).filter(_.version>0).map { pin =>
+        // The lineage is linear. Memory keeps the publisher's job with every version.
+        val (id,v)=current(publications.previousPieceVersion(pin))
+        Identity(id,current(archive.job(v.job)).revision,Some(SessionProjection.LineagePin(v.lineage,v.version)))
+      }
+    }
+    val own=parent match {
+      case None => Iterator.single((0L,snapshot.count.toLong))
+      case Some(parent) => staged match {
+        case Some(stage) =>
+          val Target.Candidate(claim)=target: @unchecked
+          val cut=ProblemRows.Cut.decode(current(publications.pieceVersion(parent.generation).flatMap(_.cut)),claim.sessionId,claim.runId)
+          val written=PublicationRules.rewriteWindows(cut).filter((lo,_) => stage.piece(Math.toIntExact(lo)).nonEmpty).toList
+          stagedOwn(cut,written)
+        case None =>
+          val chunks=content(snapshot.publication.generation).chunks.iterator
+          runs(chunks.map(indexed => publications.entries.get(indexed.chunk.id).contains(snapshot.publication.generation)))
+      }
+    }
+    val ranges=cover(snapshot.count,own)
+    validateRanges(ranges,parent.fold(0)(p => current(publications.pieceVersion(p.generation)).pieces))
+    staged.foreach { stage =>
+      val fresh=ranges.iterator.filter(_.kind==RangeKind.Fresh).map(_.count).sum
+      if(!stage.searched(fresh)) stale()
+    }
+    Plan(target,snapshot.publication,parent,snapshot.count,ranges,snapshot)
+  }
+  private def content(generation: UUID): MemoryPublication = current(archive.content(generation))
+  private def rows(plan: Plan,stage: Option[publications.PieceStage],first: Int,end: Int,selection: Selection): Iterator[Row] = {
+    val published=stage.fold(Some(plan.publication.generation))(_ => plan.parent.map(_.generation))
+    // Stream forward once within a page; do not seek the linked list again for each inherited run.
+    lazy val chunks=published.iterator.flatMap(id => content(id).chunks.drop(first).iterator)
+    var at=first
+    windows(plan,first,end,selection).flatMap { range =>
+      stage match {
+        case Some(s) if range.kind==RangeKind.Fresh => (range.first until range.end).iterator.map { slot =>
+          val p=s.piece(slot).getOrElse(throw DomainError("internal","missing staged piece"))
+          Row(slot,s.point.generation,p.chunk,p.vector,Some(slot))
+        }
+        case _ =>
+          while(at<range.first && chunks.hasNext) { chunks.next(); at+=1 }
+          (range.first until range.end).iterator.map { slot =>
+            Check(at==slot && chunks.hasNext,"internal","missing published piece")
+            val p=chunks.next(); at+=1
+            val origin=publications.entries.getOrElse(p.chunk.id,throw DomainError("internal","missing memory search entry for a published piece"))
+            Row(slot,origin,p.chunk,Some(p.vector),Some(slot))
+          }
+      }
+    }
+  }
+  private def projected(row: Row,stored: StoredVector): Piece = {
+    val vector=stored match {
+      case StoredVector.Piece => row.vector.fold(VectorBits.Absent: VectorBits)(v => VectorBits.Piece(v.iterator.map(x => java.lang.Float.floatToRawIntBits(x.toFloat)).toVector))
+      case _: StoredVector.Text =>
+        publications.vectorReferences.get(row.chunk.id).flatMap(publications.textVectors.get)
+          .fold(VectorBits.Absent: VectorBits)(v => VectorBits.Text(v.iterator.map(x => java.lang.Float.floatToFloat16(x.toFloat)).toVector))
+    }
+    piece(row.slot,row.origin,row.slot,row.ranking,row.chunk,vector)
+  }
+  def pieces(plan: Plan,first: Int,limit: Int,selection: Selection): Vector[Piece] = {
+    val end=until(first,limit,plan.count); val (snapshot,stage)=checked(plan)
+    val stored=archive.stored(snapshot.profile)
+    rows(plan,stage,first,end,selection).map(projected(_,stored)).toVector
+  }
+  def tags(plan: Plan,after: Option[String],limit: Int): Vector[String] = {
+    tagLimit(limit)
+    val (_,stage)=checked(plan)
+    val tags=stage match {
+      case None => publications.tagCounts.get(plan.publication.lineage.get.id).iterator.flatMap(_.keysIterator)
+      case Some(_) => rows(plan,stage,0,plan.count,Selection.Whole).flatMap(_.chunk.tags)
+    }
+    val kept=new java.util.TreeSet[String](TextOrder.codePoints)
+    tags.foreach { tag =>
+      if(after.forall(bound => TextOrder.codePoints.compare(tag,bound)>0) && (kept.size<limit || TextOrder.codePoints.compare(tag,kept.last)<0)) {
+        kept.add(tag)
+        if(kept.size>limit) kept.pollLast()
+      }
+    }
+    import scala.jdk.CollectionConverters.*
+    kept.iterator.asScala.toVector
+  }
+  def facts(plan: Plan): Facts = {
+    val (snapshot,stage)=checked(plan)
+    val stored=archive.stored(snapshot.profile)
+    measure(rows(plan,stage,0,plan.count,Selection.Whole).map(projected(_,stored)))
+  }
+}
+
+private object MemoryPublicationPieces {
+  import PublicationPieces.*
+  final case class Snapshot(store: MemoryPublications,publication: Identity,profile: String,parent: Option[Identity],count: Int,
+    pointer: Option[UUID],point: Option[StagedGeneration]) extends State
+  final case class Row(slot: Int,origin: UUID,chunk: api.Chunk,vector: Option[Seq[Double]],ranking: Option[Int])
+  /** The runs marked true in an already-ordered stream, without collecting its individual slots. */
+  def runs(input: Iterator[Boolean]): Iterator[(Long,Long)] = {
+    val flags=input.buffered
+    Iterator.unfold(0L) { start =>
+      var from=start
+      while(flags.hasNext && !flags.head) { flags.next(); from+=1 }
+      if(!flags.hasNext) None
+      else {
+        var end=from
+        while(flags.hasNext && flags.head) { flags.next(); end+=1 }
+        Some(((from,end),end))
+      }
+    }
+  }
+}
