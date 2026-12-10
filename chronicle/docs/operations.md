@@ -1035,10 +1035,11 @@ ledger `ponygirls_account_schema`); each move is an offline step and has its own
     [Vectors of a `text` space](#vectors-of-a-text-space-migration-044)). A dashboard Search that is answered by
     clauses (`CONTRACT.md`, "Search by clauses"), in the Hybrid mode and where it has a clause, gives its own
     transaction at least 16 MB of `work_mem` before its first statement that reads, the archive search's floor
-    (`CONTRACT.md`, "Archive-expression source cards") and not these 64 MB; its word leg chooses between the two
-    ways by the same conditions, so under a role with less than 64 MB it reads through the word index; and under a
-    field it has no bounded read of the word index first (*Where that time goes*, as above). Production's role has
-    64 MB. Keep it so,
+    (`CONTRACT.md`, "Archive-expression source cards") and not these 64 MB; where its word leg reads (the clause's
+    text has a word after its normalization) it chooses between the two ways by the same conditions, so where the
+    transaction's `work_mem` is below 64 MB (the session's value, raised to that floor where it is less) it reads
+    through the word index; and under a field it has no bounded read of the word index first (*Where that time
+    goes*, as above). Production's role has 64 MB. Keep it so,
     and give the
     service's role 64 MB elsewhere: with less, the bitmaps of these statements keep whole pages and every list on such a
     page is read and tested again. On the copy, single runs: a hybrid search under 16 MB took 25.9 s through the index
@@ -2721,7 +2722,9 @@ retargeting's own statement and with a job's own read of a published decision, o
   alone within that
   section's bounds (one of the at most 1,000 pieces that hold the clause's items best, while at most 10,000 hold
   them), or the session is found by a metadata value of its head; in the Semantic mode it is no candidate; and an
-  excluded text drops the candidates that hold it and is no test of a session. Nothing in
+  excluded text is no test of the session as a whole: it drops the candidates that hold it, and it keeps a head
+  from being the metadata match of its clause where a metadata value of that head holds it ("Search by
+  clauses"); a session that has another candidate is still found. Nothing in
   a search result says that waiting sessions are missing from it. The dashboard's Models view counts them for the
   whole archive, in pieces and under the label "found by words only" ("The Models view" below), the sessions with a
   newer revision or a retried job among them, whose jobs are queued or running; no view lists them, and none counts a
