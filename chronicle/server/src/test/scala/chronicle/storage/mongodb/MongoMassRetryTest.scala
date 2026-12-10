@@ -527,6 +527,7 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     assertEquals((published(inserted.sessionId), status(seed, "a", applied.requestId), stored(seed, inserted.jobId).state), (None, oneMember(applied.requestId, "pending"), JobState.Running),
       "nothing of it is published, the member waits, and the claim holds its job")
     publish(under(12), renewed)
-    assertEquals((published(inserted.sessionId).map(_.revision), status(seed, "a", applied.requestId), stored(seed, inserted.jobId).state), (Some(1), oneMember(applied.requestId, "complete"), JobState.Complete))
+    assertEquals((published(inserted.sessionId).map(row => (row.generation, row.revision)), status(seed, "a", applied.requestId), stored(seed, inserted.jobId).state),
+      (Some((staged.generation, 1)), oneMember(applied.requestId, "complete"), JobState.Complete), "the generation that was staged under 11 documents is the one that is published, and no other")
   }}
 }

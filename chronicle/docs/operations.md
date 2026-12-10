@@ -2923,8 +2923,9 @@ retargeting's own statement and with a job's own read of a published decision, o
     generations), the same is true of a renewed job. On the PostgreSQL storage the embedding parts of the run that
     had failed go as those of any ended run
     ([Embedding parts of ended runs](#embedding-parts-of-ended-runs-migration-038)). The MongoDB storage, which no
-    configuration selects, removes the embedding parts of no ended run: neither its worker's retirement nor its
-    maintenance does.
+    configuration selects, has no such removal: neither its worker's retirement nor its maintenance's retirement
+    removes the embedding parts of an ended run while its source stands. The purge of a source removes them with
+    it.
   - *What ends.* Nothing of a published generation changes at the apply, while a job waits or runs, or when it
     fails. The first publication of a renewed session under the unchanged target profile and epoch, at the member's
     revision or a later one, retires every other generation of that session, once, and their exact pins then

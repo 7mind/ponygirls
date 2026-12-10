@@ -2671,7 +2671,7 @@ is several cases.
 | `MongoJobsTest` | 24 |
 | `MongoKeysTest` | 5 |
 | `MongoLedgerTest` | 14 |
-| `MongoMassRetryTest` | 12 |
+| `MongoMassRetryTest` | 13 |
 | `MongoOwnerAttemptTest` | 2 |
 | `MongoOwnerRebuildCleanupTest` | 2 |
 | `MongoPublicationCostsTest` | 4 |
@@ -2689,8 +2689,8 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 77 suites and 915 cases with the parts Accounts, Uploads, Raw and UnchangedEpochCohort on: 38 suites that are
-legs of contracts with 564 cases, and 39 suites of the storage with 351 (five of these, `MongoIndexingReadPolicyTest`,
+The MongoDB lane registers 77 suites and 916 cases with the parts Accounts, Uploads, Raw and UnchangedEpochCohort on: 38 suites that are
+legs of contracts with 564 cases, and 39 suites of the storage with 352 (five of these, `MongoIndexingReadPolicyTest`,
 `MongoOwnerOperationBoundTest`, `MongoOwnerProfilesTest`, `MongoRebuildRetirementTest` and `MongoRunAuthorizationTest`,
 are counted with their contracts above). Counted from the JUnit XML of a
 run that the gate passed. The cases that still wait depend on parts this store lacks:
