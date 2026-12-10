@@ -3588,8 +3588,9 @@ run" or "a run" without one of the two names is of an earlier run.
     index under the wider budget, as for the one search of the `piece` space above. A leg that is still short after
     that pass, or whose pass its 5 s ended, has its set counted once more, up to 500,001 pieces: where the set holds
     at most 500,000 pieces the statement is run a third time with an exact ranking of it, under the request's own
-    statement limit; and a leg whose set is larger, or of which an exact ranking returns fewer pieces than were
-    counted, is refused `unavailable` (`CONTRACT.md`). So that refusal now tells of a visible set of more than
+    statement limit; and a leg whose set is larger, or of which an exact ranking returns fewer pieces than the
+    smaller of 1,000 and the number counted, is refused `unavailable` (`CONTRACT.md`). So that refusal now tells
+    of a visible set of more than
     500,000 pieces or of a piece that was counted and could not be ranked (in the list of several terms also of a
     term's leg that was full and came back short in a later execution); a count or an exact ranking that the
     statement limit ends fails the request as any statement does there, without the refusal's words. In the
@@ -3624,8 +3625,21 @@ run" or "a run" without one of the two names is of an earlier run.
     Where the pieces are at most 125,000, or at most 20,000 where the recorded numbers say more, it sends no pass
     through the index and ranks them exactly, reading
     the search rows of those sessions alone; where they are more, it goes through the index, and a leg that comes
-    back short there is run again under the wider budget and then counted once more and ranked exactly as above
-    (the specification of the one retrieval, section 4.8, "The sequence, and what completes a leg"). At the rate
+    back short there is run again under the wider budget: a pass that then fills the leg is the answer, and only a
+    leg that is still short after it, or whose pass its 5 s ended, is counted once more and ranked exactly as above
+    (the specification of the one retrieval, section 4.8, "The sequence, and what completes a leg"). So an answer
+    can differ from the one that the release before gave, whose bound of the exact ranking was 20,000 pieces:
+    where a filter of `search_sessions` without a scope, or a clause with a field of a dashboard Search that is
+    answered by clauses, leaves 20,001 to 125,000 pieces (the 33,402 of "A filter that leaves a fiftieth" above
+    are such a set), that release answered from a pass through the index or refused the search as incomplete, and
+    this one ranks the set exactly where the recorded numbers are within 125,000, so that the hits, the pieces
+    that represent them and their scores (in the hybrid mode the fused scores), their order and `total` can
+    change, toward the exact ranking (in the timed rehearsal a first pass's answer under that filter held 7.70 and
+    7.67 of the first ten sessions of the exact ranking, at the mean); for a leg that is walked first (a search
+    without a filter and without a scope, a clause without a field, an operand of the archive search) the same
+    holds only where its first pass came back short over a set of 20,001 to 125,000 pieces, which that release ran
+    again through the index under the wider budget and this one ranks exactly; nothing else of an answer changes.
+    At the rate
     measured on the team's deployment on 2026-12-09 (the product's statements sent through psql, read-only: the
     exact ranking of a project's 99,905 pieces in 1.8 to 2.4 s, of another's 203,569 in 3.3 to 3.9 s) the exact
     ranking of a set within 125,000 pieces fits the 5 s that end a statement of a tool call of an MCP test run (an
