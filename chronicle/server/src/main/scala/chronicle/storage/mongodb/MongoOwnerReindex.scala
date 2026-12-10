@@ -190,8 +190,10 @@ private[mongodb] object Rebuilds {
     member(view, job.source, target).exists(row => row.text("job") == job.id.toString && row.text("run") == job.run.toString)
   private def exact(row: Stored, claim: Claim): Boolean = row.text("job") == claim.jobId.toString && row.text("run") == claim.runId.toString
   private def retiring(row: Stored, claim: Claim): Boolean = !row.flag("retired") && row.int("revision") <= claim.revision
-  // Epoch zero predates every rebuild. At every later epoch, exact run identity is independent of the target epoch.
-  def exact(view: ReadUnit, claim: Claim): Boolean = claim.targetEpoch != 0L && members.in(view)
+  // Exact run identity is independent of the target epoch, and is asked at every epoch: a rebuild's member stands
+  // above epoch zero, and the member that an owner's mass retry makes of a job stands at its owner's unchanged
+  // epoch, which is zero for an owner whose target nothing has moved.
+  def exact(view: ReadUnit, claim: Claim): Boolean = members.in(view)
     .first(Query(Filters.and(Filters.eq("job", claim.jobId.toString), Filters.eq("run", claim.runId.toString))).projected(ContentRows.only("_id"))).nonEmpty
   def requiresRoot(view: ReadUnit, claim: Claim): Boolean = exact(view, claim) || member(view, claim).exists(retiring(_, claim))
 

@@ -20,8 +20,8 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
   private def insert(collection: String): String = s"$collection insert"
   private def put(collection: String): String = s"$collection update"
   private def remove(collection: String): String = s"$collection remove"
-  private val (staged, generations, passages, spans, pieces, words, vectors, deltas, counts, published, leftovers) =
-    ("ch_staged", "ch_generations", "ch_passages", "ch_spans", "ch_pieces", "ch_words", "ch_vectors", "ch_tag_deltas", "ch_tag_counts", "ch_published", "ch_leftovers")
+  private val (staged, generations, passages, spans, pieces, words, vectors, deltas, counts, published, leftovers, members) =
+    ("ch_staged", "ch_generations", "ch_passages", "ch_spans", "ch_pieces", "ch_words", "ch_vectors", "ch_tag_deltas", "ch_tag_counts", "ch_published", "ch_leftovers", "ch_rebuild_members")
   /** The authority of a claim: its job, its source, its owner's user, target and preference, each by its id. */
   private val authority = "ponygirls_indexing_preferences query" :: List("ch_jobs aggregate", read("ch_sources"), read("ch_users"), read("ch_targets"))
   private val head = "ponygirls_store findAndModify"
@@ -41,6 +41,10 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
         sent
       }
       val start = authority ++ List(read(staged), insert(staged), head)
+      // A version's start asks, after the job's staged generations, whether its claim must publish a root: whether
+      // its run is a cohort member's, by the members' index of job and run.
+      val versionStart = authority ++ List(read(staged), read(members), insert(staged), head)
+      val memberRun = "IXSCAN { job: 1, run: 1 }"
       val lastPassages = held ++ List(insert(passages), insert(spans), insert(generations), put(staged), head)
       val finals = held :+ read(passages)
       val made = source(storage)
@@ -53,14 +57,15 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
         assert(storage.publishProblems(first, rootRows(first, root))))
       cost("publishProblems, a claim whose job is Complete", authority :+ read(staged))(assert(!storage.publishProblems(first, rootRows(first, root))))
       cost("retire, a source whose switches left nothing", List(read(leftovers)))(storage.retire(first))
-      cost("publicationParent, a source without a later revision's claim", List(read("ch_sources"), read(generations), read("ch_revisions"), read(generations)))(assert(storage.publicationParent(first).nonEmpty))
+      val asked = cost("publicationParent, a source without a later revision's claim", List(read("ch_sources"), read(members), read(generations), read("ch_revisions"), read(generations)))(assert(storage.publicationParent(first).nonEmpty))
+      assertEquals((asked(1).plan, asked(1).keys, asked(1).answered), (Some(memberRun), 0L, 0L), "the claim's run is no member's: asked by the members' index of job and run")
       appended(storage, made, 5)
       val next = claimed(storage)
       val grown = root.continued(pieces = 12, label = "next", relabel = true)
       val written = versionRows(storage, next, grown, root)
       val parent = List(read(generations), read(generations))
       cost("publishProblems, a version that writes 3 of its parent's pieces again and 6 of its own",
-        start ++ lastPassages ++
+        versionStart ++ lastPassages ++
           held ++ parent ++ List(read(pieces)) ++
           held ++ parent ++ List(read(vectors), read(pieces)) ++
           finals ++
