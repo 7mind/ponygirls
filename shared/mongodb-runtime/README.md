@@ -249,8 +249,10 @@ p99 is pooled across rounds for each variant.
 | 3 | 5 | 0.492 / 1.866 / 0.342 | −0.155 [−0.270, −0.084] | −1.522 [−2.155, −1.315] | −0.001 [−0.084, 0.089] | 1.189 / 9.528 / 0.776 | 52.63 → 44.62 |
 
 A and B sent one or five `find` commands (the first starts the transaction), then `abortTransaction` or
-`commitTransaction` respectively. S sent only the one or five finds, with no extra command for snapshot selection.
-Single-member `serverStatus` confirmed those command counts in batches of 500. A read-only commit
+`commitTransaction` respectively. S sent only the one or five finds, with no extra command for snapshot selection. The first request asks for
+`snapshot`; subsequent finds carry the pinned `atClusterTime` in that read concern. Each initial cursor reply
+that echoes the time adds one BSON timestamp element, `cursor.atClusterTime` (23 bytes), independently of the
+rows returned. A `getMore` continues the existing cursor. Single-member `serverStatus` confirmed those command counts in batches of 500. A read-only commit
 [writes an oplog no-op](https://github.com/mongodb/mongo/blob/r8.3.17/src/mongo/db/transaction/transaction_participant.cpp#L2299-L2301)
 and waits for journal durability rather than waiting for the 100 ms `journalCommitInterval` tick. The two commit
 batches each recorded 500 journal syncs and 1,591 / 2,064 ms of write-concern wait respectively, compared with
