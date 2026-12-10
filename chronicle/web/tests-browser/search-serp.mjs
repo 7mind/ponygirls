@@ -18,8 +18,10 @@ const browser = await chromium.launch({ headless: true }), results = [], errors 
 const SEARCH_TEXT = 'mode:semantic source', FIRST_BATCH = 10, TOTAL_ROWS = 23, MASTHEAD_HEIGHT = 48, SCROLL_TOLERANCE = 2, SCROLLED_TO = 1500, STICKY_SLACK = 40, HEAD_TAB_LIMIT = 40;
 const TITLE = index => `Search conversation ${index}`;
 // Search's own note in the Search syntax popover, after the paragraphs of the help (the owner's decision Q139 on the
-// artifact 320bcdaef95ef9dd0e0e395d36974acd, "The texts").
-const SEARCH_HELP_NOTE = { text: 'In Search ordered by relevance, when every alternative of the query has a text and the mode is not lexical: texts joined by AND are searched as one text, so one passage or one metadata value has to hold them all, and NOT leaves out passages that contain the word.', code: ['AND', 'NOT'] };
+// artifact 320bcdaef95ef9dd0e0e395d36974acd, "The texts"), as it was corrected for truth after the review of the
+// second deployment's line under the owner's standing answer Q559: what words match and what meaning finds, and the
+// route's two bounds.
+const SEARCH_HELP_NOTE = { text: "In Search ordered by relevance, when the mode is not lexical, every alternative of the query has a text that is not negated, and the query is small enough (no part of it expands to more than 16 alternatives, no alternative's joined text exceeds 2048 characters): texts joined by AND are searched as one text, so words match only where one passage or one metadata value holds them all, while a passage found by meaning need not hold them; NOT leaves out passages that contain the word.", code: ['AND', 'NOT'] };
 async function scene(configure, { width = 1440, height = 1000, theme = 'light', text = SEARCH_TEXT, probe = false } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme }), page = await context.newPage(), fixture = new SearchFixture();
   page.setDefaultTimeout(10_000); page.on('pageerror', error => errors.push(error.message)); page.on('dialog', dialog => { dialogs.push(dialog.type()); void dialog.dismiss(); });
