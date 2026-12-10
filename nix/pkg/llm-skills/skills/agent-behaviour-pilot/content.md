@@ -212,7 +212,10 @@ Basis: one task, one model, seeded single-response sessions, keyword grading.
   12 of 12 with earlier reports removed as after a compaction, and held in 12
   of 12 once the already reported titles were passed in the instruction.
 - Record length and hash of the model-facing string each run sent, not of the
-  source file, and pin the shipped string to those values in a test.
+  source file, in the pilot's README. Add no test that pins the shipped string
+  to those values: such a test fails on every edit of the text and is repaired
+  by a new hash, which shows nothing. Whether the shipped text is still the
+  measured one is read by comparing its hash with the README's.
 
 ### 8a. Recorded-call dry runs
 
@@ -237,9 +240,10 @@ baseline arm: report comprehension of invented cases, not an effect.
   only for an unsafe miss (wrote where it must not, wrong recipient, changed
   payload) or a defect a reviewer demonstrates. A two-sentence request cost
   four rerun rounds and about an hour without one (benefit unmeasured).
-- A test of instruction text asserts whole conditional sentences on
-  whitespace-normalised text: a fragment-asserting test passed with one case's
-  condition replaced by the other's. Check the pin by that swap: it must fail.
+- Add no test that asserts sentences of the instruction text. A test of
+  fragments passed with one case's condition replaced by the other's; a test of
+  whole sentences fails on every rewording. What the text makes a subject do is
+  shown by the runs.
 
 ## Boundaries and counterexamples
 

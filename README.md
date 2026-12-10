@@ -371,7 +371,7 @@ are:
 | Section | Rules |
 | --- | --- |
 | `hammer-mode` | `anti-sycophancy`, `evidence-discipline`, `inspection-claims`, `challenge-premises`, `abrasive-language`, `interaction-analysis` |
-| `core-principles` | `read-before-editing`, `concise-output`, `prefer-edits`, `avoid-redundant-reads`, `test-before-done`, `reproduction-first`, `strict-terminology`, `terminology-clarification`, `evidence-based-reasoning`, `operational-criteria`, `persistence`, `fail-fast`, `explicit-arguments`, `minimal-comments`, `root-cause-corrections`, `clarification`, `version-discipline` |
+| `core-principles` | `read-before-editing`, `concise-output`, `prefer-edits`, `avoid-redundant-reads`, `verify-before-done`, `tests-catch-mistakes`, `reproduction-first`, `strict-terminology`, `terminology-clarification`, `evidence-based-reasoning`, `operational-criteria`, `persistence`, `fail-fast`, `explicit-arguments`, `minimal-comments`, `root-cause-corrections`, `clarification`, `version-discipline` |
 | `goal-driven-execution` | `success-criteria`, `reproduction-first`, `mandatory-plans`, `delivery-flow` |
 | `code-style` | `type-safety`, `solid`, `no-globals`, `named-constants`, `internal-compatibility`, `composition`, `dry` |
 | `project-structure` | `documentation-paths`, `debug-script-paths`, `service-boundaries`, `ignore-rules` |
