@@ -12,6 +12,7 @@ import java.util.concurrent.locks.ReentrantLock
 import scala.concurrent.duration.Deadline
 import scala.collection.mutable
 import ponygirls.auth.{AccountFailure,IndexingChoice,IndexingPolicy,IndexingPreference,IndexingPreferences}
+import ponygirls.retrieval.RetrievalUnit
 
 /** What the in-memory archive keeps of a claimed attempt: the resume hint its claim handed out (`resumeRange`: the part
   * of a publication's last phase in which its job's last transient failure stopped), the part it stops in itself, and
@@ -39,6 +40,11 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private val units=new MemoryUnit.Scope
   private lazy val searchState=new MemorySearchUnits.State
   private[memory] def searchUnits(profile: IndexProfile): MemorySearchUnits = new MemorySearchUnits(this,profile,clock,searchState)
+  private lazy val ingestSearchUnits=searchUnits(built.preferred)
+  protected def afterHeadWrite(): Unit = ()
+  private def writeHead[A](work: RetrievalUnit => A): A = HeadDualWrite.boundary {
+    ingestSearchUnits.writeJoined((_,_,_,heads) => work(heads))
+  }
   private def withLock[A](work: => A): A = {
     lock.lock()
     try work finally lock.unlock()
@@ -638,7 +644,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private def key(r: IngestRequest) = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson,r.source)))
   def ingest(owner: String,r: IngestRequest): IngestReceipt = ingest(owner,r,r)
   /** `r` stored as the source's next revision, once `judged` passes the rules of an ingest. */
-  protected def ingest(owner: String,r: IngestRequest,judged: IngestRequest): IngestReceipt = atomic {
+  protected def ingest(owner: String,r: IngestRequest,judged: IngestRequest): IngestReceipt = writeHead { heads =>
     SnapshotValidation.validate(judged,config)
     Check(enabled(owner),"unauthorized","owner disabled")
     val k=key(r); val digest=Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson,r)))
@@ -654,7 +660,9 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         val h=existing.getOrElse { val head=Head(UUID.randomUUID(),owner,r,0,None); sources((owner,k))=head; head }
         // An upload attempt of the source whose lease has ended is recorded Expired by the ingest that stores a revision.
         memoryUploads.ingesting(owner,k)
-        switchHead(owner,k,h,SnapshotProjection(r),r.requestId,digest)(publications.ingested(h.id,h.revision,revisions.get((h.id,h.revision-1)),h.request))
+        val receipt=switchHead(heads,owner,k,h,SnapshotProjection(r),r.requestId,digest)(publications.ingested(h.id,h.revision,revisions.get((h.id,h.revision-1)),h.request))
+        afterHeadWrite()
+        receipt
     }
   }
   /** The admission of an owner's target that an ingest and an upload make alike (Database.ingestTarget): its profile
@@ -663,7 +671,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** The head switch, an ingest's and an upload's commit alike (PostgresArchive.ingest from its switch on): `request`
     * becomes the source's next revision, `layout` records where that revision is stored (its epoch), the jobs switch,
     * and the receipt is stored under the request id with `digest`. */
-  private def switchHead(owner: String,k: String,h: Head,request: IngestRequest,requestId: UUID,digest: String)(layout: => Unit): IngestReceipt = {
+  private def switchHead(heads: RetrievalUnit,owner: String,k: String,h: Head,request: IngestRequest,requestId: UUID,digest: String)(layout: => Unit): IngestReceipt = {
     val selected=target(owner)
     h.request=request; h.revision+=1
     revisions((h.id,h.revision))=h.request; revisionIdentities((h.id,h.revision))=UUID.randomUUID()
@@ -680,12 +688,15 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     val claim=Claim(UUID.randomUUID(),h.id,h.revision,0L,selected.profile,indexed,owner,selected.epoch,UUID.randomUUID(),RevisionBinding.captured(revisionIdentities((h.id,h.revision)),h.id,h.revision,indexed,messages),messages)
     jobs(claim.jobId)=Job(claim,JobState.Queued,0,None,0,None,None,0)
     waiting(claim.jobId)=inherited.map((since,bulk) => (since.orElse(Some(now)),bulk.orElse(Some(false)))).getOrElse((Some(now),Some(false)))
-    val out=IngestReceipt(requestId,h.id,h.revision,claim.jobId); receipts((owner,k,requestId))=(digest,out); out
+    val out=IngestReceipt(requestId,h.id,h.revision,claim.jobId); receipts((owner,k,requestId))=(digest,out)
+    HeadDualWrite.install(heads,owner,h.id,h.revision,request,ArchiveProjection.latest(request.metadata,request.messages.iterator))
+    out
   }
   // Part uploads (UploadStore): MemoryUploads over this archive's state, each operation one unit under its monitor.
   protected def makeUploads(archive: MemoryUploads.Archive): MemoryUploads = new MemoryUploads(archive)
   protected lazy val memoryUploads=makeUploads(new MemoryUploads.Archive {
-    def atomic[A](work: => A): A = MemoryArchive.this.atomic(work)
+    def writeHead[A](work: RetrievalUnit => A): A = MemoryArchive.this.writeHead(work)
+    def afterHeadWrite(): Unit = MemoryArchive.this.afterHeadWrite()
     def now: Instant = MemoryArchive.this.now
     def reading: Instant = MemoryArchive.this.reading
     def enabled(owner: String): Unit = Check(MemoryArchive.this.enabled(owner),"unauthorized","owner disabled")
@@ -693,9 +704,9 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     def source(owner: String,key: String): Option[MemoryUploads.Source] = sources.get((owner,key)).map(h => MemoryUploads.Source(h.id,h.revision,removed(h.id)))
     def head(source: UUID,revision: Int): Option[(UUID,IngestRequest)] = for { epoch <- publications.epochOf(source,revision); request <- revisions.get((source,revision)) } yield (epoch,request)
     def receipt(owner: String,key: String,requestId: UUID): Option[String] = receipts.get((owner,key,requestId)).map(_._1)
-    def switch(owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String): IngestReceipt = {
+    def switch(heads: RetrievalUnit,owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String): IngestReceipt = {
       val h=sources.getOrElseUpdate((owner,key),Head(session,owner,request,0,None))
-      switchHead(owner,key,h,request,requestId,digest)(publications.stored(h.id,h.revision,epoch,request.messages.size))
+      switchHead(heads,owner,key,h,request,requestId,digest)(publications.stored(h.id,h.revision,epoch,request.messages.size))
     }
   })
   /** The uploads' port on this archive, as a server configured with `settings` and `policy` has it: the attempts are
@@ -705,7 +716,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     def open(owner: String,open: UploadOpen): UploadState = atomic(memoryUploads.open(settings,policy,owner,open))
     def status(owner: String,id: UUID): UploadState = MemoryArchive.this.locked(memoryUploads.status(settings,owner,id))
     def appendPart(owner: String,id: UUID,part: UploadPart,bodyBytes: Long): UploadState = MemoryArchive.this.locked(memoryUploads.appendPart(settings,policy,owner,id,part,bodyBytes))
-    def commit(owner: String,id: UUID): IngestReceipt = MemoryArchive.this.locked(memoryUploads.commit(owner,id))
+    def commit(owner: String,id: UUID): IngestReceipt = memoryUploads.commit(owner,id)
     def abort(owner: String,id: UUID): UploadState = MemoryArchive.this.locked(memoryUploads.abort(settings,owner,id))
   }
   /** Whether `reader` may read the source (PostgresArchive.visible): its owner, a reader the hook `share` gave the

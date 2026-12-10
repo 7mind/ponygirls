@@ -19,7 +19,7 @@ class SessionProjectionTest extends munit.FunSuite {
   private val headInfo=SessionInfo(ContentView(3,None),session,"Owner",3,Some(2),headMetadata,
     SourceIdentity("collector","yolo:Desk",SourceFormat.Pi,"producer-id",Some("worker")),Completion.Closed,false)
   private val last=Instant.parse("1969-12-31T23:59:59.999999999Z")
-  private val head=Head(headInfo,Some(last),ArchiveStatus.Unscheduled,indexingAllowed=true,tombstoned=false)
+  private val head=Head(headInfo,Some(last),tombstoned=false)
   private val pubMetadata=headMetadata.copy(project=Some("OldProject"),gitBranch=Some("OLD"),startedAt=Some("1969-12-31T23:59:59.123456Z"),tags=List("Tag","tag","Tag","old-metadata"))
   private val published=Publication(generation,2,Some(LineagePin(id(8),4)),pubMetadata,List("Tag","generated","Generated"))
   private val carried=Piece(PiecePin(PieceLocation(origin,0),Some(0)),Chunk(id(22),session,"a raw\ntext","Summary",List("two words","TAG"),Nil,0.0))
@@ -82,66 +82,38 @@ class SessionProjectionTest extends munit.FunSuite {
     assertEquals(result.heads.chunks.map(_.id),values.indices.map(_.toString).toList)
   }
 
-  test("older-revision publication preserves the live head fields and takes MCP fields from the publication") {
-    val before=project(head.copy(info=headInfo.copy(indexedRevision=None)),None).get
+  test("head and older-revision publication use disjoint keys; generated tags belong only to pieces") {
+    val before=project(head,None).get
     val result=project(head,Some(installed)).get
     val h=result.heads.attributes
     val p=result.pieces.get.source.attributes
-    assertEquals(h.map(_.key.value).toSet,Set("h.owner","h.producer","h.format","h.agent","h.status","h.project","h.branch","h.model","h.yolo-profile","h.time","h.tag"))
-    assertEquals(p.filter(_.key.value.startsWith("h.")),h)
-    assertEquals(p.filter(_.key.value.startsWith("p.")).map(_.key.value).toSet,Set("p.project","p.branch","p.started","p.tag"))
+    assertEquals(h.map(_.key.value).toSet,Set("h.owner","h.producer","h.format","h.agent","h.project","h.branch","h.model","h.yolo-profile","h.time","h.tag"))
+    assertEquals(p.map(_.key.value).toSet,Set("p.project","p.branch","p.started","p.tag"))
     assertEquals(attrs(p,"p.project"),Vector("OldProject"))
     assertEquals(attrs(p,"p.branch"),Vector("OLD"))
     assertEquals(attrs(p,"p.tag"),Vector("Tag","tag","old-metadata","generated","Generated"))
-    assertEquals(attrs(p,"h.project"),Vector("ος"))
-    assertEquals(attrs(p,"h.branch"),Vector("i\u0307"))
-    assertEquals(attrs(before.heads.attributes,"h.tag"),Vector("ος","i\u0307","same"))
-    assertEquals(attrs(p,"h.tag"),Vector("ος","i\u0307","same","tag","generated"))
-    assertEquals(result.heads.copy(attributes=before.heads.attributes),before.heads)
+    assertEquals(attrs(h,"h.project"),Vector("ος"))
+    assertEquals(attrs(h,"h.branch"),Vector("i\u0307"))
+    assertEquals(attrs(h,"h.tag"),Vector("ος","i\u0307","same"))
+    assertEquals(result.heads,before.heads)
     assertEquals(p,p.distinct)
     assertEquals(h,h.distinct)
     assert(!result.heads.chunks.exists(_.segments.contains("generated")))
   }
 
-  test("ingest refreshes both head families without changing the publication, chunks or published attributes") {
+  test("ingest changes the head values but leaves the publication projection unchanged") {
     val original=project(head,Some(installed)).get
     val metadata=headMetadata.copy(project=Some("Live"),gitBranch=None,model=None,tags=List("NewHead"))
-    val next=head.copy(info=headInfo.copy(view=ContentView(4,None),revision=4,metadata=metadata),lastTimestamp=None,status=ArchiveStatus.Queued)
+    val next=head.copy(info=headInfo.copy(view=ContentView(4,None),revision=4,metadata=metadata),lastTimestamp=None)
     val result=project(next,Some(installed)).get
-    val before=original.pieces.get
-    val after=result.pieces.get
-    assertEquals(after.copy(source=after.source.copy(attributes=before.source.attributes)),before)
-    assertEquals(after.source.attributes,publishedAttributes(published)++result.heads.attributes)
+    assertEquals(result.pieces,original.pieces)
     assertEquals(result.heads.version,"4")
-    assertEquals(attrs(after.source.attributes,"h.project"),Vector("live"))
-    assertEquals(attrs(after.source.attributes,"h.tag"),Vector("newhead","tag","generated"))
-    assertEquals(attrs(after.source.attributes,"h.status"),Vector("Queued"))
-    List("h.branch","h.model","h.time").foreach(key => assertEquals(attrs(after.source.attributes,key),Vector.empty[String]))
-  }
-
-  test("off to on at the same head changes generated tag admission only, not the field universe or head content") {
-    val off=project(head.copy(indexingAllowed=false),Some(installed)).get
-    val on=project(head,Some(installed)).get
-    val generated=headPredicate(ArchivePredicate.Tag("GENERATED"))
-    val metadata=headPredicate(ArchivePredicate.Tag("ΟΣ"))
-    List(off.heads,off.pieces.get.source).foreach { source =>
-      assertEquals(attrs(source.attributes,"h.tag").toSet,Set("ος","i\u0307","same"))
-      assert(!matches(generated,source.attributes))
-      assert(matches(metadata,source.attributes))
-      assert(source.eligible)
+    assertEquals(attrs(result.heads.attributes,"h.project"),Vector("live"))
+    assertEquals(attrs(result.heads.attributes,"h.tag"),Vector("newhead"))
+    List("h.branch","h.model","h.time").foreach(key => assertEquals(attrs(result.heads.attributes,key),Vector.empty[String]))
+    ArchiveStatus.values.foreach { status =>
+      assertEquals(intercept[DomainError](headPredicate(ArchivePredicate.Status(status))).code,"internal")
     }
-    List(on.heads,on.pieces.get.source).foreach { source =>
-      assertEquals(attrs(source.attributes,"h.tag").toSet,Set("ος","i\u0307","same","tag","generated"))
-      assert(matches(generated,source.attributes))
-      assert(matches(metadata,source.attributes))
-      assertEquals(source.attributes,source.attributes.distinct)
-    }
-    def withoutHeadTags(source: SourceProjection): SourceProjection =
-      source.copy(attributes=source.attributes.filterNot(_.key==Keys.tag.key))
-    assertEquals(withoutHeadTags(off.heads),withoutHeadTags(on.heads))
-    val offPieces=off.pieces.get
-    val onPieces=on.pieces.get
-    assertEquals(offPieces.copy(source=withoutHeadTags(offPieces.source)),onPieces.copy(source=withoutHeadTags(onPieces.source)))
   }
 
   test("published filters are exact and conjunctive across all requested tags") {
@@ -186,25 +158,23 @@ class SessionProjectionTest extends munit.FunSuite {
     }
   }
 
-  test("every head predicate and its negation agree with ArchiveRows.holds over full tags and optional fields") {
+  test("stored head predicates and negations agree with ArchiveRows.holds over metadata tags and optional fields") {
     val beyondShown=(0 until ArchiveRows.shownTags).map(i => s"a$i").toList :+ "zz-last"
     val rich=head.copy(info=headInfo.copy(metadata=headMetadata.copy(tags=headMetadata.tags++beyondShown)))
     val empty=head.copy(info=headInfo.copy(metadata=headMetadata.copy(project=None,gitBranch=None,model=None,tags=Nil),
-      source=headInfo.source.copy(discoveryRootId="ordinary",format=SourceFormat.Claude,subagentId=None)),lastTimestamp=None,indexingAllowed=false)
+      source=headInfo.source.copy(discoveryRootId="ordinary",format=SourceFormat.Claude,subagentId=None)),lastTimestamp=None)
     val predicates=List(ArchivePredicate.User("Owner"),ArchivePredicate.User("owner"),ArchivePredicate.Tag("ΟΣ"),
       ArchivePredicate.Tag("οσ"),ArchivePredicate.Tag("ZZ-LAST"),ArchivePredicate.Tag("generated"),
       ArchivePredicate.Project("ος"),ArchivePredicate.Branch("i\u0307"),ArchivePredicate.Producer("prÖDUCER"),
       ArchivePredicate.Model("Mödel"),ArchivePredicate.Format(SourceFormat.Pi),ArchivePredicate.Format(SourceFormat.Claude),
       ArchivePredicate.YoloProfile("Desk"),ArchivePredicate.YoloProfile("desk"),ArchivePredicate.Agent(AgentKind.Main),
       ArchivePredicate.Agent(AgentKind.Subagent),ArchivePredicate.After(last),ArchivePredicate.Before(last),
-      ArchivePredicate.Before(last.plusNanos(1)))++ArchiveStatus.values.map(ArchivePredicate.Status.apply)
-    for (facts <- List(rich,empty); status <- ArchiveStatus.values) {
-      val candidate=facts.copy(status=status)
-      val job=JobState.parse(status.toString).map(s => JobInfo(id(99),session,3,s,0,None,0,None,None))
-      val tags=ArchiveRows.tags(candidate.info.metadata.tags++(if(candidate.indexingAllowed) published.generatedTags else Nil))
-      val row=ArchiveRow(candidate.info,Some(ContentView(2,Some(generation))),None,candidate.lastTimestamp.map(_.toString),0,tags,job,None)
-      val attributes=headAttributes(candidate,Some(published))
-      if(candidate.indexingAllowed) assert(!ArchiveRows.shown(tags).contains("zz-last"))
+      ArchivePredicate.Before(last.plusNanos(1)))
+    for (candidate <- List(rich,empty)) {
+      val tags=ArchiveRows.tags(candidate.info.metadata.tags)
+      val row=ArchiveRow(candidate.info,Some(ContentView(2,Some(generation))),None,candidate.lastTimestamp.map(_.toString),0,tags,None,None)
+      val attributes=liveHead(candidate.info,candidate.lastTimestamp).attributes
+      if(candidate==rich) assert(!ArchiveRows.shown(tags).contains("zz-last"))
       predicates.foreach { predicate =>
         val expected=ArchiveRows.holds(predicate,row)
         assertEquals(matches(headPredicate(predicate),attributes),expected,clue(predicate))
@@ -216,11 +186,11 @@ class SessionProjectionTest extends munit.FunSuite {
 
   test("head time is nanosecond-ordered and before MIN is false, including for missing time") {
     val times=List(Instant.MIN,last,Instant.EPOCH,Instant.EPOCH.plusNanos(1),Instant.MAX)
-    val values=times.map { t => attrs(headAttributes(head.copy(lastTimestamp=Some(t)),None),"h.time").head }
+    val values=times.map { t => attrs(liveHead(head.info,Some(t)).attributes,"h.time").head }
     assertEquals(values,values.sorted)
     assertEquals(values.slice(1,4),List("7fffffffffffffff999999999","8000000000000000000000000","8000000000000000000000001"))
     for (stored <- None :: times.map(Some(_)); bound <- times) {
-      val attributes=headAttributes(head.copy(lastTimestamp=stored),None)
+      val attributes=liveHead(head.info,stored).attributes
       assertEquals(matches(headPredicate(ArchivePredicate.After(bound)),attributes),stored.exists(!_.isBefore(bound)))
       assertEquals(matches(headPredicate(ArchivePredicate.Before(bound)),attributes),stored.exists(_.isBefore(bound)))
     }
@@ -233,7 +203,7 @@ class SessionProjectionTest extends munit.FunSuite {
     val shared=Or(Not(missing),second)
     val formulas=Vector(And(first,shared),Or(shared,first),second,True,Not(True))
     val filters=headFilters(formulas)
-    val attributes=headAttributes(head,None)
+    val attributes=liveHead(head.info,head.lastTimestamp).attributes
     assertEquals(filters.map(_.forall(matches(_,attributes))),Vector(true,true,true,true,false))
     (filters(0).get.filter,filters(1).get.filter) match {
       case (AttributeFilter.And(a,common @ AttributeFilter.Or(AttributeFilter.Not(_),b)),AttributeFilter.Or(same,c)) =>
@@ -251,7 +221,7 @@ class SessionProjectionTest extends munit.FunSuite {
   test("reader admission is separate from indexing attribution; disabled readers and tombstones have no input") {
     assertEquals(readerAdmission("Reader",true),Some(SourceAdmission.Reader("Reader")))
     assertEquals(readerAdmission("Reader",false),None)
-    val result=project(head.copy(indexingAllowed=false),Some(installed)).get
+    val result=project(head,Some(installed)).get
     List(result.heads,result.pieces.get.source).foreach { source =>
       assertEquals(source.admissionOwner,Some("Owner"))
       assertEquals(source.owners,Set("Owner"))
