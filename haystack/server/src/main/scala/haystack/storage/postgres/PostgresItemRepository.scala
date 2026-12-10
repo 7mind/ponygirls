@@ -100,15 +100,18 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
     * was retired since `migrate` is refused as `migrate` refuses it, and nothing of the index is opened); then the
     * index is initialized; then `opened` runs, on the transaction's connection (the transaction holds the index
     * adapter's lock by then), and what it throws rolls the transaction back. The answer is the rest: every item in
-    * key order, each in a transaction of its own. */
+    * key order, each in a transaction of its own with the same retirement check. */
   def openProjection(opened:Connection=>Unit):IO[IO[Unit]]=projection.fold(IO.pure(IO.unit)) { shared=>
-    def batch(after:Option[ItemKey]):IO[Vector[ItemKey]]=database.transaction { c=>
+    val startup = new RetrievalTransactions {
+      def transaction[A](run: Connection => A): IO[A] = database.transaction { c => Migrations.serverOwned(c); run(c) }
+    }
+    def batch(after:Option[ItemKey]):IO[Vector[ItemKey]]=startup.transaction { c=>
       val where=after.fold("")(_=>"WHERE (project_id COLLATE \"C\",item_id COLLATE \"C\") > (?::text COLLATE \"C\",?::text COLLATE \"C\")")
       val params=after.fold(Seq.empty[Any])(key=>Seq(key.project,key.item))
       rows(c,s"SELECT project_id,item_id FROM items $where ORDER BY project_id COLLATE \"C\",item_id COLLATE \"C\" LIMIT 128",params)(r=>ItemKey(r.getString(1),r.getString(2)))
     }
     def loop(after:Option[ItemKey]):IO[Unit]=batch(after).flatMap { keys=>
-      keys.toList.traverse_ { key=>database.transaction { c=>
+      keys.toList.traverse_ { key=>startup.transaction { c=>
         lock(c,"haystack/item/",Vector(key.project,key.item))
         readCurrent(c,key).foreach { item=>
           writeSearchProjection(c,item)
@@ -117,9 +120,6 @@ final class PostgresItemRepository(database: JdbcDatabase, projection: Option[Po
               Seq(key.project,key.item,revision))(_.getString(1)).headOption)
         }
       }} *> (if(keys.isEmpty)IO.unit else loop(keys.lastOption))
-    }
-    val startup = new RetrievalTransactions {
-      def transaction[A](run: Connection => A): IO[A] = database.transaction { c => Migrations.serverOwned(c); run(c) }
     }
     (startup.transaction(PostgresRetrieval.migrate) *>
       PostgresLexicalRebuild.atStartup(shared.index.namespace,startup,reportEmpty=true)(IO.println) *>

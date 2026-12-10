@@ -183,6 +183,20 @@ class MigrationsTest extends ContractSuite {
     _ <- all.traverse_(refusal(_).map(assertEquals(_, Some(TransferRefusal.RetiredByLater))))
   } yield () }) }
 
+  test("retirement during startup refuses the manifest lookup, index opening and remaining projection") { run(emptyDatabase.use { db =>
+    val storage = postgres.PostgresStorage(db, TransferSupport.policy, None, TransferSupport.indexing)
+    val retirement = Retirement.of("http://clickhouse.example:8123/haystack", "content")
+    for {
+      _ <- storage.migrate(Activity) *> storage.initializeProjection *> storage.items.commit(op(), Alice, Now)
+      projection <- storage.openIndex(_ => ())
+      _ <- storage.retire(retirement)
+      refused <- expectFault(storage.migrate(Activity), "config")
+      _ <- expectFault(storage.saved, "config").map(assertEquals(_, refused))
+      _ <- expectFault(storage.initializeProjection, "config").map(assertEquals(_, refused))
+      _ <- expectFault(projection, "config").map(assertEquals(_, refused))
+    } yield ()
+  }) }
+
   test("a store that an earlier build laid out and retired, its ledger short of this binary's later migrations: it says for what it is retired and is taken back as it is, and the next start applies what is missing; it is not exported, which says that it is retired and names the way back, and not retired anew; an unretired store of an earlier layout is told as before") { run(emptyDatabase.use { db => for {
     _ <- legacy(db, throughFive)
     storage = postgres.PostgresStorage(db, TransferSupport.policy, None, TransferSupport.indexing)

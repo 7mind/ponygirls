@@ -78,11 +78,11 @@ package ponygirls.retrieval.postgres {
       rows(c,s"SELECT (to_jsonb(t)-$lexFields)::text AS row FROM pony_retrieval_$suffix t WHERE namespace=? ORDER BY row",key(namespace))(_.getString(1))
     }
     def clearEmptyAdapter(c: Connection): Unit = {
-      val tables = rows(c,"""SELECT quote_ident(tablename) FROM pg_tables WHERE schemaname=current_schema()
-        AND left(tablename,length('pony_retrieval_'))='pony_retrieval_' ORDER BY tablename""")(_.getString(1))
-      exec(c,s"DROP TABLE ${tables.mkString(",")}")
-      exec(c,"DROP FUNCTION pony_retrieval_lex_evaluate(bytea[],bigint[],int[],bigint[],int[],bigint[],bytea[],bigint[])")
-      exec(c,"DROP FUNCTION pony_retrieval_lex_phrase(int[],bigint[],int[],int[])")
+      val schema = one(c,"SELECT quote_ident(current_schema())")(_.getString(1)).get
+      def qualified(names: Iterable[String]): String = names.toVector.sorted.map(name => s"$schema.$name").mkString(",")
+      exec(c,s"DROP VIEW ${qualified(RetrievalTables.views)}")
+      exec(c,s"DROP TABLE ${qualified(RetrievalTables.tables)}")
+      exec(c,s"DROP FUNCTION ${qualified(RetrievalTables.functions)}")
       ()
     }
 

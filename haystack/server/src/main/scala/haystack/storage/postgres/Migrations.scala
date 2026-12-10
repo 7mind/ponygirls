@@ -5,6 +5,7 @@ import haystack.domain.{Fault,ItemKey,OperationDigest,QualifiedId}
 import haystack.storage.{Retirement,StoreStanding,TransferRefusal,TransferRefused}
 import java.sql.{Connection,PreparedStatement}
 import ponygirls.auth.AccountExportSql
+import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables}
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import ponygirls.runtime.JdbcDatabase
@@ -105,6 +106,11 @@ object Migrations {
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
     refuseUnknown(c,recorded(c))
   }
+  /** `migrate` alone does not open the index. Once installed, its relations must all resolve as the adapter sees them. */
+  private[postgres] def requireRetrievalLayout(c: Connection): Unit = {
+    val relations = RetrievalTables.visible(c)
+    if (relations.nonEmpty && relations != RetrievalTables.names) throw TransferRefused(TransferRefusal.SourceNotCurrent)
+  }
   /** Retires the database for `retirement.successor`: the one row, in one transaction under the schema lock a start
     * takes, so that a start has read the ledger before it or is refused by it. A database that holds the same row
     * is left as it is; one that is retired otherwise, or is not laid out as this binary reads it, is refused, and
@@ -113,7 +119,9 @@ object Migrations {
   def retire(database: JdbcDatabase, retirement: Retirement): IO[Unit] = IO(row(retirement)).flatMap(text => database.transaction { c =>
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
     laidOut(recorded(c)) match {
-      case Some(None) => Sql.update(c,"INSERT INTO schema_migrations(version) VALUES(?)",text)
+      case Some(None) =>
+        requireRetrievalLayout(c)
+        Sql.update(c,"INSERT INTO schema_migrations(version) VALUES(?)",text)
       case Some(Some(held)) if held == retirement => ()
       case Some(Some(_)) => throw TransferRefused(TransferRefusal.SourceRetired)
       case None => throw TransferRefused(TransferRefusal.SourceNotCurrent)
@@ -169,6 +177,9 @@ object Migrations {
     ponygirls.auth.AccountSql.initialize(c)
     ponygirls.auth.ImperativeAccountSql.initialize(c)
     ponygirls.auth.IndexingPreferenceSql.initialize(c)
+    // Upgrade an installed index for offline transfer without projecting anything or creating an unused index.
+    if (Sql.rows(c,"SELECT to_regclass('pony_retrieval_migrations') IS NOT NULL")(_.getBoolean(1)).head)
+      PostgresRetrieval.migrate(c)
     ()
   }
 }

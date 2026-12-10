@@ -1658,11 +1658,21 @@ back"); it carries nothing.
 | **Rebuilt, not copied** | What a commit derives: each item's weight row, the identities the items name. PostgreSQL's derived tables (`item_links`, `item_search`, `item_tag_values`) have no counterpart on ClickHouse, whose search reads the documents. The retrieval index: the first start on ClickHouse projects every current item (`initializeProjection`), and the worker embeds again; until an item is published, semantic search counts it as `pending` |
 | **Not carried** | Index jobs, leases and attempt counters, publications and vectors, and the record of the embedding manifests the index was built with (the first start on ClickHouse makes its first adoption: "The embedding identity"); the rate-limit windows and sign-in gates (they live in the process); the notes of the old contract cut-over (`haystack_contract_cutovers`); the indexing preferences of other services in the same table |
 
+On either target (ClickHouse or MongoDB), the first successful `serve` installs the lexical rule
+(`pony_retrieval_lex_rules`) when it rebuilds the index. `pony_retrieval_enabled_accounts`,
+`pony_retrieval_memberships`, `pony_retrieval_source_admission` and `pony_retrieval_extra_attributes` contain no
+Haystack data: it uses the authenticated audience and indexing preferences, with one value per projected attribute key.
+Haystack does not write staged-version rows. The command checks the retrieval tables and views when the source has
+an index; a source laid out only by `migrate` need not have either yet. The join views reject writes, but updatable
+views are not write guards: as with their base tables, retirement relies on the startup check and stopping writers
+before cut-over.
+
 **Before.**
 
 1. Run this version's `haystack-server migrate CONFIG.json` on the PostgreSQL store (with `storage` absent or
-   `"postgresql"`): the command does not migrate the source's layout and refuses one that is not this binary's. If
-   the store ever held Node-era data, run `haystack/scripts/check-legacy-free.sql` too: a text outside the current
+   `"postgresql"`). This also upgrades an installed retrieval schema without opening or rebuilding the index.
+   `migrate-store` does not upgrade the source and refuses a layout that is not this binary's. If the store ever held
+   Node-era data, run `haystack/scripts/check-legacy-free.sql` too: a text outside the current
    write envelope is refused by the command, as the server answers it `unavailable`.
 2. Create the ClickHouse database and leave it empty. Do not run `migrate` or `serve` with `"storage": "clickhouse"`
    on it: a store a server laid out is not empty.

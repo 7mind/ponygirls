@@ -116,11 +116,18 @@ For the operator's backup and cut-over procedure, see [Store cut-over](../README
 | Catalogue aids, grant lookup rows, search state | Artifact and grant records (not PostgreSQL projection rows) | Lookup rows derived during import; search sources/snapshots rebuilt on first `serve`. Search can take longer to start; embedding jobs run again and can use the configured provider |
 | Model measurements, payload tables, schema ledgers | Not transferred | PostgreSQL retains its model minutes, settled hours and adoption measurements; target adapters have no measurements store. Payload bytes remain on disk; target uses its own layout |
 
+The lexical rule (`pony_retrieval_lex_rules`) is installed by the target's rebuilt search index on first `serve`,
+not copied from PostgreSQL. `pony_retrieval_enabled_accounts`, `pony_retrieval_memberships`,
+`pony_retrieval_source_admission` and `pony_retrieval_extra_attributes` contain no Manure data: it uses the
+indexing preferences and explicit audiences, with only one value per projected attribute key.
+
 The PostgreSQL source must be dedicated to the current Manure layout. Manure's own tables use their explicit
 schemas. The account, retrieval, model and runtime ledger tables follow the service role's PostgreSQL
 `search_path`: typically `manure` on a provisioned deployment, or `public` when the role has no schema of its own.
-Preflight refuses missing tables, foreign tables and any extra user table, including hidden copies in another schema.
-After retirement, each export page rechecks table resolution and the retirement triggers before reading rows.
+Preflight refuses missing tables or retrieval views, foreign tables and any extra user table, including hidden copies
+in another schema. No staged-version rows are written by Manure. Retrieval views are checked as views, not given
+triggers: the join views reject writes and the updatable views write through to guarded tables. After retirement,
+each export page rechecks relation resolution and the table triggers before reading rows.
 
 Preflight checks the source layout, stored receipts and the complete receipt set an unfinished upload would need
 (including the missing chunks) against the target's finish limit: 400,000 on ClickHouse, 20,904 on MongoDB. It

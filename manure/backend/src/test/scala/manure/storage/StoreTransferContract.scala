@@ -13,6 +13,7 @@ import io.circe.Json
 import io.circe.syntax.*
 import ponygirls.auth.{AccountSession,AttemptLimiter}
 import ponygirls.retrieval.{EmbeddingManifest,EmbeddingSpace,ManifestSource}
+import ponygirls.retrieval.postgres.RetrievalTables
 import ponygirls.runtime.JdbcDatabase
 import ponygirls.storage.{Files as PayloadFiles,Store}
 
@@ -47,7 +48,7 @@ private[manure] object TransferPostgresFixture:
     val transactions = new JdbcTransactions:
       def transaction[A](work: Connection => A): IO[A] = db.transaction(work)
     val binding = new PostgresRootBinding(db,transactions,search)
-    db.transaction(c => require(PostgresTransfer.layout(c).tables.isEmpty,"transfer requires an empty owned source")) *>
+    db.transaction(c => require(PostgresTransfer.layout(c).relations.isEmpty,"transfer requires an empty owned source")) *>
       // Establish the table identities with the product bootstrap, without claiming a filesystem root.
       binding.migrate() *> binding.initialize(_ => ()) *> db.transaction { c =>
         val layout = PostgresTransfer.layout(c)
@@ -68,7 +69,11 @@ private[manure] object TransferPostgresFixture:
       case `rootReceipt` => PostgresRootSql.read(c).nonEmpty
       case _ => false
     },"unrecognized relation in owned source")
-    if layout.tables.nonEmpty then Jdbc.exec(c,s"DROP TABLE ${layout.tables.toVector.sorted.mkString(",")}")
+    if layout.views.nonEmpty then Jdbc.exec(c,s"DROP VIEW ${layout.views.toVector.sorted.mkString(",")}")
+    if layout.tables.nonEmpty then
+      Jdbc.exec(c,s"DROP TABLE ${layout.tables.toVector.sorted.mkString(",")}")
+      val schema = Jdbc.rows(c,"SELECT quote_ident(current_schema())")(_.getString(1)).head
+      Jdbc.exec(c,s"DROP FUNCTION ${RetrievalTables.functions.map(name => s"$schema.$name").mkString(",")}")
     if newTables(retirement) then Jdbc.exec(c,"DROP FUNCTION manure.manure_store_retired()")
     if newTables(rootReceipt) then Jdbc.exec(c,"DROP FUNCTION manure.manure_root_identity_immutable()")
 
@@ -142,7 +147,9 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
   private def targetState(config: Config,to: Target): IO[ImportState] =
     to.open(config.copy(store=to.settings),RootLease.processLocal()).use(_.state)
 
-  private final case class Seed(ready: String,upload: String,identity: Identity,password: String,session: AccountSession)
+  private val StemSearch = api.SearchQuery("transfers",api.SearchMode.Lexical,
+    api.SearchFilter(None,None,None,Nil,None,None),10,None)
+  private final case class Seed(ready: String,upload: String,identity: Identity,password: String,session: AccountSession,lexical: List[String])
   private def seed(config: Config,token: String): IO[Seed] = Main.resources(config).use { service =>
     val request = InitUpload("transfer",ArtifactKind.File,Visibility.External,
       Vector(ManifestEntry(path,false,bytes.length,sha)),None,Vector("transfer"),Some("example.test"),Some("repo"))
@@ -164,9 +171,15 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
         tx.putOneTime(OneTimeGrant(one,id,"transfer",now + 3600,false,None,None,None))
         tx.putContent(ContentGrant(reusable,id,now + 3600,now,None,None,None,None))
       }
-      _ <- service.postgresDiagnostics.get.database.transaction(c =>
-        PostgresSearch.ledger.on(c).adopt(adopted,ManifestSource.Declared,Instant.parse("2026-01-02T03:04:05Z")))
-    yield Seed(id,uploading.artifact.id,identity,external.externalPassword.get,session)
+      _ <- service.postgresDiagnostics.get.database.transaction { c =>
+        PostgresSearch.ledger.on(c).adopt(adopted,ManifestSource.Declared,Instant.parse("2026-01-02T03:04:05Z"))
+        for table <- Vector("enabled_accounts","memberships","source_admission","extra_attributes") do
+          assertEquals(Jdbc.rows(c,s"SELECT count(*) FROM pony_retrieval_$table")(_.getLong(1)).head,0L,table)
+      }
+      found <- service.search.query(identity,StemSearch,config.apiOrigin)
+      lexical = found.hits.map(_.artifact.artifactId)
+      _ = assertEquals(lexical,List(id))
+    yield Seed(id,uploading.artifact.id,identity,external.externalPassword.get,session,lexical)
   }
 
   transferTest("every step resumes; the verified head completes once, and the same files, credentials and metadata still work") { source =>
@@ -220,9 +233,8 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
           }
         }
         _ <- Main.resources(targetConfig).use { service => for
-          found <- service.search.query(seeded.identity,api.SearchQuery("transfer",api.SearchMode.Lexical,
-            api.SearchFilter(None,None,None,Nil,None,None),10,None),targetConfig.apiOrigin)
-          _ <- IO(assertEquals(found.hits.map(_.artifact.artifactId),List(seeded.ready)))
+          found <- service.search.query(seeded.identity,StemSearch,targetConfig.apiOrigin)
+          _ <- IO(assertEquals(found.hits.map(_.artifact.artifactId),seeded.lexical))
           fromCookie <- service.accounts.session(seeded.session.secret)
           _ <- IO(assert(fromCookie.exists(_.userId == seeded.session.credential.userId)))
           pw <- service.artifacts.externalPassword(seeded.identity,seeded.ready)

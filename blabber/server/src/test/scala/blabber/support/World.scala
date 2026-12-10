@@ -13,7 +13,7 @@ import java.time.{Duration, Instant}
 import java.util.concurrent.atomic.AtomicLong
 import ponygirls.auth.IndexingPolicy
 import ponygirls.retrieval.{CandidatePolicy, EmbeddingClient, RetrievalMode, RetrievalStore}
-import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTransactions}
+import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables, RetrievalTransactions}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcLimits, JdbcPoolSizing}
 import scala.concurrent.duration.*
 
@@ -206,13 +206,9 @@ object PostgresAdapter extends StoreAdapter {
         // The shared account tables: sessions, tokens, the declared directory, imperative accounts, the preferences.
         statement.execute("""TRUNCATE ponygirls_imperative_users, ponygirls_imperative_enrollments, ponygirls_account_users, ponygirls_account_sessions,
           ponygirls_account_tokens, ponygirls_indexing_preferences""")
-        // Every table of the library but its migration ledger, from the catalogue: a table a later migration adds too.
-        val tables = statement.executeQuery("""SELECT string_agg(quote_ident(c.relname), ',') FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-          WHERE n.nspname=current_schema() AND c.relkind='r' AND c.relname LIKE 'pony\_retrieval\_%' AND c.relname<>'pony_retrieval_migrations'""")
-        tables.next()
-        val names = tables.getString(1)
-        tables.close()
-        statement.execute("TRUNCATE " + names)
+        // Views have no rows of their own; the adapter's migration ledger stays intact.
+        val tables = RetrievalTables.tables - "pony_retrieval_migrations"
+        statement.execute("TRUNCATE " + tables.toVector.sorted.mkString(","))
       } finally statement.close()
       ()
     })
