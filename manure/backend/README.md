@@ -5,9 +5,9 @@ Main class `manure.Main`; executable CLI `manure-server serve CONFIG.json` or
 The portable Python package registers only `manure` and `manure-mcp`, never a
 server command; the retired Python server was deleted after every deployment
 migrated off SQLite.
-Payload root MUST already exist, with no symlink components; explicit JNI mode
-`linked` for native static deployment, `shared` plus absolute `posix_library` for
-JVM verification. Physical-root claim acquired BEFORE DB migrations or mutations.
+With the default `files: filesystem`, the payload root MUST already exist, with no symlink components. JNI mode
+is `linked` for native static deployment, `shared` plus absolute `posix_library` for JVM verification. The physical
+root claim precedes DB migrations and mutations. See [storage selection](#storage-selection) for `files: store`.
 
 Configuration retains existing snake_case domain/network/limits/users fields.
 PostgreSQL, the default store, requires a `database` object:
@@ -87,11 +87,17 @@ It does not change catalogue access, downloads or sharing.
 
 `storage` defaults to `postgresql`; existing configurations keep their `database` object, pool sizing, startup
 wait and root behavior. Set `storage` to `clickhouse`, `mongodb` or `memory` to select the corresponding adapter.
-One process uses one store. Changing the setting is not a data transfer. Every adapter still stores payload bytes
-in the root configured by `data_dir`; keep the payload and its metadata together when backing up a durable store. The
-`Payloads` byte port defines the staging, receipt and publication boundaries independently of the metadata store.
-`FilesystemPayloads` is still its only implementation; an opened payload exposes size, bounded offset reads and
-close, without exposing the underlying file handle.
+One process uses one store. `files` independently selects where the artifact bytes live:
+
+- `"filesystem"` (default): staged and live bytes stay under `data_dir`, on every metadata store. For a durable
+  deployment, back up the quiesced metadata store **and** payload root together, as before.
+- `"store"`: staged and live bytes belong to the selected store; a durable store's backup must include those bytes,
+  not a separate payload root. Currently supported only with `"storage": "memory"`, for simulations: metadata and
+  bytes both disappear when the process ends. PostgreSQL, MongoDB and ClickHouse refuse this placement at startup
+  before attempting a connection. Changing either setting is not a data transfer.
+
+`Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
+bounded offset reads and close, and remains readable after deletion.
 
 - **PostgreSQL:** durable metadata, search, accounts and model measurements. Use the existing `database` section.
 - **ClickHouse:** durable metadata, search and accounts in an existing database; configure the `clickhouse` section.
@@ -100,11 +106,24 @@ close, without exposing the underlying file handle.
 - **MongoDB:** durable metadata, search and accounts on a replica set; configure the `mongodb` section. Startup waits
   for the primary before opening the serving pool. A root-identity fence stops serving. The Models view is not
   available, including when embedding is enabled.
-- **Memory:** no database section needed. Use a disposable payload directory. Metadata, sessions, search, model
-  measurements and the binding exist only for the life of the process; the files do not disappear on exit. A new
-  process does not adopt a nonempty payload root left by the old one. `root_authority` is rejected as
-  `memory-root-authority-unsupported` because it requires a persistent portable binding. The root-identity commands refuse
-  `root-migration-unsupported`, because there is no durable binding to migrate.
+- **Memory:** no database section needed. With `files: store`, no payload directory or JNI library is needed (the
+  optional UI directories and authentication files are independent). With `files: filesystem`, use a disposable
+  payload root: metadata, sessions, search, model measurements and the binding are volatile but the files remain.
+  A new process does not adopt a nonempty payload root left by the old one. In filesystem mode `root_authority`
+  remains unsupported on memory, and root-identity commands still refuse `root-migration-unsupported`.
+
+| Setting / startup step | With `files: store` |
+| --- | --- |
+| `data_dir`, `native_mode`, `posix_library` | Refused when present. No root opens, filesystem namespace creation, JNI, physical claim, or legacy SQLite check. |
+| `root_binding`, `root_authority` | Refused when present. No filesystem ownership adoption, inode/marker validation or Kubernetes volume authority. A recorded filesystem binding or import is refused, not adopted. |
+| `migration_receipt_dir`, `migration_manifest_max_bytes`, `migration_manifest_max_entries` | Refused when present. No offline receipt/inventory or root-identity migration; `plan-root-identity` and `migrate-root-identity` refuse this placement. |
+| Lease and single-writer rule | No physical lease. In memory the store is private to the process; its serialized units, process gate and lifetime lease still apply. A durable adapter must exclude competing service writers at the store, not via a directory. |
+| `migrate`, account/index initialization, recovery, sweeper, HTTP | Schema/bootstrap and service behavior still apply. `migrate` remains schema-only; `serve` recovers the selected payload namespaces. |
+
+A directory-only key is a configuration error even if explicitly `null` or set to its filesystem default; the
+error names the member, never its value. For memory, size the quota to available heap: received blocks and any
+older versions pinned by open downloads are held in memory. An upload whose full tree (including implicit parents
+and unwritten files) cannot fit the cleanup bound is refused as `invalid-manifest` before it is staged.
 
 For ClickHouse, `clickhouse` contains `url`, `database`, `user` and optional absolute `passwordFile`. For MongoDB,
 `mongodb` contains `uri`, `database` and optional `login` with `user`, absolute `passwordFile` and authentication
@@ -398,7 +417,7 @@ physical directories for its full lifecycle, verifies OWNER/COMPLETE source and
 PG destination/write-boundary bindings before recovery. An old SQLite root or
 nonempty payload tree with empty/unimported PG metadata fails `migration-required`;
 there is no empty-catalogue adoption. `migrate CONFIG.json` runs schema/retrieval
-bootstrap only under physical-root claims: no HTTP, recovery, sweeper, model call
+bootstrap under the selected placement's writer guard: no HTTP, recovery, sweeper, model call
 or async indexing. It builds no embedding service and asks none, whichever kind of identity the block has: it
 brings the index's tables up to date without a profile and neither reads nor writes the ledger of manifests; the
 profile's row and its vector index are `serve`'s to create, after it adopted. It does not import SQLite or authorize subsequent activation.
