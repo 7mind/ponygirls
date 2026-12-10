@@ -721,6 +721,18 @@ root; all state is volatile. PostgreSQL and ClickHouse also support `files: stor
 includes the bytes); MongoDB does not. Changing either setting alone does not move data. See the
 [startup and configuration rules](backend/README.md#storage-selection).
 
+#### ClickHouse collection
+
+Manure schedules a pass every ten minutes after the last pass ends. Look for `manure collection` on standard
+error; shutdown waits for any running pass. `manure-server collect-store CONFIG.json` runs one pass on an
+already initialized store. With `files: filesystem`, it claims the configured root and refuses if `serve` or
+`migrate-store` holds it. With `files: store`, it claims the database's payload-writer lease and refuses while a
+server holds it. Use the serving schedule instead of running the command beside that server. A refused command
+that acquired the database lease can leave lease history, but a missing-grant refusal records no collection
+floor and sends no mutation. A crashed command's lease expires in at most five minutes from its last renewal.
+The managed provider's tenant user lacks the necessary grants; the schedule and command name the missing grants
+and deleted data remains. See the [backend collection rules](backend/README.md#clickhouse-collection).
+
 #### Store cut-over
 
 1. Upgrade and start PostgreSQL with the transfer build once. Stop every Manure process and maintenance job that

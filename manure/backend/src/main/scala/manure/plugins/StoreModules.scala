@@ -7,7 +7,7 @@ import izumi.distage.model.definition.Lifecycle
 import java.time.Clock
 import manure.*
 import manure.storage.{RootLease,RootLeaseKind,StoreImport}
-import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHousePayloads,ClickHouseRootMigration,ClickHouseStorage,ClickHouseTransfer,StoreRefusal}
+import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHousePayloads,ClickHouseRootMigration,ClickHouseStorage,ClickHouseTransfer,StoreCollection,StoreRefusal}
 import manure.storage.mongodb.{MongoPayloads,MongoRootMigration,MongoStorage,MongoTransfer,RootBindingChanged}
 import manure.storage.memory.{MemoryMetadata,MemoryPayloads,MemoryRootBinding,MemoryRootMigration,MemoryStore}
 import manure.storage.postgres.{PostgresPayloadSession,PostgresPayloads}
@@ -23,6 +23,7 @@ final class StoreProcess(val lease: RootLeaseKind,val await: IO[Unit],val connec
   * serving graph, where it can use the connected store. The choice is resolved before any database or root I/O. */
 final class StoreFiles(val lease: Resource[IO,RootLease],val bindings: ModuleDef)
 final class StoreFault(val signal: IO[Nothing])
+private[manure] final class StoreCollector(val run: (IO[Unit],String => IO[Unit]) => IO[Nothing])
 /** The PostgreSQL-specific diagnostics used by the PostgreSQL integration suites. */
 final class PostgresDiagnostics(val database: JdbcTransactions,val search: PostgresSearch)
 private final class StoreInputs(val config: Config,val serving: Boolean)
@@ -34,6 +35,7 @@ object StoreModules:
     make[A].fromValue(value)
   }
   private def resource[A](value: Resource[IO,A]): Lifecycle[IO,A] = Lifecycle.makePair(value.allocated)
+  private val noCollector = new StoreCollector((_,_) => IO.never)
   private val noFault = new StoreFault(IO.never)
   private def fault(code: String): IO[Nothing] = IO.raiseError(DomainError(code))
   private def clickhouseConfig(config: Config): StoreConfig.ClickHouse = config.store match
@@ -62,6 +64,7 @@ object StoreModules:
     make[Option[PostgresDiagnostics]].from((database: JdbcTransactions,search: PostgresSearch) => Some(new PostgresDiagnostics(database,search)): Option[PostgresDiagnostics])
     make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
     make[StoreFault].fromValue(noFault).tagged(Files.Filesystem)
+    make[StoreCollector].fromValue(noCollector)
   }
 
   val clickhouse: ModuleDef = new ModuleDef {
@@ -95,6 +98,9 @@ object StoreModules:
     make[Option[ModelMeasurements]].fromValue(None)
     make[Option[PostgresDiagnostics]].fromValue(None)
     make[Gate].fromEffect(() => Gate.shared)
+    make[StoreCollector].from { (engine: ClickHouseEngine,root: RootLease,session: Option[ClickHousePayloadSession]) =>
+      new StoreCollector(new StoreCollection(engine,root,session).run)
+    }
     make[StoreFault].from { (engine: ClickHouseEngine,storage: ClickHouseStorage,session: Option[ClickHousePayloadSession]) =>
       val engineFault = engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault))
       val rootFault = storage.fenced *> IO.raiseError[Nothing](StoreRefusal(StoreRefusal.Reason.RootBindingChanged))
@@ -129,6 +135,7 @@ object StoreModules:
     make[Option[ModelMeasurements]].fromValue(None)
     make[Option[PostgresDiagnostics]].fromValue(None)
     make[Gate].fromEffect(() => Gate.shared)
+    make[StoreCollector].fromValue(noCollector)
     make[StoreFault].from((store: MongoStorage) => new StoreFault(store.fenced *> fault("root-binding-changed")))
   }
 
@@ -147,6 +154,7 @@ object StoreModules:
     make[Option[PostgresDiagnostics]].fromValue(None)
     make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
     make[StoreFault].fromValue(noFault)
+    make[StoreCollector].fromValue(noCollector)
   }
 
   private val postgresFiles: ModuleDef = new ModuleDef {

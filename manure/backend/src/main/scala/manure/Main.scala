@@ -6,6 +6,7 @@ import cats.syntax.all.*
 import com.comcast.ip4s.{Host,Port}
 import distage.*
 import manure.plugins.{ManurePlugin,RuntimeServices,StorageWiring,StoreModules}
+import manure.storage.clickhouse.StoreCollection
 import manure.storage.{ConfinedDirectory,RelativeName,RootLease,RootLocked,TransferFailure,TransferRoot}
 import ponygirls.auth.CredentialGate
 import ponygirls.runtime.{CatsIOInjector,StartFailure}
@@ -18,11 +19,14 @@ import java.nio.file.{Files,Path,NoSuchFileException}
 import io.circe.Json
 
 object Main extends IOApp:
-  def run(args: List[String]): IO[ExitCode] = unobserved.around { args match
+  def run(args: List[String]): IO[ExitCode] = runWithError(args,standardError)
+  private[manure] def runWithError(args: List[String],errorLog: String => IO[Unit]): IO[ExitCode] = unobserved.around { args match
     case List("check-casefold") => IO.blocking(UnicodeCaseFoldProbe.main(Array.empty[String])).as(ExitCode.Success)
     case List("serve",path) => runServer(path).as(ExitCode.Success)
     case List("check-config",path) => stage("config",servingConfig(path)).flatMap(_ => IO.println("MANURE_CONFIG_OK")).as(ExitCode.Success)
     case List("migrate",path) => stage("config",IO.blocking(Config.load(Path.of(path)))).flatMap(config => buildResources(config,false,config.rootAuthority.map(RootAuthorityProvider.kubernetes),SearchEmbedding.Watch.production,standardError).use(_ => IO.unit)).as(ExitCode.Success)
+    case List(StoreCollection.Stage,path) => stage(StoreCollection.Stage,IO.blocking(Config.load(Path.of(path)))
+      .flatMap(StoreCollection.command)).flatMap(report => IO.println(report.line)).as(ExitCode.Success)
     case List("migrate-store",path) => stage("migrate-store",IO.blocking(Config.load(Path.of(path))).flatMap(config =>
       StoreCommands.migrate(config,activation(config)) *> IO.println("MANURE_STORE_MIGRATION_COMPLETE"))).as(ExitCode.Success)
     case List("plan-root-identity",path,output,evidence) => stage("plan-root-identity",for
@@ -40,8 +44,8 @@ object Main extends IOApp:
       _ <- IO.println(Json.obj("status" -> Json.fromString(if result.replayed then "replayed" else "applied"),"planSha256" -> Json.fromString(result.planSha256),"contextRefreshed" -> Json.fromBoolean(result.contextRefreshed)).noSpaces)
     yield ExitCode.Success)
     case List("--config",path) => runServer(path).as(ExitCode.Success)
-    case _ => IO.println("usage: manure-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | check-config CONFIG.json | --config CONFIG.json | plan-root-identity CONFIG.json PRIVATE_PLAN.json PRIOR_VOLUME_EVIDENCE | migrate-root-identity CONFIG.json PRIVATE_PLAN.json EXPECTED_SHA256").as(ExitCode.Error)
-  }(safeFailure)
+    case _ => IO.println("usage: manure-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | collect-store CONFIG.json | check-config CONFIG.json | --config CONFIG.json | plan-root-identity CONFIG.json PRIVATE_PLAN.json PRIOR_VOLUME_EVIDENCE | migrate-root-identity CONFIG.json PRIVATE_PLAN.json EXPECTED_SHA256").as(ExitCode.Error)
+  }(safeFailure(_,errorLog))
   /** Enumerated category by exact failure type only; never message, path or cause detail. StartFailure walks causes and
     * suppressed exceptions: distage wraps any provisioning-step failure into izumi.* (ProvisioningException) with no
     * cause and the actual failure attached only as a SUPPRESSED exception (FailedProvision.toThrowable). A
@@ -62,7 +66,7 @@ object Main extends IOApp:
     case _: java.nio.file.FileSystemException => ("filesystem","file system failure")
     case _: java.io.IOException => ("io","input/output failure")
     case _: IllegalArgumentException => ("configuration","invalid configuration")
-  private val category = StorageWiring.known.orElse(domainCategory)
+  private val category = StoreCollection.known.orElse(StorageWiring.known).orElse(domainCategory)
   private def activation(config: Config): Activation = Store.activation(config.store match
     case StoreConfig.Postgresql => Store.Postgres
     case _: StoreConfig.ClickHouse => Store.ClickHouse
@@ -87,9 +91,9 @@ object Main extends IOApp:
     val failure = if classified.code == StartFailure.Internal && cause.getClass.getName.startsWith("izumi.") then classified.copy(code = "wiring") else classified
     // Enumerated stage/category and fixed text ONLY. No stack/cause/SQL/path/provider detail.
     (cause,StartFailure.line("manure",label,failure,port))
-  private def safeFailure(error: Throwable): IO[ExitCode] =
+  private def safeFailure(error: Throwable,errorLog: String => IO[Unit]): IO[ExitCode] =
     val (cause,line) = failureLine(error)
-    IO { unobserved.settle(Some(cause)); System.err.println(line) }.as(ExitCode.Error)
+    (IO(unobserved.settle(Some(cause))) *> errorLog(line)).as(ExitCode.Error)
   /** IOApp's default prints the stack trace of a failure no fiber observed; one sanitized `background` line instead. */
   private val unobserved = StartFailure.Unobserved(error => System.err.println(StartFailure.line("manure","background",StartFailure.classify(error,category),None)))
   override protected def reportFailure(error: Throwable): IO[Unit] = IO(unobserved.report(error))
@@ -253,12 +257,15 @@ object Main extends IOApp:
     val config = Config.load(Path.of(path))
     (config,listener(config))
   }
-  private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit]): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) => stage("assets",requireAssetDirectories(config)) *> resources(config).use { services =>
+  private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit]): IO[Unit] =
+    runServer(path,ready,IO.sleep(StoreCollection.Interval),standardError)
+  private[manure] def runServer(path: String,ready: (String,Int) => IO[Unit],collectionDelay: IO[Unit],collectionLog: String => IO[Unit]): IO[Unit] = stage("config",servingConfig(path)).flatMap { (config,address) => stage("assets",requireAssetDirectories(config)) *> resources(config).use { services =>
     val sweeper = (IO.sleep(config.sweepInterval) *> services.artifacts.sweep().void.handleErrorWith(_ => IO.unit)).foreverM
     val indexer = services.worker.run
     // The loop that writes the models' readings: none for a lexical-only server. It is cancelled with the two above,
     // and what it writes then is written while the pool of `resources` is open.
     val models = services.models.loop.getOrElse(IO.never)
+    val collection = services.storeCollector.run(collectionDelay,collectionLog)
     // Count admitted requests THROUGH response-stream finalization using the
     // standard http4s cancellation-safe middleware, not just response creation.
     // One additional transport slot is reserved for immediate bounded rejection.
@@ -276,7 +283,7 @@ object Main extends IOApp:
         else config.apiOrigin.value
         IO(services.http.setBoundPort(port)) *>
           IO(unobserved.settle(None)) *> ready(effective,port) *>
-          stage("serve",(sweeper,indexer,models).parTupled.race(services.storeFault.signal).void)
+          stage("serve",(sweeper,indexer,models,collection).parTupled.race(services.storeFault.signal).void)
       },Some(config.port))
     }
   }}
