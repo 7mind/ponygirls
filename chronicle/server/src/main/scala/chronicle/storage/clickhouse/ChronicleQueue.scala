@@ -54,10 +54,9 @@ private[clickhouse] object QueueStart {
     * work too: rebuilds come with the owner's mutations (slice A5), and until then no job is one. So is a job whose
     * source has an earlier publication: this store has no publications, and no job has one. */
   def bulkWork(job: StoredJob): Boolean = job.retryEpoch > 0
-  /** Every unfinished job of the store in the unit's state, given the first page of the queue's index, each with the
-    * head revision of its source (None: the source's row is not there). */
-  def unfinished(view: ReadView, first: Vector[Row]): Vector[(StoredJob, Option[Int])] = {
-    val ids = Users.rest(view, JobQ, first).map(row => Stored.id(JobQ, row.key))
+  /** Page the admitted queue, not the underlying index (which may still hold jobs of purged sources). */
+  def unfinished(view: ReadView, bytes: Long): Vector[(StoredJob, Option[Int])] = {
+    val ids = Paged.all(view, SnapshotTable("queue", JobQ.name, ""), "n1", bytes, None)(row => Stored.id(JobQ, row.text("key")))
     val jobs = ids.grouped(ReadLimits.MaxKeys).toVector.flatMap(group => Reads.all(view, group.map(id => Job.name -> Job.key(id))).rows.flatten).map(row => JobRows.value(Job, row.body))
     Check(jobs.size == ids.size && jobs.forall(_.unfinished), "internal", "the queue's index names a job that is not in the queue")
     val heads = jobs.map(_.source).distinct.grouped(ReadLimits.MaxKeys).toVector.flatMap(group => Reads.all(view, group.map(source => Src.name -> Src.key(source))).rows.flatten)
@@ -70,16 +69,17 @@ private[clickhouse] object QueueStart {
     * for them; then every unfinished job without a time since which it waits, or without a class, is given the
     * missing one, the phase's one time and `bulkWork`. Returns how many jobs were so filled. No job that ended
     * superseded before this start has a partial answer left: every unit that ends one removes them ([[Partials]]). */
-  def start(view: WriteView, first: Vector[Row]): Int = {
-    val (older, heads) = unfinished(view, first).partition((job, head) => head.exists(_ > job.revision))
+  def start(view: WriteView, hasQueue: Boolean, bytes: Long): Int = {
+    val jobs = if (hasQueue) unfinished(view, bytes) else Vector.empty
+    val (older, heads) = jobs.partition((job, head) => head.exists(_ > job.revision))
     Partials.superseded(view, older.map(_._1))
     val missing = heads.map(_._1).filter(job => job.waitingSince.isEmpty || job.bulk.isEmpty)
     missing.foreach(job => JobRows.put(view, job.copy(waitingSince = job.waitingSince.orElse(Some(view.stamp)), bulk = job.bulk.orElse(Some(bulkWork(job))))))
     missing.size
   }
   /** `reseedClaimOrder`: every unfinished job waits from the unit's one time and is filed by `bulkWork`. */
-  def reseed(view: WriteView): chronicle.ClaimOrderReseed = {
-    val jobs = unfinished(view, view.range(JobQ.page()(None, Users.PageRows))).map(_._1)
+  def reseed(view: WriteView, bytes: Long): chronicle.ClaimOrderReseed = {
+    val jobs = unfinished(view, bytes).map(_._1)
     jobs.foreach(job => JobRows.put(view, job.copy(waitingSince = Some(view.stamp), bulk = Some(bulkWork(job)))))
     chronicle.ClaimOrderReseed(jobs.size, jobs.count(bulkWork))
   }
