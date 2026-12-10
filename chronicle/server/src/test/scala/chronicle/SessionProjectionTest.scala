@@ -4,7 +4,7 @@ import chronicle.api.*
 import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
-import ponygirls.retrieval.{AttributeFilter, AttributeValue, ProjectionAttribute, SourceAdmission}
+import ponygirls.retrieval.{AttributeFilter, AttributeValue, ProjectionAttribute, SourceAdmission, SourceProjection}
 
 class SessionProjectionTest extends munit.FunSuite {
   import SessionProjection.*
@@ -22,8 +22,8 @@ class SessionProjectionTest extends munit.FunSuite {
   private val head=Head(headInfo,Some(last),ArchiveStatus.Unscheduled,indexingAllowed=true,tombstoned=false)
   private val pubMetadata=headMetadata.copy(project=Some("OldProject"),gitBranch=Some("OLD"),startedAt=Some("1969-12-31T23:59:59.123456Z"),tags=List("Tag","tag","Tag","old-metadata"))
   private val published=Publication(generation,2,Some(LineagePin(id(8),4)),pubMetadata,List("Tag","generated","Generated"))
-  private val carried=Piece(PieceLocation(origin,0),Chunk(id(22),session,"a raw\ntext","Summary",List("two words","TAG"),Nil,0.0))
-  private val added=Piece(PieceLocation(generation,1),Chunk(id(21),session,"new text","",Nil,Nil,0.0))
+  private val carried=Piece(PiecePin(PieceLocation(origin,0),Some(0)),Chunk(id(22),session,"a raw\ntext","Summary",List("two words","TAG"),Nil,0.0))
+  private val added=Piece(PiecePin(PieceLocation(generation,1),Some(1)),Chunk(id(21),session,"new text","",Nil,Nil,0.0))
   private val installed=Installed(published,Vector(added,carried))
   private val any=SearchFilter(None,None,None,None,Nil)
 
@@ -54,9 +54,22 @@ class SessionProjectionTest extends munit.FunSuite {
     assertEquals(pieces.source.version,generation.toString)
     assertEquals(pieces.view,ContentView(2,Some(generation)))
     assertEquals(pieces.lineage,published.lineage)
-    assertEquals(pieces.locations,Vector(carried.location,added.location))
+    assertEquals(pieces.pins,Vector(carried.pin,added.pin))
     assertEquals(pieces.source.chunks.map(_.id),List(carried.chunk.id.toString,added.chunk.id.toString))
     assertEquals(pieces.source.chunks.map(_.segments),List(Vector("a raw\ntext","Summary","two words TAG"),Vector("new text","","")))
+  }
+
+  test("legacy pieces keep their storage slots but tie after known ranking ordinals, then by id") {
+    val firstLegacy=carried.copy(pin=PiecePin(PieceLocation(origin,0),None),chunk=carried.chunk.copy(id=id(42)))
+    val secondLegacy=carried.copy(pin=PiecePin(PieceLocation(origin,1),None),chunk=carried.chunk.copy(id=id(41)))
+    val current=added.copy(pin=PiecePin(PieceLocation(generation,8),Some(8)),chunk=added.chunk.copy(id=id(43)))
+    val pieces=project(head,Some(installed.copy(held=Vector(current,secondLegacy,firstLegacy)))).get.pieces.get
+    val slotIds=pieces.source.chunks.map(_.id)
+    assertEquals(slotIds,List(id(42),id(41),id(43)).map(_.toString))
+    assertEquals(pieces.pins.map(_.location.storageOrdinal),Vector(0,1,8))
+    assertEquals(pieces.pins.map(_.rankingOrdinal),Vector(None,None,Some(8)))
+    val tied=pieces.pins.zip(slotIds).sortBy((pin,chunkId) => pin.tieKey(chunkId)).map(_._2)
+    assertEquals(tied,Vector(id(43),id(41),id(42)).map(_.toString))
   }
 
   test("unpublished heads use ordered raw metadata values with revision-local ids, retaining repeated values") {
@@ -121,8 +134,12 @@ class SessionProjectionTest extends munit.FunSuite {
       assert(matches(metadata,source.attributes))
       assertEquals(source.attributes,source.attributes.distinct)
     }
-    assertEquals(off.heads.copy(attributes=on.heads.attributes),on.heads)
-    assertEquals(off.pieces.get.source.attributes.filter(_.key.value.startsWith("p.")),publishedAttributes(published))
+    def withoutHeadTags(source: SourceProjection): SourceProjection =
+      source.copy(attributes=source.attributes.filterNot(_.key==Keys.tag.key))
+    assertEquals(withoutHeadTags(off.heads),withoutHeadTags(on.heads))
+    val offPieces=off.pieces.get
+    val onPieces=on.pieces.get
+    assertEquals(offPieces.copy(source=withoutHeadTags(offPieces.source)),onPieces.copy(source=withoutHeadTags(onPieces.source)))
   }
 
   test("published filters are exact and conjunctive across all requested tags") {

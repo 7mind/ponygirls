@@ -52,12 +52,18 @@ private[chronicle] object SessionProjection {
   final case class LineagePin(id: UUID,version: Int)
   /** Metadata is from `revision`, not from the source head or an origin of a carried piece. */
   final case class Publication(generation: UUID,revision: Int,lineage: Option[LineagePin],metadata: Metadata,generatedTags: List[String])
-  final case class PieceLocation(origin: UUID,ordinal: Int)
-  final case class Piece(location: PieceLocation,chunk: Chunk)
+  final case class PieceLocation(origin: UUID,storageOrdinal: Int)
+  final case class PiecePin(location: PieceLocation,rankingOrdinal: Option[Int]) {
+    /** Within a session at equal score: known search ordinals first, then UUID text. A legacy NULL is not a slot. */
+    def tieKey(chunkId: String): (Boolean,Option[Int],String) = (rankingOrdinal.isEmpty,rankingOrdinal,chunkId)
+  }
+  final case class Piece(pin: PiecePin,chunk: Chunk)
   /** `held` is the named generation's membership, resolved by the caller, including all carried pieces. */
   final case class Installed(publication: Publication,held: Vector[Piece])
-  /** `locations` aligns with the port chunk slots. The view pins the named publication, never an origin's view. */
-  final case class Pieces(source: SourceProjection,view: ContentView,lineage: Option[LineagePin],locations: Vector[PieceLocation])
+  /** `pins` aligns with the port's dense chunk slots in storage order, not ranking order.
+    * The view pins the named publication, never an origin's view.
+    */
+  final case class Pieces(source: SourceProjection,view: ContentView,lineage: Option[LineagePin],pins: Vector[PiecePin])
   final case class Projected(heads: SourceProjection,pieces: Option[Pieces])
 
   private val pieceProvenance = ChunkProvenance("piece",None,None,None)
@@ -79,11 +85,11 @@ private[chronicle] object SessionProjection {
       InputChunk.withSegments(ordinal.toString,"",headProvenance,Vector(value))
     }
     val pieces=installed.map { case Installed(publication,held) =>
-      Check(held.forall(p => p.chunk.sessionId==info.id && p.location.ordinal>=0) && held.map(_.chunk.id).distinct.size==held.size,
+      Check(held.forall(p => p.chunk.sessionId==info.id && p.pin.location.storageOrdinal>=0) && held.map(_.chunk.id).distinct.size==held.size,
         "internal","invalid pieces of named publication")
-      val ordered=held.sortBy(p => (p.location.ordinal,p.chunk.id.toString))
+      val ordered=held.sortBy(p => (p.pin.location.storageOrdinal,p.chunk.id.toString))
       val projection=source(publication.generation.toString,ordered.iterator.map(p => pieceChunk(p.chunk)).toList,publishedAttributes(publication)++fields)
-      Pieces(projection,ContentView(publication.revision,Some(publication.generation)),publication.lineage,ordered.map(_.location))
+      Pieces(projection,ContentView(publication.revision,Some(publication.generation)),publication.lineage,ordered.map(_.pin))
     }
     Projected(source(info.revision.toString,headChunks,fields),pieces)
   }
