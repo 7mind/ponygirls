@@ -51,8 +51,9 @@ private[mongodb] final class Gate(config: AdmissionConfig) {
   *  - '''Ordered.''' In this process, units that may write run one at a time, in the order they arrive. Units that only
   *    read do not queue behind them. A unit that starts after a writing unit of this process has returned reads that
   *    unit's writes.
-  *  - '''Durable.''' A successful unit commits with acknowledgment from a majority of the replica set, from
-  *    the journal (one member: that member's journal). A unit that only reads returns only from a confirmed snapshot.
+  *  - '''Durable.''' A writing unit commits with acknowledgment from a majority of the replica set, from
+  *    the journal (one member: that member's journal). A reading unit uses a majority-committed snapshot without
+  *    a transaction.
   *
   * What it does not: writers do not queue across processes. Of two writing units that are open at once the one that
   * ends first commits; the other fails `conflict-with-writer` where it ends (or earlier, at a write of a document
@@ -69,7 +70,7 @@ private[mongodb] final class Gate(config: AdmissionConfig) {
   * absent for good and no writer waits for it. Such a unit is one whose commit failed, and every unit that failed
   * after it had sent a write, whatever became of its abort: the driver tells no caller whether an abort reached the
   * server. So a failed commit or a unit that failed after a write costs the writing unit that follows it one command
-  * more, also where the server had ended the transaction already. A reader also settles failed read commits. Each
+  * more, also where the server had ended the transaction already. Each
   * session stays open until settlement is confirmed, so the driver cannot give it to a new unit while it can be killed.
   * Nothing is asked for a unit aborted before it sent a write. If a process dies between a unit's last write and
   * its commit, every writing unit of every process fails `conflict-with-writer` until the server ends that
@@ -78,14 +79,14 @@ private[mongodb] final class Gate(config: AdmissionConfig) {
   * The units are synchronous: [[read]] and [[write]] block the calling thread, which is a blocking thread of its
   * caller, and `work` runs on it. `work` uses nothing but its unit and must end; a unit inside a unit of the same
   * thread is refused (`IllegalStateException`). */
-final class MongoStore private (client: MongoClient, database: MongoDatabase, val limits: MongoLimits) extends AutoCloseable {
+final class MongoStore private (client: MongoClient, database: MongoDatabase, readClient: MongoClient, val limits: MongoLimits) extends AutoCloseable {
   private val writers = new Gate(limits.writers)
   private val readers = new Gate(limits.readers)
+  private val snapshotDatabase = readClient.getDatabase(database.getName)
   private val inside = new ThreadLocal[java.lang.Boolean]
   /** The latest operation time of a commit of this process: every later session reads no earlier state. */
   private val committed = new AtomicReference[Option[(BsonTimestamp, BsonDocument)]](None)
-  /** A session stays open until the server confirms its end. Readers need only settle failed read commits. */
-  private val unsettledReads = new ConcurrentLinkedQueue[ClientSession]
+  /** A writing unit's session stays open until the server confirms its end. */
   private val unsettledWrites = new ConcurrentLinkedQueue[ClientSession]
   private val settlement = new Object
   private val options = TransactionOptions.builder().readConcern(ReadConcern.SNAPSHOT).writeConcern(MongoStore.Durable).readPreference(ReadPreference.primary())
@@ -94,24 +95,33 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
   /** A unit of work that only reads. Returns the result of `work` after confirming the snapshot. Fails with what
     * `work` threw, with a failure of the store ([[MongoFailure]]) or with the readers' `RuntimeFailure` (the unit did
     * not start). */
-  def read[A](work: ReadUnit => A): A = alone(readers.run { settle(writersToo = false); unit(writing = false)(work) })
+  def read[A](work: ReadUnit => A): A = alone(readers.run {
+    val snapshot = new Snapshot(readClient, snapshotDatabase, limits, committed.get)
+    val open = new OpenUnit(snapshot.session, snapshotDatabase, limits, Some(snapshot))
+    try {
+      val answer = work(open)
+      open.check()
+      open.expire()
+      answer
+    } catch { case NonFatal(error) => throw MongoFailure.classify(error, MongoFailure.Phase.SnapshotRead, open.aged) }
+    finally snapshot.close()
+  })
 
   /** A unit of work that may write. `work` runs once, after every writing unit of this process that arrived before
     * it has ended. Succeeds with the result of `work` once the unit's writes are committed and durable, or its
     * snapshot is confirmed if `work` wrote nothing. Fails with what `work` threw (nothing is committed), with a
     * failure of the store, or with the writers' `RuntimeFailure` (the unit did not start). */
-  def write[A](work: WriteUnit => A): A = alone(writers.run { settle(writersToo = true); unit(writing = true)(work) })
+  def write[A](work: WriteUnit => A): A = alone(writers.run { settle(); transaction(work) })
 
   /** Kills and releases sessions whose transaction end was not confirmed. Serialize from selection through release:
     * a second kill of the same session could otherwise arrive after the driver had lent it to another unit. */
-  private def settle(writersToo: Boolean): Unit =
-    if (!unsettledReads.isEmpty || (writersToo && !unsettledWrites.isEmpty)) settlement.synchronized {
-      val queues = if (writersToo) List(unsettledWrites, unsettledReads) else List(unsettledReads)
-      val pending = queues.flatMap(queue => queue.iterator().asScala.map(session => queue -> session))
+  private def settle(): Unit =
+    if (!unsettledWrites.isEmpty) settlement.synchronized {
+      val pending = unsettledWrites.iterator().asScala.toVector
       if (pending.nonEmpty) try {
-        val ids = pending.map { case (_, session) => session.getServerSession.getIdentifier }
+        val ids = pending.map(_.getServerSession.getIdentifier)
         database.runCommand(new BsonDocument("killSessions", new org.bson.BsonArray(ids.asJava)))
-        pending.foreach { case (queue, session) => if (queue.remove(session)) session.close() }
+        pending.foreach { session => if (unsettledWrites.remove(session)) session.close() }
       } catch { case NonFatal(_) => () }
     }
 
@@ -128,14 +138,14 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     try work finally inside.remove()
   }
 
-  private def unit[A](writing: Boolean)(work: OpenUnit => A): A = {
+  private def transaction[A](work: WriteUnit => A): A = {
     val session = MongoFailure.driverCall(client.startSession(ClientSessionOptions.builder().causallyConsistent(true).build()))
-    var retained: Option[ConcurrentLinkedQueue[ClientSession]] = None
+    var retained = false
     try {
       committed.get.foreach { case (operation, cluster) =>
         MongoFailure.driverCall { session.advanceOperationTime(operation); session.advanceClusterTime(cluster) }
       }
-      val open = new OpenUnit(session, database, limits, writing)
+      val open = new OpenUnit(session, database, limits, None)
       val answer = try {
         MongoFailure.driverCall(session.startTransaction(options))
         val answer = work(open)
@@ -145,28 +155,30 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
       } catch { case NonFatal(error) =>
         abort(session)
         // What the unit wrote is held on the server until its transaction has ended there, and the abort does not say.
-        if (open.wrote) retained = Some(unsettledWrites)
+        retained = open.wrote
         throw MongoFailure.classify(error, MongoFailure.Phase.Work, open.aged)
       }
-      // MongoDB guarantees a majority-committed snapshot only if the transaction commits with majority write concern.
+      // Even if work sent no writes, MongoDB guarantees this transaction's snapshot only on majority commit.
+      def retain(): Unit = {
+        retained = true
+        // For an empty writing unit, keep even a late kill whose answer was lost away from reused sessions.
+        if (!open.wrote) session.getServerSession.markDirty()
+      }
       try commit(session) catch {
         case _: InterruptedException if !open.wrote =>
-          retained = Some(unsettledReads)
+          retain()
           Thread.currentThread().interrupt()
           throw MongoFailure(MongoFailure.Kind.Unavailable)
         case NonFatal(error) =>
-          retained = Some(if (open.wrote) unsettledWrites else unsettledReads)
-          val phase = if (open.wrote) MongoFailure.Phase.WriteCommit else MongoFailure.Phase.ReadCommit
+          retain()
+          val phase = if (open.wrote) MongoFailure.Phase.WriteCommit else MongoFailure.Phase.EmptyCommit
           throw MongoFailure.classify(error, phase, open.aged)
       }
       if (open.wrote) recordCommit(session)
       answer
-    } finally retained match {
-      case Some(queue) =>
-        // If a settlement answer is lost, even a late kill must not reach a reused read session.
-        if (queue eq unsettledReads) session.getServerSession.markDirty()
-        queue.add(session); ()
-      case None => MongoFailure.driverCall(session.close())
+    } finally {
+      if (retained) { unsettledWrites.add(session); () }
+      else MongoFailure.driverCall(session.close())
     }
   }
 
@@ -209,8 +221,8 @@ final class MongoStore private (client: MongoClient, database: MongoDatabase, va
     readers.close()
     writers.drain(patience)
     readers.drain(patience)
-    settle(writersToo = true)
-    MongoFailure.driverCall(client.close())
+    settle()
+    try MongoFailure.driverCall(readClient.close()) finally MongoFailure.driverCall(client.close())
   }
 }
 
@@ -260,7 +272,11 @@ object MongoStore {
     }
     MongoFailure.driverCall {
       val client = MongoClients.create(settings)
-      new MongoStore(client, client.getDatabase(endpoint.database), limits)
+      // Retry policy is a client setting in the sync driver, not a session or collection setting.
+      try {
+        val readClient = MongoClients.create(MongoClientSettings.builder(settings).retryReads(false).maxAdaptiveRetries(0).build())
+        new MongoStore(client, client.getDatabase(endpoint.database), readClient, limits)
+      } catch { case NonFatal(error) => client.close(); throw error }
     }
   }
   def resource(endpoint: MongoEndpoint, limits: MongoLimits, application: String): Resource[IO, MongoStore] =

@@ -45,7 +45,8 @@ object MainChild {
   /** A child JVM of `blabber.Main` with the given arguments. It does not inherit the JVM option variables of the test
     * environment (the Nix check sets JAVA_TOOL_OPTIONS), whose "Picked up …" notice would be a stderr line that is
     * not the service's. */
-  def start(dir: Path, arguments: String*): Child = {
+  def start(dir: Path, arguments: String*): Child = startWithMain(dir, "blabber.Main", arguments*)
+  private[blabber] def startWithMain(dir: Path, main: String, arguments: String*): Child = {
     val number = children.incrementAndGet()
     val (err, out) = (dir.resolve(s"child$number.err"), dir.resolve(s"child$number.out"))
     val launcher = Path.of(System.getProperty("java.home"), "bin", "java").toString
@@ -53,7 +54,7 @@ object MainChild {
       case loader: java.net.URLClassLoader => loader.getURLs.map(url => Path.of(url.toURI).toString).mkString(java.io.File.pathSeparator)
       case other => throw new AssertionError("the child needs the URL class loader of sbt's forked test JVM, got " + other)
     }
-    val builder = new ProcessBuilder((Vector(launcher, "-cp", classpath, "blabber.Main") ++ arguments)*)
+    val builder = new ProcessBuilder((Vector(launcher, "-cp", classpath, main) ++ arguments)*)
     Vector("JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS").foreach(builder.environment().remove)
     new Child(builder.redirectInput(ProcessBuilder.Redirect.from(new java.io.File("/dev/null"))).redirectError(err.toFile).redirectOutput(out.toFile).start(), err, out)
   }

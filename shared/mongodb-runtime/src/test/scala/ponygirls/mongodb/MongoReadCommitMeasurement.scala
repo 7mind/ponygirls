@@ -2,7 +2,6 @@ package ponygirls.mongodb
 
 import com.mongodb.{ClientSessionOptions, MongoClientSettings, ReadConcern, ReadPreference, TransactionOptions}
 import com.mongodb.client.{MongoClients, MongoDatabase}
-import com.mongodb.client.model.Filters
 import java.nio.file.{Files, Path}
 import java.util.UUID
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -32,42 +31,47 @@ object MongoReadCommitMeasurement {
     (sorted(low) + (sorted(high) - sorted(low)) * (position - low)) / NanosPerMillis
   }
 
-  private final case class Comparison(a: Double, b: Double, delta: Double, low: Double, high: Double, p99a: Double, p99b: Double)
-
-  private def paired(first: => Unit, second: => Unit): Comparison = {
-    def round(unit: => Unit): Array[Long] = Array.fill(Batch) {
-      val started = System.nanoTime()
-      unit
-      System.nanoTime() - started
-    }.sorted
-    val a = new Array[Long](Pairs)
-    val b = new Array[Long](Pairs)
-    val pooledA = new Array[Long](Pairs * Batch)
-    val pooledB = new Array[Long](Pairs * Batch)
-    def medianNanos(samples: Array[Long]): Long = (samples((Batch - 1) / 2) + samples(Batch / 2)) / 2
-    for (i <- 0 until Pairs) {
-      val one = round(first)
-      val two = round(second)
-      a(i) = medianNanos(one)
-      b(i) = medianNanos(two)
-      Array.copy(one, 0, pooledA, i * Batch, Batch)
-      Array.copy(two, 0, pooledB, i * Batch, Batch)
+  private enum Variant { case Abort, Commit, Snapshot }
+  private val Variants = Variant.values.toVector
+  private final case class Samples(medians: Array[Long], pooled: Array[Long]) {
+    def median: Double = quantile(medians.sorted, Median)
+    def p99: Double = quantile(pooled.sorted, Tail)
+    def minus(before: Samples): String = {
+      val difference = medians.zip(before.medians).map(_ - _).sorted
+      f"${quantile(difference, Median)}%.3f [${quantile(difference, Low)}%.3f, ${quantile(difference, High)}%.3f]"
     }
-    val difference = a.indices.map(i => b(i) - a(i)).toArray.sorted
-    Comparison(quantile(a.sorted, Median), quantile(b.sorted, Median), quantile(difference, Median),
-      quantile(difference, Low), quantile(difference, High), quantile(pooledA.sorted, Tail), quantile(pooledB.sorted, Tail))
+  }
+  private def paired[A](order: Vector[A], rotate: Boolean)(unit: A => Unit): Map[A, Samples] = {
+    val samples = order.map(_ -> Samples(new Array[Long](Pairs), new Array[Long](Pairs * Batch))).toMap
+    for (i <- 0 until Pairs; j <- order.indices) {
+      val variant = order((j + (if (rotate) i else 0)) % order.size)
+      val round = Array.fill(Batch) {
+        val started = System.nanoTime()
+        unit(variant)
+        System.nanoTime() - started
+      }.sorted
+      val result = samples(variant)
+      result.medians(i) = (round((Batch - 1) / 2) + round(Batch / 2)) / 2
+      Array.copy(round, 0, result.pooled, i * Batch, Batch)
+    }
+    samples
   }
 
-  private final case class Durability(waits: Long, waitMillis: Long, syncs: Long, syncMicros: Long) {
-    def since(earlier: Durability): Durability =
-      Durability(waits - earlier.waits, waitMillis - earlier.waitMillis, syncs - earlier.syncs, syncMicros - earlier.syncMicros)
+  private val Commands = Vector("find", "aggregate", "commitTransaction", "abortTransaction")
+  private final case class Counters(waits: Long, waitMillis: Long, syncs: Long, syncMicros: Long, commands: Vector[Long]) {
+    def since(earlier: Counters): Counters =
+      Counters(waits - earlier.waits, waitMillis - earlier.waitMillis, syncs - earlier.syncs, syncMicros - earlier.syncMicros,
+        commands.zip(earlier.commands).map(_ - _))
   }
-  private def durability(admin: MongoDatabase): Durability = {
+  private def counters(admin: MongoDatabase): Counters = {
     val status = admin.runCommand(Doc("serverStatus" -> Doc.int(1)), classOf[BsonDocument])
-    val waits = status.getDocument("metrics").getDocument("getLastError").getDocument("wtime")
+    val metrics = status.getDocument("metrics")
+    val waits = metrics.getDocument("getLastError").getDocument("wtime")
     val journal = status.getDocument("wiredTiger").getDocument("log")
-    Durability(waits.getNumber("num").longValue, waits.getNumber("totalMillis").longValue,
-      journal.getNumber("log sync operations").longValue, journal.getNumber("log sync time duration (usecs)").longValue)
+    val commands = metrics.getDocument("commands")
+    Counters(waits.getNumber("num").longValue, waits.getNumber("totalMillis").longValue,
+      journal.getNumber("log sync operations").longValue, journal.getNumber("log sync time duration (usecs)").longValue,
+      Commands.map(name => commands.getDocument(name).getNumber("total").longValue))
   }
 
   def main(args: Array[String]): Unit = {
@@ -90,7 +94,8 @@ object MongoReadCommitMeasurement {
     val db = client.getDatabase(endpoint.database)
     val points = db.getCollection(Collection, classOf[BsonDocument])
     val keys = Vector.tabulate(Reads.max)(i => i.toString)
-    val filters = keys.map(Filters.eq("_id", _))
+    val store = MongoStore.open(endpoint, limits, Application)
+    val queries = keys.map(Query.id)
     try {
       val setup = client.startSession(sessions)
       val (operation, cluster) = try {
@@ -98,46 +103,54 @@ object MongoReadCommitMeasurement {
         (setup.getOperationTime, setup.getClusterTime)
       } finally setup.close()
 
-      def unit(reads: Int, commit: Boolean): Unit = {
-        val session = client.startSession(sessions)
-        try {
-          session.advanceOperationTime(operation)
-          session.advanceClusterTime(cluster)
-          session.startTransaction(transaction)
-          var i = 0
-          while (i < reads) {
-            val row = points.find(session, filters(i)).limit(1).maxTime(limits.statement.toMillis, MILLISECONDS).first()
-            require(row != null, "the seeded point must be present in the snapshot")
-            i += 1
-          }
-          if (commit) session.commitTransaction() else session.abortTransaction()
-        } finally session.close()
+      store.direct.prepare()
+      store.write(_.in(Collection).put(Doc("_id" -> Doc.text(keys.head))))
+      def work(reads: Int)(unit: ReadUnit): Unit = {
+        val points = unit.in(Collection)
+        var i = 0
+        while (i < reads) {
+          require(points.first(queries(i)).isDefined, "the seeded point must be present in the snapshot")
+          i += 1
+        }
+      }
+      def unit(reads: Int, variant: Variant): Unit = variant match {
+        case Variant.Snapshot => store.read(work(reads))
+        case _ =>
+          val session = client.startSession(sessions)
+          try {
+            session.advanceOperationTime(operation)
+            session.advanceClusterTime(cluster)
+            session.startTransaction(transaction)
+            work(reads)(new OpenUnit(session, db, limits, None))
+            if (variant == Variant.Commit) session.commitTransaction() else session.abortTransaction()
+          } finally session.close()
       }
 
-      val comparisons = Reads.map { reads =>
+      Reads.foreach { reads =>
         val start = load
-        for (i <- 0 until Warmup) unit(reads, commit = i % 2 == 1)
-        val ab = paired(unit(reads, commit = false), unit(reads, commit = true))
-        val aa = paired(unit(reads, commit = false), unit(reads, commit = false))
+        for (i <- 0 until Warmup) unit(reads, Variants(i % Variants.size))
+        val samples = paired(Variants, rotate = true)(unit(reads, _))
+        val aa = paired(Vector(0, 1), rotate = false)(_ => unit(reads, Variant.Abort))
+        val a = samples(Variant.Abort); val b = samples(Variant.Commit); val s = samples(Variant.Snapshot)
         val end = load
-        println(f"members=$members reads=$reads load=$start->$end A=${ab.a}%.3f B=${ab.b}%.3f " +
-          f"diff=${ab.delta}%.3f [${ab.low}%.3f, ${ab.high}%.3f] control=${aa.delta}%.3f [${aa.low}%.3f, ${aa.high}%.3f] " +
-          f"p99A=${ab.p99a}%.3f p99B=${ab.p99b}%.3f")
-        ab
+        println(f"members=$members reads=$reads load=$start->$end A=${a.median}%.3f B=${b.median}%.3f S=${s.median}%.3f " +
+          s"B-A=${b.minus(a)} S-A=${s.minus(a)} S-B=${s.minus(b)} control=${aa(1).minus(aa(0))} " +
+          f"p99A=${a.p99}%.3f p99B=${b.p99}%.3f p99S=${s.p99}%.3f")
       }
-      if (members == 1 && comparisons.exists(_.delta > 0.5)) {
+      if (members == 1) {
         val admin = client.getDatabase("admin")
         val interval = admin.runCommand(Doc("getParameter" -> Doc.int(1), "journalCommitInterval" -> Doc.int(1)), classOf[BsonDocument])
           .getNumber("journalCommitInterval").intValue
         println(s"journalCommitIntervalMs=$interval")
-        for (commit <- Vector(false, true)) {
-          val before = durability(admin)
-          for (_ <- 0 until Batch) unit(Reads.head, commit)
-          val delta = durability(admin).since(before)
-          println(s"serverStatus commit=$commit units=$Batch writeConcernWaits=${delta.waits} writeConcernWaitMillis=${delta.waitMillis} " +
-            s"journalSyncs=${delta.syncs} journalSyncMicros=${delta.syncMicros}")
+        for (reads <- Reads; variant <- Variants) {
+          val before = counters(admin)
+          for (_ <- 0 until Batch) unit(reads, variant)
+          val delta = counters(admin).since(before)
+          val commands = Commands.zip(delta.commands).map((name, count) => s"$name=$count").mkString(" ")
+          println(s"serverStatus variant=$variant reads=$reads units=$Batch $commands writeConcernWaits=${delta.waits} " +
+            s"writeConcernWaitMillis=${delta.waitMillis} journalSyncs=${delta.syncs} journalSyncMicros=${delta.syncMicros}")
         }
       }
-    } finally try db.drop() finally client.close()
+    } finally try store.close() finally try db.drop() finally client.close()
   }
 }

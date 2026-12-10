@@ -105,6 +105,12 @@ private[clickhouse] object SpaceRow {
   val kind: Kind = ChronicleKinds.Space
   def row(profile: IndexProfile): Row = Row(kind.name, kind.key(profile.embedding.id), profile.embedding.json.noSpaces, Columns.empty)
   def same(row: Row, profile: IndexProfile): Boolean = parse(row.body).getOrElse(Stored.broken(kind)) == profile.embedding.json
+  /** The vector table is shared by spaces of the same dimension, even across deployments. */
+  def dimensions(row: Row): Int = parse(row.body).toOption.flatMap(_.asArray) match {
+    case Some(Vector(format, _, _, size, _, _, _, _)) if format.asString.contains("embedding-space-v2") =>
+      size.asNumber.flatMap(_.toInt).filter(n => n >= 1 && n <= ponygirls.retrieval.Vectors.maxDimensions).getOrElse(Stored.broken(kind))
+    case _ => Stored.broken(kind)
+  }
 }
 
 /** A registered profile as the store keeps it: its name, the id of its embedding space, its policy and its

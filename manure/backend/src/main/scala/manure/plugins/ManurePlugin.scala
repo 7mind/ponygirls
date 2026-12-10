@@ -7,11 +7,12 @@ import izumi.distage.plugins.PluginDef
 import ponygirls.runtime.JdbcDatabase
 import ponygirls.retrieval.EmbeddingClient
 import manure.storage.RootLease
+import manure.storage.postgres.PostgresTransfer
 import ponygirls.auth.PasswordHasher
 import ponygirls.storage.Files
 
 final class RuntimeTransactions(database: JdbcDatabase,root: RootLease) extends JdbcTransactions:
-  def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction(c => root.run(body(c)))
+  def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction(c => root.run { PostgresTransfer.requireActive(c); body(c) })
   override lazy val background: JdbcTransactions = new RuntimeTransactions(database.background,root)
 
 /** The process's transactions WITHOUT the payload root's lease, on the same two admissions of its pool: the request
@@ -20,7 +21,7 @@ final class RuntimeTransactions(database: JdbcDatabase,root: RootLease) extends 
   * waits for a body that holds the lease nor makes one wait.
   */
 final class UnleasedTransactions(database: JdbcDatabase) extends JdbcTransactions:
-  def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction(body)
+  def transaction[A](body: java.sql.Connection => A): IO[A] = database.transaction { c => PostgresTransfer.requireActive(c); body(c) }
   override lazy val background: JdbcTransactions = new UnleasedTransactions(database.background)
 
 /** The production graph's services and the storage ports the service starts through. */
@@ -28,7 +29,7 @@ final class RuntimeServices(val artifacts: Artifacts,val http: Http,val search: 
   val projection: SearchProjection,val worker: SearchWorker,val accounts: Accounts,
   val metadata: Metadata,val searchStore: SearchStore,val binding: RootBindingStore,
   val embedding: SearchEmbedding,val measurements: Option[ModelMeasurements],val models: ServingModels,
-  val storeFault: StoreFault,val postgresDiagnostics: Option[PostgresDiagnostics],val payloads: Payloads)
+  val storeFault: StoreFault,val postgresDiagnostics: Option[PostgresDiagnostics],val payloads: Payloads,private[manure] val storeCollector: StoreCollector)
 
 /** Explicit plugin graph, no native classpath scanning or handwritten constructor
   * forwarding. Lifecycle resources are acquired once by Main in dependency order;

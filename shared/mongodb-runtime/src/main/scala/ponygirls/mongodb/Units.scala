@@ -1,11 +1,11 @@
 package ponygirls.mongodb
 
 import com.mongodb.MongoCommandException
-import com.mongodb.client.{ClientSession, MongoCollection, MongoDatabase}
+import com.mongodb.client.{ClientSession, MongoCollection, MongoCursor, MongoDatabase}
 import com.mongodb.client.model.{Filters, FindOneAndDeleteOptions, FindOneAndReplaceOptions, FindOneAndUpdateOptions, ReplaceOptions, ReturnDocument, UpdateOptions}
 import java.time.Instant
 import java.util.concurrent.TimeUnit
-import org.bson.{BsonArray, BsonDocument, BsonInt64, BsonString, BsonValue, RawBsonDocument}
+import org.bson.{BsonDocument, BsonInt64, BsonString, BsonValue, RawBsonDocument}
 import org.bson.codecs.BsonDocumentCodec
 import org.bson.conversions.Bson
 import ponygirls.runtime.RuntimeFailure
@@ -36,8 +36,8 @@ object Query {
 /** A collection as a unit that only reads sees it: every call reads the unit's one state, and none writes.
   *
   * A call that the server ends at its time bound fails the unit `unit-too-long`; so does a call of a unit that is
-  * older than the store's bound of a unit, which is not sent. After any failure of a call the unit is over: the
-  * server has ended its transaction, and every later call of the unit fails. */
+  * older than the store's bound of a unit, which is not sent. An unavailable snapshot fails `store-unavailable`.
+  * A failed statement ends the unit, even if its caller catches the failure. */
 sealed trait Reads {
   /** The collection's name. */
   def name: String
@@ -83,7 +83,7 @@ sealed trait Writes extends Reads {
 }
 
 /** One state of the store: everything a unit reads, in any collection and by any call, is of the state of one instant,
-  * whatever commits meanwhile. A unit that only reads waits for no unit that writes, of this process or another. */
+  * whatever commits meanwhile. A unit that only reads does not wait for open writes, of this process or another. */
 sealed trait ReadUnit {
   /** The collection `name` of the store's database. A collection that does not exist reads as an empty one. */
   def in(name: String): Reads
@@ -126,8 +126,8 @@ sealed trait WriteUnit extends ReadUnit {
   def admit(documents: Long, indexEntries: Long): Unit
 }
 
-/** The unit a store runs: a session with one transaction open. */
-private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDatabase, limits: MongoLimits, writing: Boolean) extends WriteUnit {
+/** The unit a store runs: a transaction, or a read-only snapshot session. */
+private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDatabase, limits: MongoLimits, snapshot: Option[Snapshot]) extends WriteUnit {
   private val opened = System.nanoTime()
   private var clock: Option[Instant] = None
   private var count: Option[Long] = None
@@ -138,11 +138,11 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
   private val attempts = new Attempts(charge)
   private val layouts = mutable.Map.empty[String, IndexEntries]
   def attempt[A](step: => A)(refusal: PartialFunction[Throwable, A]): A = attempts.attempt(step)(refusal)
-  private[mongodb] def check(): Unit = attempts.check()
+  private[mongodb] def check(): Unit = { attempts.check(); snapshot.foreach(_.check()) }
   def admit(documents: Long, indexEntries: Long): Unit = attempts.declare(documents, indexEntries)
   private def charge(documents: Long, indexEntries: Long): Unit = {
     require(documents >= 0 && indexEntries >= 0, "what a unit writes is counted from 0")
-    if (!writing) throw new IllegalStateException("a unit that only reads writes nothing")
+    if (snapshot.isDefined) throw new IllegalStateException("a unit that only reads writes nothing")
     val counted = (Math.addExact(this.documents, documents), Math.addExact(this.indexEntries, indexEntries))
     if (counted._1 > limits.unitDocuments || counted._2 > limits.unitIndexEntries) throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(new IllegalStateException(
       s"a unit would write ${counted._1} documents and ${counted._2} index entries, and one unit of this store writes at most ${limits.unitDocuments} and ${limits.unitIndexEntries}")))
@@ -173,24 +173,47 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
   }
   /** A write of the unit is about to be sent. */
   private def writes(): Unit = {
-    if (!writing) throw new IllegalStateException("a unit that only reads writes nothing")
+    if (snapshot.isDefined) throw new IllegalStateException("a unit that only reads writes nothing")
     bound(None)
     written = true
   }
 
-  def now: Instant = clock.getOrElse(attempts.call {
-    val answer = database.aggregate(session, List[Bson](new BsonDocument("$documents", new BsonArray(java.util.List.of(new BsonDocument()))),
-      new BsonDocument("$project", new BsonDocument("now", new BsonString("$$NOW")))).asJava, classOf[BsonDocument]).maxTime(bound(None), TimeUnit.MILLISECONDS).first()
-    val read = Instant.ofEpochMilli(answer.getDateTime("now").getValue)
-    clock = Some(read)
-    read
-  })
-  def head: Long = count.getOrElse(attempts.call {
-    val read = new View(MongoStore.StoreCollection).get(MongoStore.HeadId).map(Stored(MongoStore.StoreCollection, _).long("n")).getOrElse(throw MongoFailure(MongoFailure.Kind.Layout))
-    count = Some(read)
-    read
-  })
+  private def reading[A](within: Option[FiniteDuration])(run: (ClientSession, Long) => A)(discard: A => Unit): A = attempts.call {
+    snapshot match {
+      case Some(read) => read.statement(bound(within))(run)(discard)
+      case None => run(session, bound(within))
+    }
+  }
+  private def value[A](within: Option[FiniteDuration])(run: (ClientSession, Long) => A): A = reading(within)(run)(_ => ())
+  private def hasNext(cursor: MongoCursor[BsonDocument]): Boolean = attempts.call {
+    snapshot match {
+      case Some(read) => read.call { expire(); cursor.hasNext }
+      case None => cursor.hasNext
+    }
+  }
+
+  def now: Instant = {
+    snapshot.foreach(_.check())
+    clock.getOrElse(attempts.call {
+      val answer = value(None) { (read, millis) =>
+        database.aggregate(read, List[Bson](Snapshot.literal, new BsonDocument("$project", new BsonDocument("now", new BsonString("$$NOW")))).asJava,
+          classOf[BsonDocument]).maxTime(millis, TimeUnit.MILLISECONDS).first()
+      }
+      val read = Instant.ofEpochMilli(answer.getDateTime("now").getValue)
+      clock = Some(read)
+      read
+    })
+  }
+  def head: Long = {
+    snapshot.foreach(_.check())
+    count.getOrElse(attempts.call {
+      val read = new View(MongoStore.StoreCollection).get(MongoStore.HeadId).map(Stored(MongoStore.StoreCollection, _).long("n")).getOrElse(throw MongoFailure(MongoFailure.Kind.Layout))
+      count = Some(read)
+      read
+    })
+  }
   def in(name: String): Writes = attempts.call {
+    snapshot.foreach(_.check())
     require(name != MongoStore.StoreCollection, "the store's own collection is no collection of an adapter")
     new View(name)
   }
@@ -206,8 +229,8 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
       } catch { case missing: MongoCommandException if missing.getErrorCode == OpenUnit.NamespaceNotFound => Vector.empty }
       new IndexEntries(specs, limits.unitIndexEntries)
     })
-    private def found(query: Query) = {
-      val answer = collection.find(session, query.filter).maxTime(bound(query.within), TimeUnit.MILLISECONDS)
+    private def found(query: Query, read: ClientSession, millis: Long) = {
+      val answer = collection.find(read, query.filter).maxTime(millis, TimeUnit.MILLISECONDS)
       query.sort.foreach(answer.sort)
       query.projection.foreach(answer.projection)
       query.hint.foreach(answer.hint)
@@ -217,17 +240,20 @@ private[mongodb] final class OpenUnit(session: ClientSession, database: MongoDat
     }
     def get(id: String): Option[BsonDocument] = first(Query.id(id))
     def all(query: Query): Vector[BsonDocument] = { val rows = Vector.newBuilder[BsonDocument]; foreach(query)(rows += _); rows.result() }
-    def first(query: Query): Option[BsonDocument] = attempts.call(Option(found(query.limited(1)).first()))
-    def foreach(query: Query)(each: BsonDocument => Unit): Unit = {
-      val cursor = attempts.call(found(query).iterator())
-      try while (attempts.call(cursor.hasNext)) each(attempts.call(cursor.next())) finally cursor.close()
+    def first(query: Query): Option[BsonDocument] = value(query.within) { (read, millis) =>
+      Option(found(query.limited(1), read, millis).first())
     }
-    def count(filter: Bson, within: Option[FiniteDuration]): Long =
-      attempts.call(collection.countDocuments(session, filter, new com.mongodb.client.model.CountOptions().maxTime(bound(within), TimeUnit.MILLISECONDS)))
+    def foreach(query: Query)(each: BsonDocument => Unit): Unit = {
+      val cursor = reading(query.within)((read, millis) => found(query, read, millis).iterator())(_.close())
+      try while (hasNext(cursor)) each(attempts.call(cursor.next())) finally cursor.close()
+    }
+    def count(filter: Bson, within: Option[FiniteDuration]): Long = value(within) { (read, millis) =>
+      collection.countDocuments(read, filter, new com.mongodb.client.model.CountOptions().maxTime(millis, TimeUnit.MILLISECONDS))
+    }
     def aggregate(pipeline: Seq[Bson], within: Option[FiniteDuration]): Vector[BsonDocument] = attempts.call {
       val rows = Vector.newBuilder[BsonDocument]
-      val cursor = collection.aggregate(session, pipeline.asJava).maxTime(bound(within), TimeUnit.MILLISECONDS).iterator()
-      try while (cursor.hasNext) rows += cursor.next() finally cursor.close()
+      val cursor = reading(within)((read, millis) => collection.aggregate(read, pipeline.asJava).maxTime(millis, TimeUnit.MILLISECONDS).iterator())(_.close())
+      try while (hasNext(cursor)) rows += cursor.next() finally cursor.close()
       rows.result()
     }
     /** Every document a unit writes names its `_id`: the driver would add one of its own to a document without. */

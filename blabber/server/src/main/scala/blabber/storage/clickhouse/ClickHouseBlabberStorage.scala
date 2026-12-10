@@ -48,7 +48,9 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger, ClickHouseRetri
   * kind run and wait at once; `engine` is one built with them ([[StoreAdmissions.over]]). `hook`: what a suite puts
   * into the steps of the pulls; a serving process has none ([[StepHook.None]]). */
 final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickHouseRetrieval, standing: Standing, clock: Clock, shape: StoreShape,
-    admissions: StoreAdmissions, hook: StepHook) extends BlabberStorage {
+    admissions: StoreAdmissions, hook: StepHook, readers: Places) extends BlabberStorage {
+  def this(engine: ClickHouseEngine, retrieval: ClickHouseRetrieval, standing: Standing, clock: Clock, shape: StoreShape,
+    admissions: StoreAdmissions, hook: StepHook) = this(engine, retrieval, standing, clock, shape, admissions, hook, new Places(admissions.background))
   private val layout = new StoreLayout(shape)
   private val store = new ClickHouseChatStore(engine, shape, layout, retrieval, standing, clock, admissions, hook)
   val chat: ChatStore = store
@@ -56,7 +58,6 @@ final class ClickHouseBlabberStorage(engine: ClickHouseEngine, retrieval: ClickH
     * ([[StoreAdmissions.background]]): one beyond the places of that admission waits for one, or is refused as the
     * engine's own admissions refuse, before it asks the engine for a reader's place. Its units that may write and
     * its pulls are the store's, as they come: the engine's queue of units that write is their bound. */
-  private val readers = new Places(admissions.background)
   val background: ChatStore = new ChatStore {
     def transaction[A](work: ChatTransaction => A): IO[A] = store.transaction(work)
     def read[A](work: ChatReads => A): IO[A] = readers.run(store.read(work))
@@ -127,11 +128,17 @@ object ClickHouseBlabberStorage {
     * write, which commits only in the slot after the head it read, so of two starts that adopt at once one fails
     * `conflict-with-writer` and nothing of it exists. */
   def opening(engine: ClickHouseEngine, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing, shape: StoreShape,
-    admissions: StoreAdmissions, hook: StepHook): StoreOpening = new StoreOpening {
-    def unprofiled: IO[BlabberStorage] = { val built = ClickHouseBlabberStorage(engine, policy, None, indexing, standing, shape, admissions, hook); built.migrate.as(built) }
+    admissions: StoreAdmissions, hook: StepHook): StoreOpening =
+    openingWithBackground(engine, policy, indexing, standing, shape, admissions, hook, new Places(admissions.background))
+  private[blabber] def openingWithBackground(engine: ClickHouseEngine, policy: ProjectionPolicy, indexing: IndexingPolicy, standing: Standing, shape: StoreShape,
+    admissions: StoreAdmissions, hook: StepHook, readers: Places): StoreOpening = new StoreOpening {
+    def unprofiled: IO[BlabberStorage] = {
+      val built = new ClickHouseBlabberStorage(engine, index(policy, None, indexing), standing, Clock.systemUTC(), shape, admissions, hook, readers)
+      built.migrate.as(built)
+    }
     def saved: IO[Option[AdoptedManifest]] = engine.read(ledger.current)
     def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = {
-      val built = ClickHouseBlabberStorage(engine, policy, Some(space), indexing, standing, shape, admissions, hook)
+      val built = new ClickHouseBlabberStorage(engine, index(policy, Some(space), indexing), standing, Clock.systemUTC(), shape, admissions, hook, readers)
       built.migrate(record).as(built)
     }
   }

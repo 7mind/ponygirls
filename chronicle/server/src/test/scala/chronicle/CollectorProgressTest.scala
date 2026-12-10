@@ -20,6 +20,16 @@ abstract class CollectorProgressContract(adapter: StoreAdapter) extends munit.Fu
     assertEquals(s.update("a",r.copy(sequence=r.sequence+1),now.plusSeconds(121)),CollectorProgressAck(r.sequence+1,true))
     assertEquals(s.update("b",report("overflow",1),now),CollectorProgressAck(1,true))
   }}
+  test("specified: a disabled or unknown owner cannot leave a collector report") {
+    adapter.store(Fixtures.config()) { store =>
+      store.disable("a")
+      val collectors=store.collectors
+      List("a","unknown").foreach { owner =>
+        assertEquals(intercept[DomainError](collectors.update(owner,report("collector",1),now)).code,"unauthorized")
+        assertEquals(collectors.status(owner),Nil)
+      }
+    }
+  }
   test("specified: validation denies malformed counters/identifiers/timestamps but allows prior pending uploads") { withStore { storage =>
     val s=new CollectorProgress(storage,Clock.fixed(now,ZoneOffset.UTC))
     val ingest=Identity(UserInfo("a","a",List(Scope.Ingest)),false,"")

@@ -207,10 +207,8 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
     * the store's account units. It starts nothing: what the store holds is what its starts left
     * (`lifecycle.start(declaration(declared))` is a start of that process). PostgreSQL: `new Auth` on the store's
     * database. In memory: an `Auth` over the archive's units on the store's clock, which answers everything the
-    * credentials answer and the owner's mutations but the profile switch, and refuses what is PostgreSQL's own
-    * until it has its port (a credential judged on a connection). Of the profile switch the in-memory archive has
-    * no model: its plan and its apply are refused there with an UnsupportedOperationException
-    * (MemoryAccountUnits.noProfileSwitch). What a case leaves through it, the store takes back when the case ends:
+    * credentials and the owner's mutations answer, and refuses what is PostgreSQL's own until it has its port (a
+    * credential judged on a connection). What a case leaves through it, the store takes back when the case ends:
     * its sessions and tokens, the declarations it started, the imperative accounts it made, its receipts, groups and
     * invitations. Its budget of job operations by tokens is the production one, on the store's clock in memory and
     * on the system's on PostgreSQL. */
@@ -263,7 +261,7 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
     * the same archive. The start is one of what `declared` declares ([[declaration]]); a start that is refused fails
     * the call. PostgreSQL: a second store on the same database, on a pool of its own that is closed with the case;
     * the store it was asked of stays the process of its own configuration, beside it. In memory the archive is one
-    * process at a time: from that start on it executes the profiles that `declared` declares, for every store object
+    * process at a time: from that start it uses the profiles and indexing default of `declared` for every store object
     * of the case, and the returned one names them (`config`, `catalog`). So a case asks the returned store for what
     * the process under `declared` does, and an earlier one only for what a process of another configuration can
     * still try (a write under a claim it took). */
@@ -468,15 +466,15 @@ trait StoreAdapter {
   def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit
 }
 
-/** The in-memory doubles: [[DummyArchive]] for the archive's ports, the doubles of the other ports beside it. */
+/** The in-memory store with [[DummyArchive]] hooks for planting rows and observing units in cases. */
 object MemoryAdapter extends StoreAdapter {
   def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = {
     val archive=new chronicle.storage.memory.MemoryArchive(config,IndexProfileCatalog.current(config),new StoreClock(MemoryStore.start),chronicle.storage.memory.MemoryVectorForm.Piece)
     run(archive,archive)
   }
   def store(config: Config)(run: ContractStore => Unit): Unit = run(new MemoryStore(config))
-  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = run(new DummyActivity(seed,Clock.fixed(seed.observedAt,ZoneOffset.UTC)))
-  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = run(new DummyHints(seed))
+  def activity(seed: ActivityTestData.Seed)(run: ActivityIndex => Unit): Unit = MemoryActivitySeeds.activity(seed)(run)
+  def hints(seed: HintTestData.Seed)(run: HintFixture => Unit): Unit = MemoryActivitySeeds.hints(seed)(run)
 }
 /** [[MemoryAdapter]] with the spaces of every store in the form `stated`
   * (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R24, SV.R26): the in-memory leg of a contract
@@ -491,14 +489,14 @@ final class MemoryFormAdapter(stated: SpaceForm) extends StoreAdapter {
 /** A store object of one in-memory archive: `value`, with its clock and its collector reports. The archive is built
   * as the first start of a configuration left it; a store object of another configuration over the same archive is
   * the process that started under that one ([[ContractStore.under]]). */
-final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive,progress: CollectorProgressStore) extends ContractStore {
-  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form),new MemoryCollectorProgress)
+final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive) extends ContractStore {
+  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form))
   /** An empty archive as the first start of `config` left it, its spaces of the form in which a start registers one. */
   def this(config: Config) = this(config,new StoreClock(MemoryStore.start),SpaceForm.registered(config))
   /** The same with the spaces of the archive in `form`. */
   def this(config: Config,form: SpaceForm) = this(config,new StoreClock(MemoryStore.start),form)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
-  private val storage=new MemoryStorage(value,progress,config,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
+  private val storage=new MemoryStorage(value,config,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
   def collectors: CollectorProgressStore = storage.collectors
   def archive: SessionArchive & SessionReads = storage.archive
   def opened(): SessionArchive = storage.archive
@@ -546,7 +544,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def retry(job: UUID): Unit = value.retryJob(job)
   def retarget(owner: String,profile: String): Unit = value.retainTarget(owner,profile)
   def under(declared: Config): ContractStore = {
-    val process=new MemoryStore(declared,clock,value,collectors)
+    val process=new MemoryStore(declared,clock,value)
     process.lifecycle.start(process.declaration(declared),_ => ())
     process
   }
@@ -559,7 +557,11 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def queue: QueueSnapshot = value.queueSnapshot
   def targetEpoch(owner: String,epoch: Long): Unit = value.setTargetEpoch(owner,epoch)
   def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = value.setIndexing(owner,allowed,epoch)
-  def chooseIndexing(owner: String,on: Boolean): Unit = value.chooseIndexing(owner,on)
+  def chooseIndexing(owner: String,on: Boolean): Unit = accounts.write { unit =>
+    import ponygirls.auth.{IndexingChoice,IndexingService}
+    unit.accounts.indexing(IndexingService.Chronicle,config.indexingPolicy).setChoice(owner,if(on) IndexingChoice.Enable else IndexingChoice.Disable)
+    ()
+  }
   def uploads(config: Config,policy: UploadPolicy): UploadStore = storage.uploadsFor(config,policy)
   def uploadRecord(upload: UUID): Option[UploadRecord] = value.uploadRecord(upload)
   def stagedMessages(upload: UUID): Int = value.stagedMessages(upload)

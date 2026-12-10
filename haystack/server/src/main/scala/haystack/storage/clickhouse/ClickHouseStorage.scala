@@ -71,7 +71,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, policy: ProjectionPolicy
     * The same unit lays the index out (`ClickHouseRetrieval.migrate`): where the index's own layout row has this
     * binary's number, one read; in a store that an earlier binary wrote (layout 2), the first thousand of the
     * index's jobs get their rows of the queue there, and further units, each of a thousand jobs, follow until the
-    * index has recorded its number. Interrupted, the store is of layout 3 with an index that is not laid out to its
+    * index has recorded its number. Interrupted, the store is of the current layout with an index that is not laid out to its
     * end: the next call, which every start makes before anything else, goes on from the index's own row.
     *
     * No process of a binary of layout 2 runs beside this call or after it: the module's units stop it first, and by
@@ -227,7 +227,7 @@ object ClickHouseStorage {
     view.get(HaystackKinds.Store, HaystackKinds.LayoutKey).map(_.body) match {
       case None => view.put(current)
       case Some(body) if body == current.body => ()
-      case Some(body) if body == HaystackKinds.PreviousLayout.toString => view.put(current)
+      case Some(body) if body == HaystackKinds.PreviousLayout.toString || body == HaystackKinds.BeforeCollection.toString => view.put(current)
       case Some(body) if body == HaystackKinds.ImportingLayout => throw Fault("config", StoreImport.UnfinishedText)
       case Some(body) if HaystackKinds.retiredLayout(body) => throw left(view)
       case Some(_) => throw Fault("config", UnknownLayout)

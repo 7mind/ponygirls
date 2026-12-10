@@ -134,12 +134,12 @@ object ClickHouseRootBinding:
       case true => engine.read(view => under { check(view); observed(view) })
     }
   /** The four reads of an observation, one statement, judged in the order of `PostgresRootSql.observe`. */
-  private def observed(view: ReadView): RootOwnershipState =
-    val found = view.getAll(List(Root -> DestinationKey,Root -> BindingKey,Root -> ReceiptKey),List(KeyRange(Artifact,"",None,1,reverse = false)))
+  private[clickhouse] def observed(view: ReadView): RootOwnershipState =
+    val found = view.getAll(List(Root -> DestinationKey,Root -> BindingKey,Root -> ReceiptKey,Root -> ClickHouseTransfer.Key),List(KeyRange(Artifact,"",None,1,reverse = false)))
     val record = found.rows(0).map(ManureRows.destination)
     val bound = found.rows(1).map(row => RootBinding.decode(ManureRows.binding(row)))
     val empty = found.ranges(0).isEmpty
-    RootOwnershipState(record,bound,empty,found.rows(2).map(ManureRows.receipt))
+    RootOwnershipState(record,bound,empty,found.rows(2).map(ManureRows.receipt),ClickHouseTransfer.owner(found.rows(3)))
 
 /** The binding inside the unit of [[ClickHouseRootBinding.initialize]]: read once, when the unit opened, and from
   * then on the unit's own. */

@@ -17,8 +17,8 @@ class NulIngestionTest extends munit.FunSuite {
     if(!sys.env.contains("CHRONICLE_TEST_JDBC")) { Check(!sys.env.contains("CHRONICLE_REQUIRE_POSTGRES"),"test","PostgreSQL required"); assume(false,"PostgreSQL explicitly skipped: use scripts/test-postgres.sh") }
     val c=Fixtures.config()
     EmberClientBuilder.default[IO].build.use { client =>
-      val module=new ModuleDef { include(_root_.chronicle.plugins.ChroniclePlugin); make[Config].fromValue(c); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(c)); make[org.http4s.client.Client[IO]].fromValue(client) }
-      ChronicleInjector().produceGet[RuntimeServices](module).use { s =>
+      val module=new ModuleDef { include(PostgresTestGraph.module); make[Config].fromValue(c); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(c)); make[org.http4s.client.Client[IO]].fromValue(client) }
+      PostgresTestGraph.produce[PostgresTestServices](module).use { s =>
         IO.blocking {
           s.database.initialize()
           s.database.transaction(x => { Sql.exec(x,"TRUNCATE ch_sources,ch_revisions,ch_ingest_receipts,ch_jobs,ch_generations,ch_chunks CASCADE"); Sql.exec(x,"UPDATE ch_owner_targets SET profile=?,epoch=0",c.profile); PostgresAdapter.unregistered(x,c) })

@@ -56,7 +56,9 @@ object HaystackKinds {
     * the weights. Layout 1 was these kinds without the weight rows: the storage wrote it before any server could
     * select it, so no store of it has to be carried on, and this code refuses one as it refuses any layout it does
     * not know (`migrate`), instead of failing each of its reads afterwards. */
-  val LayoutVersion = 3
+  // Layout 4 marks stores that can be collected. An older serving binary must not open one.
+  val LayoutVersion = 4
+  val BeforeCollection = 3
   /** The layout before this one, which `migrate` brings to this one: its number is raised in the unit that lays out
     * the first of the index's jobs, and the index's own layout row says when all of them are. */
   val PreviousLayout = 2

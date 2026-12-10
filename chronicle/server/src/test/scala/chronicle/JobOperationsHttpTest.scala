@@ -35,7 +35,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
     override def withZone(zone: java.time.ZoneId): java.time.Clock = this
     override def instant(): Instant = { barrier.foreach(_.await(guardSeconds,TimeUnit.SECONDS)); now }
   }
-  private final class Fixture(val config: Config,val services: RuntimeServices,app: HttpApp[IO],val clock: TestClock,val budget: JobBudget) {
+  private final class Fixture(val config: Config,val services: PostgresTestServices,app: HttpApp[IO],val clock: TestClock,val budget: JobBudget) {
     val auth=new Auth(services.database,config,budget,java.time.Clock.systemUTC())
     def reply(request: Request[IO]): IO[Reply] = app.run(request).flatMap(r => r.as[String].map(Reply(r.status,_,r.headers)))
     def send(request: Request[IO]): Reply = reply(request).unsafeRunSync()
@@ -112,7 +112,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
     val clock=new TestClock; val budget=new JobBudget(limits,clock)
     val resources=for {
       client <- EmberClientBuilder.default[IO].build
-      services <- ChronicleInjector().produceGet[RuntimeServices]((_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+      services <- PostgresTestGraph.produce[PostgresTestServices](PostgresTestGraph.module.overriddenBy(new ModuleDef {
         make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config)); make[Client[IO]].fromValue(client); make[JobBudget].fromValue(budget)
       })).toCats[IO]
       ws <- Resource.eval(WebSocketBuilder2[IO])
@@ -372,7 +372,7 @@ class JobOperationsHttpTest extends munit.FunSuite {
   }}
 
   test("R-f S6: the service is wired with 30-minute windows of 120 lists, 20 retries, 6 previews and 2 applies per owner, and 2 concurrent requests") {
-    val wired=ChronicleInjector().produceGet[JobBudget](_root_.chronicle.plugins.ChroniclePlugin: Module).use(budget => IO.pure(budget.limits)).unsafeRunSync()
+    val wired=PostgresTestGraph.produce[JobBudget](PostgresTestGraph.module).use(budget => IO.pure(budget.limits)).unsafeRunSync()
     assertEquals(wired,JobLimits(Duration.ofMinutes(30),120,20,6,2,2)); assertEquals(JobLimits.production,wired)
     assertEquals(JobLimits.busyRetryAfterSeconds,5L)
   }

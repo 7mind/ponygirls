@@ -6,11 +6,12 @@ import java.time.Clock
 /** Owns one Chronicle archive in the process. Its ports share sources, publications, jobs, authority and epochs;
   * the request archive and the worker archive are two handles to the same state. Start `lifecycle` before serving.
   * Nothing survives a restart. */
-final class MemoryStorage private[chronicle] (state: MemoryArchive,val collectors: CollectorProgressStore,config: Config,
+final class MemoryStorage private[chronicle] (state: MemoryArchive,config: Config,
     val catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget) {
   def this(config: Config,catalog: IndexProfileCatalog,clock: Clock,uploadPolicy: UploadPolicy,rawWindowBytes: Int,jobs: JobBudget) =
-    this(new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text),new MemoryCollectorProgress,config,catalog,clock,uploadPolicy,rawWindowBytes,jobs)
+    this(new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text),config,catalog,clock,uploadPolicy,rawWindowBytes,jobs)
 
+  val collectors: CollectorProgressStore = state.collectors
   def archive: SessionArchive & SessionReads = state
   def sessionReads: SessionReads = state
   val workerArchive: WorkerArchive = WorkerArchive(state)
@@ -19,7 +20,12 @@ final class MemoryStorage private[chronicle] (state: MemoryArchive,val collector
   def search: SearchIndex = state
   def archiveIndex: ArchiveIndex = state
   def epochs: AccessEpochs = state
-  def lifecycle: ArchiveLifecycle = state
+  val lifecycle: ArchiveLifecycle = new ArchiveLifecycle {
+    def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = state.start(declaration,config.indexingPolicy,report)
+    def reseedClaimOrder(): ClaimOrderReseed = state.reseedClaimOrder()
+    def activeImperativeAccounts(): Int = state.activeImperativeAccounts()
+    def imperativeAccountsSealedByAnotherKey(keyId: String): Int = state.imperativeAccountsSealedByAnotherKey(keyId)
+  }
   def maintenance: StorageMaintenance = state
   def accounts: AccountUnits = state.accounts
   def mutations: OwnerMutations = state.accounts
@@ -27,6 +33,7 @@ final class MemoryStorage private[chronicle] (state: MemoryArchive,val collector
   lazy val auth: Auth = authFor(config,jobs)
   lazy val runAuthorization: RunAuthorization = authorize(auth,epochs)
   lazy val activity: ActivityIndex = activityFor(catalog,ActivityClaimOrderView.of(config),clock)
+  val hints: ExpressionHintIndex = new CorpusExpressionHintIndex(new MemoryExpressionHints(state,clock))
 
   private[chronicle] def rawsWithWindow(windowBytes: Int): RawStore = state.raws(windowBytes)
   private[chronicle] def uploadsFor(settings: Config,policy: UploadPolicy): UploadStore = state.uploads(settings,policy)
@@ -34,5 +41,5 @@ final class MemoryStorage private[chronicle] (state: MemoryArchive,val collector
   private[chronicle] def authorize(withAuth: Auth,readingEpochs: AccessEpochs): RunAuthorization =
     new MemoryRunAuthorization(state,withAuth,readingEpochs)
   private[chronicle] def activityFor(profiles: IndexProfileCatalog,view: ActivityClaimOrderView,observed: Clock): ActivityIndex =
-    new MemoryActivity(state,collectors,profiles,view,observed)
+    new MemoryActivity(state,profiles,view,observed)
 }

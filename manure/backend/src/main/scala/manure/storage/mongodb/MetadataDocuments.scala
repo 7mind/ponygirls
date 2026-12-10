@@ -63,8 +63,8 @@ private[mongodb] object MetadataDocuments:
   val Content = new Documents("manure_content_grants",Vector(Index("artifact_created",Indexes.compoundIndex(
     Indexes.ascending(ArtifactId),Indexes.descending(Created,"_id")),false),index("credential",User,Token),index(Expires,Expires)))
   val Snapshots = new Documents("manure_search_versions",Vector(index(ArtifactId,ArtifactId)))
-  def prepare(store: MongoStore): Unit =
-    Vector(Artifacts,Receipts,Passwords,EditingRows,Values,Edits,OneTime,Content,Snapshots).foreach(_.prepare(store))
+  val All = Vector(Artifacts,Receipts,Passwords,EditingRows,Values,Edits,OneTime,Content,Snapshots)
+  def prepare(store: MongoStore): Unit = All.foreach(_.prepare(store))
 
   def exact(value: String): String = { Exact.utf8(value); value }
   def text(value: String): BsonValue = Doc.text(exact(value))

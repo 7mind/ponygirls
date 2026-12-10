@@ -191,7 +191,8 @@ matches with context.
 
 ## Configure and run
 
-Copy `config.example.json` outside the store, provision PostgreSQL database/role and pgvector extension permission, then:
+For the default PostgreSQL deployment, copy `config.example.json` outside the store, provision a PostgreSQL
+database and role with pgvector extension permission, then:
 
 ```bash
 java -jar target/chronicle-server.jar password-hash < /protected/password-input > /protected/password-hash
@@ -200,7 +201,11 @@ java -jar target/chronicle-server.jar serve /protected/config.json
 target/native/chronicle-server serve /protected/config.json
 ```
 
-Password helper reads one stdin line (interactive console input is not echoed), outputs `pbkdf2-sha256$600000$BASE64_SALT16$BASE64_DERIVED32`; never pass passwords on argv or put credentials in Nix strings. Restrict credential files to the service account. Endpoint credentials and DB password are required files; explicitly empty model credential files omit Authorization. Model endpoints are full operation URLs. HTTPS with Secure cookies is the default deployment policy; terminate TLS at a trusted reverse proxy and configure EXACT external Origin. Do not expose an unencrypted listener beyond the trusted host/network. Serve UI from explicit `CHRONICLE_WEB_ROOT` (packaged wrapper sets it), same origin as APIs; static file paths are contained including symlinks. API paths are not SPA fallback routes.
+At startup the [selected store](#selecting-a-store) provides the readiness probe and the last saved embedding
+adoption, support for one-shot commands, and the storage bindings for the serving graph. On PostgreSQL the probe
+and adoption read share one connection, closed before any reported embedding identity is requested.
+
+Password helper reads one stdin line (interactive console input is not echoed), outputs `pbkdf2-sha256$600000$BASE64_SALT16$BASE64_DERIVED32`; never pass passwords on argv or put credentials in Nix strings. Restrict credential files to the service account. Model endpoint credentials are required files; explicitly empty model credential files omit Authorization. PostgreSQL also requires a database password file. Model endpoints are full operation URLs. HTTPS with Secure cookies is the default deployment policy; terminate TLS at a trusted reverse proxy and configure EXACT external Origin. Do not expose an unencrypted listener beyond the trusted host/network. Serve UI from explicit `CHRONICLE_WEB_ROOT` (packaged wrapper sets it), same origin as APIs; static file paths are contained including symlinks. API paths are not SPA fallback routes.
 
 For deliberately trusted private-network HTTP, set the exact external Origin and opt in explicitly (all other JSON fields remain required):
 
@@ -210,7 +215,7 @@ For deliberately trusted private-network HTTP, set the exact external Origin and
 
 `allowInsecureHttp` defaults to `false` when omitted. Without it, non-Secure cookies remain restricted to HTTP with both a loopback listener and loopback Origin. The opt-in does not restrict hosts to RFC1918 addresses: the operator must ensure the network is private/trusted. Plaintext exposes passwords, session cookies, tokens and archived data to network observers; prefer TLS. The session cookie is then `chronicle_session`, without the HTTPS-only `__Host-` prefix of the `__Host-chronicle` that HTTPS deployments set (the server reads only its mode's name), and retains HttpOnly and SameSite=Strict, but must omit Secure for HTTP. Exact-Origin/CSRF and cookie/bearer separation remain enforced. For NixOS use `smind.services.chronicle.allowInsecureHttp = true` with an `http://` `publicUrl`; the module selects non-Secure cookies only for HTTP, retains a loopback backend and opens no firewall ports. Existing `loopbackDevelopment` remains loopback-only. Rebuild the packaged native server from patched sources before deploying this new field; changing JSON alone cannot update an old binary.
 
-Users are stable IDs/logins in config (an ID of 1 to 128 characters, a login of 1 to 128 characters without control characters; another configuration is refused); runtime registration exists only as the opt-in imperative accounts below. Password hashes use the shared `ponygirls.auth.Password` format; Chronicle's CLI remains compatible. Restart applies config changes, persistently removes browser sessions for disabled/removed users or changed password hashes, and live enabled checks prevent disabled users' data being shared. Browser sessions and hashed agent tokens survive ordinary server restarts. **New browser sessions have no server-side idle/absolute expiration**; `sessionTtlSeconds` remains a legacy JSON/constructor compatibility input and does not control authorization lifetime. The host-only HttpOnly cookie uses the shared400-day browser persistence interval and refreshes on authenticated settings/use; a browser can still cap/evict it. `/api/session/refresh` only revalidates and refreshes that cookie, not a server TTL. Migration020 deletes expired legacy sessions before promoting still-live ones to nonexpiring sessions; expired/logged-out sessions require fresh sign-in and are never revived by restart or refresh. Since migration 034 the browser sessions are rows of the shared account library's table `ponygirls_account_sessions`, each bound to the password hash it was made with, and since migration 035 the tokens, issued and configured, are rows of its table `ponygirls_account_tokens`; `ch_users` is the projection of the directory that every check of a session or token also reads. Each move, its offline step and its way back are in operations: [the sessions](docs/operations.md#browser-sessions-on-the-shared-account-tables-migration-034), [the tokens](docs/operations.md#tokens-on-the-shared-account-tables-migration-035).
+Users are stable IDs/logins in config (an ID of 1 to 128 characters, a login of 1 to 128 characters without control characters; another configuration is refused); runtime registration exists only as the opt-in imperative accounts below. Password hashes use the shared `ponygirls.auth.Password` format; Chronicle's CLI remains compatible. Live enabled checks prevent disabled users' data being shared. On PostgreSQL, restart applies configuration changes and persistently removes browser sessions for disabled/removed users or changed password hashes; other browser sessions and hashed agent tokens survive ordinary restarts. Memory sessions and tokens do not survive a restart. **New browser sessions have no server-side idle/absolute expiration**; `sessionTtlSeconds` remains a legacy JSON/constructor compatibility input and does not control authorization lifetime. The host-only HttpOnly cookie uses the shared400-day browser persistence interval and refreshes on authenticated settings/use; a browser can still cap/evict it. `/api/session/refresh` only revalidates and refreshes that cookie, not a server TTL. Migration020 deletes expired legacy sessions before promoting still-live ones to nonexpiring sessions; expired/logged-out sessions require fresh sign-in and are never revived by restart or refresh. Since migration 034 the browser sessions are rows of the shared account library's table `ponygirls_account_sessions`, each bound to the password hash it was made with, and since migration 035 the tokens, issued and configured, are rows of its table `ponygirls_account_tokens`; `ch_users` is the projection of the directory that every check of a session or token also reads. Each move, its offline step and its way back are in operations: [the sessions](docs/operations.md#browser-sessions-on-the-shared-account-tables-migration-034), [the tokens](docs/operations.md#tokens-on-the-shared-account-tables-migration-035).
 
 The common login/settings boundary is `/api/account/v1` ([contract](CONTRACT.md#account-http-v1-independent-of-baboon-domain-version)). Settings lists immutable configured tokens and lets the owner issue/revoke runtime tokens using Chronicle's `Ingest`, `Read`, `Raw` scopes; Raw requires Read. Browser sessions never authenticate as bearer tokens, and bearer tokens cannot access settings. Both HTTP and existing WS token mutations share the owner mutation lock and enforce current session/user authority. Account mutations also bind the displayed user’s `actor` to the cookie owner through `X-Account-Actor`, preventing a different-tab account switch from redirecting an action. Issued secrets are returned once, never recovered from list/receipt responses. Do not automatically retry HTTP mint after a lost acknowledgement: refresh the list, revoke the uncertain token, and deliberately issue a replacement. WS request-ID receipt/replay semantics remain unchanged. Password sign-in, on both login routes and with imperative accounts on or off, is limited per client (10 attempts a minute that do not end signed in; an IPv6 /64 is one client) and its verification bounded (two at a time, sixteen waiting, then 503 with `Retry-After`) ([sign-in limits](CONTRACT.md#account-http-v1-independent-of-baboon-domain-version)); a connection from a loopback address is taken to be the local reverse proxy, so its `X-Forwarded-For` is believed (the right-most element is the client): an edge that forwards to the loopback listener must overwrite any forwarding header a client sent (the Nix modules' proxies do), and the backend port must not be reachable by untrusted local users, who could otherwise choose their bucket. The proxy must preserve the external Host header matching `allowedOrigin` for account routes.
 
@@ -218,13 +223,41 @@ The dashboard's Models view (Activity, Models) reads `/api/models/v1` ([contract
 
 **Imperative accounts (off by default).** `accounts.enabled` in the server configuration ([keys](CONTRACT.md#server-json-config), [routes and semantics](CONTRACT.md#imperative-accounts-self-signup-admin-enrollment)) is the explicit master switch for accounts created at runtime: self-signup (`accounts.signup.enabled`; with `requireApproval`, the default, an application has no access until an administrator approves it), administrator invitations (`accounts.enrollment.enabled`), TOTP-based password recovery, optional TOTP at login, and administration by users with `users[].admin` or an imperative admin flag. Configured users are unchanged: their credentials stay in configuration and they cannot be edited through the API. An imperative user is a regular Chronicle user — own archive, tokens, group invitations by its username — so enabling signup without approval admits everyone who can reach the origin; an administrator should confirm an applicant's identity out of band, because username and e-mail are self-asserted and never verified. Usernames are permanent and never reused, including ids and logins of users removed from configuration; a configured id/login that collides with an existing imperative account fails startup. **Master off suspends**: imperative users cannot sign in, their sessions are deleted at the next start and their tokens are refused but kept; switching it on again restores them. Setting only `signup.enabled`/`enrollment.enabled` to false stops new accounts and invitations and leaves existing accounts working. To destroy an account's access rather than suspend it, disable it in user management. The CLI `login` cannot supply a TOTP code, so an account that requires TOTP at login uses API tokens for the CLI. Operational notes: the key file (`accounts.keyFile`; the Home Manager module provisions `credentials/accounts.key`, the NixOS module loads `accounts.keyFile` as a systemd credential) is a runtime secret like the password-hash files; the reverse proxy must set `X-Forwarded-For` for per-address limits (the Nix modules do); rolling back to a server older than this feature disables imperative users until the newer server starts again (a rollback that is closed once an embedding space of the form `text` is registered: [the one-way step](docs/operations.md#vectors-of-a-text-space-migration-044)).
 
+## Selecting a store
+
+Set `storage` in the server's JSON file to `postgresql` (the default if omitted) or `memory`. `mongodb` and
+`clickhouse` are recognized but refused in `config`; any other value, including `null`, is invalid. The NixOS and
+Home Manager modules do not render `storage`; their generated configurations continue to select PostgreSQL.
+
+PostgreSQL requires `jdbcUrl`, `databaseUser`, `databasePasswordFile` and `databaseLimits`, with the existing rules
+for the optional pool sizing and start wait inside `databaseLimits`. For `memory` omit all four, or supply the whole
+block: supplied settings are validated just as on PostgreSQL, but no database is contacted and no database password
+file is read. The usual user, HTTP and model configuration still applies.
+
+`memory` is for product simulations. `serve` runs the worker and `serve-standby` serves the writable API without
+indexing workers. Sessions, uploads, account state, indexing and other writes are kept only within that process;
+a restart begins empty. There is no Models view (no routes or readings loop). `migrate`, `reseed-claim-order` and
+`count-embedding-change` refuse with `config` in their own stages: the memory store keeps nothing between processes.
+A declared embedding identity is adopted at each start. A reported block asks its service at each start and, with
+no saved adoption to fall back to, fails `model-identity-unknown` if the service does not answer. Until Chronicle
+moves search to the shared port, memory keeps its own simple rules: folded unstemmed words without query syntax in
+the published-piece index, and folded substring matching in the Archive's Lexical mode.
+
+The `config` refusals for the unfinished stores list the remaining work:
+
+- **ClickHouse:** accounts and owner mutations (including bulk retry, rebuild and profile switch); part uploads and raw files; the archive index, embedding progress and session vector widths; ended-run embedding-part retirement, second-space rules and stored vector forms; checkpoint reuse precedence, rebuild retirement and cleanup of staged or obsolete rows; bounded Activity and hints and a scalable Find index; serving wiring.
+- **MongoDB:** the archive index and embedding progress; ended-run embedding-part retirement, second-space rules and stored vector forms; bounded Activity and hints; serving wiring.
+
+Neither unfinished store is required to keep Models readings. The store-specific sections below describe the parts
+that are already built and the limits that remain.
+
 ## Chronicle in-memory storage
 
 `chronicle.storage.memory.MemoryStorage` assembles the existing in-memory implementations without a database. It
 receives the configuration's storage limits, profile catalog, clock, upload policy, raw window size and job budget.
-Run `lifecycle.start` before serving. Requests and the worker share the same archive. No data survives a restart.
-This promotion does not select the store in the graph and does not complete the gaps below. `Database` itself is a
-PostgreSQL resource, not a port. The other graph nodes that depend on the database do so through these surfaces.
+The server runs `lifecycle.start` before serving. Requests and the worker share the same archive. No data survives
+a restart. `Database` itself is a PostgreSQL resource, not a port. The serving graph reaches the memory store
+through the surfaces below.
 
 | Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
 | --- | --- | --- |
@@ -235,43 +268,42 @@ PostgreSQL resource, not a port. The other graph nodes that depend on the databa
 | `UploadStore` | `DummyArchive.uploads` in `ArchiveContract.scala`, `MemoryUploads.scala` → `MemoryArchive.uploads`, `MemoryUploads` | **Whole**: parts, leases, replay and the shared head switch are implemented. Refusals leave no changes except the expired and failed dispositions named by the port. A committed append releases its base and staging data but keeps the receipt and replay metadata. `UploadStoreContract`, including contention. |
 | `SearchIndex` | `MemorySearch.scala`, mixed into `DummyArchive` → `MemorySearch` over the same archive | **Stand-in** against the campaign's common lexical rule. `search` uses folded unstemmed words, no syntax, and its own score; lexical and hybrid must use the shared terms, query syntax, stemming, and stop words. `SearchIndexContract` and `EmbeddingSpaceSearchContract`; `MemorySearchRulesTest` (the “words: a piece matches…” and “scores: semantic…” cases) pins today's behavior. |
 | `ArchiveIndex` | `MemorySearch.scala` → `MemorySearch` | **Stand-in** against the new lexical rule. `search`/`sourceSearch` use substring fragments in Lexical mode, simple words in Hybrid, and the memory-specific leg-count ranking and cursor; move both doors to the shared retrieval rule and use the persisted revision projection wherever required. `ArchiveIndexContract`, `EmbeddingSpaceSearchContract`, `SearchMaintenanceContract`; `MemorySearchRulesTest` (“the archive's ranking…”), and the Archive lexical/literal contracts exercise today's rule. |
-| `ActivityIndex` | `MemoryActivity.scala` and seed-backed `DummyActivity` in `ActivityTest.scala` → `MemoryActivity` (the seed stays in tests) | **Stand-in** for a composed snapshot. `summary` and `jobs`, including the job corpus of `claimOrderJobs`, must read owner/target, revisions, jobs, publication and collector reports together; the reports currently have a different lock, and the target check consults the executing catalog outside the archive snapshot rather than the stored registry. Exercise the assembled store with `ActivityContract`; `ActivityClaimOrderContract` already uses live archive/queue state. No case requires the split snapshot. |
-| `ExpressionHintIndex` | Seed-backed `DummyHints` in `ExpressionHintsTest.scala` → no product implementation or accessor | **None**. Back `CorpusExpressionHintIndex` with `ExpressionHintStore.read`: one authorized snapshot of live head metadata and generated tags, owner reports/collector assignment and scoped historical/current jobs, with prefix, size and ordering rules. Run `ExpressionHintsContract` through this corpus, not through the stand-in seed reader. No case requires a product refusal. |
-| `CollectorProgressStore` | `DummyCollectorProgressStore` in `CollectorProgressTest.scala` → `MemoryCollectorProgress` | **Stand-in**: `update` enforces monotone sequence and capacity, but must also check enabled owner in its write unit; `status` and Activity/hints must use reports from the same archive snapshot. `CollectorProgressContract` covers the report rules; its PostgreSQL extension covers concurrent capacity. No case pins missing authority. |
-| `AccessEpochs` | `DummyArchive` in `ArchiveContract.scala` → `MemoryArchive` | **Stand-in** for account indexing writes. Both epoch reads take the account-unit nesting guard and fail on an unstarted archive. Wire real indexing preference changes to the archive’s epoch changes (see `AccountUnits`). `AccessEpochsContract`. |
+| `ActivityIndex` | `MemoryActivity.scala` and seed-backed `DummyActivity` → `MemoryActivity` over the archive | **Whole**: owner authority, the stored target and profile, live heads, jobs and revisions, publications and collector reports share one snapshot. The claim-order views use the same snapshot with the deployment's claim rules; receipt order and cursors use PostgreSQL's microsecond precision. `ActivityContract` and `ActivityClaimOrderContract` exercise this index. |
+| `ExpressionHintIndex` | Seed-backed `DummyHints` → `CorpusExpressionHintIndex` over `MemoryExpressionHints` | **Whole**: authorized live head metadata and generated tags, owner reports and collector assignment, and scoped job descriptions are read from the archive. Candidates are bounded and ordered by fold, then by their stored value. `ExpressionHintsContract` exercises the product index, including a live ingest. |
+| `CollectorProgressStore` | `DummyCollectorProgressStore` in `CollectorProgressTest.scala` → the archive's `collectors` port | **Whole**: enabled-owner admission, per-owner capacity and monotone sequences are checked in one write unit. `status` reads the reports Activity and hints use, under the archive's lock. `CollectorProgressContract` covers authority and report rules. |
+| `AccessEpochs` | `DummyArchive` in `ArchiveContract.scala` → `MemoryArchive` | **Whole**: both reads take the account-unit nesting guard and fail on an unstarted archive; a committed effective indexing change advances both epochs in its account unit. `AccessEpochsContract`. |
 | `RunAuthorization` | `MemoryRunAuthorization.scala` → `MemoryRunAuthorization` | **Whole**: `capture`/`verify` use the shared monitor, live browser authority and security epoch. `RunAuthorizationContract`. |
-| `Auth` | `MemoryStore.auth` in `StoreAdapter.scala` → `Auth.over` in `MemoryStorage` | **Stand-in** where the account units and owner mutations below refuse indexing and profile switches. The ordinary credentials use the same auth logic as the product. `CredentialsContract`, `OwnerMutationsContract`; no separate contract of `Auth.indexing`. |
-| `AccountUnits` | `MemoryAccountUnits.scala` → `MemoryAccountUnits` | **Stand-in**: `UnitStore.indexing` explicitly refuses. Return live `IndexingPreferences` for Chronicle: read and write the archive's owner choices, including the user choice and admin override with the configured default, in the account unit, with rollback and the archive's security/indexing epoch changes. `IndexingReadPolicyContract` and `AccessEpochsContract` currently set preferences by fixture hooks; `CredentialsContract` covers the account units. No case pins this refusal. |
-| `OwnerMutations` | `MemoryAccountUnits.scala`, `MemoryOwnerMutations.scala`, `DummyArchive` → `MemoryAccountUnits`, `MemoryOwnerRows`, `MemoryArchive` | **Stand-in**: `profileSwitchPlan` and `OwnerUnit.profileSwitch` refuse. Read current target and verified same-space destination, bind preview to target/epoch, then atomically compare, advance the target, supersede unfinished jobs of other profiles and receipt the request without backfill. A rolled-back purge restores the entire source, including its run continuations. `OwnerMutationsContract`; profile-switch HTTP behavior is currently PostgreSQL-only (`OwnerProfileSwitchHttpTest`). The coordinator authorized revising the `OwnerMutationsDummyTest` case “in memory the profile switch is refused by name…” when implemented. |
+| `Auth` | `MemoryStore.auth` in `StoreAdapter.scala` → `Auth.over` in `MemoryStorage` | **Whole**: credentials, indexing transactions and owner mutations use the live archive. `CredentialsContract`, `AccessEpochsContract` (through `Auth.indexing`), and `OwnerMutationsContract`. |
+| `AccountUnits` | `MemoryAccountUnits.scala` → `MemoryAccountUnits` | **Whole**: `UnitStore.indexing` reads and writes the archive’s live user choice and admin override with the configured default; it rolls back both choices and epochs with the account unit. `CredentialsContract`, `IndexingReadPolicyContract` and `AccessEpochsContract`. |
+| `OwnerMutations` | `MemoryAccountUnits.scala`, `MemoryOwnerMutations.scala`, `DummyArchive` → `MemoryAccountUnits`, `MemoryOwnerRows`, `MemoryArchive` | **Whole**: the profile switch verifies a same-space destination, binds the preview to the target and its epoch, and changes the target, supersedes unfinished jobs of other profiles and records the receipt in one unit without backfill. The unit rolls back these writes on failure; a repeated request gets its receipt. A rolled-back purge restores the entire source, including its run continuations. `OwnerMutationsContract`; profile-switch HTTP behavior is currently PostgreSQL-only (`OwnerProfileSwitchHttpTest`). |
 | `OwnerReindex` | `DummyArchive` in `ArchiveContract.scala` → `MemoryArchive` | **Whole**: a refused ingest contributes no head to a rebuild preview; apply changes the target, jobs and rebuild record together or not at all. `OwnerMutationsContract`, `OwnerProfileContract`, `RebuildRetirementContract`. The finite other-store operation bound is not a memory-store contract. |
 | `JobClaims` | `DummyArchive`, `MemoryClaims.scala` → `MemoryArchive`, `MemoryClaims` | **Whole** for the existing queue and claim order. Claim rule/order contracts. Worker holds are tracked in the `WorkerArchive` row. |
 | `IndexCheckpoints` | `DummyArchive`, `MemoryPublications.scala` → `MemoryArchive`, `MemoryPublications` | **Whole**: a refused annotation acceptance keeps the prior checkpoint, partials and chain marker. Checkpoint, annotation attempts/continuation, published-decision, reuse and worker recovery contracts. |
 | `StorageMaintenance` | `DummyArchive`, `MemoryPublications.scala`, `MemoryUploads.scala` → `MemoryArchive` and those helpers | **Stand-in** for `pruneCandidates`, a no-op until literal aids are stored. Purge releases the tombstoned head’s files and messages, and the attempt’s base and staging data, without losing the tombstone or replay metadata. `StorageMaintenanceContract` and `SearchMaintenanceContract` cover cleanup, erasure and retirement; `tune` is correctly a no-op without engine tuning. |
-| `ArchiveLifecycle` | `DummyArchive` in `ArchiveContract.scala` → `MemoryArchive` | **Stand-in**: `start` reconciles users/tokens, fills claim order and retargets jobs, but does not bind an adopted embedding manifest for Models; `imperativeAccountsSealedByAnotherKey` explicitly refuses. `reseedClaimOrder` refuses `migration-required` before the first successful start. Count imperative rows by stored key id, not by whether they are active. `ArchiveLifecycleContract` and `EmbeddingSpaceStartContract` cover the start; no shared contract case exercises the key count, and `AccountHttpTest` compares the PostgreSQL key count. |
+| `ArchiveLifecycle` | `DummyArchive` in `ArchiveContract.scala` → `MemoryArchive` | **Stand-in**: `start` reconciles users/tokens, fills claim order and retargets jobs, but does not bind an adopted embedding manifest for Models. `reseedClaimOrder` refuses `migration-required` before the first successful start. The wrong-key diagnostic counts all stored imperative accounts, regardless of status. `ArchiveLifecycleContract` covers the account diagnostics and start; `EmbeddingSpaceStartContract` also covers start. |
 | `ModelMeasurements` (feeds `ServingModels` / `ModelsMount`) | None → no product implementation or accessor | **None**. Supply readings/recording units, adopted manifest/history, and probe/rebuilding from actual published piece counts and current eligible jobs by embedding space. Reuse shared `MemoryModelReadings` and `MemoryManifestLedger`. No Chronicle store contract; `ModelReadingsContractTest` and `ModelsPlaneContract` are shared; `ModelMeasurementsTest`, `ModelGraphTest` and `ModelsMountTest` cover the current PostgreSQL wiring. |
 
-**Required change outside Chronicle for completion (authorized).** Add a read-only
-`imperativeAccountsSealedByAnotherKey(rows: MemoryAccountRows,keyId: String): Int` in a new
-`shared/service-auth/src/main/scala/ponygirls/auth/MemoryAccountLifecycle.scala`. Count all stored imperative rows
-whose `totp.keyId` differs, like `MongoAccountLifecycle` and `ClickHouseAccountLifecycle`; read under the caller's
-unit. No existing shared account file needs to change. The shared memory model/manifest implementations are already
-available; graph/configuration selection and the dashboard's storage-neutral assembly are not part of this promotion. The
-selection unit must avoid `Main`'s current `awaitDatabase` / `EmbeddingLedger.saved` preflight for memory, supply the
-resolved catalog, and call `lifecycle.start` before serving. `ServingModels` currently takes the PostgreSQL-specific
-`ModelMeasurements` directly; allow memory wiring to consume the neutral readings, history and probe surfaces.
+**Change outside Chronicle.** `shared/service-auth/src/main/scala/ponygirls/auth/MemoryAccountLifecycle.scala`
+provides the read-only wrong-key count over the caller's memory account unit. `MemoryAccountLifecycleSuite` covers
+active, pending and disabled rows. Shared memory model/manifest implementations exist but Chronicle's memory store
+does not wire them or mount `ServingModels`.
 
 **Units of work.** One reentrant archive lock guards archive, accounts, authorization, queues, uploads and epoch
 state. A write unit takes an undo snapshot under that lock: immutable values are shared, mutable records and
 collections are saved by value. Archive-wide writes save the sources, revisions, jobs, their continuations and
-checkpoints, publications, uploads, owner rows and epochs together. Queue units, annotation, upload parts and publication batches use the same mechanism for the rows they can change; the account library saves its rows inside the archive unit, including at a
-savepoint. A throw restores the entry state. Uploads return their explicitly recorded refusals from the unit, and
-only then raise them to the caller. A failed claim take leaves the earlier supersession unit committed. A failed
+checkpoints, publications, uploads, owner rows, collector reports and epochs together. Queue units, annotation, upload parts,
+publication batches and report updates use the same mechanism for the rows they can change; the account library saves its
+rows inside the archive unit, including at a savepoint. A throw restores the entry state. Uploads return their explicitly
+recorded refusals from the unit, and only then raise them to the caller. A failed claim take leaves the earlier supersession unit committed. A failed
 publication batch keeps none of that batch, including text vectors and references, but leaves earlier completed
 parts staged and does not publish them. Read admission can reenter the archive, so the session
-reads retain immutable values before the callback. Epoch reads refuse a nested account unit. Worker holds bound lock acquisition by
-the caller’s deadline and undo a record if its unit runs out of time before commit. Collector progress still has its own lock, so Activity cannot promise a
-joint snapshot.
-Synthetic sharing, seeded Activity/hints, planted rows and lineage, observers, injected failures and the controllable
+reads retain immutable values before the callback. Separate archive calls refuse to enter an open account write, and
+epoch reads refuse any nested account unit. A deployment start installs its indexing default beside its profiles, so
+account writes, reads and claims use the same default. Worker holds bound lock acquisition by
+the caller’s deadline and undo a record if its unit runs out of time before commit. Activity, hints and collector status
+read the archive's state under that same lock and refuse same-thread entry from an open write of that state. Activity
+samples the archive clock before copying rows; generated-tag hints also recheck the indexing epoch before returning.
+Synthetic sharing, the planting of Activity/hint fixtures and lineage, observers, injected failures and the controllable
 test clock remain in test sources, using internal extension points. None of the production ports require test code.
 
 ## Storage on ClickHouse
@@ -284,9 +316,8 @@ records and holds, the annotation ledger and the accepted work of a run), and A3
 in parts and made the source's published one by one unit, incremental versions of a lineage, the passages and chunks
 a view reads, retirement, and the upkeep of what publications leave; and the first part of A4b, search: the rows a
 published generation contributes to it, the lexical rule and the port `SearchIndex` under a scope of sessions (the
-archive index is the second part, A4b-2). **No configuration selects it and `Main`
-does not name it**: PostgreSQL is the
-only store a deployment can run on until the design's slice A7. Its code names no PostgreSQL class, `java.sql` type
+archive index is the second part, A4b-2). `storage: clickhouse` is refused; see [Selecting a store](#selecting-a-store).
+Its code names no PostgreSQL class, `java.sql` type
 or SQL of PostgreSQL. A server on it would have no Models view (`docs/operations.md`, "The Models view"): the store
 of the models' readings and the ledger of adopted manifests are not built for it, so its wiring has to bind the view
 absent (`ModelsMount.Absent`): no route, no loop that writes readings, and the dashboard's Activity section is the
@@ -732,13 +763,13 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     `indexed-view-retired`, only under the marker `retired` of its row, which the switch of an explicit rebuild's
     publication sets for every other generation of its source (A5: no run of this store is a rebuild's yet, so only
     the suites' fixture sets it; a reader's unit reads the marker with the view it selects). **What a pass leaves
-    for the engine's collection**, which is not run here: the superseded versions and tombstones of the rows it
+    for the separate collection step**: the superseded versions and tombstones of the rows it
     deleted or rewrote, and the staged rows under stages that no row names any more (of a deleted staged generation,
     of a part whose record never committed, of discarded pieces, and the vectors of a replaced lineage). Not
     unnamed: the vectors of the pieces that a later version of a lineage wrote again, which share a stage with
     vectors that the latest version reads, until the lineage is replaced. The other steps have no work on this store
-    as built, except for `deletePurged` (below): there is no candidate mask, uploads are not built, and `tune` does
-    not run the engine's collection.
+    as built, except for `deletePurged` (below): there is no candidate mask, uploads are not built, and `tune` stays
+    a no-op; physical collection runs separately from logical upkeep.
   - **The passages and chunks of a view** (`Generations`): `pageChunks`, `passages` and `passageSpans` read what a
     version of a lineage holds by one statement each, which joins the lineage's segments valid at the version, the
     recorded parts of their origins and the staged table, and compares each row's point with both ranges. Both joins
@@ -1182,17 +1213,50 @@ generation and retirement cursor until its dependent keys are gone. The next pas
 retirement and sweep work leaves purged sources to this queue. Future uploads and raw-file work can add a bounded file
 step to `PurgedSources.eraseSource` before the entry is retired without changing the purge's admission gate.
 
-**Physical removal is not scheduled.** Chronicle's ClickHouse `tune` is still a no-op; neither it nor any other
-Chronicle step runs `engine.collect`. Even after `deletePurged`, physical versions and staged payloads remain in
-ClickHouse without a separate collection pass. For a future operator-run pass with the necessary grants, control
-versions become eligible when the floor reaches their logical deletion (production horizon 10 minutes); staged
-rows also need every retained naming version removed and their stage below the recorded stage floor (normally two
-hours behind the server clock). With in-flight staging this is not a deadline measured from the purge commit.
-`ChronicleTables.all` declares the content, publication, checkpoint and vector tables for that pass (the caller
-must supply all registered vector dimensions). A successful pass rewrites affected active parts; reclaiming their inactive copies is subject to
-ClickHouse's part cleanup, not the mutation receipt or the logical erasure result. An operator can check latest
-nondeleted `ch.purgeq` keys, the collection floor and pass results, `system.mutations`, and the active/inactive
-parts; an empty queue alone proves no disk erasure.
+**Physical removal.** `ClickHouseStorage.collect(logger)` runs one pass on the writer's engine: `control` and
+all staged tables in `ChronicleTables.all`, including vector dimensions registered by previous deployments. It is
+separate from `StorageMaintenance.tune`: even a persistent collection failure (such as missing privileges) must not
+prevent `sweepStaged` and `retire`, and a pass can keep running mutations long after the `tune` contract's bounded
+units. The wiring that makes the store selectable must schedule the pass in the writing process, once per
+`ClickHouseStorage.collectionInterval` (one control horizon, ten minutes or ten logical maintenance ticks, rather
+than rewriting parts every minute), log failures without stopping upkeep or the next invocation, and release the
+collection loop before closing its engine. The pass already logs; the scheduled caller should consume its error
+without logging the exception or its data again. An operator command at that wiring must invoke the same step,
+report failure with unsuccessful exit status, and not run a separate collector beside the serving one. The engine
+serializes passes on one engine; it does not coordinate collectors in different processes.
+
+A successful pass logs `Collected.line`. If the floor unit loses every attempt, the engine collects at the recorded
+floor and the line reports the conflicts. A table with an ended or unfinished mutation gets no further deletes in
+that pass; the other tables are still processed and the line is logged as incomplete. A failed statement stops the
+pass at that point (sent mutations are not rolled back). The first floor write after a server restart can fail
+`Unavailable` for an already registered writer; the next scheduled pass can register anew. Failures are logged by
+class, without server text or row data. A privilege failure names every missing grant before the engine records a
+floor: collection needs `ALTER DELETE` on the database's tables and `SELECT ON system.mutations`. No provider grant
+changes are made (owner decision Q565).
+
+The purge first hides the session; `deletePurged` then writes its remaining logical deletes. A control version
+can go once the slot floor reaches a newer version of that key (ten-minute horizon); the delete itself can go
+once it is alone at or below the floor. A stage can go as soon as the pass has removed every version naming it
+and its stamp is below the stage floor (two hours behind the server clock in production); an unnamed stage need
+not wait for logical cleanup. These conditions can be met before the rest of the source is eligible. The tombstone,
+source identity reservation and digest-only replay receipts remain. From purge, the time to finish reclaiming the
+whole source from active parts is `max(C + 10 min, S + 2 h) + W + R`: `C` is time to finish logical cleanup,
+`S` is the latest relevant stage's stamp relative to purge, `W` is the wait for the next successful pass
+and `R` is that pass's time to finish the deletes. For stages stamped by purge, cleanup by the next minute tick
+and a successful pass at the first opportunity, the worst scheduling window is 130 minutes plus pass time
+(`max(1 + 10, 120) + 10` minutes). There is no hard wall-clock maximum: ongoing staging, long cleanup, failed
+passes, unfinished mutations and delayed starts can add time. Removal from active parts is not a guarantee of disk
+erasure: ClickHouse reclaims inactive copies separately. Check `ch.purgeq`, the collection floor and pass results,
+`system.mutations`, and the active/inactive parts; an empty queue alone proves no disk erasure.
+
+Only the floor's unit competes for a write slot. In one process it queues with the writers. In another process a
+writer that loses can be told `conflict-with-writer` when the slot resolves to the pass (Worker repeats a claim or
+publication unit; HTTP repeats an ingest from its first read). If a constraint refuses the block or its deadline
+elapses without resolution, the normal constraint failure or `outcome-unknown` applies instead. An admitted
+snapshot at or above the floor keeps its rows, including stages still named by that snapshot, subject to the
+engine's slot-token invariant (see “What remains believed” in `shared/clickhouse-runtime/README.md`); a snapshot
+below the floor is refused rather than answered with a partial read. The engine's restart behavior is not a
+power-loss durability guarantee for mutations.
 
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. The owner's mass retry of its failed
 jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
@@ -1229,9 +1293,8 @@ design's 5.3, which waits for the owner's answer to Q-C8;
 the archive index (A4b-2: `browse`, `sourceSearch`, the lookup by a producer's session id; the head's description,
 `ch.srcby`, holds no sort key yet; the search index is built, "`SearchIndex`" above); uploads and raw files (A6), so no
 ingest is refused `upload-busy` and a revision's raw is read by the suites' fixture alone; the configuration that
-selects the store, the wiring and the native image (A7); collection of what is replaced or unnamed (the engine's:
-the stages of a failed ingest and the values staged for a unit that did not commit stay in their tables, and so
-does every earlier version of a job's rows).
+selects the store, the wiring and the native image (A7), including the serving schedule and operator command for
+physical collection.
 
 **Tests.** `nix develop .#chronicle --command chronicle/scripts/test-clickhouse.sh` (the part `clickhouse` of
 `scripts/test.sh`; the check `chronicle-clickhouse-jvm`, a member of `verify-chronicle`) runs the suites whose names
@@ -1400,7 +1463,7 @@ implementation of the rejected operation.
 | `IndexCheckpointsTest.scala` | 85 | — |
 | `JobHoldsTest.scala` | 89, 275 | 228 (R) |
 | `MessageContextTest.scala` | 212, 220 | — |
-| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 466, 533, 565, 589 | 253, 312, 360 (B); 389, 410, 423, 449 (R); 482 (U); 649, 693, 750, 778, 791, 816, 869, 902 (M); 711, 842, 882 (M, S) |
+| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 466, 533, 565, 589 | 253, 312, 360 (B); 389, 410, 423, 449 (R); 482 (U); 696, 740, 797, 825, 838, 863, 916, 949 (M); 758, 889, 929 (M, S) |
 | `ProviderHoldTest.scala` | 366, 378, 436, 443 | 451 (B) |
 | `PublicationTest.scala` | 316, 449 | 346, 431 (R); 394 (R, L) |
 | `RawStoreTest.scala` (no leg) | — | 78, 111, 134, 173, 193, 224, 244, 262, 282, 298, 320, 372, 416, 437 (X) |
@@ -1551,8 +1614,7 @@ account units, run authorization, owner mutations with the rebuild and the mass 
 index, `SearchIndex.embeddingProgress`, the rule of a second registered
 embedding space, the removal of the embedding parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
-**No configuration selects it and `Main` does not name it**:
-PostgreSQL is the only store a deployment can run on.
+`storage: mongodb` is refused; see [Selecting a store](#selecting-a-store).
 
 ```scala
 // One store for a process and a database.

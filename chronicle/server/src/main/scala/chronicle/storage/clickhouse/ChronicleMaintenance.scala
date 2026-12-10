@@ -8,7 +8,7 @@ import ponygirls.clickhouse.{Columns, KeyRange, Parameter, ReadLimits, ReadView,
 /** What publications leave to remove, removed in bounded units (`SessionArchive.retire`; `sweepStaged` and `retire`
   * of `StorageMaintenance`; the design's 2.4, Retirement, and 3.1). Every removal here is a logical delete or a
   * rewrite of a row of `control`: the rows are absent from the unit's slot on, and what they named is unnamed. The
-  * bytes are the engine's collection's, which is not run here: the superseded versions and the tombstones of the
+  * bytes go in a separate collection pass ([[ClickHouseStorage.collect]]): the superseded versions and the tombstones of the
   * rows this deletes, and the staged rows of the stages that no row names any more (the passages, spans, Context
   * spans, pieces and vectors of a deleted staged generation; the vectors of a replaced lineage).
   *
@@ -104,7 +104,7 @@ private[clickhouse] final class Retiring(storage: StorageUnits, bound: Int, byte
   }
 }
 
-/** Logical upkeep. Chronicle does not schedule the engine's physical collection pass. */
+/** Logical upkeep, independent of the engine's physical collection pass. */
 private[clickhouse] final class ClickHouseMaintenance(retiring: Retiring, purged: PurgedSources) extends StorageMaintenance {
   def pruneCandidates: IO[Unit] = IO.unit
   def deletePurged: IO[Unit] = purged.complete()

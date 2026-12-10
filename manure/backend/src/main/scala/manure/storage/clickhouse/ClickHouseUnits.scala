@@ -124,7 +124,7 @@ private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: R
 private[clickhouse] final class ReadingUnit(val rows: UnitRows,val accounts: AuthReads)
 
 /** One unit of work of the storage that may write: the store's own rows as the unit has them, and the accounts. */
-private[clickhouse] final class WritingUnit(val rows: UnitRows,held: AuthTxn):
+private[clickhouse] final class WritingUnit(val rows: UnitRows,held: => AuthTxn):
   /** The accounts of the unit: [[manure.StoreAuthTxn]] over the account library's store of the unit's view. To ask
     * for them is a use of the unit: the fence is judged first, and a unit that it refuses is handed no accounts.
     * @throws StoreRefusal `root-binding-changed` where the fence refuses the unit, or has refused it */

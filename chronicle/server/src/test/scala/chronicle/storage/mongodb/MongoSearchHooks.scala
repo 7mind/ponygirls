@@ -63,6 +63,7 @@ trait MongoHintSeed {
     var heads = seed.heads.map(head => head.id -> head).toMap
     run(new HintFixture {
       val index: ExpressionHintIndex = storage.hints(ActivityClaimOrderView.of(config), Clock.fixed(HintTestData.now, ZoneOffset.UTC))
+      def ingest(owner: String, request: IngestRequest): chronicle.api.IngestReceipt = storage.ingest(owner, request)
       def sharing(reader: String, owner: String, enabled: Boolean): Unit = MongoAccountHooks.sharing(storage, owner, reader, enabled)
       def enabled(user: String, value: Boolean): Unit = storage.writing(Users.enable(_, user, value))
       def purge(id: UUID): Unit = MongoAccountHooks.purge(storage, id)

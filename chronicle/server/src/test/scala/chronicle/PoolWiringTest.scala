@@ -185,11 +185,11 @@ final class PoolWiringTest extends munit.FunSuite {
       // maxConnections 8: B 3 = a background admission of 2 + the renewal permit.
       val config=fixture.copy(databaseLimits=fixture.databaseLimits.copy(queueTimeout=1.second))
       val receipt=archive.ingest("a",Fixtures.snapshot())
-      val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+      val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
         make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
         make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
       })
-      ChronicleInjector().produceGet[RuntimeServices](module).use(services => IO.blocking {
+      PostgresTestGraph.produce[PostgresTestServices](module).use(services => IO.blocking {
         val executor=Executors.newCachedThreadPool(); val release=new CountDownLatch(1)
         try {
           latched(executor,release,2)(f => services.database.background.transaction(f))
@@ -231,14 +231,14 @@ final class PoolWiringTest extends munit.FunSuite {
         val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic")); val owner=auth.browser(cookie)
         def token(scope: Scope): String = auth.mutate(owner,ClientEnvelope(UUID.randomUUID(),Operation.MintToken(s"pool-$scope",List(scope)))).asInstanceOf[Result.Token].result.secret.get
         val (ingest,read)=(token(Scope.Ingest),token(Scope.Read))
-        val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef {
+        val module=PostgresTestGraph.module.overriddenBy(new ModuleDef {
           make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config))
           make[Database].fromValue(db)
           make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO]))
           // No session recheck during the test: a WS operation's own answer is observed.
           make[Http.SocketLiveness].fromValue(Http.SocketLiveness(10.seconds,60.seconds,10.seconds,60.seconds))
         })
-        ChronicleInjector().produceGet[RuntimeServices](module).use(services => (for {
+        PostgresTestGraph.produce[PostgresTestServices](module).use(services => (for {
           plane <- services.http.accountPlane
           _ <- EmberServerBuilder.default[IO].withHost(Host.fromString("127.0.0.1").get).withPort(Port.fromInt(port).get).withHttpWebSocketApp(ws => services.http.routes(ws,plane).orNotFound).build
           client <- cats.effect.Resource.make(IO(JClient.newHttpClient()))(c => IO.blocking(c.close()))

@@ -7,11 +7,11 @@ import haystack.domain.{Fault, ItemMetadata, QualifiedId}
 import haystack.query.{Search, SearchInput, SearchSort}
 import haystack.retrieval.{HaystackRetrieval, ProjectionPolicy}
 import haystack.storage.ClickHouseStorageAdapter.{Observed, Store}
-import haystack.storage.clickhouse.{ClickHouseItemRepository, ClickHouseProjection, ClickHouseStorage, HaystackKinds}
+import haystack.storage.clickhouse.{ClickHouseItemRepository, ClickHouseProjection, ClickHouseStorage, HaystackKinds, StoreCollection}
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.IndexingPolicy
-import ponygirls.clickhouse.{Columns, Engines, Fault as WireFault, FaultProxy, Row, TestDatabase}
-import ponygirls.retrieval.RetrievalMode
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, Engines, Fault as WireFault, FaultProxy, Row, StagedRow, StagedValue, TestDatabase}
+import ponygirls.retrieval.{EmbeddingSpace, RetrievalMode, RetrievalProfile}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -141,35 +141,81 @@ final class ClickHouseItemsTest extends ContractSuite {
     }
   }
 
-  // Real time against the server's clock, with horizons of seconds: the engine's collection pass removes what is older
-  // than four seconds, and the chunks of a stage that no row names once the stage is eight seconds old.
-  test("a collection pass in the middle of the store's work: the items' search and the recorded writes answer as before it, what no unit can read is gone, and commits go on") {
-    run(ClickHouseStorageAdapter.collecting(2.seconds, 4.seconds).use { case (db, store) =>
-      val words = Vector("word1", "changed1", "changed2", "word3", "word6", "absent")
+  // The slot and stage floors use the server's clock. An early pass does not remove a recent delete or stage.
+  test("collection removes superseded versions and a purged projection after their horizons without changing reads") {
+    val horizon = 5.seconds
+    run(ClickHouseStorageAdapter.collecting(2.seconds, horizon).use { case (db, store) =>
+      val collect = new StoreCollection(store.engine, Activity)
+      val words = Vector("word1", "changed1", "changed2", "word3", "word4", "word6", "absent")
+      val oldSpace = EmbeddingSpace("historical", "v1", 3, true, "", "", "cosine")
+      val oldVectors = ClickHouseStorage.index(Some(RetrievalProfile(oldSpace, Policy.id)), IndexingPolicy.defaults).tables.find(_.name == "retrieval_vectors_3").get
+      def vectorRows: IO[Long] = IO.blocking(db.rows("SELECT count() AS n FROM retrieval_vectors_3").head.whole("n"))
+      def itemVersions: IO[Long] = IO.blocking(db.rows(s"SELECT count() AS n FROM control WHERE kind = '${HaystackKinds.Item}'").head.whole("n"))
+      def purgedChunk: IO[Long] = IO.blocking(db.rows("SELECT count() AS n FROM retrieval_chunks WHERE position(body, 'word4') > 0").head.whole("n"))
       for {
         storage <- started(store)
         _ <- (1 to 6).toVector.traverse_(i => storage.items.commit(op(s"p:item$i", 0, doc(title = s"word$i")), Alice, Now))
-        // New revisions of two items: their earlier rows and heads are superseded, and their earlier chunks named by nothing.
         _ <- storage.items.commit(op("p:item1", 1, doc(title = "changed1")), Alice, Now)
         _ <- storage.items.commit(op("p:item2", 1, doc(title = "changed2")), Alice, Now)
+        _ <- storage.index.unit(_.purge("p:item4"))
+        _ <- store.engine.createTables(List(oldVectors))
+        _ <- store.engine.staging { staging =>
+          staging.open(oldVectors, "historical", "unnamed").insert(List(StagedRow(0, List(StagedValue.Vector(Vector(1.0f, 0.0f, 0.0f))))))
+        }
+        deleted <- store.engine.read(_.head)
+        early <- collect.once
+        _ = assert(early.floorAfter < deleted, early.line)
+        _ <- purgedChunk.map(n => assert(n > 0L))
+        earlyVectors <- vectorRows
+        _ = assertEquals(earlyVectors, 1L)
         before <- words.traverse(found(storage, _))
         written <- store.recordedWrites
-        held <- chunks(db)
-        _ <- IO.sleep(8500.millis)
-        done <- store.engine.collect(ClickHouseStorage.index(None, IndexingPolicy.defaults).tables)
+        held <- (chunks(db), itemVersions).tupled
+        _ <- IO.sleep(horizon * 2 + 500.millis)
+        done <- collect.once
         after <- words.traverse(found(storage, _))
         again <- store.recordedWrites
-        left <- chunks(db)
+        left <- (chunks(db), itemVersions, purgedChunk, vectorRows).tupled
         _ <- storage.items.commit(op("p:item3", 1, doc(title = "changed3")), Alice, Now)
         _ <- storage.items.commit(op("p:item7", 0, doc(title = "word7")), Alice, Now)
         later <- Vector("changed3", "word7", "word3").traverse(found(storage, _))
       } yield {
-        assertEquals(before, Vector(Nil, List("p:item1"), List("p:item2"), List("p:item3"), List("p:item6"), Nil))
+        assertEquals(before, Vector(Nil, List("p:item1"), List("p:item2"), List("p:item3"), Nil, List("p:item6"), Nil))
         assertEquals((after, again), (before, written))
-        assertEquals((done.ended, done.unfinished, done.floorAfter > 0), (Nil, Nil, true))
-        assert(done.superseded.getOrElse(HaystackKinds.Item, 0L) >= 2 && done.superseded.getOrElse(SourceRows, 0L) >= 2, done.line)
-        assertEquals(held - left, done.staged.getOrElse("retrieval_chunks", 0L), done.line)
+        assertEquals((done.ended, done.unfinished, done.floorAfter >= deleted), (Nil, Nil, true))
+        assertEquals((held._2, left._2, left._3, left._4), (8L, 6L, 0L, 0L))
+        assertEquals(done.staged.getOrElse(oldVectors.name, 0L), 1L)
+        assertEquals(done.superseded.getOrElse(HaystackKinds.Item, 0L), 2L)
+        assert(held._1 > left._1, done.line)
+        assertEquals(held._1 - left._1, done.staged.getOrElse("retrieval_chunks", 0L), done.line)
         assertEquals(later, Vector(List("p:item3"), List("p:item7"), Nil))
+      }
+    })
+  }
+
+  test("a collection pass can take the slot of a writer in another process; that writer is told it lost and nothing of it exists") {
+    run(ClickHouseStorageAdapter.processes(1).use { case (db, stores) =>
+      val store = stores.head._1
+      ClickHouseEngine.resource(EngineConfig.production(db.endpoint)).use { writer =>
+        val (opened, release) = (new CountDownLatch(1), new CountDownLatch(1))
+        val kind = "test.collection.writer"
+        started(store) *> writer.write { view =>
+          view.put(Row(kind, "a", "not committed", Columns.empty))
+          opened.countDown()
+          Engines.await(release)
+        }.attempt.background.use { answer =>
+          for {
+            _ <- IO.blocking(Engines.await(opened))
+            pass <- new StoreCollection(store.engine, Activity).once.guarantee(IO(release.countDown()))
+            written <- answer.flatMap(_.embedNever)
+            row <- store.engine.read(_.get(kind, "a"))
+          } yield {
+            assertEquals(pass.floorConflicts, 0)
+            assert(pass.stageFloor > 0)
+            assertEquals(written.left.toOption.flatMap(StorageFailure.classOf), Some(StorageFailureClass.ConflictWithWriter))
+            assertEquals(row, None)
+          }
+        }
       }
     })
   }
@@ -222,7 +268,7 @@ final class ClickHouseItemsTest extends ContractSuite {
     }
   }
 
-  test("a store of layout 2, whose index has no layout row, is taken to layout 3 by migrate, which lays the index out in the same unit; made again it writes nothing") {
+  test("a store of layout 2, whose index has no layout row, is taken to the current layout by migrate, which lays the index out in the same unit; made again it writes nothing") {
     one { (store, wire) =>
       val storage = store.open(Policy, None, IndexingPolicy.defaults)
       val index = base64(HaystackStorage.IndexNamespace)

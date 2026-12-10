@@ -49,7 +49,9 @@ private[clickhouse] object BlabberKinds {
     * largest body ([[StoreLayout]]). The first layout, 1, held the bucket alone; no binary wrote 2, which the suites
     * hold as a layout to refuse. A store of another number is refused, the first one too: nothing was deployed on
     * it, so no step brings one over. */
-  val LayoutVersion = 3
+  // Layout 4 marks stores that can be collected. An older serving binary must not open one.
+  val LayoutVersion = 4
+  val BeforeCollection = 3
 }
 
 /** What a storage is built with besides its engine, its index and the rule of its callers' standing: the values of
@@ -214,12 +216,15 @@ private[clickhouse] object StoreLayout {
     "bucket" -> Json.fromInt(laid.bucket), "bodyBytes" -> Json.fromInt(laid.bodyBytes)).noSpaces, Columns.empty)
   /** What the layout row of a store of this layout holds; nothing for a store without the row. A row of another
     * layout, or one this binary cannot read, is refused. */
-  def laid(view: ReadView): Option[Laid] = view.get(BlabberKinds.Layout, BlabberKinds.LayoutKey).map { row =>
+  private def readLayout(view: ReadView): Option[(Int, Laid)] = view.get(BlabberKinds.Layout, BlabberKinds.LayoutKey).map { row =>
     val fields = io.circe.parser.parse(row.body).toOption.flatMap(_.asObject).getOrElse(unknown)
     def whole(name: String): Int = fields(name).flatMap(_.asNumber).flatMap(_.toInt).getOrElse(unknown)
-    if (whole("layout") != BlabberKinds.LayoutVersion) unknown
     val laid = Laid(whole("bucket"), whole("bodyBytes"))
     if (laid.bucket < 1 || laid.bodyBytes < 1) unknown
+    (whole("layout"), laid)
+  }
+  def laid(view: ReadView): Option[Laid] = readLayout(view).map { (version, laid) =>
+    if (version != BlabberKinds.LayoutVersion) unknown
     laid
   }
   /** The bucket of a store of this layout; nothing for a store without the row. A row of another layout, or one this
@@ -229,10 +234,12 @@ private[clickhouse] object StoreLayout {
     * its record of the largest body to `bodyBytes` where that is larger. What the row holds afterwards. */
   def settle(view: WriteView, bucket: Int, bodyBytes: Int): Laid = {
     def written(laid: Laid): Laid = { view.put(row(laid)); laid }
-    laid(view) match {
+    readLayout(view) match {
       case None => written(Laid(bucket, bodyBytes))
-      case Some(found) if found.bodyBytes < bodyBytes => written(found.copy(bodyBytes = bodyBytes))
-      case Some(found) => found
+      case Some((version, _)) if version != BlabberKinds.LayoutVersion && version != BlabberKinds.BeforeCollection => unknown
+      case Some((version, found)) if version == BlabberKinds.BeforeCollection || found.bodyBytes < bodyBytes =>
+        written(found.copy(bodyBytes = found.bodyBytes.max(bodyBytes)))
+      case Some((_, found)) => found
     }
   }
 }

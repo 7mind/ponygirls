@@ -1226,13 +1226,14 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
   // Regression (UX-M4): source files downloaded instead of previewing; archives stay downloads behind an explicit card.
   // Specified: every type except HTML has a viewer page. Well-known names are text, media get a player, and a type
   // that is not listed is `unknown` (shown as text when its content is text, otherwise a download card).
-  test("file artifacts negotiate a viewer by type: text, media, archive card, unknown; HTML stays raw bytes") { run { (f,_) =>
+  // What a browser, a client that does not ask for HTML and a byte range are answered for each named file. `kind`:
+  // the viewer's marker, or None where the stored bytes are served raw. One case a kind of file, none uploading more
+  // than five names: the nineteen names in one case passed the 30-second bound of a case on the ClickHouse leg
+  // under host load.
+  private def negotiatesViewer(files: (String,Option[String])*): Unit = run { (f,_) =>
     val viewer = Some(java.nio.file.Path.of(sys.env("MANURE_SOURCE_ROOT"),"manure/web/viewer"))
     val h = app(f,_.copy(viewerDir=viewer))
-    Vector("summarise.py" -> Some("text"),"fix.diff" -> Some("text"),"Main.kt" -> Some("text"),"Makefile" -> Some("text"),"Dockerfile" -> Some("text"),
-      "LICENSE" -> Some("text"),".gitignore" -> Some("text"),"flake.lock" -> Some("text"),"demo.webm" -> Some("video"),"clip.MP4" -> Some("video"),
-      "tone.wav" -> Some("audio"),"bundle.zip" -> Some("archive"),"model.safetensors" -> Some("unknown"),"run-20261120" -> Some("unknown"),
-      "BUILD" -> Some("unknown"),"html" -> Some("unknown"),"page.html." -> Some("unknown"),"page.html" -> None,"PAGE.HTM" -> None).traverse_ { (name,kind) =>
+    files.toVector.traverse_ { (name,kind) =>
       val bytes = Exact.utf8("payload of " + name)
       for
         a <- f.artifacts.init(f.identity,InitUpload(name,ArtifactKind.File,Visibility.Public,Vector(ManifestEntry(name,false,bytes.length,SecretCodec.sha256(bytes))),None,Vector.empty,None,None))
@@ -1263,7 +1264,18 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
         }
       yield ()
     }
-  }}
+  }
+  test("file artifacts negotiate a viewer by type: text, by extension") {
+    negotiatesViewer("summarise.py" -> Some("text"),"fix.diff" -> Some("text"),"Main.kt" -> Some("text"),"flake.lock" -> Some("text")) }
+  test("file artifacts negotiate a viewer by type: text, by name") {
+    negotiatesViewer("Makefile" -> Some("text"),"Dockerfile" -> Some("text"),"LICENSE" -> Some("text"),".gitignore" -> Some("text")) }
+  test("file artifacts negotiate a viewer by type: media") {
+    negotiatesViewer("demo.webm" -> Some("video"),"clip.MP4" -> Some("video"),"tone.wav" -> Some("audio")) }
+  test("file artifacts negotiate a viewer by type: archive card") { negotiatesViewer("bundle.zip" -> Some("archive")) }
+  test("file artifacts negotiate a viewer by type: unknown") {
+    negotiatesViewer("model.safetensors" -> Some("unknown"),"run-20261120" -> Some("unknown"),"BUILD" -> Some("unknown"),"html" -> Some("unknown"),
+      "page.html." -> Some("unknown")) }
+  test("file artifacts negotiate a viewer by type: HTML stays raw bytes") { negotiatesViewer("page.html" -> None,"PAGE.HTM" -> None) }
   // Specified: the viewer page may load media of its own origin (audio and video players) and nothing else new.
   test("the viewer policy admits same-origin media; media files have media types on their raw URL") { run { (f,_) =>
     val viewer = Some(java.nio.file.Path.of(sys.env("MANURE_SOURCE_ROOT"),"manure/web/viewer"))

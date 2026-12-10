@@ -175,6 +175,14 @@ final class MongoContractStore(val config: Config, fixture: MongoFixture, limits
   def archive: SessionArchive & SessionReads = storage
   /** A storage over a store of its own on the same database, as a process started beside the first has one. */
   def opened(): SessionArchive = deployment(catalog)
+  override def under(declared: Config): ContractStore = {
+    if (IndexProfileCatalog.current(declared).preferred.embedding.id != catalog.preferred.embedding.id) super.under(declared)
+    else {
+      val process = new MongoContractStore(declared, fixture, limits, runtime)
+      process.lifecycle.start(process.declaration(declared), _ => ())
+      process
+    }
+  }
   def search: SearchIndex = storage
   def maintenance: StorageMaintenance = storage.maintenance
   /** The store's clock: the server's, as a unit reads it. */

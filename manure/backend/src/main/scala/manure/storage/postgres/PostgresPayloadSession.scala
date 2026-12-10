@@ -24,6 +24,8 @@ private[manure] final class PostgresPayloadSession(config: Config):
     Require(Jdbc.rows(c,"SELECT pg_try_advisory_lock(?,?)",LockClass,LockNamespace)(_.getBoolean(1)) == Vector(true),
       "payload-store-locked")
     c.setAutoCommit(false)
+    PostgresTransfer.requireActive(c)
+    c.commit()
     active = Some(c)
     lost = false
   }
@@ -53,7 +55,9 @@ private[manure] final class PostgresPayloadSession(config: Config):
     val c = active.getOrElse(throw DomainError("unavailable"))
     sanitized {
       try
-        if write then Jdbc.exec(c,"SET LOCAL synchronous_commit = on")
+        if write then
+          PostgresTransfer.requireActive(c)
+          Jdbc.exec(c,"SET LOCAL synchronous_commit = on")
         val result = body(c)
         c.commit()
         result

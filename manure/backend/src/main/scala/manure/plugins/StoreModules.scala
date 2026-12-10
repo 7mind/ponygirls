@@ -6,9 +6,9 @@ import distage.*
 import izumi.distage.model.definition.Lifecycle
 import java.time.Clock
 import manure.*
-import manure.storage.{RootLease,RootLeaseKind}
-import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHousePayloads,ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
-import manure.storage.mongodb.{MongoPayloads,MongoRootMigration,MongoStorage,RootBindingChanged}
+import manure.storage.{RootLease,RootLeaseKind,StoreImport}
+import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHousePayloads,ClickHouseRootMigration,ClickHouseStorage,ClickHouseTransfer,StoreCollection,StoreRefusal}
+import manure.storage.mongodb.{MongoPayloads,MongoRootMigration,MongoStorage,MongoTransfer,RootBindingChanged}
 import manure.storage.memory.{MemoryMetadata,MemoryPayloads,MemoryRootBinding,MemoryRootMigration,MemoryStore}
 import manure.storage.postgres.{PostgresPayloadSession,PostgresPayloads}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
@@ -23,9 +23,10 @@ final class StoreProcess(val lease: RootLeaseKind,val await: IO[Unit],val connec
   * serving graph, where it can use the connected store. The choice is resolved before any database or root I/O. */
 final class StoreFiles(val lease: Resource[IO,RootLease],val bindings: ModuleDef)
 final class StoreFault(val signal: IO[Nothing])
+private[manure] final class StoreCollector(val run: (IO[Unit],String => IO[Unit]) => IO[Nothing])
 /** The PostgreSQL-specific diagnostics used by the PostgreSQL integration suites. */
 final class PostgresDiagnostics(val database: JdbcTransactions,val search: PostgresSearch)
-private final class StoreInputs(val config: Config,val serving: Boolean)
+private final class StoreInputs(val config: Config,val serving: Boolean,val clickHouseLimits: EngineConfig => EngineConfig)
 
 object StoreModules:
   private def line(text: String): Unit = System.err.println("manure " + text)
@@ -34,6 +35,7 @@ object StoreModules:
     make[A].fromValue(value)
   }
   private def resource[A](value: Resource[IO,A]): Lifecycle[IO,A] = Lifecycle.makePair(value.allocated)
+  private val noCollector = new StoreCollector((_,_) => IO.never)
   private val noFault = new StoreFault(IO.never)
   private def fault(code: String): IO[Nothing] = IO.raiseError(DomainError(code))
   private def clickhouseConfig(config: Config): StoreConfig.ClickHouse = config.store match
@@ -62,13 +64,14 @@ object StoreModules:
     make[Option[PostgresDiagnostics]].from((database: JdbcTransactions,search: PostgresSearch) => Some(new PostgresDiagnostics(database,search)): Option[PostgresDiagnostics])
     make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
     make[StoreFault].fromValue(noFault).tagged(Files.Filesystem)
+    make[StoreCollector].fromValue(noCollector)
   }
 
   val clickhouse: ModuleDef = new ModuleDef {
     tag(Store.ClickHouse)
     make[StoreProcess].from { (inputs: StoreInputs) =>
       val section = clickhouseConfig(inputs.config)
-      val engine = ClickHouseEngine.resource(EngineConfig.production(section.endpoint))
+      val engine = ClickHouseEngine.resource(inputs.clickHouseLimits(EngineConfig.production(section.endpoint)))
       new StoreProcess(RootLeaseKind.Shared,IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,line)),
         engine.flatMap { connectedEngine =>
           val session = if inputs.config.files == Files.InStore then ClickHousePayloadSession.resource(connectedEngine).map(Some(_))
@@ -83,6 +86,9 @@ object StoreModules:
       val endpoint = clickhouseConfig(config).endpoint
       resource(ClickHouseEngine.resource(EngineConfig.production(endpoint)).map(engine => new ClickHouseRootMigration(engine,endpoint): RootMigrationStore))
     }
+    make[StoreImport].fromResource { (config: Config,root: RootLease) =>
+      resource(ClickHouseEngine.resource(EngineConfig.production(clickhouseConfig(config).endpoint)).map(engine => new ClickHouseTransfer(engine,config,root): StoreImport))
+    }
     make[ClickHouseStorage].from { (engine: ClickHouseEngine,root: RootLease,config: Config,session: Option[ClickHousePayloadSession]) =>
       new ClickHouseStorage(engine,root,config,Clock.systemUTC(),session)
     }
@@ -92,6 +98,12 @@ object StoreModules:
     make[Option[ModelMeasurements]].fromValue(None)
     make[Option[PostgresDiagnostics]].fromValue(None)
     make[Gate].fromEffect(() => Gate.shared)
+    make[StoreCollector].from { (engine: ClickHouseEngine,config: Config,root: Option[RootDirectories],provider: Option[RootAuthorityProvider]) =>
+      if config.files == Files.InStore then new StoreCollector((_,log) => log(StoreCollection.disabledLine) *> IO.never)
+      else
+        val files = root.getOrElse(throw new IllegalStateException("missing filesystem collection root"))
+        new StoreCollector(new StoreCollection(engine,config,files,provider).run)
+    }
     make[StoreFault].from { (engine: ClickHouseEngine,storage: ClickHouseStorage,session: Option[ClickHousePayloadSession]) =>
       val engineFault = engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault))
       val rootFault = storage.fenced *> IO.raiseError[Nothing](StoreRefusal(StoreRefusal.Reason.RootBindingChanged))
@@ -116,6 +128,9 @@ object StoreModules:
       val endpoint = mongoConfig(config).endpoint
       resource(MongoStore.resource(endpoint,MongoLimits.production,"manure").map(store => new MongoRootMigration(store,endpoint): RootMigrationStore))
     }
+    make[StoreImport].fromResource { (config: Config,root: RootLease) =>
+      resource(MongoStore.resource(mongoConfig(config).endpoint,MongoLimits.production,"manure").map(store => new MongoTransfer(store,config,root): StoreImport))
+    }
     make[MongoStorage].from((store: MongoStore,root: RootLease,config: Config) => new MongoStorage(store,root,config,Clock.systemUTC()))
     make[Metadata].from((store: MongoStorage) => store.metadata)
     make[SearchStore].from((store: MongoStorage) => store.search)
@@ -123,6 +138,7 @@ object StoreModules:
     make[Option[ModelMeasurements]].fromValue(None)
     make[Option[PostgresDiagnostics]].fromValue(None)
     make[Gate].fromEffect(() => Gate.shared)
+    make[StoreCollector].fromValue(noCollector)
     make[StoreFault].from((store: MongoStorage) => new StoreFault(store.fenced *> fault("root-binding-changed")))
   }
 
@@ -141,6 +157,7 @@ object StoreModules:
     make[Option[PostgresDiagnostics]].fromValue(None)
     make[Gate].from((permit: Semaphore[IO]) => Gate.single(permit))
     make[StoreFault].fromValue(noFault)
+    make[StoreCollector].fromValue(noCollector)
   }
 
   private val postgresFiles: ModuleDef = new ModuleDef {
@@ -211,15 +228,26 @@ object StoreModules:
     include(memory)
   }
   def process(config: Config,serving: Boolean,activation: Activation): IO[StoreProcess] =
+    process(config,serving,activation,identity)
+
+  private[manure] def process(config: Config,serving: Boolean,activation: Activation,clickHouseLimits: EngineConfig => EngineConfig): IO[StoreProcess] =
     CatsIOInjector().produceGet[StoreProcess](new ModuleDef {
       include(stores)
-      make[StoreInputs].fromValue(new StoreInputs(config,serving))
+      make[StoreInputs].fromValue(new StoreInputs(config,serving,clickHouseLimits))
     },activation).use(IO.pure)
 
   def migration(config: Config,activation: Activation): Resource[IO,RootMigrationStore] =
     val graph = CatsIOInjector().produceGet[RootMigrationStore](new ModuleDef {
       include(stores)
       make[Config].fromValue(config)
+    },activation)
+    Resource.make(graph.acquire)(graph.release).evalMap(inner => graph.extract(inner).fold(identity,IO.pure))
+
+  private[manure] def transfer(config: Config,activation: Activation,root: RootLease): Resource[IO,StoreImport] =
+    val graph = CatsIOInjector().produceGet[StoreImport](new ModuleDef {
+      include(stores)
+      make[Config].fromValue(config)
+      make[RootLease].fromValue(root)
     },activation)
     Resource.make(graph.acquire)(graph.release).evalMap(inner => graph.extract(inner).fold(identity,IO.pure))
 

@@ -96,6 +96,60 @@ One process uses one store. `files` independently selects where the artifact byt
   bytes disappear when the process ends.
   Changing either setting is not a data transfer.
 
+#### Transfer a filesystem deployment from PostgreSQL
+
+`manure-server migrate-store CONFIG.json` selects an empty dedicated `clickhouse` or `mongodb` database from
+`storage`, and reads the old PostgreSQL database from `database`. The command does not move bytes or create a
+new payload directory. Use the same `data_dir`, `files: filesystem`, an enforced root binding, and the same control
+directory and authority settings if present. `files: store` is refused; changing that option is not a workaround.
+For the operator's backup and cut-over procedure, see [Store cut-over](../README.md#store-cut-over).
+
+| State | Read from PostgreSQL | On the target |
+| --- | --- | --- |
+| Artifact, manifest, visibility, expiry, upload state | `MetadataReads` (artifact rows) | Carried exactly, including times, metadata, reservations and creator |
+| Chunk receipts and both kinds of grants | Metadata receipt and grant row readers | Carried; staged bytes stay in place, so acknowledged chunks can be resent or the upload can continue under the normal TTL and limits |
+| Values, edit state and history | `MetadataReads` and the edit row reader | Carried independently; the current values are not reconstructed by replaying edits |
+| Recoverable external passwords | `MetadataReads.externalPassword` | Carried, never printed; keep both databases and backups private |
+| Account state | `AccountExportSql` / `AccountTransfer` | Directory fingerprints, sessions, tokens, imperative users, enrollments, indexing preferences |
+| Payload identity and receipts | PostgreSQL root binding, offline import destination, applied root-identity receipt | Carried byte-exact under the same payload-root identity and authority; pending root-identity migration must be finished first |
+| Adopted embedding manifest | `PostgresManifestLedger.current` | Latest adoption, including source and adoption time; earlier adoptions stay in PostgreSQL |
+| Catalogue aids, grant lookup rows, search state | Artifact and grant records (not PostgreSQL projection rows) | Lookup rows derived during import; search sources/snapshots rebuilt on first `serve`. Search can take longer to start; embedding jobs run again and can use the configured provider |
+| Model measurements, payload tables, schema ledgers | Not transferred | PostgreSQL retains its model minutes, settled hours and adoption measurements; target adapters have no measurements store. Payload bytes remain on disk; target uses its own layout |
+
+The PostgreSQL source must be dedicated to the current Manure layout. Manure's own tables use their explicit
+schemas. The account, retrieval, model and runtime ledger tables follow the service role's PostgreSQL
+`search_path`: typically `manure` on a provisioned deployment, or `public` when the role has no schema of its own.
+Preflight refuses missing tables, foreign tables and any extra user table, including hidden copies in another schema.
+After retirement, each export page rechecks table resolution and the retirement triggers before reading rows.
+
+Preflight checks the source layout, stored receipts and the complete receipt set an unfinished upload would need
+(including the missing chunks) against the target's finish limit: 400,000 on ClickHouse, 20,904 on MongoDB. It
+refuses the first oversized artifact by ID before retirement, even if its current receipt count fits. Existing
+receipts of unfinished uploads must match the configured chunk size; keep the source's chunk size for the transfer.
+Finish or delete and restart a refused upload on the source before trying again. A ClickHouse
+manifest may use at most 16 MiB of UTF-8; a MongoDB artifact document must fit BSON's 16 MiB. MongoDB also
+checks the real projection and finish budget in a deliberately aborted unit for each artifact before retirement.
+Imports commit
+bounded pieces with their cursor: one artifact, one values set, one edit, one root/adoption, or at most 64 smaller
+rows. The command verifies counts and order-independent SHA-256 fingerprints of the transferred kinds through
+the target's own readers at one head; it does not compare the payload bytes, search results, projected lookup
+rows, measurement history or backend layouts. ClickHouse pins its committed head. MongoDB writes a fresh witness
+and waits for majority and journal acknowledgement before read-back; each page and the completing transaction
+check both the witnessed head and its identity. A reused numeric head after rollback cannot authorize completion.
+A rerun that finds the MongoDB target already complete reports it from a reading unit of the shared runtime, which
+answers only from majority-acknowledged state (`shared/mongodb-runtime/README.md`): a completion that a failover
+rolled back is not reported, and the rerun goes on from the reservation the target durably holds.
+
+The command holds the exclusive root lease. It validates and reserves the target while PostgreSQL is frozen,
+then installs retirement atomically. MongoDB confirms the matching reservation by a majority- and
+journal-acknowledged write even on resume; a reservation that disappears leaves PostgreSQL active. PostgreSQL's retirement blocks DML and truncate on the metadata, account,
+root, payload, retrieval/model and ledger tables. `serve` and `migrate` refuse before schema, account setup,
+recovery, worker or sweeper writes; root-identity apply and the store-backed payload session also check retirement
+before writes. `plan-root-identity` reads only. An incomplete target refuses startup. After read-back, one durable
+rename of `.manure-store-owner` selects the target instead of the retired source. The root always has one owner,
+although neither store is servable between retirement and verified completion. The root marker is independent of
+the portable root-identity marker: changing the physical identity is still a separate operation.
+
 `Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
 bounded offset reads and close, and remains readable after deletion.
 
@@ -171,7 +225,7 @@ reaches the frozen inventory length. An orphan pass spends at most 16 units (inc
 unit), with current metadata checked before each detach. If more work remains, it reports `CleanupIncomplete`
 after the last checkpoint commits. Startup continues immediately; a periodic sweep resumes on a later pass.
 Both get fresh known IDs. A refusal also leaves the last committed checkpoint to resume from. Disk space,
-including from unnamed failed INSERTs, is reclaimed only by engine collection, which no service schedules today.
+including from unnamed failed INSERTs, is not reclaimed with `files: store`; see [ClickHouse collection](#clickhouse-collection).
 
 The supported store file bound is **64 MiB (67,108,864 bytes)**, or `max_file_bytes` if lower. `GetCapabilities`
 reports that effective bound. A larger file is refused as `invalid-manifest` before staging any entry. Use
@@ -201,6 +255,64 @@ commit plus metadata and structure work, and ten payload reads for a sequential 
 artifact with no truncation history or open handles needs one detach, two index-pruning commits and one
 marker-removal commit after metadata deletion. For many files the cost sums across files (inventory pages are
 shared across the version); the request deadline and store throughput still govern total finish time.
+
+#### ClickHouse collection
+
+With `files: filesystem`, the serving process runs one pass ten minutes after startup and ten minutes after
+each pass ends. The floor update uses the serving engine's writer queue, alongside metadata, sweeper and indexing
+writes. Removal holds neither that queue nor the artifact gate. See the `manure collection` line on standard
+error for the slot and stage floors, conflicts, removed counts and `ended`/`unfinished` mutations. Partial or
+failed passes wait until the next interval; serving continues. After a ClickHouse restart, the first writer still
+registered with the old server can get `store-unavailable`; if that writer was the collector, it logs the
+failure and waits for the next interval. Shutdown drains an in-flight pass before releasing the engine and root
+claim. There is no single pass deadline: the ten-minute `deleteWait` cutoff applies to **each** mutation wait,
+plus polling and statement time. A pass has multiple waits per table and can outlast a supervisor's stop timeout.
+
+A pass reclaims old superseded versions, tombstones and headers in `control` (Manure, account and retrieval rows).
+It does not expire live grants or delete filesystem files; those are the service's own cleanup. For the `manure`
+index it also reclaims unnamed rows of `retrieval_chunks`, `retrieval_parked`, and all canonical
+`retrieval_vectors_<dimension>` tables found in this database, even from a retired profile. Production horizons
+are ten minutes for selecting the slot floor and one hour for admitting the recording of a stage; an unnamed
+stage becomes eligible after two hours. Both floors are recorded before removal. A reader below the slot floor
+fails, and the staged deletion keeps any stage still named by a remaining `control` row. See
+[the engine's guarantees and limitations](../../shared/clickhouse-runtime/README.md#collection).
+
+Run `manure-server collect-store CONFIG.json` for one pass, printing the same report to standard output. It does
+not migrate or initialize a store. It claims the configured physical root and any offline control directory,
+validates the store's ownership and transfer state, and refuses while a server or import holds that root. If
+the observed physical or portable binding cannot be matched (including `root_binding: {"mode":"unsafe-off"}`),
+the import is unfinished, or the layout is not current, it refuses with a fixed `code=config` line before
+collection writes. A filesystem-configured collector also checks the recorded payload placement before every
+pass and refuses a store with ClickHouse-backed bytes. Use the serving schedule to collect without stopping
+the server. A pass beside a writer that does not share the claim can lose every attempt at taking a slot; it
+then removes only at the recorded floor. A writer whose slot was taken gets `conflict-with-writer` when the
+engine confirms the conflict; its request is answered `503 unavailable` with `Retry-After`, and nothing of
+that metadata unit committed. A commit in doubt is not reported absent. Multiple hosts independently serving
+the same filesystem-backed store are not supported.
+
+A pass needs `ALTER DELETE` on `control` and each inventoried staged index table and `SELECT ON system.mutations`.
+Without them, both entry points report `stage=collect-store code=collection-not-permitted`, naming every missing
+privilege and saying deleted data stays until it is granted. The command exits nonzero. No floor or delete is
+written on that refusal. The managed provider's tenant identity deliberately holds neither mutation privilege
+nor access to `system.mutations`. Do not elevate it; use an isolated server where collection is required.
+
+**With `files: store`, collection is disabled for the whole database.** Serving logs
+`code=collection-store-payloads` once at startup, and `collect-store` fails nonzero with the same code before
+writing anything: it takes no writer lease, records no floor and sends no mutation. Superseded `control` rows
+and unreferenced `manure_payload_bytes` accumulate, including failed PUTs whose staged bytes never got a receipt.
+A deletion changes what can be read but does not free this disk space. There is no operator command to reclaim
+it until the fencing is built.
+
+A PUT stages bytes before publishing its piece names and receipt. Its normal action timeout is 30 seconds and
+its writer admits a commit within 60 seconds, but ClickHouse can judge that block and hold it while its slot is
+taken by another writer. After collection removes the old slot and its token and the stage is past the two-hour
+cutoff, the held block can still publish a receipt naming bytes that were removed. Moving or waiting past the
+floors alone does not fence that block.
+
+Separately, a standalone pass cannot guarantee exclusion merely by taking Manure's five-minute renewable payload
+lease. After a renewal failure the lease can expire while an uncancelable removal still waits for a mutation;
+the pass could then issue further deletes beside a newly admitted server. A future solution must fence such
+late publication and keep the necessary exclusion through the last delete, not just through admission to a pass.
 
 **PostgreSQL store payloads.** `manure.storage.postgres` contains the payload adapter; the existing PostgreSQL
 metadata adapter stays in `manure`. The `manure` migration ledger creates `payload_versions`, `payload_entries`
