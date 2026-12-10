@@ -75,8 +75,10 @@ enum SemanticScan {
   * `on(c)` is the same index as the backend-neutral [[RetrievalUnit]], `units(transactions)` as a [[RetrievalStore]];
   * the limits and the retry back-off are [[RetrievalUnit]]'s.
   */
-final class PostgresRetrieval private[postgres](val namespace: String,val profile: Option[RetrievalProfile],private[postgres] val candidatesPerLeg: Int,private[postgres] val scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)]) {
+final class PostgresRetrieval private[postgres](val namespace: String,val profile: Option[RetrievalProfile],private[postgres] val candidatesPerLeg: Int,private[postgres] val scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)],val layout: RetrievalLayout) {
   import Jdbc.*
+  private[postgres] def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,scan: SemanticScan,indexing: Option[(IndexingService,IndexingPolicy)]) =
+    this(namespace,profile,candidatesPerLeg,scan,indexing,RetrievalLayout.Direct)
   private[postgres] def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int,indexing: Option[(IndexingService,IndexingPolicy)]) =
     this(namespace,profile,candidatesPerLeg,SemanticScan.Adaptive(exactScanChunks),indexing)
   def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,exactScanChunks: Int) = this(namespace,profile,candidatesPerLeg,exactScanChunks,None)
@@ -100,8 +102,16 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   private val ns=key(namespace)
   private def transaction(c: Connection): Unit = RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
   private val rule=ponygirls.retrieval.lexical.LexicalRule.id
-  private val hasData="EXISTS(SELECT 1 FROM pony_retrieval_sources WHERE namespace=n.ns) OR EXISTS(SELECT 1 FROM pony_retrieval_profiles WHERE namespace=n.ns)"
-  private val incomplete=List("head_chunks","parked_chunks","chunks").map(t =>
+  private[postgres] val isManifest = layout==RetrievalLayout.Manifest
+  private val ruleName=if(isManifest) "manifest/"+rule.name else rule.name
+  private[postgres] def manifest(c: Connection,joint: Option[PostgresRetrieval.Joint]): ManifestWrite = {
+    RetrievalChecks(isManifest,"config","operation requires Manifest layout")
+    new ManifestWrite(c,this,ns,indexing,() => joint.getOrElse(throw RetrievalError("config","manifest switch requires a joint scope")).charge(this))
+  }
+  private def direct(): Unit = RetrievalChecks(!isManifest,"config","operation requires Direct layout")
+  private val directData="EXISTS(SELECT 1 FROM pony_retrieval_sources WHERE namespace=n.ns) OR EXISTS(SELECT 1 FROM pony_retrieval_profiles WHERE namespace=n.ns)"
+  private val hasData=if(isManifest) directData+" OR EXISTS(SELECT 1 FROM pony_retrieval_mf_lives WHERE namespace=n.ns)" else directData
+  private val incomplete=if(isManifest) "false" else List("head_chunks","parked_chunks","chunks").map(t =>
     s"EXISTS(SELECT 1 FROM pony_retrieval_$t WHERE namespace=n.ns AND lex_build IS NULL)").mkString(" OR ")
   /** Same snapshot as the read, including the absent-source case. A writer keeps a compatible marker locked
     * through its last statement; a read needs no row lock (and may be in a read-only transaction). */
@@ -109,16 +119,22 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val hold=if(lock) " FOR SHARE" else ""
     RetrievalPlan(s"""SELECT CASE WHEN r.namespace IS NULL THEN NOT ($hasData)
       ELSE r.ready AND r.name=? AND r.revision=? AND r.spec_sha256=? AND NOT ($incomplete) END AS rule_ok,r.namespace IS NOT NULL AS rule_bound FROM (VALUES (?::text)) n(ns)
-      LEFT JOIN LATERAL(SELECT * FROM pony_retrieval_lex_rules WHERE namespace=n.ns$hold) r ON true""",List(rule.name,rule.revision,rule.specSha256,ns))
+      LEFT JOIN LATERAL(SELECT * FROM pony_retrieval_lex_rules WHERE namespace=n.ns$hold) r ON true""",List(ruleName,rule.revision,rule.specSha256,ns))
   }
   private def requireRule(ok: Boolean): Unit = RetrievalChecks(ok,"config",s"lexical rule missing or incompatible in namespace $namespace; rebuild the retrieval index")
   private def checkRule(c: Connection,lock: Boolean): Unit = {
     val g=guard(lock); requireRule(one(c,g.sql,g.args*)(_.getBoolean(1)).contains(true))
   }
-  private def bindRule(c: Connection): Unit = {
+  private[postgres] def checkManifest(c: Connection,lock: Boolean): Unit = {
+    transaction(c); RetrievalChecks(isManifest,"config","operation requires Manifest layout"); checkRule(c,lock)
+  }
+  private[postgres] def checkedManifestOne[A](c: Connection,sql: String,args: Value*)(read: ResultSet => A): Option[A] = {
+    transaction(c); checkedOne(c,false,sql,args*)(read)
+  }
+  private[postgres] def bindRule(c: Connection): Unit = {
     exec(c,s"""INSERT INTO pony_retrieval_lex_rules(namespace,name,revision,spec_sha256)
       SELECT n.ns,?,?,? FROM (VALUES (?::text)) n(ns) WHERE NOT EXISTS(SELECT 1 FROM pony_retrieval_lex_rules WHERE namespace=n.ns)
-      AND NOT ($hasData) ON CONFLICT(namespace) DO NOTHING""",rule.name,rule.revision,rule.specSha256,ns)
+      AND NOT ($hasData) ON CONFLICT(namespace) DO NOTHING""",ruleName,rule.revision,rule.specSha256,ns)
     val g=guard(true)
     requireRule(one(c,g.sql,g.args*)(r => r.getBoolean("rule_ok") && r.getBoolean("rule_bound")).contains(true))
   }
@@ -155,7 +171,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       exec(c,"INSERT INTO pony_retrieval_profiles(namespace,id,space,descriptor,policy) VALUES(?,?,?,?,?) ON CONFLICT DO NOTHING",ns,p.id,p.space.id,p.space.json.noSpaces,bytes(p.policy))
       RetrievalChecks(one(c,"SELECT space=? AND descriptor=? AND policy=? FROM pony_retrieval_profiles WHERE namespace=? AND id=?",p.space.id,p.space.json.noSpaces,bytes(p.policy),ns,p.id)(_.getBoolean(1)).contains(true),"config","immutable retrieval profile mismatch")
       val d=p.space.dimensions
-      exec(c,s"CREATE INDEX IF NOT EXISTS pony_retrieval_hnsw_d$d ON pony_retrieval_chunks USING hnsw ((l2_normalize(embedding)::halfvec($d)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$d")
+      if(!isManifest) exec(c,s"CREATE INDEX IF NOT EXISTS pony_retrieval_hnsw_d$d ON pony_retrieval_chunks USING hnsw ((l2_normalize(embedding)::halfvec($d)) halfvec_cosine_ops) WHERE vector_dims(embedding)=$d")
     }
   }
   private def provenance(p: ChunkProvenance): String = Json.arr(Json.fromString(p.field),p.pointer.fold(Json.Null)(Json.fromString),p.start.fold(Json.Null)(Json.fromInt),p.end.fold(Json.Null)(Json.fromInt)).noSpaces
@@ -213,6 +229,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     principals.foreach(p => exec(c,"INSERT INTO pony_retrieval_audience VALUES(?,?,?)",ns,id,p))
   }
   def describe(c: Connection,id: String,expectedVersion: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit = {
+    if(isManifest) return manifest(c,None).describe(id,Left(expectedVersion),ManifestDescription(attributes,audience,eligible,archived,expiresAt))
     transaction(c)
     RetrievalChecks(id.nonEmpty && expectedVersion.nonEmpty,"invalid","invalid source description")
     val encoded=sourceKey(id); val version=key(expectedVersion); val pairs=ProjectionAttribute.canonical(attributes); val principals=audience.map(key)
@@ -224,12 +241,13 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     }
   }
   def setAdmissionEnabled(c: Connection,account: String,enabled: Boolean): Unit = {
-    transaction(c); ScopeSql.setEnabled(c,ns,account,enabled)
+    transaction(c); if(isManifest) { ScopeSql.account(account); bindRule(c) }; ScopeSql.setEnabled(c,ns,account,enabled)
   }
   def setAdmissionMembership(c: Connection,account: String,group: String,member: Boolean): Unit = {
-    transaction(c); ScopeSql.setMembership(c,ns,account,group,member)
+    transaction(c); if(isManifest) { ScopeSql.account(account); ScopeSql.account(group); bindRule(c) }; ScopeSql.setMembership(c,ns,account,group,member)
   }
   def put(c: Connection,source: SourceProjection): Unit = {
+    direct()
     transaction(c)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size<=RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size==source.chunks.size,"invalid","invalid source projection")
     val pairs=ProjectionAttribute.canonical(source.attributes)
@@ -268,7 +286,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       profile.foreach(p => enqueue(c,id,epoch,p.id))
     } else if(old._7 && lockedPreferenceEpoch(c,id,owners).isDefined) materializeParked(c,id)
   }
-  def putAll(c: Connection,sources: Seq[SourceProjection]): Unit = sources.foreach(put(c,_))
+  def putAll(c: Connection,sources: Seq[SourceProjection]): Unit = { direct(); sources.foreach(put(c,_)) }
   /** Whether `put(source)` would leave the index as it is: the checks of `put` in its order, against the rows as this
     * transaction reads them, without a lock and without a write. A refusal of `put` is "no". */
   private def settled(c: Connection,source: SourceProjection): Boolean = try {
@@ -309,6 +327,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   /** One-time reattribution of the current legacy publication from its exact indexed version.
     * Unknown attribution remains hidden; if there is no outstanding replacement, schedule one for the head. */
   def backfillPublishedOwners(c: Connection,id: String)(ownersForVersion: String => Set[String]): Unit = {
+    direct()
     transaction(c)
     if(controlsIndexing) {
       val encoded=sourceKey(id)
@@ -326,6 +345,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     }
   }
   def remove(c: Connection,id: String): Unit = {
+    direct()
     transaction(c)
     checkedOne(c,true,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
       exec(c,"UPDATE pony_retrieval_jobs SET state='Superseded',fence=fence+1 WHERE namespace=? AND source_id=?",ns,encoded)
@@ -342,6 +362,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     * its rows are deleted here; a later call of a held claim finds neither source nor job and is refused as stale.
     * Afterwards a projection of the same id is a new source: nothing binds its version to earlier content. */
   def purge(c: Connection,id: String): Unit = {
+    direct()
     transaction(c)
     checkedOne(c,true,"SELECT id FROM pony_retrieval_sources WHERE namespace=? AND id=? FOR UPDATE",ns,sourceKey(id))(_.getString(1)).foreach { encoded =>
       exec(c,"DELETE FROM pony_retrieval_accepted a USING pony_retrieval_jobs j WHERE a.namespace=? AND j.namespace=a.namespace AND j.id=a.job_id AND j.source_id=?",ns,encoded)
@@ -353,11 +374,12 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     }
   }
   /** `purge` of each of `ids` in their order: the statements `purge` runs, for each id, and no other. */
-  def purgeAll(c: Connection,ids: Seq[String]): Unit = ids.foreach(purge(c,_))
+  def purgeAll(c: Connection,ids: Seq[String]): Unit = { direct(); ids.foreach(purge(c,_)) }
   /** `now` (caller's retry clock) decides back-off and expiry; leases use the database clock.
     * Due: Queued past its back-off, or Running past its lease (an expired lease is its own back-off). */
   def claim(c: Connection,leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
     transaction(c); RetrievalChecks(leaseSeconds>0 && leaseSeconds<=RetrievalUnit.MaxLeaseSeconds,"invalid","invalid retrieval lease")
+    if(isManifest) { checkRule(c,false); return None }
     if(profile.isEmpty) checkRule(c,false)
     profile.flatMap { p =>
       val policyExpired=if(controlsIndexing) s" OR j.preference_epoch IS DISTINCT FROM ${preferenceEpoch("s.owner_keys")}" else ""
@@ -378,6 +400,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
   }
   private def current(c: Connection,claim: WorkClaim): Boolean = {
     transaction(c)
+    if(isManifest) { ManifestEncoding.source(claim.sourceId); checkRule(c,false); return false }
     val id=sourceKey(claim.sourceId)
     val owners=checkedOne(c,true,"""SELECT array_to_string(owner_keys,',') FROM pony_retrieval_sources WHERE namespace=? AND id=? AND epoch=? AND target_profile=? AND eligible
       AND version=? AND input_digest=? AND (expires_at IS NULL OR expires_at>?) FOR UPDATE""",ns,id,claim.epoch,claim.profile,key(claim.version),inputDigest(claim.chunks),EpochSeconds.fromInstant(Instant.now()).value)(_.getString(1))
@@ -409,6 +432,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     }
   }
   def publish(c: Connection,claim: WorkClaim): String = {
+    if(isManifest) requireCurrent(c,claim)
     transaction(c)
     val id=sourceKey(claim.sourceId)
     val lock=if(controlsIndexing) " FOR UPDATE OF s" else ""
@@ -719,6 +743,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     * which can be more than the accounts (three accounts own sources together in up to seven sets) and are at most
     * the sources and their publications. `config` for an index without a profile, and in autocommit. */
   def indexState(c: Connection,now: Instant): IndexState = {
+    direct()
     transaction(c)
     val p=profile.getOrElse(throw RetrievalError("config",IndexState.NoProfile))
     // Each source the index is to hold but for its owners: whether a publication of its head's version under the
@@ -772,7 +797,9 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     new RetrievalStore {
       def namespace: String = index.namespace
       def controlsIndexing: Boolean = index.controlsIndexing
-      def unit[A](work: RetrievalUnit => A): IO[A] = transactions.transaction(c => work(index.on(c)))
+      def unit[A](work: RetrievalUnit => A): IO[A] = transactions.transaction { c =>
+        if(index.isManifest) PostgresRetrieval.joint(c,List(index))(j => work(j.view(index))) else work(index.on(c))
+      }
       def read[A](work: RetrievalReads => A): IO[A] = transactions.transaction(c => work(index.reads(c)))
       def claim(leaseSeconds: Int,now: Instant): IO[Option[WorkClaim]] = unit(_.claim(leaseSeconds,now))
       def failureCode(error: Throwable): Option[String] = error match {
@@ -786,6 +813,50 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
 }
 object PostgresRetrieval {
   private val MinProbeDeadlineMillis = 1L
+  private val MaxJointNamespaces = 8
+  private val MaxSwitchesPerNamespace = 8
+
+  def manifest(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,
+    indexing: Option[(IndexingService,IndexingPolicy)]): PostgresRetrieval =
+    new PostgresRetrieval(namespace,profile,candidatesPerLeg,SemanticScan.Exact,indexing,RetrievalLayout.Manifest)
+
+  /** The scope's exit must be the caller transaction's exit: do not catch a refusal there or continue after it. */
+  def joint[A](c: Connection,indexes: Seq[PostgresRetrieval])(run: Joint => A): A = {
+    RetrievalChecks(!c.getAutoCommit,"config","retrieval requires caller transaction")
+    RetrievalChecks(indexes.nonEmpty && indexes.forall(_.isManifest) && indexes.map(_.namespace).distinct.size==indexes.size,
+      "config","joint scope requires distinct Manifest namespaces")
+    ManifestEncoding.capacity(indexes.size<=MaxJointNamespaces)
+    val scope=new Joint(c,indexes.toSet)
+    try {
+      val answer=run(scope)
+      scope.check()
+      answer
+    } finally scope.close()
+  }
+
+  final class Joint private[PostgresRetrieval](c: Connection,indexes: Set[PostgresRetrieval]) {
+    private var open=true
+    private var failure=Option.empty[Throwable]
+    private val switches=scala.collection.mutable.Map.empty[PostgresRetrieval,Int]
+    private[postgres] def check(): Unit = {
+      RetrievalChecks(open,"config","joint scope is closed")
+      failure.foreach(throw _)
+    }
+    private[postgres] def close(): Unit = { open=false }
+    private[postgres] def call[A](run: => A): A = {
+      check()
+      try run catch { case scala.util.control.NonFatal(error) => failure=Some(error); throw error }
+    }
+    def view(index: PostgresRetrieval): RetrievalUnit = call {
+      RetrievalChecks(indexes(index),"config","index is not a participant of this joint scope")
+      new UnitView(index,c,Some(this))
+    }
+    private[postgres] def charge(index: PostgresRetrieval): Unit = {
+      val used=switches.getOrElse(index,0)
+      ManifestEncoding.capacity(used<MaxSwitchesPerNamespace)
+      switches.update(index,used+1)
+    }
+  }
   /** The adapter's schema on `c`, without an index and without a profile: the statements [[PostgresRetrieval.initialize]]
     * brings the tables up to date with, and no other mechanism. Under the adapter's advisory lock, which lasts until the
     * transaction ends, it applies each migration that the ledger `pony_retrieval_migrations` does not hold, in their
@@ -806,36 +877,60 @@ object PostgresRetrieval {
 /** The reads of the index on `c`: each call is the method of the same name on `c`. Under read committed each statement
   * reads the state at its own start; the calls of a claim lock the rows they read until the transaction ends, so they
   * wait for a transaction that writes those rows, and it for them. */
-private class ReadView(index: PostgresRetrieval,c: Connection) extends RetrievalReads {
-  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = index.rank(c,request,vector)
-  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = index.members(c,request,initial)(append)
-
-  def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = index.accepted(c,claim,firstOrdinal,count)
-  def requireCurrent(claim: WorkClaim): Unit = index.requireCurrent(c,claim)
-  def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = index.search(c,query,vector)
-  def visible(query: RetrievalQuery,id: String): Boolean = index.visible(c,query,id)
-  def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = index.visible(c,query,hit)
-  def values(query: ValuesQuery): List[ValueCount] = index.values(c,query)
-  def facets(query: FacetsQuery): List[FacetValueCount] = index.facets(c,query)
-  def outstanding(sources: Seq[SourceProjection]): Outstanding = index.outstanding(c,sources)
+private class ReadView(index: PostgresRetrieval,c: Connection,joint: Option[PostgresRetrieval.Joint]) extends RetrievalReads {
+  def this(index: PostgresRetrieval,c: Connection) = this(index,c,None)
+  override def layout: RetrievalLayout = index.layout
+  protected def call[A](run: => A): A = joint match {
+    case Some(scope) => scope.call(run)
+    case None => run
+  }
+  protected def staged: ManifestWrite = index.manifest(c,joint)
+  override def incarnation(id: String): Incarnation = call(staged.incarnation(id))
+  override def manifestHead(id: String): Option[ManifestHead] = call(staged.manifestHead(id))
+  override def stageStatus(token: StageToken): StageStatus = call(staged.status(token))
+  override def collectionCheckpoint: Long = call(staged.collectionCheckpoint)
+  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = call(index.rank(c,request,vector))
+  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = call(index.members(c,request,initial)(append))
+  def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = call(index.accepted(c,claim,firstOrdinal,count))
+  def requireCurrent(claim: WorkClaim): Unit = call(index.requireCurrent(c,claim))
+  def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = call(index.search(c,query,vector))
+  def visible(query: RetrievalQuery,id: String): Boolean = call(index.visible(c,query,id))
+  def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = call(index.visible(c,query,hit))
+  def values(query: ValuesQuery): List[ValueCount] = call(index.values(c,query))
+  def facets(query: FacetsQuery): List[FacetValueCount] = call(index.facets(c,query))
+  def outstanding(sources: Seq[SourceProjection]): Outstanding = call(index.outstanding(c,sources))
 }
 /** The whole index on `c`: the reads and the calls that write. */
-private final class UnitView(index: PostgresRetrieval,c: Connection) extends ReadView(index,c) with UnbuiltManifest {
+private[postgres] final class UnitView(index: PostgresRetrieval,c: Connection,joint: Option[PostgresRetrieval.Joint]) extends ReadView(index,c,joint) with RetrievalUnit {
+  def this(index: PostgresRetrieval,c: Connection) = this(index,c,None)
+  def createIncarnation(id: String,expected: Incarnation)(authorized: => Boolean): Incarnation = call(staged.create(id,expected)(authorized))
+  def beginStage(spec: StageSpec)(authority: => Option[ManifestAuthority]): StageToken = call(staged.begin(spec)(authority))
+  def stagePart(token: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = call(staged.append(token,part)(authority))
+  def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = call(staged.seal(token,expected,checked)(authority))
+  def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = call(staged.install(token)(authority))
+  def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = call(staged.describe(id,Right(expected),description))
+  def beginDescription(spec: DescriptionSpec): DescriptionToken = call(staged.beginDescription(spec))
+  def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = call(staged.appendDescription(token,first,pairs))
+  def applyDescription(token: DescriptionToken): ManifestHead = call(staged.applyDescription(token))
+  def abandonDescription(token: DescriptionToken): Unit = call(staged.abandonDescription(token))
+  def abandonStage(token: StageToken): Unit = call(staged.abandon(token))
+  def collectManifest(cursor: Long): ManifestCollection = call(staged.collect(cursor))
+  def purgeManifest(id: String,expected: Incarnation): Unit = call(staged.purge(id,expected))
   def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit =
-    index.describe(c,id,expectedVersion,attributes,audience,eligible,archived,expiresAt)
-  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = index.setAdmissionEnabled(c,account,enabled)
-  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = index.setAdmissionMembership(c,account,group,member)
-  def put(source: SourceProjection): Unit = index.put(c,source)
-  def putAll(sources: Seq[SourceProjection]): Unit = index.putAll(c,sources)
-  def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = index.backfillPublishedOwners(c,id)(ownersForVersion)
-  def remove(id: String): Unit = index.remove(c,id)
-  def purge(id: String): Unit = index.purge(c,id)
-  def purgeAll(ids: Seq[String]): Unit = index.purgeAll(c,ids)
-  def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = index.claim(c,leaseSeconds,now)
-  def renew(claim: WorkClaim,leaseSeconds: Int): Unit = index.renew(c,claim,leaseSeconds)
-  def accept(claim: WorkClaim,firstOrdinal: Int,vectors: List[List[Double]]): Unit = index.accept(c,claim,firstOrdinal,vectors)
-  def publish(claim: WorkClaim): String = index.publish(c,claim)
-  def fail(claim: WorkClaim,now: Instant): Option[Instant] = index.fail(c,claim,now)
+    call(index.describe(c,id,expectedVersion,attributes,audience,eligible,archived,expiresAt))
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = call(index.setAdmissionEnabled(c,account,enabled))
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = call(index.setAdmissionMembership(c,account,group,member))
+  def put(source: SourceProjection): Unit = call(index.put(c,source))
+  def putAll(sources: Seq[SourceProjection]): Unit = call(index.putAll(c,sources))
+  def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = call(index.backfillPublishedOwners(c,id)(ownersForVersion))
+  def remove(id: String): Unit = call(index.remove(c,id))
+  def purge(id: String): Unit = call(index.purge(c,id))
+  def purgeAll(ids: Seq[String]): Unit = call(index.purgeAll(c,ids))
+  def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = call(index.claim(c,leaseSeconds,now))
+  def renew(claim: WorkClaim,leaseSeconds: Int): Unit = call(index.renew(c,claim,leaseSeconds))
+  def accept(claim: WorkClaim,firstOrdinal: Int,vectors: List[List[Double]]): Unit = call(index.accept(c,claim,firstOrdinal,vectors))
+  def publish(claim: WorkClaim): String = call(index.publish(c,claim))
+  def fail(claim: WorkClaim,now: Instant): Option[Instant] = call(index.fail(c,claim,now))
 }
 
 private[postgres] object Schema {
