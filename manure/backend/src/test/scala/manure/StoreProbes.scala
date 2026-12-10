@@ -52,6 +52,7 @@ final class StoreFaults:
     case Some(fault) => unit *> IO.raiseError(fault.failure)
   }
   def metadata(underlying: Metadata): Metadata = new Metadata:
+    override def uploadReceiptCapacity: Option[Long] = underlying.uploadReceiptCapacity
     def transaction[A](body: MetadataTxn => A): IO[A] = around("metadata","transaction")(underlying.transaction(body))
     override def read[A](body: MetadataReads => A): IO[A] = around("metadata","read")(underlying.read(body))
     override lazy val background: Metadata = StoreFaults.this.metadata(underlying.background)
@@ -126,6 +127,7 @@ final class StoreCalls(underlying: Metadata):
     def revokeArtifact(id: String) = { calls.add("revokeArtifact " + id); tx.revokeArtifact(id) }
     def revokeCredential(user: String,token: String) = { calls.add("revokeCredential"); tx.revokeCredential(user,token) }
   private def over(target: Metadata): Metadata = new Metadata:
+    override def uploadReceiptCapacity: Option[Long] = target.uploadReceiptCapacity
     def transaction[A](body: MetadataTxn => A): IO[A] = IO(new Calls).flatMap { calls =>
       target.transaction(tx => body(new WatchedTxn(tx,calls))).guarantee(IO { seen.add(StoreCalls.Seen("transaction",calls.all)); () })
         .flatTap(_ => IO(afterCall.getAndUpdate(armed => armed.filterNot((call,_) => calls.all.contains(call)))).flatMap {
@@ -177,6 +179,6 @@ final class GatedPayloads(underlying: Payloads,gate: WatchedGate) extends Payloa
   def cleanupStage(a: Artifact): Unit = mutating("cleanupStage")(underlying.cleanupStage(a))
   def cleanup(a: Artifact): Unit = mutating("cleanup")(underlying.cleanup(a))
   def cleanupOrphans(known: Set[String]): Unit = mutating("cleanupOrphans")(underlying.cleanupOrphans(known))
-  def open(a: Artifact,path: String): manure.storage.ConfinedFile =
+  def open(a: Artifact,path: String): OpenedPayload =
     if !gate.readingHeld then throw new IllegalStateException("file work outside the gate's reading side: open")
     underlying.open(a,path)

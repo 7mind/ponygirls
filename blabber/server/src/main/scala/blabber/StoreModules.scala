@@ -2,9 +2,9 @@ package blabber
 
 import blabber.auth.Standing
 import blabber.domain.ConfigFault
-import blabber.storage.{BlabberStorage, MemoryBlabberStorage, PostgresBlabberStorage, StoreOpening}
-import blabber.storage.clickhouse.{ClickHouseBlabberStorage, StepHook, StoreAdmissions, StoreShape}
-import blabber.storage.mongodb.{MongoBlabberStorage, MongoStart}
+import blabber.storage.{BlabberStorage, MemoryBlabberStorage, PostgresBlabberStorage, PostgresTransfer, StoreOpening, TransferDigest}
+import blabber.storage.clickhouse.{ClickHouseBlabberStorage, ClickHouseTransfer, StepHook, StoreAdmissions, StoreShape}
+import blabber.storage.mongodb.{MongoBlabberStorage, MongoStart, MongoTransfer}
 import cats.effect.{IO, Resource}
 import cats.syntax.all.*
 import distage.*
@@ -74,6 +74,7 @@ object StoreModules {
       val postgresql = section(inputs) { case StoreConfig.Postgresql(found) => found }
       resource(JdbcDatabase.service(postgresql.database, poolSizing(postgresql, inputs.serving)).adaptError(Main.staged("database")))
     }
+    make[PostgresTransfer].from((database: JdbcDatabase) => new PostgresTransfer(database))
     make[StoreOpening].from((database: JdbcDatabase, inputs: StoreInputs) =>
       PostgresBlabberStorage.opening(database, inputs.config.retrieval.policy, inputs.config.indexing, inputs.standing))
     make[StoreFault].fromValue(new StoreFault(IO.never))
@@ -113,6 +114,14 @@ object StoreModules {
         def profiled(space: EmbeddingSpace, record: ManifestLedger => Unit): IO[BlabberStorage] = store.profiled(space, record).adaptError(named)
       }
     }
+    make[TransferTarget].from { (engine: ClickHouseEngine, inputs: StoreInputs, bounds: EngineConfig) =>
+      val endpoint = bounds.endpoint
+      val uri = endpoint.uri
+      val port = if (uri.getPort < 0) "" else ":" + uri.getPort
+      val name = s"${uri.getScheme}://${uri.getHost.toLowerCase(java.util.Locale.ROOT)}$port/${endpoint.database}"
+      new TransferTarget(name, new ClickHouseTransfer(engine, ClickHouseBlabberStorage.index(inputs.config.retrieval.policy, None, inputs.config.indexing),
+        StoreShape.production(bounds.maxAnswerBytes, inputs.config.limits.bodyBytes)))
+    }
     make[StoreFault].from((engine: ClickHouseEngine) => new StoreFault(engine.faulted *> IO.raiseError(ClickHouseFailure(ClickHouseFailure.Kind.Fault))))
   }
 
@@ -123,6 +132,12 @@ object StoreModules {
       MongoStart.await(config.endpoint, config.startWait, Main.Service, waitLine))))
     make[MongoStore].fromResource((config: MongodbConfig) =>
       resource(MongoStart.resource(config.endpoint, config.startWait, Main.Service).adaptError(Main.staged("database"))))
+    make[TransferTarget].from { (store: MongoStore, config: MongodbConfig) =>
+      val id = config.endpoint.identity
+      val cluster = TransferDigest.hex(TransferDigest.hash((id.hosts.sorted.distinct :+ id.replicaSet.getOrElse("")).mkString("\n")))
+      val scheme = if (id.srv) "mongodb+srv" else "mongodb"
+      new TransferTarget(s"$scheme://replica-$cluster/${id.database}", new MongoTransfer(store))
+    }
     make[StoreOpening].from { (store: MongoStore, inputs: StoreInputs) =>
       val opening = MongoBlabberStorage.opening(store, inputs.config.retrieval.policy, inputs.config.indexing, inputs.standing)
       val named: PartialFunction[Throwable, Throwable] = {

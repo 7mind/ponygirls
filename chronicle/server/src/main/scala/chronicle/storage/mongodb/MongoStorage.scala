@@ -1,7 +1,7 @@
 package chronicle.storage.mongodb
 
 import cats.effect.IO
-import chronicle.{AccountUnits, Check, Config, Credentials, Identity, IndexProfileCatalog, RunAuthority, RunAuthorization, StorageFailure, StorageFailureClass}
+import chronicle.{AccountUnits, Check, Config, Credentials, Identity, IndexProfileCatalog, RawStore, RunAuthority, RunAuthorization, StorageFailure, StorageFailureClass, UploadPolicy, UploadStore}
 import java.time.Clock
 import java.util.concurrent.{ExecutionException, FutureTask, TimeUnit, TimeoutException}
 import ponygirls.auth.IndexingService
@@ -20,8 +20,10 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * file of its own, mixed in here: the start and the epochs ([[LifecyclePorts]]), content ([[ContentPorts]]), Find and
   * the context of a message ([[FindPorts]]), jobs ([[JobPorts]]), publications ([[PublicationPorts]]), the search
   * index and the expression hints ([[SearchPorts]]), Activity and the collectors ([[ActivityPorts]]), and what this
-  * storage does not have ([[UnbuiltPorts]]). Account units are [[MongoAccountUnits]], and run authorization judges
-  * the credential and reads the security epoch in one snapshot. What answers [[NotBuilt]]: the members of [[UnbuiltPorts]]
+  * storage does not have ([[UnbuiltPorts]]). Account units and owner mutations are [[MongoAccountUnits]] and
+  * [[MongoOwnerMutations]], and run authorization judges
+  * the credential and reads the security epoch in one snapshot. [[MongoUploads]] and [[MongoRawStore]] serve the
+  * file ports. What answers [[NotBuilt]]: the members of [[UnbuiltPorts]]
   * (`UnbuiltPorts.scala`), and `IndexCheckpoints.windowDecision` where a second embedding space of the claim's
   * annotation identity is registered ([[CheckpointPorts]]). No configuration selects this storage.
   *
@@ -94,6 +96,10 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
   private[mongodb] val accountClock: Clock = Clock.systemUTC()
   private[mongodb] val accountUnits = new MongoAccountUnits(this, accountClock, () => catalog.preferred.profile)
   def accounts: AccountUnits = accountUnits
+  private[mongodb] val purgedSources = new PurgedSources(this)
+  private val ownerReindex = new MongoOwnerReindex(this, catalog)
+  def reindex: chronicle.OwnerReindex = ownerReindex
+  val mutations: chronicle.OwnerMutations = new MongoOwnerMutations(this, accountUnits, new OwnerRetry(this, catalog), purgedSources, ownerReindex)
   private lazy val credentials = new Credentials(accountUnits, config, accountClock)
 
   private val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)
@@ -113,6 +119,15 @@ final class MongoStorage(store: MongoStore, config: Config, catalog: IndexProfil
     Check(current.revision == authority.revision, "authorization-changed", "access changed; run data is no longer available")
     current.identity
   }
+  private[mongodb] def uploadTarget(unit: ReadUnit, owner: String): chronicle.OwnerTarget = {
+    val target = Targets.get(unit, owner).getOrElse(throw chronicle.DomainError("internal", "missing owner target profile"))
+    if (Registry.get(unit, target.profile).isEmpty || (!catalog.knownProfiles(target.profile) && ownerIndexing(unit, owner, None).allowed))
+      throw chronicle.DomainError("unavailable", "owner target profile is not available")
+    target
+  }
+  private[mongodb] def uploadPartChecked(): Unit = seam.uploadPartChecked()
+  def uploads(config: Config, policy: UploadPolicy): UploadStore = new MongoUploads(this, config, policy, MongoFileBytes.archive)
+  def raws(windowBytes: Int): RawStore = new MongoRawStore(this, MongoFileBytes.archive, config.maxRawReadBytes, windowBytes)
   def knownProfiles: Set[String] = catalog.knownProfiles
 }
 object MongoStorage {

@@ -65,7 +65,9 @@ final case class ClaimOrderReseed(rows: Int,bulk: Int) {
   * itself fails ([[StorageFailure]]) took effect whole or not at all, and the next start finds which.
   *
   * '''The first phase''' prepares the store for this release and reconciles it with the declaration, in this order;
-  * a refusal at any point of it, the declaration's own among them, leaves the store as it was:
+  * a refusal at any point of it, the declaration's own among them, leaves the store as it was. A store with bounded
+  * units may instead repair the queue in a separate, idempotent phase after the atomic directory installation.
+  * The first three steps below are then that later phase, and any excess window cleanup can be deferred to maintenance:
   *  - the unfinished jobs (Queued or Running) of revisions older than their source's head end superseded: Failed
   *    `superseded-revision` under a new fence, without a lease, whatever lease they had (they are the previous
   *    process's; a process that starts beside a serving one ends that one's such jobs too). Complete and Failed jobs
@@ -130,14 +132,14 @@ final case class ClaimOrderReseed(rows: Int,bulk: Int) {
   * ([[StorageFailureClass.ConflictWithWriter]]) left nothing, and the start made again completes it: `Main` makes a
   * start again at once, a bounded number of times, before it gives up. A store may bound how long one unit lasts and
   * how much it changes ([[StorageFailureClass.DeadlineExceeded]], the common `unit-too-long`;
-  * [[StorageFailureClass.UnitTooLarge]]): the first phase and `reseedClaimOrder` are one unit each, which grows with the
-  * unfinished jobs and the users of the store, so a store with such a bound refuses a first phase or a renewal of
+  * [[StorageFailureClass.UnitTooLarge]]): the first phase and `reseedClaimOrder` are one unit each, so a store with
+  * such a bound refuses a first phase or a renewal of
   * the claim order beyond it, nothing of it exists, and the start fails again until the unit fits; what its bound
   * admits is that backend's to state. PostgreSQL bounds neither but by the time limit of each statement. */
 trait ArchiveLifecycle {
   /** Starts the archive for `declaration` (above). `report` receives the start's progress lines once the whole start
     * has succeeded, and none of a start that failed: one line, [[ArchiveLifecycle.startFillLine]], with the number of
-    * jobs whose claim-order values the first phase filled. */
+    * jobs whose claim-order values the start filled. */
   def start(declaration: ArchiveDeclaration,report: String => Unit): Unit
   /** The operator's renewal of the claim order (`reseed-claim-order`, with the server stopped): every unfinished job,
     * whatever values it has, waits from one time, this call's, and is filed bulk or fresh as a start's first phase

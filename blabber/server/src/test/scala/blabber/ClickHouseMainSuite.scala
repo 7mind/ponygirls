@@ -1,6 +1,8 @@
 package blabber
 
 import blabber.http.Wire
+import blabber.storage.TransferPostgres
+import cats.effect.IO
 import blabber.support.{MainChild, ManifestServer}
 import cats.effect.unsafe.implicits.global
 import io.circe.Json
@@ -40,6 +42,8 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     * are in the store; this binary writes `2` under each. */
   private val AccountLayout = "account.layout" -> "version"
   private val IndexLayout = "retrieval.layout" -> "YmxhYmJlcg"
+  private val LexicalRuleRow = "retrieval.lex-rule" -> IndexLayout._2
+  private val EarlierIndexLayout = "2"
   /** What a start says of a store whose account rows, and whose index, are of another layout. */
   private val AccountsOfAnotherLayout = "blabber failure stage=migrate code=config error=ConfigFault message=\"the account rows are of another layout\""
   private val IndexOfAnotherLayout = "blabber failure stage=migrate code=config error=ConfigFault message=\"the index is of another layout\""
@@ -241,6 +245,65 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     } finally server.close()
   }
 
+  store.test("migrate-store to ClickHouse retires PostgreSQL and makes the transferred chat searchable by stem") { case (dir, db) =>
+    TransferPostgres.source.use { _ => IO.blocking {
+      val port = freePort()
+      val path = configuration(dir, section(db), port, change = _.mapObject(_.add("database", TransferPostgres.section)))
+      val config = io.circe.parser.parse(Files.readString(Path.of(path))).fold(throw _, identity)
+      val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
+      val text = "moved from PostgreSQL to ClickHouse under a clear sky"
+      serving(dir, source) {
+        assertEquals(attach(port), 200)
+        assertEquals(post(port, "post", Wire.encode(api.PostRequest.codecJson,
+          api.PostRequest(Room, Session, Nil, text, None, "transfer-main")))._1, 200)
+      }
+      val migrated = MainChild.run(dir, ExitBound, "migrate-store", path)
+      assertEquals(migrated._1, 0, migrated._2.mkString(" | "))
+      val old = MainChild.run(dir, ExitBound, "serve", source)
+      assertEquals(old._1, 1)
+      assert(old._2.exists(_.contains("PostgreSQL store is retired")))
+      serving(dir, path) {
+        val (status, found) = post(port, "history", Wire.encode(api.HistoryRequest.codecJson, api.HistoryRequest(Room, None, None, 50, false)))
+        assertEquals(status, 200)
+        assertEquals(Wire.decode(api.HistoryResult.codecJson, found).messages.map(_.body), List(text))
+        val (searchStatus, hits) = search(port, "skies", api.SearchMode.Lexical)
+        assertEquals(searchStatus, 200)
+        assertEquals(Wire.decode(api.SearchResult.codecJson, hits).hits.map(_.message.body), List(text))
+      }
+    }}.unsafeToFuture()
+  }
+
+  store.test("a live PostgreSQL pull reports retirement after its first read") { case (dir, db) =>
+    TransferPostgres.source.use { (_, storage) => IO.blocking {
+      val port = freePort()
+      val path = configuration(dir, section(db), port, change = _.mapObject(_.add("database", TransferPostgres.section)))
+      val config = io.circe.parser.parse(Files.readString(Path.of(path))).fold(throw _, identity)
+      val source = Files.writeString(dir.resolve("source.json"), config.mapObject(_.add("storage", Json.fromString("postgresql"))).noSpaces).toString
+      val running = MainChild.start(dir, "serve", source)
+      try {
+        ready(running)
+        assertEquals(attach(port), 200)
+        val waitMs = blabber.support.Fixtures.limits.pullMaxWait.toMillis.toInt
+        val body = Wire.encode(api.PullRequest.codecJson, api.PullRequest(Room, Session, 0, 1, waitMs, api.Activity.Busy)).noSpaces
+        val request = HttpRequest.newBuilder(URI.create(s"http://127.0.0.1:$port/api/v1/pull")).timeout(JavaDuration.ofSeconds(60))
+          .header("Content-Type", "application/json").header("Authorization", "Bearer " + token)
+          .POST(HttpRequest.BodyPublishers.ofString(body)).build()
+        val pull = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+        eventually("the first acknowledgement of the pull") {
+          val reported = storage.chat.read(_.participantBySession(Room, "ci", Session).exists(_.activity == blabber.domain.Activity.Busy)).unsafeRunSync()
+          Option.when(reported)(())
+        }
+        val migrated = MainChild.run(dir, ExitBound, "migrate-store", path)
+        assertEquals(migrated._1, 0, migrated._2.mkString(" | "))
+        val answer = pull.get(ExitBound.toMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+        assertEquals(answer.statusCode(), 503)
+        val failure = Wire.decode(api.Failure.codecJson, io.circe.parser.parse(answer.body()).fold(throw _, identity))
+        assertEquals(failure.message, "the PostgreSQL store is retired; use the destination")
+        assert(running.output.linesIterator.contains("blabber failure route=pull error=store-retired"))
+      } finally running.close()
+    }}.unsafeToFuture()
+  }
+
   // Ten bodies of a megabyte travel through HTTP, in and out twice: the case's time is theirs.
   store.test("the store's record of the largest body over three starts of one database: a start with a larger limits.bodyBytes raises the record in its own migrate stage and stores bodies of that size; a start with the smaller limit again leaves the record, and a history, a pull and the room list answer what was stored under the larger one: more of the heaviest bodies than one answer of the store holds") { case (dir, db) =>
     val port = freePort()
@@ -381,22 +444,26 @@ final class ClickHouseMainSuite extends munit.FunSuite {
       }
       assertEquals((held(later, Layout), committed(later)), (Vector(complete), 1L))
     } finally later.close()
-    // The account rows and the index have a layout row each. What this binary lays out, on a database of its own:
+    // What this binary lays out: one account layout, and the index layout and its lexical rule binding.
     val laid = new TestDatabase(OwnedServer.required)
     try {
       assertEquals(MainChild.run(dir, ExitBound, "migrate", configuration(Files.createDirectory(dir.resolve("laid")), section(laid), freePort())), (0, Nil, ""))
-      assertEquals((held(laid, AccountLayout._1), held(laid, IndexLayout._1)), (Vector(AccountLayout._2 -> "2"), Vector(IndexLayout._2 -> "2")))
+      assertEquals((held(laid, AccountLayout._1), held(laid, IndexLayout._1), held(laid, LexicalRuleRow._1)),
+        (Vector(AccountLayout._2 -> "2"), Vector(IndexLayout._2 -> "3"), Vector(LexicalRuleRow._2 -> ponygirls.retrieval.lexical.LexicalRule.id.specSha256)))
     } finally laid.close()
-    // And a store that holds one of them under another number, written as the chat row above is.
-    Vector((AccountLayout, "accounts", AccountsOfAnotherLayout), (IndexLayout, "index", IndexOfAnotherLayout)).foreach { case ((kind, key), name, line) =>
+    // A foreign account layout, the previous index layout, or an earlier index whose only rows are jobs.
+    val earlierJob = "retrieval.job" -> (IndexLayout._2 + "/aXRlbQ")
+    Vector((AccountLayout, "3", "accounts", AccountsOfAnotherLayout),
+      (IndexLayout, EarlierIndexLayout, "index", IndexOfAnotherLayout),
+      (earlierJob, "{}", "unmarked-index", IndexOfAnotherLayout)).foreach { case ((kind, key), body, name, line) =>
       val store = new TestDatabase(OwnedServer.required)
       try {
         val path = configuration(Files.createDirectory(dir.resolve(name)), section(store), freePort())
         ClickHouseEngine.resource(EngineConfig.production(store.endpoint)).use { engine =>
-          engine.createTables(Nil) *> engine.write(_.put(Row(kind, key, "3", Columns.empty)))
+          engine.createTables(Nil) *> engine.write(_.put(Row(kind, key, body, Columns.empty)))
         }.unsafeRunSync()
         Vector("migrate", "serve").foreach(command => assertEquals(MainChild.run(dir, ExitBound, command, path), (1, List(line), ""), s"$name $command"))
-        assertEquals((held(store, kind), committed(store)), (Vector(key -> "3"), 1L), name)
+        assertEquals((held(store, kind), committed(store)), (Vector(key -> body), 1L), name)
       } finally store.close()
     }
   }

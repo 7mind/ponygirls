@@ -209,12 +209,60 @@ nix develop .#backend --command blabber/scripts/pilot-server.sh run ~/blabber-pi
 - The backend shell provides everything the script uses (PostgreSQL, Java, sbt, python3, `flock`, `setsid`); the
   JSON edits of `config.json` are done by its python3. Nothing from a personal profile is needed.
 
-The server itself: `blabber-server serve CONFIG.json | migrate CONFIG.json | check-config CONFIG.json`. A failed start
+The server itself: `blabber-server serve CONFIG.json | migrate CONFIG.json | migrate-store CONFIG.json | check-config CONFIG.json`. A failed start
 prints one line, `blabber failure stage=… code=… error=… message="…"`, and exits 1. `migrate` lays the store out
 and `check-config` reads the configuration: neither asks the embedding endpoint anything. `serve` lays the store out
 (stage `migrate`), learns the identity of what its embedding endpoint serves (stage `manifest`, only with an endpoint),
 lays out the storage with that identity's index profile (stage `migrate` again) and goes on ("Search", "The identity
 of the embedding service").
+
+## Moving PostgreSQL to ClickHouse or MongoDB
+
+Stop Blabber processes and other writers on the PostgreSQL source and keep a backup. Bring the source up to this
+binary's schema with `migrate` using its PostgreSQL configuration. Provision a dedicated, empty ClickHouse database
+or MongoDB database on a replica set. **Do not run `migrate` or `serve` on the target first.** Make a transfer
+configuration containing the PostgreSQL `database` section and the destination's `clickhouse` or `mongodb` section;
+select that destination using `storage`. Keep the account configuration, its credential files and any keys needed
+to decrypt existing accounts. Use the same binary, endpoints and configuration when resuming.
+
+```sh
+blabber-server check-config /runtime/transfer.json
+blabber-server migrate-store /runtime/transfer.json
+# Only after successful completion:
+blabber-server serve /runtime/transfer.json
+```
+
+The command exports one PostgreSQL snapshot and writes bounded pieces with their resume positions. A browser-session
+resume position names a session ID, not its credential digest. The command reads back
+the target at one store head and compares per-kind counts and SHA-256-based digests: rooms (including retention,
+archive and sequence head), participants (including acknowledgement/read cursors and presence), retained messages
+(including sequences, recipients, original request IDs and replay outlooks), installed/removed declared IDs, and
+the account library's fingerprints, browser sessions, tokens, imperative accounts, enrollments and indexing
+preferences. ClickHouse read-back also checks the membership and typed message columns used by authorization and
+pull delivery. The command compares the latest adopted manifest and the participant ID allocation watermark. The
+recording times of declared IDs are not carried: product code only uses their installed/removed state. Previous
+model adoptions and model telemetry are not carried.
+
+Only after successful read-back does the command retire PostgreSQL, rechecking the exported content while writes
+are excluded. A pull that committed since the snapshot is included in that final check; if it changed the carried
+state, the command refuses retirement. Once retired, even a process already open on PostgreSQL cannot write chat,
+accounts or index data. New starts report retirement; chat requests still in flight report it if their write is refused. The target becomes servable only when completion commits
+at the verified head. A concurrent target write invalidates verification rather than allowing an unverified start.
+
+- Before retirement, an interruption or unknown commit outcome is resumed by rerunning the same command. If the
+  source changed or read-back shows content differs, keep PostgreSQL, stop its writers and use a fresh empty target
+  (or reset the dedicated unfinished target) before starting again. Never reset a destination with unrelated data.
+- If PostgreSQL was retired but completion failed, keep both stores offline and rerun the same command. It verifies
+  the target again. If read-back still differs, investigate and restore the unfinished destination, or recreate it
+  from the retired PostgreSQL source **only if it never served**. Do not remove the retirement mark or start a restored
+  PostgreSQL backup beside a potentially completed target. There is no `revert-store` command.
+- A rerun after completion does not import anything again, even if the target has since served new writes.
+
+As in Haystack, the search index is not copied. On the first target `serve`, Blabber projects the retained messages
+before listening. With an embedding profile the worker then sends the eligible chunks to the configured endpoint
+again; allow for the time, requests and provider cost, and for semantic results to arrive as embeddings are published.
+The migration command makes no embedding requests. If `storage` is omitted and exactly one destination section is
+present, `migrate-store` can select it, but `serve` still defaults to PostgreSQL; set `storage` before serving.
 
 ## Configuration
 
@@ -982,7 +1030,7 @@ The runtime queues writers per process and fences commits across processes. Only
 database. Requests, retention and indexing share admissions; retention purges at most one message and its source
 per transaction to bound its work. Transactions can be refused for conflicts, size or time limits, and a lost commit
 answer can leave the outcome unknown. See [MongoDB runtime](../shared/mongodb-runtime/README.md) for the bounds and
-guarantees. Selection does not transfer an existing PostgreSQL database.
+guarantees. Selection alone does not move data; use `migrate-store` as described above.
 
 Run the MongoDB JVM lane on an owned replica set with `nix develop .#chronicle --command bash blabber/scripts/test-mongodb.sh`,
 or `nix build .#checks.x86_64-linux.blabber-mongodb-jvm`. `blabber/scripts/test.sh` runs the three JVM lanes in sequence.
@@ -1082,6 +1130,10 @@ are this store's. `Main`'s `StartFailure.Known` takes the engine's names from `C
 
 So `blabber failure stage=database-wait code=clickhouse-unreachable error=ClickHouseWaitFailure
 message="database-wait-timeout"` is this store's `… code=jdbc-08001 error=JdbcFailure message="database-wait-timeout"`.
+
+An earlier index layout or a missing or incompatible lexical rule binding in a nonempty index is refused;
+`migrate` does not convert it. Rebuild the index from authoritative projections.
+
 No line carries the URL, a name, a password or a text of the server. Account rows and an index of another layout are
 refused by the shared adapters with failures of their own (`AccountFailure`, `RetrievalError`), which this start
 names on the ClickHouse branch alone, as Haystack's start names them `code=config`; before, they ended
@@ -1158,8 +1210,8 @@ kills and starts the suites' server under a serving process, unless it says othe
 - **No Models view.** The store for the models' readings is not built on this engine: a server here records nothing
   of its embedding calls, the dashboard offers no entry "Models", `/api/models/v1` is `not-found`, and the server
   says so at its start ("The Models view").
-- **The module, the native executable and a migration** are other slices ("By hand only" above). The Scala lane
-  shows `Main` on this store in a JVM; nothing shows the native image on it.
+- **The module and native runtime validation** are other slices ("By hand only" above). The Scala lane shows `Main`
+  and the PostgreSQL transfer on this store in a JVM; it does not exercise the native image on ClickHouse.
 
 **Measured at a start, and what the accounts' reload costs** (the server as `Main` runs it in a JVM, from a
 configuration that selects ClickHouse, on a server of the suites' build on this host, 128 cores, shared; the 1-minute
@@ -1232,6 +1284,10 @@ installing unit.
 | `blabber.request`, `blabber.due` | sender id and request id; room, creation time, sequence | where a post is; what retention deletes first |
 | `blabber.identity` | the SHA-256 of an account id | chat data has named the account |
 | `blabber.declared-id` | the id | the record of declared ids |
+| `blabber.import` | `migration` | the source identity and content digest, progress and completion marker for `migrate-store` |
+
+A transfer records the maximum supported message size (1 MiB) in the ClickHouse layout, regardless of the
+current request limit, so imported messages admitted under an earlier, higher PostgreSQL limit remain readable.
 
 The store's own values (`StoreShape`): a bucket of 1 024 sequences (written with the layout by `migrate` and read from
 it by every process: a store keeps the bucket it was laid out with), pages of at most 256 participants and 256
@@ -1407,12 +1463,11 @@ so a page of messages is 256 rows; an index without a profile and account-contro
 The counts and times of this section were measured before the engine checked the floor of collection in every read
 and recorded a stage floor, and were not measured again. On this engine a start's statement over the messages'
 columns, which its first unit sends, is followed by the engine's statement that reads the recorded floor: one
-statement more a start (9 278 where the table below says 9 277), and a poll of the worker that finds nothing due is
-three statements where it was two (`ClickHouseSearchSuite` holds both lists). A source that is put gains that
-statement after the index's statement over the owners' preferences, and a unit that records the stage of a
-source's chunks, whose age passes, reads the engine's own row, as a post does ("An attach" above): a source
-that the figures
-below count at five statements is six, with one more for its unit
+statement more a start (9 278 where the table below says 9 277, before the rule binding checks). A worker poll
+that finds nothing due now sends four: the opening read, the rule binding, the queue query and the floor check.
+A source that is put gains the floor check after the index's statement over the owners' preferences, and a unit
+that records a stage reads the engine's stage floor, as a post does ("An attach" above). A source the figures
+below count at five statements costs seven with the floor check and the rule binding, with one more for its unit
 (`shared/clickhouse-runtime/README.md`, "Collection").
 
 *The projection at a start.* `SearchService.reproject` gives the store a batch's projections in one call
@@ -1424,8 +1479,9 @@ below count at five statements is six, with one more for its unit
 | that projects every message (the first after a migration; another `maxChunkBytes` or embedding space) | 3 872 s, 38.7 ms a message (load 52 before, 50 after) | 2 266, of which 1 240 commit a block; 100 000 staged `INSERT`s, one a message | 0.6 s at the median (most rooms are small), 6.8 s for nine in ten, 21.7 s at the most (256 messages) |
 | that changes nothing | 149 s (load 50 before, 51 after) | 2 266; 9 277 statements, no block, no staged `INSERT` | 68 ms at the median, 96 for nine in ten, 198 at the most |
 
-- **A batch that changes nothing is five statements and no block**: the unit's opening read, the room with its
-  participants, one range of the batch's 256 messages, and the index's two ranges. Where the limits make a page of
+- **A batch that changes nothing is six statements and no block**: the unit's opening read, the room with its
+  participants, one range of the batch's 256 messages, the rule binding and the index's two ranges. The
+  older counts above predate the rule binding check. Where the limits make a page of
   messages smaller than a batch, the batch is read in several ranges (32 at the largest limits, where a page is 8).
 - **A start costs two units a room, whatever the room holds**: the unit of a room's last batch is followed by one
   that finds no more (three statements). Of the 149 s about 135 are the 1 024 rooms' two units each; the same
@@ -1469,15 +1525,15 @@ queries with the prefixes and the same thirty without them (a test store takes t
 
 *Retention's part.* A call of `expire` deletes at most a part of the room's due messages, each with its request row
 and its `blabber.due` row, purges their sources in one call of the index (`purgeAll`), and then deletes participants
-that left where the part has room. **What a part costs follows what its sources hold.** It is nine statements
+that left where the part has room. **What a part costs follows what its sources hold.** It is ten statements
 where they hold no more rows of a kind than one range of the index reads, a thousand: the unit's opening read, the
-room with its participants, a range of `blabber.due`, the index's four ranges (the sources, their jobs, their
-publications, the rows of accepted vectors), the block and its read-back. With a profile a source keeps a row of
+room with its participants, a range of `blabber.due`, the rule binding, the index's four ranges (the sources,
+their jobs, their publications, the rows of accepted vectors), the block and its read-back. With a profile a source keeps a row of
 accepted vectors for each batch of `retrieval.batchSize` chunks the worker accepted; the part's unit reads those
 rows a thousand a range and deletes each: one statement more for each further thousand, and a row version each in
 the unit's block. A part's size is `StoreShape.expiryPart`, 256 messages in production, chosen by this measurement of
 a part's unit over messages of twenty words (one chunk and one row of accepted vectors each) in rooms of 64, 256 and
-1 024 messages (load 43 to 47; medians of 8, 4 and 4 parts, with the least and the most):
+1 024 messages, before the rule binding check (load 43 to 47; medians of 8, 4 and 4 parts, with the least and the most):
 
 | A part of | Where each message has a job, an accepted vector and a publication (an index with a profile; embedded by the worker through a scripted endpoint) | An index without a profile |
 |---|---|---|
@@ -1920,7 +1976,8 @@ nix build .#checks.x86_64-linux.blabber-clickhouse-jvm
 `ClickHouseSuites` of the server's build (`blabberServer/ClickHouseSuites/testFull`: the classes of the test sources
 whose names hold `ClickHouse`, which run in no other configuration) under `nix/tests/with-owned-clickhouse.py`, which
 starts a ClickHouse server of the pinned build on loopback ports with its data in a private directory and stops it
-afterwards; the check `blabber-clickhouse-jvm` is that lane in the sandbox. `ClickHouseMainSuite` is in it: `Main` in
+afterwards; the check `blabber-clickhouse-jvm` is that lane in the sandbox. Both target lanes also own a PostgreSQL
+fixture for their `TransferContract` and `Main` cut-over cases. `ClickHouseMainSuite` is in it: `Main` in
 a child JVM, as deployed, from a configuration that selects ClickHouse and has no `database` section, on a database of
 the case's own (`serve` on a database that holds nothing and on the store it left, with an attach, a post and a
 history through HTTP; `check-config` and `migrate` as commands; the engine's fault under a serving process; the
@@ -1934,7 +1991,7 @@ server) and where it answers (`PostgresMainSuite`: `Main` in a child JVM on the 
 the store's record of the largest body over three starts ("Selecting it"). Inner loop on the host:
 
 ```bash
-nix develop .#backend --command bash blabber/scripts/test-clickhouse.sh
+nix develop .#chronicle --command bash blabber/scripts/test-clickhouse.sh       # add --docker to use the pinned container
 ```
 
 Its suites are the ClickHouse legs of the contracts, each case on a database and an engine of its own

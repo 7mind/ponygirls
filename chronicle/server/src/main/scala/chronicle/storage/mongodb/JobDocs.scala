@@ -2,7 +2,7 @@ package chronicle.storage.mongodb
 
 import chronicle.{ClaimRule, IndexingStage, Jobs, ReadBudget}
 import chronicle.api.{IndexingFailureStage, JobInfo, JobState}
-import com.mongodb.client.model.Filters
+import com.mongodb.client.model.{Aggregates, Filters}
 import io.circe.Json
 import java.time.Instant
 import java.time.temporal.ChronoUnit
@@ -10,6 +10,7 @@ import java.util.UUID
 import org.bson.{BsonBoolean, BsonDocument, BsonNull, BsonValue}
 import org.bson.conversions.Bson
 import ponygirls.mongodb.{Doc, Index, MongoFailure, Query, ReadUnit, Stored, WriteUnit}
+import scala.concurrent.duration.FiniteDuration
 
 /** A job as the store keeps it: queued by the head switch that made its revision the head, taken by a claim, changed
   * by the operations of its claims, ended by a failure's record, a newer revision or a publication.
@@ -22,8 +23,7 @@ import ponygirls.mongodb.{Doc, Index, MongoFailure, Query, ReadUnit, Stored, Wri
   *                     job that a case planted without them, as an older release would have queued it
   * @param consecutive its failures in a row without progress
   * @param retryEpoch the budget epoch of its annotation ledger, by which the ledger and the kept parts of a window
-  *                   are keyed. An owner's retry advances it, which is the account plane's: no unit of this storage
-  *                   does, and every job is in epoch 0 */
+  *                   are keyed. An owner's retry advances it */
 private[mongodb] final case class StoredJob(id: UUID, source: UUID, owner: String, revision: Int, profile: String, state: JobState, fence: Long, run: UUID, attempts: Int,
   until: Option[Instant], error: Option[String], failureStage: Option[IndexingStage], completed: Int, total: Option[Int], indexingEpoch: Long, targetEpoch: Long,
   waitingSince: Option[Instant], bulk: Option[Boolean], consecutive: Int, retryEpoch: Long) {
@@ -149,6 +149,14 @@ private[mongodb] object JobDocs {
     * number for a job without one. */
   private def sized(job: StoredJob): Boolean = ClaimRule.sized(job.ruled)
   private def since(job: StoredJob): Long = job.waitingSince.fold(Long.MaxValue)(Doc.micros)
+
+  /** A replacement accounts for the union of old and new index keys, just as an owner's journaled attempt does.
+    * The job identity, source, owner, revision and profile do not change in these replacements. */
+  def changeEntries(before: StoredJob, after: StoredJob): Int = {
+    val stateChanged = before.state != after.state
+    val waitingChanged = stateChanged || sized(before) != sized(after) || before.bulk != after.bulk || since(before) != since(after)
+    collection.entries + (if (stateChanged) 1 else 0) + (if (waitingChanged) 1 else 0)
+  }
   private def document(job: StoredJob): BsonDocument = {
     require(job.error.forall(_.length <= ErrorChars), s"a job's error code has at most $ErrorChars characters")
     Doc(Id -> Doc.text(job.id.toString), Source -> Doc.text(job.source.toString), Owned -> Doc.text(job.owner), Profile -> Doc.text(job.profile), Run -> Doc.text(job.run.toString),
@@ -187,7 +195,8 @@ private[mongodb] object JobDocs {
   }
 
   /** Writes `job` whole in the place of the document of its id, with its order keys and its costs derived from it:
-    * how every unit changes a job that it read. One document and [[Collection.entries]] index entries of its unit. */
+    * how every unit changes a job selected by the live relation. A rebuild may also write a new job, of a live
+    * source it admitted in the same unit. One document and [[Collection.entries]] index entries of its unit. */
   def put(unit: WriteUnit, job: StoredJob): Unit = collection.in(unit).put(document(job))
   /** Writes `job`, as [[put]] writes it, in the place of the document that its unit read as `leased`, only while
     * that document stands Running under the fence and the run it was read with and its lease has not ended by the
@@ -206,8 +215,9 @@ private[mongodb] object JobDocs {
     collection.in(unit).update(Filters.and(Filters.eq(Id, leased.id.toString), Filters.eq(State, state(JobState.Running)), Filters.eq(Fence, Doc.long(leased.fence)),
       Filters.eq(Run, leased.run.toString), Filters.expr(unended)), Doc("$set" -> fields))
   }
-  /** A job that a head switch queues, inserted. Its unit has read that its source's revision has no job of the
-    * profile ([[unfinished]] and the head it switches from): a second one would fail the unit at the unique index. */
+  /** A job that a head switch queues, inserted. The ingest admitted the source in this unit and read that its
+    * revision has no job of the profile ([[unfinished]] and the head it switches from). A second one would fail
+    * the unit at the unique index. */
   def queued(unit: WriteUnit, job: StoredJob): Unit = {
     require(job.unfinished, "a queued job is unfinished")
     collection.in(unit).insert(document(job))
@@ -218,60 +228,95 @@ private[mongodb] object JobDocs {
     * ([[CheckpointPorts.superseding]], [[CheckpointLimits.superseded]]). A document and [[Collection.entries]] index
     * entries for each job, and what the removal counts. A unit that can end many jobs admits these with everything
     * else it writes ([[UnitBounds.admit]]) and then runs them. */
-  def superseding(unit: ReadUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): JobWrites = if (jobs.isEmpty) JobWrites.none else
-    JobWrites(jobs.size.toLong, jobs.size.toLong * collection.entries, writing => jobs.foreach(job => put(writing, job.superseded))).and(CheckpointPorts.superseding(unit, jobs.map(_.id), bounds))
+  def superseding(unit: ReadUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): JobWrites = superseding(unit, jobs, bounds.superseded)
+
+  def superseding(unit: ReadUnit, jobs: Seq[StoredJob], cleanup: Int): JobWrites = if (jobs.isEmpty) JobWrites.none else
+    JobWrites(jobs.size.toLong, jobs.size.toLong * collection.entries, writing => jobs.foreach(job => put(writing, job.superseded))).and(Windows.superseding(unit, jobs.map(_.id), cleanup))
   /** Ends `jobs` superseded ([[superseding]]) in a unit that is bounded otherwise: the few unfinished jobs of one
     * source, or the job of one claim. */
   def superseded(unit: WriteUnit, jobs: Seq[StoredJob], bounds: CheckpointLimits): Unit = superseding(unit, jobs, bounds).write(unit)
-  /** `reseedClaimOrder`'s writes: every unfinished job waits from `at` and is filed as bulk work when it was retried
-    * (its ledger's budget epoch is above 0: [[QueueStart.bulkWork]], as a filter), else as fresh work. Two uniform
-    * updates, which change nothing else of a job; returns how many jobs were written and how many of them were
-    * filed bulk. Its unit has counted the unfinished jobs, admitted them and read each ([[Unfinished]], [[count]],
-    * [[QueueStart.reseed]]): the updates select by a job's fields, and would pass over a job without them. */
-  def reseed(unit: WriteUnit, at: Instant): (Long, Long) = {
-    def filed(bulk: Boolean): Long = collection.in(unit).updateAll(
-      Filters.and(Unfinished.filter, if (bulk) Filters.gt(RetryEpoch, Doc.long(0L)) else Filters.lte(RetryEpoch, Doc.long(0L))),
-      Doc("$set" -> Doc(WaitingSince -> Doc.instant(at), Since -> Doc.long(Doc.micros(at)), Bulk -> Doc.flag(bulk))))
-    val bulk = filed(true)
-    (bulk + filed(false), bulk)
+  /** Reseed only the jobs the unit selected and admitted through the live predicate. MongoDB cannot join in an
+    * update, so the two classes are written by id, in batches bounded independently of the purge queue. */
+  def reseed(unit: WriteUnit, at: Instant, jobs: Vector[StoredJob], rebuilds: Set[UUID]): (Long, Long) = {
+    val (bulk, fresh) = jobs.partition(job => job.retryEpoch > 0L || rebuilds(job.id))
+    def file(jobs: Vector[StoredJob], bulk: Boolean): Long = jobs.grouped(IdsAsked).map { batch =>
+      val written = collection.in(unit).updateAll(Filters.in(Id, batch.map(_.id.toString)*),
+        Doc("$set" -> Doc(WaitingSince -> Doc.instant(at), Since -> Doc.long(Doc.micros(at)), Bulk -> Doc.flag(bulk))))
+      if (written != batch.size) throw MongoFailure.stored(collection.name, Id)
+      written
+    }.sum
+    val writtenBulk = file(bulk, true)
+    (writtenBulk + file(fresh, false), writtenBulk)
   }
 
-  def get(unit: ReadUnit, id: UUID): Option[StoredJob] = collection.in(unit).get(id.toString).map(job)
-  /** The jobs of these ids that the store holds, in no order: [[IdsAsked]] ids a statement. */
-  def all(unit: ReadUnit, ids: Seq[UUID]): Vector[StoredJob] =
-    ids.distinct.grouped(IdsAsked).toVector.flatMap(group => read(unit, Query(Filters.in(Id, group.map(_.toString)*))))
-  /** The jobs that `query` selects, in its order. */
-  def read(unit: ReadUnit, query: Query): Vector[StoredJob] = collection.in(unit).all(query).map(job)
-  /** How many jobs `query` selects, within its own bound of time. */
-  def count(unit: ReadUnit, query: Query): Long = collection.in(unit).count(query.filter, query.within)
-  /** What each job of `query` costs a status page under its owner's `indexing`, in the query's order: `parkedCost`
-    * of a job that the page shows parked ([[StoredJob.parkedUnder]]), `cost` of every other. A projection: no job
-    * is fetched, so a page charges what it shows before it fetches. */
-  def costs(unit: ReadUnit, query: Query, policy: String => Indexing): Vector[Long] =
-    collection.in(unit).all(query.projected(Doc(Owned -> Doc.int(1), State -> Doc.int(1), IndexingEpoch -> Doc.int(1), Cost -> Doc.int(1), ParkedCost -> Doc.int(1)))).map { document =>
-      val stored = Stored(collection.name, document)
-      val indexing = policy(stored.text(Owned))
-      val parked = stored.text(State) == JobState.Running.toString && (!indexing.allowed || stored.long(IndexingEpoch) != indexing.epoch)
-      stored.long(if (parked) ParkedCost else Cost)
+  /** The one logical job relation: anti-join the purge queue by its `_id`, in the caller's snapshot. It costs
+    * one indexed marker probe per job candidate examined, not a read of unrelated purge markers. Sort can use
+    * the job index before the join, but skip, limit, count and projection must see only survivors. Cleanup keeps
+    * the marker until its last job is deleted. Writers use the ids selected by this relation in their own unit;
+    * a racing purge changes the store head and prevents a stale unit from committing. */
+  private def live(query: Query): Vector[Bson] =
+    Vector(Aggregates.`match`(query.filter)) ++ query.sort.map(Aggregates.sort) ++ PurgedSources.excludingMarked(Source)
+  private def joined(unit: ReadUnit, query: Query): Vector[BsonDocument] = {
+    val page = Option.when(query.skip > 0)(Aggregates.skip(query.skip)).toVector ++ query.limit.map(Aggregates.limit)
+    collection.in(unit).aggregate(live(query) ++ page ++ query.projection.map(Aggregates.project), query.within)
+  }
+
+  /** A batch of job reads before any writes in the unit. When there are no markers, the live relation is just
+    * its candidates: use the hinted cursor (and the index-only count) without the aggregation's read-ahead.
+    * The shortcut reads at most one marker key, once for the batch, in the same snapshot as the jobs. */
+  final class View(unit: ReadUnit, within: Option[FiniteDuration]) {
+    private lazy val noMarkers = PurgedSources.queue.in(unit).first(ContentRows.bounded(
+      Query(Filters.gte(Id, "")).hinted(ascending(Id)).projected(ContentRows.only(Id)), within)).isEmpty
+
+    private def selected(query: Query): Vector[BsonDocument] = if (noMarkers) collection.in(unit).all(query) else joined(unit, query)
+    def read(query: Query): Vector[StoredJob] = selected(query).map(job)
+    def count(query: Query): Long = if (noMarkers) collection.in(unit).count(query.filter, query.within) else {
+      val total = "total"
+      collection.in(unit).aggregate(live(query.copy(sort = None)) :+ Aggregates.count(total), query.within)
+        .headOption.fold(0L)(_.getNumber(total).longValue())
     }
+    /** Project only the fields needed to charge what the page shows, before fetching the jobs. */
+    def costs(query: Query, policy: String => Indexing): Vector[Long] =
+      selected(query.projected(Doc(Owned -> Doc.int(1), State -> Doc.int(1), IndexingEpoch -> Doc.int(1), Cost -> Doc.int(1), ParkedCost -> Doc.int(1)))).map { document =>
+        val stored = Stored(collection.name, document)
+        val indexing = policy(stored.text(Owned))
+        val parked = stored.text(State) == JobState.Running.toString && (!indexing.allowed || stored.long(IndexingEpoch) != indexing.epoch)
+        stored.long(if (parked) ParkedCost else Cost)
+      }
+  }
+
+  def get(unit: ReadUnit, id: UUID): Option[StoredJob] = joined(unit, Query.id(id.toString).limited(1)).headOption.map(job)
+  /** The live jobs of these ids, in no order: [[IdsAsked]] ids a statement. */
+  def all(unit: ReadUnit, ids: Seq[UUID]): Vector[StoredJob] =
+    ids.distinct.grouped(IdsAsked).toVector.flatMap(group => joined(unit, Query(Filters.in(Id, group.map(_.toString)*))).map(job))
+  def read(unit: ReadUnit, query: Query): Vector[StoredJob] = new View(unit, query.within).read(query)
+  def count(unit: ReadUnit, query: Query): Long = new View(unit, query.within).count(query)
+  def costs(unit: ReadUnit, query: Query, policy: String => Indexing): Vector[Long] = new View(unit, query.within).costs(query, policy)
   private val unfinishedStates: Bson = Filters.in(State, JobState.Queued.toString, JobState.Running.toString)
   /** Every unfinished job of the store, Queued or Running, of every owner: through [[QueueToday]]. */
   val Unfinished: Query = Query(unfinishedStates).hinted(QueueToday.keys)
-  /** The jobs of the sources of `owners`, of every state, in the order of their ids: through [[Owner]]. */
+  /** A fixed-size range of keys: neither a long tail of finished jobs nor a purge backlog can grow the scan of
+    * one batch. Only unfinished, unpurged jobs within that range need to be decoded. */
+  def repairPage(unit: ReadUnit, after: Option[UUID], limit: Int): (Option[UUID], Vector[StoredJob]) = {
+    val index = ascending(Id)
+    val range = after.fold(Filters.gte(Id, ""))(id => Filters.gt(Id, id.toString))
+    val keys = collection.in(unit).all(Query(range).sorted(index).hinted(index).projected(ContentRows.only(Id)).limited(limit))
+      .map(row => StoredKeys.id(collection, Id, Stored(collection.name, row).id))
+    val jobs = if (keys.isEmpty) Vector.empty else
+      joined(unit, Query(Filters.and(unfinishedStates, Filters.in(Id, keys.map(_.toString)*)))).map(job)
+    (keys.lastOption, jobs)
+  }
+  /** The jobs of the sources of `owners`, of every state, in the order of their ids. */
   def owned(owners: Seq[String]): Query = Query(Filters.in(Owned, owners*)).sorted(ascending(Id)).hinted(Owner.keys)
-  /** The unfinished jobs of the source `source`, whose owner is `owner`, of every revision and profile: through
-    * [[QueueToday]], the index that leads with a job's state, by the two unfinished states, the owner and the
-    * source. So the read examines none of the source's finished jobs, however long the source's history is. A job
-    * states its source's owner, and a source's owner does not change. No profile is named, so that a job of a
-    * profile that is no longer registered is answered too: the server passes from the keys of one profile to those
-    * of the next, and examines a few keys for each state and profile that an unfinished job of the store has. A
-    * source has few unfinished jobs. */
+  /** The unfinished jobs of the source `source`, whose owner is `owner`, of every revision and profile, even a
+    * profile that is no longer registered. The cursor on [[QueueToday]] skips finished history by state. */
   def unfinished(unit: ReadUnit, source: UUID, owner: String): Vector[StoredJob] =
     read(unit, Query(Filters.and(unfinishedStates, Filters.eq(Owned, owner), Filters.eq(Source, source.toString))).hinted(QueueToday.keys))
 
   /** The Running jobs of `profile` of the sources of `owners`, whole, at most `limit`: through [[QueueToday]]. */
-  def running(unit: ReadUnit, profile: String, owners: Seq[String], limit: Int): Vector[StoredJob] =
-    read(unit, Query(Filters.and(Filters.eq(State, JobState.Running.toString), Filters.eq(Profile, profile), Filters.in(Owned, owners*))).hinted(QueueToday.keys).limited(limit))
+  def running(view: View, profile: String, owners: Seq[String], limit: Int): Vector[StoredJob] =
+    view.read(Query(Filters.and(Filters.eq(State, JobState.Running.toString), Filters.eq(Profile, profile), Filters.in(Owned, owners*))).hinted(QueueToday.keys).limited(limit))
+
   /** What a Queued job of `profile` must be for a claim that asks `owners` to be offered it, as far as its own
     * document tells: of one of the owners, with attempts left, not held at `judged` (no hold, or one whose end
     * `judged` has reached), and of none of the sources `blocked` (those with a Running job of the profile, for which
@@ -282,17 +327,17 @@ private[mongodb] object JobDocs {
   /** The first `limit` Queued candidates of `profile` in today's order, by owner and source: through
     * [[QueueToday]], whose order that is. `sized`: whether a job with a window count is offered (a claim without the
     * large-job permit passes such a job by, `ClaimRule.permitOnly`). */
-  def today(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], sized: Boolean, limit: Int): Vector[StoredJob] = {
+  def today(view: View, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], sized: Boolean, limit: Int): Vector[StoredJob] = {
     val permitted = if (sized) Nil else List(Filters.eq(Sized, Doc.flag(false)))
-    read(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ permitted)*)).sorted(ascending(Owned, Source)).hinted(QueueToday.keys).limited(limit))
+    view.read(Query(Filters.and((candidates(profile, owners, judged, blocked) ++ permitted)*)).sorted(ascending(Owned, Source)).hinted(QueueToday.keys).limited(limit))
   }
   /** The first `limit` Queued candidates of `profile` that `step` admits, in the waiting order, by the time since
     * which each waits and its source: through [[QueueWaiting]]. A step names its class and its size as equalities,
     * or as each of the values there are (a class: bulk, fresh, none), so that the server merges at most six ranges
     * of the index, each in the waiting order, and sorts nothing. */
-  def waiting(unit: ReadUnit, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], step: ClaimRule.Step, limit: Int): Vector[StoredJob] = {
+  def waiting(view: View, profile: String, owners: Seq[String], judged: Instant, blocked: Seq[UUID], step: ClaimRule.Step, limit: Int): Vector[StoredJob] = {
     val sized = step.sized.fold(Filters.in(Sized, Doc.flag(true), Doc.flag(false)))(value => Filters.eq(Sized, Doc.flag(value)))
     val bulk = step.bulk.fold(Filters.in(Bulk, Doc.flag(true), Doc.flag(false), BsonNull.VALUE))(value => Filters.eq(Bulk, Doc.flag(value)))
-    read(unit, Query(Filters.and((candidates(profile, owners, judged, blocked) ++ List(sized, bulk))*)).sorted(ascending(Since, Source)).hinted(QueueWaiting.keys).limited(limit))
+    view.read(Query(Filters.and((candidates(profile, owners, judged, blocked) ++ List(sized, bulk))*)).sorted(ascending(Since, Source)).hinted(QueueWaiting.keys).limited(limit))
   }
 }

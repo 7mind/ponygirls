@@ -5,6 +5,7 @@ import manure.*
 import ponygirls.clickhouse.{KeyRange,Parameter,Row,SnapshotQuery,SnapshotTable}
 
 private[clickhouse] final class ClickHouseMetadata(units: ClickHouseUnits,project: SearchProjection,search: WritingUnit => SearchTxn) extends Metadata:
+  override val uploadReceiptCapacity: Option[Long] = Some(UnitBound.Engine.receiptsPerArtifact)
   def transaction[A](body: MetadataTxn => A): IO[A] = units.transaction(unit => body(new MetadataWriting(unit,project,() => search(unit))))
   def read[A](body: MetadataReads => A): IO[A] = units.read(unit => body(new MetadataReading(unit.rows,unit.accounts)))
 
@@ -66,6 +67,9 @@ private[clickhouse] class MetadataReading(protected val rows: UnitRows,held: => 
           .collectFirst { case (`owner`,count) => count }.getOrElse(0L)
   def receipts(id: String,path: String): Vector[Receipt] =
     scan(Receipts,receiptPathPrefix(id,path)).map(decode[Receipt]).filter(r => r.artifactId == id && r.path == path).toVector
+  override def receiptCount(a: Artifact): Long = countReceipts(a.id)
+  protected def countReceipts(id: String): Long =
+    select(Receipts,receiptArtifactPrefix(id),"SELECT count() AS receipts FROM current_rows",Nil)(_.whole("receipts")).head
   def oneTime(hash: String): Option[OneTimeGrant] = rows.get(Onetime,hash).map(decode[OneTimeGrant])
   def content(hash: String): Option[ContentGrant] = rows.get(Content,hash).map(decode[ContentGrant])
   def editing(id: String): Option[Editing] = rows.get(EditState,id).map(decode[Editing])
@@ -103,6 +107,9 @@ private[clickhouse] final class MetadataWriting(unit: WritingUnit,projection: Se
       val versions = keys(SearchVersion,prefix(id),None,DeletePage + 1)
       versions.take(DeletePage).foreach(rows.delete(SearchVersion,_))
       if versions.size > DeletePage then true
+      else if countReceipts(id) > UnitBound.Engine.receiptsPerArtifact then
+        keys(Receipts,receiptArtifactPrefix(id),None,DeletePage).foreach(rows.delete(Receipts,_))
+        true
       else
         clearReceipts(id)
         clear(Value,prefix(id))

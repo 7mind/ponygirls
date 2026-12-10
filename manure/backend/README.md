@@ -88,7 +88,10 @@ It does not change catalogue access, downloads or sharing.
 `storage` defaults to `postgresql`; existing configurations keep their `database` object, pool sizing, startup
 wait and root behavior. Set `storage` to `clickhouse`, `mongodb` or `memory` to select the corresponding adapter.
 One process uses one store. Changing the setting is not a data transfer. Every adapter still stores payload bytes
-in the root configured by `data_dir`; keep the payload and its metadata together when backing up a durable store.
+in the root configured by `data_dir`; keep the payload and its metadata together when backing up a durable store. The
+`Payloads` byte port defines the staging, receipt and publication boundaries independently of the metadata store.
+`FilesystemPayloads` is still its only implementation; an opened payload exposes size, bounded offset reads and
+close, without exposing the underlying file handle.
 
 - **PostgreSQL:** durable metadata, search, accounts and model measurements. Use the existing `database` section.
 - **ClickHouse:** durable metadata, search and accounts in an existing database; configure the `clickhouse` section.
@@ -652,7 +655,8 @@ where the store cannot equal PostgreSQL.
   root lease because it can still write the retrieval layout. `initialize` runs the same unit of the binding,
   with three additions after the start's work returns, inside the same entry of the root lease: the receipt's row is read and is the
   one this port observed, or the unit fails `root-binding-changed`; the layout of the account kinds is recorded, or
-  found recorded; and the index layout and any adoption of an embedding manifest are prepared. The root is validated
+  found recorded; and the index layout, its lexical rule binding and any adoption of an embedding manifest are
+  prepared. An earlier index is refused as `store-layout-unknown`, not converted. The root is validated
   after them. The binding, index and account changes, and the mark of the start are one block. The index is usable
   only once that block succeeds. With a profiled opening, `initialize` prepares the dimension’s vector staging
   table before the binding unit, repeatably and outside any unit. The engine cannot commit schema DDL with the
@@ -803,6 +807,12 @@ earlier-schema cases of `RuntimePostgresSuite`, `PostgresAdmissionSuite`, `Acqui
 `PoolWiringSuite`, `WideAudienceAuditSuite`, `LegacyFreeCheckSuite` and `WiringDiagnosticSuite`. A PostgreSQL leg
 needs the owned clusters of `manure/scripts/test-backend.sh` and fails without them; none skips.
 
+`PayloadsContract` exercises the byte port directly, without a metadata store. The `FilesystemPayloadsSuite`
+leg uses an owned temporary root. Persistent legs also reopen their payload adapter on the same backing store to
+check staging and publication before the ready mark. The file-system capability adds cases for physical staging
+records, confinement, missing or altered live files and reopening at the POSIX publication fault points; the latter
+are process interruption checks, not a simulation of power loss.
+
 The ClickHouse leg (`ClickHouseLeg`, with suites in `storage/clickhouse/ClickHouseLegs.scala`) uses one database
 per case on the runner’s owned ClickHouse server. `RootMigrationContract` exercises the post-receipt write fence
 rather than client sampling; ClickHouse does not provide that sample to the service role. The sampling case in
@@ -911,8 +921,16 @@ Migration plans identify the MongoDB address and replica set without copying dri
 The runtime requires a replica set. Its production limits include a 45-second unit, 25,000 documents and 100,000
 index entries per unit, and a 16 MiB BSON document limit. `check-config` and `serve` reject an upload configuration
 that can require more than 20,904 receipts per artifact (`mongo-upload-capacity`), leaving 4,096 document slots for
-publication work. The shared retrieval adapter also bounds the bytes it writes in one unit. Grant and snapshot cleanup runs in bounded parts; clearing receipts or deleting an artifact's
-values and edit history still has to fit in one unit. The cleaner pages over artifact IDs without reading manifests.
+publication work. The shared retrieval adapter also bounds the bytes it writes in one unit. MongoDB and ClickHouse
+limit the number of receipts actually stored. An upload resumed with a different chunk size may be refused part-way:
+a chunk that would exceed the limit writes nothing and returns `restart-upload-required`. Finish and recovery use the
+same refusal for older uploads already beyond the limit. Delete the artifact and start again with the current settings.
+MongoDB checks the combined deletion budget for documents and index entries, not just the receipts. When the
+combined removal will not fit, it deletes receipts in separate pages. An interruption can leave the artifact with
+fewer or no receipts; repeating the delete removes it. After grant, search and snapshot cleanup, deleting the
+rest costs at most 20,259 documents and 40,516 index entries (20,000 edit rows and 256 value rows at two entries
+each, plus the artifact, password and editing rows at four entries total), below the production unit's 25,000
+and 100,000 limits. The cleaner pages over artifact IDs without reading manifests.
 A catalogue page scans metadata without manifests, retains a bounded top page using the shared catalogue policy,
 and hydrates only the selected artifacts. Search costs depend on the audience-scoped candidates and their pages of
 chunks or vectors, and on the preference documents scanned by the shared retrieval adapter; semantic ranking uses

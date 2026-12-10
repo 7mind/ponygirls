@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # The suites of Chronicle's MongoDB storage (chronicle.storage.mongodb): the MongoDB legs of the contract suites and
-# what only that store has, against MongoDB servers this run owns: processes of the flake's nixpkgs binary (MONGODB_BIN,
+# what only that store has, including uploads and raw file windows, against owned MongoDB servers (MONGODB_BIN,
 # set by the pinned shell: nix develop .#chronicle or .#backend). Run from anywhere.
 # The other suites of the server are chronicle/scripts/test-postgres.sh (in memory and on PostgreSQL) and
 # chronicle/scripts/test-clickhouse.sh.

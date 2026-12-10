@@ -1631,12 +1631,12 @@ abstract class HttpContract(leg: StoreLeg) extends FunSuite with ponygirls.auth.
     * closed. An open file answers its size; a closed one refuses the call. `afterOpen` runs inside each open, when
     * the file is open, for a case that has something to do at that moment. */
   private final class OpenedFiles(underlying: Payloads) extends Payloads:
-    private val files = new ConcurrentLinkedQueue[manure.storage.ConfinedFile]
+    private val files = new ConcurrentLinkedQueue[OpenedPayload]
     @volatile var afterOpen: () => Unit = () => ()
     /** When a file was last opened, on the clock of `IO.monotonic`, for a case that asks `afterOpen` to note it. */
     @volatile var openedAt: FiniteDuration = Duration.Zero
     export underlying.{open as _,*}
-    def open(a: Artifact,path: String): manure.storage.ConfinedFile =
+    def open(a: Artifact,path: String): OpenedPayload =
       val file = underlying.open(a,path)
       files.add(file); afterOpen(); file
     /** How many files were opened, and how many of them are still open. */

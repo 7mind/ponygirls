@@ -24,13 +24,12 @@ final class ClickHouseIndexStartSuite extends IndexStartContract {
   private val ledger = new ClickHouseManifestLedger(SearchIndex.Namespace)
   /** How long the probe of an idle engine waits for its place in the engine's queue of units that may write. */
   private val IdleWait = 5.seconds
-  /** The kind of the row that holds the layout of an index, as it is in the store, and a number of a layout that
-    * this binary does not know. */
+  /** The kind of the row that holds the layout of an index, as it is in the store, and the number it held before the lexical rule was bound. */
   private val IndexLayoutKind = "retrieval.layout"
   /** The kind of the rows of the index's jobs, one row a source, and more rows than a case leaves in one read. */
   private val JobKind = "retrieval.job"
   private val JobsRead = 1000
-  private val UnknownLayout = "3"
+  private val EarlierIndexLayout = "2"
   /** Every version of every row of a kind as the server holds them: a row that a unit wrote again is one more. */
   private def versions(database: TestDatabase, kind: String): IO[Vector[String]] = IO.blocking {
     database.rows(s"SELECT key, seq, body FROM control WHERE kind = '$kind' ORDER BY key, seq").map(row => s"${row.text("key")} ${row.whole("seq")} ${row.text("body")}")
@@ -60,7 +59,7 @@ final class ClickHouseIndexStartSuite extends IndexStartContract {
       /** The row of the index's layout under a number this binary does not know: every layout of a storage of the
         * namespace is refused from then on, whatever its profile (this store keeps nothing by which it could tell). */
       def spoil(profile: RetrievalProfile): IO[Unit] = ClickHouseAdapter.engine(database).use { engine =>
-        engine.write(_.put(Row(IndexLayoutKind, Base64.getUrlEncoder.withoutPadding.encodeToString(SearchIndex.Namespace.getBytes(StandardCharsets.UTF_8)), UnknownLayout, Columns.empty)))
+        engine.write(_.put(Row(IndexLayoutKind, Base64.getUrlEncoder.withoutPadding.encodeToString(SearchIndex.Namespace.getBytes(StandardCharsets.UTF_8)), EarlierIndexLayout, Columns.empty)))
       }
     }
   }

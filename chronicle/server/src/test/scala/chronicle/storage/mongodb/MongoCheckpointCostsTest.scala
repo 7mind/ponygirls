@@ -18,7 +18,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
   private def insert(collection: String): String = s"$collection insert"
   private def remove(collection: String): String = s"$collection remove"
   /** The authority of a claim: its job, its source, its owner's user, target and preference, each by its id. */
-  private val authority = "ponygirls_indexing_preferences query" :: List(read(jobs), read("ch_sources"), read("ch_users"), read("ch_targets"))
+  private val authority = "ponygirls_indexing_preferences query" :: List("ch_jobs aggregate", read("ch_sources"), read("ch_users"), read("ch_targets"))
   private val head = "ponygirls_store findAndModify"
   private val candidates = "IXSCAN { content: 1, source: 1, _id: 1 }"
   private def partial(stops: Vector[Int], chain: UUID): AnnotationPartial =
@@ -98,7 +98,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
     } finally log.close()
   }}
 
-  test("what the removal of what ended jobs kept costs: the ending unit reads the windows of its jobs by one statement for every hundred jobs, each job's by the key's index and all in the keys' order, and examines no more keys than its bound, one more, and one for each job asked; beyond the bound it inserts the list and removes nothing; a call of clearEnded with no list is one read of the lists' first document, and with one a unit that reads two lists and the windows of the list's jobs the same way and deletes the windows it removes and the chunks of their kept parts by their keys") { MongoFixture { fixture =>
+  test("what the removal of what ended jobs kept costs: the ending unit reads the windows of its jobs by one statement for every hundred jobs, each job's by the key's index and all in the keys' order, and examines no more keys than its bound, one more, and one for each job asked; beyond the bound it inserts the list and removes nothing; a call of clearEnded with no list checks both cleanup collections, and with one a unit that reads two lists and the windows of the list's jobs the same way and deletes the windows it removes and the chunks of their kept parts by their keys") { MongoFixture { fixture =>
     val bounds = CheckpointLimits(chunkChars = 1024, valueChunks = 3, windowParts = 10, candidates = 10, superseded = 4)
     val storage = started(fixture, bounded(bounds)); val log = new StatementLog(fixture)
     val leftovers = "ch_window_leftovers"
@@ -122,7 +122,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
       val run = UUID.randomUUID()
       // The first job keeps six windows, one of them with two chunks; the last, which a second statement asks for, one.
       plant(Vector.tabulate(6)(number => window(jobs.head, run, number, if (number == 1) 2 else 0)) :+ window(jobs.last, run, 0, 0))
-      val none = cost("clearEnded, nothing left", List(read(leftovers)))(assertEquals(storage.clearEnded(), false))
+      val none = cost("clearEnded, nothing left", List(read(leftovers), read("ch_ended_windows")))(assertEquals(storage.clearEnded(), false))
       assert(keyed(none.head, 1), none.head.toString)
       val within = cost("an ending unit within its bound, of more jobs than a statement asks for", List(read(windows), read(windows), remove(windows), head))(end(jobs.tail))
       assert(keyed(within(0), Windows.JobsAsked) && keyed(within(1), 1), within.take(2).toString)
@@ -136,7 +136,7 @@ final class MongoCheckpointCostsTest extends MongoCheckpointCases {
         assertEquals(storage.clearEnded(), true))
       assert(step.take(3).forall(keyed(_, 1)), step.take(3).toString)
       assertEquals(step.take(3).map(_.answered), Vector(1L, 1L, 5L), "the list twice, and of the job's six windows the bound and one")
-      cost("clearEnded, a step that removes the last windows and the list", List(read(leftovers), read(leftovers), read(windows)) ++ List.fill(4)(remove(windows)) ++ List(remove(leftovers), head))(
+      cost("clearEnded, a step that removes the last windows and the list", List(read(leftovers), read(leftovers), read(windows)) ++ List.fill(4)(remove(windows)) ++ List(remove(leftovers), read("ch_ended_windows"), head))(
         assertEquals(storage.clearEnded(), false))
       assertEquals(this.kept(fixture), Map.empty)
       // Three jobs of seven windows each: the statement is cut at its limit, and reads no job to its end for that.
