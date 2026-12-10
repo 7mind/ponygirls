@@ -86,7 +86,7 @@ private[mongodb] object UnitCounts {
   * named and the document it leaves does not: no page outlives its last name. A page that a document names need not
   * exist (a job names the pages of the vectors it may yet be given): it counts against the bound as a deleted
   * document all the same, since the count is taken before anything is read of it. */
-private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteUnit) extends RetrievalViews(index, unit) with RetrievalUnit {
+private[mongodb] final class RetrievalWrites(index: MongoRetrieval, unit: WriteUnit) extends RetrievalViews(index, unit) with UnbuiltManifest {
   def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit = {
     sourceId(id)
     RetrievalChecks(id.nonEmpty && expectedVersion.nonEmpty, "invalid", "invalid source description")

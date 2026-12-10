@@ -820,7 +820,7 @@ private class ReadView(index: PostgresRetrieval,c: Connection) extends Retrieval
   def outstanding(sources: Seq[SourceProjection]): Outstanding = index.outstanding(c,sources)
 }
 /** The whole index on `c`: the reads and the calls that write. */
-private final class UnitView(index: PostgresRetrieval,c: Connection) extends ReadView(index,c) with RetrievalUnit {
+private final class UnitView(index: PostgresRetrieval,c: Connection) extends ReadView(index,c) with UnbuiltManifest {
   def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit =
     index.describe(c,id,expectedVersion,attributes,audience,eligible,archived,expiresAt)
   def setAdmissionEnabled(account: String, enabled: Boolean): Unit = index.setAdmissionEnabled(c,account,enabled)

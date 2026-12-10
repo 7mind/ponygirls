@@ -12,6 +12,7 @@ import scala.util.Using
 
 /** PostgreSQL through `PostgresRetrieval`: the owned test database, a connection and a transaction for each unit of work. */
 private[postgres] object PostgresBackend extends Backend {
+  def manifestCapabilities: ManifestCapabilities = ManifestCapabilities.Neither
   val service=IndexingService.Manure
   def url: String = sys.env.getOrElse("CHRONICLE_TEST_JDBC",throw new IllegalStateException("CHRONICLE_TEST_JDBC required: real PostgreSQL tests must execute"))
   def tx[A](run: Connection => A): A = Using.resource(DriverManager.getConnection(url,"postgres","")) { c =>
@@ -54,6 +55,7 @@ private[postgres] object PostgresBackend extends Backend {
 }
 
 private[postgres] trait OnPostgres extends BackendSuite {
+  override protected def manifestCapabilities: ManifestCapabilities = PostgresBackend.manifestCapabilities
   protected def backend(): Backend = PostgresBackend
 }
 /** For PostgreSQL-only cases: the adapter itself and its connections, beside the store the dual cases use. */
