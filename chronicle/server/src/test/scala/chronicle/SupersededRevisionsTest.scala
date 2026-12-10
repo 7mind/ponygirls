@@ -305,6 +305,26 @@ final class SupersededRevisionsTest extends munit.FunSuite {
     } finally stop.unsafeRunSync()
   }}
 
+  /** While `run` runs, no index has the name of the one whose pending list `tune` merges (it is renamed, and renamed
+    * back afterwards): PostgreSQL itself refuses the merge's statement, as on a database that lacks the index. */
+  private def withoutTheMergedIndex[A](f: Archive)(run: => A): A = {
+    f.db.transaction { c => Sql.exec(c,"ALTER INDEX ch_epoch_fragments_lower_trgm RENAME TO ch_test_fragments_trgm_away"); () }
+    try run finally f.db.transaction { c => Sql.exec(c,"ALTER INDEX ch_test_fragments_trgm_away RENAME TO ch_epoch_fragments_lower_trgm"); () }
+  }
+
+  test("FR ruling 2: a pass whose merge of the fragment index's pending list fails, fails at that step as before: tune fails with the merge's failure, marks no row in that call though rows wait to be marked, and logs no line of a failed marking; with the index back the next tune marks them") { archive { f =>
+    val (session,_)=publishedAtHead(f,4)
+    val pass=smallPass(f)
+    val lines=f.log.lines.size
+    // The merge's statement names the fragments' trigram index. While no index has that name PostgreSQL refuses the
+    // statement itself (42P01, undefined_table), which the storage reports as a fault: no stub fails here.
+    val merged=withoutTheMergedIndex(f)(pass.tune.attempt.unsafeRunSync())
+    assertEquals((merged.left.map(error => (StorageFailure.state(error),StorageFailure.classOf(error))),rows(f,session),f.log.lines.drop(lines)),
+      (Left((Some("42P01"),Some(StorageFailureClass.Fault))),unmarked(4),Nil))
+    pass.tune.unsafeRunSync()
+    assertEquals((rows(f,session),f.log.lines.drop(lines)),(marked(4,4),List("superseded revisions marked rows=3")))
+  }}
+
   test("FR.R3: a marking waits for no row: it passes over a row that another transaction holds and marks the others while that transaction is open, in the pass and in the worker's retirement, and the pass after that transaction ended marks the row") { archive { f =>
     val (session,job)=publishedAtHead(f,5)
     OwnedDatabase.connected(f.config) { other =>
@@ -324,7 +344,7 @@ final class SupersededRevisionsTest extends munit.FunSuite {
     assertEquals(rows(f,session),marked(5,5))
   }}
 
-  test("FR ruling 1: a marking that fails in the worker's retirement leaves the job Complete and its revision published, is logged as a retirement left to the maintenance, and leaves the row to the pass, which marks it") { archive { f =>
+  test("FR ruling 1: a marking that fails in the worker's retirement leaves the job Complete and its revision published, is logged as a retirement left to the maintenance, and leaves the row to the pass, which marks it; what the retirement does before its marking is done: nothing stays queued, and the embedding parts of the claim's run, stored when the retirement began, are removed") { archive { f =>
     val session=f.first("a",steady(3)); drain(f.worker)
     f.revise("a",session,steady(4))
     val job=f.job(session)
@@ -335,7 +355,16 @@ final class SupersededRevisionsTest extends munit.FunSuite {
       Sql.exec(c,"CREATE TRIGGER ch_test_unmarkable BEFORE UPDATE ON ch_revision_info FOR EACH ROW WHEN (NEW.superseded AND NOT OLD.superseded) EXECUTE FUNCTION ch_test_unmarkable()")
     }
     val log=new WorkerLog
-    try assert(ModelFixtures.worker(f.archive,new Scripted,new Vectors,f.config,log.logger).once.unsafeRunSync())
+    /** The embedding parts that are stored of a job's run: what a retirement removes for its claim's job and run
+      * (IndexCheckpoints.removeEnded). */
+    def parts(of: UUID,run: UUID): Long = f.db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_index_checkpoints WHERE job_id=? AND run_id=? AND stage='Embedding'",of,run)(_.getLong(1)).get)
+    // The worker's archive, read where the worker calls the retirement: the claim's job and run, and how many
+    // embedding parts of that run are stored when the retirement begins.
+    val began=new java.util.concurrent.atomic.AtomicReference(List.empty[(UUID,UUID,Long)])
+    val observed=new ForwardingArchive(f.archive) {
+      override def retire(c: Claim): Unit = { began.updateAndGet(_ :+ ((c.jobId,c.runId,parts(c.jobId,c.runId)))); super.retire(c) }
+    }
+    try assert(ModelFixtures.worker(observed,new Scripted,new Vectors,f.config,log.logger).once.unsafeRunSync())
     finally f.db.transaction(c => Sql.exec(c,"DROP FUNCTION ch_test_unmarkable() CASCADE"))
     assertEquals((f.store.job(job).state,f.archive.session("a",session).view.revision,rows(f,session)),(JobState.Complete,2,unmarked(2)))
     log.lines.filter(_.contains("left to maintenance")) match {
@@ -344,6 +373,12 @@ final class SupersededRevisionsTest extends munit.FunSuite {
     }
     // What the retirement did before its last step is done: nothing is left queued for the session.
     assertEquals(f.queued,f.nothingQueued)
+    // And the embedding parts of the claim's own run, which were stored when the retirement began, are removed: the
+    // marking is the retirement's last step, and the steps before it do not depend on it.
+    val (retired,run,stored)=began.get match { case List(one) => one; case other => fail(s"one retirement of the worker, not $other") }
+    assertEquals(retired,job)
+    assert(stored>0,"the claim's run had no embedding part when its retirement began")
+    assertEquals(parts(job,run),0L,s"of the $stored embedding parts of the claim's run, those that the retirement left when its marking failed")
     tuned(f)
     assertEquals(rows(f,session),marked(2,2))
   }}
