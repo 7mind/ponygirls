@@ -251,7 +251,11 @@ object PostgresMaintenance {
   val statementsPerPass = 8
   /** Marking statements per pass, each of at most [[rowsPerStatement]] rows ([[SupersededRevisions]]): a pass marks
     * at most 80,000 rows. A mark is a new version of its row and an entry for it in each index of the table that
-    * holds marked rows. */
+    * holds marked rows. Measured on a scratch archive of the shape of production's table of revisions (115,161 rows
+    * of about 1,150 bytes, 90,328 of them to mark; lz4-compressed page images, right after a checkpoint; the unit's
+    * measurement of 2026-12-10): a statement of 10,000 marks took 0.3 to 0.5 s and wrote 21 to 26 MB of WAL, a
+    * pass of 8 such statements 3.2 s and 181 MB: with a pass a minute, about 0.2 GB of WAL a minute while an
+    * archive's first marking lasts, two passes there. */
   val markStatementsPerPass = 8
   /** The epoch row tables with their keys besides the epoch, the first key being the one ordered along the epoch. */
   private val rowTables = List("ch_epoch_fragments"->List("position","part"),"ch_epoch_records"->List("record_index","record_key"),"ch_epoch_raw"->List("byte_offset"),"ch_epoch_messages"->List("position"))

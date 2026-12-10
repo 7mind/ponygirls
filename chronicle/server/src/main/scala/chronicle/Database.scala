@@ -122,9 +122,10 @@ object Database {
     * a row's metadata, its session and its revision. A row is marked (`superseded`) only while a later revision of
     * its session is the published one; the index holds the others: the row of each published revision, the rows of
     * heads ahead of their publication, the rows of sessions without one, and what has not been marked yet. No
-    * statement of this release reads the flag or the index: both are made ahead of the statements of a search
-    * under a filter that will. No statement of a release before the migration names the flag, so none implies the
-    * index's predicate and none can use the index: the operator can build it beside a serving release. */
+    * statement of this release that answers a request reads the flag or the index; the marking does, which looks
+    * for the rows that are not marked ([[SupersededRevisions.mark]]). Both are made ahead of the statements of a
+    * search under a filter that will. No statement of a release before the migration names the flag, so none
+    * implies the index's predicate and none can use the index: the operator can build it beside a serving release. */
   val projectIndex = "ch_revision_info_project"
   /** The operator's command that adds the flag of migration 045 beside a serving release, before the build of
     * [[projectIndex]], whose predicate names it (psql, autocommit). It changes the catalog alone: the default is a

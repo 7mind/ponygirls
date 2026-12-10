@@ -33,9 +33,10 @@ import java.util.UUID
   * earlier release published, and what a worker that stopped between its switch and its retirement left. Both by
   * [[mark]]; migration 045 itself marks nothing. Nothing unmarks a row.
   *
-  * '''No statement reads a mark in this release.''' The statements of a search under a filter that are to read the
-  * rows that are not marked alone come with the unit's second group; from then on a row that is marked wrongly hides
-  * its session from every such search. */
+  * '''No statement that answers a request reads a mark in this release.''' The marking alone does: [[mark]] looks
+  * for the rows that are not marked, and may read them through their index. The statements of a search under a
+  * filter that are to read the rows that are not marked alone come with the unit's second group; from then on a row
+  * that is marked wrongly hides its session from every such search. */
 private[chronicle] object SupersededRevisions {
   /** One marking statement: at most `rows` rows that are not marked and lie below the revision of their session's
     * published generation are marked; of `session` alone, or of every session. Returns how many it marked: fewer than
