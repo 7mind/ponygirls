@@ -106,18 +106,20 @@ per-row JSON size. Membership updates do not touch sources or indexing state.
   publication still uses the current head's scope. Ranges compare the raw byte strings and need one witness for
   both bounds. Boolean formulas are evaluated in dependency order with one slot per shared subformula. Reader
   queries semijoin enabled accounts and group edges inside ClickHouse; only the reader key comes from the caller,
-  not a list of readable owners. An explicit id set ignores the prefix hint. Wide id sets use bounded exact-key
-  lookups of head identities at the same snapshot before one global cut. Existing candidate and request bounds
-  refuse oversized answers rather than shortening them.
-- Both `visible` forms restrict scope to a single key. The same snapshot supplies any indexing consent and
-  publication or head pin required by the mode. Reader scope does not fall back to the audience.
+  not a list of readable owners. An explicit id set ignores the prefix hint. Wide id sets resolve exact keys in
+  transport batches; each lookup returns only scoped head identities at the same snapshot before one global cut.
+  Existing candidate and request bounds refuse oversized answers rather than shortening them.
+- Both `visible` forms narrow the head lookup to a single key. Reader scope can still scan the namespace's enabled
+  account and membership history, beside the reader-prefix lookups. The same snapshot supplies any indexing
+  consent and publication or head pin required by the mode. Reader scope does not fall back to the audience.
 - `values` and `facets` read scoped current head terms, including chunkless heads. `Publications` additionally
   semijoins installed publications with live indexing consent, without a profile or vector-space restriction.
   ClickHouse groups raw values, applies seek and order, and bounds the delivered page (300 rows combined for facets,
   and the adapter's 8 MiB wire envelope). Unrestricted reads need one selection. Admitted reads select and measure
-  escaped UTF-8 bytes in the engine, charge once, then rerun the identical selection at the same unit snapshot.
-  A changed page, including reentrant metadata changes during a charge callback, is refused before serialization.
-  The whole-call deadline includes the callback, while stricter engine bounds still apply. The engine's request
+  escaped UTF-8 bytes in the engine, charge once, then rerun the identical selection at the same unit snapshot,
+  including its reader relation scans. A changed page, including reentrant metadata changes during a charge callback,
+  is refused before serialization. The deadline covers the layout reads, both selections and the callback, while
+  stricter engine bounds still apply. The engine's request
   envelope also bounds transported operands, not the number of sources an account may read.
 
 ## The queue of the jobs that can be claimed
@@ -421,9 +423,10 @@ is what the store does with them.
 - **What fits a statement, and what happens otherwise.** A statement takes at most 512 terms on beginnings
   (`RetrievalStatements.MaxPrefixTerms`) that travel in at most 131 072 bytes (`MaxPrefixBytes`, what the server
   takes of one field of a request). So a query by words reads under as many prefixes as the port lets a query give
-  (512), and a semantic or hybrid query, which declares two kinds, under 256. A query whose prefixes do not fit
-  sends the statement of the query without them: it reads the namespace, which is always right and costs what the
-  namespace holds. Nothing is refused, and a hint never fails a query that would be answered without it.
+  (512), and a semantic or hybrid query, which declares two kinds, under 256. If the prefixes alone exceed their
+  bounds, or the complete hinted request fails the engine's preflight, the query sends the unhinted statement.
+  It reads the namespace, which is always right and costs what the namespace holds. A hint never fails a query
+  that would be answered without it.
 - **Statements and fields.** A page is one candidate statement beside the namespace identity check, the unit's
   opening read and the engine's read of the recorded floor. For each kind it declares under P prefixes in T tables,
   the request takes P + T - 2 more fields than a query without prefixes. Long lexical disjunctions travel as one

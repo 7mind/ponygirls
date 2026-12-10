@@ -118,6 +118,7 @@ private[clickhouse] final class ValueRead(view: ReadView, budget: ValuesBudget) 
       RetrievalChecks(within > Duration.Zero, "invalid", "invalid retrieval values deadline")
       Some((within, charge))
   }
+  def timed: Boolean = admitted.nonEmpty
   def charge: Option[Long => Unit] = admitted.map(_._2)
   private def remaining: Option[FiniteDuration] = admitted.map { (within, _) =>
     (within.toNanos - (System.nanoTime() - started)).nanos
@@ -125,31 +126,41 @@ private[clickhouse] final class ValueRead(view: ReadView, budget: ValuesBudget) 
   private def deadline: RetrievalError = RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
   def checkTime(): Unit = if (remaining.exists(_ <= Duration.Zero)) throw deadline
 
-  def bounded[A](work: => A): A = {
+  private def bounded[A](work: => A): A = {
     checkTime()
     val result = try work catch {
       case StorageFailure(StorageFailureClass.UnitTooLong, _) if remaining.exists(_ <= Duration.Zero) => throw deadline
-      case ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, None) if remaining.exists(_ <= Duration.Zero) => throw deadline
+      case ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, code)
+          if (code.isEmpty || code.contains(ValueRead.StatementTimeout)) && remaining.exists(_ <= Duration.Zero) => throw deadline
     }
     checkTime()
     result
   }
 
-  def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = bounded {
-    ScopeParameters.bounded {
-      val bound = remaining.map(wait => wait.toMillis.min(1.hour.toMillis).millis.max(1.milli))
-      bound match {
-        case None => view.select(query)(decode)
-        case Some(wait) =>
-          try view.select(query.copy(within = Some(wait)))(decode)
-          catch {
-            // Rejected before sending, not a failed query: the engine enforces its tighter configured bound.
-            case error: IllegalArgumentException if Option(error.getMessage).exists(_.startsWith("requirement failed: a statement's own bound is at most the engine's bound")) =>
-              checkTime()
-              view.select(query)(decode)
-            case StorageFailure(StorageFailureClass.UnitTooLong, _) if remaining.exists(_ < 1.milli) => throw deadline
-          }
-      }
+  def select[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = ScopeParameters.bounded(selectWithin(query)(decode))
+
+  /** A lookup may split its input on a preflight refusal, before it has sent anything. */
+  def selectWithin[A](query: SnapshotQuery)(decode: Record => A): Vector[A] = bounded {
+    val bound = remaining.map { wait =>
+      if (wait <= Duration.Zero) throw deadline
+      val nanos = wait.min(1.hour).toNanos
+      // The server takes whole milliseconds; the monotonic check still enforces the exact caller deadline.
+      ((nanos - 1L) / 1.milli.toNanos + 1L).millis
+    }
+    bound match {
+      case None => view.select(query)(decode)
+      case Some(wait) =>
+        try view.select(query.copy(within = Some(wait)))(decode)
+        catch {
+          // Rejected before sending, not a failed query: the engine enforces its tighter configured bound.
+          case error: IllegalArgumentException if Option(error.getMessage).exists(_.startsWith("requirement failed: a statement's own bound is at most the engine's bound")) =>
+            checkTime()
+            view.select(query)(decode)
+        }
     }
   }
+}
+private[clickhouse] object ValueRead {
+  // The server's TIMEOUT_EXCEEDED code, also used by the engine's statement deadline.
+  private val StatementTimeout = 159
 }

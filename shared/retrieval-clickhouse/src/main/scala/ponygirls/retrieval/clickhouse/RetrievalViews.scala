@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.UUID
-import ponygirls.clickhouse.{Columns, KeyRange, ReadView, RequestLimits, Row, SnapshotTable, StagedRow, StagedTable, StagedValue, WriteView}
+import ponygirls.clickhouse.{Columns, KeyRange, ReadView, Record, RequestLimits, Row, SnapshotQuery, SnapshotTable, StagedRow, StagedTable, StagedValue, WriteView}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{LexicalRule, Predicate}
 import scala.concurrent.duration.FiniteDuration
@@ -55,17 +55,28 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   // Check once per operation, not per view: even another view's marker at this snapshot can be an
   // uncommitted write which the caller of WriteView.attempt is about to drop.
   protected def checkRule(): Boolean = checkRule(view.get(Names.Rule, index.namespaceKey))
+  private def checkCompatibility(compatible: Boolean): Unit = RetrievalChecks(compatible, "config",
+    s"incompatible lexical rule or chunk layout in ${index.namespace}: rebuild the retrieval namespace")
+  private def checkUnmarked(hasLayout: Boolean, hasData: => Boolean): Unit = {
+    RetrievalChecks(!hasLayout, "config", ClickHouseRetrieval.OtherLayout)
+    RetrievalChecks(!hasData, "config", s"missing lexical rule in ${index.namespace}: rebuild the retrieval namespace")
+  }
   protected def checkRule(binding: Option[Row]): Boolean = binding match {
     case Some(row) =>
-      RetrievalChecks(row.body == LexicalRule.id.specSha256 && row.columns.n1 == ClickHouseRetrieval.Layout, "config",
-        s"incompatible lexical rule or chunk layout in ${index.namespace}: rebuild the retrieval namespace")
+      checkCompatibility(row.body == LexicalRule.id.specSha256 && row.columns.n1 == ClickHouseRetrieval.Layout)
       true
     case None =>
-      RetrievalChecks(view.get(Names.Layout, index.namespaceKey).isEmpty, "config", ClickHouseRetrieval.OtherLayout)
-      val data = ClickHouseRetrieval.Kinds.filterNot(kind => kind == Names.Rule || kind == Names.Layout)
-      RetrievalChecks(!data.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty),
-        "config", s"missing lexical rule in ${index.namespace}: rebuild the retrieval namespace")
+      checkUnmarked(view.get(Names.Layout, index.namespaceKey).nonEmpty,
+        ClickHouseRetrieval.DataKinds.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty))
       false
+  }
+  private def checkPageRule(read: ValueRead): Unit = if (!read.timed) checkRule() else {
+    def found(query: SnapshotQuery): Boolean = statements.answer(read.select(query)(_.whole("found") == 1L))
+    read.select(statements.ruleBinding)(_.whole("compatible") == 1L) match {
+      case Vector(compatible) => checkCompatibility(compatible)
+      case Vector() => checkUnmarked(found(statements.hasLayout), found(statements.hasUnmarkedData))
+      case _ => throw new IllegalStateException("retrieval invariant: more than one lexical binding")
+    }
   }
   protected def bindRule(write: WriteView): Unit = if (!checkRule()) writeRule(write)
   protected def writeRule(write: WriteView): Unit = write.put(Row(Names.Rule, index.namespaceKey, LexicalRule.id.specSha256,
@@ -326,8 +337,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     valuePage(Scope.checked(query.scope), query.scope.among, query.corpus, ValueSelection.facets(query), read).toList
   }
   private def valuePage(checked: Scope, among: Option[SourceIds], corpus: ValueCorpus, selection: ValueSelection, read: ValueRead): Vector[FacetValueCount] = {
-    read.bounded(checkRule())
-    val scope = withIds(checked, among, ids => read.select(statements.headNames(ids))(_.text("generation")))
+    checkPageRule(read)
+    val scope = withIds(checked, among, statement => read.selectWithin(statement)(_.text("generation")))
     val statement = statements.valuePage(scope, corpus, selection)
     ValueSelection.answer(statement, selection.facets, read)
   }
@@ -374,7 +385,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
 
   /** Direct ids fit one parameter in the common case. Otherwise resolve exact ids in transport batches and
     * apply all resulting head identities together, before the one ranking or grouping. No batch selects candidates. */
-  private def withIds(scope: Scope, among: Option[SourceIds], readNames: Vector[String] => Vector[String]): Scope = {
+  private def withIds(scope: Scope, among: Option[SourceIds], readNames: SnapshotQuery => Vector[String]): Scope = {
     val restricted = among.map { ids =>
       val encoded = ids.values.toVector.map(Names.base64).sorted
       def weight(id: String): Long = id.length + RetrievalViews.IdArrayItemBytes
@@ -382,26 +393,46 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       if (encoded.iterator.map(weight).sum <= most) IdScope.Keys(encoded)
       else {
         val found = Vector.newBuilder[String]
+        def resolve(batch: Vector[String]): Unit = ScopeParameters.bounded {
+          try { found ++= readNames(statements.headNames(scope, batch)); () }
+          catch {
+            case error: IllegalArgumentException if batch.size > 1 && ScopeParameters.exceedsRequestBound(error) =>
+              val (first, rest) = batch.splitAt(batch.size / 2)
+              resolve(first)
+              resolve(rest)
+          }
+        }
         var batch = Vector.empty[String]
         var bytes = 0L
         encoded.foreach { id =>
           val cost = weight(id)
           if (batch.size == SnapshotTable.MaxPrefixes || bytes + cost > most) {
-            found ++= readNames(batch)
+            resolve(batch)
             batch = Vector.empty
             bytes = 0L
           }
           batch :+= id
           bytes += cost
         }
-        if (batch.nonEmpty) found ++= readNames(batch)
+        if (batch.nonEmpty) resolve(batch)
         IdScope.Generations(found.result().sorted)
       }
     }
     scope.copy(among = restricted)
   }
 
-  private def headNames(ids: Vector[String]): Vector[String] = view.select(statements.headNames(ids))(_.text("generation"))
+  private def headNames(statement: SnapshotQuery): Vector[String] = view.select(statement)(_.text("generation"))
+
+  private def candidatePage(under: Vector[String])(prepare: Vector[String] => (SnapshotQuery, Record => FoundPage)): FoundPage = ScopeParameters.bounded {
+    def run(beginnings: Vector[String]): FoundPage = {
+      val (statement, decode) = prepare(beginnings)
+      statements.answer(view.select(statement)(decode))
+    }
+    try run(under)
+    catch {
+      case error: IllegalArgumentException if under.nonEmpty && ScopeParameters.exceedsRequestBound(error) => run(Vector.empty)
+    }
+  }
 
   def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
     RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1, "invalid", "invalid retrieval query")
@@ -420,8 +451,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
         // The sources' rows are read under the query's id prefixes where it gives some that fit the statement.
         val scope = withIds(checked, query.among, headNames)
         val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = 1)
-        val (statement, decode) = statements.lexical(scope, plan, query.offset, query.limit, under)
-        val page = ScopeParameters.bounded(statements.answer(view.select(statement)(decode)))
+        val page = candidatePage(under)(statements.lexical(scope, plan, query.offset, query.limit, _))
         RetrievalPage(page.hits.map { (found, score) =>
           val head = Bodies.parse(Names.Source, found.named)
           RetrievalHit(Names.text(found.source), Bodies.string(head, "version"), Bodies.string(head, "generation"), None, None, found.chunk, score)
@@ -436,8 +466,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       // The sources' rows and the publications, two kinds, are read under the query's id prefixes.
       val scope = withIds(checked, query.among, headNames)
       val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = 2)
-      val (statement, decode) = statements.ranked(scope, wanted.toList, Option.when(hybrid)(LexicalRule.compileWeb(query.text)), query.offset, query.limit, under)
-      val page = ScopeParameters.bounded(statements.answer(view.select(statement)(decode)))
+      val plan = Option.when(hybrid)(LexicalRule.compileWeb(query.text))
+      val page = candidatePage(under)(statements.ranked(scope, wanted.toList, plan, query.offset, query.limit, _))
       RetrievalPage(page.hits.map { (found, score) =>
         val named = PublicationRow.named(found.named)
         RetrievalHit(Names.text(found.source), named.version, named.id, Some(configured.id), Some(named.space), found.chunk, score)

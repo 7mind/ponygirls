@@ -52,11 +52,12 @@ private[clickhouse] final class ScopeParameters(prefix: String) {
 }
 private[clickhouse] object ScopeParameters {
   val RequestBound = "scoped retrieval exceeds the ClickHouse request bound"
-  /** Keep engine preflight refusals distinct from syntax, invalid internal parameters, and failed reads. */
+  /** These preflights fail before sending; neither a server failure nor a decoder failure is a fallback. */
+  def exceedsRequestBound(error: IllegalArgumentException): Boolean = Option(error.getMessage).exists(message =>
+    message.startsWith("requirement failed: ") && Seq("(http_max_field_value_size)", "(http_max_fields)", "(http_max_uri_size)", "(max_query_size)",
+      "(http_max_multipart_form_data_size)").exists(message.endsWith))
   def bounded[A](work: => A): A = try work catch {
-    case error: IllegalArgumentException if Option(error.getMessage).exists(message =>
-      Seq("(http_max_field_value_size)", "(http_max_fields)", "(http_max_uri_size)", "(max_query_size)").exists(message.endsWith)) =>
-      throw RetrievalError("unavailable", RequestBound)
+    case error: IllegalArgumentException if exceedsRequestBound(error) => throw RetrievalError("unavailable", RequestBound)
   }
 }
 
@@ -100,7 +101,8 @@ private[clickhouse] object ScopeSql {
     def equal(key: AttributeKey, value: AttributeValue): String = parameters.literal(SourceRow.attribute(key, value.value))
     if (filter.steps.isEmpty) "1"
     else if (filter.roots.forall(_ > 0) && filter.steps.forall { case Step.Atom(_: Equal) => true; case _ => false }) {
-      filter.steps.collect { case Step.Atom(Equal(key, value)) => equal(key, value) }.mkString("hasAll(a1, [", ", ", "])")
+      filter.steps.collect { case Step.Atom(atom: Equal) => atom }.distinct.map(atom => equal(atom.key, atom.value))
+        .mkString("hasAll(a1, [", ", ", "])")
     } else {
       def at(ref: String): String = s"(flags[abs($ref)] != ($ref < 0))"
       val op = Vector.newBuilder[String]

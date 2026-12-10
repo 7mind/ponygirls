@@ -104,10 +104,24 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     SnapshotQuery(s"SELECT toUInt8(count() = 1) AS visible FROM sources WHERE key = {point:String} AND ${in.predicate}",
       SnapshotTable("sources", Names.Source, key) :: in.tables, common ++ in.parameters ++ List("point" -> Parameter.Text(key)))
   }
-  /** Resolve one transport batch of exact ids to compact live head identities. It selects no hits and makes no cut. */
-  def headNames(ids: Vector[String]): SnapshotQuery = SnapshotQuery(
-    s"SELECT JSONExtractString(body, 'generation') AS generation FROM sources WHERE $Id IN {ids:Array(String)} AND generation != ''",
-    List(SnapshotTable.under("sources", Names.Source, ids.map(key).toList)), common ++ List("ids" -> ScopeSql.plainArray(ids)))
+  /** Only scoped head names may leave the server: denied and nonexistent ids contribute nothing to the reply. */
+  def headNames(scope: Scope, ids: Vector[String]): SnapshotQuery = {
+    val in = ScopeSql(scope.copy(among = Some(IdScope.Keys(ids))), prefix)
+    SnapshotQuery(s"SELECT JSONExtractString(body, 'generation') AS generation FROM sources WHERE ${in.predicate} AND generation != ''",
+      SnapshotTable.under("sources", Names.Source, ids.map(key).toList) :: in.tables, common ++ in.parameters)
+  }
+
+  /** For pages with their own deadline, every layout read is a statement that takes that bound. */
+  def ruleBinding: SnapshotQuery = SnapshotQuery(
+    s"SELECT toUInt8(body = {rule_digest:String} AND n1 = ${ClickHouseRetrieval.Layout}) AS compatible FROM rule_binding WHERE key = {namespace:String}",
+    List(SnapshotTable("rule_binding", Names.Rule, namespace)), List("namespace" -> Parameter.Text(namespace), "rule_digest" -> Parameter.Text(LexicalRule.id.specSha256)))
+  def hasLayout: SnapshotQuery = SnapshotQuery("SELECT toUInt8(count() != 0) AS found FROM layout_marker WHERE key = {namespace:String}",
+    List(SnapshotTable("layout_marker", Names.Layout, namespace)), List("namespace" -> Parameter.Text(namespace)))
+  def hasUnmarkedData: SnapshotQuery = {
+    val tables = ClickHouseRetrieval.DataKinds.zipWithIndex.map((kind, i) => SnapshotTable(s"unmarked_$i", kind, prefix)).toList
+    val present = tables.map(table => s"exists(SELECT 1 FROM ${table.name} LIMIT 1)").mkString(" OR ")
+    SnapshotQuery(s"SELECT toUInt8($present) AS found", tables, Nil)
+  }
 
   private val IsParked = s"bitAnd(n1, ${SourceRow.ParkedHead}) = ${SourceRow.ParkedHead}"
 
