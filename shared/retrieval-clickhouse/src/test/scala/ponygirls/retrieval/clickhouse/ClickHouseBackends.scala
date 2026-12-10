@@ -3,10 +3,10 @@ package ponygirls.retrieval.clickhouse
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
-import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
 import java.time.Instant
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.contract.{Backend, BackendSuite, ManifestCapabilities}
+import ponygirls.retrieval.contract.{Backend, BackendSuite, ManifestCapabilities, ManifestCallerRows, ManifestFixture}
 import scala.concurrent.duration.*
 
 /** The accounts' indexing preferences as the cases keep them in the test's `control` table: the stand-in of the
@@ -32,8 +32,11 @@ private[clickhouse] object TestPreferences {
 /** ClickHouse through `ClickHouseRetrieval`: one engine over a database of the owned server, a unit of the engine for
   * each unit of work. Every index of the backend shares the database's `control` table, as the namespaces of a service
   * do. */
-private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine) extends Backend {
+private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine, manifestConfig: Option[EngineConfig]) extends Backend {
+  def this(db: TestDatabase, engine: ClickHouseEngine) = this(db, engine, None)
   def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
+  override def manifestFixture(profile: RetrievalProfile, window: Int, initial: ManifestCallerRows): ManifestFixture =
+    new ClickHouseManifestFixture(db, engine, manifestConfig.getOrElse(sys.error("missing fixture engine configuration")), profile, window, initial)
   private var created = Set.empty[StagedTable]
   private var opened = Set.empty[String]
   /** The namespaces that indexes were opened over since the last call. */
@@ -123,7 +126,7 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   * was put under, and the row. */
 private[clickhouse] final case class QueueRow(source: String, profile: String, at: Long, due: DueRow)
 private[clickhouse] object ClickHouseBackend {
-  val capabilities: ManifestCapabilities = ManifestCapabilities.Neither
+  val capabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions = true, carriedRanges = false)
   private val Page = 10000
   private val PastMillis = 1000L
   private def rows(view: ReadView, kind: String, namespace: String): Vector[Row] = {
@@ -155,8 +158,9 @@ private[clickhouse] trait OnClickHouse extends BackendSuite {
   protected def clickhouse: ClickHouseBackend = synchronized {
     opened.getOrElse {
       val db = new TestDatabase(OwnedServer.required)
-      val (engine, release) = ClickHouseEngine.resource(Engines.config(db, Engines.Units)).allocated.unsafeRunSync()
-      val started = (new ClickHouseBackend(db, engine), release)
+      val config = Engines.config(db, Engines.Units)
+      val (engine, release) = ClickHouseEngine.resource(config).allocated.unsafeRunSync()
+      val started = (new ClickHouseBackend(db, engine, Some(config)), release)
       opened = Some(started)
       started
     }._1

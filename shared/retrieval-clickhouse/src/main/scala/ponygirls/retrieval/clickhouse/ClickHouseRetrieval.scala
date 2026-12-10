@@ -3,8 +3,8 @@ package ponygirls.retrieval.clickhouse
 import cats.effect.IO
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, WriteView}
-import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, UnitLimits, WriteView}
+import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalLayout, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
 import scala.concurrent.duration.*
@@ -108,20 +108,23 @@ final case class PreferenceRows(kind: String, prefix: String, key: String => Str
   * indexing preferences; None for an index that is not account-controlled.
   */
 final class ClickHouseRetrieval private[clickhouse](val namespace: String, val profile: Option[RetrievalProfile], private[clickhouse] val candidatesPerLeg: Int,
-  private[clickhouse] val preferences: Option[PreferenceRows], private[clickhouse] val rankReadLimits: RankReadLimits) {
+  private[clickhouse] val preferences: Option[PreferenceRows], private[clickhouse] val rankReadLimits: RankReadLimits, val layout: RetrievalLayout = RetrievalLayout.Direct) {
   def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceRows]) =
     this(namespace, profile, candidatesPerLeg, preferences, RankReadLimits.production)
+  def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceRows], layout: RetrievalLayout) =
+    this(namespace, profile, candidatesPerLeg, preferences, RankReadLimits.production, layout)
+  private[clickhouse] val manifest = layout == RetrievalLayout.Manifest
   RetrievalChecks(candidatesPerLeg > 0, "config", "candidate window must be positive")
   RetrievalChecks.text(namespace, 128)
   profile.foreach(_.validate())
   val controlsIndexing: Boolean = preferences.nonEmpty
   private[clickhouse] val namespaceKey: String = Names.base64(namespace)
-  private[clickhouse] val vectors: Option[StagedTable] = profile.map(configured => Names.vectors(configured.space.dimensions))
-  private[clickhouse] val statements = new RetrievalStatements(namespaceKey, profile.map(_.id), vectors, candidatesPerLeg, preferences)
+  private[clickhouse] val vectors: Option[StagedTable] = profile.map(configured => if (manifest) Names.manifestVectors(configured.space.dimensions) else Names.vectors(configured.space.dimensions))
+  private[clickhouse] val statements = new RetrievalStatements(namespaceKey, profile.map(_.id), vectors, candidatesPerLeg, preferences, manifest)
   private[clickhouse] def rankingLimit(mode: RetrievalMode): Int = if (mode == RetrievalMode.Hybrid) candidatesPerLeg * 2 else candidatesPerLeg
 
   /** The staged tables of the index: the chunks, the parked chunks and, with a profile, the vectors of its dimension. */
-  val tables: List[StagedTable] = List(Names.Chunks, Names.Parked) ++ vectors
+  val tables: List[StagedTable] = (if (manifest) List(Names.ManifestChunks) else List(Names.Chunks, Names.Parked)) ++ vectors
 
   private val queueFloor = new AtomicReference(Bound(0L, 0L))
   private val layoutAt = new AtomicLong(Long.MaxValue)
@@ -242,6 +245,11 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
     * a unit exists, which is more than the port's "outcome unknown" demands of a caller. `failureCode` names all of
     * them. */
   def units(engine: ClickHouseEngine): RetrievalStore = units(engine, IO.unit)
+  /** Manifest units require the same `EngineConfig.units` that built `engine`. */
+  def units(engine: ClickHouseEngine, limits: UnitLimits): RetrievalStore = {
+    RetrievalChecks(manifest, "config", "explicit switch budgets are for the Manifest layout")
+    store(engine, Some(limits), IO.unit, () => ())
+  }
   /** [[units]] with an effect between the two units of a claim that found a job due: it runs after the look has
     * ended and before the unit that writes is asked for, and not at all where the look found none. A service's store
     * has none; the suites put another writer there. */
@@ -249,14 +257,21 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
   /** The same, with what a suite does inside the look of a claim as well: `opened` runs in the look's unit, after its
     * opening read and before it asks the queue. */
   private[clickhouse] def units(engine: ClickHouseEngine, found: IO[Unit], opened: () => Unit): RetrievalStore = {
+    RetrievalChecks(!manifest, "config", "Manifest units require the engine's unit limits")
+    store(engine, None, found, opened)
+  }
+  private def store(engine: ClickHouseEngine, limits: Option[UnitLimits], found: IO[Unit], opened: () => Unit): RetrievalStore = {
     val index = this
     new RetrievalStore {
       def namespace: String = index.namespace
       def controlsIndexing: Boolean = index.controlsIndexing
-      def unit[A](work: RetrievalUnit => A): IO[A] = engine.write { view =>
-        val unit = new RetrievalWrites(index, view)
-        (work(unit), unit)
-      }.map { (result, unit) => index.keep(unit.learned); result }.adaptError(ClickHouseRetrieval.refused)
+      def unit[A](work: RetrievalUnit => A): IO[A] = (limits match {
+        case Some(budget) => engine.write(view => ClickHouseRetrieval.joint(view, budget)(joint => work(joint.view(index))))
+        case None => engine.write { view =>
+          val unit = new RetrievalWrites(index, view)
+          (work(unit), unit)
+        }.map { (result, unit) => index.keep(unit.learned); result }
+      }).adaptError(ClickHouseRetrieval.refused)
       def read[A](work: RetrievalReads => A): IO[A] = engine.read(view => work(index.reads(view))).adaptError(ClickHouseRetrieval.refused)
       def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = engine.read { view =>
         opened()
@@ -276,14 +291,16 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
   }
 }
 object ClickHouseRetrieval {
+  def joint[A](view: WriteView, limits: UnitLimits)(work: ManifestJoint => A): A = view.attempt(new ManifestJoint(view, limits).run(work))
+
   private val MicrosPerMilli = 1000L
   /** The production candidate window. */
   val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg
   /** Every kind the index writes in a service's `control` table: a store that holds no row of them holds nothing of
     * an index, whatever its staged tables hold (a staged row is read only through such a row). */
   val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due, Names.Layout, Names.Rule,
-    Names.AdmissionEnabled, Names.AdmissionMembership)
-  private[clickhouse] val DataKinds: Vector[String] = Kinds.filterNot(kind => kind == Names.Rule || kind == Names.Layout)
+    Names.AdmissionEnabled, Names.AdmissionMembership) ++ ManifestRows.Kinds
+  private[clickhouse] val DataKinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due)
   /** The first staged layout carrying the library postings. The namespace binds this number beside the rule
     * digest (`retrieval.lex-rule`); `retrieval.layout` records the completed queue layout at `migrate`.
     * Neither the first projection nor migration may bind existing data without its lexical marker. */
