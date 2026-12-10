@@ -19,7 +19,12 @@ final class MemoryStorage private[chronicle] (state: MemoryArchive,val collector
   def search: SearchIndex = state
   def archiveIndex: ArchiveIndex = state
   def epochs: AccessEpochs = state
-  def lifecycle: ArchiveLifecycle = state
+  val lifecycle: ArchiveLifecycle = new ArchiveLifecycle {
+    def start(declaration: ArchiveDeclaration,report: String => Unit): Unit = state.start(declaration,config.indexingPolicy,report)
+    def reseedClaimOrder(): ClaimOrderReseed = state.reseedClaimOrder()
+    def activeImperativeAccounts(): Int = state.activeImperativeAccounts()
+    def imperativeAccountsSealedByAnotherKey(keyId: String): Int = state.imperativeAccountsSealedByAnotherKey(keyId)
+  }
   def maintenance: StorageMaintenance = state
   def accounts: AccountUnits = state.accounts
   def mutations: OwnerMutations = state.accounts

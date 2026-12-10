@@ -23,14 +23,15 @@ import ponygirls.auth.{AccountFailure,AccountJson}
   * of an owner's failed jobs and an owner's rebuild, each applied by the plan it was previewed with and
   * refused, with the refusal recorded, for another; of the rebuild also the refusal of an apply that is not valid,
   * the repeat under a request id that began one, whatever the owner's indexing is by then, and the plan that the
-  * owner's indexing, turned off and on, made stale; the owner's purge.
+  * owner's indexing, turned off and on, made stale; the profile switch, including rollback, supersession and replay;
+  * the owner's purge.
   *
   * The in-memory leg has cases of its own (OwnerMutationsDummyTest): what that store refuses of a unit of the
   * owner's mutations as of every unit of its own; that a step which ends by a failure its work did not name ends
-  * the unit there, whatever the work then does; the profile switch, of which it has no model; and its hook that
+  * the unit there, whatever the work then does; and its hook that
   * empties the store's sharing whole, which removes the members of the owners' groups as well. PostgreSQL's leg
   * has one (OwnerMutationsPostgresTest): a hold that the work takes inside a step ends with the step when the step
-  * is undone, as a savepoint gives back what was taken after it. Not here, PostgreSQL's alone: the profile switch
+  * is undone, as a savepoint gives back what was taken after it. Not here, PostgreSQL's alone: the profile switch via HTTP
   * (OwnerProfileSwitchHttpTest); the rows a mutation holds, shown by a lock that does not wait
   * (JobOperationsHttpTest); the replies of the routes (JobOperationsHttpTest, AccountHttpCharacterisationTest,
   * DashboardOperationsTest). Held by no suite, on either store: the limit of a group's members, which takes a
@@ -250,6 +251,52 @@ abstract class OwnerMutationsContract(adapter: StoreAdapter) extends munit.FunSu
     val token=minted(auth.mutate(kept,asked(Operation.MintToken("agent",List(Scope.Read)))))
     assertEquals(refusal(auth.mutate(auth.bearer(token.secret.get),asked(Operation.Logout()))),Some(DomainError("forbidden","browser session required")))
     assertEquals((auth.browser(second),auth.browser(other),s.receipts("a"),s.receipts("b")),(kept,another,after._2+1,after._3))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("a profile switch binds the owner target epoch and commits the target, supersession and receipt without backfill") { store { seed =>
+    val running=ingested(seed,"a")
+    val claim=seed.archive.claim(seed.catalog.knownProfiles,ClaimScope.Owner("a"),300).get
+    assertEquals(claim.jobId,running.jobId)
+    val queued=ingested(seed,"a")
+    val other=ingested(seed,"b")
+    val next=seed.config.copy(annotation=seed.config.annotation.copy(model="owner-profile-switch-next"))
+    val s=seed.under(next)
+    val auth=s.auth(next)
+    val a=session(auth,"a")._2
+    def plan = auth.previewOwnerProfileSwitch(a)
+    def apply(request: OwnerProfileSwitch.Apply): Unit = auth.applyOwnerProfileSwitch(a,request,actor("a"))
+    def request(preview: OwnerProfileSwitch.Preview): OwnerProfileSwitch.Apply = OwnerProfileSwitch.Apply(UUID.randomUUID(),preview.targetProfile,preview.selectionHash)
+    val stale=plan
+    assertEquals((stale.currentProfile,stale.targetProfile),(seed.config.profile,next.profile))
+    val advanced=s.queue.owners("a").targetEpoch+1
+    s.targetEpoch("a",advanced)
+    val fresh=plan
+    assertNotEquals(fresh.selectionHash,stale.selectionHash)
+    val before=(s.queue.owners,s.queueRow(running.jobId),s.queueRow(queued.jobId),s.queueRow(other.jobId),s.receipts("a"))
+    def state = (s.queue.owners,s.queueRow(running.jobId),s.queueRow(queued.jobId),s.queueRow(other.jobId),s.receipts("a"))
+    assertEquals(intercept[DomainError](apply(request(stale))).code,"conflict")
+    assertEquals(state,before)
+    val chosen=request(fresh)
+    val receipt=Result.Mutation(MutationReceipt(chosen.requestId,OwnerProfileSwitch.operation,None))
+    intercept[Abandoned] {
+      s.mutations.mutate("a") { unit =>
+        unit.receipted(chosen.requestId,chosen.digest,None) { unit.profileSwitch(chosen); receipt }
+        throw new Abandoned
+      }
+    }
+    assertEquals(state,before)
+    assertEquals(refusal(auth.receipt(a,chosen.requestId)),Some(DomainError("not-found","receipt not found")))
+    apply(chosen)
+    assertEquals(s.queue.owners("a"),before._1("a").copy(profile=next.profile,targetEpoch=advanced+1))
+    assertEquals(s.queueRow(other.jobId),before._4)
+    List((running.jobId,before._2),(queued.jobId,before._3)).foreach { (id,old) =>
+      assertEquals(s.queueRow(id),old.copy(state=JobState.Failed,error=Some(OwnerProfileSwitch.superseded),fence=old.fence+1,until=None))
+    }
+    assertEquals(s.queue.rows.map(_.job.id).toSet,Set(running.jobId,queued.jobId,other.jobId))
+    assertEquals(auth.receipt(a,chosen.requestId),receipt)
+    val committed=state
+    apply(chosen)
+    assertEquals(intercept[DomainError](apply(request(plan))).code,"conflict")
+    assertEquals(state,committed)
   }}
   on(StorePart.Accounts,StorePart.Content,StorePart.Jobs)("nine operations judge no browser's session in their unit: for a session that was signed out after its request was resolved each of them is executed, or refused by its own rule; a mint, a revocation, a rebuild, a sign-out and the profile switch judge the session in their unit, and are refused") { store { s =>
     val auth=s.auth(s.config)
@@ -647,9 +694,8 @@ object OwnerMutationsContract {
 /** The in-memory leg, and what only the in-memory store has of the owner's mutations (MemoryAccountUnits): it refuses
   * a unit of them inside an open unit and a use of its view after its end, as it refuses both of every unit of its
   * own; it keeps nothing of a unit one of whose steps ended by a failure that the work did not name, and raises
-  * that failure whatever the work returns; it has no model of the profile switch, whose plan and apply it refuses
-  * by name; and its hook that empties
-  * the store's sharing whole (MemoryStore.revokeAllSharing) removes the members of the owners' groups as well. */
+  * that failure whatever the work returns; and its hook that empties the store's sharing whole
+  * (MemoryStore.revokeAllSharing) removes the members of the owners' groups as well. */
 final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter) {
   test("a rebuild failure after advancing the target restores the target and running job") {
     import java.time.{Clock,Instant,ZoneId,ZoneOffset}
@@ -849,16 +895,25 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
     }
     assertEquals((answered,auth.groups(a).groups.map(group => (group.id,group.name))),(("the refusal of the outermost step",true,1),List((kept,"before the three steps"))))
   }}
-  test("in memory the profile switch is refused by name, its plan and its apply, and leaves nothing: no receipt under the request's id, which stays free") { memory { s =>
-    val auth=s.auth(s.config)
+  test("profile switch refuses a superseded job fence overflow without changing the owner, jobs, continuation or receipt") { memory { initial =>
+    val old=ingested(initial,"a")
+    val seed=initial.under(EmbeddingSpaceCases.space(initial.config,"switch-overflow-space"))
+    val running=ArchiveStateFixtures.claim(seed,"a")
+    assertEquals(seed.continuations((running.jobId,running.runId))._1,old.jobId)
+    val queued=ingested(seed,"a")
+    seed.plant(queued.jobId)(_.copy(fence=Long.MaxValue))
+    val next=seed.config.copy(annotation=seed.config.annotation.copy(model="owner-profile-switch-overflow"))
+    val s=seed.under(next)
+    val auth=s.auth(next)
     val a=session(auth,"a")._2
-    def unmodelled(use: => Any)(using munit.Location): Unit = assertEquals(intercept[UnsupportedOperationException](use).getMessage,MemoryAccountUnits.noProfileSwitch)
-    val request=OwnerProfileSwitch.Apply(UUID.randomUUID(),"0"*64,"0"*64)
-    val before=(s.epochs.security(),s.queue.owners("a"))
-    unmodelled(auth.previewOwnerProfileSwitch(a))
-    unmodelled(auth.applyOwnerProfileSwitch(a,request,Vector(ponygirls.auth.AccountJson.actor("a"))))
-    unmodelled(s.mutations.mutate("a")(_.profileSwitch(request)))
-    assertEquals(((s.epochs.security(),s.queue.owners("a")),s.receipts("a"),refusal(auth.receipt(a,request.requestId))),(before,0,Some(DomainError("not-found","receipt not found"))))
+    val plan=auth.previewOwnerProfileSwitch(a)
+    val request=OwnerProfileSwitch.Apply(UUID.randomUUID(),plan.targetProfile,plan.selectionHash)
+    def state = (s.queue.owners("a"),List(old.jobId,running.jobId,queued.jobId).map(id => (s.queueRow(id),s.run(id))),s.continuations,s.receipts("a"))
+    val before=state
+    val failure=intercept[StorageFailure](auth.applyOwnerProfileSwitch(a,request,Vector(AccountJson.actor("a"))))
+    assertEquals(StorageFailure.classOf(failure),Some(StorageFailureClass.Fault))
+    assertEquals(state,before)
+    assertEquals(refusal(auth.receipt(a,request.requestId)),Some(DomainError("not-found","receipt not found")))
   }}
   test("in memory the hook that empties the store's sharing whole removes every member of every group of the owners' mutations with what the sharing hook gave, and each one removed advances the security epoch: nobody reads another's sessions any more; the groups and their open invitations stay; emptied again, when nothing is shared, it advances nothing") {
     val s=new MemoryStore(Fixtures.config())
