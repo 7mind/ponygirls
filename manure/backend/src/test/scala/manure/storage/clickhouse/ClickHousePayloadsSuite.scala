@@ -208,3 +208,23 @@ final class ClickHousePayloadsSuite extends PayloadsContract(ClickHousePayloadLe
         yield () }
     }.unsafeRunSync()
   }
+
+  test("an orphan pass commits its checkpoint and revisits a root moved before that checkpoint") { run { (_,session,p) =>
+    val known = Vector.fill(64)(specimen(Vector(ManifestEntry("dir",true))))
+    val orphan = specimen(Vector(ManifestEntry("dir",true)))
+    session.run(session.writing { _ =>
+      known.foreach(p.stage)
+      p.stage(orphan)
+    })
+    val before = head(session)
+    def pass(keep: Vector[Artifact]): Unit = session.run(session.writing(_ => p.cleanupOrphans(keep.map(_.id).toSet)))
+    intercept[PayloadExecution.CleanupIncomplete](pass(known))
+    assertEquals(head(session),before + 1)
+    assert(p.structureComplete(orphan,false))
+    p.cleanup(known.head) // Swaps the last root into the first slot, before the saved scan position.
+    val retained = known.tail
+    intercept[PayloadExecution.CleanupIncomplete](pass(retained))
+    assert(!p.structureComplete(orphan,false))
+    p.cleanupOrphans(retained.map(_.id).toSet)
+    retained.foreach(a => assert(p.structureComplete(a,false),clue(a.id)))
+  }}

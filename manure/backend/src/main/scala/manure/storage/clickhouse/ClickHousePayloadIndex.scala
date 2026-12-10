@@ -10,6 +10,11 @@ private[clickhouse] object ClickHousePayloadIndex:
   val Page = 64
   val Roots = "roots"
   val Retirements = "retired"
+  private val Scan = "orphan-scan"
+  def checkpoint(view: ReadView): Option[(String,Long)] = view.get(Kind,Scan).map(row => (row.body,row.columns.n1))
+  def checkpoint(view: WriteView,directory: String,position: Long): Unit =
+    view.put(Row(Kind,Scan,directory,Columns.empty.copy(n1=position)))
+  def clearCheckpoint(view: WriteView): Unit = view.delete(Kind,Scan)
   def retirementsOf(artifact: String): String = Retirements + "/" + artifact
 
   private def count(directory: String): String = directory + "/count"
@@ -36,6 +41,10 @@ private[clickhouse] object ClickHousePayloadIndex:
       val other = at(view,directory,last).body
       view.put(Row(Kind,slot(directory,n),other,Columns.empty))
       moved(other,n)
+      // The dense directory may have changed between orphan passes. Revisit any moved slot before the cursor.
+      if directory == Roots || directory == Retirements then
+        val scan = checkpoint(view)
+        if scan.exists((scanning,position) => scanning == directory && n < position) then checkpoint(view,directory,n)
     view.delete(Kind,slot(directory,last))
     setSize(view,directory,last)
   def next(view: ReadView,directory: String,n: Long): Option[String] =

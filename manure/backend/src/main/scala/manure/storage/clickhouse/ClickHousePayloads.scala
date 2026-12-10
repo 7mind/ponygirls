@@ -9,8 +9,12 @@ import ponygirls.clickhouse.*
 
 /** Sparse, versioned payload trees. Each staged INSERT is durable at its physical (stage, ordinal) address
   * before returning from `write`. In a metadata writer the references that name it and the upload receipt are
-  * one commit. No reader follows a stage ID learned from an INSERT instead of from the indexed version. */
-private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession,limits: Limits) extends Payloads:
+  * one commit. No reader follows a stage ID learned from an INSERT instead of from the indexed version.
+  * The session owns the database writer lease for the lifetime of the service, not just for individual units.
+  * The placement mark excludes filesystem services; the lease token and server expiry fence store services at
+  * each commit. Together with the service's local gate this keeps the verified tree stable between units. */
+private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession,limits: Limits)
+  extends Payloads with PayloadExecution.VerifyBetweenUnits:
   import ClickHousePayloads.*
   import ClickHousePayloadIndex as Inventory
 
@@ -206,18 +210,6 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
       if until > from then Array.copy(bytes,(from-base).toInt,target,start+(from-offset).toInt,(until-from).toInt)
     }
   private def interval(offset: Long,left: Int): Int = left.min(ReadPieces * PieceBytes - (offset % PieceBytes).toInt)
-  private def readCommitted(f: File,offset: Long,length: Int): Array[Byte] =
-    val bytes = new Array[Byte](length)
-    var done = 0
-    while done < length do
-      session.checkDeadline()
-      val at = offset + done
-      val count = interval(at,length - done)
-      val data = session.run(session.reading(view => load(view,f,indices(at,count))))
-      copyInto(data,at,bytes,done,count)
-      done += count
-    bytes
-
   def receiptValid(a: Artifact,r: Receipt): Boolean =
     if r.artifactId != a.id || r.offset < 0 || r.length <= 0 || r.length > limits.chunkBytes then false
     else
@@ -258,17 +250,21 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
       }
     }
 
-  // Hash a stable tree under the caller's artifact gate, using fresh, answer-bounded reads. Metadata never waits
-  // for another writer, and a long hash does not try to read gigabytes in one statement or keep them in memory.
+  // The caller's gate and the store lease protect this tree across independent, answer-bounded read units.
   private def hash(f: File): String =
     val digest = MessageDigest.getInstance("SHA-256")
     var offset = 0L
     while offset < f.size do
+      if Thread.currentThread().isInterrupted then throw new InterruptedException
       val count = (f.size - offset).min(ReadPieces.toLong * PieceBytes).toInt
-      digest.update(readCommitted(f,offset,count))
+      val data = session.inspect(view => load(view,f,indices(offset,count)))
+      val bytes = new Array[Byte](count)
+      copyInto(data,offset,bytes,0,count)
+      digest.update(bytes)
       offset += count
     SecretCodec.hex(digest.digest())
   private def verify(a: Artifact,live: Boolean,hashes: Boolean): Boolean =
+    require(session.scope.isEmpty,"tree verification inside a metadata unit")
     session.inspect(current(_,a,live)).exists { v =>
       a.manifest.grouped(EntryPage).forall { batch =>
         val files = session.inspect { view =>
@@ -374,16 +370,31 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
       detach(view,row,true)
       Some(from + orphan)
     else Option.when(page.size == Inventory.Page)(from + page.size)
-  private def orphans(known: Set[String],after: Option[Long]): IO[Unit] = after match
-    case Some(next) => session.writing(orphanStep(_,known,next)).flatMap(orphans(known,_))
-    case None => drain(Inventory.Retirements,0L)
+  // One checkpoint per metadata unit. The service supplies fresh known IDs after each incomplete pass.
+  private def cleanupStep(view: WriteView,known: Set[String]): Boolean =
+    val checkpoint = Inventory.checkpoint(view)
+    val (directory,position) = checkpoint.getOrElse(Inventory.Roots -> 0L)
+    val more = directory match
+      case Inventory.Roots => orphanStep(view,known,position).map(Inventory.Roots -> _)
+        .orElse(Inventory.next(view,Inventory.Retirements,0L).map(_ => Inventory.Retirements -> 0L))
+      case Inventory.Retirements => pruningStep(view,directory,position).map(directory -> _)
+      case _ => throw new IllegalStateException("invalid payload cleanup directory")
+    more match
+      case Some((next,at)) =>
+        Inventory.checkpoint(view,next,at)
+        true
+      case None =>
+        if checkpoint.isDefined then Inventory.clearCheckpoint(view)
+        false
+
   def cleanupOrphans(known: Set[String]): Unit = session.scope match
     case Some(scope) =>
       val view = scope.writer.getOrElse(throw new IllegalStateException("orphan cleanup within a read"))
-      val after = orphanStep(view,known,0L)
-      // Each further unit revalidates the artifact row; the calling service still holds the mutating gate.
-      scope.afterCommit(orphans(known,after))
-    case None => session.run(session.writing(orphanStep(_,known,0L)).flatMap(orphans(known,_)))
+      if cleanupStep(view,known) then scope.markCleanupIncomplete()
+    case None =>
+      // Direct port callers have no metadata writer. Each unit still checks metadata before detaching a root.
+      def step: IO[Unit] = session.writing(cleanupStep(_,known)).flatMap(more => if more then IO.defer(step) else IO.unit)
+      session.run(step)
 
   def open(a: Artifact,path: String): OpenedPayload =
     Manifest.path(path)
@@ -395,7 +406,9 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
       new Opened(f)
     }
 
-  private final class Opened(file: File) extends OpenedPayload:
+  private final class Opened(file: File) extends OpenedPayload with PayloadExecution.ReadBlock:
+    // Leave room for an unaligned first piece without needing a second query for the same HTTP read.
+    val readBlockBytes: Int = (ReadPieces - 1) * PieceBytes
     private var closed = false
     private var cached = Map.empty[Long,Array[Byte]]
     private def check(): Unit = if closed then throw new ClosedChannelException

@@ -2,7 +2,7 @@ package manure.storage.clickhouse
 
 import cats.effect.{IO,Resource}
 import cats.effect.std.Dispatcher
-import manure.DomainError
+import manure.{DomainError,PayloadExecution}
 import ponygirls.clickhouse.{ClickHouseEngine,ReadView,StageTooOld,WriteView}
 
 /** An instance-local bridge to the synchronous, thread-confined metadata view. No view or pending stage is
@@ -11,11 +11,11 @@ private[manure] final class ClickHousePayloadSession private (
   val engine: ClickHouseEngine,lease: ClickHousePayloadLease,dispatcher: Dispatcher[IO]
 ):
   private[clickhouse] final class Scope(val view: ReadView,val writer: Option[WriteView]):
-    private var later = Option.empty[IO[Unit]]
-    def afterCommit(work: IO[Unit]): Unit =
-      require(writer.isDefined && later.isEmpty,"one post-commit payload cleanup per writing unit")
-      later = Some(work)
-    def cleanup: IO[Unit] = later.getOrElse(IO.unit)
+    private var moreCleanup = false
+    def markCleanupIncomplete(): Unit =
+      require(writer.isDefined,"orphan cleanup within a read")
+      moreCleanup = true
+    def cleanupIncomplete: Boolean = moreCleanup
 
   private val current = new ThreadLocal[Scope]
   private[clickhouse] def scope: Option[Scope] = Option(current.get())
@@ -25,8 +25,8 @@ private[manure] final class ClickHousePayloadSession private (
     try work finally current.remove()
 
   private[clickhouse] def run[A](effect: IO[A]): A = dispatcher.unsafeRunSync(effect)
-  // An empty getAll sends no statement but checks the enclosing snapshot's deadline. A hash or repair that
-  // borrows bounded readers must stop once its metadata writer cannot commit, not run the rest of the file.
+  // A repeated PUT may check one receipt in the metadata writer. An empty getAll checks that writer's
+  // deadline before opening the committed snapshot for the receipt.
   private[clickhouse] def checkDeadline(): Unit = scope.foreach(held => { held.view.getAll(Nil,Nil); () })
   private[clickhouse] def fence(view: WriteView): Unit = lease.fence(view)
   def failed: IO[Nothing] = lease.failed
@@ -34,9 +34,9 @@ private[manure] final class ClickHousePayloadSession private (
   private[clickhouse] def writing[A](work: WriteView => A): IO[A] = engine.writeHolding { view =>
     fence(view)
     val candidate = new Scope(view,Some(view))
-    (within(candidate)(work(view)),candidate.cleanup)
+    (within(candidate)(work(view)),candidate.cleanupIncomplete)
   }.adaptError { case _: StageTooOld => DomainError("unavailable") }
-    .flatMap((value,cleanup) => cleanup.as(value))
+    .flatMap((value,incomplete) => if incomplete then IO.raiseError(new PayloadExecution.CleanupIncomplete) else IO.pure(value))
 
   private[clickhouse] def reading[A](work: ReadView => A): IO[A] = engine.read { view =>
     lease.check(view)
