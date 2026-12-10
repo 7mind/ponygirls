@@ -266,28 +266,34 @@ the single-statement exact path, also under READ COMMITTED. No new transaction, 
 `vector_dims(embedding)=dimensions`. Opt-in assumes this index is valid and the deployment's plans use it;
 only fixtures install it here. It is shared by Manifest namespaces of that dimension, not by Direct namespaces. Its origin scan joins ranges against current T2-scoped, consenting,
 profile-and-space-compatible installs before limiting **logical slots**. Retained install-token/ordinal pairs
-are batched with the existing input bindings, then ranked by the same binary64 stored-vector distances as exact
-rank. Dense range checks and a separate full coverage/readable-vector check over admitted pieces protect even a
-full ANN result against missing payload. That integrity pass is not bounded by the ANN window.
+are batched with the existing input bindings, checked for unique slots within the selected installs' declared
+ranges, and ranked by the same binary64 stored-vector distances as exact rank. An unreadable selected vector
+is incomplete. The vector leg does not check payload outside that window; installation seal and
+maintenance readback verify the full stored version. Exact rank still checks all admitted pieces.
 
-An attribute-filtered request counts declared logical slots up to `max(20,001, legSize + 1)` before choosing
-exact through 20,000 or ANN above it; an unfiltered ANN pass counts only if it returns fewer than `legSize`.
-Keep a sufficient first pass, recover a short small unfiltered scope exactly, or retry a short large scope once.
+Every opted-in request counts the admitted installs' declared logical slots up to `max(20,001, legSize + 1)`
+before scanning vectors, with or without attribute filters. The count sums install metadata; it neither
+expands slots nor reads their payload. At 20,000 or below it scans exactly without sending an ANN statement;
+above 20,000 it runs ANN and retries once only if short.
 First-pass budgets are 200,000 scan tuples and 4 × `work_mem`; the retry uses 1,000,000 and 64 ×, with the same
 `ef_search=1000` and strict iterative order. Its statement timeout is at most 5 s, the caller's remaining time
 and the connection's stricter timeout. Settings are restored on success; a failed retry rolls back its own
-savepoint. The entire opted-in call also has a savepoint, so a failed count, integrity check or final selection
+savepoint. The entire opted-in call also has a savepoint, so a failed count, scan or final selection
 leaves earlier caller writes intact. Failure to restore abandons the caller transaction. A retry timeout or short final leg is
 `unavailable/incomplete` unless the caller's deadline has elapsed. Completion guarantees exactly
 `min(legSize, admitted logical pieces)` **before** exclusions, fusion, grouping and paging, not ANN recall.
 Neither exclusions nor words refill the vector leg.
 
-`retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestVectorIndexMeasurement load` bulk-loads a
-synthetic 200,704-piece, 768-dimension rank fixture and builds the Manifest index on a fresh owned cluster.
-Run the same main with `measure <existing-run-dir>` in the pinned shell against that fixture to retain plans,
-compare warm exact and opted-in calls, and observe short passes and top-10/100 witness overlap (not thresholds).
-Overlap uses the exact witness-set size as denominator; a result with fewer than the requested witnesses is marked truncated.
-`measure-retry <existing-run-dir>` times a real wider pass by forcing only the first ANN SQL cut short in the fixture.
+`retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestVectorIndexMeasurement load [corpus]`
+bulk-loads a synthetic 768-dimension rank fixture and builds the Manifest index on a fresh owned cluster.
+`Random` (default) and `Clustered` have 200,704 pieces; `ClusteredMillion` has 999,992. Clustered pieces
+alternate among four centres per session drawn from 2,048 deterministic centres, with independent hashed
+coordinate noise at 15% amplitude. The query uses a piece from the first session. Use
+`measure <existing-run-dir> [corpus]` on the same loaded fixture in the pinned shell to retain plans,
+compare warm exact and opted-in calls (count, scan, final scoring), and observe short passes and top-10/100
+witness overlap (not thresholds). Overlap uses the exact witness-set size as denominator; a result with
+fewer than the requested witnesses is marked truncated. `measure-retry <existing-run-dir>` times a real
+wider pass by forcing only the first ANN SQL cut short in the random fixture.
 
 `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestRankAdmissionMeasurement load` loads an isolated fixture through the adapter. Use a fresh cluster you own, pointed to by `CHRONICLE_TEST_JDBC`, inside `nix develop .#chronicle`. On each revision, run the same main with `measure <existing-run-dir>` against the unchanged fixture for the broad and selective Reader queries, warm adapter timings and `EXPLAIN (ANALYZE, BUFFERS)` text. The plans and timings are observations, not test thresholds.
 

@@ -31,44 +31,26 @@ private[postgres] object RankCompletion {
   }
 
   /** The returned picks already represent logical slots of current compatible installs, not origins. */
-  def rank(c: Connection,legSize: Int,filtered: Boolean,time: ReadDeadline.Running)(count: Long => Long,
-    exact: () => Ranked,scan: () => Vector[Pick],integrity: () => Unit,finish: Vector[Pick] => Ranked): Ranked = withSavepoint(c,time) {
+  def rank(c: Connection,legSize: Int,time: ReadDeadline.Running)(count: Long => Long,
+    exact: () => Ranked,scan: () => Vector[Pick],finish: Vector[Pick] => Ranked): Ranked = withSavepoint(c,time) {
     requireSnapshot(c)
-    val cap=math.max(PostgresCandidatePolicy.exactScanChunks.toLong,legSize.toLong)+1L
-    def small(n: Long): Boolean = n<=PostgresCandidatePolicy.exactScanChunks
-    def need(n: Long): Long = math.min(n,legSize.toLong)
-    def checkedExact(n: Long): Ranked = {
-      val result=exact()
-      if(!result.legRows.contains(need(n))) incomplete()
-      result
+    val threshold=PostgresCandidatePolicy.exactScanChunks.toLong
+    val n=count(math.max(threshold,legSize.toLong)+1L)
+    val expected=math.min(n,legSize.toLong)
+    val result=if(n<=threshold) exact()
+    else {
+      // Force pgvector to register its GUCs before capturing their values on a newly borrowed connection.
+      time.run(exec(c,"SELECT vector_dims('[1]'::vector)"))
+      val selected=withSettings(c,firstSettings,time) {
+        val first=scan()
+        val picks=if(first.size<expected) wide(c,time)(scan()) else first
+        if(picks.size!=expected) incomplete()
+        picks
+      }
+      finish(selected)
     }
-    val known=Option.when(filtered)(count(cap))
-    known.filter(small) match {
-      case Some(n) => checkedExact(n)
-      case None =>
-        // Force pgvector to register its GUCs before capturing their values on a newly borrowed connection.
-        time.run(exec(c,"SELECT vector_dims('[1]'::vector)"))
-        val selected=withSettings(c,firstSettings,time) {
-          val first=scan()
-          if(known.fold(first.size==legSize)(n => first.size.toLong==need(n))) Right(first)
-          else {
-            val n=known.getOrElse(count(cap))
-            if(first.size.toLong==need(n)) Right(first)
-            else if(small(n)) Left(n)
-            else {
-              val wider=wide(c,time)(scan())
-              if(wider.size.toLong!=need(n)) incomplete()
-              Right(wider)
-            }
-          }
-        }
-        selected match {
-          case Left(n) => checkedExact(n)
-          case Right(picks) =>
-            integrity()
-            finish(picks)
-        }
-    }
+    if(!result.legRows.contains(expected)) incomplete()
+    result
   }(())
 
   private def incomplete(): Nothing = throw RetrievalError.unavailable(UnavailableReason.Incomplete)

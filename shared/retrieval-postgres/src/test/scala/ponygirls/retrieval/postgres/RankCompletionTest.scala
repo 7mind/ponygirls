@@ -23,67 +23,67 @@ class RankCompletionTest extends munit.FunSuite {
     names.zip(caller).foreach((name,value) => exec(c,"SELECT set_config(?,?,true)",name,value))
     run(c)
   }
-  private def select(c: Connection,filtered: Boolean,time: ReadDeadline.Running)(count: Long => Long,exact: () => Ranked,
-    scan: () => Vector[Pick],integrity: () => Unit): Ranked =
-    RankCompletion.rank(c,window,filtered,time)(count,exact,scan,integrity,p => result(p.size.toLong))
+  private def select(c: Connection,time: ReadDeadline.Running)(count: Long => Long,exact: () => Ranked,
+    scan: () => Vector[Pick],finish: Vector[Pick] => Ranked): Ranked =
+    RankCompletion.rank(c,window,time)(count,exact,scan,finish)
   private def never[A](): A = fail("branch must not run")
-  private def noCount(cap: Long): Long = never()
   private def insufficient(run: => Any): Unit =
     assertEquals(intercept[RetrievalError](run).reason,Some(UnavailableReason.Incomplete))
 
-  test("a full unfiltered first pass still checks integrity but never counts or retries") {
+  test("a full first pass counts first and scores only its picks without retrying") {
     fixture { c =>
       var calls=Vector.empty[String]
-      val out=select(c,false,ReadDeadline.StoreDefault.start())(noCount,never,() => {
+      val out=select(c,ReadDeadline.StoreDefault.start())(cap => {
+        calls :+= "count"; assertEquals(cap,large); large
+      },never,() => {
         calls :+= "first"; assertEquals(readSettings(c),first); picks(window)
-      },() => { calls :+= "integrity" })
+      },selected => {
+        calls :+= "finish"; assertEquals(selected,picks(window)); result(selected.size.toLong)
+      })
       assertEquals(out.legRows,Some(3L))
-      assertEquals(calls,Vector("first","integrity"))
+      assertEquals(calls,Vector("count","first","finish"))
       assertEquals(readSettings(c),caller)
     }
   }
 
-  test("a filtered scope under or at 20,000 is counted and exact without ever sending an ANN pass") {
+  test("a small scope through 20,000 is counted and exact without ever sending an ANN pass") {
     fixture { c =>
-      for(n <- List(2L,20000L)) {
+      for(n <- List(0L,2L,20000L)) {
         var calls=Vector.empty[String]
-        val out=select(c,true,ReadDeadline.StoreDefault.start())(cap => {
+        val out=select(c,ReadDeadline.StoreDefault.start())(cap => {
           calls :+= "count"; assertEquals(cap,large); n
-        },() => { calls :+= "exact"; result(n.min(window.toLong)) },never,never)
+        },() => { calls :+= "exact"; result(n.min(window.toLong)) },never,_ => never())
         assertEquals(out.legRows,Some(n.min(window.toLong)))
         assertEquals(calls,Vector("count","exact"))
-      }
-    }
-  }
-
-  test("the cap and the filtered threshold do not overflow the largest legal window") {
-    fixture { c =>
-      val out=RankCompletion.rank(c,Int.MaxValue,true,ReadDeadline.StoreDefault.start())(cap => {
-        assertEquals(cap,Int.MaxValue.toLong+1L); 2L
-      },() => result(2L),never,never,_ => never())
-      assertEquals(out.legRows,Some(2L))
-    }
-  }
-
-  test("a short unfiltered pass is kept when sufficient, otherwise a small scope is recovered exactly") {
-    fixture { c =>
-      for(n <- List(2L,3L)) {
-        var calls=Vector.empty[String]
-        val out=select(c,false,ReadDeadline.StoreDefault.start())(cap => {
-          calls :+= "count"; assertEquals(cap,large); n
-        },() => { calls :+= "exact"; result(n) },() => { calls :+= "first"; picks(2) },() => { calls :+= "integrity" })
-        assertEquals(out.legRows,Some(n))
-        assertEquals(calls,Vector("first","count",if(n==2L) "integrity" else "exact"))
         assertEquals(readSettings(c),caller)
       }
     }
   }
 
-  test("large filtered and unfiltered scopes try exactly one wider pass, keeping width and ordering") {
+  test("the cap does not overflow the largest legal window") {
     fixture { c =>
-      for(filtered <- List(true,false); finalRows <- List(3,2)) {
+      val out=RankCompletion.rank(c,Int.MaxValue,ReadDeadline.StoreDefault.start())(cap => {
+        assertEquals(cap,Int.MaxValue.toLong+1L); 2L
+      },() => result(2L),never,_ => never())
+      assertEquals(out.legRows,Some(2L))
+    }
+  }
+
+  test("ANN above the threshold can complete with fewer than leg size when that is all the count admitted") {
+    fixture { c =>
+      val want=large.toInt
+      val out=RankCompletion.rank(c,want+1,ReadDeadline.StoreDefault.start())(cap => {
+        assertEquals(cap,large+2); large
+      },never,() => picks(want),selected => Ranked(Nil,0,CountScope.CandidateWindow,Some(want.toLong+1L),Some(selected.size.toLong)))
+      assertEquals(out.legRows,Some(large))
+    }
+  }
+
+  test("a large scope tries exactly one wider pass if short, keeping width and ordering") {
+    fixture { c =>
+      for(finalRows <- List(3,2)) {
         var calls=Vector.empty[String]
-        def attempt(): Ranked = select(c,filtered,ReadDeadline.StoreDefault.start())(cap => {
+        def attempt(): Ranked = select(c,ReadDeadline.StoreDefault.start())(cap => {
           calls :+= "count"; assertEquals(cap,large); large
         },never,() => {
           if(calls.contains("first")) {
@@ -95,10 +95,9 @@ class RankCompletionTest extends munit.FunSuite {
             assertEquals(readSettings(c),first)
             picks(2)
           }
-        },() => { calls :+= "integrity" })
+        },selected => { calls :+= "finish"; result(selected.size.toLong) })
         if(finalRows==window) assertEquals(attempt().legRows,Some(3L)) else insufficient(attempt())
-        val order=if(filtered) Vector("count","first","wider") else Vector("first","count","wider")
-        assertEquals(calls,order++Option.when(finalRows==window)("integrity"))
+        assertEquals(calls,Vector("count","first","wider")++Option.when(finalRows==window)("finish"))
         assertEquals(readSettings(c),caller)
       }
     }
@@ -110,7 +109,7 @@ class RankCompletionTest extends munit.FunSuite {
       exec(c,"INSERT INTO rank_completion_timeout VALUES (1)")
       exec(c,"SET LOCAL statement_timeout='100ms'")
       var passes=0
-      insufficient(select(c,true,ReadDeadline.StoreDefault.start())(_ => large,never,() => {
+      insufficient(select(c,ReadDeadline.StoreDefault.start())(_ => large,never,() => {
         passes+=1
         if(passes==1) picks(2)
         else {
@@ -120,7 +119,7 @@ class RankCompletionTest extends munit.FunSuite {
           exec(c,"DO $$ BEGIN LOOP PERFORM 1; END LOOP; END $$")
           fail("query must time out")
         }
-      },never))
+      },_ => never()))
       assertEquals(passes,2)
       assertEquals(readSettings(c),caller.updated(4,"100ms"))
       assertEquals(rows(c,"SELECT n FROM rank_completion_timeout")(_.getInt(1)),List(1))
@@ -134,7 +133,7 @@ class RankCompletionTest extends munit.FunSuite {
       var now=0L
       var passes=0
       val time=new ReadDeadline.Running(0L,Some(within.toNanos),() => now)
-      val error=intercept[RetrievalError](select(c,true,time)(_ => large,never,() => {
+      val error=intercept[RetrievalError](select(c,time)(_ => large,never,() => {
         passes+=1
         if(passes==1) { now=23.millis.toNanos; picks(2) }
         else {
@@ -143,7 +142,7 @@ class RankCompletionTest extends munit.FunSuite {
           exec(c,"DO $$ BEGIN RAISE SQLSTATE '57014'; END $$")
           picks(2)
         }
-      },never))
+      },_ => never()))
       assertEquals(passes,2)
       assertEquals(error.reason,Some(UnavailableReason.DeadlineExceeded))
       assertEquals(readSettings(c),caller)

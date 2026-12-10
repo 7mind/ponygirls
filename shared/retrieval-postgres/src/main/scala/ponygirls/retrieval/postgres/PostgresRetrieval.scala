@@ -702,10 +702,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
           }
           picks.result()
         }
-        def integrity(): Unit = stream(guardedPage(sql.integrity(request,p))) { r =>
-          if(!r.getBoolean("complete")) throw RetrievalError.unavailable(UnavailableReason.Incomplete)
-        }
-        RankCompletion.rank(c,candidatesPerLeg,request.scope.filters.nonEmpty,time)(count,exact,approximate,integrity,
+        RankCompletion.rank(c,candidatesPerLeg,time)(count,exact,approximate,
           picks => readRank(c,sql.completed(request,p,wanted,picks),false,limit,time))
       }
     }

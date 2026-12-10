@@ -61,11 +61,31 @@ class ManifestVectorIndexTest extends munit.FunSuite {
   private def publish(u: RetrievalUnit,id: String,owner: String,rows: Vector[(InputChunk,Option[List[Double]])]): ManifestPin =
     install(u,id,"whole",owner,description,mode,rows,Vector(pieces(0,rows)),None)
 
+  private def pad(c: Connection,index: PostgresRetrieval,owner: String): Unit = {
+    val padding=unit(c,index) { u =>
+      u.setAdmissionEnabled(owner,true)
+      val rows=Vector(row("seed","distant",List(-1d,0d,0d)))
+      install(u,"padding","whole",owner,description.copy(attributes=attributes("padding")),mode,rows,Vector(pieces(0,rows)),None)
+    }
+    val ns=key(index.namespace)
+    val count=PostgresCandidatePolicy.exactScanChunks+1
+    // Bulk-fill a single distant range to cross the real branch threshold without making 20,000 staging calls.
+    val part=one(c,"SELECT part FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=?",ns,padding.id)(_.getString(1)).get
+    assertEquals(exec(c,"""INSERT INTO pony_retrieval_mf_pieces
+      SELECT namespace,part,i,rtrim(encode(convert_to('padding-'||i,'UTF8'),'base64'),'='),body,provenance,embedding,
+        offered,segments,terms,frequencies,lex_keys,plain_starts,plain_places,parts_starts,parts_places
+      FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i WHERE namespace=? AND part=? AND slot=0""",count-1,ns,part),count-1)
+    assertEquals(exec(c,"UPDATE pony_retrieval_mf_parts SET count=? WHERE namespace=? AND part=?",count,ns,part),1)
+    assertEquals(exec(c,"UPDATE pony_retrieval_mf_ranges SET count=? WHERE namespace=? AND token=?",count,ns,padding.id),1)
+    assertEquals(exec(c,"UPDATE pony_retrieval_mf_heads SET chunk_count=? WHERE namespace=? AND token=?",count,ns,padding.id),1)
+  }
+
   test("ANN cuts admitted current logical pieces, including multiple installs reached from one origin") {
     fixture { (c,schema,exact,approx) =>
       val retained=row("kept","blocked",List(1d,0.2,0d))
       val discarded=row("clipped","different",vector)
       val wordOwner="word-owner"
+      val paddingOwner="padding-owner"
       val admissibleWord=row("word","copper",List(0d,1d,0d))
       val (carried,other,word)=unit(c,exact) { u =>
         List(reader,"denied").foreach { account =>
@@ -82,6 +102,7 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         val word=publish(u,"word",wordOwner,Vector(admissibleWord))
         (carried,other,word)
       }
+      pad(c,exact,paddingOwner)
       // Manifest publication writes use READ COMMITTED; the rank's own writes below use its pinned view.
       c.commit()
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
@@ -93,27 +114,50 @@ class ManifestVectorIndexTest extends munit.FunSuite {
       assertEquals(exec(c,"UPDATE pony_retrieval_mf_heads SET space=? WHERE namespace=? AND source_id=?",
         "other-space",key(exact.namespace),key("incompatible")),1)
       IndexingPreferenceSql.store(c,service,policy).setChoice("denied",IndexingChoice.Disable)
+      // Exercise the ANN SQL's logical cut deterministically, without asserting HNSW recall.
+      exec(c,"SET LOCAL enable_indexscan=off")
       val r=request(reader)
       var phases=Vector.empty[String]
       val observed=RankCompletionTrace.connection(c) { sql =>
         if(sql.startsWith("DECLARE ")) phases :+= RankCompletionTrace.phase(sql)
       }
+      val narrow=approx.rank(observed,r,Some(vector))
+      assertEquals(narrow,exact.rank(c,r,Some(vector)))
+      assertEquals(phases,Vector("count","exact"))
+      ScopeSql.setMembership(c,key(exact.namespace),paddingOwner,group,true)
+      phases=Vector.empty
       val ann=approx.rank(observed,r,Some(vector))
       assertEquals(ann,exact.rank(c,r,Some(vector)))
       assertEquals(ann.refs.map(ref => (ref.source,ref.publication,ref.ordinal,ref.chunkId)),
         List(("a",Some(carried.id),0,"kept"),("b",Some(other.id),0,"kept")))
-      assertEquals(phases,Vector("ann","integrity","finish"))
+      assertEquals(phases,Vector("count","ann","finish"))
       phases=Vector.empty
-      val filtered=r.copy(scope=r.scope.copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("active")))))
+      val active=AttributeFilter.Equal(field,AttributeValue("active"))
+      val filtered=r.copy(scope=r.scope.copy(filters=Vector(active)))
       assertEquals(approx.rank(observed,filtered,Some(vector)),ann)
       assertEquals(phases,Vector("count","exact"))
+      phases=Vector.empty
+      val largeFilter=AttributeFilter.Or(active,AttributeFilter.Equal(field,AttributeValue("padding")))
+      val largeFiltered=r.copy(scope=r.scope.copy(filters=Vector(largeFilter)))
+      assertEquals(approx.rank(observed,largeFiltered,Some(vector)),ann)
+      assertEquals(phases,Vector("count","ann","finish"))
+      phases=Vector.empty
+      val short=RankCompletionTrace.connection(c,sql => {
+        if(sql.startsWith("DECLARE ") && RankCompletionTrace.phase(sql)=="ann") {
+          val cut=s" LIMIT $window"
+          assert(sql.contains(cut))
+          sql.replace(cut," LIMIT 1")
+        } else sql
+      }) { sql => if(sql.startsWith("DECLARE ")) phases :+= RankCompletionTrace.phase(sql) }
+      assertEquals(intercept[RetrievalError](approx.rank(short,largeFiltered,Some(vector))).reason,Some(UnavailableReason.Incomplete))
+      assertEquals(phases,Vector("count","ann","ann"))
       phases=Vector.empty
       val among=filtered.copy(scope=filtered.scope.copy(among=Some(SourceIds.of(Set("a")))))
       assertEquals(approx.rank(observed,among,Some(vector)).refs.map(_.source),List("a"))
       assertEquals(phases,Vector("exact"))
 
-      // The third vector is now admissible. Fix the two ANN picks for the veto tests without constraining
-      // recall: the independent integrity pass and final Hybrid rank still see all three admitted pieces.
+      // The word's vector is now admissible. Fix the two ANN picks for the veto tests without constraining
+      // recall: final Hybrid rank can still find the word independently of the two vector picks.
       ScopeSql.setMembership(c,key(exact.namespace),wordOwner,group,true)
       val membership="AND coalesce(r.token IN"
       val selected=RankCompletionTrace.connection(c,sql => {
@@ -131,25 +175,50 @@ class ManifestVectorIndexTest extends munit.FunSuite {
       assertEquals(fused.legRows,Some(2L))
       assertEquals(fused.refs.map(ref => (ref.source,ref.matched,ref.distance)),List(("word",true,Some(1d))))
 
-      // The window remains full even though a farther, otherwise admissible piece has a bad dimension.
-      assertEquals(exec(c,"UPDATE pony_retrieval_mf_pieces SET embedding='[1]'::vector WHERE namespace=? AND chunk_id=?",
+      // The farther word's vector is outside the selected window: ANN cannot certify its payload, while exact must.
+      assertEquals(exec(c,"UPDATE pony_retrieval_mf_pieces SET embedding=NULL WHERE namespace=? AND chunk_id=?",
         key(exact.namespace),key("word")),1)
       phases=Vector.empty
-      assertEquals(intercept[RetrievalError](approx.rank(observed,r,Some(vector))).reason,Some(UnavailableReason.Incomplete))
-      assertEquals(phases,Vector("ann","integrity"))
+      assertEquals(approx.rank(observed,r,Some(vector)),ann)
+      assertEquals(phases,Vector("count","ann","finish"))
+      assertEquals(intercept[RetrievalError](exact.rank(c,r,Some(vector))).reason,Some(UnavailableReason.Incomplete))
+
+      // Inject a fault only at final scoring, after ANN has already retained the carried origin.
+      for(fault <- List("UPDATE pony_retrieval_mf_pieces p SET embedding=NULL FROM", "DELETE FROM pony_retrieval_mf_pieces p USING")) {
+        phases=Vector.empty
+        val missingSelected=RankCompletionTrace.connection(c) { sql =>
+          if(sql.startsWith("DECLARE ")) {
+            val phase=RankCompletionTrace.phase(sql)
+            phases :+= phase
+            if(phase=="finish") assertEquals(exec(c,s"""$fault
+              pony_retrieval_mf_ranges r WHERE p.namespace=r.namespace AND p.part=r.part AND p.slot=r.part_first
+                AND r.namespace=? AND r.token=?""",key(exact.namespace),carried.id),1)
+          }
+        }
+        assertEquals(intercept[RetrievalError](approx.rank(missingSelected,r,Some(vector))).reason,Some(UnavailableReason.Incomplete))
+        assertEquals(phases,Vector("count","ann","finish"))
+      }
+      val duplicatePicks=RankCompletionTrace.connection(c,sql => {
+        if(sql.startsWith("DECLARE ") && RankCompletionTrace.phase(sql)=="ann") {
+          val publication="SELECT logical.publication,logical.ordinal"
+          assert(sql.contains(publication))
+          sql.replace(publication,s"SELECT '${carried.id}'::text AS publication,logical.ordinal")
+        } else sql
+      })(_ => ())
+      assertEquals(intercept[RetrievalError](approx.rank(duplicatePicks,r,Some(vector))).reason,Some(UnavailableReason.Incomplete))
     }
   }
 
-  for((phase,expression) <- List("count" -> "count(*) AS slots", "finish" -> "(SELECT count(*) FROM nearest) AS leg_rows")) {
+  for((phase,expression) <- List("count" -> " AS slots FROM", "finish" -> "(SELECT count(*) FROM nearest) AS leg_rows")) {
     test(s"SQL failure during $phase leaves earlier writes and the caller's transaction usable") {
       fixture { (c,schema,exact,approx) =>
+        if(phase=="finish") pad(c,exact,reader)
         c.commit()
         c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
         exec(c,s"SET LOCAL search_path TO $schema,public")
         exec(c,"CREATE TEMP TABLE earlier_rank_write (n int)")
         exec(c,"INSERT INTO earlier_rank_write VALUES (1)")
-        val r=request(reader)
-        val query=if(phase=="count") r.copy(scope=r.scope.copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("active"))))) else r
+        val query=request(reader)
         val fault=RankCompletionTrace.connection(c,sql => {
           if(sql.startsWith("DECLARE ") && RankCompletionTrace.phase(sql)==phase) {
             assert(sql.contains(expression))
@@ -160,7 +229,8 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         assertEquals(error.getSQLState,"22012")
         assertEquals(rows(c,"SELECT n FROM earlier_rank_write")(_.getInt(1)),List(1))
         assertEquals(exec(c,"INSERT INTO earlier_rank_write VALUES (2)"),1)
-        assertEquals(approx.rank(c,query,Some(vector)),exact.rank(c,query,Some(vector)))
+        val found=approx.rank(c,query,Some(vector))
+        assertEquals(found.legRows,Some(if(phase=="finish") window.toLong else 0L))
       }
     }
   }
