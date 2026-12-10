@@ -17,6 +17,7 @@ enum UnavailableReason(val id: String, val text: String) {
   case Incomplete extends UnavailableReason("incomplete","retrieval candidate window is incomplete")
   case CapacityExceeded extends UnavailableReason("capacity-exceeded","retrieval read exceeds store capacity")
   case RankingNotImplemented extends UnavailableReason("ranking-not-implemented","retrieval ranking capability not implemented by this adapter")
+  case ManifestNotImplemented extends UnavailableReason("manifest-not-implemented","retrieval manifest capability not implemented by this adapter")
   case ScopeNotImplemented extends UnavailableReason("scope-not-implemented","retrieval scope capability not implemented by this adapter")
 }
 /** Safe codes/messages only: never include provider bodies, credentials or indexed content. */

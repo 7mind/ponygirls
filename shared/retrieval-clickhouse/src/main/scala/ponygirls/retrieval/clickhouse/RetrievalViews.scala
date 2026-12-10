@@ -647,7 +647,7 @@ private[clickhouse] object RetrievalViews {
 }
 
 /** The whole index over a view of the engine that may write. */
-private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view: WriteView) extends RetrievalViews(index, view) with RetrievalUnit {
+private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view: WriteView) extends RetrievalViews(index, view) with UnbuiltManifest {
   def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit = {
     sourceId(id)
     RetrievalChecks(id.nonEmpty && expectedVersion.nonEmpty, "invalid", "invalid source description")

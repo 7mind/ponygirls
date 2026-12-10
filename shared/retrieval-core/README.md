@@ -15,6 +15,13 @@ Namespace `ponygirls.retrieval`; all public arguments are explicit.
 - `RetrievalPage(hits,total,countScope,rankingLimit,pending)`; hit carries immutable version/generation/profile/space/provenance. `pending` counts the sources inside the query's scope (audience, filters, archived, expiry) whose current head has no publication under the active profile; lexical reports 0.
 - `RetrievalError(code,detail,reason)`: query-time unavailability is `code = "unavailable"` with `reason = Some(UnavailableReason)` from the closed set `NotConfigured` (`not-configured`, "semantic retrieval is not configured; lexical-only capability"), `EmbeddingFailed` (`embedding-failed`, "query embedding failed"), `DeadlineExceeded` (`deadline-exceeded`, "retrieval read deadline exceeded"), `IndexingPolicyChanged` (`indexing-policy-changed`, "indexing policy changed during retrieval") and the interim `ScopeNotImplemented` (`scope-not-implemented`, "retrieval scope capability not implemented by this adapter"); build it with `RetrievalError.unavailable(reason)`. `reason.text` is the fixed client-safe message.
 
+## Layouts
+
+`Direct` uses the operations below. [T4](T4.md) specifies `Manifest`: staged
+versions, joint switches, incarnation fences, bounded collection and optional
+carried ranges. Memory implements both layouts; the durable adapters in this
+train still expose `Direct` only.
+
 ## The index port
 
 - `RetrievalUnit`: the index of one namespace inside one unit of work of its caller, whatever stores it: `put`, `putAll`, `backfillPublishedOwners`, `remove`, `purge`, `purgeAll`, `claim`, `renew`, `accepted`, `accept`, `publish`, `fail`, `requireCurrent`, `search`, both `visible`, `outstanding`, `values`, `facets`, `describe`, `setAdmissionEnabled`, `setAdmissionMembership`. `putAll` is `put` of each of its sources in their order, as one call, for a store that reads what many projections need together; `purgeAll` is `purge` of each of its ids in their order, as one call, for a store that reads what many purges need together: what the purges made one after another delete, and nothing else. Its Scaladoc is the contract: what is atomic with the caller's unit of work, what a projection in the unit of the authoritative write guarantees, scope before every count, account-controlled indexing, what keeps a claim current, the order of equal scores and of claims, and the refusals (`invalid`, `conflict`, `stale-claim`, `incomplete-generation`, `unavailable`). No `java.sql` type, SQL text or backend name occurs in it.

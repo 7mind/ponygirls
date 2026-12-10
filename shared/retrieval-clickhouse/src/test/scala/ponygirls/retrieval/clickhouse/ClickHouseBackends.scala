@@ -6,7 +6,7 @@ import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
 import java.time.Instant
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, RetrievalProfile, RetrievalStore}
-import ponygirls.retrieval.contract.{Backend, BackendSuite}
+import ponygirls.retrieval.contract.{Backend, BackendSuite, ManifestCapabilities}
 import scala.concurrent.duration.*
 
 /** The accounts' indexing preferences as the cases keep them in the test's `control` table: the stand-in of the
@@ -33,6 +33,7 @@ private[clickhouse] object TestPreferences {
   * each unit of work. Every index of the backend shares the database's `control` table, as the namespaces of a service
   * do. */
 private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine) extends Backend {
+  def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
   private var created = Set.empty[StagedTable]
   private var opened = Set.empty[String]
   /** The namespaces that indexes were opened over since the last call. */
@@ -122,6 +123,7 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   * was put under, and the row. */
 private[clickhouse] final case class QueueRow(source: String, profile: String, at: Long, due: DueRow)
 private[clickhouse] object ClickHouseBackend {
+  val capabilities: ManifestCapabilities = ManifestCapabilities.Neither
   private val Page = 10000
   private val PastMillis = 1000L
   private def rows(view: ReadView, kind: String, namespace: String): Vector[Row] = {
@@ -147,6 +149,7 @@ private[clickhouse] object ClickHouseBackend {
 /** The cases of a contract suite on ClickHouse: one database of the owned server and one engine for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[clickhouse] trait OnClickHouse extends BackendSuite {
+  override protected def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
   private var opened = Option.empty[(ClickHouseBackend, IO[Unit])]
   /** The suite's backend, opened by its first case. */
   protected def clickhouse: ClickHouseBackend = synchronized {

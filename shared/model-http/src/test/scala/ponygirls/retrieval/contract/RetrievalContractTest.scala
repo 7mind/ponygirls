@@ -10,7 +10,7 @@ import java.time.Instant
 import scala.concurrent.duration.*
 
 /** What every index guarantees a caller, stated against the port and run on every implementation. */
-abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsContract with ScopeContract with RankingContract {
+abstract class RetrievalContractTest extends BackendSuite with OrdinaryWordsContract with ScopeContract with RankingContract with ManifestContract {
   import ControlledFixtures.*
   protected def fresh(): IndexUnderTest = fixture().index
   test("lexical rule identity binds the first data, including without a profile; incompatible reads and writes fail closed") {

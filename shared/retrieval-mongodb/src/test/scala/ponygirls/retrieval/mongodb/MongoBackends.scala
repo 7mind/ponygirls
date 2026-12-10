@@ -7,7 +7,7 @@ import org.bson.{BsonDocument, BsonNull}
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
 import ponygirls.mongodb.{Doc, MongoStore, OwnedMongo, Query, ReadUnit, Stored, TestDatabase, WriteUnit}
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, ManifestLedgerStore, RetrievalChecks, RetrievalProfile, RetrievalStore, RetrievalUnit}
-import ponygirls.retrieval.contract.{Backend, BackendSuite, LedgerBackend}
+import ponygirls.retrieval.contract.{Backend, BackendSuite, LedgerBackend, ManifestCapabilities}
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
 
@@ -44,6 +44,7 @@ private[mongodb] object TestPreferences {
 /** MongoDB through `MongoRetrieval`: one store over a database of the owned server, a unit of the store for each unit
   * of work. Every index of the backend shares the database's collections, as the namespaces of a service do. */
 private[mongodb] final class MongoBackend(val db: TestDatabase, val store: MongoStore) extends Backend {
+  def manifestCapabilities: ManifestCapabilities = MongoBackend.capabilities
   import MongoRetrieval.{Chunks, Sources, Vectors}
   private var prepared = false
   /** The adapter itself, over a database that is laid out. */
@@ -158,12 +159,14 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
   }
 }
 private[mongodb] object MongoBackend {
+  val capabilities: ManifestCapabilities = ManifestCapabilities.Neither
   private val PastMicros = 1000000L
 }
 
 /** The cases of a contract suite on MongoDB: one database of the owned server and one store for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[mongodb] trait OnMongo extends BackendSuite {
+  override protected def manifestCapabilities: ManifestCapabilities = MongoBackend.capabilities
   private var opened = Option.empty[MongoBackend]
   /** The suite's backend, opened by its first case. */
   protected def mongo: MongoBackend = synchronized {

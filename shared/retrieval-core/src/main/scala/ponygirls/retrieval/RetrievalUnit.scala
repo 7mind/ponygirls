@@ -20,6 +20,23 @@ final case class Outstanding(projection: Set[String],attribution: Set[String])
   * that also writes, what that unit wrote before the call is part of the state. (`outstanding` gives less on a store
   * whose unit of work reads each statement at a state of its own: its Scaladoc says what.) */
 trait RetrievalReads {
+  /** Stored layout of this view (T4.md). */
+  def layout: RetrievalLayout = RetrievalLayout.Direct
+  /** Current creation/purge fence; this and the following probes are maintenance calls, not admission. */
+  def incarnation(id: String): Incarnation = throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
+  /** Current installation and metadata fence, even if not admitted. */
+  def manifestHead(id: String): Option[ManifestHead] = throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
+  /** Recover the persisted append/seal checkpoint and the current receipt, if any. */
+  def stageStatus(token: StageToken): StageStatus = throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
+  /** Persisted namespace-wide collection cursor, including during purge. */
+  def collectionCheckpoint: Long = throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
+  /** Seek the actual installed heads in unsigned UTF-8 order, including hidden and empty heads. */
+  def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] =
+    throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
+  /** Independently digest actual stored pieces of the still-current pin, in a bounded logical range. */
+  def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] =
+    throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
+
   /** The vectors accepted for chunks `firstOrdinal` until `firstOrdinal + count` of the current claim's job, by this
     * claim or an earlier one; None unless every one of them was accepted. */
   def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]]
@@ -204,6 +221,25 @@ trait RetrievalReads {
   * query), or no query vector ([[UnavailableReason.EmbeddingFailed]]); never a fallback to another mode.
   * See T3.md for ranking and membership's incomplete-window, deadline and capacity refusals. */
 trait RetrievalUnit extends RetrievalReads {
+  /** Explicitly open a fresh incarnation against an absent fence and live caller authority (T4.md). */
+  def createIncarnation(id: String,expected: Incarnation)(authorized: => Boolean): Incarnation
+  /** Begin or recover a stage. Does not create an incarnation or a readable head. */
+  def beginStage(spec: StageSpec)(authority: => Option[ManifestAuthority]): StageToken
+  /** Append one bounded leaf, or replay an identical append. */
+  def stagePart(token: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress
+  /** Freeze and verify at most one bounded page; only a final seal can be installed. */
+  def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress
+  /** Switch the head and publication within the caller's unit, returning its exact install pin. */
+  def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin
+  /** CAS prepared metadata against both the installation and metadata fences, without copying its payload. */
+  def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit
+  /** Retire an uninstalled stage; reclamation is separate. */
+  def abandonStage(token: StageToken): Unit
+  /** Reclaim at most one bounded page or discover one retirement. */
+  def collectManifest(cursor: Long): ManifestCollection
+  /** Detach exactly the named incarnation with its receipt; collect its rows separately. */
+  def purgeManifest(id: String,expected: Incarnation): Unit
+
   /** Projects the source: stores its head and replaces its attributes, audience, eligibility, archive flag, expiry and
     * owners (the exact account ids of this version's contributors; none in an index without account control, whatever
     * the projection names). Called in the unit of work of the authoritative write it projects, the projection and that
@@ -283,6 +319,20 @@ trait RetrievalUnit extends RetrievalReads {
     * not current. No number of attempts is final. */
   def fail(claim: WorkClaim,now: Instant): Option[Instant]
 }
+/** Temporary implementation for adapters that have not built the T4 layout. */
+trait UnbuiltManifest extends RetrievalUnit {
+  private def unbuilt: Nothing = throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
+  def createIncarnation(id: String,expected: Incarnation)(authorized: => Boolean): Incarnation = unbuilt
+  def beginStage(spec: StageSpec)(authority: => Option[ManifestAuthority]): StageToken = unbuilt
+  def stagePart(token: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = unbuilt
+  def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = unbuilt
+  def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = unbuilt
+  def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = unbuilt
+  def abandonStage(token: StageToken): Unit = unbuilt
+  def collectManifest(cursor: Long): ManifestCollection = unbuilt
+  def purgeManifest(id: String,expected: Incarnation): Unit = unbuilt
+}
+
 object RetrievalUnit {
   val MaxFilters = 64
   val MaxQueryLength = 2048

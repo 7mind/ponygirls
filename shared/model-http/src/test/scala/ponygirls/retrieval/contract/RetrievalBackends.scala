@@ -35,9 +35,28 @@ private[retrieval] final class ManualClock(start: Instant) {
   def advance(by: FiniteDuration): Unit = current.updateAndGet(_.plusNanos(by.toNanos))
 }
 
+private[retrieval] final case class ManifestCapabilities(stagedVersions: Boolean,carriedRanges: Boolean) {
+  require(stagedVersions || !carriedRanges,"carried ranges require staged versions")
+}
+private[retrieval] object ManifestCapabilities {
+  val Neither: ManifestCapabilities = ManifestCapabilities(false,false)
+}
+private[retrieval] final case class ManifestCallerRows(authority: Option[ManifestAuthority],allowed: Boolean,policyEpoch: Long,
+  rows: Map[Incarnation,String])
+private[retrieval] trait ManifestCaller {
+  def get: ManifestCallerRows
+  def set(value: ManifestCallerRows): Unit
+}
+private[retrieval] trait ManifestFixture {
+  def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A
+}
+
 /** What the contract suites ask of an implementation beyond the port: indexes over one set of durable rows, the account
   * preferences an account-controlled index reads, and the end of leases. */
 private[retrieval] trait Backend {
+  def manifestCapabilities: ManifestCapabilities
+  def manifestFixture(profile: RetrievalProfile,initial: ManifestCallerRows): ManifestFixture =
+    throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
   /** An index of `namespace` over the backend's rows, with its ranking window; account-controlled under `policy` when given. */
   def index(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): RetrievalStore
   /** The account's own choice, as its account plane sets it under `policy`. */
@@ -61,7 +80,31 @@ private[retrieval] trait Backend {
 }
 /** The in-memory index: rows of its own for each backend, preferences kept as the account library keeps them, and the
   * system clock moved ahead by what a case lets pass. */
+private[retrieval] object MemoryBackend {
+  val capabilities: ManifestCapabilities = ManifestCapabilities(true,true)
+}
 private[retrieval] final class MemoryBackend extends Backend {
+  def manifestCapabilities: ManifestCapabilities = MemoryBackend.capabilities
+  override def manifestFixture(profile: RetrievalProfile,initial: ManifestCallerRows): ManifestFixture = new ManifestFixture {
+    private val cell=rows.cell(initial)
+    private def policy(read: () => ManifestCallerRows): IndexingAllowance = new IndexingAllowance {
+      def allows(owner: String): Boolean = read().allowed
+      def epoch(owner: String): Long = read().policyEpoch
+    }
+    private def index(): MemoryRetrieval = new MemoryRetrieval(s"manifest-${UUID.randomUUID()}",Some(profile),
+      CandidatePolicy.candidatesPerLeg,Some(policy(() => throw new IllegalStateException("fixture policy needs a joint unit"))),
+      rows,() => now(),RetrievalLayout.Manifest)
+    private val left=index()
+    private val right=index()
+    def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A = rows.unit { joint =>
+      val caller=new ManifestCaller {
+        def get: ManifestCallerRows = joint.get(cell)
+        def set(value: ManifestCallerRows): Unit = joint.set(cell,value)
+      }
+      val live=Some(policy(() => caller.get))
+      work(joint.view(left,live),joint.view(right,live),caller)
+    }
+  }
   private val rows=new MemoryRetrieval.Rows
   private var ahead=Duration.ZERO
   private var preferences=Map.empty[String,IndexingPreference]
@@ -172,7 +215,7 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
     def facets(query: FacetsQuery): List[FacetValueCount] = { made(IndexCall.Facets); view.facets(query) }
     def outstanding(sources: Seq[SourceProjection]): Outstanding = { made(IndexCall.Outstanding); view.outstanding(sources) }
   }
-  private final class Whole(view: RetrievalUnit,made: IndexCall => Unit) extends Reads(view,made) with RetrievalUnit {
+  private final class Whole(view: RetrievalUnit,made: IndexCall => Unit) extends Reads(view,made) with UnbuiltManifest {
     def put(source: SourceProjection): Unit = { made(IndexCall.Put); view.put(source) }
     def describe(id: String,expectedVersion: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit = {
       made(IndexCall.Describe); view.describe(id,expectedVersion,attributes,audience,eligible,archived,expiresAt)
@@ -254,6 +297,7 @@ private[retrieval] final class IndexFixture(val backend: Backend,val profile: Op
 private[retrieval] abstract class BackendSuite extends munit.FunSuite {
   /** The backend of a case; rows of its own at each call where the implementation has them to give. */
   protected def backend(): Backend
+  protected def manifestCapabilities: ManifestCapabilities = ManifestCapabilities.Neither
   protected def fixture(profile: Option[RetrievalProfile],candidatesPerLeg: Int): IndexFixture = new IndexFixture(backend(),profile,candidatesPerLeg)
   protected def fixture(profile: Option[RetrievalProfile]): IndexFixture = fixture(profile,CandidatePolicy.candidatesPerLeg)
   protected def fixture(): IndexFixture = fixture(Some(ControlledFixtures.profile))
@@ -272,5 +316,6 @@ private[retrieval] object BackendSuite {
   val ByCall=" [claimed by the store's own call]"
 }
 private[retrieval] trait OnMemory extends BackendSuite {
+  override protected def manifestCapabilities: ManifestCapabilities = MemoryBackend.capabilities
   protected def backend(): Backend = new MemoryBackend
 }
