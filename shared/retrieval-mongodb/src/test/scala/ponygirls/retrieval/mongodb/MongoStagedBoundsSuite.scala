@@ -43,6 +43,7 @@ final class MongoStagedBoundsSuite extends ServerSuite {
     val external = 2L
     val room = 2L * StagedWrites.SwitchDocuments + external
     val store = db.store(ServerSuite.Limits.copy(unitDocuments = room.toInt, unitIndexEntries = room.toInt))
+    store.direct.prepare()
     MongoRetrieval.prepare(store)
     store.direct.ensure("caller", Nil)
     val indexes = Vector(manifest("switch-left"), manifest("switch-right"))
@@ -63,6 +64,17 @@ final class MongoStagedBoundsSuite extends ServerSuite {
       }
     }
     assertEquals(error.failureClass, StorageFailureClass.UnitTooLarge)
+    assertEquals(held, before)
+    val afterSwitch = intercept[StorageFailure] {
+      store.write { unit =>
+        MongoRetrieval.joint(unit, indexes) { views =>
+          views.head.installStage(stages.head)(authority)
+          assert(unit.wrote)
+          unit.admit(external, external + 1L)
+        }
+      }
+    }
+    assertEquals(afterSwitch.failureClass, StorageFailureClass.UnitTooLarge)
     assertEquals(held, before)
     store.write { unit =>
       unit.admit(external, external)
