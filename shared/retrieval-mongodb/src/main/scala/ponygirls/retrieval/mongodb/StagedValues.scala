@@ -90,10 +90,10 @@ private[mongodb] final class StagedValues(keys: StagedKeys, time: ReadDeadline.R
             if (!current(roots(root).head, root)) throw RetrievalError("invalid", "selected manifest value was replaced by the charge callback")
           }
       }
-      val fetched = scala.collection.mutable.Map.empty[(String, Int), AttributeValue]
+      val fetched = payloads(rows.map(_.pointer))
       rows.map { row =>
         val pointer = row.pointer
-        build(row, fetched.getOrElseUpdate(pointer.page -> pointer.ordinal, payload(pointer)))
+        build(row, fetched.getOrElse(pointer.page -> pointer.ordinal, incomplete()))
       }.toList
     }
   }
@@ -106,6 +106,29 @@ private[mongodb] final class StagedValues(keys: StagedKeys, time: ReadDeadline.R
       case _ => incomplete()
     }
   }
+  /** A page holds at most 8 MiB; its distinct selected entries still fit one projected BSON document.
+    * Only raw values at the named ordinals come back, in one bounded request for the entire result. */
+  private def payloads(pointers: Vector[Pointer]): Map[(String, Int), AttributeValue] = {
+    val byPage = pointers.distinctBy(p => p.page -> p.ordinal).groupBy(_.page)
+    if (byPage.isEmpty) return Map.empty
+    val branches = byPage.iterator.map { (page, selected) =>
+      Doc("case" -> op("$and", op("$eq", field("_id"), Doc.text(page)), op("$eq", field("root"), Doc.text(selected.head.root))),
+        "then" -> Doc.array(selected.map(p => Doc.int(p.ordinal))))
+    }.toVector
+    val requested = Doc("$switch" -> Doc("branches" -> Doc.array(branches), "default" -> Doc.array(Vector.empty)))
+    val chosen = Doc("$map" -> Doc("input" -> requested, "as" -> Doc.text("ordinal"), "in" ->
+      Doc("ordinal" -> Doc.text("$$ordinal"), "value" -> op("$arrayElemAt", field("pairs.v"), Doc.text("$$ordinal")))))
+    val projected = read(Vector(matching(keyed("_id", byPage.keys)), Doc("$project" -> Doc("chosen" -> chosen))))
+    val found = projected.iterator.flatMap { page =>
+      Fields.documents(page, "chosen").iterator.map { row =>
+        if (!row.document.containsKey("value")) incomplete()
+        (page.id -> row.int("ordinal")) -> AttributeValue(row.text("value"))
+      }
+    }.toMap
+    if (found.size != byPage.valuesIterator.map(_.size).sum) incomplete()
+    found
+  }
+
   private def measure(rows: Vector[Result]): Long = if (rows.isEmpty) 0L else {
     val byPage = rows.groupBy(_.pointer.page)
     val empty = AttributeValue("")
