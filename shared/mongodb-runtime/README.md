@@ -246,10 +246,10 @@ p99 is pooled across rounds for each variant.
 
 | Members | Reads | Median A / B / S | S−A [p10, p90] | S−B [p10, p90] | A/A difference [p10, p90] | p99 A / B / S | One-minute load, start → end |
 |---:|---:|---:|---:|---:|---:|---:|---:|
-| 1 | 1 | 0.183 / 2.007 / 0.074 | −0.108 [−0.146, −0.089] | −1.918 [−3.018, −1.679] | −0.006 [−0.040, 0.028] | 0.685 / 15.762 / 0.306 | 83.59 → 69.22 |
-| 1 | 5 | 0.545 / 4.016 / 0.364 | −0.192 [−0.370, −0.077] | −3.640 [−4.727, −2.530] | −0.010 [−0.099, 0.065] | 1.531 / 22.766 / 1.087 | 69.22 → 75.16 |
-| 3 | 1 | 0.186 / 2.026 / 0.074 | −0.113 [−0.177, −0.079] | −1.934 [−2.563, −1.571] | 0.002 [−0.042, 0.037] | 0.713 / 13.750 / 0.278 | 74.27 → 52.63 |
-| 3 | 5 | 0.492 / 1.866 / 0.342 | −0.155 [−0.270, −0.084] | −1.522 [−2.155, −1.315] | −0.001 [−0.084, 0.089] | 1.189 / 9.528 / 0.776 | 52.63 → 44.62 |
+| 1 | 1 | 0.188 / 2.635 / 0.081 | −0.110 [−0.141, −0.084] | −2.549 [−2.977, −2.183] | 0.002 [−0.033, 0.044] | 0.569 / 16.753 / 0.305 | 65.33 → 56.92 |
+| 1 | 5 | 0.575 / 4.089 / 0.358 | −0.191 [−0.483, −0.104] | −3.738 [−4.350, −3.009] | 0.020 [−0.079, 0.108] | 1.893 / 21.585 / 1.158 | 56.92 → 75.23 |
+| 3 | 1 | 0.236 / 2.766 / 0.094 | −0.144 [−0.224, −0.094] | −2.667 [−3.258, −2.266] | −0.003 [−0.030, 0.021] | 0.828 / 15.232 / 0.457 | 86.14 → 74.51 |
+| 3 | 5 | 0.515 / 3.635 / 0.393 | −0.137 [−0.310, −0.066] | −3.266 [−4.169, −2.652] | 0.006 [−0.151, 0.092] | 1.402 / 20.223 / 1.228 | 74.51 → 82.48 |
 
 A and B sent one or five `find` commands (the first starts the transaction), then `abortTransaction` or
 `commitTransaction` respectively. S sent only the one or five finds, with no extra command for snapshot selection. The first request asks for
@@ -258,7 +258,7 @@ that echoes the time adds one BSON timestamp element, `cursor.atClusterTime` (23
 rows returned. A `getMore` continues the existing cursor. Single-member `serverStatus` confirmed those command counts in batches of 500. A read-only commit
 [writes an oplog no-op](https://github.com/mongodb/mongo/blob/r8.3.17/src/mongo/db/transaction/transaction_participant.cpp#L2299-L2301)
 and waits for journal durability rather than waiting for the 100 ms `journalCommitInterval` tick. The two commit
-batches each recorded 500 journal syncs and 1,591 / 2,064 ms of write-concern wait respectively, compared with
+batches each recorded 500 journal syncs and 1,726 / 1,747 ms of write-concern wait respectively, compared with
 zero syncs and zero milliseconds of write-concern wait in each abort and snapshot batch.
 
 ## Tests
