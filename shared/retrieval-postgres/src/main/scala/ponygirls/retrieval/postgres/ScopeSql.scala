@@ -13,9 +13,11 @@ private[postgres] object ScopeSql {
   }
   val audience = "EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal=ANY(string_to_array(?,',')))"
 
-  private[postgres] def filter(leaf: AttributeFilter.Leaf): RetrievalPlan = {
+  private[postgres] def filter(leaf: AttributeFilter.Leaf,manifest: Boolean): RetrievalPlan = {
+    val fields=if(manifest) "pony_retrieval_mf_pairs f WHERE f.namespace=s.namespace AND f.root=s.root"
+      else "pony_retrieval_attributes f WHERE f.namespace=s.namespace AND f.source_id=s.id"
     def exists(key: AttributeKey,predicate: String,args: List[Value]): RetrievalPlan =
-      RetrievalPlan(s"EXISTS(SELECT 1 FROM pony_retrieval_attributes f WHERE f.namespace=s.namespace AND f.source_id=s.id AND f.key=?$predicate)",key.value::args)
+      RetrievalPlan(s"EXISTS(SELECT 1 FROM $fields AND f.key=?$predicate)",key.value::args)
     leaf match {
       case AttributeFilter.Equal(key,value) => exists(key," AND f.value=?",List(bytes(value.value)))
       case AttributeFilter.Range(key,from,to) =>
@@ -25,18 +27,18 @@ private[postgres] object ScopeSql {
         exists(key,bounds.map(_._1).mkString,bounds.map(_._2))
     }
   }
-  private def filters(input: Vector[AttributeFilter],batched: Boolean): RetrievalPlan = {
+  private def filters(input: Vector[AttributeFilter],batched: Boolean,manifest: Boolean): RetrievalPlan = {
     import AttributeFilter.Step.*
     val program=AttributeFilter.compile(input)
     if(batched) RankingRead.checkScopeOperands(program)
     if(program.steps.forall(_.isInstanceOf[Atom]) && program.roots.forall(_>0)) {
-      val tests=program.steps.collect { case Atom(leaf) => filter(leaf) }
+      val tests=program.steps.collect { case Atom(leaf) => filter(leaf,manifest) }
       RetrievalPlan(tests.map(t => " AND "+t.sql).mkString,tests.toList.flatMap(_.args))
     } else {
       val atoms=Vector.newBuilder[RetrievalPlan]
       var number=0
       val code=program.steps.map {
-        case Atom(leaf) => number+=1; atoms+=filter(leaf); (number,0,0)
+        case Atom(leaf) => number+=1; atoms+=filter(leaf,manifest); (number,0,0)
         case Both(left,right) => (left,right,1)
         case Either(left,right) => (left,right,0)
       }
@@ -74,8 +76,10 @@ private[postgres] object ScopeSql {
           AND sha256(peer.group_key)=sha256(m.group_key) AND peer.group_key=m.group_key
         WHERE m.namespace=r.namespace AND sha256(m.account)=sha256(r.account) AND m.account=r.account)))"""
 
-  def sources(ns: String,scope: RetrievalScope,byId: Boolean): RetrievalPlan = sources(ns,scope,byId,batched=false)
-  def rankedSources(ns: String,scope: RetrievalScope): RetrievalPlan = sources(ns,scope,byId=false,batched=true)
+  def sources(ns: String,scope: RetrievalScope,byId: Boolean): RetrievalPlan = sources(ns,scope,byId,manifest=false)
+  def sources(ns: String,scope: RetrievalScope,byId: Boolean,manifest: Boolean): RetrievalPlan =
+    sources(ns,scope,byId,batched=false,manifest)
+  def rankedSources(ns: String,scope: RetrievalScope,manifest: Boolean): RetrievalPlan = sources(ns,scope,byId=false,batched=true,manifest)
 
   private val KeysPerBatch=64
   private val KeyBytesPerBatch=1024*1024
@@ -95,19 +99,24 @@ private[postgres] object ScopeSql {
     else RetrievalPlan(s"SELECT id FROM (VALUES ${args.map(_ => "(?::text)").mkString(",")}) batches(encoded)"+
       " CROSS JOIN LATERAL unnest(string_to_array(encoded,',')) wanted(id)",args.toList)
   }
-  private def sources(ns: String,scope: RetrievalScope,byId: Boolean,batched: Boolean): RetrievalPlan = {
+  private def sources(ns: String,scope: RetrievalScope,byId: Boolean,batched: Boolean,manifest: Boolean): RetrievalPlan = {
     EpochSeconds.check(scope.now)
-    val base="pony_retrieval_sources s"
+    val base=if(manifest) "pony_retrieval_mf_read_sources s" else "pony_retrieval_sources s"
+    def scoped(text: String): String = if(manifest) text.replace("pony_retrieval_sources","pony_retrieval_mf_read_sources")
+      .replace("pony_retrieval_source_admission","pony_retrieval_mf_read_source_admission") else text
+    val audienceTest=if(manifest) "s.audience && string_to_array(?,',')" else audience
     val (from,fromArgs,admission,admissionArgs)=scope.admission match {
       case labels: Principals if batched =>
         Principals.check(labels)
         val keys=keyRelation(labels.values)
-        (base,Nil,s" AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal IN (${keys.sql}))",keys.args)
-      case labels: Principals => (base,List.empty[Value]," AND "+audience,List[Value](principals(labels)))
-      case SourceAdmission.Reader(reader) if byId || scope.among.nonEmpty => (base,Nil,targetedReader,List[Value](account(reader)))
-      case SourceAdmission.Reader(reader) => (readerSources,List[Value](ns,account(reader)),"",Nil)
+        val test=if(manifest) s" AND EXISTS(SELECT 1 FROM (${keys.sql}) labels(id) WHERE labels.id=ANY(s.audience))"
+          else s" AND EXISTS(SELECT 1 FROM pony_retrieval_audience acl WHERE acl.namespace=s.namespace AND acl.source_id=s.id AND acl.principal IN (${keys.sql}))"
+        (base,Nil,test,keys.args)
+      case labels: Principals => (base,List.empty[Value]," AND "+audienceTest,List[Value](principals(labels)))
+      case SourceAdmission.Reader(reader) if byId || scope.among.nonEmpty => (base,Nil,scoped(targetedReader),List[Value](account(reader)))
+      case SourceAdmission.Reader(reader) => (scoped(readerSources),List[Value](ns,account(reader)),"",Nil)
     }
-    val compiled=filters(scope.filters,batched)
+    val compiled=filters(scope.filters,batched,manifest)
     val among=scope.among.map { ids =>
       val relation=if(batched) keyRelation(ids.values) else RetrievalPlan("SELECT id FROM unnest(string_to_array(?,',')) AS wanted_ids(id)",
         List(ids.values.iterator.map(key).toList.sorted.mkString(",")))

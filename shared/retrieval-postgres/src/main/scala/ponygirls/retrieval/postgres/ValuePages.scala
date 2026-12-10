@@ -10,14 +10,17 @@ import scala.concurrent.duration.*
 private[postgres] object ValuePages {
   import Jdbc.*
 
-  private def admitted(sources: RetrievalPlan,corpus: ValueCorpus,publicationAllowance: String): RetrievalPlan = corpus match {
+  private def admitted(sources: RetrievalPlan,corpus: ValueCorpus,publicationAllowance: String,manifest: Boolean): RetrievalPlan = corpus match {
     case ValueCorpus.Heads => sources
+    case ValueCorpus.Publications if manifest => sources.copy(sql=s"SELECT g.* FROM (${sources.sql}) g WHERE $publicationAllowance")
     case ValueCorpus.Publications => sources.copy(sql=s"""SELECT s.* FROM (${sources.sql}) s WHERE EXISTS(
       SELECT 1 FROM pony_retrieval_generations g WHERE g.namespace=s.namespace AND g.id=s.published AND $publicationAllowance)""")
   }
-  private val attributeJoin = "JOIN pony_retrieval_attributes a ON a.namespace=s.namespace AND a.source_id=s.id"
+  private def attributes(manifest: Boolean): String =
+    if(manifest) "JOIN pony_retrieval_mf_pairs a ON a.namespace=s.namespace AND a.root=s.root"
+    else "JOIN pony_retrieval_attributes a ON a.namespace=s.namespace AND a.source_id=s.id"
   private val byCount = "n DESC,value"
-  def values(ns: String,query: ValuesQuery,publicationAllowance: String): RetrievalPlan = {
+  def values(ns: String,query: ValuesQuery,publicationAllowance: String,manifest: Boolean): RetrievalPlan = {
     RetrievalChecks(query.limit>=1 && query.limit<=ValuesQuery.MaxLimit,"invalid","invalid retrieval values limit")
     val order=if(query.order==ValueOrder.ByCount) byCount else "value"
     val seek=query.after match {
@@ -29,20 +32,20 @@ private[postgres] object ValuePages {
     }
     val needle=query.contains.map { raw => RetrievalChecks.encodable(raw); bytes(LexicalRule.fold(raw)) }
     val contains=if(needle.nonEmpty) " AND position(?::bytea IN pony_retrieval_attribute_fold(value))>0" else ""
-    val sources=admitted(ScopeSql.sources(ns,query.scope,false),query.corpus,publicationAllowance)
+    val sources=admitted(ScopeSql.sources(ns,query.scope,false,manifest),query.corpus,publicationAllowance,manifest)
     RetrievalPlan(s"""SELECT 0 AS kind,row_number() OVER(ORDER BY $order)::int AS ordinal,value,n FROM (
-      SELECT value,n FROM (SELECT a.value,count(*) AS n FROM (${sources.sql}) s $attributeJoin WHERE a.key=? GROUP BY a.value) buckets
+      SELECT value,n FROM (SELECT a.value,count(*) AS n FROM (${sources.sql}) s ${attributes(manifest)} WHERE a.key=? GROUP BY a.value) buckets
       WHERE ${seek.sql}$contains ORDER BY $order LIMIT ?) page""",sources.args++List(query.key.value)++seek.args++needle.toList++List(query.limit))
   }
-  def facets(ns: String,query: FacetsQuery,publicationAllowance: String): RetrievalPlan = {
+  def facets(ns: String,query: FacetsQuery,publicationAllowance: String,manifest: Boolean): RetrievalPlan = {
     val fields=query.fields
     RetrievalChecks(fields.nonEmpty && fields.forall(f => f.kind>=0 && f.limit>0) &&
       fields.distinctBy(_.kind).size==fields.size && fields.iterator.map(_.limit.toLong).sum<=ValuesQuery.MaxLimit,
       "invalid","invalid retrieval facet fields")
-    val sources=admitted(ScopeSql.sources(ns,query.scope,false),query.corpus,publicationAllowance)
+    val sources=admitted(ScopeSql.sources(ns,query.scope,false,manifest),query.corpus,publicationAllowance,manifest)
     val fieldRows=fields.map(_ => "(?::int,?::text,?::int)").mkString(",")
     RetrievalPlan(s"""WITH fields(kind,key,lim) AS (VALUES $fieldRows),
-      buckets AS MATERIALIZED(SELECT a.key,a.value,count(*) AS n FROM (${sources.sql}) s $attributeJoin
+      buckets AS MATERIALIZED(SELECT a.key,a.value,count(*) AS n FROM (${sources.sql}) s ${attributes(manifest)}
         WHERE a.key IN (SELECT key FROM fields) GROUP BY a.key,a.value)
       SELECT f.kind,row_number() OVER(PARTITION BY f.kind ORDER BY $byCount)::int AS ordinal,value,n
       FROM fields f CROSS JOIN LATERAL(SELECT b.value,b.n FROM buckets b WHERE b.key=f.key ORDER BY $byCount LIMIT f.lim) picked""",
