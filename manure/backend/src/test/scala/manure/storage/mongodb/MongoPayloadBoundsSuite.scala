@@ -23,9 +23,9 @@ final class MongoPayloadBoundsSuite extends ServerSuite:
   private def receipt(a: Artifact,offset: Long,bytes: Array[Byte]): Receipt =
     Receipt(a.id,path,offset,bytes.length,SecretCodec.sha256(bytes))
 
-  test("the production Mongo store placement admits at most 256 MiB and 1,024 receipts per file") {
+  test("the production Mongo store placement admits at most 256 MiB per file and 1,024 receipts per artifact") {
     assertEquals(MongoPayloads.MaximumFileBytes,268435456L)
-    assertEquals(MongoPayloads.receiptsPerFile(Limits()),1024L)
+    assertEquals(MongoPayloads.receiptCapacity(Limits()),1024L)
   }
 
   database.test("stage admits a file at the scaled bound and installs nothing for one more byte") { db =>
@@ -37,6 +37,56 @@ final class MongoPayloadBoundsSuite extends ServerSuite:
       assert(p.structureComplete(at.copy(manifestJson="[]"),false),"the stage at the bound exists")
       assertEquals(intercept[DomainError](p.stage(over)).code,"invalid-manifest")
       assert(!p.structureComplete(over.copy(manifestJson="[]"),false),"no stage exists for the refused file")
+      assertEquals(db.rows(Versions.collection).size,1)
+    }}.unsafeRunSync()
+  }
+
+  database.test("stage refuses the directory whose tiny files overfill the ready projection") { db =>
+    val limits = productionChunks.copy(maxRequestBodyBytes=8*1024*1024)
+    val words = Vector.tabulate(240)(n => f"$n%03d").mkString("-")
+    val entries = Vector.tabulate(6000) { n =>
+      val data = if n == 0 then Array[Byte](1) else Array.emptyByteArray
+      ManifestEntry(f"$words-$n%04d",false,data.length,SecretCodec.sha256(data))
+    }
+    val a = specimen(1L,"0" * 64).copy(kind=ArtifactKind.Directory,fileCount=6000,manifestJson=Manifest.encode(entries))
+    assertEquals(Manifest.validate(entries,a.kind,limits),1L)
+    assert(Exact.utf8(a.manifestJson).length < 8*1024*1024)
+    MongoPayloads.guarded(db.store(),limits).use { p => IO.blocking {
+      assertEquals(intercept[DomainError](p.stage(a)).code,"invalid-manifest")
+      assertEquals(db.rows(Versions.collection).size,0)
+    }}.unsafeRunSync()
+  }
+
+  database.test("stage limits the number of manifest paths and the aggregate minimum-size receipts") { db =>
+    val emptySha = SecretCodec.sha256(Array.emptyByteArray)
+    def directory(entries: Vector[ManifestEntry]): Artifact =
+      specimen(entries.map(_.size).sum,emptySha).copy(kind=ArtifactKind.Directory,fileCount=entries.size,manifestJson=Manifest.encode(entries))
+    val empty = Vector.tabulate(2304)(n => ManifestEntry(s"empty$n",false,0L,emptySha))
+    val files = Vector.tabulate(128)(n => ManifestEntry(s"file$n",false,2097152L,"0" * 64))
+    MongoPayloads.guarded(db.store(),productionChunks).use { p => IO.blocking {
+      p.stage(directory(empty))
+      assertEquals(intercept[DomainError](p.stage(directory(empty :+ ManifestEntry("extra",true)))).code,"invalid-manifest")
+      p.stage(directory(files))
+      val beyond = files.init :+ files.last.copy(size=2097153L)
+      assertEquals(intercept[DomainError](p.stage(directory(beyond))).code,"invalid-manifest")
+      assertEquals(db.rows(Versions.collection).size,2)
+    }}.unsafeRunSync()
+  }
+
+  database.test("stage admits exactly sixteen MiB of projected path charges but not the next charge") { db =>
+    val emptySha = SecretCodec.sha256(Array.emptyByteArray)
+    // 203,000 scalars, 24 of them four-byte UTF-8, plus 256 rows of framing, charge 16,777,216 bytes.
+    val entries = Vector.tabulate(256) { n =>
+      val count = if n < 248 then 793 else 792
+      val wide = if n == 0 then 24 else 0
+      ManifestEntry("🧱"*wide + "x"*(count-wide-4) + f"$n%04d",false,0L,emptySha)
+    }
+    def directory(rows: Vector[ManifestEntry]): Artifact =
+      specimen(0L,emptySha).copy(kind=ArtifactKind.Directory,fileCount=rows.size,manifestJson=Manifest.encode(rows))
+    MongoPayloads.guarded(db.store(),productionChunks).use { p => IO.blocking {
+      p.stage(directory(entries))
+      val over = entries.updated(1,entries(1).copy(path="é"+entries(1).path.drop(1)))
+      assertEquals(intercept[DomainError](p.stage(directory(over))).code,"invalid-manifest")
       assertEquals(db.rows(Versions.collection).size,1)
     }}.unsafeRunSync()
   }

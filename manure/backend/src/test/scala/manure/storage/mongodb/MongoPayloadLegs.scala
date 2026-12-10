@@ -45,7 +45,7 @@ final class MongoPayloadHttpSuite extends PayloadHttpContract(MongoPayloadHttpLe
       val limit = 786432
       val file = Array.tabulate(limit)(i => (i % 251).toByte)
       val path = "at-bound.bin"
-      val config = original.copy(limits=original.limits.copy(maxFileBytes=limit,chunkBytes=chunk))
+      val config = original.copy(limits=original.limits.copy(maxFileBytes=limit,maxArtifactBytes=limit,maxFilesPerArtifact=1,chunkBytes=chunk))
       val identity = new Auth(config.users).authenticate(token).getOrElse(fail("fixture token not accepted"))
       def host = Header.Raw(CIString("Host"),PayloadHttpContract.authority)
       Main.resources(config).use { r => for
@@ -68,19 +68,23 @@ final class MongoPayloadHttpSuite extends PayloadHttpContract(MongoPayloadHttpLe
         val changedChunk = 393216
         val changed = config.copy(limits=config.limits.copy(chunkBytes=changedChunk))
         Main.resources(changed).use { r =>
-          val overlap = file.drop(changedChunk)
+          val overlap = file.drop(changedChunk).map(b => (b ^ 1).toByte)
           val fetch = Request[IO](Method.GET,Uri.unsafeFromString(s"/api/current/artifacts/${a.id}/files/$path/content")).putHeaders(host)
           for
             refused <- r.artifacts.putChunk(identity,a.id,path,changedChunk,overlap,SecretCodec.sha256(overlap)).attempt
             receipts <- r.metadata.read(_.receipts(a.id,path))
+            _ <- IO.blocking {
+              assertEquals(refused.left.toOption.collect { case e: DomainError => e.code },Some("restart-upload-required"))
+              assertEquals(receipts.map(_.offset),Vector(0L,262144L,524288L))
+              assert(receipts.forall(r.payloads.receiptValid(a,_)),"the refused overlap invalidated an acknowledged receipt")
+              assert(r.payloads.complete(a,false),"the refused overlap changed the staged bytes")
+            }
             ready <- r.artifacts.finish(identity,a.id)
             response <- r.http.app.run(fetch)
             bytes <- response.body.compile.toVector
             _ <- r.artifacts.delete(identity,a.id)
             gone <- r.http.app.run(fetch)
             _ <- IO.blocking {
-              assertEquals(refused.left.toOption.collect { case e: DomainError => e.code },Some("restart-upload-required"))
-              assertEquals(receipts.map(_.offset),Vector(0L,262144L,524288L))
               assertEquals(ready.state,UploadState.Ready)
               assertEquals((response.status,bytes,gone.status),(Status.Ok,file.toVector,Status.NotFound))
               assert(!r.payloads.structureComplete(a,true))

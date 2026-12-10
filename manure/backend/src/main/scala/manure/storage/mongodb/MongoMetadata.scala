@@ -9,10 +9,10 @@ import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.util.control.NonFatal
 
 private[mongodb] final class MongoMetadata(units: MongoUnits,search: WritingUnit => SearchTxn,projection: SearchProjection,
-    capacity: Long,limits: MongoLimits,fileReceiptCapacity: Option[Long]) extends Metadata:
+    capacity: Long,limits: MongoLimits) extends Metadata:
   override val uploadReceiptCapacity: Option[Long] = Some(capacity)
   def transaction[A](body: MetadataTxn => A): IO[A] = units.transaction { unit =>
-    val tx = new MongoMetadataTxn(unit,search(unit),projection,limits,fileReceiptCapacity)
+    val tx = new MongoMetadataTxn(unit,search(unit),projection,limits)
     val result = body(tx)
     tx.verify()
     result
@@ -59,9 +59,8 @@ private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extend
     val active = Filters.in(State,UploadState.Uploading.wire,UploadState.Publishing.wire)
     val filter = user.fold[Bson](active)(u => Filters.and(active,Filters.eq(Collections.Creator,exact(u))))
     view.in(Artifacts.collection).count(filter,None)
-  protected def receiptsOf(id: String,path: String): Bson = Filters.and(forArtifact(id),Filters.eq(Path,exact(path)))
   def receipts(id: String,path: String): Vector[Receipt] =
-    all(Receipts,Query(receiptsOf(id,path)).sorted(Sorts.ascending(Offset)))(receipt)
+    all(Receipts,Query(Filters.and(forArtifact(id),Filters.eq(Path,exact(path)))).sorted(Sorts.ascending(Offset)))(receipt)
   override def receiptCount(a: Artifact): Long = countReceipts(a.id)
   protected def countReceipts(id: String): Long = view.in(Receipts.collection).count(forArtifact(id),None)
   def oneTime(hash: String): Option[OneTimeGrant] = find(OneTime,hash)(MetadataDocuments.oneTime)
@@ -73,8 +72,7 @@ private[mongodb] class MongoMetadataReads(view: ReadUnit,auth: AuthReads) extend
     val filter = before.fold(forArtifact(id))(revision => Filters.and(forArtifact(id),Filters.lt(Revision,revision)))
     all(Edits,Query(filter).sorted(Sorts.descending(Revision)).limited(limit))(edit)
 
-private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,projection: SearchProjection,limits: MongoLimits,
-    fileReceiptCapacity: Option[Long])
+private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,projection: SearchProjection,limits: MongoLimits)
     extends MongoMetadataReads(unit.view,unit.accounts),MetadataTxn:
   import MetadataDocuments.*
   override val accounts: AuthTxn = unit.accounts
@@ -149,12 +147,7 @@ private final class MongoMetadataTxn(unit: WritingUnit,search: => SearchTxn,proj
       e.change.set.foreach(entry => Values.put(writer,value(e.artifactId,entry)))
     }
   def putReceipt(r: Receipt): Unit =
-    val rows = writer.in(Receipts.collection)
-    Require(hasArtifact(r.artifactId) && rows.get(receiptKey(r.artifactId,r.path,r.offset)).isEmpty,"chunk-conflict")
-    // Several chunk sizes may have been used across restarts. The file size alone then does not bound its receipts.
-    fileReceiptCapacity.foreach { capacity =>
-      Require(rows.count(receiptsOf(r.artifactId,r.path),None) < capacity,manure.Artifacts.RestartUploadRequired)
-    }
+    Require(hasArtifact(r.artifactId) && writer.in(Receipts.collection).get(receiptKey(r.artifactId,r.path,r.offset)).isEmpty,"chunk-conflict")
     Receipts.insert(writer,receipt(r))
   def deleteReceipt(id: String,path: String,offset: Long): Unit = Receipts.delete(writer,receiptKey(id,path,offset))
   def clearReceipts(id: String): Unit = Receipts.clear(writer,forArtifact(id))

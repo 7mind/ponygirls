@@ -12,12 +12,31 @@ import ponygirls.mongodb.{Doc,MongoEndpoint,MongoLimits,MongoStore,Query,ReadUni
 object MongoPayloads:
   import MongoPayloadRows.*
 
-  // Bound both PUT's two receipt reads and the number of pieces to verify and retire. See the README measurement.
+  // Both PUT and the repair writer share this artifact-wide receipt budget, including across chunk-size changes.
   private val SmallestUploadChunkBytes = 256L * KiB
-  private val ProductionFileReceipts = 1024L
-  val MaximumFileBytes: Long = ProductionFileReceipts * SmallestUploadChunkBytes
-  private def maxFileBytes(limits: Limits): Long = MaximumFileBytes.min(limits.maxFileBytes)
-  private[mongodb] def receiptsPerFile(limits: Limits): Long = (maxFileBytes(limits)-1L)/SmallestUploadChunkBytes+1L
+  val MaximumArtifactReceipts = 1024L
+  val MaximumFileBytes: Long = MaximumArtifactReceipts * SmallestUploadChunkBytes
+  val MaximumManifestEntries = 2304
+  val MaximumProjectionPathBytes = 16L * MiB
+  private val ProjectionFramingPerPath = 512L
+  private val ProjectionWordsPerScalar = 80L
+
+  private def minimumChunkCount(size: Long): Long = if size == 0 then 0L else (size-1L)/SmallestUploadChunkBytes+1L
+  private[mongodb] def receiptCapacity(limits: Limits): Long =
+    MaximumArtifactReceipts.min(minimumChunkCount(limits.maxArtifactBytes)+limits.maxFilesPerArtifact-1L)
+
+  /** A path is stored twice, in text and provenance. Per scalar allow up to three lowercased scalars at four
+    * bytes each and three pairs of BSON word/count elements (21 framing bytes per pair, even with four-digit
+    * array keys). The per-path allowance also covers the chunk fields and a page header even if it stands alone.
+    * Keep at least half the 32 MiB retrieval unit for source metadata and non-path chunks. */
+  private def projectionPathBytes(path: String): Long =
+    2L * Exact.utf8(path).length + ProjectionWordsPerScalar * path.codePointCount(0,path.length) + ProjectionFramingPerPath
+
+  private def checkEnvelope(entries: Vector[ManifestEntry],limits: Limits): Unit =
+    Require(entries.size <= MaximumManifestEntries,"invalid-manifest")
+    Require(entries.forall(e => e.directory || e.size <= MaximumFileBytes.min(limits.maxFileBytes)),"invalid-manifest")
+    Require(entries.iterator.filterNot(_.directory).map(e => minimumChunkCount(e.size)).sum <= receiptCapacity(limits),"invalid-manifest")
+    Require(entries.iterator.map(e => projectionPathBytes(e.path)).sum <= MaximumProjectionPathBytes,"invalid-manifest")
 
   /** A companion database has its own runtime head and writer. Payload commits never invalidate or wait for the
     * metadata transaction that called the port. Both use the same replica set and durability guarantees. */
@@ -76,10 +95,8 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     val version = versionPrefix(id) + UUID.randomUUID().toString
     Versions.insert(unit,Doc(Id -> Doc.text(version),Manifest -> Doc.text(a.manifestJson)))
     version
-  private def checkFileBound(entries: Vector[ManifestEntry]): Unit =
-    Require(entries.forall(e => e.directory || e.size <= MongoPayloads.maxFileBytes(limits)),"invalid-manifest")
   def stage(a: Artifact): Unit = synchronized {
-    checkFileBound(a.manifest)
+    MongoPayloads.checkEnvelope(a.manifest,limits)
     val id = artifactId(a.id)
     writing { unit => ensureStage(unit,a,id,pointers(unit,id)); () }
   }
@@ -104,7 +121,7 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
     require(offset >= 0 && bytes.length <= limits.chunkBytes && offset <= limits.maxFileBytes - bytes.length,"invalid write range")
     val id = artifactId(a.id)
     val entries = a.manifest
-    checkFileBound(entries)
+    // Normal PUTs were admitted by stage. Keep the same envelope for a direct port write that creates a stage.
     val entry = entries.find(e => !e.directory && e.path == path).getOrElse(throw DomainError("invalid-path"))
     Require(offset <= entry.size - bytes.length,"invalid-range")
     settleChunk((_,_) => true)
@@ -116,7 +133,10 @@ final class MongoPayloads private (store: MongoStore,limits: Limits,owner: Strin
       val blocks = if bytes.isEmpty then 0 else ((last-1L) / PieceBytes - first + 1L).toInt
       val byteCost = (if p.stage.isEmpty then VersionRowBytes else 0L) + ChunkRowBytes + blocks * PieceRowBytes
       if blocks > MaxChunkPieces || byteCost > UnitBytes then throw tooLarge
-      val version = p.stage.getOrElse(newVersion(unit,a,id))
+      val version = p.stage.getOrElse {
+        MongoPayloads.checkEnvelope(entries,limits)
+        newVersion(unit,a,id)
+      }
       val file = fileId(version,path)
       val previousSize = size(unit,file,entry,None).getOrElse(0L)
       val nextSize = if bytes.isEmpty then previousSize else last.max(previousSize)

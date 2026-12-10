@@ -1058,33 +1058,37 @@ retiring its version. An orphan pass spends at most 16 scan/deletion units plus 
 work. `manure_payload_orphan_scan` records its key range when it has more work; the service supplies fresh
 metadata IDs to the next pass. It never advances past a partially collected version.
 
-**File limit: 256 MiB (268,435,456 bytes), or `max_file_bytes` if lower.** Staging refuses a larger file as
-`invalid-manifest` before installing the stage. For larger files, choose `files: filesystem` for the deployment;
-changing an existing deployment's placement is not a transfer.
+**Store placement limits:** a file may be at most 256 MiB (268,435,456 bytes), or `max_file_bytes` if lower.
+An artifact may have at most 2,304 manifest entries and must fit 1,024 receipts **across the whole artifact**,
+with a lower receipt cap if its configured artifact size and file count permit fewer. Stage counts each nonempty
+file's size rounded up to 256 KiB (the smallest chunk), so the total is at most 256 MiB and may be lower for
+many partial chunks. Stage refuses an oversized file or topology as `invalid-manifest` before installing it.
+For larger files or trees, choose `files: filesystem`; changing an existing deployment's placement is not a transfer.
 
-The limit admits 1,024 pieces and 1,024 receipts at the smallest upload chunk (256 KiB). The metadata adapter
-also caps the stored receipt count per file because a restart may change chunk size and admit overlapping ranges.
-PUT reads the file's receipts twice: up to 2,048 rows, about 20 MiB of BSON across both reads at maximum path
-length. Dropping every receipt of one full file writes 1,024 documents and 2,048 index entries, below the
-25,000-document and 100,000-entry unit bounds. The separate 20,904-receipt bound for the whole artifact still
-applies.
+The metadata writer checks the actual aggregate receipt count before PUT changes payload bytes. This also covers
+overlapping ranges when the chunk size changes across a restart. PUT's two receipt reads can use up to 2,048
+rows (about 20 MiB of BSON across both reads at maximum path length). The repair writer rereads receipts for
+all files and may remove 1,024 receipt documents and 2,048 index entries in one unit, below the 25,000-document
+and 100,000-entry limits. The separate 20,904-receipt store limit is not the supported store-placement envelope.
 
-On an owned single-member replica set, three runs on a dense 256 MiB file and a 4,096-byte UTF-8 path measured
-worst times of 0.138 s for the final PUT (both receipt reads included), 1.231 s for reading and dropping 1,023
-receipts in one metadata unit, 0.879 s for hash and finish, 1.443 s for fetching 1,024 blocks from the payload
-port, and 0.414 s for deletion. Allowing ten times the measured elapsed times and rounding repair up to 1,024
-receipts, per-file repair metadata work takes about 12.4 s against 45 s and fetch takes about 14.5 s against the
-default 30 s HTTP deadline. The supported
-size is the exercised file size, not an extrapolation to that deadline or a throughput guarantee.
+The ready projection includes every manifest path, including empty files and directories. Each path is charged
+twice its UTF-8 length, plus 80 bytes per scalar for lowercased BSON words and counts, and 512 bytes for chunk
+and page framing. Stage admits at most 16 MiB of these charges, leaving half of the 32 MiB retrieval unit for
+other metadata. This is separate from the 8 MiB manifest document limit.
 
-A full-size file takes 64 to 1,024 chunk writes (each a byte unit, checkpoint, and at most one fold), 64 hash
+On an owned single-member replica set, three aggregate repair runs covered 2,304 files and 1,024 invalid
+receipts across 128 files with 4,096-byte paths. The slowest repair metadata writer took 0.648 s end to end
+(including revalidation and all receipt deletions), and the worst whole recovery was 8.658 s
+including payload work outside that writer. A 10× margin on the aggregate writer gives 6.48 s against the
+45 s unit. A separate dense single-file run measured 0.138 s for the final PUT, 1.231 s reading and dropping
+1,023 receipts, 0.879 s for hash and finish, 1.443 s for fetching blocks from the payload port, and 0.414 s for
+deletion (worst of three each); even 10× the slower measured repair writer is under 13 s. These measurements
+justify the tested envelope, not a throughput guarantee. Request and metadata deadlines still apply.
+
+One full-size file takes 64 to 1,024 chunk writes (each a byte unit, checkpoint, and at most one fold), 64 hash
 units of 4 MiB each, and 1,024 HTTP streaming reads of 256 KiB plus open. Length verification pages at 128 files.
-Deleting the last full file in a one-file artifact needs a head detach, 17 base-piece batches, one length batch
-and one version deletion, plus any pending fold. With default limits, a 2 GiB artifact needs at least eight files.
-With raised artifact and quota limits, 4 MiB chunks and 322 files, the arithmetic aggregate ceiling is
-86,331,359,231 bytes (`20,583 × 4 MiB − 1`). A dense layout with 321 full files and one tail would need 20,583
-chunks, 329,328 streaming reads and 5,312 piece-deletion batches plus the head, length and version units and
-any final fold. That aggregate ceiling was not exercised; request and metadata deadlines still apply.
+Deleting a full 256 MiB artifact needs a head detach, up to 17 base-piece batches, up to two length batches,
+and one version deletion, plus any pending fold. Metadata units are separate.
 
 Run `nix develop .#chronicle --command bash manure/scripts/test-mongodb.sh` or the `mongodb` part of `test.sh`.
 The runner owns its replica set, each case uses a disposable database, and JUnit rejects failures, skips and empty
