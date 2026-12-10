@@ -2608,13 +2608,13 @@ is several cases.
 
 | Contract | ClickHouse | MongoDB | Registrations that wait on MongoDB, by the part they wait for |
 |---|---|---|---|
-| `AccessEpochsContract` | 3 | 13 | none |
+| `AccessEpochsContract` | 3 | 14 | none |
 | `ActivityClaimOrderContract` | 14 | 18 | none |
 | `ActivityContract` | 20 | 20 | none |
 | `AnnotationAttemptsContract` | 5 | 6 | none |
-| `AnnotationContinuationContract` | 12+12 | 14+14 | none |
+| `AnnotationContinuationContract` | 12+12 | 15+15 | none |
 | `ArchiveContract` | 10 | 10 | none |
-| `ArchiveLifecycleContract` | 7 | 17 | none |
+| `ArchiveLifecycleContract` | 7 | 18 | none |
 | `ClaimOrderColumnsContract` | 2+2 | 8+8 | none |
 | `ClaimOrderLaneContract` | 3 | 4 | none |
 | `ClaimOrderLargeContinuationContract` | 1 | 1 | none |
@@ -2626,7 +2626,7 @@ is several cases.
 | `CollectorProgressContract` | 2 | 2 | none |
 | `ExpressionHintsContract` | 8 | 11 | none |
 | `IndexCheckpointsContract` | 7 | 8 | 2: SecondSpace 2 |
-| `JobHoldsContract` | 31 | 34 | none |
+| `JobHoldsContract` | 31 | 35 | none |
 | `MessageContextContract` | 13 | 15 | none |
 | `ProviderBackoffContract` | 8 | 8 | none |
 | `ProviderCoolDownContract` | 9 | 9 | none |
@@ -2636,7 +2636,7 @@ is several cases.
 | `SearchIndexContract` | 26 | 43 | 5: Archive 1, StoredForm 4 |
 | `SessionMessageSearchContract` | 12 | 15 | none |
 | `SessionReadsBoundaryContract` | 2 | 2 | none |
-| `SessionReadsContract` | 22 | 33 | none |
+| `SessionReadsContract` | 22 | 34 | none |
 | `StorageMaintenanceContract` | 3 | 12 | 6: Archive 1, PartRetirement 2, StoredForm 4 (includes overlapping parts; one also needs the last phase) |
 | `StoreFailureContract` | 21 | 26 | 6: PartRetirement 6 |
 | `TransientRecordContract` | 24 | 25 | none |
@@ -2688,8 +2688,8 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 76 suites and 882 cases with the parts Accounts, Uploads and Raw on: 38 suites that are
-legs of contracts with 548 cases, and 38 suites of the storage with 334 (five of these, `MongoIndexingReadPolicyTest`,
+The MongoDB lane registers 77 suites and 914 cases with the parts Accounts, Uploads, Raw and UnchangedEpochCohort on: 38 suites that are
+legs of contracts with 564 cases, and 39 suites of the storage with 350 (five of these, `MongoIndexingReadPolicyTest`,
 `MongoOwnerOperationBoundTest`, `MongoOwnerProfilesTest`, `MongoRebuildRetirementTest` and `MongoRunAuthorizationTest`,
 are counted with their contracts above). Counted from the JUnit XML of a
 run that the gate passed. The cases that still wait depend on parts this store lacks:
