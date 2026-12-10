@@ -1552,9 +1552,10 @@ the rows that are not marked, by no key. Nothing of this section has been tried 
   the fragment index's pending list fails is another matter: it fails at that step as before (`epoch maintenance pass
   failed, next pass in 60 seconds: …`), and it marks nothing either. *In a worker's retirement* the worker logs
   `retirement left to maintenance jobId=<id> exceptionClass=<class> sqlState=<state>` and goes on; its job is `Complete`
-  since the switch, and a row that the failed statement left unmarked waits for the pass. What the statement left is as
-  in a pass: nothing where the database refused it, and possibly its rows marked, rightly, where it failed after its
-  commit was sent.
+  since the switch, and a row that the failed statement left unmarked is marked by the pass or by a later retirement
+  of its session, whichever comes first: a retirement's statement marks every row of its session that is below the
+  revision then published. What the statement left is as in a pass: nothing where the database refused it, and
+  possibly its rows marked, rightly, where it failed after its commit was sent.
 - **The statistics of the index's expression.** The expression keeps the default statistics target: migration 045 and
   the operator's commands set none, and a start settles nothing about it. The planner was not seen to read the
   statistics of this index's expression, which is the expression of a partial index. Measured: with the statistics
