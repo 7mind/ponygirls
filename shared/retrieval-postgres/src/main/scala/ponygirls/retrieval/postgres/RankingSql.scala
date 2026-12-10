@@ -3,7 +3,7 @@ package ponygirls.retrieval.postgres
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{Clause,Credit,LexPlan,Predicate,TermPlan,WordCandidates}
 
-/** The exact read baseline. All relations below are local to the same selection statement. */
+/** SQL for exact selection, and for completing/ranking a retained Manifest chunk window. */
 private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexing: Boolean,allowed: String => String,manifest: Boolean) {
   import Jdbc.*
 
@@ -101,9 +101,70 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     page(request,RetrievalPlan(sql,sources.args++matching.args),"credit DESC","credit DESC")
   }
 
-  private def semantic(request: RankRequest,sources: RetrievalPlan,profile: RetrievalProfile,wanted: VectorText): RetrievalPlan = {
+  private val compatible="g.profile=? AND g.space=?"
+  private def profileArgs(profile: RetrievalProfile): List[Value] = List(profile.id,profile.space.id)
+  private def completionBase(request: RankRequest,profile: RetrievalProfile): RetrievalPlan = {
+    val src=scoped(request.scope,request.sourceOrder)
+    RetrievalPlan(s"WITH scoped AS MATERIALIZED(${src.sql}),publications AS MATERIALIZED(${publications(s"($compatible)")})",
+      src.args++profileArgs(profile))
+  }
+  def countSlots(request: RankRequest,profile: RetrievalProfile,cap: Long): RetrievalPlan = {
+    val base=completionBase(request,profile)
+    RetrievalPlan(base.sql+""" SELECT count(*) AS slots FROM (
+      SELECT 1 FROM publications p CROSS JOIN LATERAL generate_series(1,p.chunk_count) slots
+      WHERE p.compatible LIMIT ?) bounded""",base.args:+cap)
+  }
+  def approximate(request: RankRequest,profile: RetrievalProfile,wanted: VectorText): RetrievalPlan = {
+    val base=completionBase(request,profile)
+    val dims=profile.space.dimensions
+    import ManifestVectorIndex.*
+    // OFFSET 0 keeps the physical index scan outermost. LIMIT counts expanded, admitted logical slots,
+    // not physical index entries; this join can emit zero, one or several slots for an origin.
+    // Keep admission as an uncorrelated membership subplan, not a rescan of the compatible installs per hit.
+    RetrievalPlan(base.sql+s""" SELECT logical.publication,logical.ordinal FROM $relation ch
+      CROSS JOIN LATERAL (
+        SELECT r.token AS publication,r.first+(ch.slot-r.part_first) AS ordinal
+        FROM pony_retrieval_mf_ranges r WHERE r.namespace=ch.namespace AND r.part=ch.part
+          AND ch.slot>=r.part_first AND ch.slot<r.part_first+r.count
+          AND coalesce(r.token IN (SELECT publication FROM publications WHERE compatible),false)
+        OFFSET 0
+      ) logical
+      WHERE ch.namespace=? AND ${predicate(dims,"ch.embedding")}
+      ORDER BY ${expression(dims,"ch.embedding")} <=> ${expression(dims,"?::vector")} LIMIT $legSize""",base.args++List(ns,wanted))
+  }
+  def integrity(request: RankRequest,profile: RetrievalProfile): RetrievalPlan = {
+    val base=completionBase(request,profile)
+    val dims=profile.space.dimensions
+    // Dense ranges prove uniqueness of (install, logical ordinal). Each range must resolve every
+    // slot to a readable vector; neither the HNSW index nor the number of hits certifies this.
+    base.copy(sql=base.sql+s""", coverage AS (
+      SELECT r.*,lag(r.first::bigint+r.count,1,0::bigint) OVER(PARTITION BY r.token ORDER BY r.first) AS previous
+      FROM publications p JOIN pony_retrieval_mf_ranges r ON r.namespace=p.namespace AND r.token=p.publication
+      WHERE p.compatible
+    ) SELECT NOT EXISTS(
+      SELECT 1 FROM publications p WHERE p.compatible AND p.chunk_count<>coalesce((
+        SELECT r.first::bigint+r.count FROM pony_retrieval_mf_ranges r WHERE r.namespace=p.namespace AND r.token=p.publication
+        ORDER BY r.first DESC LIMIT 1),0)
+    ) AND NOT EXISTS(
+      SELECT 1 FROM coverage r WHERE r.first<>r.previous OR r.count<>(
+        SELECT count(*) FROM ${ManifestVectorIndex.relation} ch WHERE ch.namespace=r.namespace AND ch.part=r.part
+          AND ch.slot>=r.part_first AND ch.slot<r.part_first+r.count
+          AND vector_dims(ch.embedding)=$dims AND vector_norm(ch.embedding)>0)
+    ) AS complete""")
+  }
+  private def retained(picks: Vector[RankCompletion.Pick]): RetrievalPlan = {
+    // Install tokens are adapter-generated UUIDs, never caller IDs; ordinal is the translated dense slot.
+    val tokens=picks.iterator.map(_.publication).mkString(",")
+    RetrievalPlan("""unnest(string_to_array(?,','),?::int[]) AS selected(publication,ordinal)
+      JOIN publications s ON s.publication=selected.publication AND s.compatible
+      JOIN pony_retrieval_mf_ranges r ON r.namespace=s.namespace AND r.token=s.publication
+        AND selected.ordinal>=r.first AND selected.ordinal<r.first+r.count
+      JOIN pony_retrieval_mf_pieces ch ON ch.namespace=r.namespace AND ch.part=r.part
+        AND ch.slot=r.part_first+(selected.ordinal-r.first)""",List(tokens,Ints(picks.map(_.ordinal))))
+  }
+  private def semantic(request: RankRequest,sources: RetrievalPlan,profile: RetrievalProfile,wanted: VectorText,
+    selection: Option[Vector[RankCompletion.Pick]]): RetrievalPlan = {
     val hybrid=request.mode==RetrievalMode.Hybrid
-    val compatible="g.profile=? AND g.space=?"
     val pub=publications(s"($compatible)")
     // pgvector's float accumulators can overflow or underflow on legal stored float32 values.
     // Accumulate products in float8 (also for the norm); the full finite float32 range fits at this dimension bound.
@@ -118,12 +179,14 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       case SemanticWindow.Chunks => "SELECT * FROM vector_universe WHERE distance IS NOT NULL"
       case SemanticWindow.Sources => s"SELECT DISTINCT ON(source_key) * FROM vector_universe WHERE distance IS NOT NULL ORDER BY source_key,distance,$byOrdinal"
     }
-    val complete=request.scan match {
+    val complete=selection.map(picks =>
+      s"(SELECT count(*) FROM nearest)=${picks.size} AND NOT EXISTS(SELECT 1 FROM nearest WHERE distance IS NULL)"
+    ).getOrElse(request.scan match {
       case RankRequest.SemanticScan.BestEffort => "true"
       case RankRequest.SemanticScan.Completed =>
         "NOT EXISTS(SELECT 1 FROM vector_universe WHERE distance IS NULL)" + (if(manifest)
           " AND (SELECT count(*) FROM vector_universe)=(SELECT coalesce(sum(chunk_count),0) FROM publications WHERE compatible)" else "")
-    }
+    })
     val rankFrom=if(manifest) manifestRankFrom else installedPieces.from
     val rankColumns=if(manifest) s"s.namespace,ch.part,ch.slot,s.compatible,$manifestRankIdentity" else s"ch.id,${installedPieces.identity}"
     val pick=if(manifest) manifestPick else "id"
@@ -139,9 +202,14 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
         words AS (SELECT $pick FROM word_matches $guard ORDER BY $byCredit LIMIT $legSize)""",found.args)
     }
     val nearest=if(manifest && words.isEmpty) s"$pick,distance" else pick
-    val vectors=s"""publications AS MATERIALIZED($pub),wanted AS MATERIALIZED(SELECT (?::vector)::real[] AS coords),
-      vector_universe AS MATERIALIZED(SELECT $rankColumns,$distance AS distance FROM $rankFrom WHERE s.compatible),
-      nearest AS MATERIALIZED(SELECT $nearest FROM ($vectorPool) pool ORDER BY $byDistance LIMIT $legSize)"""
+    val vectorLeg=selection match {
+      case None => RetrievalPlan(s"""vector_universe AS MATERIALIZED(SELECT $rankColumns,$distance AS distance FROM $rankFrom WHERE s.compatible),
+        nearest AS MATERIALIZED(SELECT $nearest FROM ($vectorPool) pool ORDER BY $byDistance LIMIT $legSize)""",Nil)
+      case Some(picks) =>
+        val selected=retained(picks)
+        RetrievalPlan(s"nearest AS MATERIALIZED(SELECT $rankColumns,$distance AS distance FROM ${selected.sql})",selected.args)
+    }
+    val vectors=s"""publications AS MATERIALIZED($pub),wanted AS MATERIALIZED(SELECT (?::vector)::real[] AS coords),${vectorLeg.sql}"""
     val unionPicks=s"SELECT $pick FROM nearest"+words.fold("")(_ => s" UNION SELECT $pick FROM words")
     val evaluation=program.fold(RetrievalPlan("NULL::bigint",Nil))(_.evaluation)
     val veto=exclusion(request.excluded)
@@ -151,8 +219,9 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       val source=if(words.isEmpty) "nearest" else s"($unionPicks)"
       val payload=if(program.isEmpty && veto.sql=="false") "" else
         " JOIN pony_retrieval_mf_pieces ch ON ch.namespace=ids.namespace AND ch.part=ids.part AND ch.slot=ids.slot"
-      val (distances,selectedDistance)=if(words.isEmpty) ("","ids.distance") else
-        (""" LEFT JOIN vector_universe v ON v.namespace=ids.namespace AND v.source_id=ids.source_id
+      val (distances,selectedDistance)=if(words.isEmpty) ("","ids.distance") else if(selection.nonEmpty)
+        ("",s"CASE WHEN ids.compatible THEN $distance END AS distance")
+      else (""" LEFT JOIN vector_universe v ON v.namespace=ids.namespace AND v.source_id=ids.source_id
            AND v.publication=ids.publication AND v.ordinal=ids.ordinal""","v.distance")
       val selected=pieceKeys.map("ids."+_).mkString(",")
       RetrievalPlan(s"SELECT $selected,ids.compatible,$selectedDistance,${evaluation.sql} AS word_credit FROM $source ids$payload$distances",evaluation.args)
@@ -172,7 +241,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     val wordDistances=if(hybrid) " AND NOT EXISTS(SELECT 1 FROM candidates WHERE compatible AND distance IS NULL)" else ""
     val stats=s"vector_stats AS MATERIALIZED(SELECT $complete$wordDistances AS complete,(SELECT count(*) FROM nearest) AS leg_rows)"
     page(request,RetrievalPlan(s"WITH scoped AS MATERIALIZED(${sources.sql}),$vectors${words.fold("")(_.sql)},$candidates,$score,$stats",
-      sources.args++List[Value](profile.id,profile.space.id,wanted)++words.toList.flatMap(_.args)++picked.args++veto.args),
+      sources.args++profileArgs(profile)++List(wanted)++vectorLeg.args++words.toList.flatMap(_.args)++picked.args++veto.args),
       if(hybrid) "score DESC" else "distance","score DESC")
   }
 
@@ -192,13 +261,16 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       LEFT JOIN result ON stats.complete""")
   }
 
+  def completed(request: RankRequest,profile: RetrievalProfile,wanted: VectorText,picks: Vector[RankCompletion.Pick]): RetrievalPlan =
+    semantic(request,scoped(request.scope,request.sourceOrder),profile,wanted,Some(picks))
+
   def rank(request: RankRequest,profile: Option[RetrievalProfile],vector: Option[List[Double]]): RetrievalPlan = {
     val sources=scoped(request.scope,request.sourceOrder)
     if(request.mode==RetrievalMode.Lexical) lexical(request,sources)
     else {
       val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
       val values=vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed))
-      semantic(request,sources,p,VectorText(ponygirls.retrieval.postgres.Vectors.sql(values,p.space.dimensions)))
+      semantic(request,sources,p,VectorText(ponygirls.retrieval.postgres.Vectors.sql(values,p.space.dimensions)),None)
     }
   }
 
