@@ -71,8 +71,3 @@ final class FilesConfigSuite extends munit.FunSuite:
     val endpoint = ponygirls.mongodb.MongoEndpoint("mongodb://127.0.0.1:1/?replicaSet=fixture","manure",None)
     notBuilt(StoreConfig.Mongo(endpoint,oneSecond),"MongoDB")
   }
-
-  test("ClickHouse refuses store payloads before database readiness") {
-    val endpoint = ponygirls.clickhouse.Endpoint(java.net.URI.create("http://127.0.0.1:1/"),"manure","writer",None)
-    notBuilt(StoreConfig.ClickHouse(endpoint,oneSecond),"ClickHouse")
-  }

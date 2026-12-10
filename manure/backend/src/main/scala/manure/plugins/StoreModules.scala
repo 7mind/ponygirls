@@ -7,7 +7,7 @@ import izumi.distage.model.definition.Lifecycle
 import java.time.Clock
 import manure.*
 import manure.storage.{RootLease,RootLeaseKind}
-import manure.storage.clickhouse.{ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
+import manure.storage.clickhouse.{ClickHousePayloadSession,ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
 import manure.storage.mongodb.{MongoRootMigration,MongoStorage,RootBindingChanged}
 import manure.storage.memory.{MemoryMetadata,MemoryPayloads,MemoryRootBinding,MemoryRootMigration,MemoryStore}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
@@ -69,22 +69,33 @@ object StoreModules:
       val section = clickhouseConfig(inputs.config)
       val engine = ClickHouseEngine.resource(EngineConfig.production(section.endpoint))
       new StoreProcess(RootLeaseKind.Shared,IO.interruptibleMany(ClickHouseWait.await(section.endpoint,section.startWait,line)),
-        engine.map(connected(Store.ClickHouse,_)),persistent = true)
+        engine.flatMap { connectedEngine =>
+          val session = if inputs.config.files == Files.InStore then ClickHousePayloadSession.resource(connectedEngine).map(Some(_))
+            else Resource.pure[IO,Option[ClickHousePayloadSession]](None)
+          session.map { payloads => new ModuleDef {
+            include(connected(Store.ClickHouse,connectedEngine))
+            make[Option[ClickHousePayloadSession]].fromValue(payloads)
+          }}
+        },persistent = true)
     }
     make[RootMigrationStore].fromResource { (config: Config) =>
       val endpoint = clickhouseConfig(config).endpoint
       resource(ClickHouseEngine.resource(EngineConfig.production(endpoint)).map(engine => new ClickHouseRootMigration(engine,endpoint): RootMigrationStore))
     }
-    make[ClickHouseStorage].from((engine: ClickHouseEngine,root: RootLease,config: Config) => new ClickHouseStorage(engine,root,config,Clock.systemUTC()))
+    make[ClickHouseStorage].from { (engine: ClickHouseEngine,root: RootLease,config: Config,session: Option[ClickHousePayloadSession]) =>
+      new ClickHouseStorage(engine,root,config,Clock.systemUTC(),session)
+    }
     make[Metadata].from((store: ClickHouseStorage) => store.metadata)
     make[SearchStore].from((store: ClickHouseStorage) => store.search)
     make[RootBindingStore].from((store: ClickHouseStorage) => store.binding)
     make[Option[ModelMeasurements]].fromValue(None)
     make[Option[PostgresDiagnostics]].fromValue(None)
     make[Gate].fromEffect(() => Gate.shared)
-    make[StoreFault].from { (engine: ClickHouseEngine,storage: ClickHouseStorage) =>
-      new StoreFault((engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault))).race(
-        storage.fenced *> IO.raiseError[Nothing](StoreRefusal(StoreRefusal.Reason.RootBindingChanged))).map(_.fold(identity,identity)))
+    make[StoreFault].from { (engine: ClickHouseEngine,storage: ClickHouseStorage,session: Option[ClickHousePayloadSession]) =>
+      val engineFault = engine.faulted *> IO.raiseError[Nothing](ClickHouseFailure(ClickHouseFailure.Kind.Fault))
+      val rootFault = storage.fenced *> IO.raiseError[Nothing](StoreRefusal(StoreRefusal.Reason.RootBindingChanged))
+      val faults = engineFault.race(rootFault).map(_.fold(identity,identity))
+      new StoreFault(session.fold(faults)(value => faults.race(value.failed).map(_.fold(identity,identity))))
     }
   }
 
@@ -141,7 +152,13 @@ object StoreModules:
   }
   private val clickHouseFiles: ModuleDef = new ModuleDef {
     tag(Store.ClickHouse,Files.InStore)
-    make[StoreFiles].fromEffect(IO.raiseError[StoreFiles](FilesConfigurationFailure.ClickHouseNotBuilt))
+    make[StoreFiles].from { () =>
+      // The store writer lease is acquired by ClickHouse's connected resource, before startup uses metadata.
+      new StoreFiles(Resource.make(IO(RootLease.processLocal()))(RootDirectories.close),new ModuleDef {
+        tag(Store.ClickHouse,Files.InStore)
+        make[Payloads].from((storage: ClickHouseStorage) => storage.payloads)
+      })
+    }
   }
   private val memoryFiles: ModuleDef = new ModuleDef {
     tag(Store.Memory,Files.InStore)

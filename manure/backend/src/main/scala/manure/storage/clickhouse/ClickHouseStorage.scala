@@ -2,7 +2,7 @@ package manure.storage.clickhouse
 
 import cats.effect.IO
 import java.time.Clock
-import manure.{Config,Metadata,RootBindingStore,SearchProjection,SearchStore}
+import manure.{Config,Metadata,Payloads,RootBindingStore,SearchProjection,SearchStore}
 import manure.storage.RootLease
 import ponygirls.auth.IndexingService
 import ponygirls.auth.clickhouse.IndexingPreferenceLayout
@@ -22,14 +22,18 @@ import ponygirls.retrieval.clickhouse.{ClickHouseManifestLedger,ClickHouseRetrie
   * `engine`: the engine of the process, over the store's database. `root`: the lease of the payload root, of the
   * kind the wiring picked with the store. `config`: the projection and indexing policy. `clock`: the account clock.
   */
-final class ClickHouseStorage(engine: ClickHouseEngine,root: RootLease,config: Config,clock: Clock):
+final class ClickHouseStorage private[manure] (engine: ClickHouseEngine,root: RootLease,config: Config,clock: Clock,
+  session: Option[ClickHousePayloadSession]):
+  def this(engine: ClickHouseEngine,root: RootLease,config: Config,clock: Clock) = this(engine,root,config,clock,None)
   private val fence = new RootFence
   private val index = ClickHouseStorage.index(config,None)
   private val ledger = new ClickHouseManifestLedger(index.namespace)
   private val opening = new SearchOpening(config,ledger)
   private val projection = new SearchProjection(config)
-  private[clickhouse] val units: ClickHouseUnits = new ClickHouseUnits(engine,root,fence,clock)
-  private val startup = new ClickHouseStartup(engine,root,index,opening,fence)
+  private[clickhouse] val units: ClickHouseUnits = new ClickHouseUnits(engine,root,fence,clock,session)
+  private val startup = new ClickHouseStartup(engine,root,index,opening,fence,session)
+  private[manure] lazy val payloads: Payloads = new ClickHousePayloads(
+    session.getOrElse(throw new IllegalStateException("no store payload session")),config.limits)
   private val searchStore = new ClickHouseSearch(engine,units,index,startup.adopted(ledger),opening,projection)
   val metadata: Metadata = new ClickHouseMetadata(units,projection,searchStore.writing)
   val search: SearchStore = searchStore

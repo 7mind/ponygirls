@@ -92,9 +92,9 @@ One process uses one store. `files` independently selects where the artifact byt
 - `"filesystem"` (default): staged and live bytes stay under `data_dir`, on every metadata store. For a durable
   deployment, back up the quiesced metadata store **and** payload root together, as before.
 - `"store"`: staged and live bytes belong to the selected store; a durable store's backup must include those bytes,
-  not a separate payload root. Currently supported only with `"storage": "memory"`, for simulations: metadata and
-  bytes both disappear when the process ends. PostgreSQL, MongoDB and ClickHouse refuse this placement at startup
-  before attempting a connection. Changing either setting is not a data transfer.
+  not a separate payload root. With `"storage": "memory"`, metadata and bytes both disappear when the process ends.
+  ClickHouse stores them durably. PostgreSQL and MongoDB refuse this placement at startup before attempting a
+  connection. Changing either setting is not a data transfer.
 
 `Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
 bounded offset reads and close, and remains readable after deletion.
@@ -117,13 +117,55 @@ bounded offset reads and close, and remains readable after deletion.
 | `data_dir`, `native_mode`, `posix_library` | Refused when present. No root opens, filesystem namespace creation, JNI, physical claim, or legacy SQLite check. |
 | `root_binding`, `root_authority` | Refused when present. No filesystem ownership adoption, inode/marker validation or Kubernetes volume authority. A recorded filesystem binding or import is refused, not adopted. |
 | `migration_receipt_dir`, `migration_manifest_max_bytes`, `migration_manifest_max_entries` | Refused when present. No offline receipt/inventory or root-identity migration; `plan-root-identity` and `migrate-root-identity` refuse this placement. |
-| Lease and single-writer rule | No physical lease. In memory the store is private to the process; its serialized units, process gate and lifetime lease still apply. A durable adapter must exclude competing service writers at the store, not via a directory. |
+| Lease and single-writer rule | No physical lease. In memory the store is private to the process. ClickHouse excludes competing store-backed Manure processes through a writer lease in the database; its process gate still orders local payload operations. |
 | `migrate`, account/index initialization, recovery, sweeper, HTTP | Schema/bootstrap and service behavior still apply. `migrate` remains schema-only; `serve` recovers the selected payload namespaces. |
 
 A directory-only key is a configuration error even if explicitly `null` or set to its filesystem default; the
 error names the member, never its value. For memory, size the quota to available heap: received blocks and any
 older versions pinned by open downloads are held in memory. An upload whose full tree (including implicit parents
 and unwritten files) cannot fit the cleanup bound is refused as `invalid-manifest` before it is staged.
+
+**ClickHouse payloads.** Back up the quiesced database, including `control` (metadata, payload indices and
+retirement markers) and the staged `manure_payload_bytes` table, with the other service/index tables. A single
+server-clock writer claim lives in `control`: a second start cannot claim an unexpired lease. Every payload and
+metadata writing unit checks its owner and fences its commit at the server. The lease lasts five minutes, renews
+on the same writer queue every 30 seconds, and is released on a clean stop after HTTP closes its handles. On
+process death the next start must wait for expiry; a failed heartbeat ends serving.
+
+Each PUT writes a single staged INSERT of up to five 1 MiB pieces for a chunk of at most 4 MiB (five if unaligned).
+The URL-safe base64 form of a full piece is 1,398,104 bytes; five encoded pieces with their row framing are under
+7 MiB, well under the engine's row and 256 MiB block ceilings. The stage ID and ordinals are durable before the
+PUT returns to metadata. The index rows naming them commit in the same unit as the receipt, never in a nested
+writer. The stage is opened at the unit's own stamp, which has a 60-second commit bound, versus the engine's
+one-hour staging horizon. If the recorded collection floor already excludes the stage, the PUT fails as
+unavailable; a later PUT stages anew. Failed units leave no published reference; after an uncertain commit, read
+the receipt or replay the same chunk to establish whether it landed, not delete the bytes. A fetch or hash read
+asks for at most eight pieces (even the extra row used to detect a malformed answer stays under 13 MiB of the
+engine's 64 MiB response bound). Missing ranges are hashed and read as zeros; truncation masks old suffixes so
+that a later extension cannot resurrect them. Masked pieces remain physically referenced until overwritten or
+retired with the version.
+
+Publishing switches the staged and live version pointers in one control commit, without copying bytes. An open
+handle pins the immutable version in the process (and caches at most one piece); after deletion it still reads
+through that version until close. A crash drops the pins and leaves the retirement markers durable. The next
+successful sweep after the last pin closes can retire the remaining indices. Cleanup detaches a root and queues
+at most two versions in one unit, probes orphans 64 root keys at a time, and deletes at most 64 index rows per
+pruning unit. The prune probe reads keys and metadata, not payload. Charging each row one full encoded piece
+plus 16 KiB for framing and both old and deleted key/index entries gives less than 87 MiB per unit. A nonempty
+batch ends its unit; the retirement marker is deleted in a later unit that proved there were no rows left. An
+engine refusal fails the pass; it does not mark it complete. This is logical deletion: disk space, including from
+unnamed failed INSERTs, is reclaimed only by the engine's separate collection pass, which no service schedules
+at present.
+
+The default maximum is 2 GiB per artifact, in files of up to 512 MiB. For four full files at the default 1 MiB
+chunk size, count 2,048 PUT units, 256 payload hash reads plus one publication commit (aside from metadata),
+and 2,048 payload read units for a sequential HTTP fetch. With no open handles or abandoned versions, removal
+needs one detach, 33 index-pruning commits and one marker-removal commit, after metadata deletion. The absolute
+size admission ceiling is 1,677,721,599,999 bytes: 4 MiB chunks, one manifest entry and 400,000 receipt slots;
+that also requires raising quota and the file/artifact size limits. Such a single file takes 400,000 PUTs,
+200,000 hash reads, 1,600,000 sequential payload fetch reads, and 25,001 pruning commits plus detach and marker
+removal. These are size and work counts, not a latency guarantee: request and engine deadlines still apply to
+finish and repair, including the metadata writer that invokes verification.
 
 For ClickHouse, `clickhouse` contains `url`, `database`, `user` and optional absolute `passwordFile`. For MongoDB,
 `mongodb` contains `uri`, `database` and optional `login` with `user`, absolute `passwordFile` and authentication

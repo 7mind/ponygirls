@@ -6,7 +6,7 @@ import manure.{AuthReads,AuthTxn,Exact,StoreAuthReads,StoreAuthTxn}
 import manure.storage.RootLease
 import ponygirls.auth.{AccountEffects,AccountRules}
 import ponygirls.auth.clickhouse.ClickHouseAccounts
-import ponygirls.clickhouse.{ClickHouseEngine,Parameter,SnapshotQuery,SnapshotTable}
+import ponygirls.clickhouse.{ClickHouseEngine,Parameter,ReadView,SnapshotQuery,SnapshotTable,WriteView}
 
 /** The units of work of Manure's storage on ClickHouse: the unit in which every member of [[manure.Metadata]] runs on
   * this store. It is the port's `transaction` and `read` over the storage's own view of a unit ([[WritingUnit]],
@@ -88,29 +88,36 @@ import ponygirls.clickhouse.{ClickHouseEngine,Parameter,SnapshotQuery,SnapshotTa
   * ([[ClickHouseStartup]]). `clock`: the clock of the account storage, which the account library takes on this
   * store as a value: it stamps what the accounts create, an issued token with its creation time.
   */
-private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: RootLease,fence: RootFence,clock: Clock):
+private[clickhouse] final class ClickHouseUnits(engine: ClickHouseEngine,root: RootLease,fence: RootFence,clock: Clock,
+  session: Option[ClickHousePayloadSession]):
+  def this(engine: ClickHouseEngine,root: RootLease,fence: RootFence,clock: Clock) = this(engine,root,fence,clock,None)
+  // In store mode the root is process-local, not an authority. In particular, never take its monitor from
+  // the engine queue: a gated payload cleanup can hold that monitor while waiting for the queue.
+  private def underRoot[A](work: => A): A = if session.isDefined then work else root.run(work)
   /** A unit of work that may write. `work` runs once, inside the root lease; its argument is not used after it
     * returns.
     * @throws IllegalStateException (in the effect) in a storage whose start has not ended its unit of the binding
     * @throws StoreRefusal (in the effect) `root-binding-changed` where the fence refuses the unit */
-  def transaction[A](work: WritingUnit => A): IO[A] = engine.writeHolding { view =>
-    val result = root.run {
-      val rows = UnitRows.writing(view,fence)
-      val result = ClickHouseAccounts.writing(view,clock,fingerprints => fingerprints,AccountRules.standard,AccountEffects.none) { store =>
-        work(new WritingUnit(rows,new StoreAuthTxn(store,() => rows.kept(ClickHouseAccounts.initialize(view)),CreatorCheck.created(rows,_))))
+  def transaction[A](work: WritingUnit => A): IO[A] =
+    def body(view: WriteView): A =
+      val result = underRoot {
+        val rows = UnitRows.writing(view,fence)
+        val result = ClickHouseAccounts.writing(view,clock,fingerprints => fingerprints,AccountRules.standard,AccountEffects.none) { store =>
+          work(new WritingUnit(rows,new StoreAuthTxn(store,() => rows.kept(ClickHouseAccounts.initialize(view)),CreatorCheck.created(rows,_))))
+        }
+        rows.verify()
+        result
       }
-      rows.verify()
+      if session.isEmpty then root.validate()
       result
-    }
-    // The root as it is now that the work has returned: before the unit's block is sent.
-    root.validate()
-    result
-  }
+    session.fold(engine.writeHolding(body))(_.writing(body))
   /** A unit of work that only reads. `work` runs once, inside the root lease; its argument is not used after it
     * returns. */
-  def read[A](work: ReadingUnit => A): IO[A] = engine.read { view =>
-    root.run(ClickHouseAccounts.reading(view,clock,AccountRules.standard)(reads => work(new ReadingUnit(UnitRows.reading(view),new StoreAuthReads(reads)))))
-  }
+  def read[A](work: ReadingUnit => A): IO[A] =
+    def body(view: ReadView): A = underRoot {
+      ClickHouseAccounts.reading(view,clock,AccountRules.standard)(reads => work(new ReadingUnit(UnitRows.reading(view),new StoreAuthReads(reads))))
+    }
+    session.fold(engine.read(body))(_.reading(body))
 
 /** One unit of work of the storage that only reads: the store's own rows as the unit has them, and the reads of the
   * accounts, [[manure.StoreAuthReads]] over the account library's reads of the unit's view. */
