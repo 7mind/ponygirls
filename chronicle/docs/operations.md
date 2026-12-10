@@ -1483,9 +1483,9 @@ the rows that are not marked, by no key. Nothing of this section has been tried 
    WHERE s.id=r.session_id AND r.superseded AND (g.id IS NULL OR r.revision>=g.revision);
   ```
 
-  It changes the counted rows and no other (a case holds that), the reading is 0 after it, the next search under a filter
-  finds the sessions again, and the passes after it mark again whatever may be marked. Say what was found to whoever maintains the service: the state is one that no release
-  was seen to reach.
+  It changes the counted rows and no other (a case holds that), the reading is 0 after it, the next search under a
+  filter finds the sessions again, and the passes after it mark again whatever may be marked. Say what was found to
+  whoever maintains the service: the state is one that no release was seen to reach.
 - **The index's first key, and why it is bounded.** The key is the first 257 characters of a row's project and not
   the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest asks of a project
   only that it has an exact UTF-8 encoding, the declaration of an upload also that it has at most 4,096 bytes, and
@@ -1588,35 +1588,36 @@ the rows that are not marked, by no key. Nothing of this section has been tried 
 
   as the case's log has it, which keeps a line as the code makes it; the server's log prints each value after the name
   of the expression that it is of, as in its other lines. Nothing but time is lost meanwhile: a row that stays
-  unmarked changes no answer, the rows stay unmarked or are marked rightly, and the pass is not logged as failed. The marks are an optimisation,
-  and the steps after `tune` are those whose delay can refuse a search by meaning, so a marking is not allowed to keep
-  them from running. Such a line in pass after pass says that the passes' marking does not get through: the workers go
-  on marking their own sessions, the rows that an earlier release superseded stay in the index, and a search under a
-  filter goes on reading them (below, "Until the passes have marked"). The cause is to be found. A pass whose merge of
-  the fragment index's pending list fails is another matter: it fails at that step as before (`epoch maintenance pass
-  failed, next pass in 60 seconds: …`), and it marks nothing either. *In a worker's retirement* the worker logs
+  unmarked changes no answer, the rows stay unmarked or are marked rightly, and the pass is not logged as failed. The
+  marks are an optimisation, and the steps after `tune` are those whose delay can refuse a search by meaning, so a
+  marking is not allowed to keep them from running. Such a line in pass after pass says that the passes' marking
+  does not get through: the workers go on marking their own sessions, the rows that an earlier release superseded
+  stay in the index, and a search under a filter goes on reading them (below, "Until the passes have marked"). The
+  cause is to be found. A pass whose merge of the fragment index's pending list fails is another matter: it fails at
+  that step as before (`epoch maintenance pass failed, next pass in 60 seconds: …`), and it marks nothing either. *In
+  a worker's retirement* the worker logs
   `retirement left to maintenance jobId=<id> exceptionClass=<class> sqlState=<state>` and goes on; its job is `Complete`
   since the switch, and a row that the failed statement left unmarked is marked by the pass or by a later retirement
   of its session, whichever comes first: a retirement's statement marks every row of its session that is below the
   revision then published. What the statement left is as in a pass: nothing where the database refused it, and
   possibly its rows marked, rightly, where it failed after its commit was sent.
 - **Until the passes have marked, and after.** A start that applies the migration marks nothing: every row is in the
-  index, and what a search under a filter gains waits for the passes, two of them for production's archive (above).
-  The figures here are of the scratch measurement described above, of the relation of the admitted sessions read whole,
+  index, and what a search under a filter gains waits for the passes, two of them for production's archive (above). The
+  figures here are of the scratch measurement described above, of the relation of the admitted sessions read whole,
   planned with its values, three executions each; they say nothing of production's times. *After the marks*, under the
   largest project of that archive (7,127 published sessions, 7,850 rows that are not marked): 330 to 349 ms for the
   relation of the release before, 39 to 44 ms for the relation as this release sends it (39 to 40 ms with a generic
   plan), which read the project's 7,850 rows through the index where the other read 30,743 rows and then the 115,161
-  rows of the table to find them. *Before the marks* the statement that was measured is the relation of the release before with the
-  flag's condition added, which still asks the visibility of every session: not to the letter what this release
-  sends. Under a project it was no slower than without the condition: under the largest, 251 to 281 ms and after an
-  `ANALYZE` of the table 142 to 148 ms, against 299 to 303 ms. **Under a filter without a project it was slower while
-  nothing was marked**: under a branch alone 90 to 114 ms (88 to 99 ms after the analyze) against 67 ms, and 28 to 29
-  ms once the rows were marked; under a tag alone 349 to 359 ms (463 to 652 ms after the analyze) against 305 to 318
-  ms, and 228 to 235 ms once marked. So a search under a filter without a project can be slower than the release
-  before's from the start that applies the migration until the passes have marked, about two minutes on production's
-  archive; and again after a way back and forward, for as long as the rows that the release before superseded
-  meanwhile are unmarked. A time alone was not measured, nor the relation as this release sends it before the marks.
+  rows of the table to find them. *Before the marks* the statement that was measured is the relation of the release
+  before with the flag's condition added, which still asks the visibility of every session: not to the letter what this
+  release sends. Under a project it was no slower than without the condition: under the largest, 251 to 281 ms and after
+  an `ANALYZE` of the table 142 to 148 ms, against 299 to 303 ms. **Under a filter without a project it was slower while
+  nothing was marked**: under a branch alone 90 to 114 ms (88 to 99 ms after the analyze) against 67 ms, and 28 to 29 ms
+  once the rows were marked; under a tag alone 349 to 359 ms (463 to 652 ms after the analyze) against 305 to 318 ms,
+  and 228 to 235 ms once marked. So a search under a filter without a project can be slower than the release before's
+  from the start that applies the migration until the passes have marked, about two minutes on production's archive; and
+  again after a way back and forward, for as long as the rows that the release before superseded meanwhile are unmarked.
+  A time alone was not measured, nor the relation as this release sends it before the marks.
 - **The statistics of the index's expression.** The expression keeps the default statistics target: migration 045 and
   the operator's commands set none, and a start settles nothing about it. The planner was not seen to read the
   statistics of this index's expression, which is the expression of a partial index. Measured: with the statistics
