@@ -18,7 +18,8 @@ import ponygirls.mongodb.{Doc, Query, Stored}
   * order of the apply's refusals needs a second embedding space, which this storage does not have, and the cases of
   * what a worker does of a renewed job have a leg in memory and on PostgreSQL alone. So this suite holds, on this
   * storage: the order of the refusals as far as one space shows it; the hash as the contract states its formula;
-  * the form of the cohort's documents beside a rebuild's; that a renewed run takes no other run's work and reads no
+  * the form of the cohort's documents beside a rebuild's; the state of the failure for a request id under which a
+  * cohort's request stands, and where it is raised; that a renewed run takes no other run's work and reads no
   * publication, at target epoch 0 and above, and that no other run is treated so; that a later revision's ordinary
   * publication fulfils a waiting member's retirement; the purge of a source with members of two requests; what the
   * apply counts of its unit before its first write; and that the reservation of a renewed session's switch counts
@@ -164,6 +165,31 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
       (Rebuilds.memberKey(key, renewed.sessionId), key, renewed.sessionId.toString, renewed.jobId.toString, 1, job.run.toString, 1L, profile, false, false))
     assertEquals(storage.reading(Targets.get(_, "a")), Some(OwnerTarget(profile, 1L)), "the owner's target is where the rebuild left it")
     assertEquals((status(storage, "a", request), status(storage, "a", rebuilt).total), (oneMember(request, "pending"), 2L))
+  }}
+
+  test("MR.R16: a mass retry under a request id under which a cohort's request of the owner stands: a plan from before is refused conflict; the plan as it is, where a job is renewed, is the storage's own failure of class Fault in the state cohort-request-held, raised before the first write, so the jobs and the cohort's documents are as they were; and where no job is renewed no request is written and the id is not asked: the jobs are queued again and the cohort's documents are as they were") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    val first = storage.ingest("a", Fixtures.snapshot()).jobId
+    failing(storage, first, unmatched)
+    val standing = massRetry(storage)
+    assertEquals(status(storage, "a", standing.requestId), oneMember(standing.requestId, "pending"))
+    // The renewed job fails as before, and the plan from then is stale once another job has failed.
+    failing(storage, first, unmatched)
+    val stale = plan(storage)
+    val second = failing(storage, storage.ingest("a", Fixtures.snapshot()).jobId, "model-http").id
+    val current = plan(storage)
+    assertEquals((stale.counts.renewed, stale.counts.requeued, current.counts.renewed, current.counts.requeued), (1L, 0L, 1L, 1L))
+    def held = (List(first, second).map(stored(storage, _)), cohorts(fixture))
+    val before = held
+    assertEquals((before._2._1.size, before._2._2.size), (1, 1))
+    assertEquals(refusal(apply(storage, "a", standing.requestId, stale.targetProfile, stale.selectionHash, true)), DomainError("conflict", "mass retry selection changed; preview again"))
+    assertEquals(failed(apply(storage, "a", standing.requestId, current.targetProfile, current.selectionHash, true)), (StorageFailureClass.Fault, Some(Rebuilds.RequestHeld)))
+    assertEquals(held, before, "nothing is written")
+    // The same two jobs with nothing to renew: the id is not asked.
+    failing(storage, first, "model-http")
+    val requeueing = plan(storage)
+    assertEquals(apply(storage, "a", standing.requestId, requeueing.targetProfile, requeueing.selectionHash, true).counts, MassRetryCounts(2L, 0L, 0L, 0L, RetryFailedCounts(2L, 0L, 0L, 0L, 0L, 0L, 0L)))
+    assertEquals((List(first, second).map(stored(storage, _).state), cohorts(fixture)), (List.fill(2)(JobState.Queued), before._2))
   }}
 
   List(0L, 3L).foreach { epoch =>
