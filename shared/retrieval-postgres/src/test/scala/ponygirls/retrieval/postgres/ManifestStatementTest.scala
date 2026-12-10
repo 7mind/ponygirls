@@ -25,6 +25,8 @@ private[postgres] object ManifestStatementFixture {
   private val provenance=ChunkProvenance("metadata",None,None,None)
   private val words=Vector.tabulate(10)(i => InputChunk.withSegments(i.toString,"",provenance,Vector(s"value $i")))
   private val wordProgress=words.foldLeft(StageProgress.Empty)((p,w) => StageProgress.append(p,w,None))
+  def headDigestPass(): StageProgress = words.foldLeft(StageProgress.Empty)((p,w) =>
+    HeldProgress.append(p,RestorePiece(w,HeldOrdinal.Dense,None)))
   val SmallDimensions=3
   val SmallLeaf=16
   private def offer(dimensions: Int): Option[List[Double]] = Some(List.fill(dimensions)(1.0))
@@ -42,7 +44,10 @@ private[postgres] object ManifestStatementFixture {
     math.min(PageRows,(PageBytes/math.max(raw,prepared)).toInt)
   }
 
-  final class Counter {
+  trait PortCalls {
+    def call[A](name: String)(run: => A): A
+  }
+  final class Counter extends PortCalls {
     private val wire=Logger.getLogger("org.postgresql.core.v3.QueryExecutorImpl")
     private val counts=ArrayBuffer.empty[(String,Int)]
     def call[A](name: String)(run: => A): A = wire.synchronized {
@@ -85,7 +90,7 @@ private[postgres] object ManifestStatementFixture {
       run(c,index)
     }
 
-  final class Scenario(c: Connection,index: PostgresRetrieval,count: Option[Counter]) {
+  final class Scenario(c: Connection,index: PostgresRetrieval,count: Option[PortCalls]) {
     private def call[A](name: String)(run: => A): A = count match {
       case Some(counter) => counter.call(name)(run)
       case None => run
@@ -108,7 +113,10 @@ private[postgres] object ManifestStatementFixture {
       val (live,expected,root)=description
       StageSpec(id,live,version,expected,authority,LexicalRule.id,binding,progress.next,root,owners,Some(owner),parent,progress.digest,None)
     }
-    def head(id: String,version: String): Unit = tx { u =>
+    def head(id: String,version: String): Unit = tx(u => writeHead(u,id,version))
+    def headInTransaction(id: String,version: String): Unit =
+      PostgresRetrieval.joint(c,List(index))(j => writeHead(j.view(index),id,version))
+    private def writeHead(u: RetrievalUnit,id: String,version: String): Unit = {
       val description=describe(u,id,version)
       val token=call("beginStage")(u.beginStage(spec(id,version,description,ManifestMode.WordsOnly,None,wordProgress))(Some(authority)))
       require(call("stagePart")(u.stagePart(token,StagePart.Chunks(0,words,Vector.fill(words.size)(None)))(Some(authority)))==wordProgress)
@@ -227,6 +235,7 @@ object ManifestStatementMeasurement {
   private val Repetitions=3
 
   def main(args: Array[String]): Unit = {
+    if(args.contains("--profile-head")) { ManifestStatementProfile.run(); return }
     onServer(None) { (c,index) =>
       val trace=new Counter
       val f=new Scenario(c,index,Some(trace))
