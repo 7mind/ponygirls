@@ -45,6 +45,14 @@ private[mongodb] final case class Due(key: String, source: SourceDoc, job: JobDo
 /** The calls of the index that write nothing, over a unit of the store that reads: one state for all of them, the
   * unit's own, at the unit's one instant. */
 private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) extends RetrievalReads {
+  private def requiresManifest(): Nothing = throw RetrievalError("config", "operation requires Manifest retrieval layout")
+  override def incarnation(id: String): Incarnation = requiresManifest()
+  override def manifestHead(id: String): Option[ManifestHead] = requiresManifest()
+  override def stageStatus(token: StageToken): StageStatus = requiresManifest()
+  override def collectionCheckpoint: Long = requiresManifest()
+  override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = requiresManifest()
+  override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = requiresManifest()
+
   def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = new RetrievalRanking(index, unit, this).rank(request, vector)
   def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A =
     new RetrievalRanking(index, unit, this).members(request, initial)(append)

@@ -1,0 +1,631 @@
+package ponygirls.retrieval.mongodb
+
+import java.nio.ByteBuffer
+import java.time.Instant
+import java.util.UUID
+import org.bson.{BsonDocument, BsonNull, BsonValue}
+import ponygirls.mongodb.{Doc, MongoFailure, MongoStore, Query, Stored, WriteUnit}
+import ponygirls.retrieval.*
+import ponygirls.retrieval.lexical.{LexDoc, LexicalRule}
+import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.util.control.NonFatal
+
+private[mongodb] object StagedWrites {
+  // Incarnation guard, head, immutable identity, old stage and description, and both work records.
+  val SwitchDocuments = 7L
+  val SwitchBytes: Long = SwitchDocuments * StagedView.HeaderBytes
+
+  /** The caller must let this scope exit the writing unit: a swallowed refusal still aborts it. */
+  final class Scope(unit: WriteUnit, indexes: Vector[MongoRetrieval], reservations: Map[String, Int]) {
+    private var failure = Option.empty[Throwable]
+    private var reserved = false
+    private var switched = Map.empty[String, Int]
+    def call[A](body: => A): A = {
+      failure.foreach(throw _)
+      try body catch { case NonFatal(error) => failure = Some(error); throw error }
+    }
+    def reserve(index: MongoRetrieval): Unit = {
+      val before = switched.getOrElse(index.namespace, 0)
+      if (before >= reservations(index.namespace)) StagedView.capacity()
+      if (!reserved) {
+        val count = reservations.valuesIterator.map(_.toLong).sum
+        val docs = Math.multiplyExact(SwitchDocuments, count)
+        val bytes = Math.multiplyExact(SwitchBytes, count)
+        val bound = indexes.map(_.limits.unitBytes).min.toLong
+        if (bytes > bound - UnitCounts.bytes(unit)) StagedView.capacity()
+        UnitCounts.declare(unit, docs, docs, (0L, 0L), bytes, bound)
+        reserved = true
+      }
+      switched = switched.updated(index.namespace, before + 1)
+    }
+    def result[A](body: => A): A = {
+      val answer = body
+      failure.foreach(throw _)
+      answer
+    }
+  }
+}
+
+private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit, scope: Option[StagedWrites.Scope])
+    extends StagedView(index, unit) with RetrievalUnit {
+  import StagedView.*
+  import StagedDocuments.*
+  import MongoRetrieval.{AdmissionAccounts, AdmissionEdges, Layouts, Staged}
+
+  private val Zero = (0L, 0L)
+  private def uuid(): String = UUID.randomUUID().toString
+  private def run[A](body: => A): A = scope.fold(body)(_.call(body))
+  private def access[A](body: => A): A = run { checkRule(); body }
+  private def direct(): Nothing = run { throw RetrievalError("config", "operation requires Direct retrieval layout") }
+  private def bad(field: String): Nothing = throw MongoFailure.stored(Staged, field)
+
+  private final case class Write(documents: Long, entries: Long, bytes: Long, send: () => Unit)
+  private def sized(doc: BsonDocument, max: Int): Long = {
+    val bytes = Encoded.bytes(doc).toLong
+    if (bytes > max) capacity()
+    bytes
+  }
+  private def put(doc: BsonDocument, collection: String = Staged, entries: Long = 1L): Write =
+    Write(1L, entries, sized(doc, HeaderBytes), () => unit.in(collection).put(doc))
+  private def erase(key: String, collection: String = Staged, entries: Long = 1L): Write =
+    Write(1L, entries, 0L, () => if (!unit.in(collection).delete(key)) throw MongoFailure.stored(collection, "_id"))
+  private def insertPages(docs: Vector[BsonDocument]): Write = {
+    val sizedDocs = docs.map(d => d -> sized(d, PageBytes))
+    val total = sizedDocs.iterator.map(_._2).sum
+    Write(docs.size, docs.size, total, () => {
+      var pending = Vector.empty[BsonDocument]
+      var bytes = 0L
+      def flush(): Unit = if (pending.nonEmpty) { unit.in(Staged).insertAll(pending); pending = Vector.empty; bytes = 0L }
+      sizedDocs.foreach { (doc, size) =>
+        if (bytes + size > PageBytes) flush()
+        pending :+= doc; bytes += size
+      }
+      flush()
+    })
+  }
+  private def execute(writes: Vector[Write], switching: Boolean = false): Unit = if (writes.nonEmpty) {
+    val documents = writes.iterator.map(_.documents).sum
+    val entries = writes.iterator.map(_.entries).sum
+    val bytes = writes.iterator.map(_.bytes).sum
+    if (switching) {
+      require(documents <= StagedWrites.SwitchDocuments && entries <= StagedWrites.SwitchDocuments && bytes <= StagedWrites.SwitchBytes,
+        "manifest switch exceeded its fixed reservation")
+    }
+    if (switching && scope.nonEmpty) scope.get.reserve(index)
+    else {
+      if (bytes > index.limits.unitBytes - UnitCounts.bytes(unit)) capacity()
+      UnitCounts.declare(unit, documents, entries, Zero, bytes, index.limits.unitBytes)
+    }
+    writes.foreach(_.send())
+  }
+  private def lifeRow(source: String, value: Incarnation): BsonDocument = row(keys.life(source), "epoch" -> Doc.long(value.epoch), "live" -> Doc.flag(value.live), "guard" -> Doc.text(uuid()))
+  /** Revocation in another transaction conflicts with this write through the runtime's common commit fence.
+    * Mutations of this source also conditionally bump its local incarnation guard. */
+  private def guard(source: String, incarnation: Incarnation, next: Incarnation): Write = {
+    val old = get(keys.life(source)).filter(life(_) == incarnation).getOrElse(throw RetrievalError("stale-claim", "manifest incarnation changed"))
+    val replacement = lifeRow(source, next)
+    val filter = Doc("_id" -> Doc.text(old.id), "guard" -> Doc.text(old.text("guard")))
+    val update = Doc("$set" -> Doc("epoch" -> replacement.get("epoch"), "live" -> replacement.get("live"), "guard" -> replacement.get("guard")))
+    Write(1L, 1L, sized(replacement, HeaderBytes), () =>
+      if (!unit.in(Staged).update(filter, update)) bad("guard"))
+  }
+  private def guard(source: String, incarnation: Incarnation): Write = guard(source, incarnation, incarnation)
+  private def isCurrent(s: Stored, token: StageToken): Boolean = installed(token.source).exists(rootId(_) == s.nested("token").text("id"))
+  private def executable(ruleId: ponygirls.retrieval.lexical.RuleId, binding: ManifestMode): Unit = {
+    RetrievalChecks(ruleId == LexicalRule.id, "config", "manifest lexical rule mismatch: rebuild required")
+    binding match {
+      case ManifestMode.Vectors(profile, _) => RetrievalChecks(index.profile.contains(profile), "config", "manifest vector profile is not executable")
+      case ManifestMode.WordsOnly => ()
+    }
+  }
+  private def guarded(value: StageToken, observed: => Option[ManifestAuthority]): Stored = {
+    val s = stage(value)
+    val identity = s.nested("identity")
+    executable(rule(identity.nested("rule")), mode(identity, "mode"))
+    stillLive(observed.contains(authority(s.nested("attempt").nested("authority"))), "manifest authority is not current")
+    stillLive(policy(identity.texts("owners").toSet)._1.toString == s.text("policy"), "manifest owner policy changed")
+    s
+  }
+  private def policyOf(owners: Set[String]): String = policy(owners)._1.toString
+
+  def createIncarnation(id: String, expected: Incarnation)(authorized: => Boolean): Incarnation = run {
+    SourceAdmission.checkKey(id)
+    invalid(expected.epoch >= 0L && !expected.live, "creation needs an absent incarnation")
+    val bound = checkRule()
+    stillLive(authorized, "no authority to create manifest incarnation")
+    val current = fence(id)
+    val opened = expected.copy(live = true)
+    conflict(current == expected || current == opened, "manifest creation fence changed")
+    if (current != opened) {
+      val change = if (get(keys.life(id)).isEmpty) put(lifeRow(id, opened)) else guard(id, current, opened)
+      execute(Option.unless(bound)(put(layoutRule(index.ns), Layouts)).toVector :+ change)
+    }
+    opened
+  }
+
+  def beginStage(spec: StageSpec)(observed: => Option[ManifestAuthority]): StageToken = access {
+    if (spec.parent.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.CarriedRangesNotImplemented)
+    SourceAdmission.checkKey(spec.source); opaque(spec.version); opaque(spec.authority.build); spec.authority.claim.foreach(opaque)
+    spec.owners.foreach(SourceAdmission.checkKey); spec.admissionOwner.foreach(SourceAdmission.checkKey)
+    spec.expected.foreach(valid); spec.replaces.foreach(token); token(spec.description)
+    invalid(spec.chunkCount >= 0 && spec.chunkCount <= RetrievalUnit.MaxSourceChunks, "invalid manifest chunk count")
+    invalid(spec.contentDigest.length == 64 && spec.contentDigest.forall(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')), "invalid manifest digest")
+    live(spec.source, spec.incarnation)
+    executable(spec.rule, spec.mode)
+    stillLive(observed.contains(spec.authority), "manifest authority is not current")
+    val identity = immutable(spec)
+    val attemptDoc = attempt(spec)
+    val key = keys.version(spec.source, spec.incarnation, spec.version)
+    identityKey(key)
+    val registered = get(key)
+    val previous = registered.map(r => stageToken(r.nested("latest")))
+    val held = previous.flatMap(t => get(keys.stage(t)))
+    registered.foreach(r => conflict(r.nested("identity").document == identity, "manifest version has different immutable content or binding"))
+    held.filter(_.nested("attempt").document == attemptDoc) match {
+      case Some(s) =>
+        stillLive(!s.flag("retired") && policyOf(spec.owners) == s.text("policy"), "manifest attempt is retired or policy changed")
+        stageToken(s.nested("token"))
+      case None =>
+        conflict(!registered.exists(_.flag("installed")) && previous == spec.replaces, "manifest attempt expectation changed")
+        conflict(installed(spec.source).map(rootHead) == spec.expected, "expected manifest head or metadata changed")
+        val meta = description(spec.description)
+        conflict(spec.description.source == spec.source && spec.description.incarnation == spec.incarnation &&
+          meta.nested("target").document == target(DescriptionTarget.Install(spec.version, spec.expected, spec.owners)), "description targets another installation")
+        conflict(meta.textOption("assigned").isEmpty, "description already belongs to an attempt")
+        stillLive(policyOf(spec.owners) == meta.text("policy"), "description owner policy changed")
+        val created = StageToken(index.namespace, spec.source, spec.incarnation, spec.version, uuid())
+        val stageDoc = row(keys.stage(created), "token" -> stageToken(created), "identity" -> identity, "attempt" -> attemptDoc,
+          "policy" -> Doc.text(meta.text("policy")), "progress" -> progress(StageProgress.Empty), "verified" -> BsonNull.VALUE,
+          "retired" -> Doc.flag(false))
+        val binding = row(key, "identity" -> identity, "latest" -> stageToken(created), "installed" -> Doc.flag(false))
+        execute(Vector(guard(spec.source, spec.incarnation), put(stageDoc), put(binding), put(changed(meta, "assigned" -> Doc.text(created.id)))) ++
+          held.toVector.flatMap(retireStage(_, retireMetadata = true)))
+        created
+    }
+  }
+
+  private def vectorFor(binding: ManifestMode, offered: List[Double]): Array[Float] = binding match {
+    case ManifestMode.WordsOnly => throw RetrievalError("invalid", "words-only parts cannot contain vectors")
+    case ManifestMode.Vectors(profile, form) =>
+      Vectors.validate(offered, profile.space.dimensions)
+      val kept = offered.iterator.map(_.toFloat).toArray
+      invalid(kept.forall(_.isFinite) && kept.exists(_ != 0f), "invalid stored manifest vector")
+      if (form == ManifestVectorForm.Float16) invalid(offered.forall(x => half(x.toFloat).toDouble == x), "half components must be supplied as exact widened values")
+      kept
+  }
+  private def half(x: Float): Float = java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x))
+  private def bits(x: Double): Long = java.lang.Double.doubleToRawLongBits(x)
+  private def actualVector(p: Stored): Option[Array[Float]] = if (p.document.get("vector").isNull) None else Some(p.vector("vector"))
+  private def offered(p: Stored): Option[Vector[Long]] = actualVector(p).map { v =>
+    if (p.document.get("offer").isNull) v.iterator.map(x => bits(x.toDouble)).toVector
+    else {
+      val b = ByteBuffer.wrap(p.bytes("offer"))
+      if (b.remaining() != v.length * java.lang.Long.BYTES) bad("offer")
+      Vector.fill(v.length)(b.getLong())
+    }
+  }
+  private def encodedPiece(origin: String, slot: Int, c: InputChunk, offer: Option[List[Double]], binding: ManifestMode): (BsonDocument, Option[List[Double]]) = {
+    valid(c)
+    val vector = offer.map(vectorFor(binding, _))
+    val lossless = offer.zip(vector).flatMap { (raw, stored) =>
+      Option.when(!raw.iterator.map(bits).sameElements(stored.iterator.map(f => bits(f.toDouble)))) {
+        val buffer = ByteBuffer.allocate(stored.length * java.lang.Long.BYTES)
+        raw.foreach(x => buffer.putLong(bits(x)))
+        buffer.array()
+      }
+    }
+    val analyzed = try LexicalPages.analysis(LexicalRule.analyze(c.segments), PageBytes) catch {
+      case s: StorageFailure if s.failureClass == StorageFailureClass.UnitTooLarge => capacity()
+    }
+    val fields = payload(c) ++ Vector("slot" -> Doc.int(slot), "analysis" -> Doc.bytes(analyzed),
+      "vector" -> Doc.optional(vector)(Doc.vector), "offer" -> Doc.optional(lossless)(Doc.bytes))
+    row(keys.piece(origin, slot), fields*) -> vector.map(_.iterator.map(_.toDouble).toList)
+  }
+  def stagePart(value: StageToken, part: StagePart)(observed: => Option[ManifestAuthority]): StageProgress = access {
+    val (first, chunks, vectors) = part match {
+      case StagePart.Chunks(first, chunks, vectors) => (first, chunks, vectors)
+      case _: StagePart.Carried => throw RetrievalError.unavailable(UnavailableReason.CarriedRangesNotImplemented)
+    }
+    val s = guarded(value, observed)
+    stillLive(!isCurrent(s, value), "manifest stage has already installed")
+    val immutable = s.nested("identity")
+    val n = chunks.size
+    invalid(n > 0 && first >= 0 && first.toLong + n <= immutable.int("count") && n == vectors.size, "invalid manifest part bounds")
+    if (n > PageRows) capacity()
+    get(keys.range(value.id, first)) match {
+      case Some(held) =>
+        conflict(n == held.int("count"), "manifest part replay differs")
+        val found = all(StagedKeys.scan(keys.pieces(held.text("origin"))).limited(n))
+        complete(found.size == n, "manifest origin payload is missing")
+        conflict(found.iterator.zip(chunks.iterator.zip(vectors.iterator)).forall { case (p, (c, v)) =>
+          chunk(p) == c && offered(p) == v.map(_.iterator.map(bits).toVector)
+        }, "manifest part replay differs")
+        progress(held.nested("progress"))
+      case None =>
+        conflict(Fields.nested(s, "verified").isEmpty, "manifest appends are frozen")
+        val before = progress(s.nested("progress"))
+        conflict(first == before.next, "manifest part is not the next dense append")
+        val origin = uuid()
+        val binding = mode(immutable, "mode")
+        var payloadBytes = 0L
+        var after = before
+        var summary = StageProgress.Empty
+        var seenBytes = 0L
+        val pieces = chunks.iterator.zip(vectors.iterator).zipWithIndex.map { case ((c, v), slot) =>
+          val (doc, stored) = encodedPiece(origin, slot, c, v, binding)
+          payloadBytes += sized(doc, PageBytes)
+          if (payloadBytes > PartBytes) capacity()
+          seenBytes += sized(row(keys.seen(value.id, c.id), "origin" -> Doc.text(origin), "slot" -> Doc.int(slot)), PageBytes)
+          if (seenBytes > PageBytes) capacity()
+          val digest = StageProgress.pieceDigest(c, stored)
+          after = StageProgress.combine(after, digest)
+          summary = StageProgress.combine(summary, digest)
+          doc
+        }.toVector
+        val range = row(keys.range(value.id, first), "first" -> Doc.int(first), "count" -> Doc.int(n), "origin" -> Doc.text(origin),
+          "offset" -> Doc.int(0), "progress" -> progress(after), "summary" -> progress(summary))
+        val physical = row(keys.part(origin), "count" -> Doc.int(n), "references" -> Doc.int(1))
+        execute(Vector(guard(value.source, value.incarnation), put(changed(s, "progress" -> progress(after))), put(range), put(physical), insertPages(pieces)))
+        after
+    }
+  }
+
+  private def analyzed(p: Stored): LexDoc = LexicalPages.analysis(Iterator.single(p.bytes("analysis")))
+  private def verifyPart(value: StageToken, binding: ManifestMode, before: StageProgress): (StageProgress, Vector[BsonDocument]) = {
+    val range = get(keys.range(value.id, before.next)).getOrElse(throw RetrievalError("incomplete-generation", "manifest range is missing"))
+    val physical = get(keys.part(range.text("origin"))).getOrElse(throw RetrievalError("incomplete-generation", "manifest origin is missing"))
+    val n = range.int("count")
+    val lo = range.int("offset")
+    complete(range.int("first") == before.next && n > 0 && n <= PageRows && lo >= 0 && lo.toLong + n <= physical.int("count"), "invalid stored manifest range")
+    val pieces = all(StagedKeys.scan(keys.pieces(range.text("origin"))).skipping(lo).limited(n))
+    complete(pieces.size == n, "manifest range payload is missing")
+    var summary = StageProgress.Empty
+    var after = before
+    val seen = pieces.zipWithIndex.map { (p, offset) =>
+      val c = chunk(p)
+      valid(c)
+      complete(p.int("slot") == lo + offset && analyzed(p) == LexicalRule.analyze(c.segments), "mismatched manifest slot or lexical analysis")
+      val vector = actualVector(p)
+      binding match {
+        case ManifestMode.WordsOnly => complete(vector.isEmpty, "unexpected manifest vector")
+        case ManifestMode.Vectors(profile, form) =>
+          complete(vector.exists(v => v.length == profile.space.dimensions && v.forall(_.isFinite) && v.exists(_ != 0f) &&
+            (form == ManifestVectorForm.Float32 || v.forall(x => half(x) == x))), "missing or invalid manifest vector")
+      }
+      val pieceDigest = StageProgress.pieceDigest(c, vector.map(_.iterator.map(_.toDouble).toList))
+      summary = StageProgress.combine(summary, pieceDigest)
+      after = StageProgress.combine(after, pieceDigest)
+      row(keys.seen(value.id, c.id), "origin" -> Doc.text(range.text("origin")), "slot" -> Doc.int(p.int("slot")))
+    }
+    val idKeys = seen.map(_.getString("_id").getValue)
+    complete(idKeys.distinct.size == n && runs(idKeys).forall(batch => first(Query(queries.keyed(batch))).isEmpty), "duplicate manifest chunk id")
+    complete(summary == progress(range.nested("summary")) && after == progress(range.nested("progress")), "manifest range digest differs")
+    after -> seen
+  }
+
+  def sealStage(value: StageToken, expected: StageProgress, checked: Int)(observed: => Option[ManifestAuthority]): SealProgress = access {
+    val s = guarded(value, observed)
+    val identity = s.nested("identity")
+    invalid(checked >= 0, "negative manifest seal cursor")
+    complete(expected == progress(s.nested("progress")) && expected.next == identity.int("count"), "manifest coverage or digest differs")
+    val verified = Fields.nested(s, "verified")
+    val cursor = verified.fold(0)(_.int("cursor"))
+    val sealedVersion = verified.exists(_.flag("sealed"))
+    if (verified.exists(_.int("previous") == checked) || (sealedVersion && checked == cursor)) SealProgress(cursor, sealedVersion)
+    else {
+      conflict(checked == cursor, "manifest seal cursor changed")
+      val meta = completeDescription(descriptionToken(s.nested("attempt").nested("description")))
+      valid(header(meta.nested("header")))
+      val before = verified.fold(StageProgress.Empty)(v => progress(v.nested("progress")))
+      var pairs = verified.fold(0)(_.int("pairs"))
+      val (after, seen) = if (before.next < expected.next) verifyPart(value, mode(identity, "mode"), before)
+      else {
+        if (pairs < meta.int("count")) {
+          val page = get(keys.page(meta.text("root"), pairs)).getOrElse(throw RetrievalError("incomplete-generation", "manifest pair page is missing"))
+          val found = attrs(page, "pairs")
+          complete(found.nonEmpty && found.size <= PageRows && pairs.toLong + found.size <= meta.int("count") &&
+            ProjectionAttribute.canonical(found) == found && pairDigest(found) == page.text("digest"), "manifest pair page differs from its summary")
+          pairs += found.size
+        }
+        before -> Vector.empty[BsonDocument]
+      }
+      val done = after.next == expected.next && pairs == meta.int("count")
+      if (done) complete(after == expected && after.digest == identity.text("digest"), "sealed manifest digest differs from declared content")
+      if (checked == Int.MaxValue) capacity()
+      val next = checked + 1
+      val seal = Doc("cursor" -> Doc.int(next), "previous" -> Doc.int(checked), "sealed" -> Doc.flag(done), "progress" -> progress(after), "pairs" -> Doc.int(pairs))
+      execute(Vector(guard(value.source, value.incarnation), put(changed(s, "verified" -> seal)), insertPages(seen)))
+      SealProgress(next, done)
+    }
+  }
+
+  private def completeDescription(value: DescriptionToken): Stored = {
+    val root = description(value)
+    complete(root.int("next") == root.int("count"), "manifest description root is not complete")
+    root
+  }
+  private def validatedDescriptionToken(spec: DescriptionSpec): DescriptionToken = {
+    val value = DescriptionToken(index.namespace, spec.source, spec.incarnation, spec.request)
+    token(value); live(spec.source, spec.incarnation)
+    spec.target match {
+      case DescriptionTarget.Refresh(expected) => valid(expected)
+      case DescriptionTarget.Install(version, expected, owners) => opaque(version); expected.foreach(valid); owners.foreach(SourceAdmission.checkKey)
+    }
+    invalid(spec.header.attributes.isEmpty && spec.pairCount >= 0, "invalid manifest description header")
+    valid(spec.header)
+    value
+  }
+  private def expected(value: DescriptionTarget): Option[ManifestHead] = value match {
+    case DescriptionTarget.Refresh(head) => Some(head)
+    case DescriptionTarget.Install(_, head, _) => head
+  }
+  private def descriptionDoc(value: DescriptionToken, spec: DescriptionSpec, owners: Set[String], root: String): BsonDocument =
+    row(keys.description(value), "target" -> target(spec.target), "header" -> header(spec.header), "count" -> Doc.int(spec.pairCount),
+      "root" -> Doc.text(root), "policy" -> Doc.text(policyOf(owners)), "next" -> Doc.int(0), "last" -> BsonNull.VALUE,
+      "assigned" -> BsonNull.VALUE, "retired" -> Doc.flag(false))
+  def beginDescription(spec: DescriptionSpec): DescriptionToken = access {
+    val value = validatedDescriptionToken(spec)
+    get(keys.description(value)) match {
+      case Some(old) =>
+        stillLive(!old.flag("retired"), "manifest description is retired")
+        conflict(old.nested("target").document == target(spec.target) && old.nested("header").document == header(spec.header) && old.int("count") == spec.pairCount,
+          "manifest description request was reused")
+      case None =>
+        val current = installed(spec.source)
+        conflict(current.map(rootHead) == expected(spec.target), "manifest metadata preparation expectation changed")
+        val owners = spec.target match {
+          case DescriptionTarget.Install(_, _, owners) => owners
+          case DescriptionTarget.Refresh(_) => current.get.nested("identity").texts("owners").toSet
+        }
+        execute(Vector(guard(spec.source, spec.incarnation), put(descriptionDoc(value, spec, owners, uuid()))))
+    }
+    value
+  }
+  private def pairDigest(pairs: Vector[ProjectionAttribute]): String = {
+    val json = io.circe.Json.arr(pairs.map(p => io.circe.Json.arr(io.circe.Json.fromString(p.key.value), io.circe.Json.fromString(p.value.value)) )*)
+    RetrievalChecks.hash(json.noSpaces)
+  }
+  private def pairPage(root: String, first: Int, pairs: Vector[ProjectionAttribute]): BsonDocument =
+    row(keys.page(root, first), "first" -> Doc.int(first), "pairs" -> attrs(pairs), "digest" -> Doc.text(pairDigest(pairs)))
+  def appendDescription(value: DescriptionToken, first: Int, pairs: Vector[ProjectionAttribute]): Int = access {
+    val root = description(value)
+    invalid(first >= 0 && pairs.nonEmpty && first.toLong + pairs.size <= root.int("count"), "invalid description page bounds")
+    if (pairs.size > PageRows) capacity()
+    val canonical = ProjectionAttribute.canonical(pairs)
+    val address = keys.page(root.text("root"), first)
+    val next = first + canonical.size
+    get(address) match {
+      case Some(old) => conflict(attrs(old, "pairs") == canonical, "manifest description page changed")
+      case None =>
+        conflict(first == root.int("next"), "manifest description page is not the next dense append")
+        root.intOption("last").foreach { last =>
+          val previous = get(keys.page(root.text("root"), last)).getOrElse(bad("last"))
+          invalid(ProjectionAttribute.ordering.lt(attrs(previous, "pairs").last, canonical.head), "metadata pages must have distinct ordered pairs")
+        }
+        execute(Vector(guard(value.source, value.incarnation), put(changed(root, "next" -> Doc.int(next), "last" -> Doc.int(first))),
+          insertPages(Vector(pairPage(root.text("root"), first, canonical)))))
+    }
+    next
+  }
+
+  private def work(key: String, kind: String, fields: (String, BsonValue)*): Write = put(row(key, ("kind" -> Doc.text(kind)) +: fields*))
+  private def retireDescription(key: String): Vector[Write] = get(key).filterNot(_.flag("retired")).toVector.flatMap { old =>
+    Vector(put(row(key, "root" -> Doc.text(old.text("root")), "retired" -> Doc.flag(true))),
+      work(keys.descriptionWork(old.text("root")), "description", "key" -> Doc.text(key)))
+  }
+  private def retireStage(s: Stored, retireMetadata: Boolean): Vector[Write] = if (s.flag("retired")) Vector.empty else {
+    val t = stageToken(s.nested("token"))
+    Vector(put(changed(s, "retired" -> Doc.flag(true))), work(keys.stageWork(t.id), "stage", "key" -> Doc.text(s.id))) ++
+      (if (retireMetadata) retireDescription(keys.description(descriptionToken(s.nested("attempt").nested("description")))) else Vector.empty)
+  }
+  private def updatedHead(current: Stored, root: Stored, next: ManifestHead): BsonDocument = changed(current,
+    "head" -> head(next), "meta" -> Doc.text(root.id), "header" -> root.nested("header").document)
+
+  def applyDescription(value: DescriptionToken): ManifestHead = access {
+    val root = description(value)
+    val target = root.nested("target")
+    invalid(!target.document.containsKey("version"), "installation metadata is consumed by installStage")
+    val current = installed(value.source).getOrElse(throw RetrievalError("conflict", "manifest metadata head is absent"))
+    val before = rootHead(current)
+    if (current.text("meta") == root.id) before
+    else {
+      conflict(before == head(target.nested("expected")), "manifest metadata refresh expectation changed")
+      completeDescription(value)
+      stillLive(policyOf(current.nested("identity").texts("owners").toSet) == root.text("policy"), "manifest metadata owner policy changed")
+      val next = before.copy(metadataRevision = root.text("root"))
+      execute(Vector(guard(value.source, value.incarnation), put(updatedHead(current, root, next))) ++ retireDescription(current.text("meta")), switching = true)
+      next
+    }
+  }
+  def installStage(value: StageToken)(observed: => Option[ManifestAuthority]): ManifestPin = access {
+    val original = stage(value)
+    val identity = original.nested("identity")
+    val binding = mode(identity, "mode")
+    executable(rule(identity.nested("rule")), binding)
+    val previous = installed(value.source)
+    if (previous.exists(rootId(_) == value.id)) rootHead(previous.get).pin
+    else {
+      val s = guarded(value, observed)
+      val attempt = s.nested("attempt")
+      conflict(previous.map(rootHead) == Fields.nested(attempt, "expected").map(head), "expected manifest head or metadata changed")
+      complete(Fields.nested(s, "verified").exists(_.flag("sealed")), "manifest stage is not sealed")
+      val root = completeDescription(descriptionToken(attempt.nested("description")))
+      val description = header(root.nested("header"))
+      stillLive(description.eligible && description.expiresAt.forall(_.value > EpochSeconds.fromInstant(unit.now).value), "manifest installation is not eligible or has expired")
+      if (binding != ManifestMode.WordsOnly) stillLive(policy(identity.texts("owners").toSet)._2, "manifest indexing consent is not current")
+      val pin = ManifestPin(value.version, value.id)
+      val key = keys.version(value)
+      val registered = get(key).getOrElse(bad("identity"))
+      if (registered.flag("installed") || stageToken(registered.nested("latest")) != value) bad("latest")
+      val connected = row(keys.head(value.source), "source" -> Doc.text(value.source), "encoded" -> Doc.text(Keys.base64(value.source)), "incarnation" -> life(value.incarnation),
+        "head" -> head(ManifestHead(pin, root.text("root"))), "root" -> Doc.text(value.id), "identity" -> identity.document,
+        "meta" -> Doc.text(root.id), "header" -> root.nested("header").document)
+      val retired = previous.toVector.flatMap { current =>
+        val old = StageToken(index.namespace, value.source, value.incarnation, rootHead(current).pin.version, rootId(current))
+        retireStage(stage(old), retireMetadata = false) ++ retireDescription(current.text("meta"))
+      }
+      execute(Vector(guard(value.source, value.incarnation), put(connected), put(changed(registered, "installed" -> Doc.flag(true)))) ++ retired, switching = true)
+      pin
+    }
+  }
+  def abandonDescription(value: DescriptionToken): Unit = access {
+    token(value)
+    if (fence(value.source) == value.incarnation) {
+      val key = keys.description(value)
+      conflict(!installed(value.source).exists(_.text("meta") == key) && !get(key).exists(d => !d.flag("retired") && d.textOption("assigned").nonEmpty),
+        "cannot abandon current or attached metadata root")
+      val retirement = retireDescription(key)
+      if (retirement.nonEmpty) execute(guard(value.source, value.incarnation) +: retirement)
+    }
+  }
+  def abandonStage(value: StageToken): Unit = access {
+    token(value)
+    if (fence(value.source) == value.incarnation) get(keys.stage(value)).foreach { s =>
+      if (stageToken(s.nested("token")) == value) {
+        conflict(!isCurrent(s, value), "cannot abandon the current manifest stage")
+        val retirement = retireStage(s, retireMetadata = true)
+        if (retirement.nonEmpty) execute(guard(value.source, value.incarnation) +: retirement)
+      }
+    }
+  }
+  def purgeManifest(id: String, expected: Incarnation): Unit = access {
+    SourceAdmission.checkKey(id)
+    invalid(expected.live && expected.epoch >= 0L && expected.epoch < Long.MaxValue, "purge requires a live incarnation")
+    val detached = Incarnation(expected.epoch + 1L, false)
+    val current = fence(id)
+    stillLive(current == expected || current == detached, "manifest purge incarnation changed")
+    if (current == expected) execute(Vector(guard(id, expected, detached),
+      work(keys.detachWork(id, expected), "detach", "source" -> Doc.text(id), "incarnation" -> life(expected))) ++
+      installed(id).map(h => erase(h.id)), switching = true)
+  }
+
+  def collectManifest(cursor: Long): ManifestCollection = access {
+    invalid(cursor >= 0L, "invalid manifest collection cursor")
+    val checkpoint = get(keys.checkpoint)
+    val current = checkpoint.fold(0L)(_.long("next"))
+    if (cursor != current && cursor == current - 1L) ManifestCollection(current, true, checkpoint.get.int("parts"))
+    else {
+      conflict(cursor == current, "manifest collection cursor changed")
+      first(StagedKeys.scan(keys.workPrefix)) match {
+        case None => ManifestCollection(cursor, false, 0)
+        case Some(task) =>
+          val (effects, parts) = collect(task)
+          val next = Math.addExact(current, 1L)
+          execute(effects :+ put(row(keys.checkpoint, "next" -> Doc.long(next), "parts" -> Doc.int(parts))))
+          ManifestCollection(next, true, parts)
+      }
+    }
+  }
+  private def collect(task: Stored): (Vector[Write], Int) = (task.text("kind"): @unchecked) match {
+    case "detach" =>
+      val id = task.text("source")
+      val inc = life(task.nested("incarnation"))
+      val effects = first(StagedKeys.scan(keys.stages(id, inc))).map(retireStage(_, retireMetadata = true))
+        .orElse(first(StagedKeys.scan(keys.descriptions(id, inc))).map(d => if (d.flag("retired")) Vector(erase(d.id)) else retireDescription(d.id)))
+        .orElse(first(StagedKeys.scan(keys.identities(id, inc))).map(v => Vector(erase(v.id))))
+        .getOrElse(Vector(erase(task.id)))
+      if (effects.isEmpty) bad("detach work")
+      effects -> 0
+    case "description" =>
+      val root = get(task.text("key")).filter(_.flag("retired")).getOrElse(bad("description work"))
+      first(StagedKeys.scan(keys.pages(root.text("root"))).projected(Doc("_id" -> Doc.int(1)))) match {
+        case Some(page) => Vector(erase(page.id)) -> 0
+        // The small tombstone prevents late exact begin replay while this incarnation remains live.
+        case None => Vector(erase(task.id)) -> 0
+      }
+    case "stage" =>
+      val s = get(task.text("key")).filter(_.flag("retired")).getOrElse(bad("stage work"))
+      val root = stageToken(s.nested("token")).id
+      first(StagedKeys.scan(keys.ranges(root))) match {
+        case Some(range) =>
+          val origin = range.text("origin")
+          val part = get(keys.part(origin)).getOrElse(bad("part"))
+          val refs = part.int("references")
+          if (refs <= 0) bad("references")
+          val gone = if (refs > 1) Vector(put(changed(part, "references" -> Doc.int(refs - 1))))
+          else {
+            val count = part.int("count")
+            if (count < 1 || count > PageRows) bad("origin size")
+            val exact = queries.keyed(Vector.tabulate(count)(keys.piece(origin, _)))
+            Vector(Write(count, count, 0L, () => { unit.in(Staged).deleteAll(exact); () }), erase(part.id))
+          }
+          (Vector(erase(range.id)) ++ gone) -> (if (refs == 1) 1 else 0)
+        case None =>
+          val seen = all(StagedKeys.scan(keys.seen(root)).projected(Doc("_id" -> Doc.int(1))).limited(PageRows))
+          if (seen.nonEmpty) {
+            runs(seen.map(_.id)).map(batch => Write(batch.size, batch.size, 0L, () =>
+              if (unit.in(Staged).deleteAll(queries.keyed(batch)) != batch.size.toLong) bad("seal identities"))) -> 0
+          } else Vector(erase(s.id), erase(task.id)) -> 0
+      }
+    case _ => bad("collection work")
+  }
+
+  private def replaceInline(id: String, current: Stored, value: ManifestDescription, pairs: Vector[ProjectionAttribute]): Unit = {
+    // Inline metadata uses the same representation as a prepared refresh, with a private request.
+    val incarnation = life(current.nested("incarnation"))
+    val revision = uuid()
+    val token = DescriptionToken(index.namespace, id, incarnation, revision)
+    val previous = rootHead(current)
+    val doc = descriptionDoc(token, DescriptionSpec(id, incarnation, DescriptionTarget.Refresh(previous), revision,
+      value.copy(attributes = Vector.empty), pairs.size), current.nested("identity").texts("owners").toSet, revision)
+    doc.put("next", Doc.int(pairs.size))
+    val pages = pairs.grouped(PageRows).zipWithIndex.map((p, i) => pairPage(revision, i * PageRows, p)).toVector
+    val root = Stored(Staged, doc)
+    execute(Vector(guard(id, incarnation), put(doc), insertPages(pages), put(updatedHead(current, root, previous.copy(metadataRevision = revision)))) ++
+      retireDescription(current.text("meta")))
+  }
+  def describeManifest(id: String, expected: ManifestHead, value: ManifestDescription): Unit = access {
+    SourceAdmission.checkKey(id); valid(expected)
+    val pairs = valid(value)
+    installed(id).foreach { current =>
+      conflict(rootHead(current) == expected, "expected manifest head or metadata changed")
+      if (header(current.nested("header")) != value.copy(attributes = Vector.empty) || !metadataMatches(current, pairs)) replaceInline(id, current, value, pairs)
+    }
+  }
+  def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean,
+    archived: Boolean, expiresAt: Option[EpochSeconds]): Unit = access {
+    SourceAdmission.checkKey(id); opaque(expectedVersion)
+    val value = ManifestDescription(attributes, audience, eligible, archived, expiresAt)
+    val pairs = valid(value)
+    installed(id).foreach { current =>
+      conflict(rootHead(current).pin.version == expectedVersion, "manifest head version changed")
+      if (header(current.nested("header")) != value.copy(attributes = Vector.empty) || !metadataMatches(current, pairs)) replaceInline(id, current, value, pairs)
+    }
+  }
+
+  private def admission(collection: String, doc: BsonDocument, enabled: Boolean, entries: Long): Unit = {
+    val bound = checkRule()
+    val id = doc.getString("_id").getValue
+    if (unit.in(collection).get(id).nonEmpty != enabled) {
+      val boundNow = Option.unless(bound)(put(layoutRule(index.ns), Layouts)).toVector
+      execute(boundNow :+ (if (enabled) put(doc, collection, entries) else erase(id, collection, entries)))
+    }
+  }
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = run {
+    SourceAdmission.checkKey(account)
+    admission(AdmissionAccounts, row(keyOf(account)), enabled, 1L)
+  }
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = run {
+    SourceAdmission.checkKey(account); SourceAdmission.checkKey(group)
+    val a = keyOf(account)
+    val g = Keys.base64(group)
+    admission(AdmissionEdges, row(s"$a/$g", "account" -> Doc.text(a), "group" -> Doc.text(g)), member, 2L)
+  }
+  def put(value: SourceProjection): Unit = direct()
+  def putAll(values: Seq[SourceProjection]): Unit = direct()
+  def remove(id: String): Unit = direct()
+  def purge(id: String): Unit = direct()
+  def purgeAll(ids: Seq[String]): Unit = direct()
+  def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = direct()
+  def claim(leaseSeconds: Int, now: Instant): Option[WorkClaim] = run { due(leaseSeconds, now); None }
+  def fail(claim: WorkClaim, now: Instant): Option[Instant] = access { sourceId(claim.sourceId); encodable(claim.version); None }
+  def renew(claim: WorkClaim, leaseSeconds: Int): Unit = requireCurrent(claim)
+  def accept(claim: WorkClaim, firstOrdinal: Int, vectors: List[List[Double]]): Unit = requireCurrent(claim)
+  def publish(claim: WorkClaim): String = { requireCurrent(claim); bad("claim") }
+  override def requireCurrent(claim: WorkClaim): Unit = run(super.requireCurrent(claim))
+  override def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = run(super.accepted(claim, firstOrdinal, count))
+  override def incarnation(id: String): Incarnation = run(super.incarnation(id))
+  override def manifestHead(id: String): Option[ManifestHead] = run(super.manifestHead(id))
+  override def stageStatus(value: StageToken): StageStatus = run(super.stageStatus(value))
+  override def collectionCheckpoint: Long = run(super.collectionCheckpoint)
+}
