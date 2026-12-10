@@ -266,8 +266,8 @@ final class UploadBoundaryTest extends munit.FunSuite {
     maintenancePass(db,interval)
     db.transaction(c => assertEquals(Sql.rows(c,"SELECT id FROM ch_uploads")(_.getObject(1,classOf[UUID])),List(appending),"deleted after the retention, not before"))
     assertEquals((UploadPolicy.production,Uploads.retention),(UploadPolicy(3600.seconds,8),7.days))
-    val production: Module=_root_.chronicle.plugins.ChroniclePlugin
-    assertEquals(ChronicleInjector().produceGet[UploadPolicy](production).use(IO.pure).unsafeRunSync(),UploadPolicy.production)
+    val production: Module=PostgresTestGraph.module
+    assertEquals(PostgresTestGraph.produce[UploadPolicy](production).use(IO.pure).unsafeRunSync(),UploadPolicy.production)
   }}
 
   test("concurrent opens of one owner's sources at the last free slot: one takes it, the other is upload-busy") { database { (config,db,archive) =>
@@ -465,9 +465,9 @@ final class UploadBoundaryTest extends munit.FunSuite {
 
   /** The production routes on the suite's database, with an Ingest bearer token of owner a. */
   private def routes(config: Config)(f: (HttpApp[IO],SnapshotAdmissionGraph,String) => IO[Unit]): Unit = database { (_,_,_) =>
-    val production: Module=_root_.chronicle.plugins.ChroniclePlugin
+    val production: Module=PostgresTestGraph.module
     val module=production.overriddenBy(new ModuleDef { make[Config].fromValue(config); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(config)); make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO])); make[SnapshotAdmissionGraph] })
-    ChronicleInjector().produceGet[SnapshotAdmissionGraph](module).use { graph => for {
+    PostgresTestGraph.produce[SnapshotAdmissionGraph](module).use { graph => for {
       token <- IO.blocking {
         graph.services.database.transaction(x => { Sql.exec(x,"TRUNCATE ponygirls_account_tokens,ch_mutations CASCADE"); () })
         val auth=new Auth(graph.services.database,config); val (_,cookie)=Fixtures.signIn(auth,LoginRequest("a","synthetic"))

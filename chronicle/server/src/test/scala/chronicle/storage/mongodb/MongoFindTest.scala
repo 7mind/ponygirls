@@ -2,10 +2,13 @@ package chronicle.storage.mongodb
 
 import chronicle.*
 import chronicle.api.*
+import com.mongodb.ConnectionString
 import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
-import ponygirls.mongodb.ServerSuite
+import org.bson.{BsonDocument, RawBsonDocument}
+import org.bson.codecs.BsonDocumentCodec
+import ponygirls.mongodb.{CutProxy, MongoEndpoint, MongoStore, ServerSuite}
 import scala.concurrent.duration.*
 import scala.util.{Random, Try}
 
@@ -303,14 +306,35 @@ final class MongoFindTest extends munit.FunSuite with SessionReadsFixtures with 
     val megabytes = 3 * 1024 * 1024
     val original = request(List("a", "b"))
     val id = storage.ingest("a", original.copy(messages = original.messages.map(message => if (message.id == "m0") message.copy(id = "m", timestamp = Some("9" * megabytes)) else message))).sessionId
-    var result = Option.empty[MessageContextResult]
-    val statements = sent(fixture) { result = Some(storage.readMessageContext("a", id, view(1), Span("m", 0, 1), 0, 0, limited(1024))) }
-    assertEquals(result.get.excerpts, List(ContextExcerpt(PassageSourceSpan("m", 0, 0, 1), "user", "a")))
-    assert(statements.map(_.bytes).sum < 4096, s"the read was answered in ${statements.map(_.bytes).sum} bytes: ${statements.mkString("; ")}")
-    // Also where a side reads the message as a neighbour, and for an id and a role that the row's measure escapes.
-    val beside = sent(fixture) { result = Some(storage.readMessageContext("a", id, view(1), Span("m1", 0, 1), 4, 0, limited(1024))) }
-    assertEquals(result.get.excerpts.map(excerpt => (excerpt.source.messageId, excerpt.role, excerpt.text)), List(("m", "user", "a"), ("m1", "assistant", "b")))
-    assert(beside.map(_.bytes).sum < 4096, s"the read was answered in ${beside.map(_.bytes).sum} bytes: ${beside.mkString("; ")}")
+    val connection = new ConnectionString(fixture.db.server.uri)
+    val proxy = new CutProxy(connection.getHosts.get(0).split(":")(1).toInt)
+    val reader = MongoStore.open(MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true",
+      fixture.db.name, None), ServerSuite.Limits, "ponygirls-test")
+    try {
+      val through = fixture.storage(reader, config, Limits.production, UnitSeam.none)
+      def read(anchor: Span, left: Int): MessageContextResult = {
+        var result = Option.empty[MessageContextResult]
+        val (statements, cursors) = proxy.cursorReplies {
+          sent(fixture) { result = Some(through.readMessageContext("a", id, view(1), anchor, left, 0, limited(1024))) }
+        }
+        assertEquals(cursors.map(_.getString("ns").getValue.stripPrefix(fixture.db.name + ".") + " query"), statements.map(_.named))
+        val codec = new BsonDocumentCodec()
+        def bytes(document: BsonDocument): Int = new RawBsonDocument(document, codec).getByteBuffer.remaining()
+        // A snapshot read's first cursor reply carries the unit's time independently of the rows it returns.
+        val timestamps = cursors.flatMap(cursor => Option(cursor.get("atClusterTime"))).map { time =>
+          bytes(new BsonDocument("atClusterTime", time)) - bytes(new BsonDocument())
+        }.sum
+        val raw = statements.map(_.bytes).sum
+        val adjusted = raw - timestamps
+        println(s"chronicle-mongodb context reply bytes: $raw raw, $adjusted excluding atClusterTime")
+        assert(adjusted < 4096, s"the read was answered in $raw bytes ($adjusted excluding atClusterTime): ${statements.mkString("; ")}")
+        result.get
+      }
+      assertEquals(read(Span("m", 0, 1), 0).excerpts, List(ContextExcerpt(PassageSourceSpan("m", 0, 0, 1), "user", "a")))
+      // Also where a side reads the message as a neighbour.
+      assertEquals(read(Span("m1", 0, 1), 4).excerpts.map(excerpt => (excerpt.source.messageId, excerpt.role, excerpt.text)), List(("m", "user", "a"), ("m1", "assistant", "b")))
+    } finally { reader.close(); proxy.close() }
+    // Also for an id and a role that the row's measure escapes.
     val odd = storage.ingest("a", revision(identity(), 0, List("i\"d\\\n\u0001 é😀" -> "text")).copy(messages = List(Message("i\"d\\\n\u0001 é😀", None, "r\"o\\le\t\u007f é", "text", None, 1)))).sessionId
     assertEquals(storage.readMessageContext("a", odd, view(1), Span("i\"d\\\n\u0001 é😀", 0, 4), 0, 0).excerpts,
       List(ContextExcerpt(PassageSourceSpan("i\"d\\\n\u0001 é😀", 0, 0, 4), "r\"o\\le\t\u007f é", "text")))

@@ -211,7 +211,7 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
       val (cancelled,took)=try {
         System.setErr(new java.io.PrintStream(err,true,UTF_8))
         (for {
-          start <- Main.served(waiting,true,watch,_root_.chronicle.plugins.ChroniclePlugin).start
+          start <- Main.served(waiting,true,watch,PostgresTestGraph.module,PostgresTestGraph.activation).start
           _ <- IO.blocking(awaited(s"the start waits for its database: ${err.toString(UTF_8)}")(err.toString(UTF_8).contains(waitFailed.head))).onError(_ => start.cancel)
           began <- IO.monotonic
           _ <- start.cancel
@@ -228,7 +228,7 @@ final class EmbeddingIdentityReadTest extends munit.FunSuite {
           Sql.exec(c,ledgerLocked)
           assertEquals(lockWaiters(store,relay),Nil)
           (for {
-            start <- Main.served(file,true,watch,_root_.chronicle.plugins.ChroniclePlugin).start
+            start <- Main.served(file,true,watch,PostgresTestGraph.module,PostgresTestGraph.activation).start
             _ <- IO.blocking(awaited(s"the read waits for the ledger: accepted=${relay.accepted} open=${relay.open}")(lockWaiters(store,relay).nonEmpty)).onError(_ => start.cancel)
             _ <- start.cancel
             outcome <- start.join

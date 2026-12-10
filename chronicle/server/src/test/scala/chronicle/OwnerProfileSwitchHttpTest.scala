@@ -50,11 +50,11 @@ final class OwnerProfileSwitchHttpTest extends munit.FunSuite {
         Sql.exec(c,"UPDATE ch_owner_targets SET profile=?,epoch=0",mimo.profile)
         PostgresAdapter.unregistered(c,mimo)
       }
-      val production: Module=_root_.chronicle.plugins.ChroniclePlugin
+      val production: Module=PostgresTestGraph.module
       val module=production.overriddenBy(new ModuleDef {
         make[Config].fromValue(qwen); make[EmbeddingIdentity].fromValue(ModelFixtures.declared(qwen)); make[Client[IO]].fromValue(Client.fromHttpApp[IO](HttpApp.notFound[IO])); make[OwnerProfileSwitchGraph]
       })
-      ChronicleInjector().produceGet[OwnerProfileSwitchGraph](module).use { graph => for {
+      PostgresTestGraph.produce[OwnerProfileSwitchGraph](module).use { graph => for {
         ws <- WebSocketBuilder2[IO]
         _ <- graph.http.accountPlane.use(plane => IO.blocking {
           graph.db.initialize()

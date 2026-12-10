@@ -949,7 +949,9 @@ private object HintSchema {
       seed.shared.foreach { case (reader,owner) => setSharing(reader,owner,true) }
       seed.reports.foreach(r => putReport(r.owner,r.collector))
       val provided=new HintFixture {
-        val index: ExpressionHintIndex = new PostgresExpressionHintIndex(db,new PostgresArchive(db,scoped),Clock.fixed(now,ZoneOffset.UTC))
+        private val archive=new PostgresArchive(db,scoped)
+        val index: ExpressionHintIndex = new PostgresExpressionHintIndex(db,archive,Clock.fixed(now,ZoneOffset.UTC))
+        def ingest(owner: String,request: IngestRequest): IngestReceipt = archive.ingest(owner,request)
         def sharing(reader: String,owner: String,enabled: Boolean): Unit = setSharing(reader,owner,enabled)
         def enabled(user: String,value: Boolean): Unit = db.transaction(c => { Sql.exec(c,"UPDATE ch_users SET enabled=? WHERE id=?",value,user); () })
         def purge(id: UUID): Unit = db.transaction(c => { Sql.exec(c,"UPDATE ch_sources SET tombstone=true WHERE id=?",id); () })

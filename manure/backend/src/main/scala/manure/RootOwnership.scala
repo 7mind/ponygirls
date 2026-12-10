@@ -5,9 +5,10 @@ import manure.storage.{ConfinedDirectory,RelativeName}
 
 /** What a store says about its payload root, as [[RootBindingStore.observe]] found it: the record of the offline
   * import that produced the store, the binding, whether the store holds no artifact, and the receipt of a
-  * root-identity migration. */
+  * root-identity migration. A transfer owner is present only for a completed metadata transfer; a start checks
+  * it against the root's durable selector before taking the binding as authority to write. */
 final case class RootOwnershipState(destination: Option[ImportedDestination],binding: Option[RootBinding],
-  emptyArtifacts: Boolean,migration: Option[StoredRootMigration])
+  emptyArtifacts: Boolean,migration: Option[StoredRootMigration],transferOwner: Option[String] = None)
 final case class AcceptedRootOwnership(binding: Option[RootBinding],observed: RootBinding,imported: Option[ImportedRootWitness]):
   def revalidate(root: ConfinedDirectory): Unit =
     val actual=observed match

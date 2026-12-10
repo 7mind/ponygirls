@@ -1,5 +1,6 @@
 package ponygirls.mongodb
 
+import com.mongodb.ConnectionString
 import com.mongodb.client.model.{Collation, CollationStrength, Filters, Indexes, Updates}
 import java.util.concurrent.{CountDownLatch, Executors, TimeUnit}
 import org.bson.BsonDocument
@@ -85,6 +86,126 @@ class MongoStoreSuite extends ServerSuite {
     assertEquals(count, 2L)
     // A unit that starts after the writing unit returned reads its writes.
     assertEquals(store.read(unit => ns(unit.in("t").all(Query.all.sorted(Indexes.ascending("_id"))))), Vector("a" -> 2, "b" -> 1, "c" -> 2))
+  }
+
+  database.test("every first read pins the snapshot without a transaction, including count and the database clock") { db =>
+    val store = db.store()
+    val beside = db.store()
+    val matchAll = List(Doc("$match" -> Doc()))
+    val firstReads: Vector[ReadUnit => Any] = Vector(
+      _.in("t").get("a"), _.in("t").all(Query.all), _.in("t").count(Filters.empty(), None),
+      _.in("t").aggregate(matchAll, None), _.now, _.head, _.in("missing").get("absent"))
+    store.write(_.in("t").insert(row("a", 0)))
+    val commands = Vector("commitTransaction", "abortTransaction", "killSessions")
+    val before = commands.map(db.ran)
+    firstReads.zipWithIndex.foreach { case (first, n) =>
+      store.read { unit =>
+        first(unit)
+        beside.write(_.in("t").put(row("a", n + 1)))
+        assertEquals(unit.in("t").get("a"), Some(row("a", n)))
+        assertEquals(unit.in("t").count(Filters.eq("n", n), None), 1L)
+        assertEquals(unit.in("t").aggregate(matchAll, None), Vector(row("a", n)))
+      }
+    }
+    assertEquals(commands.map(db.ran).zip(before).map(_ - _), Vector(firstReads.size.toLong, 0L, 0L), "only the writers commit")
+  }
+
+  database.test("a first reply without a time is repeated after snapshot selection") { db =>
+    val writer = db.store()
+    writer.write(_.in("existing").insert(row("a", 1)))
+    val connection = new ConnectionString(db.server.uri)
+    val proxy = new CutProxy(connection.getHosts.get(0).split(":")(1).toInt)
+    val reader = MongoStore.open(MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true", db.name, None),
+      ServerSuite.Limits, "ponygirls-test")
+    val selecting = new CountDownLatch(1); val written = new CountDownLatch(1)
+    try {
+      proxy.before("aggregate") {
+        selecting.countDown()
+        if (!written.await(20, TimeUnit.SECONDS)) throw new java.io.IOException("the fixture writer did not finish")
+      }
+      val pending = background(reader.read { unit =>
+        val first = unit.in("missing").get("a")
+        (first, unit.in("existing").get("a"), unit.in("missing").get("a"))
+      })
+      try {
+        assert(selecting.await(20, TimeUnit.SECONDS))
+        writer.write { unit => unit.in("missing").insert(row("a", 2)); unit.in("existing").put(row("a", 2)) }
+      } finally written.countDown()
+      val expected = Some(row("a", 2))
+      assertEquals(pending.get(20, TimeUnit.SECONDS), (expected, expected, expected))
+    } finally { reader.close(); proxy.close() }
+  }
+
+  private def through[A](db: TestDatabase, limits: MongoLimits, timeout: Option[FiniteDuration])(work: (MongoStore, CutProxy) => A): A = {
+    val connection = new ConnectionString(db.server.uri)
+    val proxy = new CutProxy(connection.getHosts.get(0).split(":")(1).toInt)
+    val clientTimeout = timeout.fold("")(bound => s"&timeoutMS=${bound.toMillis}")
+    val store = MongoStore.open(MongoEndpoint(s"mongodb://127.0.0.1:${proxy.port}/?replicaSet=${connection.getRequiredReplicaSetName}&directConnection=true$clientTimeout", db.name, None),
+      limits, "ponygirls-test")
+    try work(store, proxy) finally { store.close(); proxy.close() }
+  }
+
+  database.test("a lost snapshot reply does not repeat the read") { db =>
+    db.store().write(_.in("t").insert(row("a", 1)))
+    through(db, ServerSuite.Limits, None) { (store, proxy) =>
+      assertEquals(store.read(_.in("t").get("a")), Some(row("a", 1)))
+      val before = db.ran("find")
+      proxy.onReply("find")(throw new java.io.IOException("the fixture lost this find reply"))
+      assertEquals(kind(store.read(_.in("t").get("a"))), Some(MongoFailure.Kind.Unavailable))
+      assertEquals(db.ran("find") - before, 1L)
+    }
+  }
+
+  database.test("selecting and repeating a read share one client answer margin") { db =>
+    db.store().write(_.in("t").insert(row("a", 1)))
+    val limits = ServerSuite.Limits.copy(statement = 2.seconds, answerMargin = 1.second)
+    through(db, limits, None) { (store, proxy) =>
+      assertEquals(store.read(_.in("t").get("a")), Some(row("a", 1)))
+      val repeated = new CountDownLatch(1)
+      proxy.onReply("find")(Thread.sleep(1600))
+      proxy.onReply("find") { repeated.countDown(); Thread.sleep(2900) }
+      val started = System.nanoTime()
+      assertEquals(kind(store.read(_.in("missing").get("a"))), Some(MongoFailure.Kind.Unavailable))
+      val elapsed = (System.nanoTime() - started).nanos
+      assertEquals(repeated.getCount, 0L, "the pinned repeat was sent")
+      val clientBound = limits.statement + limits.answerMargin
+      assert(elapsed >= clientBound - 2.millis && elapsed < clientBound + 1.second, elapsed.toString)
+    }
+  }
+
+  private def expiresBeforeReply(store: MongoStore, proxy: CutProxy, bound: FiniteDuration, delay: FiniteDuration)(read: ReadUnit => Option[BsonDocument]): Unit = {
+    assertEquals(store.read(_.in("t").get("a")), Some(row("a", 1)))
+    proxy.onReply("find")(Thread.sleep(delay.toMillis))
+    val started = System.nanoTime()
+    val outcome = try Right(store.read(read)) catch { case failure: MongoFailure => Left(failure.kind) }
+    val elapsed = (System.nanoTime() - started).nanos
+    assertEquals(outcome, Left(MongoFailure.Kind.Unavailable), s"the delayed reply took $elapsed")
+    assert(elapsed >= bound - 2.millis && elapsed < delay, elapsed.toString)
+  }
+
+  database.test("a long query bound does not extend the store's client answer bound") { db =>
+    db.store().write(_.in("t").insert(row("a", 1)))
+    val limits = ServerSuite.Limits.copy(statement = 1.second, answerMargin = 500.millis)
+    through(db, limits, None) { (store, proxy) =>
+      expiresBeforeReply(store, proxy, limits.statement + limits.answerMargin, 3.seconds)(_.in("t").first(Query.all.within(5.seconds)))
+    }
+  }
+
+  database.test("a snapshot read honors a shorter positive timeoutMS on the endpoint") { db =>
+    db.store().write(_.in("t").insert(row("a", 1)))
+    val timeout = 1.second
+    through(db, ServerSuite.Limits, Some(timeout)) { (store, proxy) =>
+      expiresBeforeReply(store, proxy, timeout, 2.seconds)(_.in("t").get("a"))
+    }
+  }
+
+  database.test("a read aggregate cannot write to an output collection") { db =>
+    val store = db.store()
+    store.write(_.in("t").insert(row("a", 0)))
+    for (stage <- Vector("$out", "$merge")) {
+      assertEquals(kind(store.read(_.in("t").aggregate(List(Doc(stage -> Doc.text("output"))), None))), Some(MongoFailure.Kind.Fault))
+      assertEquals(db.rows("output"), Vector.empty)
+    }
   }
 
   database.test("every unit that starts after a writing unit returned reads its writes, through this store and another") { db =>
@@ -201,6 +322,10 @@ class MongoStoreSuite extends ServerSuite {
     store.write(_.in("t").insertAll((1 to 20000).map(n => Doc("_id" -> Doc.text(n.toString), "v" -> Doc.array((1 to 64).map(i => Doc.double(i.toDouble)))))))
     val slow = List[org.bson.conversions.Bson](Doc("$project" -> Doc("s" -> Doc("$similarityCosine" -> Doc.array(List(Doc.text("$v"), Doc.text("$v")))))), Doc("$sort" -> Doc("s" -> Doc.int(1))), Doc("$limit" -> Doc.int(1)))
     assertEquals(failureClass(store.read(_.in("t").aggregate(slow, Some(1.milli)))), Some(StorageFailureClass.UnitTooLong))
+    assertEquals(failureClass(store.read { unit =>
+      assert(unit.in("t").get("1").isDefined)
+      unit.in("t").aggregate(slow, Some(1.milli))
+    }), Some(StorageFailureClass.UnitTooLong))
     assertEquals(store.read(_.in("t").aggregate(slow, None)).size, 1)
   }
 

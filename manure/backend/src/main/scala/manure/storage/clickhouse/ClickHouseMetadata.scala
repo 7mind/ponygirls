@@ -94,10 +94,12 @@ private[clickhouse] final class MetadataWriting(unit: WritingUnit,projection: Se
   private def exists(id: String): Boolean = rows.get(Artifacts,id).nonEmpty
   private def store(row: Row): Unit = if !rows.get(row.kind,row.key).contains(row) then rows.put(row)
   private def clear(kind: String,start: String): Unit = allKeys(kind,start).toVector.foreach(rows.delete(kind,_))
-  def put(a: Artifact): Unit =
+  private[clickhouse] def putMetadata(a: Artifact): Unit =
     store(header(a))
     store(listed(a))
     store(text(Manifests,a.id,a.manifestJson))
+  def put(a: Artifact): Unit =
+    putMetadata(a)
     rows.kept(projection.put(projected,a))
   def delete(id: String): Boolean =
     if !exists(id) then false

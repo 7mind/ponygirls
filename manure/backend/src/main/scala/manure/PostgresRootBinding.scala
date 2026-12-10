@@ -1,7 +1,7 @@
 package manure
 
 import cats.effect.{IO,Resource}
-import manure.storage.postgres.PostgresPayloads
+import manure.storage.postgres.{PostgresPayloads,PostgresTransfer}
 import java.sql.Connection
 import ponygirls.runtime.{JdbcDatabase,Migration}
 import scala.util.Using
@@ -19,18 +19,26 @@ import scala.util.Using
   * transaction; the ledger's migrations are not part of it.
   */
 final class PostgresRootBinding(database: JdbcDatabase,transactions: JdbcTransactions,search: PostgresSearch) extends RootBindingStore:
-  private def schema: String =
-    val input = getClass.getResourceAsStream("/001_metadata.sql")
-    Require(input != null, "unavailable")
-    Using.resource(scala.io.Source.fromInputStream(input,"UTF-8"))(_.mkString)
-  def observe(): IO[RootOwnershipState] = transactions.transaction(PostgresRootSql.observe)
-  def migrate(): IO[Unit] = database.migrate("manure",List(Migration(1,"metadata-byte-exact",schema),Migration(2,"physical-root-binding","CREATE TABLE IF NOT EXISTS manure.root_owner(singleton boolean PRIMARY KEY CHECK(singleton),identity bytea NOT NULL)"),CatalogueProjection.migration,ExternalPasswords.migration,ArtifactMetadataProjection.migration,ArtifactValuesSchema.migration) ++ PostgresPayloads.migrations)
+  def observe(): IO[RootOwnershipState] = transactions.transaction { c =>
+    PostgresTransfer.requireActive(c)
+    PostgresRootSql.observe(c)
+  }
+  def migrate(): IO[Unit] = database.transaction(PostgresTransfer.requireActive) *> database.migrate("manure",PostgresRootBinding.migrations)
   def initialize(work: RootBindingUnit => Unit): IO[Unit] = transactions.transaction { c =>
+    PostgresTransfer.schemaLock(c)
+    PostgresTransfer.requireActive(c)
     work(new PostgresRootBindingUnit(c))
     search.initialize(c)
     ponygirls.auth.AccountSql.initialize(c)
     ponygirls.auth.ImperativeAccountSql.initialize(c)
   }
+
+private[manure] object PostgresRootBinding:
+  private def schema: String =
+    val input = getClass.getResourceAsStream("/001_metadata.sql")
+    Require(input != null, "unavailable")
+    Using.resource(scala.io.Source.fromInputStream(input,"UTF-8"))(_.mkString)
+  def migrations: List[Migration] = List(Migration(1,"metadata-byte-exact",schema),Migration(2,"physical-root-binding","CREATE TABLE IF NOT EXISTS manure.root_owner(singleton boolean PRIMARY KEY CHECK(singleton),identity bytea NOT NULL)"),CatalogueProjection.migration,ExternalPasswords.migration,ArtifactMetadataProjection.migration,ArtifactValuesSchema.migration) ++ PostgresPayloads.migrations
 
 private final class PostgresRootBindingUnit(c: Connection) extends RootBindingUnit:
   def adopt(binding: RootBinding): Unit = PostgresRootSql.adopt(c,binding.bytes)
@@ -61,6 +69,8 @@ final class PostgresRootMigration(config: Config,database: JdbcDatabase) extends
     work(PostgresRootSql.view(config,c))
   }
   def exclusive[A](work: RootMigrationUnit => A): IO[A] = database.transaction { c =>
+    PostgresTransfer.schemaLock(c)
+    PostgresTransfer.requireActive(c)
     PostgresRootSql.lock(c)
     work(new PostgresRootMigrationUnit(c,PostgresRootSql.view(config,c)))
   }

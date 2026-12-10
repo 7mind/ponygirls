@@ -151,23 +151,24 @@ final class SearchProjection(config: Config):
     CurrentWire.encode(wire.Artifact.codecJson,snapshot(a)),
     Json.fromValues(a.manifest.map(e => Json.fromString(e.path))),
     a.expiresAtSeconds.map(v => Json.fromString(SecretCodec.hex(Exact.timestamp(v)))).getOrElse(Json.Null)).noSpaces)
+  private[manure] def source(a: Artifact): SourceProjection =
+    val chunks = List(InputChunk("name",a.name,ChunkProvenance("name",None,None,None))) ++ a.manifest.zipWithIndex.map { (e,i) =>
+      InputChunk("path-" + i,e.path,ChunkProvenance("manifest-path",Some(e.path),None,None))
+    } ++ a.tags.zipWithIndex.map { (tag,i) => InputChunk("tag-" + i,tag,ChunkProvenance("tag",None,None,None)) } ++
+      a.hostname.map(value => InputChunk("hostname",value,ChunkProvenance("hostname",None,None,None))) ++
+      a.projectPath.map(value => InputChunk("project-path",value,ChunkProvenance("project-path",None,None,None)))
+    SourceProjection(a.id,version(a),chunks,
+      Vector(attribute("visibility",a.visibility.wire),attribute("kind",a.kind.wire),attribute("createdByUser",a.createdByUser)) ++
+        a.tags.map(tag => attribute(tagKey(tag),tag)) ++ a.hostname.map(attribute("hostname",_)) ++ a.projectPath.map(attribute("projectPath",_)),
+      Set(ManagementSearchPrincipal.all.value),true,false,a.expiresAtSeconds.map(EpochSeconds.fromDouble),owners=Set(a.createdByUser))
   /** Projects the artifact as it is stored: a ready one becomes the head of its source under [[version]], owned by its
     * creator, and its snapshot is kept for that version; in any other state the source is hidden. */
   def put(tx: SearchTxn,a: Artifact): Unit =
     if a.state != UploadState.Ready then tx.index.remove(a.id)
     else
-      val revision = version(a)
-      val chunks = List(InputChunk("name",a.name,ChunkProvenance("name",None,None,None))) ++ a.manifest.zipWithIndex.map { (e,i) =>
-        InputChunk("path-" + i,e.path,ChunkProvenance("manifest-path",Some(e.path),None,None))
-      } ++ a.tags.zipWithIndex.map { (tag,i) => InputChunk("tag-" + i,tag,ChunkProvenance("tag",None,None,None)) } ++
-        a.hostname.map(value => InputChunk("hostname",value,ChunkProvenance("hostname",None,None,None))) ++
-        a.projectPath.map(value => InputChunk("project-path",value,ChunkProvenance("project-path",None,None,None)))
-      val source = SourceProjection(a.id,revision,chunks,
-        Vector(attribute("visibility",a.visibility.wire),attribute("kind",a.kind.wire),attribute("createdByUser",a.createdByUser)) ++
-          a.tags.map(tag => attribute(tagKey(tag),tag)) ++ a.hostname.map(attribute("hostname",_)) ++ a.projectPath.map(attribute("projectPath",_)),
-        Set(ManagementSearchPrincipal.all.value),true,false,a.expiresAtSeconds.map(EpochSeconds.fromDouble),owners=Set(a.createdByUser))
-      tx.index.put(source)
-      tx.keepSnapshot(a.id,revision,CurrentWire.encode(wire.Artifact.codecJson,snapshot(a)).noSpaces)
+      val projected = source(a)
+      tx.index.put(projected)
+      tx.keepSnapshot(a.id,projected.version,CurrentWire.encode(wire.Artifact.codecJson,snapshot(a)).noSpaces)
   def remove(tx: SearchTxn,id: String): Unit = tx.index.remove(id)
   private[manure] def storedSnapshot(value: Json): wire.Artifact =
     val obj = value.asObject.getOrElse(throw DomainError("unavailable"))

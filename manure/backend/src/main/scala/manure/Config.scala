@@ -234,6 +234,8 @@ object Config:
   private val unusedDatabase = JdbcConfig("jdbc:postgresql://localhost:1/unused", "unused", Path.of("/dev/null"),
     JdbcLimits(1,0,1.second,1.second,1.second,1.second,1.second,1.second))
 
+  private[manure] def hasPostgres(config: Config): Boolean = config.database != unusedDatabase
+
   private def readStartWait(c: HCursor): FiniteDuration =
     DatabaseWait.startWait(default(c,"startWaitMs",DatabaseWait.defaultBound.toMillis)).getOrElse(throw DomainError("bad-envelope"))
 

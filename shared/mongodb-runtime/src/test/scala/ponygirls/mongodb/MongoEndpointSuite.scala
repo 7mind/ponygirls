@@ -4,6 +4,7 @@ import com.mongodb.{MongoException, MongoTimeoutException}
 import java.nio.file.Path
 import munit.FunSuite
 import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import scala.concurrent.duration.*
 
 final class MongoEndpointSuite extends FunSuite {
   private val base = "mongodb://localhost/?replicaSet=set"
@@ -68,6 +69,10 @@ final class MongoEndpointSuite extends FunSuite {
     assertEquals(failure.kind, MongoFailure.Kind.Unavailable)
     assertEquals(failure.origin, None)
     assertEquals(failure.getCause, null)
+  }
+
+  test("production permits 20 seconds for a statement, a 5-second answer margin and 45 seconds for a unit") {
+    assertEquals((MongoLimits.production.statement, MongoLimits.production.answerMargin, MongoLimits.production.unit), (20.seconds, 5.seconds, 45.seconds))
   }
 
   test("a connection failure during commit does not retain the driver's text") {
