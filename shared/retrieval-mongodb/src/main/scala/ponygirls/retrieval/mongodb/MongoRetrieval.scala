@@ -251,13 +251,14 @@ object MongoRetrieval {
   val Manifests = "retrieval_manifests"
   /** The database layout and the rule identities of its namespaces. */
   val Layouts = "retrieval_layout"
+  val Staged = "retrieval_staged"
   val AdmissionAccounts = "retrieval_admission_accounts"
   val AdmissionEdges = "retrieval_admission_edges"
   /** Every collection of the library with its indexes, as [[prepare]] makes them. A store that holds no document of
     * them holds nothing of an index. */
   val Collections: List[(String, List[Index])] = List(
     Sources -> List(Index("audience", Doc("ns" -> Doc.int(1), "audience" -> Doc.int(1)), unique = false), Index("queue", Doc("ns" -> Doc.int(1), "queue" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)),
-    Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil, AdmissionAccounts -> Nil,
+    Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil, Staged -> Nil, AdmissionAccounts -> Nil,
     AdmissionEdges -> List(Index("account", Doc("account" -> Doc.int(1)), unique = false)))
 
   /** The layout of the library's documents, independent of the namespace's lexical identity. */
