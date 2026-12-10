@@ -610,6 +610,38 @@ abstract class FilterRelationCases(form: SpaceForm) extends munit.FunSuite {
     try { answers(s,d,alpha,Set(mine),Set(mine,theirs),"the sharing revoked"); readers(Set(mine),Set(theirs,foreign),Set(theirs,foreign),"the sharing revoked") } finally s.share("b","a")
     answers(s,d,alpha,Set(mine,theirs),Set(mine,foreign,gone),"the groups again")
   }}}
+
+  test("FR2.R8, a wrong mark: the row of a session's published revision marked by hand, as no statement of the server marks one: the invariant's reading counts it; under a filter the session is in the statement of before and in neither relation, and the facets, the tag catalog, a lexical search for many matches and a search by meaning that ranks exactly leave it out, while a lexical search within its number of matches and the walk of the vector index, which test a row's session themselves, find it; without a filter every read finds it; the operator's unmarking of the rows that the reading counts changes that row alone, the reading is 0 and every read under the filter finds the session again") { archive { planted => door(planted.s) { d =>
+    val s=planted.s
+    val kept=planted.session("a","kept",said("alpha","main","01-10","red"))
+    planted.published("a",kept)
+    val lost=planted.session("a","lost",said("alpha","main","01-05"),said("alpha","main","01-10","red"))
+    planted.published("a",lost)
+    val (alpha,both)=(project("alpha"),Set(kept,lost))
+    answers(s,d,alpha,both,both,"before the wrong mark")
+    assertEquals(marked(s),Set((lost,1)))
+    // The wrong mark: the published revision's row. docs/operations.md says what it does and what an operator does.
+    assertEquals(s.db.transaction(c => Sql.exec(c,"UPDATE ch_revision_info SET superseded=true WHERE session_id=? AND revision=2",lost)),1)
+    assertEquals(broken(s),1L)
+    def search(index: PostgresSearch,text: String,mode: SearchMode,filter: SearchFilter): Set[UUID] =
+      index.search("a",SearchQuery(text,mode,filter,50,0),Option.when(mode!=SearchMode.Lexical)(east)).hits.map(_.session.id).toSet
+    val index=d.search(exactly._2)
+    // Under the filter the two relations lose the session, and so does what reads them.
+    assertEquals((truth(s,"a",alpha),admitted(s,"a",alpha,None),corpus(s,"a",alpha,None)),(both,Set(kept),Set(kept)),"under the filter: the statement of before, the relation and the corpus")
+    assertEquals((search(index,"",SearchMode.Semantic,alpha),search(index,"finding",SearchMode.Hybrid,alpha)),(Set(kept),Set(kept)),"under the filter: a search by meaning that ranks exactly")
+    for((ranking,value) <- rankings) assertEquals(search(d.search(value),"finding",SearchMode.Lexical,alpha),Set(kept),s"under the filter: lexical, $ranking")
+    assertEquals((facets(index,alpha,Set.empty),tags(index,alpha,Set.empty)),listed(index,Set(kept)),"under the filter: the facets and the tag catalog")
+    // What tests a row's session itself reads no mark, and finds it.
+    assertEquals((search(index,"finding",SearchMode.Lexical,alpha),search(d.search(walked._2),"",SearchMode.Semantic,alpha)),(both,both),"under the filter: a lexical search within its number of matches, and the walk")
+    // Without a filter every read finds it.
+    assertEquals((admitted(s,"a",none,None),corpus(s,"a",none,None),search(index,"",SearchMode.Semantic,none),search(index,"finding",SearchMode.Hybrid,none)),(both,both,both,both),"without a filter")
+    for((ranking,value) <- rankings) assertEquals(search(d.search(value),"finding",SearchMode.Lexical,none),both,s"without a filter: lexical, $ranking")
+    assertEquals((facets(index,none,Set.empty),tags(index,none,Set.empty)),listed(index,both),"without a filter: the facets and the tag catalog")
+    // The operator's unmarking of the rows that the reading counts (docs/operations.md): that row and no other.
+    assertEquals(s.db.transaction(c => Sql.exec(c,"UPDATE ch_revision_info r SET superseded=false FROM ch_sources s LEFT JOIN ch_generations g ON g.id=s.published WHERE s.id=r.session_id AND r.superseded AND (g.id IS NULL OR r.revision>=g.revision)")),1)
+    assertEquals((broken(s),marked(s)),(0L,Set((lost,1))))
+    answers(s,d,alpha,both,both,"after the operator's unmarking")
+  }}}
 }
 final class FilterRelationTest extends FilterRelationCases(SpaceForm.Text)
 final class FilterRelationPieceTest extends FilterRelationCases(SpaceForm.Piece)
