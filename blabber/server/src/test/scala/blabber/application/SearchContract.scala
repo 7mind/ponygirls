@@ -1,19 +1,20 @@
 package blabber.application
 
 import blabber.domain.*
-import blabber.retrieval.PartBounds
+import blabber.retrieval.{MessageProjection, PartBounds, SearchIndex}
 import blabber.storage.{ChatReads, ChatStore, ChatTransaction, Pending, PullRule, SessionPull}
 import blabber.support.*
 import blabber.support.Fixtures.*
 import blabber.support.SearchScenario.*
 import cats.effect.IO
 import cats.syntax.all.*
+import java.time.temporal.ChronoUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import ponygirls.retrieval.{CountScope, RetrievalMode, UnavailableReason}
+import ponygirls.auth.IndexingPolicy
+import ponygirls.retrieval.{CandidatePolicy, ChunkProvenance, CountScope, IndexingWorker, InputChunk, RetrievalError, RetrievalMode, SourceProjection, UnavailableReason}
 import scala.concurrent.duration.*
 
-/** Search on both stores, by words: the in-memory store has no embedding profile, as a server without an endpoint. What
-  * needs an endpoint or the library's tables is `storage.PostgresSearchSuite`. */
+/** Search across stores, by words and across a restart that enables indexing with an embedding profile. */
 trait SearchContract { self: ContractBase =>
   /** Every row of the table, by the common word: found or refused as the row says; `total` counts exactly what is found. */
   private def table(world: World, othersDirectAllowed: Boolean): IO[Unit] =
@@ -113,6 +114,54 @@ trait SearchContract { self: ContractBase =>
     named <- world.find(Alice, "harbour", room = Some(rooms.last), includeArchived = true)
     _ = assertEquals(named.total, 0L)
   } yield () }
+
+  test(s"the projection at start applies the current policy and profile to every retained message: what a first run under the answer off kept is found and embedded under it on [$label]") {
+    val off = IndexingPolicy(defaultEnabled = false, allowOptIn = false, allowOptOut = false)
+    val batchSize = 4
+    val leaseSeconds = 120
+    val pollInterval = 500.millis
+    def drain(worker: IndexingWorker): IO[Int] = worker.once.flatMap(worked => if (worked) drain(worker).map(_ + 1) else IO.pure(0))
+    run(adapter.searchRestart(off, IndexingPolicy.defaults, ScriptedEmbedding.space).use { (firstStore, next) =>
+      val embedding = new ScriptedEmbedding
+      for {
+        at <- IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS))
+        first <- World.create(firstStore.chat, firstStore.background, limits, PostLimiter.Capacity,
+          othersDirectAllowed = true, SearchSetup.lexical, at)
+        _ <- first.attach(Alice, "pi:a1", "api")
+        _ <- first.attach(Bob, "pi:b1", "reviewer")
+        _ <- first.post(Alice, "pi:a1", "harbour first run")
+        _ <- first.post(Bob, "pi:b1", "harbour first run for alice", to = Vector("alice/api"))
+        _ <- first.attach(Bob, "pi:b1", "reviewer", topic = Some("harbour topic"))
+        before <- first.find(Alice, "harbour")
+        _ = assertEquals(before.total, 0L)
+        storage <- next
+        restartedAt <- IO.realTimeInstant.map(_.truncatedTo(ChronoUnit.MILLIS))
+        world <- World.create(storage.chat, storage.background, limits, PostLimiter.Capacity, othersDirectAllowed = true,
+          SearchSetup(Some(embedding.client), CandidatePolicy.candidatesPerLeg, Projection), restartedAt)
+        index = storage.index.getOrElse(fail("a storage with a profile has the worker's index"))
+        worker = SearchIndex.worker(index, embedding.client, batchSize, leaseSeconds, pollInterval, world.time.now, _ => IO.unit)
+        _ <- world.search.reproject
+        lexical <- world.find(Alice, "harbour")
+        _ = assertEquals(lexical.total, 2L)
+        pending <- world.find(Alice, "harbour", RetrievalMode.Semantic)
+        _ = assertEquals((pending.total, pending.pending), (0L, 2L))
+        _ <- drain(worker)
+        semantic <- world.find(Alice, "harbour", RetrievalMode.Semantic)
+        _ = assertEquals((semantic.total, semantic.pending), (2L, 0L))
+        _ <- world.search.reproject
+        again <- drain(worker)
+        _ = assertEquals((again, embedding.sent.size), (0, 2))
+      } yield ()
+    })
+  }
+
+  check("U13-06: the library refuses one chunk more than the bound the configuration's check uses") { world =>
+    val chunks = (0 to MessageProjection.MaxSourceChunks).map(i => InputChunk(i.toString, "x", ChunkProvenance("body", None, Some(i), Some(i + 1)))).toList
+    world.store.transaction(_.indexSource(SourceProjection("bound/1", "v", chunks, Vector.empty, Set("r:bound"), true, false, None))).attempt.map {
+      case Left(refused: RetrievalError) => assertEquals(refused.code, "invalid")
+      case other => fail(s"the index did not refuse the oversized projection: $other")
+    }
+  }
 
   test(s"a search's query gives the id prefixes of the rooms it covers, one for each and no other: the named room; a member's rooms, the archived ones only where they are included; and every message of such a room has an id under its room's prefix [${label}]") {
     run(around(new WidenedIndexStore(_)).use { (store, index) => World.create(store, limits).flatMap { world =>

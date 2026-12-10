@@ -9,6 +9,7 @@ import java.time.Clock
 import ponygirls.auth.IndexingPolicy
 import ponygirls.auth.clickhouse.AccountKinds
 import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, KeyRange, OwnedServer, RecordingWire, TestDatabase}
+import ponygirls.retrieval.EmbeddingSpace
 import ponygirls.retrieval.clickhouse.ClickHouseRetrieval
 import ponygirls.runtime.AdmissionConfig
 import scala.concurrent.duration.*
@@ -65,6 +66,11 @@ object ClickHouseAdapter extends StoreAdapter {
   def migrated(indexing: IndexingPolicy, shape: StoreShape = Shape): Resource[IO, ClickHouseBlabberStorage] =
     database.flatMap(engine(_)).evalMap { engine => val built = storage(engine, NoAccounts, indexing, shape = shape); built.migrate.as(built) }
   def store(indexing: IndexingPolicy): Resource[IO, ChatStore] = migrated(indexing).map(_.chat)
+  def searchRestart(from: IndexingPolicy, to: IndexingPolicy, space: EmbeddingSpace): Resource[IO, (BlabberStorage, IO[BlabberStorage])] =
+    database.flatMap(engine(_)).evalMap { held =>
+      def opening(policy: IndexingPolicy) = ClickHouseBlabberStorage.opening(held, Fixtures.Projection, policy, NoAccounts, Shape, Admissions, StepHook.None)
+      opening(from).unprofiled.map(_ -> opening(to).profiled(space, _ => ()))
+    }
   /** The test store under the storage's steps and under every unit of work the case's service makes
     * ([[HeldSteps.held]]): the storage writes the acknowledgements of its pulls in steps, so a failure that a case
     * arms for a unit of work that may write meets a step, as on the legs of the test store. Nothing holds the

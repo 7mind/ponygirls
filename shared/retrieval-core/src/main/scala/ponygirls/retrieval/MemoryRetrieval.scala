@@ -1075,6 +1075,22 @@ object MemoryRetrieval {
       root=joint.finish()
       result
     }
+    private[retrieval] def inspection(namespace: String): MemoryRetrievalInspection = synchronized {
+      import MemoryRetrievalInspection as Snapshot
+      val state=root.namespaces.getOrElse(namespace,emptyNamespace)
+      val jobs=state.jobs.toVector.sortBy(_._1).map { (id,job) =>
+        Snapshot.Job(id,job.source,job.epoch,job.profile,job.run,job.state.toString,job.fence,job.attempts,job.leaseUntil,
+          job.notBefore,job.preferenceEpoch,job.accepted.map((ordinal,accepted) => ordinal -> Snapshot.Accepted(accepted.vector,accepted.digest)))
+      }
+      val generations=state.generations.toVector.sortBy(_._1).map { (id,generation) =>
+        Snapshot.Generation(id,generation.source,generation.version,generation.profile,generation.space,generation.owners,generation.chunkCount)
+      }
+      val publications=state.chunks.toVector.sortBy(_._1).map { (source,publication) =>
+        Snapshot.Publication(source,publication.generation,publication.profile,publication.chunks.map(chunk =>
+          Snapshot.Embedded(chunk.analyzed.chunk,chunk.analyzed.doc,chunk.vector)))
+      }
+      Snapshot(jobs,generations,publications)
+    }
     /** Structural snapshot for the contract's no-write assertions. */
     private[retrieval] def held(namespace: String): AnyRef = synchronized((lexicalRules.get(namespace),root.namespaces.get(namespace)))
     private[retrieval] def hasManifestDescriptionPage(token: DescriptionToken,first: Int): Boolean = synchronized {
