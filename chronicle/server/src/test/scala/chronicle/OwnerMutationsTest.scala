@@ -895,6 +895,26 @@ final class OwnerMutationsDummyTest extends OwnerMutationsContract(MemoryAdapter
     }
     assertEquals((answered,auth.groups(a).groups.map(group => (group.id,group.name))),(("the refusal of the outermost step",true,1),List((kept,"before the three steps"))))
   }}
+  test("profile switch refuses a superseded job fence overflow without changing the owner, jobs, continuation or receipt") { memory { initial =>
+    val old=ingested(initial,"a")
+    val seed=initial.under(EmbeddingSpaceCases.space(initial.config,"switch-overflow-space"))
+    val running=ArchiveStateFixtures.claim(seed,"a")
+    assertEquals(seed.continuations((running.jobId,running.runId))._1,old.jobId)
+    val queued=ingested(seed,"a")
+    seed.plant(queued.jobId)(_.copy(fence=Long.MaxValue))
+    val next=seed.config.copy(annotation=seed.config.annotation.copy(model="owner-profile-switch-overflow"))
+    val s=seed.under(next)
+    val auth=s.auth(next)
+    val a=session(auth,"a")._2
+    val plan=auth.previewOwnerProfileSwitch(a)
+    val request=OwnerProfileSwitch.Apply(UUID.randomUUID(),plan.targetProfile,plan.selectionHash)
+    def state = (s.queue.owners("a"),List(old.jobId,running.jobId,queued.jobId).map(id => (s.queueRow(id),s.run(id))),s.continuations,s.receipts("a"))
+    val before=state
+    val failure=intercept[StorageFailure](auth.applyOwnerProfileSwitch(a,request,Vector(AccountJson.actor("a"))))
+    assertEquals(StorageFailure.classOf(failure),Some(StorageFailureClass.Fault))
+    assertEquals(state,before)
+    assertEquals(refusal(auth.receipt(a,request.requestId)),Some(DomainError("not-found","receipt not found")))
+  }}
   test("in memory the hook that empties the store's sharing whole removes every member of every group of the owners' mutations with what the sharing hook gave, and each one removed advances the security epoch: nobody reads another's sessions any more; the groups and their open invitations stay; emptied again, when nothing is shared, it advances nothing") {
     val s=new MemoryStore(Fixtures.config())
     val (group,accepted,pending)=(UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID())

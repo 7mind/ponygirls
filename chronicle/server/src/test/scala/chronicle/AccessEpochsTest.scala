@@ -125,6 +125,52 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
       }.unsafeRunSync()
     }
   }
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.Publications)("separate archive reads and claims do not see an indexing change inside an account write that rolls back") { store { s =>
+    import ponygirls.auth.{IndexingChoice,IndexingService}
+    val archive=s.archive
+    val published=archive.ingest("a",revision(source(),0,question))
+    val indexed=ArchiveStateFixtures.published(s,claim(s,"a"))
+    assert(indexed.generationId.nonEmpty)
+    val queued=archive.ingest("a",revision(source(),0,question))
+    s.chooseIndexing("a",false)
+    val plain=ContentView(indexed.revision,None)
+    val before=(epochs(s),s.queueRow(queued.jobId))
+    def seen[A](work: => A): Option[A] = try Some(work) catch { case _: IllegalStateException => None }
+    def take() = archive.claim(s.catalog.knownProfiles,ClaimScope.Owner("a"),300)
+    assertEquals((archive.session("a",published.sessionId).view,take()),(plain,None))
+    final class Abandoned extends RuntimeException
+    intercept[Abandoned] {
+      s.accounts.write { unit =>
+        unit.accounts.indexing(IndexingService.Chronicle,s.config.indexingPolicy).setChoice("a",IndexingChoice.Enable)
+        val read=seen(archive.session("a",published.sessionId).view)
+        val selected=seen(archive.readSession("a",published.sessionId,None).session.view)
+        val taken=seen(take().map(_.jobId))
+        assert(read.forall(_==plain) && selected.forall(_==plain) && taken.forall(_.isEmpty),s"observed pending writes: $read, $selected, $taken")
+        throw new Abandoned
+      }
+    }
+    assertEquals((epochs(s),s.queueRow(queued.jobId)),before)
+    assertEquals((archive.session("a",published.sessionId).view,take()),(plain,None))
+  }}
+  on(StorePart.Accounts,StorePart.Content,StorePart.Jobs,StorePart.Publications)("after deploying a new default, indexing writes and claims agree with that default and its preference epochs") { store { seed =>
+    val published=seed.archive.ingest("a",revision(source(),0,question))
+    val indexed=ArchiveStateFixtures.published(seed,claim(seed,"a"))
+    assert(indexed.generationId.nonEmpty)
+    val queued=seed.archive.ingest("a",revision(source(),0,question))
+    val next=seed.config.copy(indexingPolicy=seed.config.indexingPolicy.copy(defaultEnabled=false))
+    val s=seed.under(next)
+    def eligibility = { val owner=s.queue.owners("a"); (owner.allowed,owner.indexingEpoch) }
+    def take() = s.archive.claim(s.catalog.knownProfiles,ClaimScope.Owner("a"),300)
+    assertEquals(eligibility,(false,0L))
+    assertEquals(take(),None)
+    assertEquals(s.archive.session("a",published.sessionId).view,ContentView(indexed.revision,None))
+    leaves(s,"an explicit choice identical to the new default")(s.chooseIndexing("a",false))
+    assertEquals(eligibility,(false,0L))
+    switches(s,"a choice that changes the new default")(s.chooseIndexing("a",true))
+    assertEquals(eligibility,(true,1L))
+    assertEquals(s.archive.session("a",published.sessionId).view,indexed)
+    assertEquals(take().map(c => (c.jobId,c.indexingEpoch)),Some((queued.jobId,1L)))
+  }}
   on(StorePart.Content,StorePart.Jobs,StorePart.Publications)("a staged generation that the maintenance removes advances the security epoch and leaves the indexing epoch") { store { s =>
     val archive=s.archive
     val receipt=archive.ingest("a",revision(source(),0,question))

@@ -38,9 +38,8 @@ import ponygirls.auth.{AccountCredential,AccountEffects,AccountFailure,AccountGr
   * the work of an open unit begins is refused ([[MemoryAccountUnits.nested]]), whichever the two are: a unit that
   * may write, one that only reads, the accounts' part of a start, the count of the imperative accounts or an epoch
   * read. PostgreSQL instead runs the read as a transaction of its own, which reads what ended units wrote.
-  * What the library tells of a unit (`installing`, each session's end) runs inside the unit that raised it and
-  * begins none. The archive's hooks (`disable`, `enable`, and any other that writes a user's row) are no units:
-  * called by the thread of an open unit they act inside it, so a case does not call them from a unit's work.
+  * A separate archive call is refused inside a write, so it cannot return unfinished rows. What the library tells
+  * of a unit (`installing`, each session's end) runs inside the unit that raised it and begins none.
   *
   * A view of a unit is the unit's ([[AccountUnits]], ''The views of a unit''): once the unit has ended, because its
   * work returned or threw or because an activation of it was refused, every member of the view is refused
@@ -81,18 +80,23 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   import MemoryAccountUnits.*
   private val rows=new MemoryAccountRows(clock)
   private def users: mutable.LinkedHashMap[String,User] = archive.users
-  /** Whether a unit is open on the archive: begun and not ended. Read and written under the archive's lock. */
-  private var open=false
+  private enum OpenUnit { case Read, Write }
+  /** The open unit, if any. Read and written under the archive's lock. */
+  private var open=Option.empty[OpenUnit]
+  private[memory] def refuseArchiveCallDuringWrite(): Unit =
+    if(open.contains(OpenUnit.Write)) throw new IllegalStateException(nested)
   /** One unit at a time, and none inside another: every kind of unit runs through here (a unit that may write, one
     * that only reads, the accounts' part of a start, the count of the imperative accounts). Under the archive's lock
     * a unit of another thread waits for the open one; the lock is reentrant, so a unit that the open unit's own
     * thread begins would run inside it, and is refused instead ([[MemoryAccountUnits.nested]]). The refusal leaves
     * the open unit open; a unit is no longer open once its work returned or threw. */
-  private def alone[A](unit: => A): A = archive.locked {
-    if(open) throw new IllegalStateException(nested)
-    open=true
-    try unit finally open=false
+  private def alone[A](kind: OpenUnit)(unit: => A): A = archive.locked {
+    if(open.nonEmpty) throw new IllegalStateException(nested)
+    open=Some(kind)
+    try unit finally open=None
   }
+  private def reading[A](work: => A): A = alone(OpenUnit.Read)(work)
+  private def writing[A](work: => A): A = alone(OpenUnit.Write)(work)
   /** What the library is told in a unit: each session the unit removes advances the security epoch. */
   private def effects(installation: () => Unit): AccountEffects = new AccountEffects {
     def installing(): Unit = installation()
@@ -118,7 +122,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       * the unit has failed by it. None in a unit that attempts no step. */
     def unnamed: Option[Throwable] = None
     // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
-    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),archive.indexingPreferences,() => live())
+    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),() => archive.indexingPreferences,() => live())
     override def accounts: AccountStore = { live(); store }
     // One unit at a time: a shared row, a taken row and the mutex have nothing to take.
     def shared(user: String): Boolean = enabled(user)
@@ -215,16 +219,16 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       if(view.refused) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(unkept))
       answer
     }) finally view.end()
-  def write[A](work: AccountUnit => A): A = alone(unit(new Writing)(work))
-  def read[A](work: AccountReading => A): A = alone { val view=new Reading; try work(view) finally view.end() }
+  def write[A](work: AccountUnit => A): A = writing(unit(new Writing)(work))
+  def read[A](work: AccountReading => A): A = reading { val view=new Reading; try work(view) finally view.end() }
 
   // OwnerMutations: a unit of an owner's mutations, and the units that only read beside them.
-  def mutate[A](owner: String)(work: OwnerUnit => A): A = alone(unit(new Owning(owner)) { view => view.mutex(owner); work(view) })
+  def mutate[A](owner: String)(work: OwnerUnit => A): A = writing(unit(new Owning(owner)) { view => view.mutex(owner); work(view) })
   /** A unit that only reads in which the caller's credential is judged first, by the unit's reading of the accounts. */
-  private def judging[A](judged: AccountReading => Unit)(read: => A): A = alone { val view=new Reading; try { judged(view); read } finally view.end() }
-  def groups(user: String): GroupsResult = alone(archive.owned.listed(user))
-  def receipt(owner: String,request: UUID): Result = alone(archive.owned.receipt(owner,request).fold(throw OwnerMutations.noReceipt)(_.answered))
-  def retryFailedPlan(owner: String): RetryFailedPlan = alone(archive.retryFailedPlan(owner))
+  private def judging[A](judged: AccountReading => Unit)(read: => A): A = reading { val view=new Reading; try { judged(view); read } finally view.end() }
+  def groups(user: String): GroupsResult = reading(archive.owned.listed(user))
+  def receipt(owner: String,request: UUID): Result = reading(archive.owned.receipt(owner,request).fold(throw OwnerMutations.noReceipt)(_.answered))
+  def retryFailedPlan(owner: String): RetryFailedPlan = reading(archive.retryFailedPlan(owner))
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = judging(judged)(archive.reindexPlan(owner))
   def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = judging(judged)(archive.profileSwitchPlan(owner))
   def reindexStatus(owner: String,request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = judging(judged)(archive.reindexStatus(owner,request))
@@ -232,7 +236,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   /** The accounts' part of a start's first phase, inside the phase and under the archive's lock: `phase` as one
     * unit, with the library's rows as it found them when it throws. The archive puts back what is its own. A start
     * that the work of an open unit begins is refused here, before its phase changed anything. */
-  def phase[A](work: => A): A = alone(archive.atomic(rows.unit(work)))
+  def phase[A](work: => A): A = writing(archive.atomic(rows.unit(work)))
   /** A start's installation of the declared users and of the configured tokens, the library's, as
     * PostgresLifecycle makes it: the switch of the imperative accounts and the tokens are read here, before a user
     * is written; the installation refuses what it refuses with the start's one text; in its `installing` the
@@ -263,8 +267,8 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     }
   }
   /** The first diagnostic: the library's count, a unit that only reads. */
-  def activeImperative(): Int = alone(rows.reads(ChronicleAccounts.rules).activeImperativeUsers())
-  def imperativeSealedByAnotherKey(keyId: String): Int = alone(MemoryAccountLifecycle.imperativeAccountsSealedByAnotherKey(rows,keyId))
+  def activeImperative(): Int = reading(rows.reads(ChronicleAccounts.rules).activeImperativeUsers())
+  def imperativeSealedByAnotherKey(keyId: String): Int = reading(MemoryAccountLifecycle.imperativeAccountsSealedByAnotherKey(rows,keyId))
 }
 object MemoryAccountUnits {
   /** The store's failure of a unit whose work returned after an activation of it was refused: what the unit's call
@@ -286,7 +290,7 @@ object MemoryAccountUnits {
     def atomic[A](work: => A): A
     /** A change of the security epoch's list took effect. */
     def secured(): Unit
-    def indexingPreferences(policy: IndexingPolicy): IndexingPreferences
+    def indexingPreferences: IndexingPreferences
     /** The owner has a target: the catalog's preferred profile when it had none. */
     def targeted(owner: String): Unit
 
@@ -321,7 +325,7 @@ object MemoryAccountUnits {
     * passes on to the store over the rows, but for the owners' indexing preferences, which this archive keeps itself
     * and not in the library's rows. The sessions it gives ask the same. The imperative core it gives is the library's
     * own object and asks nothing itself: it reaches the unit through the sessions it is given. */
-  private final class UnitStore(store: AccountStore,chronicleIndexing: IndexingPolicy => IndexingPreferences,asked: () => Unit) extends AccountStore {
+  private final class UnitStore(store: AccountStore,chronicleIndexing: () => IndexingPreferences,asked: () => Unit) extends AccountStore {
     def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = { asked(); store.directory(settings,declared) }
     def activeImperativeUsers(): Int = { asked(); store.activeImperativeUsers() }
     def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = { asked(); store.browser(users,secret) }
@@ -343,7 +347,7 @@ object MemoryAccountUnits {
       { asked(); store.imperative(settings,declared,directory,derived,clock,record) }
     def indexing(service: IndexingService,policy: IndexingPolicy): IndexingPreferences = {
       asked()
-      val preferences=if(service==IndexingService.Chronicle) chronicleIndexing(policy) else store.indexing(service,policy)
+      val preferences=if(service==IndexingService.Chronicle) chronicleIndexing() else store.indexing(service,policy)
       new IndexingPreferences {
         def lock(owner: String): Unit = { asked(); preferences.lock(owner) }
         def get(owner: String): IndexingPreference = { asked(); preferences.get(owner) }

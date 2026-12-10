@@ -255,7 +255,7 @@ trait ContractStore extends QueueHooks with ActivityHooks with UploadHooks {
     * the same archive. The start is one of what `declared` declares ([[declaration]]); a start that is refused fails
     * the call. PostgreSQL: a second store on the same database, on a pool of its own that is closed with the case;
     * the store it was asked of stays the process of its own configuration, beside it. In memory the archive is one
-    * process at a time: from that start on it executes the profiles that `declared` declares, for every store object
+    * process at a time: from that start it uses the profiles and indexing default of `declared` for every store object
     * of the case, and the returned one names them (`config`, `catalog`). So a case asks the returned store for what
     * the process under `declared` does, and an earlier one only for what a process of another configuration can
     * still try (a write under a claim it took). */

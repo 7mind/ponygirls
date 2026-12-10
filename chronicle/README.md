@@ -266,7 +266,9 @@ savepoint. A throw restores the entry state. Uploads return their explicitly rec
 only then raise them to the caller. A failed claim take leaves the earlier supersession unit committed. A failed
 publication batch keeps none of that batch, including text vectors and references, but leaves earlier completed
 parts staged and does not publish them. Read admission can reenter the archive, so the session
-reads retain immutable values before the callback. Epoch reads refuse a nested account unit. Worker holds bound lock acquisition by
+reads retain immutable values before the callback. Separate archive calls refuse to enter an open account write, and
+epoch reads refuse any nested account unit. A deployment start installs its indexing default beside its profiles, so
+account writes, reads and claims use the same default. Worker holds bound lock acquisition by
 the caller’s deadline and undo a record if its unit runs out of time before commit. Collector progress still has its own lock, so Activity cannot promise a
 joint snapshot.
 Synthetic sharing, seeded Activity/hints, planted rows and lineage, observers, injected failures and the controllable
