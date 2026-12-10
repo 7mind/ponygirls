@@ -5,7 +5,28 @@ import chronicle.storage.memory.*
 import java.lang.reflect.{InvocationTargetException,Proxy}
 import java.util.UUID
 
-final class MemoryPublicationPiecesTest extends PublicationPiecesContract(MemoryPublicationPiecesFixture)
+final class MemoryPublicationPiecesTest extends PublicationPiecesContract(MemoryPublicationPiecesFixture) {
+  import PublicationPieces.*
+
+  test("the plain memory archive in either joined callback exposes the published piece") {
+    val config=Fixtures.config()
+    val catalog=IndexProfileCatalog.current(config)
+    val clock=new StoreClock(MemoryStore.start)
+    val store=new MemoryStorage(config,catalog,clock,UploadPolicy.production,
+      RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
+    store.lifecycle.start(ArchiveDeclaration.of(config,catalog),_ => ())
+    val (target,chunk)=PublicationPiecesContract.publishOne(store.archive,config,List(1.0,0.0,0.0))
+    def read(archive: MemoryArchive): Vector[Piece] = {
+      val reader=archive.publicationPieces
+      reader.pieces(reader.plan(target),0,1,Selection.Whole)
+    }
+    val readJoined=store.searchUnits.readJoined((archive,_,_,_) => read(archive))
+    val writeJoined=store.searchUnits.writeJoined((archive,_,_,_) => read(archive))
+    val pin=SessionProjection.PiecePin(SessionProjection.PieceLocation(target.generation,0),Some(0))
+    assertEquals(readJoined,Vector(Piece(0,chunk.id,SessionProjection.Piece(pin,chunk),VectorBits.Text(Vector(0x3c00.toShort,0.toShort,0.toShort)))))
+    assertEquals(writeJoined,readJoined)
+  }
+}
 
 private object MemoryPublicationPiecesFixture extends PublicationPiecesContract.Backend {
   import PublicationPieces.*
@@ -35,7 +56,7 @@ private object MemoryPublicationPiecesFixture extends PublicationPiecesContract.
       currentChecks=Some(0)
       try publishProblems(claim,rows) finally currentChecks=None
     }
-    def read[A](work: PublicationPieces => A): A = locked(work(publications.publicationPieces))
+    def read[A](work: PublicationPieces => A): A = locked(work(publicationPieces))
     def sweep(): Unit = sweepStaged.unsafeRunSync()
     def legacy(plan: Plan): Vector[Piece] = locked {
       chunksOf(plan.publication.generation).iterator.zipWithIndex.map { (indexed,ordinal) =>
@@ -51,7 +72,7 @@ private object MemoryPublicationPiecesFixture extends PublicationPiecesContract.
       val key=publications.vectorReferences(zero)
       val old=publications.textVectors(key)
       publications.textVectors(key)=List.fill(old.size)(0.0)
-      try work(publications.publicationPieces) finally { publications.vectorReferences(absent)=lost; publications.textVectors(key)=old }
+      try work(publicationPieces) finally { publications.vectorReferences(absent)=lost; publications.textVectors(key)=old }
     }
   }
 }

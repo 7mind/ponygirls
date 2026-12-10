@@ -4,8 +4,9 @@ import chronicle.*
 import java.util.UUID
 
 /** Under the archive lock. A page copies only its own rows; seeking into the existing published linked list costs
-  * O(first). Staged tag pages stream the logical sequence (O(count) scans, at most limit tags retained), since memory
-  * does not maintain a staged tag index. Published tag pages scan the existing tag index with the same bounded heap. */
+  * O(first). Staged tag pages stream the logical sequence (one scan per page, at most limit + 1 keys retained), since memory
+  * does not maintain a staged tag index. Parent tags contribute keys even when removed. Published tag pages scan
+  * the existing tag index with the same bounded accumulator. */
 private[memory] final class MemoryPublicationPieces(publications: MemoryPublications,archive: MemoryPublications.Archive) extends PublicationPieces {
   import PublicationPieces.*
   import MemoryPublicationPieces.*
@@ -106,22 +107,29 @@ private[memory] final class MemoryPublicationPieces(publications: MemoryPublicat
     val stored=archive.stored(snapshot.profile)
     rows(plan,stage,first,end,selection).map(projected(_,stored)).toVector
   }
-  def tags(plan: Plan,after: Option[String],limit: Int): Vector[String] = {
+  def tags(plan: Plan,after: Option[String],limit: Int): TagPage = {
     tagLimit(limit)
     val (_,stage)=checked(plan)
-    val tags=stage match {
-      case None => publications.tagCounts.get(plan.publication.lineage.get.id).iterator.flatMap(_.keysIterator)
-      case Some(_) => rows(plan,stage,0,plan.count,Selection.Whole).flatMap(_.chunk.tags)
-    }
-    val kept=new java.util.TreeSet[String](TextOrder.codePoints)
-    tags.foreach { tag =>
-      if(after.forall(bound => TextOrder.codePoints.compare(tag,bound)>0) && (kept.size<limit || TextOrder.codePoints.compare(tag,kept.last)<0)) {
-        kept.add(tag)
-        if(kept.size>limit) kept.pollLast()
+    def counted(pin: SessionProjection.LineagePin): Iterator[String] = publications.tagCounts.get(pin.id).iterator.flatMap(_.keysIterator)
+    val kept=new java.util.TreeMap[String,Boolean](TextOrder.codePoints)
+    val lookahead=limit.toLong+1
+    def offer(tag: String,survives: Boolean): Unit = {
+      if(after.forall(TextOrder.codePoints.lt(_,tag))) {
+        if(kept.containsKey(tag)) { if(survives) kept.put(tag,true) }
+        else if(kept.size<lookahead || TextOrder.codePoints.lt(tag,kept.lastKey)) {
+          kept.put(tag,survives)
+          if(kept.size>lookahead) kept.pollLastEntry()
+        }
       }
     }
+    stage match {
+      case None => counted(plan.publication.lineage.get).foreach(offer(_,true))
+      case Some(_) =>
+        plan.parent.iterator.flatMap(_.lineage).flatMap(counted).foreach(offer(_,false))
+        rows(plan,stage,0,plan.count,Selection.Whole).flatMap(_.chunk.tags).foreach(offer(_,true))
+    }
     import scala.jdk.CollectionConverters.*
-    kept.iterator.asScala.toVector
+    tagPage(kept.entrySet.iterator.asScala.map(value => (value.getKey,value.getValue)).toVector,limit)
   }
   def facts(plan: Plan): Facts = {
     val (snapshot,stage)=checked(plan)

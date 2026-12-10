@@ -4,7 +4,30 @@ import cats.effect.unsafe.implicits.global
 import chronicle.api.Chunk
 import java.util.UUID
 
-final class PostgresPublicationPiecesTest extends PublicationPiecesContract(PostgresPublicationPiecesFixture)
+final class PostgresPublicationPiecesTest extends PublicationPiecesContract(PostgresPublicationPiecesFixture) {
+  import PublicationPieces.*
+
+  test("a published piece under an unregistered profile still reads the stored Float32 row bits") {
+    val config=Fixtures.config()
+    PostgresAdapter.database(config,SpaceForm.Piece) { store =>
+      val (target,chunk)=PublicationPiecesContract.publishOne(store.archive,config,List(0.125,-0.5,0.875))
+      val unregistered=Wire.hash("legacy piece profile")
+      store.db.transaction { c =>
+        assertEquals(StoredVector.ofProfile(c,unregistered),None)
+        assertEquals(Sql.exec(c,"UPDATE ch_generations SET profile=? WHERE id=?",unregistered,target.generation),1)
+      }
+      assertEquals(store.archive.pageChunks("a",target.source,0,1,None).chunks,List(chunk))
+      store.db.transaction { c =>
+        val reader=new PostgresPublicationPieces(c)
+        val plan=reader.plan(target)
+        val page=reader.pieces(plan,0,1,Selection.Whole)
+        assertEquals(page.map(_.value.chunk),Vector(chunk))
+        assertEquals(page.map(_.vector),Vector(VectorBits.Piece(Vector(0x3e000000,0xbf000000,0x3f600000))))
+        assertEquals(reader.facts(plan),Facts(page.head.encodedBytes,0,0,0))
+      }
+    }
+  }
+}
 
 private object PostgresPublicationPiecesFixture extends PublicationPiecesContract.Backend {
   import PublicationPieces.*

@@ -19,8 +19,11 @@ private[chronicle] trait PublicationPieces {
   /** The window [first, first+limit) of logical slots, clipped at count. Fresh skips inherited slots inside the
     * window, so even an empty Fresh page advances by the slot width, not by the number of pieces returned. */
   def pieces(plan: Plan,first: Int,limit: Int,selection: Selection): Vector[Piece]
-  /** Distinct generated tags in Unicode scalar order, strictly after the cursor (None starts at the beginning). */
-  def tags(plan: Plan,after: Option[String],limit: Int): Vector[String]
+  /** Advance across up to `limit` distinct tag keys in Unicode scalar order, strictly after `after` (None starts at the
+    * beginning), and return only the surviving generated tags. An incremental candidate also examines parent tags
+    * it removes. Use `page.next`, not the last returned tag, to continue: even an empty page can have a continuation.
+    * Only `next=None` means end-of-stream. Both stores use this page shape. */
+  def tags(plan: Plan,after: Option[String],limit: Int): TagPage
   /** Exact facts (not estimates), computed in bounded pages without retaining the pieces. */
   def facts(plan: Plan): Facts
 }
@@ -68,6 +71,7 @@ private[chronicle] object PublicationPieces {
     def encodedBytes: Long = Wire.encode(Chunk.codecJson,value.chunk).noSpaces.getBytes(UTF_8).length.toLong + vector.bytes +
       pieceEnvelopeBytes + value.pin.rankingOrdinal.fold(0)(_ => presentRankingBytes)
   }
+  final case class TagPage(tags: Vector[String],next: Option[String])
   final case class Facts(largestPieceBytes: Long,absent: Int,nonFinite: Int,zero: Int)
 
   def stale(): Nothing = throw DomainError("stale-publication","the named publication state is no longer available")
@@ -77,6 +81,10 @@ private[chronicle] object PublicationPieces {
     math.min(first.toLong+limit,count.toLong).toInt
   }
   def tagLimit(limit: Int): Unit = Check(limit>0,"invalid","a publication tag page needs a positive limit")
+  def tagPage(keys: Vector[(String,Boolean)],limit: Int): TagPage = {
+    val (examined,remaining)=keys.splitAt(limit)
+    TagPage(examined.collect { case (tag,true) => tag },Option.when(remaining.nonEmpty)(examined.last._1))
+  }
 
   /** The complement of the switch's own piece intervals, clipped to the logical count. */
   def cover(count: Int,own: Iterator[(Long,Long)]): Vector[Range] = {

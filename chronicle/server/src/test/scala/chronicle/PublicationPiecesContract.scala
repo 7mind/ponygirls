@@ -20,6 +20,18 @@ private[chronicle] object PublicationPiecesContract {
     def damaged[A](absent: UUID,zero: UUID)(work: PublicationPieces => A): A
   }
   trait Backend { def use(config: Config,form: SpaceForm)(work: Fixture => Unit): Unit }
+
+  /** A real publication by the archive, for the adapter-specific read boundary cases. */
+  def publishOne(archive: SessionArchive & SessionReads,config: Config,vector: List[Double]): (PublicationPieces.Target.Published,Chunk) = {
+    val owner="a"
+    val text="one publication piece"
+    val message=PublicationFixtures.message("m0",0,text)
+    val receipt=archive.ingest(owner,PublicationFixtures.request(List(message)))
+    val claim=archive.claim(Set(config.profile),ClaimScope.Owner(owner),Worker.Leases.production.lease.toSeconds.toInt).get
+    val chunk=Chunk(UUID.randomUUID(),receipt.sessionId,text,"one piece",List("one"),List(Span(message.id,0,text.length)),0.0)
+    Check(archive.publish(claim,List(IndexedChunk(chunk,vector))),"test","fixture publication did not switch")
+    (PublicationPieces.Target.Published(receipt.sessionId,archive.session(owner,receipt.sessionId).view.generationId.get),chunk)
+  }
 }
 
 abstract class PublicationPiecesContract(backend: PublicationPiecesContract.Backend) extends munit.FunSuite {
@@ -66,14 +78,16 @@ abstract class PublicationPiecesContract(backend: PublicationPiecesContract.Back
   }
   private def page(f: StoreFixture,plan: Plan,size: Int,selection: Selection): Vector[Piece] =
     (0 until plan.count by size).iterator.flatMap(first => f.read(_.pieces(plan,first,size,selection))).toVector
-  private def tags(f: StoreFixture,plan: Plan): Vector[String] = {
+  private def tags(f: StoreFixture,plan: Plan): Vector[String] = tags(f,plan,1)
+  private def tags(f: StoreFixture,plan: Plan,size: Int): Vector[String] = {
     val out=Vector.newBuilder[String]
     var after=Option.empty[String]
-    var next=f.read(_.tags(plan,after,1))
-    while(next.nonEmpty) {
-      assertEquals(next.size,1)
-      assert(after.forall(tag => TextOrder.codePoints.lt(tag,next.head)),"tag pages must advance")
-      out++=next; after=next.lastOption; next=f.read(_.tags(plan,after,1))
+    var more=true
+    while(more) {
+      val next=f.read(_.tags(plan,after,size))
+      assert(next.tags.size<=size)
+      next.next.foreach(key => assert(after.forall(TextOrder.codePoints.lt(_,key)),"tag pages must advance"))
+      out++=next.tags; after=next.next; more=after.nonEmpty
     }
     out.result()
   }
@@ -190,12 +204,37 @@ abstract class PublicationPiecesContract(backend: PublicationPiecesContract.Back
             assertNotEquals(whole(3*windowSize+2).id,old(3*windowSize+1).id)
           }
           val generated=revision match { case 1 => Vector("base","old"); case 2 => Vector("base","new","old"); case 3 => Vector("base","new","third") }
+          if(revision==3)
+            assertEquals(f.read(_.tags(plan,Some("new"),1)),TagPage(Vector.empty,Some("old")),"a removed key advances the cursor, not the result")
           assertEquals(tags(f,plan),generated)
           val installed=switched(f,claim,rows,plan,whole,generated)
           previous.foreach((old,_) => stale(f.read(_.pieces(old,0,1,Selection.Whole))))
           previous=Some((installed,whole))
           true
         }
+      }
+    }
+  }
+
+  test("incremental tag pages advance when every delta overlaps a parent tag") {
+    val c=config
+    backend.use(c,SpaceForm.Piece) { f =>
+      val distinct=2*windowSize+3
+      def label(position: Int): String = f"tag${position%distinct}%04d"
+      def messages(count: Int): List[Message] = List.tabulate(count)(i => message(s"n$i-${label(i)}",i,s"piece $i"))
+      val first=request(messages(distinct))
+      f.archive.ingest(owner,first)
+      run(f,c,onePerMessage,offered)((claim,rows,_) => f.archive.publishProblems(claim,rows))
+      f.archive.ingest(owner,request(messages(2*distinct),Some(first.source),1))
+      run(f,c,onePerMessage,offered) { (claim,rows,_) =>
+        val plan=staged(f,claim,rows)
+        assert(plan.parent.nonEmpty)
+        // Every one of the parent's distinct tags acquires a piece; the append introduces no new key.
+        val expected=Vector.tabulate(distinct)(label)
+        assertEquals(f.read(_.tags(plan,None,1)),TagPage(expected.take(1),expected.headOption))
+        assertEquals(tags(f,plan,7),expected)
+        assert(f.archive.publishProblems(claim,rows))
+        true
       }
     }
   }

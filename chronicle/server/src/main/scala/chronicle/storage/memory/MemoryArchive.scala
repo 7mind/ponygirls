@@ -932,6 +932,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   def publicationParent(c: Claim): Option[PublicationParent] = locked(publications.parent(c))
   /** What the publications read and change of this archive (MemoryPublications.Archive). */
   protected def makePublications(archive: MemoryPublications.Archive): MemoryPublications = new MemoryPublications(config,archive)
+  /** Opens a read-only publication view. The caller holds this archive's lock. */
+  private[chronicle] def publicationPieces: PublicationPieces = publications.publicationPieces
   protected lazy val publications=makePublications(new MemoryPublications.Archive {
     def unit[A](work: => A): A = atomic(work)
     def current(claim: Claim): Boolean = valid(claim)

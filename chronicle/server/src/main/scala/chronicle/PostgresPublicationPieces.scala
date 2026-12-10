@@ -90,7 +90,10 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
     val end=until(first,limit,plan.count); val snapshot=checked(plan)
     val ranges=windows(plan,first,end,selection).toVector
     if(ranges.isEmpty) Vector.empty else {
-      val stored=StoredVector.ofProfile(c,snapshot.profile).getOrElse(throw DomainError("internal","publication profile is not registered"))
+      val stored=StoredVector.ofProfile(c,snapshot.profile).getOrElse {
+        // As in PassageStorage, pre-registry publications stored their vectors on the piece rows.
+        if(snapshot.staged.isEmpty) StoredVector.Piece else throw DomainError("internal","publication profile is not registered")
+      }
       val (bytes,refs)=stored match {
         case StoredVector.Piece => ("vector_send(ch.embedding)","")
         case text: StoredVector.Text => ("halfvec_send(v.embedding)",s"LEFT JOIN ${text.pieces} ref ON ref.chunk=ch.id LEFT JOIN ${text.vectors} v ON v.owner=ref.owner AND v.text_key=ref.text_key")
@@ -118,27 +121,30 @@ private[chronicle] final class PostgresPublicationPieces(c: Connection) extends 
     }
   }
 
-  def tags(plan: Plan,after: Option[String],limit: Int): Vector[String] = {
+  def tags(plan: Plan,after: Option[String],limit: Int): TagPage = {
     tagLimit(limit)
     val snapshot=checked(plan); val publication=plan.publication
     val boundary=after.toList
-    def cursor(column: String): String = if(after.isDefined) s"AND $column>?" else ""
-    val tags=publication.lineage match {
+    val lookahead=limit.toLong+1
+    val cursor=if(after.isDefined) "AND tag>?" else ""
+    val keys=publication.lineage match {
       case Some(lineage) if snapshot.staged.nonEmpty && plan.parent.nonEmpty =>
-        // MERGE's effective positive counts. Each side can walk its tag index from the cursor and stop after limit
-        // surviving tags (the first can pass removed tags); the final merge sees at most twice that many.
-        Sql.rows(c,s"""(SELECT t.tag FROM ch_lineage_tags t LEFT JOIN ch_lineage_tag_deltas d ON d.generation=? AND d.tag=t.tag
-          WHERE t.lineage=? ${cursor("t.tag")} AND t.pieces+coalesce(d.delta,0)>0 ORDER BY t.tag LIMIT ?)
-          UNION ALL (SELECT d.tag FROM ch_lineage_tag_deltas d WHERE d.generation=? ${cursor("d.tag")} AND d.delta>0
-            AND NOT EXISTS(SELECT 1 FROM ch_lineage_tags t WHERE t.lineage=? AND t.tag=d.tag) ORDER BY d.tag LIMIT ?)
-          ORDER BY tag LIMIT ?""",(List[Sql.Param](publication.generation,lineage.id)++boundary++List(limit,publication.generation)++boundary++List(lineage.id,limit,limit))*)(_.getString(1))
-      case Some(lineage) => Sql.rows(c,s"SELECT tag FROM ch_lineage_tags WHERE lineage=? ${cursor("tag")} ORDER BY tag LIMIT ?",
-        (List[Sql.Param](lineage.id)++boundary++List(limit))*)(_.getString(1))
-      case None => Sql.rows(c,s"SELECT tag FROM ch_generation_tags WHERE generation=? ${cursor("tag")} ORDER BY tag LIMIT ?",
-        (List[Sql.Param](publication.generation)++boundary++List(limit))*)(_.getString(1))
+        // A key in the first lookahead keys of the union cannot rank later in either input. Bound both index walks
+        // before merging, so even wholly overlapping deltas and removed tags cost only page-sized work.
+        val args=List[Sql.Param](lineage.id)++boundary++List(lookahead,publication.generation)++boundary++List(lookahead,lookahead)
+        Sql.rows(c,s"""WITH parent_page AS MATERIALIZED (
+            SELECT tag,pieces FROM ch_lineage_tags WHERE lineage=? $cursor ORDER BY tag LIMIT ?),
+          delta_page AS MATERIALIZED (
+            SELECT tag,delta FROM ch_lineage_tag_deltas WHERE generation=? $cursor ORDER BY tag LIMIT ?)
+          SELECT coalesce(p.tag,d.tag) AS tag,coalesce(p.pieces,0)+coalesce(d.delta,0)>0
+          FROM parent_page p FULL JOIN delta_page d ON p.tag=d.tag ORDER BY tag LIMIT ?""",args*)(r => (r.getString(1),r.getBoolean(2)))
+      case Some(lineage) => Sql.rows(c,s"SELECT tag FROM ch_lineage_tags WHERE lineage=? $cursor ORDER BY tag LIMIT ?",
+        (List[Sql.Param](lineage.id)++boundary++List(lookahead))*)(r => (r.getString(1),true))
+      case None => Sql.rows(c,s"SELECT tag FROM ch_generation_tags WHERE generation=? $cursor ORDER BY tag LIMIT ?",
+        (List[Sql.Param](publication.generation)++boundary++List(lookahead))*)(r => (r.getString(1),true))
     }
     recheck(plan)
-    tags.toVector
+    tagPage(keys.toVector,limit)
   }
   def facts(plan: Plan): Facts = measure(this,plan)
 }
