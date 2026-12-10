@@ -114,7 +114,6 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
   def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceRows], layout: RetrievalLayout) =
     this(namespace, profile, candidatesPerLeg, preferences, RankReadLimits.production, layout)
   private[clickhouse] val manifest = layout == RetrievalLayout.Manifest
-  private[clickhouse] val layoutCode = if (manifest) 1L else 0L
   RetrievalChecks(candidatesPerLeg > 0, "config", "candidate window must be positive")
   RetrievalChecks.text(namespace, 128)
   profile.foreach(_.validate())
@@ -257,7 +256,9 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
     new RetrievalStore {
       def namespace: String = index.namespace
       def controlsIndexing: Boolean = index.controlsIndexing
-      def unit[A](work: RetrievalUnit => A): IO[A] = engine.write { view =>
+      def unit[A](work: RetrievalUnit => A): IO[A] = if (index.manifest) engine.write { view =>
+        ClickHouseRetrieval.joint(view)(joint => work(joint.view(index)))
+      }.adaptError(ClickHouseRetrieval.refused) else engine.write { view =>
         val unit = new RetrievalWrites(index, view)
         (work(unit), unit)
       }.map { (result, unit) => index.keep(unit.learned); result }.adaptError(ClickHouseRetrieval.refused)
@@ -280,6 +281,8 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
   }
 }
 object ClickHouseRetrieval {
+  def joint[A](view: WriteView)(work: ManifestJoint => A): A = view.attempt(new ManifestJoint(view).run(work))
+
   private val MicrosPerMilli = 1000L
   /** The production candidate window. */
   val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg

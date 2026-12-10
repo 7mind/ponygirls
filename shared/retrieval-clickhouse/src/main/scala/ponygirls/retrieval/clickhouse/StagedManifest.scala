@@ -1,0 +1,610 @@
+package ponygirls.retrieval.clickhouse
+
+import io.circe.Json
+import io.circe.syntax.*
+import java.util.UUID
+import ponygirls.clickhouse.*
+import ponygirls.retrieval.*
+import ponygirls.retrieval.lexical.LexicalRule
+import scala.util.control.NonFatal
+
+private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadView) {
+  import ManifestRows.*
+  import ManifestWire.*
+  import ManifestWire.given
+
+  protected val ns = index.statements.prefix
+  protected def key(id: String): String = ns + Names.base64(id)
+  protected def subject(id: String, life: Incarnation): String = s"${key(id)}/${number(life.epoch)}/"
+  protected def stageKey(t: StageToken): String = subject(t.source, t.incarnation) + indexed(t.id)
+  protected def descriptionKey(t: DescriptionToken): String = subject(t.source, t.incarnation) + indexed(t.request)
+  protected def rangeKey(t: StageToken, first: Int): String = s"${stageKey(t)}/${digit(first)}"
+  protected def idPrefix(t: StageToken): String = stageKey(t) + "/"
+  protected def idKey(t: StageToken, id: String): String = idPrefix(t) + indexed(id)
+  protected def id(): String = UUID.randomUUID().toString
+  protected def check(ok: Boolean, code: String, message: String): Unit = RetrievalChecks(ok, code, message)
+  protected def stale(ok: Boolean): Unit = check(ok, "stale-claim", "manifest fence is no longer current")
+  protected def enough(ok: Boolean): Unit = check(ok, "incomplete-generation", "manifest preparation is incomplete or differs")
+  protected def cas(ok: Boolean): Unit = check(ok, "conflict", "manifest expectation changed")
+  protected def token(t: StageToken): Unit = {
+    check(t.namespace == index.namespace && t.incarnation.live && t.incarnation.epoch >= 0L, "invalid", "invalid manifest stage token")
+    SourceAdmission.checkKey(t.source); identity(t.version); identity(t.id)
+  }
+  protected def token(t: DescriptionToken): Unit = {
+    check(t.namespace == index.namespace && t.incarnation.live && t.incarnation.epoch >= 0L, "invalid", "invalid manifest description token")
+    SourceAdmission.checkKey(t.source); identity(t.request)
+  }
+  def fence(source: String): Incarnation = {
+    SourceAdmission.checkKey(source)
+    view.get(Life, key(source)).fold(Incarnation.Initial)(r => Incarnation(r.columns.n1, r.columns.n2 == 1L))
+  }
+  protected def live(source: String, expected: Incarnation): Unit = stale(expected.live && fence(source) == expected)
+  def installed(source: String): Option[Row] = { SourceAdmission.checkKey(source); view.get(Head, key(source)) }
+  def current(source: String): Option[ManifestHead] = installed(source).map(get[ManifestHead](_, "head"))
+  protected def progress(stage: Row): StageProgress = get[StageProgress](stage, "appended")
+  protected def isRetired(row: Row): Boolean = row.columns.n1 == 1L
+  protected def stage(t: StageToken): Row = {
+    token(t); live(t.source, t.incarnation)
+    view.get(Stage, stageKey(t)).filter(r => !isRetired(r) && get[StageToken](r, "token") == t)
+      .getOrElse(throw RetrievalError("stale-claim", "manifest stage is retired or missing"))
+  }
+  def status(t: StageToken): StageStatus = {
+    val held = stage(t)
+    StageStatus(progress(held), get[Option[StageProgress]](held, "checked").map(p => SealProgress(p.next, get[Boolean](held, "sealed"))),
+      current(t.source).map(_.pin).filter(p => p == ManifestPin(t.version, t.id)))
+  }
+  def checkpoint: Long = view.get(Checkpoint, ns).fold(0L)(_.columns.n1)
+
+  protected def preference(owners: Set[String]): (Map[String, Long], Boolean) = index.preferences match {
+    case None => (Map.empty, true)
+    case Some(wiring) =>
+      val byKey = owners.iterator.map(owner => wiring.key(owner) -> owner).toMap
+      require(byKey.size == owners.size && byKey.keys.forall(_.matches(Names.Plain)), "invalid preference key wiring")
+      val seen = byKey.keysIterator.grouped(IdBatch).flatMap { keys =>
+        val wanted = keys.map(wiring.prefix + _)
+        val args = new ScopeParameters("manifest_prefs")
+        val refs = wanted.map(args.literal).mkString("[", ",", "]")
+        val sql = s"SELECT key, toInt64(${wiring.epoch}) AS policy_epoch, toInt64(coalesce(${wiring.enabled}, ${if (wiring.defaultEnabled) 1 else 0})) AS allowed FROM policy WHERE has($refs, key)"
+        view.select(SnapshotQuery(sql, List(SnapshotTable("policy", wiring.kind, wiring.prefix)), args.result()))(r =>
+          byKey(r.text("key").substring(wiring.prefix.length)) -> (r.whole("policy_epoch"), r.whole("allowed") == 1L))
+      }.toMap
+      val state = owners.iterator.map(o => o -> seen.getOrElse(o, (0L, wiring.defaultEnabled))).toVector
+      (state.map((o, p) => o -> p._1).toMap, owners.nonEmpty && state.forall(_._2._2))
+  }
+
+  protected final case class Piece(chunk: InputChunk, vector: Option[List[Double]])
+  protected def pieces(range: Row, first: Int, count: Int, mode: ManifestMode, report: () => Nothing): Vector[Piece] = {
+    val c = range.columns
+    val offset = get[Int](range, "partFirst") + first - c.n1.toInt
+    val origin = get[String](range, "originSource")
+    val chunks = view.staged(Names.ManifestChunks, index.namespaceKey, origin, c.s1, offset.toLong, count)
+    val vectors = if (c.s2.isEmpty) Map.empty[Long, List[Double]] else {
+      val profile = mode match { case ManifestMode.Vectors(p, _) => p; case _ => report() }
+      view.staged(Names.manifestVectors(profile.space.dimensions), index.namespaceKey, origin, c.s2, offset.toLong, count).map {
+        case StagedRow(i, List(StagedValue.Wholes(bits))) if bits.forall(n => n <= 0xffffffffL) =>
+          i -> bits.map(n => java.lang.Float.intBitsToFloat(n.toInt).toDouble).toList
+        case _ => report()
+      }.toMap
+    }
+    if (chunks.size != count) report()
+    chunks.zipWithIndex.map {
+      case (StagedRow(i, List(StagedValue.Text(chunkId), StagedValue.Text(body), StagedValue.Text(provenance), StagedValue.Texts(segments),
+          StagedValue.Text(rule), StagedValue.Texts(terms), StagedValue.Wholes(postings), StagedValue.Texts(termKeys), StagedValue.Wholes(sizes))), at)
+          if i == offset.toLong + at =>
+        val chunk = try ChunkRows.chunk(chunkId, body, provenance, segments) catch { case NonFatal(_) => report() }
+        if (ChunkRows.values(chunk) != List(StagedValue.Text(chunkId), StagedValue.Text(body), StagedValue.Text(provenance), StagedValue.Texts(segments),
+          StagedValue.Text(rule), StagedValue.Texts(terms), StagedValue.Wholes(postings), StagedValue.Texts(termKeys), StagedValue.Wholes(sizes))) report()
+        val vector = vectors.get(i)
+        if (!validVector(mode, vector)) report()
+        Piece(chunk, vector)
+      case _ => report()
+    }
+  }
+  protected def validVector(mode: ManifestMode, vector: Option[List[Double]]): Boolean = mode match {
+    case ManifestMode.WordsOnly => vector.isEmpty
+    case ManifestMode.Vectors(profile, form) => vector.exists(v => v.size == profile.space.dimensions && v.forall(_.isFinite) &&
+      v.exists(_ != 0d) && (form == ManifestVectorForm.Float32 || v.forall(exactHalf)))
+  }
+  protected def exactHalf(x: Double): Boolean = java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x.toFloat)).toDouble == x
+  protected def metadata(held: Row): ManifestDescription = get[ManifestDescription](held, "metadata")
+  protected def pairPages(root: String, count: Int, keep: Row => Unit = _ => ()): Vector[ProjectionAttribute] = {
+    val pairs = Vector.newBuilder[ProjectionAttribute]
+    var next = 0
+    while (next < count) {
+      val page = view.get(PairPage, root + "/" + digit(next)).getOrElse(incomplete())
+      keep(page)
+      val values = get[Vector[ProjectionAttribute]](page, "pairs")
+      if (values.isEmpty || page.columns.n1 != next || values.size.toLong + next > count) incomplete()
+      pairs ++= values
+      next += values.size
+    }
+    pairs.result()
+  }
+  private def record(held: Row, keep: Row => Unit): ManifestRecord = ManifestRecord(get[String](held, "source"), get[Incarnation](held, "incarnation"),
+    get[ManifestHead](held, "head"), get[ManifestMode](held, "mode"), metadata(held).copy(attributes = pairPages(held.columns.s1, get[Int](held, "pairCount"), keep)),
+    get[Set[String]](held, "owners"), get[Option[String]](held, "admissionOwner"), get[Int](held, "count"), get[String](held, "digest"))
+  def records(after: Option[String], limit: Int): List[ManifestRecord] = {
+    after.foreach(SourceAdmission.checkKey)
+    check(limit >= 1, "invalid", "invalid manifest record limit"); requireRoom(limit <= ReadPage)
+    val filter = after.fold("")(_ => "WHERE base64URLDecode(substring(key, {skip:UInt64})) > {after:String}")
+    val params = List("skip" -> Parameter.Whole(bytes(ns).toLong + 1L), "limit" -> Parameter.Whole(limit.toLong)) ++ after.toList.map("after" -> Parameter.Text(_))
+    val sql = s"SELECT substring(key, {skip:UInt64}) AS id FROM heads $filter ORDER BY base64URLDecode(id) LIMIT {limit:UInt64}"
+    var bytesLeft = RecordBytes
+    def keep(row: Row): Unit = {
+      bytesLeft -= charge(row)
+      requireRoom(bytesLeft >= 0L)
+    }
+    view.select(SnapshotQuery(sql, List(SnapshotTable("heads", Head, ns)), params))(_.text("id")).map { s =>
+      val held = view.get(Head, ns + s).getOrElse(incomplete())
+      keep(held)
+      record(held, keep)
+    }.toList
+  }
+  protected def installedPieces(held: Row, first: Int, count: Int): Vector[Piece] = {
+    val t = get[StageToken](held, "token")
+    val mode = get[ManifestMode](held, "mode")
+    val found = Vector.newBuilder[Piece]
+    var next = first
+    while (next < first + count) {
+      val prefix = idPrefix(t)
+      val end = Some(rangeKey(t, next + 1))
+      val range = view.range(KeyRange(Range, prefix, end, 1, reverse = true)).headOption.getOrElse(incomplete())
+      val start = range.columns.n1.toInt
+      val n = math.min(first + count - next, range.columns.n2.toInt - (next - start))
+      if (start > next || n <= 0) incomplete()
+      found ++= pieces(range, next, n, mode, () => incomplete())
+      next += n
+    }
+    found.result()
+  }
+  def sample(source: String, named: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = {
+    pin(named)
+    check(first >= 0 && count > 0, "invalid", "invalid manifest sample range"); requireRoom(count <= ReadPage)
+    val held = installed(source).filter(get[ManifestHead](_, "head").pin == named)
+      .getOrElse(throw RetrievalError("conflict", "manifest pin is not current"))
+    check(first.toLong + count <= get[Int](held, "count"), "invalid", "manifest sample is outside the current version")
+    installedPieces(held, first, count).zipWithIndex.map { (piece, i) =>
+      ManifestPiece(first + i, piece.chunk.id, StageProgress.pieceDigest(piece.chunk, piece.vector), piece.vector.nonEmpty)
+    }
+  }
+  def matches(held: Row, hit: RetrievalHit): Boolean = {
+    val head = get[ManifestHead](held, "head")
+    head.pin == ManifestPin(hit.version, hit.generation) && bytes(hit.chunk.id) <= IdentityBytes &&
+      view.get(PieceId, idKey(get[StageToken](held, "token"), hit.chunk.id)).exists(r => get[String](r, "chunk") == ChunkRows.digest(List(hit.chunk)))
+  }
+  def differs(p: SourceProjection): Boolean = {
+    SourceAdmission.checkKey(p.id); identity(p.version); p.owners.foreach(SourceAdmission.checkKey); p.admissionOwner.foreach(SourceAdmission.checkKey)
+    val d = description(ManifestDescription(p.attributes, p.audience, p.eligible, p.archived, p.expiresAt))
+    !installed(p.id).exists { held =>
+      val mode = get[ManifestMode](held, "mode")
+      get[ManifestHead](held, "head").pin.version == p.version && get[Set[String]](held, "owners") == p.owners &&
+        get[Option[String]](held, "admissionOwner") == p.admissionOwner && get[Int](held, "count") == p.chunks.size &&
+        (mode match { case ManifestMode.Vectors(profile, _) => index.profile.contains(profile); case _ => true }) &&
+        metadata(held) == d.copy(attributes = Vector.empty) && pairPages(held.columns.s1, get[Int](held, "pairCount")) == d.attributes &&
+        p.chunks.iterator.grouped(ReadPage).zipWithIndex.forall { (page, i) =>
+          installedPieces(held, i * ReadPage, page.size).iterator.map(_.chunk).sameElements(page.iterator)
+        }
+    }
+  }
+}
+
+private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view: WriteView, reserve: () => Unit)
+    extends ManifestState(index, view) {
+  import ManifestRows.*
+  import ManifestWire.*
+  import ManifestWire.given
+
+  private def put(rows: Row*): Unit = rows.map(room).foreach(view.put)
+  private def change(row: Row, fields: (String, Json)*): Row = row.copy(body = Bodies.parse(row).deepMerge(Json.obj(fields*)).noSpaces)
+  private def retired(row: Row): Row = row.copy(columns = row.columns.copy(n1 = 1L))
+  private def life(source: String, fence: Incarnation): Row = Row(Life, key(source), "", Columns.empty.copy(n1 = fence.epoch, n2 = if (fence.live) 1L else 0L))
+  private def root(t: DescriptionToken): Row = {
+    token(t); live(t.source, t.incarnation)
+    view.get(Description, descriptionKey(t)).filterNot(isRetired).getOrElse(throw RetrievalError("stale-claim", "manifest description is retired or missing"))
+  }
+  private def complete(t: DescriptionToken): Row = {
+    val held = root(t)
+    enough(held.columns.n2 == get[DescriptionSpec](held, "spec").pairCount)
+    held
+  }
+  private def executable(s: StageSpec): Unit = {
+    check(s.rule == LexicalRule.id, "config", "manifest lexical rule is not executable")
+    s.mode match {
+      case ManifestMode.Vectors(p, _) => check(index.profile.contains(p), "config", "manifest vector profile is not executable")
+      case _ => ()
+    }
+  }
+  private def guarded(t: StageToken, observed: => Option[ManifestAuthority]): (Row, StageSpec, Boolean) = {
+    val held = stage(t)
+    val spec = get[StageSpec](held, "spec")
+    executable(spec)
+    stale(observed.contains(spec.authority))
+    val (epochs, allowed) = preference(spec.owners)
+    stale(epochs == get[Map[String, Long]](held, "policy"))
+    (held, spec, allowed)
+  }
+  def create(source: String, expected: Incarnation, authorized: => Boolean, bind: () => Unit): Incarnation = {
+    SourceAdmission.checkKey(source)
+    check(!expected.live && expected.epoch >= 0L, "invalid", "creation requires an absent incarnation")
+    stale(authorized)
+    val held = fence(source)
+    val opened = expected.copy(live = true)
+    cas(held == expected || held == opened)
+    if (held != opened) { bind(); put(life(source, opened)) }
+    opened
+  }
+  private def binding(s: StageSpec): Json = Json.obj("mode" -> s.mode.asJson, "rule" -> Json.fromString(s.rule.specSha256),
+    "count" -> s.chunkCount.asJson, "digest" -> s.contentDigest.asJson, "owners" -> s.owners.toVector.sorted.asJson, "owner" -> s.admissionOwner.asJson)
+  private def versionKey(s: StageSpec): String = subject(s.source, s.incarnation) + indexed(s.version)
+  def begin(s: StageSpec, observed: => Option[ManifestAuthority]): StageToken = {
+    if (s.parent.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.CarriedRangesNotImplemented)
+    SourceAdmission.checkKey(s.source); identity(s.version); identity(s.authority.build); s.authority.claim.foreach(identity)
+    s.owners.foreach(SourceAdmission.checkKey); s.admissionOwner.foreach(SourceAdmission.checkKey)
+    s.expected.foreach(head); s.replaces.foreach(token)
+    check(s.chunkCount >= 0 && s.chunkCount <= RetrievalUnit.MaxSourceChunks && s.contentDigest.matches("[0-9a-f]{64}"),
+      "invalid", "invalid manifest count or digest")
+    token(s.description)
+    live(s.source, s.incarnation); executable(s); stale(observed.contains(s.authority))
+    val vk = versionKey(s)
+    val named = view.get(Version, vk)
+    val latest = named.map(get[StageToken](_, "latest"))
+    named.foreach(r => cas(get[Json](r, "binding") == binding(s)))
+    val previous = latest.flatMap(t => view.get(Stage, stageKey(t)))
+    val epochs = preference(s.owners)._1
+    previous.filter(r => get[StageSpec](r, "spec") == s) match {
+      case Some(r) =>
+        stale(!isRetired(r) && get[Map[String, Long]](r, "policy") == epochs)
+        get[StageToken](r, "token")
+      case None =>
+        cas(!named.exists(get[Boolean](_, "installed")) && latest == s.replaces && current(s.source) == s.expected)
+        val d = root(s.description)
+        cas(s.description.source == s.source && s.description.incarnation == s.incarnation &&
+          get[DescriptionSpec](d, "spec").target == DescriptionTarget.Install(s.version, s.expected, s.owners) && get[Option[StageToken]](d, "assigned").isEmpty)
+        stale(get[Map[String, Long]](d, "policy") == epochs)
+        val t = StageToken(index.namespace, s.source, s.incarnation, s.version, id())
+        val spec = s.asJson.deepMerge(Json.obj("replaces" -> s.replaces.asJson))
+        // Preflight every replacement row before retiring the old attempt.
+        val opened = room(row(Stage, stageKey(t), "token" -> t.asJson, "spec" -> spec, "policy" -> epochs.asJson,
+          "appended" -> StageProgress.Empty.asJson, "checked" -> Json.Null, "previous" -> (-1).asJson, "sealed" -> false.asJson))
+        val v = room(row(Version, vk, "binding" -> binding(s), "latest" -> t.asJson, "installed" -> false.asJson))
+        val attached = room(change(d, "assigned" -> Option(t).asJson))
+        previous.foreach(retireStage)
+        put(opened, v, attached)
+        t
+    }
+  }
+  private def vectorValue(v: Option[List[Double]], mode: ManifestMode): Option[List[Double]] = v.map { values =>
+    mode match {
+      case ManifestMode.WordsOnly => throw RetrievalError("invalid", "words-only manifest cannot contain vectors")
+      case ManifestMode.Vectors(p, form) =>
+        Vectors.validate(values, p.space.dimensions)
+        if (form == ManifestVectorForm.Float16) check(values.forall(exactHalf), "invalid", "components must be exact widened half values")
+        values.map(_.toFloat.toDouble)
+    }
+  }
+  private def pieceInput(c: InputChunk): Unit = {
+    identity(c.id); indexed(c.id)
+    (Iterator(c.text, c.provenance.field) ++ c.provenance.pointer ++ c.segments).foreach(RetrievalChecks.encodable)
+  }
+  private def bits(x: Double): Long = java.lang.Integer.toUnsignedLong(java.lang.Float.floatToRawIntBits(x.toFloat))
+  private def offer(chunk: InputChunk, vector: Option[List[Double]]): String = {
+    val rawBits = vector.fold(Json.Null)(v => v.map(x => java.lang.Double.doubleToRawLongBits(x)).asJson)
+    RetrievalChecks.hash(Json.arr(ChunkRows.digest(List(chunk)).asJson, rawBits).noSpaces)
+  }
+  private def stagedBytes(row: StagedRow, source: String): Long = {
+    val values = row.values.iterator.map {
+      case StagedValue.Text(s) => escaped(s).toLong
+      case StagedValue.Texts(ss) => ss.iterator.map(s => escaped(s).toLong + 1L).sum + 2L
+      case StagedValue.Wholes(nn) => nn.iterator.map(n => n.toString.length.toLong + 1L).sum + 2L
+      case _ => throw new IllegalStateException("unexpected manifest staged column")
+    }.sum
+    // Covers stage, field labels, punctuation, and the engine's INSERT framing per row.
+    512L + source.length + index.namespaceKey.length + values
+  }
+  private def persist(table: StagedTable, source: String, rows: Vector[StagedRow]): String = if (rows.isEmpty) "" else {
+    val stage = view.staging.open(table, index.namespaceKey, source)
+    stage.insert(rows)
+    view.record(stage)
+  }
+  def append(t: StageToken, part: StagePart, observed: => Option[ManifestAuthority]): StageProgress = part match {
+    case StagePart.Carried(_, _, _) => throw RetrievalError.unavailable(UnavailableReason.CarriedRangesNotImplemented)
+    case StagePart.Chunks(first, chunks, offered) =>
+      val (held, s, _) = guarded(t, observed)
+      stale(!current(t.source).exists(_.pin.id == t.id))
+      check(first >= 0 && chunks.nonEmpty && chunks.size == offered.size && first.toLong + chunks.size <= s.chunkCount,
+        "invalid", "invalid manifest part extent")
+      requireRoom(chunks.size <= PartPieces)
+      chunks.foreach(pieceInput)
+      val hash = RetrievalChecks.hash(chunks.zip(offered).map(offer).mkString)
+      val rk = rangeKey(t, first)
+      view.get(Range, rk) match {
+        case Some(r) => cas(get[String](r, "offered") == hash); get[StageProgress](r, "progress")
+        case None =>
+          cas(get[Option[StageProgress]](held, "checked").isEmpty && progress(held).next == first)
+          val stored = offered.map(vectorValue(_, s.mode))
+          val source = Names.base64(t.source)
+          val chunkRows = chunks.zipWithIndex.map((chunk, ordinal) => StagedRow(ordinal.toLong, ChunkRows.values(chunk)))
+          val vecRows = stored.zipWithIndex.collect { case (Some(v), n) => StagedRow(n.toLong, List(StagedValue.Wholes(v.map(bits).toVector))) }
+          requireRoom((chunkRows.iterator ++ vecRows.iterator).map(stagedBytes(_, source)).sum <= PageBytes)
+          def account(from: StageProgress): StageProgress = chunks.zip(stored).foldLeft(from)((p, c) => StageProgress.append(p, c._1, c._2))
+          val next = account(progress(held))
+          val range = row(Range, rk, "root" -> t.id.asJson, "partFirst" -> 0.asJson, "originSource" -> source.asJson,
+            "offered" -> hash.asJson, "progress" -> next.asJson, "summary" -> account(StageProgress.Empty).asJson)
+          val advanced = room(change(held, "appended" -> next.asJson))
+          val cs = persist(Names.ManifestChunks, source, chunkRows)
+          val vs = if (vecRows.nonEmpty) persist(index.vectors.get, source, vecRows) else ""
+          put(range.copy(columns = Columns.empty.copy(s1 = cs, s2 = vs, n1 = first, n2 = chunks.size)), advanced)
+          next
+      }
+  }
+  def seal(t: StageToken, expected: StageProgress, checked: Int, observed: => Option[ManifestAuthority]): SealProgress = {
+    val (held, s, _) = guarded(t, observed)
+    check(checked >= 0, "invalid", "negative manifest seal cursor")
+    enough(progress(held) == expected && expected.next == s.chunkCount)
+    val soFar = get[Option[StageProgress]](held, "checked").getOrElse(StageProgress.Empty)
+    val sealedVersion = get[Boolean](held, "sealed")
+    if (checked == get[Int](held, "previous") || (sealedVersion && checked == soFar.next)) SealProgress(soFar.next, sealedVersion)
+    else {
+      cas(checked == soFar.next)
+      val found = if (checked == expected.next) Vector.empty else {
+        val range = view.get(Range, rangeKey(t, checked)).getOrElse(throw RetrievalError("incomplete-generation", "manifest range missing"))
+        val size = range.columns.n2.toInt
+        enough(range.columns.n1 == checked && size > 0 && size <= PartPieces && checked.toLong + size <= expected.next)
+        val found = pieces(range, checked, size, s.mode, () => throw RetrievalError("incomplete-generation", "invalid stored manifest piece"))
+        val measured = found.foldLeft(StageProgress.Empty)((p, piece) => StageProgress.append(p, piece.chunk, piece.vector))
+        enough(measured == get[StageProgress](range, "summary"))
+        found
+      }
+      val keys = found.map(p => idKey(t, p.chunk.id))
+      enough(keys.distinct.size == keys.size)
+      keys.grouped(IdBatch).foreach { group =>
+        def present: Boolean = try view.getAll(group.map(PieceId -> _), Nil).rows.exists(_.nonEmpty)
+        catch { case _: AnswerTooLarge => group.exists(k => view.get(PieceId, k).nonEmpty) }
+        enough(!present)
+      }
+      val next = found.foldLeft(soFar)((p, piece) => StageProgress.append(p, piece.chunk, piece.vector))
+      val completeVersion = next.next == expected.next
+      if (completeVersion) { enough(next == expected && next.digest == s.contentDigest); complete(s.description) }
+      val ids = found.zip(keys).map((p, k) => row(PieceId, k, "chunk" -> ChunkRows.digest(List(p.chunk)).asJson))
+      put((ids :+ change(held, "checked" -> next.asJson, "previous" -> checked.asJson, "sealed" -> completeVersion.asJson))*)
+      SealProgress(next.next, completeVersion)
+    }
+  }
+
+  private def target(s: DescriptionSpec): (Option[ManifestHead], Set[String]) = s.target match {
+    case DescriptionTarget.Refresh(h) => head(h); Some(h) -> installed(s.source).map(get[Set[String]](_, "owners")).getOrElse(Set.empty)
+    case DescriptionTarget.Install(v, h, owners) => identity(v); h.foreach(head); owners.foreach(SourceAdmission.checkKey); h -> owners
+  }
+  def beginDescription(s: DescriptionSpec): DescriptionToken = {
+    val t = DescriptionToken(index.namespace, s.source, s.incarnation, s.request)
+    token(t); live(s.source, s.incarnation)
+    check(s.header.attributes.isEmpty && s.pairCount >= 0, "invalid", "invalid manifest description header")
+    description(s.header)
+    val (expected, owners) = target(s)
+    val rk = descriptionKey(t)
+    view.get(Description, rk) match {
+      case Some(held) => stale(!isRetired(held)); cas(get[DescriptionSpec](held, "spec") == s)
+      case None =>
+        cas(current(s.source) == expected)
+        put(row(Description, rk, "spec" -> s.asJson, "revision" -> id().asJson, "policy" -> preference(owners)._1.asJson,
+          "last" -> Json.Null, "assigned" -> Json.Null))
+    }
+    t
+  }
+  private def pairRow(root: String, first: Int, pairs: Vector[ProjectionAttribute]): Row = row(PairPage, root + "/" + digit(first), "pairs" -> pairs.asJson)
+    .copy(columns = Columns.empty.copy(s1 = root, n1 = first, n2 = pairs.size, a1 = SourceRow.scopeTerms(Set.empty, pairs)))
+  def appendDescription(t: DescriptionToken, first: Int, pairs: Vector[ProjectionAttribute]): Int = {
+    val r = root(t)
+    check(first >= 0 && pairs.nonEmpty && first.toLong + pairs.size <= get[DescriptionSpec](r, "spec").pairCount, "invalid", "invalid manifest pair page")
+    requireRoom(pairs.size <= PairPagePairs)
+    val ordered = ProjectionAttribute.canonical(pairs)
+    val page = pairRow(r.key, first, ordered)
+    val end = first + ordered.size
+    view.get(PairPage, page.key) match {
+      case Some(old) => cas(get[Vector[ProjectionAttribute]](old, "pairs") == ordered)
+      case None =>
+        cas(first.toLong == r.columns.n2)
+        check(get[Option[ProjectionAttribute]](r, "last").forall(ProjectionAttribute.ordering.lt(_, ordered.head)), "invalid", "manifest pair order or duplicate")
+        val next = change(r, "last" -> ordered.last.asJson)
+        put(page, next.copy(columns = next.columns.copy(n2 = end)))
+    }
+    end
+  }
+  private def headRow(t: StageToken, s: StageSpec, h: ManifestHead, root: String, d: ManifestDescription, count: Int): Row = {
+    val (profile, space) = s.mode match {
+      case ManifestMode.Vectors(p, _) => (p.id, p.space.id)
+      case _ => ("", "")
+    }
+    val owners = index.preferences.toVector.flatMap(pref => s.owners.toVector.map(pref.key).sorted)
+    val terms = SourceRow.scopeTerms(d.audience, Vector.empty) ++ s.admissionOwner.map(o => SourceRow.admissionTerm(Names.base64(o)))
+    row(Head, key(t.source), "source" -> t.source.asJson, "incarnation" -> t.incarnation.asJson, "head" -> h.asJson,
+      "version" -> t.version.asJson, "generation" -> t.id.asJson, "id" -> t.id.asJson, "profile" -> profile.asJson, "space" -> space.asJson,
+      "mode" -> s.mode.asJson, "owners" -> s.owners.asJson, "admissionOwner" -> s.admissionOwner.asJson, "count" -> s.chunkCount.asJson,
+      "digest" -> s.contentDigest.asJson, "token" -> t.asJson, "metadata" -> d.asJson, "pairCount" -> count.asJson)
+      .copy(columns = Columns.empty.copy(s1 = root, s2 = d.expiresAt.fold("")(Moment.code), n1 = flags(d), a1 = terms, a2 = owners))
+  }
+  private def flags(d: ManifestDescription): Long = (if (d.eligible) SourceRow.Eligible else 0L) | (if (d.archived) SourceRow.Archived else 0L)
+  def install(t: StageToken, observed: => Option[ManifestAuthority]): ManifestPin = {
+    val held = stage(t)
+    val s = get[StageSpec](held, "spec")
+    executable(s)
+    val pin = ManifestPin(t.version, t.id)
+    val previous = installed(t.source)
+    if (!previous.exists(get[ManifestHead](_, "head").pin == pin)) {
+      val (_, _, allowed) = guarded(t, observed)
+      cas(previous.map(get[ManifestHead](_, "head")) == s.expected)
+      enough(get[Boolean](held, "sealed"))
+      val d = complete(s.description)
+      val spec = get[DescriptionSpec](d, "spec")
+      stale(spec.header.eligible && spec.header.expiresAt.forall(x => Moment.code(x) > Moment.ofMillis(view.stamp)))
+      stale(s.mode == ManifestMode.WordsOnly || allowed)
+      val expires = spec.header.expiresAt.map(x => (x.value * 1000).setScale(0, BigDecimal.RoundingMode.CEILING))
+      val next = room(headRow(t, s, ManifestHead(pin, get[String](d, "revision")), d.key, spec.header, spec.pairCount))
+      val version = view.get(Version, versionKey(s)).getOrElse(throw Bodies.unreadable(Version))
+      reserve()
+      expires.filter(_ <= LastLeaseMillis).foreach(x => view.relyOnLease(x.toLong))
+      previous.foreach { r =>
+        val old = get[StageToken](r, "token")
+        view.get(Stage, stageKey(old)).foreach(retireStage)
+        retireDescription(r.columns.s1)
+      }
+      put(next, change(version, "installed" -> true.asJson))
+    }
+    pin
+  }
+  private def metadataRow(held: Row, h: ManifestHead, root: String, d: ManifestDescription, count: Int): Row = {
+    val terms = SourceRow.scopeTerms(d.audience, Vector.empty) ++ held.columns.a1.filter(_.startsWith(SourceRow.AdmissionTerm))
+    change(held, "head" -> h.asJson, "metadata" -> d.asJson, "pairCount" -> count.asJson).copy(columns = held.columns.copy(
+      s1 = root, s2 = d.expiresAt.fold("")(Moment.code), n1 = flags(d), a1 = terms))
+  }
+  def applyDescription(t: DescriptionToken): ManifestHead = {
+    val held = root(t)
+    val s = get[DescriptionSpec](held, "spec")
+    val expected = s.target match {
+      case DescriptionTarget.Refresh(h) => h
+      case _ => throw RetrievalError("invalid", "installation metadata is consumed by installStage")
+    }
+    val previous = installed(t.source).getOrElse(throw RetrievalError("conflict", "manifest head is absent"))
+    val current = get[ManifestHead](previous, "head")
+    if (previous.columns.s1 == held.key) current else {
+      cas(current == expected)
+      complete(t)
+      stale(preference(get[Set[String]](previous, "owners"))._1 == get[Map[String, Long]](held, "policy"))
+      val head = expected.copy(metadataRevision = get[String](held, "revision"))
+      val next = room(metadataRow(previous, head, held.key, s.header, s.pairCount))
+      reserve()
+      retireDescription(previous.columns.s1)
+      put(next)
+      head
+    }
+  }
+  def describe(source: String, expectedVersion: String, expected: Option[ManifestHead], d: ManifestDescription): Unit = {
+    SourceAdmission.checkKey(source); identity(expectedVersion); expected.foreach(head)
+    val submitted = description(d)
+    requireRoom(submitted.attributes.size <= PairPagePairs)
+    installed(source).foreach { held =>
+      val current = get[ManifestHead](held, "head")
+      cas(current.pin.version == expectedVersion && expected.forall(_ == current))
+      val header = submitted.copy(attributes = Vector.empty)
+      if (metadata(held) != header || get[Int](held, "pairCount") != submitted.attributes.size || pairPages(held.columns.s1, submitted.attributes.size) != submitted.attributes) {
+        val revision = id()
+        val t = DescriptionToken(index.namespace, source, get[Incarnation](held, "incarnation"), revision)
+        val r = descriptionKey(t)
+        val s = DescriptionSpec(source, t.incarnation, DescriptionTarget.Refresh(current), revision, header, submitted.attributes.size)
+        val next = room(metadataRow(held, current.copy(metadataRevision = revision), r, header, s.pairCount))
+        val root = room(row(Description, r, "spec" -> s.asJson, "revision" -> revision.asJson, "assigned" -> Json.Null,
+          "policy" -> Json.obj(), "inline" -> true.asJson).copy(columns = Columns.empty.copy(n2 = s.pairCount)))
+        val page = Option.when(submitted.attributes.nonEmpty)(room(pairRow(r, 0, submitted.attributes)))
+        retireDescription(held.columns.s1)
+        put((Vector(root, next) ++ page)*)
+      }
+    }
+  }
+
+  private def checkpointRow: Row = view.get(Checkpoint, ns).getOrElse(Row(Checkpoint, ns, "0", Columns.empty))
+  private def enqueue(work: String, target: String): Unit = {
+    val now = checkpointRow
+    val seq = now.columns.n2
+    put(Row(Queue, ns + number(seq), "", Columns.empty.copy(s1 = work, s2 = target)), now.copy(columns = now.columns.copy(n2 = Math.addExact(seq, 1L))))
+  }
+  private def retireStage(r: Row): Unit = if (!isRetired(r)) {
+    val s = get[StageSpec](r, "spec")
+    put(retired(r))
+    retireDescription(descriptionKey(s.description))
+    enqueue(Stage, r.key)
+  }
+  private def retireDescription(key: String): Unit = view.get(Description, key).filterNot(isRetired).foreach { _ =>
+    // Keep an inexpensive receipt so the same request cannot be reused after its pages are unlinked.
+    put(retired(Row(Description, key, "", Columns.empty)))
+    enqueue(Description, key)
+  }
+  def abandonStage(t: StageToken): Unit = {
+    token(t)
+    if (fence(t.source) == t.incarnation) view.get(Stage, stageKey(t)).filter(get[StageToken](_, "token") == t).foreach { r =>
+      cas(!current(t.source).exists(_.pin == ManifestPin(t.version, t.id)))
+      retireStage(r)
+    }
+  }
+  def abandonDescription(t: DescriptionToken): Unit = {
+    token(t)
+    if (fence(t.source) == t.incarnation) {
+      val key = descriptionKey(t)
+      cas(!installed(t.source).exists(_.columns.s1 == key))
+      view.get(Description, key).filterNot(isRetired).foreach { r =>
+        cas(get[Option[StageToken]](r, "assigned").isEmpty)
+        retireDescription(key)
+      }
+    }
+  }
+  private val Detach = "detach"
+  def purge(source: String, expected: Incarnation): Unit = {
+    SourceAdmission.checkKey(source)
+    check(expected.live && expected.epoch >= 0L && expected.epoch < Long.MaxValue, "invalid", "purge requires a live incarnation")
+    val next = Incarnation(expected.epoch + 1L, false)
+    val held = fence(source)
+    stale(held == expected || held == next)
+    if (held == expected) {
+      reserve()
+      put(life(source, next))
+      view.delete(Head, key(source))
+      enqueue(Detach, subject(source, expected))
+    }
+  }
+  private def one(kind: String, prefix: String, after: Option[String]): Option[Row] =
+    view.range(KeyRange(kind, prefix, after, 1, reverse = false)).headOption
+  def collect(cursor: Long): ManifestCollection = {
+    check(cursor >= 0L, "invalid", "negative manifest collector cursor")
+    val before = checkpointRow
+    val next = before.columns.n1
+    if (cursor == next - 1L) ManifestCollection(next, true, before.body.toInt)
+    else {
+      cas(cursor == next)
+      one(Queue, ns, None) match {
+        case None => ManifestCollection(cursor, false, 0)
+        case Some(task) =>
+          val target = task.columns.s2
+          def done(): Unit = view.delete(Queue, task.key)
+          def remove(r: Row): Unit = view.delete(r.kind, r.key)
+          val reclaimed = task.columns.s1 match {
+            case Detach =>
+              val kinds = Vector(Stage, Description, Version)
+              val phase = task.columns.n1.toInt
+              val kind = kinds(phase)
+              one(kind, target, Option.when(task.body.nonEmpty)(task.body)) match {
+                case Some(r) =>
+                  kind match {
+                    case Stage => retireStage(r)
+                    case Description => retireDescription(r.key); remove(r)
+                    case Version => remove(r)
+                    case _ => throw Bodies.unreadable(Queue)
+                  }
+                  put(task.copy(body = r.key))
+                case None if phase + 1 == kinds.size => done()
+                case None => put(task.copy(body = "", columns = task.columns.copy(n1 = phase.toLong + 1L)))
+              }
+              0
+            case Stage =>
+              one(Range, target + "/", None) match {
+                case Some(r) => remove(r); 1
+                case None =>
+                  val ids = view.range(KeyRange(PieceId, target + "/", None, ReclaimIds, reverse = false))
+                  if (ids.nonEmpty) ids.foreach(remove)
+                  else { view.delete(Stage, target); done() }
+                  0
+              }
+            case Description =>
+              one(PairPage, target + "/", None) match {
+                case Some(r) => remove(r)
+                case None => done()
+              }
+              0
+            case _ => throw Bodies.unreadable(Queue)
+          }
+          val after = checkpointRow
+          val advanced = Math.addExact(cursor, 1L)
+          put(after.copy(body = reclaimed.toString, columns = after.columns.copy(n1 = advanced)))
+          ManifestCollection(advanced, true, reclaimed)
+      }
+    }
+  }
+}

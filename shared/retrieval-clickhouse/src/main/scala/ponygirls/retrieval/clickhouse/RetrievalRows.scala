@@ -50,7 +50,7 @@ private[clickhouse] object Names {
 
   val ManifestChunks: StagedTable = StagedTable("retrieval_manifest_chunks_v3", chunkColumns(true), List(StageNames.s1(ManifestRows.Range)))
   def manifestVectors(dimensions: Int): StagedTable = StagedTable(s"retrieval_manifest_vectors_$dimensions",
-    List(StagedColumn.Vector("embedding", dimensions)), List(StageNames.s2(ManifestRows.Range)))
+    List(StagedColumn.Wholes("embedding")), List(StageNames.s2(ManifestRows.Range)))
 
   def base64(text: String): String = Base64.getUrlEncoder.withoutPadding.encodeToString(text.getBytes(UTF_8))
   def text(base64: String): String = new String(Base64.getUrlDecoder.decode(base64), UTF_8)
