@@ -13,7 +13,7 @@ import java.time.Clock
 import java.util.UUID
 import ponygirls.auth.{AccountFailure, ManagedToken}
 import ponygirls.auth.clickhouse.{ClickHouseAccountLifecycle, ClickHouseAccounts}
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, StatementLimits, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Collected, CollectionNotPermitted, EngineConfig, KeyRange, ReadLimits, ReadView, Row, Staging, StatementLimits, WriteView}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailureClass as UnitFailure
 import scala.collection.mutable
@@ -347,6 +347,34 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
     more
   })
   val maintenance: chronicle.StorageMaintenance = new ClickHouseMaintenance(retiring, purged)
+
+  /** Physical upkeep, separately from `StorageMaintenance`: a failed or slow mutation must not stop logical
+    * cleanup. Use the writer's engine for the floor's unit; the engine serializes passes. The scheduler calls again
+    * at the next interval after a failure (including a writer's first rejection after a server restart). */
+  def collect(logger: logstage.IzLogger): IO[Collected] = (for {
+    tables <- engine.read { view =>
+      import ChronicleKinds.{Layout, LayoutKey, Space}
+      checkLayout(view.get(Layout.name, LayoutKey).getOrElse(
+        throw StorageFailure(StorageFailureClass.Fault, Some("unprepared"), new IllegalStateException(Epochs.unprepared))))
+      val spaces = Users.rest(view, Space, view.range(Space.page()(None, Users.PageRows)))
+      ChronicleTables.all(spaces.map(SpaceRow.dimensions))
+    }
+    result <- engine.collect(tables)
+    _ <- IO {
+      val line = result.line
+      if (result.ended.nonEmpty || result.unfinished.nonEmpty) logger.warn(s"ClickHouse collection incomplete: $line")
+      else logger.info(s"ClickHouse collection: $line")
+    }
+  } yield result).adaptError { case scala.util.control.NonFatal(error) => Failures.ofStore(error) }.onError {
+    case denied: CollectionNotPermitted => IO {
+      val missing = denied.missing.mkString(", ")
+      logger.error(s"ClickHouse collection failed: class=CollectionNotPermitted missing=$missing")
+    }
+    case error => IO {
+      val failureClass = StorageFailure.classOf(error).fold(error.getClass.getSimpleName)(_.toString)
+      logger.error(s"ClickHouse collection failed: class=$failureClass")
+    }
+  }
 
   // SessionArchive: ingest.
   val knownProfiles: Set[String] = catalog.knownProfiles
@@ -720,4 +748,10 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   }
   def activeImperativeAccounts(): Int = accountUnits.read(_.accounts.activeImperativeUsers())
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int = reading(ClickHouseAccountLifecycle.imperativeAccountsSealedByAnotherKey(_, keyId))
+}
+
+object ClickHouseStorage {
+  /** One slot horizon, or ten production epoch-maintenance intervals. Mutations can rewrite large parts, so do not
+    * start a collection on each logical cleanup tick. */
+  val collectionInterval: FiniteDuration = ponygirls.clickhouse.CollectionLimits.production.horizon
 }
