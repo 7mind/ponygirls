@@ -207,6 +207,23 @@ class JobOperationsHttpTest extends munit.FunSuite {
     assertEquals(tables,before)
   }}
 
+  // Where a token's refusal is decided: the allow-list, which `Identity.requireOperator` and the route of the job
+  // operations ask before they dispatch. S3 and S4 judge the reply, and a reply cannot tell where it was decided: an
+  // operation that the allow-list admitted by mistake as one of its four can be refused later with the same code and
+  // text, by a check of the owner's unit (the apply of a mass retry: the re-check of the browser's session,
+  // Credentials.current). This case asks the allow-list itself.
+  test("R-f S3, MR.R10 (ruling 4, entry 6): the allow-list itself admits neither operation of the mass retry and not the status read under a request's id: of each of them it answers that the operation is not admitted, whatever the apply carries, where it answers each of its four as itself; and of every Operation variant it admits those four alone") {
+    val request=UUID.randomUUID()
+    val refused=List[Operation](Operation.PreviewMassRetry(),Operation.ApplyMassRetry("profile","0"*64,true),Operation.ApplyMassRetry("profile","0"*64,false),Operation.GetReindexStatus(request))
+    assertEquals(refused.map(operation => operation -> JobOperations.admitted(operation)),refused.map(_ -> None),"the mass retry's plan and apply, and the status of a request's cohort")
+    val four=List(JobOperation.ActivityJobs,JobOperation.RetryJob,JobOperation.PreviewRetryFailed,JobOperation.ApplyRetryFailed)
+    assertEquals(operations(request).map(JobOperations.admitted),four.map(Some(_)))
+    // Every variant, as S3 enumerates them from the type.
+    val variants=classOf[Operation].getDeclaredClasses.toList.filter(c => classOf[Operation].isAssignableFrom(c) && !c.isInterface)
+    val admitted=variants.flatMap(variant => JobOperations.admitted(sample(variant).asInstanceOf[Operation]).map(variant.getSimpleName -> _))
+    assertEquals((admitted.toMap,admitted.size),(four.map(operation => operation.toString -> operation).toMap,four.size))
+  }
+
   test("R-f S4: OperateJobs opens no other route or operation to the token") { withFixture { f =>
     val (secret,_)=f.operator("a"); val read=f.token("a","""["Read"]""")
     def bearer(token: String): Header.Raw = Header.Raw(CIString("Authorization"),s"Bearer $token")

@@ -141,6 +141,37 @@ final class MassRetryTest extends munit.FunSuite {
     assertEquals(s.mutations.massRetryPlan("c")(_ => ()).selectionHash,hash("c",target(s,"c"),0L,Nil))
   }}
 
+  test("MR.R1 (ruling 4, entry 2): a failed job under a source that is marked a tombstone is no job of a mass retry: of an owner with a failed job of each treatment under a live source and one of each under a tombstoned source, the plan counts the two of the live sources and its hash is of them alone; an apply under the hash of those two, which the case computes, captures them alone and is applied; no column of a job under a tombstone is written, the cohort is of the one renewed job of a live source, and the plan afterwards is of an empty selection") { database { s =>
+    val (renewing,plain)=(failed(s,"a",unmatched,Some(IndexingStage.Annotation),Some(3),0),failed(s,"a","model-http",Some(IndexingStage.Embedding),Some(2),2))
+    val buried=List(failed(s,"a",unmatched,Some(IndexingStage.Annotation),Some(5),0),failed(s,"a","model-http",Some(IndexingStage.Annotation),Some(4),1))
+    // The source's row as the owner's purge writes it (PostgresOwnerMutations.purge: a tombstone that publishes
+    // nothing), and nothing else of a purge. The product leaves no such state: a purge deletes its session's jobs
+    // in the same unit, so no job stands under a tombstoned source. The case writes the rows itself, below the API.
+    s.db.transaction { c => buried.foreach(receipt => assertEquals(Sql.exec(c,"UPDATE ch_sources SET tombstone=true,published=NULL WHERE id=? AND owner='a'",receipt.sessionId),1)); () }
+    val (before,aimed,indexingEpoch)=(jobs(s),target(s,"a"),s.queue.owners("a").indexingEpoch)
+    // The two jobs are of the selected kind in everything but their source's tombstone.
+    val kind=s.db.transaction(c => Sql.rows(c,"SELECT j.id FROM ch_jobs j JOIN ch_sources s ON s.id=j.session_id WHERE s.owner='a' AND s.tombstone AND j.revision=s.revision AND j.profile=? AND j.state='Failed'",aimed.profile)(_.getObject(1,classOf[UUID])).toSet)
+    assertEquals(kind,buried.map(_.jobId).toSet,"failed jobs of the owner, of their sources' head revision, at the owner's target profile")
+    val counts=MassRetryCounts(1L,1L,3L,0L,RetryFailedCounts(2L,0L,0L,0L,0L,0L,0L))
+    val selection=hash("a",aimed,indexingEpoch,List((renewing.jobId,7L,true),(plain.jobId,7L,false)))
+    val plan=s.mutations.massRetryPlan("a")(_ => ())
+    // The apply is given the hash that the case computed of the two jobs, not the plan's: it is applied only where
+    // what it captured is exactly those two.
+    val request=UUID.randomUUID()
+    val applied: Either[DomainError,MassRetryResult] = try Right(s.mutations.mutate("a")(_.massRetry(request,aimed.profile,selection,true))) catch { case refusal: DomainError => Left(refusal) }
+    assertEquals((plan.counts,plan.selectionHash,applied),(counts,selection,Right(MassRetryResult(request,aimed.profile,counts))),"the plan's counts and hash, and the apply of the hash of the two jobs of live sources")
+    val after=jobs(s)
+    buried.foreach(receipt => assertEquals(after(receipt.jobId),before(receipt.jobId),"a job under a tombstoned source"))
+    val (since,run)=(after(plain.jobId)("waiting_since"),after(renewing.jobId)("run_id"))
+    assert(run!=before(renewing.jobId)("run_id") && run.isString && !since.isNull,s"the renewed job has another run, and both wait since the apply: $run $since")
+    assertEquals((after(renewing.jobId),after(plain.jobId),after.keySet),(renewed(before(renewing.jobId),since,run),requeued(before(plain.jobId),since),before.keySet))
+    assertEquals(requests(s),Map("a" -> List(Request(request,aimed.profile,selection,Wire.encode(OwnerReindexResult.codecJson,OwnerReindexResult(request,aimed.profile,1L,1L,0L,0L))))),"the request's row holds the hash of what the apply captured")
+    assertEquals(members(s),Set(Member("a",request,renewing.sessionId,1,renewing.jobId,UUID.fromString(run.asString.get),aimed.epoch,None,None,None)))
+    // The jobs under the tombstones are the owner's only failed jobs now, and still none of its selection.
+    val later=s.mutations.massRetryPlan("a")(_ => ())
+    assertEquals((later.counts,later.selectionHash),(MassRetryCounts(0L,0L,0L,0L,RetryFailedCounts(0L,0L,0L,0L,2L,0L,0L)),hash("a",aimed,indexingEpoch,Nil)))
+  }}
+
   for((drift,statement) <- List("whose fence is no longer the captured one" -> "UPDATE ch_jobs SET fence=fence+1 WHERE id=?","whose state is no longer Failed" -> "UPDATE ch_jobs SET state='Queued' WHERE id=?"); treated <- List("renewed","re-queued"))
   test(s"MR.R1 (A3.8, A4.7; fault 4): the apply's writes, called with a captured selection of a renewed and a re-queued job in which the $treated one is a job $drift, report the mismatch, the fault internal, and nothing of them stays: no job's row is written, and there is no request row and no member's row. Through the API the case cannot arise: the selection locks the jobs that it captures, and the plan's hash binds each fence") { database { s =>
     val (renewing,plain)=(failed(s,"a",unmatched,Some(IndexingStage.Annotation),Some(3),0),failed(s,"a","model-http",Some(IndexingStage.Annotation),Some(2),1))
