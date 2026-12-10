@@ -162,11 +162,27 @@ existing rows and postings; they add no row kinds and do not change ordinary `se
   order, with matches in clause order. It retains a frame per active feed, not the membership of the namespace.
 
 Every call checks the lexical binding (one statement with a binding, up to three in an unbound namespace).
-The first read carries the largest indivisible scope's parameters and table declarations, so the engine's
-preflight includes names and framing and refuses an untransportable scope before sending that read.
+Preflight measures the lexical-binding request that carries the largest indivisible scope's parameters and
+scope table declarations, not the subsequent ID lookup. In a read unit, at the same statement timeout,
+its target can be up to **619 bytes longer** than a single-ID lookup: the extra rule kind, prefix and digest
+fields take up to 661 bytes (a namespace of 128 UTF-16 code units encodes to at most 512 base64url bytes),
+while the lookup at that maximum prefix adds at least 42 bytes for its `skip` and singleton `among` fields.
+A decreasing explicit timeout can add at most three bytes to the difference (622 in total). Thus a scope
+at the edge can be refused before the binding request is sent even though the lookup alone would fit.
+
 An explicit id set takes additional scoped lookups in batches: an id travels once, as an exact operand,
-not again as a scan prefix. Only compact admitted head identities contribute to the global selection.
-One statement per answer frame selects from the full admitted universe, with no per-batch candidate cut. Additional rank frames seek by the prior evidence position in the same deterministic
+not again as a scan prefix. Beside the rest of the lookup the 1,048,576-byte target must leave room for one
+`among` element: up to **10,948 bytes** with the singleton field's name, separators, brackets and quotes
+(10,923 unpadded base64url bytes for a maximal 8,192-byte id, plus 25 framing bytes). A scope that
+leaves less room than its particular id needs may pass binding preflight but refuse at lookup. In a unit
+holding its own rows, external-data reads also carry the SQL and table metadata in the target rather than
+sending the SQL as the request body. A later rank or membership request can therefore refuse after the
+binding read succeeded; e.g., a 1,045,244-byte binding target followed by a rank target that would take
+1,051,615 bytes. These capacity refusals return no partial answer and write nothing. If the refusal
+escapes a writing unit, its earlier writes are not committed.
+
+Only compact admitted head identities contribute to the global selection. One statement per answer
+frame selects from the full admitted universe, with no per-batch candidate cut. Additional rank frames seek by the prior evidence position in the same deterministic
 selection. Membership uses one statement per frame per effective clause. Every feed continues at a fixed-width
 numeric position in its ordered results, so a maximal source id cannot grow a subsequent request. If exclusions
 cannot travel with the main request, statements split the exclusions by the request preflight. For rank, those

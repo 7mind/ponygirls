@@ -1,10 +1,12 @@
 package ponygirls.retrieval.clickhouse
 
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.util.UUID
 import scala.concurrent.duration.*
 import scala.util.Random
-import ponygirls.clickhouse.{RecordingWire, RequestLimits, RetrievalTimedEngine, ServerSuite, StatementLimits}
+import ponygirls.clickhouse.{RecordingWire, RequestLimits, RetrievalTimedEngine, ServerSuite, StatementLimits, WireRequest}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures
 import ponygirls.retrieval.lexical.{LexicalRule, WordCandidates}
@@ -50,6 +52,101 @@ final class ClickHouseRankingTransportSuite extends ServerSuite with SentStateme
         assertEquals(u.members(membership.copy(scope = scope), Vector.empty[String])((acc, ref) => acc :+ ref.source), Vector(a, b))
       }
     } yield () })
+  }
+
+  private def targetBytes(request: WireRequest): Long =
+    1L + request.query.iterator.map { (name, value) =>
+      URLEncoder.encode(name, UTF_8).length.toLong + URLEncoder.encode(value, UTF_8).length + 2L
+    }.sum
+
+  private def capacity(error: RetrievalError): Unit =
+    assertEquals((error.code, error.reason), ("unavailable", Some(UnavailableReason.CapacityExceeded)))
+
+  store.test("rank and membership refuse when a wide scope leaves no room for one maximal id") { db =>
+    val index = new ClickHouseRetrieval("edge", None, 2, None)
+    val id = maximalId('a')
+    val shortId = "a"
+    val scope = wideScope(782_000).copy(among = Some(SourceIds.of(Set(id))))
+    val withShortId = scope.copy(among = Some(SourceIds.of(Set(shortId))))
+    run(recorded(db, index).use { (store, wire) => for {
+      _ <- store.unit(_.putAll(List(id, shortId).map(source(_, "alpha", Set("reader")))))
+      fitting <- requests(wire)(store.read { u =>
+        assertEquals(u.rank(lexical.copy(scope = withShortId), None).refs.map(_.source), List(shortId))
+      })
+      seen <- requests(wire)(store.read { u =>
+        capacity(intercept[RetrievalError](u.rank(lexical.copy(scope = scope), None)))
+        var appended = 0
+        capacity(intercept[RetrievalError](u.members(membership.copy(scope = scope), ()) { (_, _) => appended += 1 }))
+        assertEquals(appended, 0)
+      })
+    } yield {
+      assertEquals(seen.map(named), List("opening read", "statement over retrieval.lex-rule,retrieval.source", Floor,
+        "statement over retrieval.lex-rule,retrieval.source", Floor))
+      assertEquals(seen.filter(_.query.exists(_._1 == "param_rule_digest")).map(targetBytes), List.fill(2)(1_044_343L))
+      val lookup = fitting.find(r => r.query.exists(_._1 == "param_among") && r.query.exists(_._1 == "param_scope_operand_0")).get
+      assertEquals(Names.base64(id).length, 10_923)
+      assertEquals(targetBytes(lookup), 1_044_228L)
+      // In this request the id replaces exactly the short id's unpadded base64url bytes.
+      assertEquals(targetBytes(lookup) + Names.base64(id).length - Names.base64(shortId).length, 1_055_149L)
+    } })
+  }
+
+  store.test("rank refuses its larger statement after a scope binding read with own writes") { db =>
+    val index = new ClickHouseRetrieval("edge", None, 2, None)
+    val head = source("one", "alpha", Set("reader"))
+    val scope = wideScope(781_000)
+    run(recorded(db, index).use { (store, wire) => for {
+      _ <- store.unit(_.put(head))
+      _ <- store.read(u => assertEquals(u.rank(lexical.copy(scope = scope), None).total, 1L))
+      seen <- requests(wire)(store.unit { u =>
+        u.describe(head.id, head.version, head.attributes, Set("uncommitted"), head.eligible, head.archived, head.expiresAt)
+        assertEquals(u.rank(lexical.copy(scope = wideScope(776_000)), None).total, 0L)
+        u.rank(lexical.copy(scope = scope), None)
+      }.attempt.map {
+        case Left(error: RetrievalError) => capacity(error)
+        case Left(error) => throw error
+        case Right(answer) => fail(s"rank answered despite the request bound: $answer")
+      })
+      _ <- store.read(u => assertEquals(u.rank(lexical.copy(scope = scope), None).total, 1L))
+    } yield {
+      val binding = seen.filter(_.query.exists(_._1 == "param_rule_digest"))
+      assertEquals(binding.size, 2)
+      assert(binding.forall(_.query.exists(_._1 == "query")))
+      val frames = seen.filter(_.query.exists(_._1 == "param_frame"))
+      assertEquals(frames.map(targetBytes), List(1_044_948L))
+      assert(!seen.map(named).exists(name => name == "block" || name == "staged INSERT"))
+      assertEquals(binding.map(targetBytes), List(1_038_577L, 1_045_244L))
+      // Both scopes use the same fields and SQL. The larger operand adds the same bytes to binding and rank.
+      assertEquals(targetBytes(frames.head) + targetBytes(binding.last) - targetBytes(binding.head), 1_051_615L)
+    } })
+  }
+
+  store.test("scope preflight beside one short id admits the target at the envelope but not one byte more") { db =>
+    val index = new ClickHouseRetrieval("edg", None, 2, None)
+    val id = "a"
+    val largest = 785_179
+    def scope(size: Int) = wideScope(size).copy(among = Some(SourceIds.of(Set(id))))
+    run(recorded(db, index).use { (store, wire) => for {
+      _ <- store.unit(_.put(source(id, "alpha", Set("reader"))))
+      accepted <- requests(wire)(store.read { u =>
+        assertEquals(u.rank(lexical.copy(scope = scope(largest)), None).refs.map(_.source), List(id))
+        assertEquals(u.members(membership.copy(scope = scope(largest)), List.empty[String])((acc, ref) => acc :+ ref.source), List(id))
+      })
+      _ <- wireRequests(store, wire) { u =>
+        val refused = scope(largest + 1)
+        capacity(intercept[RetrievalError](u.rank(lexical.copy(scope = refused), None)))
+        var appended = 0
+        capacity(intercept[RetrievalError](u.members(membership.copy(scope = refused), ()) { (_, _) => appended += 1 }))
+        assertEquals(appended, 0)
+      }
+    } yield {
+      val lookup = accepted.filter(r => r.query.exists(_._1 == "param_among") && r.query.exists(_._1 == "param_scope_operand_0"))
+      val binding = accepted.filter(_.query.exists(_._1 == "param_rule_digest"))
+      assertEquals(lookup.map(targetBytes), List.fill(2)(1_048_463L))
+      assertEquals(binding.map(targetBytes), List.fill(2)(RequestLimits.server.lineBytes.toLong))
+      def encodedOperand(size: Int): Int = Names.base64(SourceRow.attribute(AttributeKey.parse("k"), "x" * size)).length
+      assertEquals(encodedOperand(largest + 1) - encodedOperand(largest), 1)
+    } })
   }
 
   store.test("membership can continue a near-limit request without rebinding a maximal source key") { db =>
