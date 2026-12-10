@@ -73,6 +73,16 @@ private[clickhouse] final class ManifestJointView(view: RetrievalUnit, checkOpen
   def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress =
     call(view.sealStage(token,expected,checked)(authority))
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = call(view.installStage(token)(authority))
+  override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority], proof: HeldProof): RestoreToken =
+    call(view.beginRestore(spec)(authority, proof))
+  override def restorePart(token: RestoreToken, part: RestorePart)(authority: => Option[ManifestAuthority], proof: HeldProof): StageProgress =
+    call(view.restorePart(token, part)(authority, proof))
+  override def sealRestore(token: RestoreToken, expected: StageProgress, checked: Int)(authority: => Option[ManifestAuthority], proof: HeldProof): SealProgress =
+    call(view.sealRestore(token, expected, checked)(authority, proof))
+  override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority], proof: HeldProof): ManifestPin =
+    call(view.restore(token)(authority, proof))
+  override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+    call(view.publishedVectors(id, pin, first, count, deadline)(proof))
   def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = call(view.describeManifest(id,expected,description))
   def beginDescription(spec: DescriptionSpec): DescriptionToken = call(view.beginDescription(spec))
   def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = call(view.appendDescription(token,first,pairs))

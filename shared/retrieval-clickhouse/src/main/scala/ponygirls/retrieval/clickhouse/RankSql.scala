@@ -47,14 +47,16 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
        | (SELECT z.1, z.5 FROM (SELECT arrayJoin(serving) AS z) WHERE z.6 = $flag)""".stripMargin
   }
   private val chunks = if (index.manifest) ManifestSql.payload(Names.ManifestChunks.name,
-    "SELECT z.5 FROM (SELECT arrayJoin(serving) AS z)", vector = false, "chunk_id, terms, posting_data")
+    "SELECT z.5 FROM (SELECT arrayJoin(serving) AS z)", vector = false, "chunk_id, terms, posting_data", ties = true)
     else pieces(false) + (if (heads) " UNION ALL " + pieces(true) else "")
   private val tables = SnapshotTable("rank_heads", statements.sourceKind, statements.prefix) :: in.tables ++ statements.preferenceTable.toList ++
     Option.when(!heads && !index.manifest)(SnapshotTable("rank_publications", Names.Publication, statements.prefix)).toList ++
     Option.when(index.manifest)(ManifestSql.ranges(statements.prefix)).toList ++ Option.when(pairs)(ManifestSql.metadata(statements.prefix)).toList
-  private val identity = "source, source_key, version, pin, ordinal, chunk_id"
+  private val pieceTie = if (index.manifest) "tie_ordinal, chunk_id" else "ordinal, chunk_id"
+  private val tieColumn = if (index.manifest) ", tie_ordinal" else ""
+  private val identity = s"source, source_key, version, pin, ordinal, chunk_id$tieColumn"
   private val refColumns = "source, version, pin, ordinal, chunk_id, toUInt8(matched), toUInt64(credit), toUInt8(isNotNull(distance)), ifNull(distance, 0.), score, toUInt32(place)"
-  private val tie = "source_key, ordinal, chunk_id"
+  private val tie = s"source_key, $pieceTie"
   // An INNER ANY join can also discard multiple left-side witnesses of the same source.
   private val joinWitnesses = if (index.manifest) "ALL INNER JOIN" else "INNER JOIN"
 
@@ -65,10 +67,11 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
   private def analyzed(program: RankWords.Program): String = {
     val ops = if (program.needsPostings) "word_ops(term_offsets(c.terms, offsets(c.terms, c.posting_data)), c.posting_data)"
       else "word_ops(emptyArrayUInt64(), emptyArrayUInt64())"
-    s"""SELECT source, source_key, version, pin, ordinal, chunk_id, compatible,
+    val stagedTie = if (index.manifest) ", c.tie_ordinal AS tie_ordinal" else ""
+    s"""SELECT source, source_key, version, pin, ordinal, chunk_id$tieColumn, compatible,
        |  ops[${program.matched}] != 0 AS matched, if(matched, ops[${program.credit}], toInt64(0)) AS credit, ops[${program.veto}] != 0 AS veto
        |FROM (SELECT c.source AS source, h.2 AS source_key, h.3 AS version, h.4 AS pin, c.ordinal AS ordinal, c.chunk_id AS chunk_id,
-       |  h.8 AS compatible, $ops AS ops FROM ($chunks) AS c $joinWitnesses (SELECT arrayJoin(serving) AS h) AS sv ON c.source = h.1)""".stripMargin
+       |  h.8 AS compatible$stagedTie, $ops AS ops FROM ($chunks) AS c $joinWitnesses (SELECT arrayJoin(serving) AS h) AS sv ON c.source = h.1)""".stripMargin
   }
 
   private def byBytes(from: String, data: String, total: String, leg: String, expected: String, stored: String): String = {
@@ -90,7 +93,7 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
   private def selectRefs(steps: List[String], request: RankRequest, resume: Long, bytes: Long,
     leg: String, expected: String, stored: String, parameters: List[(String, Parameter)]): SnapshotQuery = {
     val semantic = request.mode == RetrievalMode.Semantic
-    val evidence = if (semantic) "distance ASC, ordinal, chunk_id" else "score DESC, ordinal, chunk_id"
+    val evidence = if (semantic) s"distance ASC, $pieceTie" else s"score DESC, $pieceTie"
     val page = request.page match {
       case RankPage.WholeWindow => ""
       case RankPage.Page(offset, limit) => s"WHERE source_place > $offset AND source_place <= ${offset.toLong + limit}"
@@ -108,7 +111,7 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
   def lexical(request: RankRequest, program: RankWords.Program, resume: Long, bytes: Long): SnapshotQuery = {
     val bounded = request.policy == WordCandidates.BoundedPieces && request.plan.exists(_.effective)
     val matches = s"SELECT $identity, credit, matched FROM (${analyzed(program)}) WHERE matched"
-    val selection = if (bounded) s"SELECT *, row_number() OVER (PARTITION BY source_key ORDER BY ordinal, chunk_id) AS piece_place FROM matches " +
+    val selection = if (bounded) s"SELECT *, row_number() OVER (PARTITION BY source_key ORDER BY $pieceTie) AS piece_place FROM matches " +
       s"QUALIFY match_count <= ${WordCandidates.LexicalLimit} OR piece_place <= ${WordCandidates.PerSession}" else "SELECT * FROM matches"
     val steps = List(chosen(false), program.sql, s"matches AS ($matches)") ++
       Option.when(bounded)(s"(SELECT count() FROM (SELECT 1 FROM matches LIMIT ${WordCandidates.LexicalLimit + 1})) AS match_count").toList ++ List(
@@ -122,7 +125,7 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
     val operands = new ScopeParameters("rank_vector")
     val vector = operands.literal(wanted.iterator.map(java.lang.Float.toString).mkString("[", ",", "]"))
     val distances = if (index.manifest) {
-      val origin = ManifestSql.payload(table, "SELECT z.5 FROM (SELECT arrayJoin(serving) AS z) WHERE z.8 = 1", vector = true, "embedding")
+      val origin = ManifestSql.vectorPayload(table, "SELECT z.5 FROM (SELECT arrayJoin(serving) AS z) WHERE z.8 = 1")
       s"SELECT source, ordinal, toNullable(least(2., greatest(0., d))) AS distance FROM (SELECT source, ordinal, cosineDistance(${ManifestSql.components("embedding")}, wanted) AS d FROM ($origin) WHERE length(embedding) = length(wanted)) WHERE isFinite(d)"
     } else s"""SELECT source, ordinal, toNullable(least(2., greatest(0., d))) AS distance FROM
        | (SELECT source, ordinal, cosineDistance(arrayMap(x -> toFloat64(x), embedding), wanted) AS d FROM $table
@@ -132,7 +135,7 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
     val hybrid = request.mode == RetrievalMode.Hybrid
     val wordLeg = hybrid && request.plan.exists(_.effective)
     val pieceRows = s"SELECT c.*, v.distance AS distance FROM (${analyzed(program)}) AS c LEFT JOIN distances AS v USING (source, ordinal)"
-    val perSource = if (request.window == SemanticWindow.Sources) " QUALIFY row_number() OVER (PARTITION BY source_key ORDER BY distance, ordinal, chunk_id) = 1" else ""
+    val perSource = if (request.window == SemanticWindow.Sources) s" QUALIFY row_number() OVER (PARTITION BY source_key ORDER BY distance, $pieceTie) = 1" else ""
     val near = s"SELECT source, ordinal FROM (SELECT * FROM pieces WHERE isNotNull(distance)$perSource) ORDER BY distance, $tie LIMIT ${index.candidatesPerLeg}"
     val reach = if (request.reach == HybridReach.Embedded) " AND compatible" else ""
     val bounded = request.policy == WordCandidates.BoundedPieces

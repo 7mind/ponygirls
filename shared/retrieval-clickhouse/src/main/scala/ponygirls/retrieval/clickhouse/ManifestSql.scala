@@ -1,6 +1,6 @@
 package ponygirls.retrieval.clickhouse
 
-import ponygirls.clickhouse.SnapshotTable
+import ponygirls.clickhouse.{Parameter, SnapshotQuery, SnapshotTable}
 
 /** Relational inputs for the existing ClickHouse cuts. Scope selects current metadata independently of
   * payload; only piece-consuming statements declare ranges. All callers use the same ordinal translation. */
@@ -14,18 +14,49 @@ private[clickhouse] object ManifestSql {
        |  arrayConcat(h.a1, m.terms) AS a1, h.a2 AS a2 FROM $from AS h
        |  LEFT JOIN (SELECT s1 AS root, arrayFlatten(groupArray(a1)) AS terms FROM $PairPages
        |    WHERE s1 IN (SELECT s1 FROM $from) GROUP BY s1) AS m ON h.s1 = m.root)""".stripMargin
-  def payload(table: String, roots: String, vector: Boolean, fields: String): String = {
+  def payload(table: String, roots: String, vector: Boolean, fields: String, ties: Boolean = false): String =
+    resolvedPayload(table, roots, vector, fields, ties, "")
+
+  def vectorPayload(table: String, roots: String): String = {
+    val bit = "JSONExtractBool(body, 'heldVectors')"
+    resolvedPayload(table, roots, true, "embedding", false, s" AND NOT $bit") + " UNION ALL " +
+      resolvedPayload(Names.HeldVectors.name, roots, true, "embedding", false, s" AND $bit")
+  }
+
+  private def resolvedPayload(table: String, roots: String, vector: Boolean, fields: String, ties: Boolean, branch: String): String = {
     val stage = if (vector) "s2" else "s1"
     val columns = fields.split(", ").map(n => s"p.$n AS $n").mkString(", ")
+    val ordinals = if (ties) ", JSONExtract(body, 'ordinals', 'Array(Int64)') AS ordinals" else ""
+    val slot = "r.first_slot + toInt64(p.ordinal) - r.part_first"
+    val ordinalCode = "r.ordinals[toInt64(p.ordinal) - r.part_first + 1]"
+    val tie = if (ties) s", if(empty(r.ordinals) OR $ordinalCode = ${ManifestWire.DenseOrdinal}, $slot, $ordinalCode) AS tie_ordinal" else ""
     val resolved = s"""SELECT $stage AS physical, JSONExtractString(body, 'originSource') AS origin,
        |substring(key, {skip:UInt64}, position(substring(key, {skip:UInt64}), '/') - 1) AS logical,
-       |n1 AS first_slot, n2 AS slots, JSONExtractInt(body, 'partFirst') AS part_first
-       |FROM $Ranges WHERE $stage != '' AND JSONExtractString(body, 'root') IN ($roots)""".stripMargin
-    s"""SELECT r.logical AS source, toUInt32(r.first_slot + toInt64(p.ordinal) - r.part_first) AS ordinal, $columns
+       |n1 AS first_slot, n2 AS slots, JSONExtractInt(body, 'partFirst') AS part_first$ordinals
+       |FROM $Ranges WHERE $stage != '' AND JSONExtractString(body, 'root') IN ($roots)$branch""".stripMargin
+    s"""SELECT r.logical AS source, toUInt32($slot) AS ordinal, $columns$tie
        |FROM (SELECT source, stage, ordinal, $fields FROM $table WHERE namespace = {namespace:String}
        |  AND (source, stage) IN (SELECT origin, physical FROM ($resolved))) AS p
        |ALL INNER JOIN ($resolved) AS r ON p.source = r.origin AND p.stage = r.physical
        |WHERE toInt64(p.ordinal) >= r.part_first AND toInt64(p.ordinal) < r.part_first + r.slots""".stripMargin
+  }
+  /** A flat slice, with the whole outbound payload measured before serialization. */
+  def heldPage(table: String, namespace: String, source: String, chunks: String, vectors: String,
+    range: String, offset: Long, count: Int, bytes: Long): SnapshotQuery = {
+    val where = "namespace = {namespace:String} AND source = {source:String} AND ordinal >= {first:UInt32} AND ordinal < {end:UInt32}"
+    // RowBinary: a four-byte slot and at most five length bytes each for id and vector.
+    val width = s"(14 + length(id) + length(bits) * ${java.lang.Long.BYTES})"
+    val sql = s"""SELECT * FROM (WITH joined AS (
+      | SELECT c.ordinal AS slot, c.chunk_id AS id, v.embedding AS bits
+      | FROM (SELECT ordinal, chunk_id FROM ${Names.ManifestChunks.name} WHERE $where AND stage = {chunks:String}) AS c
+      | ALL INNER JOIN (SELECT ordinal, embedding FROM $table WHERE $where AND stage = {vectors:String}) AS v USING ordinal
+      | WHERE (SELECT count() FROM addressed WHERE key = {range:String} AND s1 = {chunks:String} AND s2 = {vectors:String}) = 1
+      |), (SELECT sum(intDiv(4 * $width + 2, 3) + 3) FROM joined) AS measured
+      |SELECT measured, (SELECT arrayMap(t -> base64URLEncode(formatRow('RowBinary', t)), arraySort(t -> t.1, groupArray(tuple(slot, id, bits))))
+      | FROM joined WHERE measured <= {bytes:UInt64}) AS payload)""".stripMargin
+    SnapshotQuery(sql, List(SnapshotTable("addressed", ManifestRows.Range, range)), List("namespace" -> Parameter.Text(namespace), "source" -> Parameter.Text(source),
+      "chunks" -> Parameter.Text(chunks), "vectors" -> Parameter.Text(vectors), "range" -> Parameter.Text(range), "first" -> Parameter.Whole(offset),
+      "end" -> Parameter.Whole(offset + count), "bytes" -> Parameter.Whole(bytes)))
   }
   def components(field: String): String = s"arrayMap(x -> toFloat64(reinterpretAsFloat32(toUInt32(x))), $field)"
 }

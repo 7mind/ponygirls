@@ -23,6 +23,14 @@ private[clickhouse] object ManifestWire {
   import java.nio.charset.StandardCharsets.UTF_8
 
   val PartPieces = 1024
+  val PublishedVectorPieces = 1024
+  val DenseOrdinal = -1L
+  val UnknownOrdinal = Int.MaxValue.toLong + 1L
+
+  def ordinalCode(ordinal: HeldOrdinal): Long = ordinal match {
+    case HeldOrdinal.Dense => DenseOrdinal
+    case HeldOrdinal.Legacy(value) => value.fold(UnknownOrdinal)(_.toLong)
+  }
   val CarryPieces = 4096
   val CarryLeaves = 16
   val PairPagePairs = 256
@@ -111,6 +119,20 @@ private[clickhouse] object ManifestWire {
     case Some(p) => c.get[String]("form").flatMap(f => ManifestVectorForm.values.find(_.toString == f)
       .map(ManifestMode.Vectors(p, _)).toRight(io.circe.DecodingFailure("unknown component form", c.history)))
   }}
+  given Encoder[HeldPublication] = Encoder.forProduct10("namespace", "source", "incarnation", "pin", "owners", "admissionOwner", "rule", "vectors", "count", "digest")(v =>
+    (v.namespace, v.source, v.incarnation, v.pin, v.owners.toVector.sorted, v.admissionOwner, v.rule, (v.vectors: ManifestMode), v.chunkCount, v.contentDigest))
+  given Decoder[HeldPublication] = Decoder.instance { c =>
+    for {
+      namespace <- c.get[String]("namespace"); source <- c.get[String]("source"); incarnation <- c.get[Incarnation]("incarnation")
+      pin <- c.get[ManifestPin]("pin"); owners <- c.get[Set[String]]("owners"); owner <- c.get[Option[String]]("admissionOwner")
+      rule <- c.get[RuleId]("rule"); mode <- c.get[ManifestMode]("vectors")
+      vectors <- mode match {
+        case v: ManifestMode.Vectors => Right(v)
+        case _ => Left(io.circe.DecodingFailure("held publication has no vector binding", c.history))
+      }
+      count <- c.get[Int]("count"); digest <- c.get[String]("digest")
+    } yield HeldPublication(namespace, source, incarnation, pin, owners, owner, rule, vectors, count, digest)
+  }
   given Encoder[ManifestDescription] = Encoder.forProduct5("attributes", "audience", "eligible", "archived", "expiresAt")(v => (v.attributes, v.audience, v.eligible, v.archived, v.expiresAt))
   given Decoder[ManifestDescription] = Decoder.forProduct5("attributes", "audience", "eligible", "archived", "expiresAt")(ManifestDescription.apply)
   private given Encoder[DescriptionTarget] = Encoder.instance {

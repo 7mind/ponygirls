@@ -108,7 +108,8 @@ can still inspect a fact but does not treat it as populated data.
 | `description`, `pair-page` | Bounded header, owner epochs, preparation/attachment checkpoint and raw canonical pair pages with folded scope terms; retired request markers survive page collection |
 | `queue`, `checkpoint` | Bounded detach discovery and unlink work, including replay of the last advancing collection request |
 
-Manifest adds `retrieval_manifest_chunks_v3` and (with a profile) `retrieval_manifest_vectors_<dimensions>`.
+Manifest adds `retrieval_manifest_chunks_v3`, `retrieval_manifest_held_vectors` (E13 below) and (with a profile)
+`retrieval_manifest_vectors_<dimensions>`.
 A fresh piece writes one chunk row with the original T1 columns and, when present, one vector row. The vector
 column carries unsigned binary32 bit patterns in the engine's `Array(UInt64)` column; the bits of a supplied
 exactly widened half also round-trip. No second vector is kept. Readers reinterpret the bits and widen to
@@ -213,6 +214,54 @@ one-minute load 76.60; no model, service-row, physical collection or production-
 | Total | 102 / 49,743,015 / 232.363 | 160 / 1,134,897,202 / 261.779 |
 
 Both seals verify each logical piece and write exact ID witnesses; carrying saves payload writes, not verification.
+
+### Held publication maintenance (E13)
+
+Restore can import an exact held publication even when the target has no executable profile, its current
+profile has different dimensions, or the owners have opted out. It writes the ordinary chunk origins and
+flat range rows. Restored vector origins use `retrieval_manifest_held_vectors`, a dimension-independent
+`Array(UInt64)` staged table registered by the same range column as ordinary vectors. Manifest startup
+creates this table, and its collector includes it. A range flag chooses the table; a missing flag means
+an ordinary dimension-specific origin. No new control kind, layout number, or rewrite of T4 or carried
+rows; Direct's inventory is unchanged. Upgrade Manifest readers and writers before enabling restore. An optional range array keeps explicit tie keys, including absent
+keys (last); a missing array means dense logical slots. Carry preserves these fields on each clipped slice.
+
+The restore version binds the exact held identity; the attempt also binds the export checkpoint and the
+full target stage spec. The five maintenance entrances use the same snapshot and joint refusal rules as
+T4. A trusted `HeldProof` must authorize the actual `HeldAccess.Import` in that guard for every begin,
+append, seal and new switch, including preparation replay. The adapter verifies its own incarnation,
+authority, policy epochs, lexical/layout binding, vector descriptor and form, then verifies stored dense
+coverage, exact unique IDs, analysis, vectors and the held digest at seal. It admits binary32 as exact
+widenings (also for half-origin data), without renormalizing; signed zero and explicit ordinals are in the
+content identity. The switch rechecks the exact head/metadata CAS, live authority and epochs, lease,
+eligibility and expiry, complete metadata header and verified seal. It reads no payload or pairs. A still-current
+receipt, including after a description refresh, does not recheck authority or proof or write anything.
+
+Restore does not make old bytes servable. Search and rank select vectors only from live-consented,
+compatible current vector heads in scope, before cuts and counts. `WordsOnly` does not select vectors even
+when it holds them. Lexical search and Hybrid `Every` can use words of an incompatible head if admitted;
+metadata and membership use their requested T2/T3 corpus. Both `Heads` and `Publications` metadata exclude
+opted-out restored heads; the existing `Heads` behavior for ordinary installations is unchanged.
+The existing trusted manifest metadata/digest reads never export components. `publishedVectors` verifies
+the named current incarnation, header and seal, then calls `HeldProof` with the actual `HeldAccess.Export`
+before reading components; it does not check consent or the executable profile. Its verification includes
+complete slot coverage, exact original component form and the persisted ordinal binding. Missing required
+payload is `unavailable/incomplete`, not a short page.
+
+| E13 step | Bound and complete write set |
+|---|---|
+| `beginRestore` | Three rows (attempt, version registration, metadata attachment), plus at most one parent pin and five replacement retirement/queue rows. Header/row charge as above. |
+| `restorePart` | Fresh: up to 1,024 pieces and 16 MiB combined staged JSON, one chunk row and at most one vector row per piece. Two control rows (range, checkpoint). Carried: 4,096 pieces in at most 16 ranges, one registration/slice plus the checkpoint, no staged payload. |
+| `sealRestore` | One range/page, at most 1,024 exact ID rows plus the verified checkpoint and up to three parent-release rows. |
+| `restore` | The ordinary fixed eight-row switch envelope across the same joint-scope budget; no additional payload/metadata rows. |
+| `publishedVectors` | 1,024 logical pieces (or a verified empty vector head at `(0,0)`), at most 8 MiB minus framing for the complete projected answer, less if configured. The server meters the packed chunk IDs, slot and exact bits before serialization for each flat slice against the remaining budget. Whole-call deadline checks surround proof and each slice, and continue through decoding. No writes. |
+
+All restore preparation control writes are admitted together against configured row count, block bytes and
+individual row JSON, plus the engine header, before the first put or staged INSERT. The staged JSON is an
+INSERT body; point, batch and slice operands use the engine's existing request envelope. A page outside
+any adapter ceiling refuses `unavailable/capacity-exceeded`; callers may split it. Metadata preparation is
+the independent T4 operation above. As elsewhere the engine admits the complete committing block including
+caller effects.
 
 ## Scope and admission
 
