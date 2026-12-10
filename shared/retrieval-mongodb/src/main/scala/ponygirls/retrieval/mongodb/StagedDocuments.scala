@@ -11,8 +11,13 @@ import ponygirls.retrieval.lexical.RuleId
   * range receiving them. Only stage/description/identity discovery is scoped by incarnation. */
 private[mongodb] object StagedKeys {
   def hex(text: String): String = HexFormat.of().formatHex(text.getBytes(UTF_8))
-  def number(n: Long): String = f"$n%019d"
-  def prefix(key: String): Query = Query(Doc("_id" -> Doc("$gte" -> Doc.text(key), "$lt" -> Doc.text(key + "~"))))
+  private val OrdinalWidth = Long.MaxValue.toString.length
+  def number(n: Long): String = {
+    val digits = n.toString
+    "0" * (OrdinalWidth - digits.length) + digits
+  }
+  def prefixCondition(key: String): BsonDocument = Doc("_id" -> Doc("$gte" -> Doc.text(key), "$lt" -> Doc.text(key + "~")))
+  def prefix(key: String): Query = Query(prefixCondition(key))
   val ascending: BsonDocument = Doc("_id" -> Doc.int(1))
   def scan(key: String): Query = prefix(key).sorted(ascending)
   def seek(key: String, after: String): Query = Query(Doc("_id" -> Doc("$gt" -> Doc.text(after), "$lt" -> Doc.text(key + "~")))).sorted(ascending)
@@ -97,7 +102,7 @@ private[mongodb] object StagedDocuments {
   def attrs(pairs: Vector[ProjectionAttribute]): BsonValue = Doc.array(pairs.map(p => Doc("k" -> Doc.text(p.key.value), "v" -> Doc.text(p.value.value))))
   def attrs(s: Stored, name: String): Vector[ProjectionAttribute] = Fields.documents(s, name).map(p => ProjectionAttribute(AttributeKey.parse(p.text("k")), AttributeValue(p.text("v"))))
   def header(value: ManifestDescription): BsonDocument = Doc("audience" -> Doc.texts(value.audience.toVector.sorted),
-    "eligible" -> Doc.flag(value.eligible), "archived" -> Doc.flag(value.archived), "expires" -> Doc.optional(value.expiresAt)(s => Doc.text(s.value.toString)))
+    "eligible" -> Doc.flag(value.eligible), "archived" -> Doc.flag(value.archived), "expires" -> Doc.optional(value.expiresAt)(s => Doc.text(s.value.bigDecimal.stripTrailingZeros.toPlainString)))
   def header(s: Stored): ManifestDescription = ManifestDescription(Vector.empty, s.texts("audience").toSet, s.flag("eligible"), s.flag("archived"),
     s.textOption("expires").map(x => EpochSeconds(BigDecimal(x))))
   def target(value: DescriptionTarget): BsonDocument = value match {

@@ -485,7 +485,7 @@ Staged resource bounds (in addition to the logical maximum of 100,000 pieces per
 | Append a part | N + 4 | N ≤ 1,024; 16 MiB total piece BSON, at most 8 MiB per piece; four headers at most 256 KiB each |
 | Seal a page | N + 2 | At most one part or one metadata page; checked identities ≤ 8 MiB total (preflighted at append); at most two 256 KiB headers |
 | Append metadata | 3 | At most 1,024 pairs and 8 MiB BSON per page, plus two 256 KiB headers; a header/receipt never inlines pairs |
-| Collect | ≤ 1,027 | One range/part and up to 1,024 explicit piece deletes, or up to 1,024 checked ids, one metadata page, or one header/work step; discovery writes at most five 256 KiB headers including checkpoint |
+| Collect | ≤ 1,027 | One range/part and up to 1,024 explicit piece deletes, or up to 1,024 checked ids (8 MiB key BSON), one metadata page, or one header/work step; discovery writes at most five 256 KiB headers including checkpoint |
 | Switch | Reserve 7 per namespace/source slot | ≤ 1.75 MiB reserved BSON per slot (7 × 256 KiB), independent of payload and pair count; caller's effects additionally declared to runtime |
 
 Documents and index entries limit the complete writing unit to 25,000 and 100,000 respectively; MongoDB allows
@@ -684,6 +684,6 @@ own.
 
 ## What is not built
 
-No service is wired to the module, and nothing selects it by configuration. No store of the models' readings
+No service publishes through the staged layout yet. No store of the models' readings
 (`ModelReadings`) on MongoDB. No index of words, no approximate vector index and no use of a query's id prefixes.
 No tool that moves an index between stores, and no step for a later layout.

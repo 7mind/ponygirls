@@ -12,6 +12,7 @@ private[mongodb] object StagedView {
   val PageBytes = 8 * 1024 * 1024
   val PartBytes = 16 * 1024 * 1024
   val HeaderBytes = 256 * 1024
+  val ChunkFields = Vector("chunk", "body", "defaultSegments", "segments", "provenance")
   def invalid(ok: Boolean, reason: String): Unit = RetrievalChecks(ok, "invalid", reason)
   def conflict(ok: Boolean, reason: String): Unit = RetrievalChecks(ok, "conflict", reason)
   def stillLive(ok: Boolean, reason: String): Unit = RetrievalChecks(ok, "stale-claim", reason)
@@ -36,7 +37,7 @@ private[mongodb] object StagedView {
 private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot: ReadUnit) extends RetrievalViews(index, snapshot) {
   import StagedView.*
   import StagedDocuments.{head as decodeHead, life as decodeLife, *}
-  import MongoRetrieval.{AdmissionAccounts, AdmissionEdges, Layouts, Sources, Staged}
+  import MongoRetrieval.{AdmissionAccounts, AdmissionEdges, LayoutField, LayoutId, Layouts, Sources, Staged}
 
   override def layout: RetrievalLayout = RetrievalLayout.Manifest
   protected val keys = new StagedKeys(index.ns)
@@ -63,7 +64,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
 
   override private[mongodb] def checkRule(): Boolean = checkBinding((collection, query) => snapshot.in(collection).first(query))
   private def checkBinding(read: (String, Query) => Option[BsonDocument]): Boolean = {
-    RetrievalChecks(read(Layouts, Query.id("layout")).exists(_.get("n") == Doc.int(MongoRetrieval.Layout)), "config", MongoRetrieval.OtherLayout)
+    RetrievalChecks(read(Layouts, Query.id(LayoutId)).exists(_.get(LayoutField) == Doc.int(MongoRetrieval.Layout)), "config", MongoRetrieval.OtherLayout)
     val expected = layoutRule(index.ns)
     val mismatch = "incompatible MongoDB retrieval namespace layout or lexical rule; rebuild required"
     read(Layouts, Query.id(expected.getString("_id").getValue)) match {
@@ -119,7 +120,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
   }
 
   override def requireCurrent(claim: WorkClaim): Unit = {
-    sourceId(claim.sourceId); encodable(claim.version); checkRule()
+    SourceAdmission.checkKey(claim.sourceId); opaque(claim.version); checkRule()
     throw RetrievalError("stale-claim", "manifest layouts have no retrieval claims")
   }
   override def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = {
@@ -259,7 +260,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
           batch.iterator.flatMap(byId.get)
         }
       case None =>
-        val prefix = StagedKeys.prefix(keys.headPrefix).filter.asInstanceOf[BsonDocument]
+        val prefix = StagedKeys.prefixCondition(keys.headPrefix)
         val field = if (order == SourceOrder.Encoded) "encoded" else "_id"
         Iterator.unfold(Option.empty[String]) { after =>
           val filter = queries.all(Vector(prefix) ++ after.map(key => Doc(field -> Doc("$gt" -> Doc.text(key)))))
@@ -428,7 +429,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
             header(current.nested("header")) == desc.copy(attributes = Vector.empty) && pairs(current, read).map(_._3).sameElements(supplied.iterator) && {
               var same = true
               val next = offered.chunks.iterator
-              logical(read, rootId(current), 0, identity.int("count"), Vector.empty)((_, p) => if (chunk(p) != next.next()) same = false)
+              logical(read, rootId(current), 0, identity.int("count"), ChunkFields)((_, p) => if (chunk(p) != next.next()) same = false)
               same
             }
         }

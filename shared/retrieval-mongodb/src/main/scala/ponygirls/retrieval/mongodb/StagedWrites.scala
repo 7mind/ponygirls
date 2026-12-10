@@ -522,6 +522,21 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       }
     }
   }
+  /** Adjacent checked keys need not come from one part. Stop at a BSON byte bound as well as a row
+    * bound, and close the cursor without fetching the rest of the version's identifiers. */
+  private def checkedKeys(root: String): Vector[String] = scala.util.boundary {
+    val keysFound = Vector.newBuilder[String]
+    var bytes = 0L
+    val query = StagedKeys.scan(keys.seen(root)).projected(Doc("_id" -> Doc.int(1))).limited(PageRows)
+    rows.foreach(query) { raw =>
+      val entry = Encoded.bytes(raw).toLong
+      if (entry > PageBytes) bad("checked key size")
+      if (bytes + entry > PageBytes) scala.util.boundary.break(keysFound.result())
+      bytes += entry
+      keysFound += Stored(Staged, raw).id
+    }
+    keysFound.result()
+  }
   private def collect(task: Stored): (Vector[Write], Int) = (task.text("kind"): @unchecked) match {
     case "detach" =>
       val id = task.text("source")
@@ -557,9 +572,9 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
           }
           (Vector(erase(range.id)) ++ gone) -> (if (refs == 1) 1 else 0)
         case None =>
-          val seen = all(StagedKeys.scan(keys.seen(root)).projected(Doc("_id" -> Doc.int(1))).limited(PageRows))
+          val seen = checkedKeys(root)
           if (seen.nonEmpty) {
-            runs(seen.map(_.id)).map(batch => Write(batch.size, batch.size, 0L, () =>
+            runs(seen).map(batch => Write(batch.size, batch.size, 0L, () =>
               if (unit.in(Staged).deleteAll(queries.keyed(batch)) != batch.size.toLong) bad("seal identities"))) -> 0
           } else Vector(erase(s.id), erase(task.id)) -> 0
       }
@@ -644,7 +659,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   def purgeAll(ids: Seq[String]): Unit = direct()
   def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = direct()
   def claim(leaseSeconds: Int, now: Instant): Option[WorkClaim] = run { due(leaseSeconds, now); None }
-  def fail(claim: WorkClaim, now: Instant): Option[Instant] = access { sourceId(claim.sourceId); encodable(claim.version); None }
+  def fail(claim: WorkClaim, now: Instant): Option[Instant] = access { SourceAdmission.checkKey(claim.sourceId); opaque(claim.version); None }
   def renew(claim: WorkClaim, leaseSeconds: Int): Unit = requireCurrent(claim)
   def accept(claim: WorkClaim, firstOrdinal: Int, vectors: List[List[Double]]): Unit = requireCurrent(claim)
   def publish(claim: WorkClaim): String = { requireCurrent(claim); bad("claim") }

@@ -292,8 +292,8 @@ object MongoRetrieval {
 
   /** The layout of the library's documents, independent of the namespace's lexical identity. */
   val Layout: Int = 2
-  private val LayoutId = "layout"
-  private val LayoutField = "n"
+  private[mongodb] val LayoutId = "layout"
+  private[mongodb] val LayoutField = "n"
   val OtherLayout = s"the MongoDB retrieval layout is not version $Layout; rebuild the retrieval index in a fresh layout"
 
   private[mongodb] def ruleDocument(ns: String): BsonDocument = {
