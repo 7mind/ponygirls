@@ -78,9 +78,9 @@ import java.util.UUID
   * of the store''' are as [[AccountUnits]] states them: a unit of this port is a unit of those.
   *
   * '''The stores.''' The two members of the owner's mass retry, its plan ([[massRetryPlan]]) and its apply
-  * ([[OwnerUnit.massRetry]]), are built on PostgreSQL ([[PostgresOwnerMutations]]), in the in-memory archive of
-  * the contract suites and on Chronicle's storage on MongoDB (`storage.mongodb.MongoOwnerMutations`), with their
-  * contract cases on the three.
+  * ([[OwnerUnit.massRetry]]), are built on PostgreSQL ([[PostgresOwnerMutations]]), in the in-memory archive, which
+  * the contract suites run on and which `storage: memory` selects, and on Chronicle's storage on MongoDB
+  * (`storage.mongodb.MongoOwnerMutations`), with their contract cases on the three.
   *  - The storage on MongoDB keeps the cohort of a mass retry in the documents of a rebuild's cohort, a request
   *    and a member for each renewed job at the owner's target profile and epoch as they stand
   *    (`storage.mongodb.Rebuilds.renewed`). Its worker and its publication ask for a cohort's member at every
