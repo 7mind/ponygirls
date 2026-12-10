@@ -117,6 +117,7 @@ bounded offset reads and close, and remains readable after deletion.
 | `data_dir`, `native_mode`, `posix_library` | Refused when present. No root opens, filesystem namespace creation, JNI, physical claim, or legacy SQLite check. |
 | `root_binding`, `root_authority` | Refused when present. No filesystem ownership adoption, inode/marker validation or Kubernetes volume authority. A recorded filesystem binding or import is refused, not adopted. |
 | `migration_receipt_dir`, `migration_manifest_max_bytes`, `migration_manifest_max_entries` | Refused when present. No offline receipt/inventory or root-identity migration; `plan-root-identity` and `migrate-root-identity` refuse this placement. |
+| PostgreSQL payloads | A database backup includes metadata and payloads. Versioned entries refer to sparse 64 KiB `bytea` pieces; publication switches the live version in one commit without copying bytes. |
 | Lease and single-writer rule | No physical lease. In memory the store is private to the process; its serialized units, process gate and lifetime lease still apply. A durable adapter must exclude competing service writers at the store, not via a directory. |
 | `migrate`, account/index initialization, recovery, sweeper, HTTP | Schema/bootstrap and service behavior still apply. `migrate` remains schema-only; `serve` recovers the selected payload namespaces. |
 
@@ -124,6 +125,43 @@ A directory-only key is a configuration error even if explicitly `null` or set t
 error names the member, never its value. For memory, size the quota to available heap: received blocks and any
 older versions pinned by open downloads are held in memory. An upload whose full tree (including implicit parents
 and unwritten files) cannot fit the cleanup bound is refused as `invalid-manifest` before it is staged.
+
+**PostgreSQL store payloads.** `manure.storage.postgres` contains the payload adapter; the existing PostgreSQL
+metadata adapter stays in `manure`. The `manure` migration ledger creates `payload_versions`, `payload_entries`
+and `payload_pieces`. `bytea` rows are ordinary transactional, MVCC and backup data, unlike large-object OIDs
+with a separate lifecycle. `STORAGE EXTERNAL` lets PostgreSQL TOAST these values without trying to compress
+already compressed or binary data. 64 KiB matches an HTTP stream block and bounds the cost of rewriting a partial
+piece. Missing pieces and short piece tails read as zeros up to the entry's logical size. Exact UTF-8 paths are
+stored separately from their SHA-256 index keys; a collision is refused, never allowed to alias a file.
+
+One additional PostgreSQL session holds a database-local advisory lock before migrations and recovery. It also
+runs the payload transactions, outside the metadata pool and never reconnecting on loss. Payload writes commit
+synchronously before metadata acknowledges them. No directory identity is needed; the serialized process-local
+lease and gate still order work within one process. Do not switch a populated deployment just by changing `files`.
+Retired versions are invisible to new opens; open responses pin them in-process until the last close. A crash
+leaves the retired rows, not durable pins, so the next start or sweep can reclaim them. Space becomes reusable
+under normal PostgreSQL vacuum rules.
+
+An upload write is one transaction: at most 65 pieces for the largest (possibly unaligned) 4 MiB chunk, and at
+most 64 path entries including parents. The conservative ceiling is 400 changed logical row values and 800
+associated index values, below 9 MiB together, counting both sides of updates. These are application bounds,
+not PostgreSQL page, TOAST or WAL counts. A deletion transaction charges a single budget: at most 16 piece
+rows (1 MiB at their maximum size) and their keys, or one entry/version after proving its child range empty.
+Truncation also reserves one entry's old/new size row and index values within that same unit; the final boundary
+shrink rewrites at most one piece. Including the probes and both sides of updates, these deletion/truncation steps
+fit 64 logical row values, 128 index values and 1.125 MiB. No cleanup probe loads a payload value. Version scans page at 64 keys, fail if
+more than the configured cleanup entry limit are probed, and retain every retired marker until its children are gone.
+
+The byte ceiling is the least of quota, `max_artifact_bytes` and `max_file_bytes × max_files_per_artifact`
+(default **2 GiB** per artifact, **512 MiB** per file). For files of sizes `s`, uploads spend one transaction per
+write (`ceil(s / chunk_bytes)` writes per file), plus one stage-version transaction, one per tree entry and one
+publication. Completion hashes in 1 MiB blocks; a whole HTTP fetch spends one read transaction per 64 KiB block,
+plus an open and a close check. At defaults four full files take 2,048 payload writes and 32,768 body reads (four opens); fragmentation
+adds up to a partial block per file. Deletion retires the version, then costs one transaction per 16 stored pieces
+rounded up **per file**, one per tree entry, one for the version marker, and bounded key scans. For those four
+full files that is 2,048 piece-deletion transactions, plus entry, version and scan work. A point-in-time export
+can use one repeatable-read snapshot and follow staged/live version IDs to entries and piece numbers in key order;
+it should not export the retired queue as payload content.
 
 For ClickHouse, `clickhouse` contains `url`, `database`, `user` and optional absolute `passwordFile`. For MongoDB,
 `mongodb` contains `uri`, `database` and optional `login` with `user`, absolute `passwordFile` and authentication

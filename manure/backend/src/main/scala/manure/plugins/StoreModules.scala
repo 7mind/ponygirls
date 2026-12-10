@@ -10,6 +10,7 @@ import manure.storage.{RootLease,RootLeaseKind}
 import manure.storage.clickhouse.{ClickHouseRootMigration,ClickHouseStorage,StoreRefusal}
 import manure.storage.mongodb.{MongoRootMigration,MongoStorage,RootBindingChanged}
 import manure.storage.memory.{MemoryMetadata,MemoryPayloads,MemoryRootBinding,MemoryRootMigration,MemoryStore}
+import manure.storage.postgres.{PostgresPayloadSession,PostgresPayloads}
 import ponygirls.clickhouse.{ClickHouseEngine,ClickHouseFailure,ClickHouseStart,ClickHouseWait,EngineConfig}
 import ponygirls.mongodb.{MongoEndpoint,MongoFailure,MongoLimits,MongoStore}
 import ponygirls.retrieval.postgres.PostgresManifestLedger
@@ -133,7 +134,14 @@ object StoreModules:
 
   private val postgresFiles: ModuleDef = new ModuleDef {
     tag(Store.Postgres,Files.InStore)
-    make[StoreFiles].fromEffect(IO.raiseError[StoreFiles](FilesConfigurationFailure.PostgresNotBuilt))
+    make[StoreFiles].from { (config: Config) =>
+      val session = new PostgresPayloadSession(config)
+      new StoreFiles(session.lease,new ModuleDef {
+        tag(Store.Postgres,Files.InStore)
+        make[PostgresPayloadSession].fromValue(session)
+        make[Payloads].from[PostgresPayloads]
+      })
+    }
   }
   private val mongoFiles: ModuleDef = new ModuleDef {
     tag(Store.Mongo,Files.InStore)
