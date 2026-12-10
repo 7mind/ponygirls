@@ -129,7 +129,6 @@ enum StoreConfig:
 /** Fixed configuration diagnostics: only names of known members and adapters, never values from the input. */
 private[manure] enum FilesConfigurationFailure(val detail: String) extends RuntimeException(detail):
   case DirectoryOnly(member: DirectorySetting) extends FilesConfigurationFailure(s"files: store does not accept ${member.key}")
-  case PostgresNotBuilt extends FilesConfigurationFailure("files: store payloads in PostgreSQL are not built yet")
   case ClickHouseNotBuilt extends FilesConfigurationFailure("files: store payloads in ClickHouse are not built yet")
 
 private[manure] enum DirectorySetting(val key: String):

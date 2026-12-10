@@ -1,6 +1,7 @@
 package chronicle
 
 import chronicle.api.*
+import chronicle.storage.memory.*
 import java.time.{Clock,Instant,ZoneId,ZoneOffset}
 import java.util.UUID
 import scala.concurrent.duration.FiniteDuration
@@ -29,29 +30,9 @@ final case class JobRecord(state: JobState,attempts: Int,error: Option[String],s
   * has run: a case compares the counts when nothing is staged and no retirement is left. */
 final case class SearchRows(entries: Int,tags: Int)
 
-/** An operation of the archive's ports that a case can make its store fail. */
-enum StoreOperation {
-  /** `claim` and `claimInLane`. */
-  case Claim
-  /** `fail`: the record of an attempt's failure. */
-  case Fail
-  /** `reserveAnnotation`: the authorization of a window's call. */
-  case ReserveAnnotation
-  /** `rejectAnnotation`: the record of a rejected answer. */
-  case RejectAnnotation
-  /** `holdTransient`: the record of an attempt's transient failure, a hold or the terminal one. */
-  case HoldTransient
-  /** `holdProvider`: the record of an attempt's provider failure, a hold or a terminal one. */
-  case HoldProvider
-  /** `publishProblems`: the part that stages the passage of this ordinal (as it opens or as it closes). */
-  case StagePassages(passage: Int)
-  /** `publishProblems`: the part that stages the piece of this ordinal. */
-  case StagePieces(piece: Int)
-  /** `publishProblems`: the part of its last phase that makes the staged piece of this ordinal searchable. */
-  case SearchEntries(piece: Int)
-}
+type StoreOperation = chronicle.storage.memory.MemoryWrite
 object StoreOperation {
-  /** A part of a publication: a store refuses it whole (FaultEffect.Refused), and has kept the parts before it. */
+  export chronicle.storage.memory.MemoryWrite.*
   def staged(operation: StoreOperation): Boolean = operation match {
     case StagePassages(_) | StagePieces(_) | SearchEntries(_) => true
     case _ => false
@@ -484,22 +465,24 @@ final class MemoryFormAdapter(stated: SpaceForm) extends StoreAdapter {
 /** A store object of one in-memory archive: `value`, with its clock and its collector reports. The archive is built
   * as the first start of a configuration left it; a store object of another configuration over the same archive is
   * the process that started under that one ([[ContractStore.under]]). */
-final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive,val collectors: CollectorProgressStore) extends ContractStore {
-  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form),new DummyCollectorProgressStore)
+final class MemoryStore private (val config: Config,clock: StoreClock,value: DummyArchive,progress: CollectorProgressStore) extends ContractStore {
+  private def this(config: Config,clock: StoreClock,form: SpaceForm) = this(config,clock,new DummyArchive(config,IndexProfileCatalog.current(config),clock,form),new MemoryCollectorProgress)
   /** An empty archive as the first start of `config` left it, its spaces of the form in which a start registers one. */
   def this(config: Config) = this(config,new StoreClock(MemoryStore.start),SpaceForm.registered(config))
   /** The same with the spaces of the archive in `form`. */
   def this(config: Config,form: SpaceForm) = this(config,new StoreClock(MemoryStore.start),form)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
-  def archive: SessionArchive & SessionReads = value
-  def opened(): SessionArchive = value
-  def reindex: OwnerReindex = value
-  def search: SearchIndex = value
-  def archiveIndex: ArchiveIndex = value
+  private val storage=new MemoryStorage(value,progress,config,catalog,clock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
+  def collectors: CollectorProgressStore = storage.collectors
+  def archive: SessionArchive & SessionReads = storage.archive
+  def opened(): SessionArchive = storage.archive
+  def reindex: OwnerReindex = storage.reindex
+  def search: SearchIndex = storage.search
+  def archiveIndex: ArchiveIndex = storage.archiveIndex
   def storePublication(claim: Claim,chunks: List[IndexedChunk]): Unit = value.storePublication(claim,chunks)
-  def epochs: AccessEpochs = value
-  def maintenance: StorageMaintenance = value
-  def lifecycle: ArchiveLifecycle = value
+  def epochs: AccessEpochs = storage.epochs
+  def maintenance: StorageMaintenance = storage.maintenance
+  def lifecycle: ArchiveLifecycle = storage.lifecycle
   def declaration(declared: Config): ArchiveDeclaration = ArchiveDeclaration.of(declared,IndexProfileCatalog.current(declared))
   def leftBehind(source: UUID): Int = value.leftBehind(source)
   def retirements: Int = value.pendingRetirements
@@ -507,8 +490,8 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def vectorWidths(session: UUID): Set[Int] = value.vectorWidths(session)
   def form: SpaceForm = value.form
   def textVectors: Set[(String,String)] = value.textVectors
-  def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = new MemoryActivity(value,collectors,catalog,view,observed)
-  def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => new MemoryActivity(value,collectors,executed,view,observed))
+  def activity(view: ActivityClaimOrderView,observed: Clock): ActivityIndex = storage.activityFor(catalog,view,observed)
+  def activityOf(executed: IndexProfileCatalog)(run: ((ActivityClaimOrderView,Clock) => ActivityIndex) => Unit): Unit = run((view,observed) => storage.activityFor(executed,view,observed))
   def share(owner: String,reader: String): Unit = value.share(owner,reader)
   def revokeSharing(owner: String,reader: String): Unit = value.revokeSharing(owner,reader)
   /** Ends every sharing the store holds, at once: each membership is removed as [[revokeSharing]] removes it and
@@ -517,16 +500,16 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
     * which PostgreSQL's leg arranges by a statement of its own (RunAuthorizationTest). */
   def revokeAllSharing(): Unit = value.revokeAllSharing()
   def disable(user: String): Unit = value.setEnabled(user,false)
-  def accounts: AccountUnits = value.accounts
+  def accounts: AccountUnits = storage.accounts
   def auth(declared: Config): Auth = auth(declared,new JobBudget(JobLimits.production,clock))
-  def auth(declared: Config,jobs: JobBudget): Auth = Auth.over(value.accounts,value.accounts,declared,jobs,clock)
+  def auth(declared: Config,jobs: JobBudget): Auth = storage.authFor(declared,jobs)
   /** The run authority of a process on this store ([[MemoryRunAuthorization]]): `auth` is that process's `Auth`
     * over this store ([[auth]]). This store's alone: PostgreSQL's is production's (PostgresRunAuthorization). */
-  def authorization(auth: Auth): RunAuthorization = new MemoryRunAuthorization(value,auth,value)
+  def authorization(auth: Auth): RunAuthorization = storage.authorize(auth,storage.epochs)
   /** [[authorization]], with the security epoch read through `epochs`: a view of this store's epochs ([[epochs]])
     * through which a case observes the reading. */
-  def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = new MemoryRunAuthorization(value,auth,epochs)
-  def mutations: OwnerMutations = value.accounts
+  def authorization(auth: Auth,epochs: AccessEpochs): RunAuthorization = storage.authorize(auth,epochs)
+  def mutations: OwnerMutations = storage.mutations
   def receipts(owner: String): Int = value.receiptsOf(owner)
   def endInvitation(invitation: UUID): Unit = {
     val left=java.time.Duration.between(clock.instant(),value.invitationEnd(invitation))
@@ -551,7 +534,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def targetEpoch(owner: String,epoch: Long): Unit = value.setTargetEpoch(owner,epoch)
   def indexing(owner: String,allowed: Boolean,epoch: Long): Unit = value.setIndexing(owner,allowed,epoch)
   def chooseIndexing(owner: String,on: Boolean): Unit = value.chooseIndexing(owner,on)
-  def uploads(config: Config,policy: UploadPolicy): UploadStore = value.uploads(config,policy)
+  def uploads(config: Config,policy: UploadPolicy): UploadStore = storage.uploadsFor(config,policy)
   def uploadRecord(upload: UUID): Option[UploadRecord] = value.uploadRecord(upload)
   def stagedMessages(upload: UUID): Int = value.stagedMessages(upload)
   def liveUploads(owner: String): Int = value.liveUploads(owner)
@@ -588,7 +571,7 @@ final class MemoryStore private (val config: Config,clock: StoreClock,value: Dum
   def headSnapshot(reader: String,id: UUID): IngestRequest = value.headSnapshot(reader,id)
   def ingestLegacy(owner: String,request: IngestRequest): IngestReceipt = value.ingestLegacy(owner,request)
   def raw(reader: String,id: UUID,revision: Int): RawResult = value.raw(reader,id,Some(revision))
-  def raws(windowBytes: Int): RawStore = value.raws(windowBytes)
+  def raws(windowBytes: Int): RawStore = storage.rawsWithWindow(windowBytes)
   def messagesWithin(reader: String,id: UUID,offset: Int,limit: Int,view: ContentView,pageBytes: Long): MessagesResult = value.messagesWithin(reader,id,offset,limit,Some(view),ReadBudget.unrestricted,pageBytes)
   def job(id: UUID): JobRecord = value.jobRecord(id)
   def ledger(job: UUID,window: Int): List[LedgerRecord] = value.ledgerRecords(job,window)

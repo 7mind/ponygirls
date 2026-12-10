@@ -218,6 +218,60 @@ The dashboard's Models view (Activity, Models) reads `/api/models/v1` ([contract
 
 **Imperative accounts (off by default).** `accounts.enabled` in the server configuration ([keys](CONTRACT.md#server-json-config), [routes and semantics](CONTRACT.md#imperative-accounts-self-signup-admin-enrollment)) is the explicit master switch for accounts created at runtime: self-signup (`accounts.signup.enabled`; with `requireApproval`, the default, an application has no access until an administrator approves it), administrator invitations (`accounts.enrollment.enabled`), TOTP-based password recovery, optional TOTP at login, and administration by users with `users[].admin` or an imperative admin flag. Configured users are unchanged: their credentials stay in configuration and they cannot be edited through the API. An imperative user is a regular Chronicle user — own archive, tokens, group invitations by its username — so enabling signup without approval admits everyone who can reach the origin; an administrator should confirm an applicant's identity out of band, because username and e-mail are self-asserted and never verified. Usernames are permanent and never reused, including ids and logins of users removed from configuration; a configured id/login that collides with an existing imperative account fails startup. **Master off suspends**: imperative users cannot sign in, their sessions are deleted at the next start and their tokens are refused but kept; switching it on again restores them. Setting only `signup.enabled`/`enrollment.enabled` to false stops new accounts and invitations and leaves existing accounts working. To destroy an account's access rather than suspend it, disable it in user management. The CLI `login` cannot supply a TOTP code, so an account that requires TOTP at login uses API tokens for the CLI. Operational notes: the key file (`accounts.keyFile`; the Home Manager module provisions `credentials/accounts.key`, the NixOS module loads `accounts.keyFile` as a systemd credential) is a runtime secret like the password-hash files; the reverse proxy must set `X-Forwarded-For` for per-address limits (the Nix modules do); rolling back to a server older than this feature disables imperative users until the newer server starts again (a rollback that is closed once an embedding space of the form `text` is registered: [the one-way step](docs/operations.md#vectors-of-a-text-space-migration-044)).
 
+## Chronicle in-memory storage
+
+`chronicle.storage.memory.MemoryStorage` assembles the existing in-memory implementations without a database. It
+receives the configuration's storage limits, profile catalog, clock, upload policy, raw window size and job budget.
+Run `lifecycle.start` before serving. Requests and the worker share the same archive. No data survives a restart.
+This promotion does not select the store in the graph and does not complete the gaps below. `Database` itself is a
+PostgreSQL resource, not a port. The other graph nodes that depend on the database do so through these surfaces.
+
+| Graph port (or contract surface) | Before promotion → in `storage.memory` | Status and remaining work |
+| --- | --- | --- |
+| `SessionArchive` | `DummyArchive` in `ArchiveContract.scala`, `MemoryClaims.scala`, `MemoryPublications.scala` → `MemoryArchive` and those helpers | **Stand-in**: a new source with nonzero `expectedRevision` leaves a revision-0 head holding the submitted payload after `ingest` refuses it. Validate the expected revision before adding a source (see `ArchiveIndex` and `OwnerReindex`). Store the canonical literal projection with the head switch, including upload commits; today `MemorySearch` computes it at read time. `ArchiveContract`, `ArchiveIndexContract`, publication and worker contracts exercise the real archive. No case requires today's on-demand projection. |
+| `WorkerArchive` | `DummyArchive` in `ArchiveContract.scala` → `MemoryArchive` | **Stand-in**: shares the request archive, not another queue. `holdTransient` and `holdProvider` check their deadline only after acquiring the archive monitor; an entire try can wait beyond it. See `IndexCheckpoints` for refused annotation acceptance. Worker, hold, publication and checkpoint contracts do not pin these gaps. |
+| `SessionReads` | `DummyArchive`, `MemorySessionReads.scala`, and `DummyMessageContext` in `MessageContextTest.scala` → `MemoryArchive`, `MemorySessionReads`, `MemoryMessageContext` | **Stand-in**: reads the actual session, but `readSession` can charge for one revision and return another when a read-admission callback reentrantly ingests a new head. The charge, selector and materialization need one snapshot. Covers `PassageReader`, `MessageSearchReader` and `ContextReader` in the session reads, passage persistence, session message search and message context contracts. |
+| `RawStore` | `DummyArchive.raws` in `ArchiveContract.scala` → `MemoryArchive.raws` | **Stand-in**: reads pinned files and re-checks authority at each window, but `raw` UTF-8-encodes each entire file before it compares with `maxRawReadBytes`. A small `window` also encodes its whole file. Check the bound before payload materialization and read only the requested window. `RawStoreContract`. |
+| `UploadStore` | `DummyArchive.uploads` in `ArchiveContract.scala`, `MemoryUploads.scala` → `MemoryArchive.uploads`, `MemoryUploads` | **Stand-in**: parts, leases, replay and the shared head switch are implemented, but a committed append replay record still retains the base payload after purge and maintenance. Release those messages and raw bytes without losing receipt/replay metadata. `UploadStoreContract`, including contention.  |
+| `SearchIndex` | `MemorySearch.scala`, mixed into `DummyArchive` → `MemorySearch` over the same archive | **Stand-in** against the campaign's common lexical rule. `search` uses folded unstemmed words, no syntax, and its own score; lexical and hybrid must use the shared terms, query syntax, stemming, and stop words. `SearchIndexContract` and `EmbeddingSpaceSearchContract`; `MemorySearchRulesTest` (the “words: a piece matches…” and “scores: semantic…” cases) pins today's behavior. |
+| `ArchiveIndex` | `MemorySearch.scala` → `MemorySearch` | **Stand-in** against the new lexical rule. `search`/`sourceSearch` use substring fragments in Lexical mode, simple words in Hybrid, and the memory-specific leg-count ranking and cursor; move both doors to the shared retrieval rule and use the persisted revision projection wherever required. Archive browse can also list the revision-0 head left by a refused ingest; no refused ingest should contribute any row. `ArchiveIndexContract`, `EmbeddingSpaceSearchContract`, `SearchMaintenanceContract`; `MemorySearchRulesTest` (“the archive's ranking…”), and the Archive lexical/literal contracts exercise today's rule. |
+| `ActivityIndex` | `MemoryActivity.scala` and seed-backed `DummyActivity` in `ActivityTest.scala` → `MemoryActivity` (the seed stays in tests) | **Stand-in** for a composed snapshot. `summary` and `jobs`, including the job corpus of `claimOrderJobs`, must read owner/target, revisions, jobs, publication and collector reports together; the reports currently have a different lock, and the target check consults the executing catalog outside the archive snapshot rather than the stored registry. Exercise the assembled store with `ActivityContract`; `ActivityClaimOrderContract` already uses live archive/queue state. No case requires the split snapshot. |
+| `ExpressionHintIndex` | Seed-backed `DummyHints` in `ExpressionHintsTest.scala` → no product implementation or accessor | **None**. Back `CorpusExpressionHintIndex` with `ExpressionHintStore.read`: one authorized snapshot of live head metadata and generated tags, owner reports/collector assignment and scoped historical/current jobs, with prefix, size and ordering rules. Run `ExpressionHintsContract` through this corpus, not through the stand-in seed reader. No case requires a product refusal. |
+| `CollectorProgressStore` | `DummyCollectorProgressStore` in `CollectorProgressTest.scala` → `MemoryCollectorProgress` | **Stand-in**: `update` enforces monotone sequence and capacity, but must also check enabled owner in its write unit; `status` and Activity/hints must use reports from the same archive snapshot. `CollectorProgressContract` covers the report rules; its PostgreSQL extension covers concurrent capacity. No case pins missing authority. |
+| `AccessEpochs` | `DummyArchive` in `ArchiveContract.scala` → `MemoryArchive` | **Stand-in**: `security` can return an uncommitted value to a same-thread owner mutation callback (for example after creating a group), even if the mutation rolls back; neither epoch read takes the account-unit nesting guard. Both return zero before the first start where the read must fail by the store. `AccessEpochsContract`. Wire real indexing preference changes to the archive's epoch changes (see `AccountUnits`). |
+| `RunAuthorization` | `MemoryRunAuthorization.scala` → `MemoryRunAuthorization` | **Whole**: `capture`/`verify` use the shared monitor, live browser authority and security epoch. `RunAuthorizationContract`. |
+| `Auth` | `MemoryStore.auth` in `StoreAdapter.scala` → `Auth.over` in `MemoryStorage` | **Stand-in** where the account units and owner mutations below refuse indexing and profile switches. The ordinary credentials use the same auth logic as the product. `CredentialsContract`, `OwnerMutationsContract`; no separate contract of `Auth.indexing`. |
+| `AccountUnits` | `MemoryAccountUnits.scala` → `MemoryAccountUnits` | **Stand-in**: `UnitStore.indexing` explicitly refuses. Return live `IndexingPreferences` for Chronicle: read and write the archive's owner choices, including the user choice and admin override with the configured default, in the account unit, with rollback and the archive's security/indexing epoch changes. `IndexingReadPolicyContract` and `AccessEpochsContract` currently set preferences by fixture hooks; `CredentialsContract` covers the account units. No case pins this refusal. |
+| `OwnerMutations` | `MemoryAccountUnits.scala`, `MemoryOwnerMutations.scala`, `DummyArchive` → `MemoryAccountUnits`, `MemoryOwnerRows`, `MemoryArchive` | **Stand-in**: `profileSwitchPlan` and `OwnerUnit.profileSwitch` refuse. Read current target and verified same-space destination, bind preview to target/epoch, then atomically compare, advance the target, supersede unfinished jobs of other profiles and receipt the request without backfill. `OwnerUnit.purge` also leaves payload references behind (see `StorageMaintenance` and `UploadStore`). `OwnerMutationsContract`; profile-switch HTTP behavior is currently PostgreSQL-only (`OwnerProfileSwitchHttpTest`). The coordinator authorized revising the `OwnerMutationsDummyTest` case “in memory the profile switch is refused by name…” when implemented. |
+| `OwnerReindex` | `DummyArchive` in `ArchiveContract.scala` → `MemoryArchive` | **Stand-in**: `preview` counts the revision-0 head left by a refused ingest; `apply` can advance the target and change existing jobs before failing to find that head's revision binding. Exclude refused ingests and keep all target and job changes atomic on refusal. `OwnerMutationsContract`, `OwnerProfileContract`, `RebuildRetirementContract`. The finite other-store operation bound is not a memory-store contract. |
+| `JobClaims` | `DummyArchive`, `MemoryClaims.scala` → `MemoryArchive`, `MemoryClaims` | **Whole** for the existing queue and claim order. Claim rule/order contracts. Worker holds are tracked in the `WorkerArchive` row. |
+| `IndexCheckpoints` | `DummyArchive`, `MemoryPublications.scala` → `MemoryArchive`, `MemoryPublications` | **Stand-in**: `acceptAnnotation` on a current claim can persist a checkpoint and clear continuation state before the ledger refuses a previously rejected reservation. A refused acceptance must leave no checkpoint and preserve partials and the chain marker. Checkpoint, annotation attempts/continuation, published-decision, reuse and worker recovery contracts. |
+| `StorageMaintenance` | `DummyArchive`, `MemoryPublications.scala`, `MemoryUploads.scala` → `MemoryArchive` and those helpers | **Stand-in**: `deletePurged` removes neither the raw files/messages still referenced by the tombstoned head nor the base payload of a committed append replay record. Release the payload while keeping tombstone and replay metadata. `pruneCandidates` is a no-op until literal aids are stored: remove the replaced head's aids without deleting pinned content. `StorageMaintenanceContract` and `SearchMaintenanceContract` cover cleanup, erasure and retirement; `tune` is correctly a no-op without engine tuning. |
+| `ArchiveLifecycle` | `DummyArchive` in `ArchiveContract.scala` → `MemoryArchive` | **Stand-in**: `start` reconciles users/tokens, fills claim order and retargets jobs, but does not bind an adopted embedding manifest for Models; `imperativeAccountsSealedByAnotherKey` explicitly refuses; `reseedClaimOrder` before the first `start` succeeds with zero rows instead of refusing `migration-required`. Count imperative rows by stored key id, not by whether they are active. `ArchiveLifecycleContract` and `EmbeddingSpaceStartContract` cover the start; no shared contract case exercises the key count, and `AccountHttpTest` compares the PostgreSQL key count. |
+| `ModelMeasurements` (feeds `ServingModels` / `ModelsMount`) | None → no product implementation or accessor | **None**. Supply readings/recording units, adopted manifest/history, and probe/rebuilding from actual published piece counts and current eligible jobs by embedding space. Reuse shared `MemoryModelReadings` and `MemoryManifestLedger`. No Chronicle store contract; `ModelReadingsContractTest` and `ModelsPlaneContract` are shared; `ModelMeasurementsTest`, `ModelGraphTest` and `ModelsMountTest` cover the current PostgreSQL wiring. |
+
+**Required change outside Chronicle for completion (authorized).** Add a read-only
+`imperativeAccountsSealedByAnotherKey(rows: MemoryAccountRows,keyId: String): Int` in a new
+`shared/service-auth/src/main/scala/ponygirls/auth/MemoryAccountLifecycle.scala`. Count all stored imperative rows
+whose `totp.keyId` differs, like `MongoAccountLifecycle` and `ClickHouseAccountLifecycle`; read under the caller's
+unit. No existing shared account file needs to change. The shared memory model/manifest implementations are already
+available; graph/configuration selection and the dashboard's storage-neutral assembly are not part of this promotion. The
+selection unit must avoid `Main`'s current `awaitDatabase` / `EmbeddingLedger.saved` preflight for memory, supply the
+resolved catalog, and call `lifecycle.start` before serving. `ServingModels` currently takes the PostgreSQL-specific
+`ModelMeasurements` directly; allow memory wiring to consume the neutral readings, history and probe surfaces.
+
+**Units of work.** The reentrant `MemoryArchive` monitor guards archive, accounts, authorization, queues, uploads and
+epoch state. It excludes other threads during a write, including during publication staging. The publication switches
+the visible generation and job together; earlier staged parts can survive a part refusal without switching either.
+Account units reject nested account units and restore the rows they saved on refusal. That is not isolation from
+same-thread callbacks: reentrant epoch reads and read-admission callbacks can observe or change in-flight state as
+listed above. Nor is it general rollback: a refused ingest can leave a visible head, a refused annotation acceptance
+can leave its decision, and an owner unit that rolls back a purge does not restore removed run continuations. Uploads
+can record the expired/failed disposition of a refused operation. Collector progress still has its own monitor, so
+Activity cannot promise a joint snapshot. These are unfinished product semantics, not behaviors to preserve in tests.
+Synthetic sharing, seeded Activity/hints, planted rows and lineage, observers, injected failures and the controllable
+test clock remain in test sources, using internal extension points. None of the production ports require test code.
+
 ## Storage on ClickHouse
 
 `chronicle.storage.clickhouse` (main sources of the server) is the beginning of Chronicle's storage on one ClickHouse
@@ -249,7 +303,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
 
 **What exists.**
 
-- `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (51: the design's
+- `ChronicleKinds`: every kind of row that Chronicle is to keep in the database's `control` table (56: the design's
   section 2.2 and `ch.lver`, the versions of a lineage), each with its key's components, what its body and its typed columns hold, what it replaces in
   PostgreSQL and which slice fills it. All begin with `ch.`; the shared account adapter's `account.` and the
   retrieval adapter's `retrieval.` are not Chronicle's. A key's components are joined by `/` and written so that no
@@ -261,7 +315,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   the engine takes whatever they are: a start refuses a user or a profile beyond it (`config`), and a port asked
   for a longer id answers as for an id that names nothing. The other values of a request are in no key: a source's
   id, a request id and a job's id are UUIDs; a message's id (256 characters at the most) and a raw file's path (not
-  bounded) are staged values and a field of a body. `ChronicleKinds.LayoutVersion` is 6: since 3 a revision's row
+  bounded) are staged values and a field of a body. `ChronicleKinds.LayoutVersion` is 7: since 3 a revision's row
   holds its extent in typed columns; since 4 the rows of a job and of its work are as slice A2 writes them (a job's
   retry epoch and optional claim-order values, what `ch.jobq` and `ch.jobby` hold, the run in the keys of `ch.att`
   and `ch.partial`, the checkpoint in the key of `ch.ckhash`); since 5 the rows of a publication are as slice A3
@@ -272,12 +326,14 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   suites). A store of layout 4 holds users, sources, revisions, jobs and accepted work, which this
   code would read as they are, no generation, and those three staged tables without the columns, which a start does
   not add (its statements leave an existing table as it is). No ClickHouse store of Chronicle exists outside the
-  suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2, 3, 4 or 5,
+  suites (nothing selects the store), so no upgrade is built: a start refuses a store of layout 2 through 6,
   `migration-required`, as it refuses any other layout, and writes nothing. Since 6 (slice A4b-1) a switch writes
   the scope row and the tags' row of a search (`ch.pub`, `ch.pubtag`), the two kinds that count the pieces of a tag
   are keyed by a digest of the tag (`ch.ltag`, `ch.gcount`; `ch.gtag` is gone), an ingest writes a source under its
   producer's session id (`ch.producer`), and the pieces' column `words` holds the words of the lexical rule: a
-  store of layout 5 has none of these rows and other words.
+  store of layout 5 has none of these rows and other words. Since 7, purge removes the two live head rows and
+  uses a separate tombstone and cleanup queue. `ch.jobby` and `ch.sgen` expose the source id for snapshot queries.
+  A reader of layout 6 would not exclude all the rows awaiting erasure.
 - `ChronicleTables`: the staged tables of the design's 2.3 (`ch_messages`, `ch_raw`, `ch_records`, `ch_fragments`,
   `ch_passages`, `ch_spans`, `ch_context`, `ch_pieces`, `ch_values`, and `ch_vectors_<d>` for each dimension of a
   declared embedding space). A start creates them; an ingest stages rows of the first four; `ch_values` takes the
@@ -302,8 +358,10 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   | `ch.rev` | `<source>/<revision>` | binding, epoch and how many of its segments the revision holds, counts, raw files (path, digest, bytes), message chain, raw digest state, latest message time, the envelope (the request without messages and files) | its extent, which a page reads in place of the row: `s1` epoch, `s2` how many of the epoch's segments it holds (digits), `n1` messages; `n2` what its description costs a read |
   | `ch.seg` | `<source>/<epoch>/<n>` | the byte range of each raw file, first record, records, fragments | `n1` first position, `n2` messages, `a1` the stages of its messages, raw rows, records and fragments |
   | `ch.srcby` | `<owner>/<source>` | head revision, its messages, its latest time | `s1` the stage of the fragments of the head's metadata values, `n1` head |
+  | `ch.tombstone` | `<source>` | owner; permanently reserves the purged identity | |
+  | `ch.purgeq` | `<source>` | owner; only until all dependent control keys are erased | |
   | `ch.receipt` | `<source>/<request id>` | the digest of the request's payload, the receipt | |
-  | `ch.job`, `ch.jobby`, `ch.jobsrc` | `<job>`; `<owner>/<job>`; `<source>/<job>` | the job: source, owner, revision, profile, state, fence, run, attempts, end of lease or hold, error (64 characters at the most), stage, window counts, indexing and target epoch, since when it waits and its class (either can be absent), its failures in a row, its retry epoch, whether it has rows of kept parts | `ch.job`: `s1` owner, `s2` source, `t1` end of lease or hold; the other two `n1` state; `ch.jobby` `n2` what its row costs a status page, `a1` what it costs shown parked and its attempt's indexing epoch |
+  | `ch.job`, `ch.jobby`, `ch.jobsrc` | `<job>`; `<owner>/<job>`; `<source>/<job>` | the job: source, owner, revision, profile, state, fence, run, attempts, end of lease or hold, error (64 characters at the most), stage, window counts, indexing and target epoch, since when it waits and its class (either can be absent), its failures in a row, its retry epoch, whether it has rows of kept parts | `ch.job`: `s1` owner, `s2` source, `t1` end of lease or hold; the other two `n1` state; `ch.jobby` also `s2` source, `n2` what its row costs a status page, `a1` what it costs shown parked and its attempt's indexing epoch |
   | `ch.jobkey` | `<source>/<revision>/<profile>` | the key of the job's row | |
   | `ch.jobq` | `<job>`, while the job is Queued or Running | none | what a claim's statement filters and orders by: `s1` owner, `s2` profile, `n1` state, `n2` revision, `t1` end of lease or hold (0: none), `a1` source, class, since when it waits, window count, attempts, indexing epoch, the name of its owner and profile |
   | `ch.ckpt` | `<job>/<run>/<stage>/<window>/<part>` | input hash, output hash, the rows of its staged value | `s1` the stage of its value in `ch_values`, `s2` content hash |
@@ -311,7 +369,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
   | `ch.ckref` | `<job>/<run>/<stage>/<window>/<part>` | input hash, the checkpoint of another run that it names, the output hash that checkpoint held | |
   | `ch.att` | `<job>/<run>/<retry epoch>/<window>/<attempt>` | input hash, the fence that reserved it, the reason of its answer, the hash of the kept parts and the chain of a kept answer, the kept answers before its acceptance | |
   | `ch.partial` | `<job>/<run>/<retry epoch>/<window>` | the window's partial answer (profile, hashes, attempt, fragments, continuations, stops, chain, format, the rows of its staged kept parts) and its chain marker | `s1` the stage of the kept parts |
-  | `ch.sgen` | `<job>/<run>` | a run's staged generation, which no reader selects: the generation, its source and lineage, the parent and the metadata horizon it was staged under, the phase and the step it resumes at, the publication's counts, for each kind of row the last point a recorded part added, the passages open at that step, the windows before the parent's cut that it wrote again, whether its pieces are to be written again, whether it is abandoned, and `invalidations`, the revision of its pieces' staging: how often discarded embedding parts invalidated them | |
+  | `ch.sgen` | `<job>/<run>` | a run's staged generation, which no reader selects: the generation, its source and lineage, the parent and the metadata horizon it was staged under, the phase and the step it resumes at, the publication's counts, for each kind of row the last point a recorded part added, the passages open at that step, the windows before the parent's cut that it wrote again, whether its pieces are to be written again, whether it is abandoned, and `invalidations`, the revision of its pieces' staging: how often discarded embedding parts invalidated them | `s1` source |
   | `ch.batch` | `<lineage>/<kind of row>/<origin>/<n>` | a recorded part's rows of one kind (`piece`, `passage`, `span`, `context`): the part's last step, the rows the server acknowledged | `s1` the stage that holds them, `s2` of a part of pieces the stage of their vectors (empty once a retirement took its name), `a1` the range of points the part adds (lo major, lo, hi major, hi; the end exclusive), `a2` the origin |
   | `ch.gen` | `<source>/<generation>` | revision, profile, format, lineage, version (from its switch on), run, job, parent, counts of passages and pieces, the cut its lineage's next version continues from, retired | `s1` `staged` (from the last part of its passages) or `published` (by its switch, for good), `s2` run |
   | `ch.lseg` | `<lineage>/<kind of row>/<since>/<lo major>/<lo>` | none | a range of an origin's rows that the versions from `n1` to below `n2` hold (`n2` the largest number: the latest version holds it), `s1` the origin, `a1` the range |
@@ -349,8 +407,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     `migration-required`, before any other row is read. Then, in the port's order: the unfinished jobs of revisions
     older than their source's head end superseded, whatever their lease, with the partial answers kept for them, and
     every unfinished job that lacks a time since which it waits, or a class, is given the missing one (`QueueStart`;
-    the queue's index names the unfinished jobs, and its first page is read with the other rows, so a store without
-    unfinished jobs costs no statement more); the declaration's profiles and
+    the queue's index is probed with the other rows, and paged through the live-source relation when nonempty); the declaration's profiles and
     spaces are registered or compared (`config` when one is described otherwise); every user the store knows is
     disabled and each declared user written, in the declaration's order (a login another user holds at that point is
     the store's own refusal, a `StorageFailure` of the class `Fault`); the switch of the imperative accounts and the
@@ -480,7 +537,7 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     **Left** (slice A4c): statements that filter, sort and page on the server, which the design's 2.4 and 5.2 name,
     for Activity's reads and for the hints that read the same rows. A read is
     judged at the instant of the clock it is given, as PostgreSQL's. A source that its owner's prefix does not list
-    is not shown, nor are its jobs: a purge removes it there (slice A5).
+    is not shown, nor are its jobs: a purge removes its live head there (see “Purging a source” below).
   - **`ExpressionHintStore`** (`ClickHouseExpressionHints`): the values of a field that a reader may be offered. The
     store keeps no rows for them: a read is one unit that only reads, over the rows that Activity reads, evaluated in
     the process as Activity's reads are, so it grows with an owner's rows as they do and ends as they do, at every
@@ -678,8 +735,8 @@ new ClickHouseStorage(engine, config, catalog, runtime, StorageLimits.of(engineC
     of a part whose record never committed, of discarded pieces, and the vectors of a replaced lineage). Not
     unnamed: the vectors of the pieces that a later version of a lineage wrote again, which share a stage with
     vectors that the latest version reads, until the lineage is replaced. The other steps have no work on this store
-    as built (no candidate mask; no purge and no upload before A5 and A6; what reads cost is the engine's
-    collection).
+    as built, except for `deletePurged` (below): there is no candidate mask, uploads are not built, and `tune` does
+    not run the engine's collection.
   - **The passages and chunks of a view** (`Generations`): `pageChunks`, `passages` and `passageSpans` read what a
     version of a lineage holds by one statement each, which joins the lineage's segments valid at the version, the
     recorded parts of their origins and the staged table, and compares each row's point with both ranges. Both joins
@@ -818,8 +875,8 @@ this one, with the rows the server read for them at two sizes of an owner.
 | a part of a publication | 1, writing | the engine's `clock`, once, and its staged `INSERT`s (3 of a part of the passages that has rows of each kind, 2 of a part of pieces), then a unit of 5 (the engine's row where the unit records the part's stages), 6 for a part of pieces that have tags (the staged generation's counts of the tags it changes, in one statement) and 8 for such a part of a version (before it the tags of the parent's pieces that its own replace, by a statement of the storage's, and `floor`); a part is at most 500 rows or 8 MiB by the port's measure (`PublicationRules`) | 64 to 94 ms the unit (load 27) |
 | the switch of an incremental version | 1, writing | 10: the opening read, the authority with the staged generation, the generation's row and the staged changes of tag counts, the lineage's latest version (a range of one row), the open segments its ranges meet (one statement) and `floor` after it, the lineage's tag counts (a range), the runs of pieces the version holds (one statement) and `floor` after it, the block, its read-back; 26 rows for an append to a root (4 segments closed, their parts and its own ranges put; the scope row, the tags' row, the changed counts) | 199 ms (load 72; before the search's rows: 7 statements, 18 rows, 86 ms at a load of 25) |
 | `publishProblems`, a root of 1 000 passages and 10 000 pieces of 1 024 dimensions | 41, writing | 356: 82 staged `INSERT`s, the engine's `clock` before those of each of the 38 parts that stage rows, 6 units of 5 (the parts of the passages that stage rows; the engine's row where a unit records its part's stages), 32 units of 6 (the parts of the pieces, each with the staged counts of its tags), 2 units of 4 (the start and the passages' last step, which stages nothing) and the switch's of 6; 7 parts of the passages, 32 of the pieces, which the 8 MiB cut at 322 pieces; no block above the switch's 30 rows (14 and two for each of the pieces' 8 tags) | 7.8 s, of which the units 3.3 s (passages 70 ms, pieces 79 ms at the median, the switch 95 ms) and the staged `INSERT`s 4.6 s (load 65 to 69; before the search's rows: 322 statements, no block above 12 rows, 7.3 s at a load of 27 to 36) |
-| `retire`, the maintenance's `retire`: nothing to retire; a replaced lineage of one part | 1, reading; and 1, writing, for each 500 recorded parts | 2: the opening read, the entries; 9 with a unit of 7 (the entry; the source and a range of the replaced lineage's tag counts, in one statement; the parts that name vectors and `floor` after them; the block, its read-back: a unit removes at most 500 names and counts together) | 37 ms; 141 ms (load 65; 72) |
-| `sweepStaged`: nothing staged; one staged generation whose job ended | 2, reading; and 2, writing | 4: the staged generations, then the entries; 14: the staged generations and their jobs (3), the unit that deletes the staged generation (4: it reads the staged generation, its job and the security epoch again), the entries (2), the unit that deletes its recorded parts and its staged changes of tag counts (5) | 80 ms; 202 ms (load 65; 73) |
+| `retire`, the maintenance's `retire`: nothing to retire; a replaced lineage of one part | 1, reading; and 1, writing, for each 500 recorded parts | 3: the opening read, the live entries' page and `floor`; 9 with a unit of 6 (the entry, source and a range of tag counts in one statement; the parts that name vectors and `floor`; the block and its read-back). A unit removes at most 500 names and counts together | |
+| `sweepStaged`: nothing staged; one staged generation whose job ended | 2, reading; and 2, writing | 6: the live staged generations' page, then the live entries' page; 16: the staged generations and their jobs (4), the unit that rechecks the staging, job, source and security epoch and deletes the staging (4), the live entries' page (3), and the unit that deletes recorded parts and staged changes of tag counts (5) | |
 | `SearchIndex.search`, in each of its three modes: a page with hits; no hit | 2, reading | 9: the opening read; the reader's row and the indexing epoch in one statement (for a semantic or a hybrid search also the reader's target and one row of its sources); the statement that ranks, counts and cuts the page (the corpus from the scope rows and, of the staged tables, the runs they name) and `floor` after it; the rows of the page's sources in one statement (each hit's view, charged and refused before a row is fetched); the revisions' rows in one; the chunks of the page's hits by a statement of the storage's and `floor`; the last step's opening read. 5 without a hit: nothing is fetched. Four of the nine are the engine's own, which a change of its protocol moves: the opening read of each of the two units and `floor` after each of the two statements of the storage's; each of the three reads by key is one statement of the engine's for what the storage asks | 196 to 413 ms: the table below |
 | `SearchIndex.search` under a scope | 2, reading | 11, and 7 without a hit: before the ranking, the scope's sessions by one statement of the storage's (the ids' keys under `ch.srcby`, the producers' prefixes under `ch.producer`; at most 1 001 rows) and `floor` | 159 to 281 ms: below |
 | `SearchIndex.facets`; `SearchIndex.tags` | 2, reading | 5 each: the opening read, the reader's row and the indexing epoch, the one statement that counts or lists and `floor`, the last step's opening read; 7 under a scope. Where a refusal of the corpus as a whole comes before that of a malformed scope or filter, the corpus is asked first by a statement of the storage's ("facts of the corpus"): 4 statements, then the refusal | 78 to 83 ms; 64 to 66 ms: below |
@@ -1019,7 +1076,7 @@ rows. The storage keeps no row that a read of its engine could not return (`Stor
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
 and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one
 `EngineConfig` it opens the engine with (the design's slice A7; the suites' fixture does so). That takes the
-engine's answer bound (`maxAnswerBytes`) and the most the engine lets a statement's own time bound be (how long its
+engine's answer bound (`maxAnswerBytes`), the block row and byte limits, and the most the engine lets a statement's own time bound be (how long its
 server lets a statement run, or its client's wait less a second, whichever is less: 20 s in production), and adds
 the ports' two bounds, the 5 seconds of an admitted read's statement and the server's bound of a staged row. Limits
 whose admitted statement is bounded beyond the engine's are refused where they are stated, an
@@ -1089,8 +1146,53 @@ claim's lease and was refused for it answers what its operation answers a claim 
 and `progress` false, the ledger and the accepted work `stale-claim`, a failure's record nothing). A try of a
 failure's record that its `deadline` cut is `OutcomeUnknown` (state `deadline`).
 
-**What is not built.** The owner's purge and its cleanup, bulk retry, rebuild and profile switch are deferred
-until the two stores have a design for operations that span multiple units. A publication's
+**Purging a source.** The owner mutation removes the two live-head entries (`ch.src` by source and `ch.srcby` by
+owner and source), advances the security epoch once, and records the irreversible tombstone and the erasure queue
+entry in the same commit as its mutation receipt. An unknown source or another owner's source is not purged; a
+repeat purge of the owner's tombstoned source succeeds without moving the epoch. `ch.source` still reserves the
+identity; `ch.receipt` keeps only the request digest and identifiers. An exact ingest replay answers its original
+receipt, reuse of that request id with another payload is `conflict`, and a fresh request is `gone`.
+
+The live head is the admission gate. Direct session and worker authority reads use `ch.src`; the storage's
+snapshot view (`LiveSources`) admits dependent search, producer, job and maintenance index rows only where their
+source still has a live head. The SQL applies that relation before it counts, ranks, pages or selects work, including
+the queue reseed. There is no scan of `ch.purgeq` or `ch.tombstone` and no list of purged ids in these statements.
+This does not make ClickHouse's MergeTree version scan free: a source with `J` jobs, `U` of them unfinished, leaves
+the latest `J` rows of `ch.jobby` and `U` rows of `ch.jobq` to scan, plus their earlier versions (including deletes
+of old queue entries); erasure adds `J` and `U` deleted versions, respectively. The admission query also scans the
+source's head versions and their one deleted version. None contributes live rows to snapshots opened at or after
+the purge; after eligible versions are collected they no longer contribute to the scan. Reads above an uncollected
+backlog still pay for those versions, as they do for versions of all other deletes and rewrites.
+
+The purging operation writes **five control rows**, of engine-measured size `2,756 + UTF8(encoded owner key) +
+2 × UTF8(owner id)` bytes, plus the enclosing unit's account fence, optional mutation receipt and engine header.
+It neither reads nor writes the source's messages, pieces or vectors. The 80,096-piece source with roughly 130 MB
+of text fits the purge's one unit (1,048,448 rows, 256 MiB in production); its cleanup need not fit one unit. An
+ingest or worker write opened after purge finds the live head gone; one already open in another process loses the
+head-slot fence if purge commits first. Inside one engine the commit units are serialized and decide again from their
+own heads. Staged rows from a losing ingest, publication or checkpoint have no committed name.
+
+`deletePurged` consumes the persistent queue. A range step deletes at most `maintenanceRows` keys (500 in
+production), further capped by the engine's row and measured-byte limits, with one row and 512 bytes reserved for
+the commit header. Every selection is bounded in SQL by its JSONEachRow answer bytes, and a key or cursor that
+cannot fit alone is reported as a configuration fault. A cursor step deletes one key. It leaves each job,
+generation and retirement cursor until its dependent keys are gone. The next pass resumes at what remains; other
+retirement and sweep work leaves purged sources to this queue. Future uploads and raw-file work can add a bounded file
+step to `PurgedSources.eraseSource` before the entry is retired without changing the purge's admission gate.
+
+**Physical removal is not scheduled.** Chronicle's ClickHouse `tune` is still a no-op; neither it nor any other
+Chronicle step runs `engine.collect`. Even after `deletePurged`, physical versions and staged payloads remain in
+ClickHouse without a separate collection pass. For a future operator-run pass with the necessary grants, control
+versions become eligible when the floor reaches their logical deletion (production horizon 10 minutes); staged
+rows also need every retained naming version removed and their stage below the recorded stage floor (normally two
+hours behind the server clock). With in-flight staging this is not a deadline measured from the purge commit.
+`ChronicleTables.all` declares the content, publication, checkpoint and vector tables for that pass (the caller
+must supply all registered vector dimensions). A successful pass rewrites affected active parts; reclaiming their inactive copies is subject to
+ClickHouse's part cleanup, not the mutation receipt or the logical erasure result. An operator can check latest
+nondeleted `ch.purgeq` keys, the collection floor and pass results, `system.mutations`, and the active/inactive
+parts; an empty queue alone proves no disk erasure.
+
+**What is not built.** Bulk retry, rebuild and profile switch remain deferred. A publication's
 resume hint, which this store never has (it has no last phase: the port's sentence). Of a change of the embedding space
 (U7): the rule of a window's decision where a second embedding space of an annotation identity is registered, the
 start's retargeting under another space with its record, and the runs that a run continues (A3-4). A start under
@@ -1232,7 +1334,8 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 
 | Suite of the ClickHouse storage alone | Cases |
 |---|---|
-| `ClickHouseActivityTest` | 8 |
+| `ClickHouseAccountUnitsTest` | 8 |
+| `ClickHouseActivityTest` | 9 |
 | `ClickHouseClaimRuleTest` | 2 |
 | `ClickHouseCollectorsTest` | 3 |
 | `ClickHouseDecisionsTest` | 9 |
@@ -1241,15 +1344,17 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseJobCostsTest` | 3 |
 | `ClickHouseJobsTest` | 19 |
 | `ClickHouseKindsTest` | 12 |
+| `ClickHouseOwnerMutationsTest` | 4 |
 | `ClickHousePublicationCostsTest` | 5 |
 | `ClickHousePublicationTest` | 25 |
+| `ClickHousePurgeTest` | 11 |
 | `ClickHouseSearchCostsTest` | 2 |
 | `ClickHouseSearchTest` | 9 |
 | `ClickHouseSessionReadsTest` | 13 |
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The pre-account-plane ClickHouse census: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
+The ClickHouse lane: 53 suites, 526 cases: 34 legs of 32 contracts with 350 cases, and 19 suites of the storage alone with 176.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
@@ -1258,19 +1363,20 @@ Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWor
 The adapter still omits `StorePart.Accounts`, so **all** registrations below wait, even when the product behavior is
 implemented. The remaining fixture work in `ClickHouseAdapter.scala` includes `accounts`, both `auth` overloads,
 `mutations`, `share`, `revokeSharing`, `indexing`, `chooseIndexing`, `retry`, `receipts`, `endInvitation` and
-`arriving` (for account/mutation contention as well as uploads). `retryFailed`, `purge`, `leftBehind` and `reindex`
-also need the deferred product operations. Standalone ClickHouse suites exercise the built members in the meantime.
+`arriving` (for account/mutation contention as well as uploads), and the `purge` and `leftBehind` fixture hooks.
+`retryFailed` and `reindex` also need deferred product operations. Standalone ClickHouse suites exercise the built
+members in the meantime.
 
 This inventory uses registration line numbers in `chronicle/server/src/test/scala/chronicle/`; each line means
 all its parameter variants and all applicable legs. The middle column needs the Accounts gate and fixture or leg
 wiring, but no additional deferred operation is identified. The last column needs that wiring **and** the reason
-shown: **P** purge/cleanup, **B** bulk retry, **R** rebuild/retirement, **A** Archive, **U** Uploads, **X** Raw,
+shown: **B** bulk retry, **R** rebuild/retirement, **A** Archive, **U** Uploads, **X** Raw,
 **V** StoredForm, **L** a last publication phase. A request rejected before dispatch does not by itself need the
 implementation of the rejected operation.
 
 | Test file | Accounts gate and wiring | Additional blockers |
 |---|---|---|
-| `AccessEpochsTest.scala` | 44, 68, 86, 125, 134, 155, 184, 207 | 59, 113 (P) |
+| `AccessEpochsTest.scala` | 44, 59, 68, 86, 113, 125, 134, 155, 184, 207 | — |
 | `ActivityClaimOrderTest.scala` | 140, 207, 343, 416 | — |
 | `AnnotationAttemptsTest.scala` | 54 | — |
 | `AnnotationContinuationTest.scala` | 433, 489 | — |
@@ -1282,27 +1388,40 @@ implementation of the rejected operation.
 | `ClaimOrderTest.scala` | 80, 101 | — |
 | `ClaimRuleContract.scala` | 104, 116 | — |
 | `CredentialsTest.scala` (no leg) | 33, 65, 89, 111, 124, 159, 177, 206, 215, 235, 259, 294, 305 | — |
-| `ExpressionHintsTest.scala` | 86, 124 | 108 (P) |
+| `ExpressionHintsTest.scala` | 86, 108, 124 | — |
 | `IndexCheckpointsTest.scala` | 85 | — |
 | `JobHoldsTest.scala` | 89, 275 | 228 (R) |
-| `MessageContextTest.scala` | 212 | 220 (P) |
-| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 533, 565, 589 | 253 (P, B); 312, 360 (B); 389, 410, 423, 449 (R); 466 (P); 482 (P, U) |
+| `MessageContextTest.scala` | 212, 220 | — |
+| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 466, 533, 565, 589 | 253, 312, 360 (B); 389, 410, 423, 449 (R); 482 (U) |
 | `ProviderHoldTest.scala` | 366, 378, 436, 443 | 451 (B) |
 | `PublicationTest.scala` | 316, 449 | 346, 431 (R); 394 (R, L) |
-| `RawStoreTest.scala` (no leg) | — | 78, 111, 173, 193, 224, 244, 262, 282, 298, 320, 372, 437 (X); 134, 416 (X, P) |
-| `SearchIndexTest.scala` | 174, 259, 459, 475, 494, 511, 823 | 123, 321, 694, 799 (P); 849 (A); 958 (P, V) |
-| `SearchMaintenanceTest.scala` (no leg) | — | 114, 189 (A, P, L); 161 (A, R); 216 (A) |
-| `SessionMessageSearchTest.scala` | 123, 159 | 166 (P) |
-| `SessionReadsTest.scala` | 118, 147, 384, 470, 496, 565, 646, 662, 691 | 131 (P); 481 (R) |
-| `StorageMaintenanceTest.scala` | 185 | 115, 128, 145, 163 (P); 438, 465 (P, V); 482 (P, A, V) |
-| `StoreFailureTest.scala` | — | 540, 554, 559, 564, 575 (P) |
+| `RawStoreTest.scala` (no leg) | — | 78, 111, 134, 173, 193, 224, 244, 262, 282, 298, 320, 372, 416, 437 (X) |
+| `SearchIndexTest.scala` | 123, 174, 259, 321, 459, 475, 494, 511, 694, 799, 823 | 849 (A); 958 (V) |
+| `SearchMaintenanceTest.scala` (no leg) | — | 114, 189 (A, L); 161 (A, R); 216 (A) |
+| `SessionMessageSearchTest.scala` | 123, 159, 166 | — |
+| `SessionReadsTest.scala` | 118, 131, 147, 384, 470, 496, 565, 646, 662, 691 | 481 (R) |
+| `StorageMaintenanceTest.scala` | 115, 128, 145, 163, 185 | 438, 465 (V); 482 (A, V) |
+| `StoreFailureTest.scala` | 540, 554, 559, 564, 575 | — |
 | `TransientRecordTest.scala` | 168 | — |
 | `WindowReuseTest.scala` | 83 | 108, 149 (R) |
 
+**Purge evidence while the Accounts gate remains closed.** All former P entries above now have the purge
+operation. The standalone `ClickHousePurgeTest` checks their purge-specific behavior as follows:
+
+| Former P registrations | Standalone ClickHouse coverage |
+|---|---|
+| `AccessEpochsTest:59,113` | The epoch moves for unpublished and published sources; replay and erasure do not move it. Not the full account/epoch sequence at 113. |
+| `ExpressionHintsTest:108`; `MessageContextTest:220`; `SessionMessageSearchTest:166`; `SessionReadsTest:131` | A shared reader loses previously visible hints, Context, Find (even with a valid cursor) and session/pinned reads immediately. The other authorization changes and absent-message branch are not duplicated here. |
+| `OwnerMutationsTest:253,466,482` | The product unit rolls back a purge on failure, commits the operation with its receipt, refuses other/missing sources, and is idempotent. No signed-out dispatch at 253 or open-upload compound operation at 482. |
+| `SearchIndexTest:123,321,694,799,958` | All three modes lose hits and counts, including scoped reads by source and producer; facets and tags omit the source. Not the other authorization and malformed-time variants, nor StoredForm at 958. |
+| `RawStoreTest:134,416` | No Raw port case. |
+| `SearchMaintenanceTest:114,189` | The built search and cleanup paths are covered; neither the Archive assertions nor the last-phase fixture are run. |
+| `StorageMaintenanceTest:115,128,145,163,438,465,482` | `deletePurged` alone finishes removal of the logical keys, preserves the other source and is idempotent; no full timed loop or StoredForm/Archive case. |
+| `StoreFailureTest:540,554,559,564,575` | Restarting cleanup after an interrupted unit is covered. Worker and maintenance-loop log assertions are not duplicated. |
+
 Three requested legs also have cases **without** an Accounts gate and remain unregistered because the legs do not
 exist: `OwnerProfilesTest.scala:16,32,58,72` need rebuild; `:50` tests forged claims without a rebuild.
-`RunAuthorizationTest.scala:25,35,50,62,76` need a fixture including sharing or revocation; the source-purge
-variant at `:50` needs purge too. The checked-clock prerequisite applies to expiring sessions independently of that
+`RunAuthorizationTest.scala:25,35,50,62,76` need a fixture including sharing, revocation and purge. The checked-clock prerequisite applies to expiring sessions independently of that
 fixture. `IndexingReadPolicyTest.scala:50` needs Archive; `:82` can use the existing fixture's raw read and needs
 the account hooks. Profile-switch implementation remains deferred; the signed-out assertion at
 `OwnerMutationsTest.scala:253` tests its credential check, not a successful switch.
@@ -1332,6 +1451,9 @@ with an ingest that lost to another writer is held at the port (`ClickHouseInges
 
 What only this store has, by suite:
 
+- `ClickHousePurgeTest`: standalone purge admission inventory; owner and receipt rules, both ingest replays,
+  status and reseed SQL with uncollected purges, both claim orders with a full probe window of purged jobs, and stale
+  writes and held answers. The cleanup cases stop and resume on engines with actual row and byte ceilings.
 - `ClickHouseKindsTest`: the declaration and the codecs, without a server.
 - `ClickHouseStartTest`: the layout written and refused, the layout before this one among them, refused starts, the
   readings on a store no start prepared, two engines.

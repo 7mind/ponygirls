@@ -1,4 +1,6 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import chronicle.api.*
 import io.circe.Json
@@ -6,7 +8,7 @@ import java.util.UUID
 import scala.collection.mutable
 import scala.math.Ordering.Implicits.*
 
-/** What the in-memory archive ([[DummyArchive]]) keeps of publications beside the generations its readers select, and of
+/** What the in-memory archive ([[MemoryArchive]]) keeps of publications beside the generations its readers select, and of
   * the accepted work its runs share (slice F9 of the storage ports): staged generations with the step they resume at,
   * the lineage and version of every published generation with the cut its next version continues from, the revisions'
   * epochs, and the references of runs to other runs' accepted work. Its rules are the PostgreSQL archive's: where that
@@ -23,14 +25,15 @@ import scala.math.Ordering.Implicits.*
   * retirement an explicit rebuild's publication makes), a purged source's lineages take their tag counts with them, and
   * a source's retirement removes the search entries its published generation does not hold and the tag counts of the
   * lineages it replaced (`retire`). */
-final class MemoryPublications(config: Config,archive: MemoryPublications.Archive) {
+private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublications.Archive) {
   import MemoryPublications.*
+  protected def beforePart(selects: MemoryWrite => Boolean): Unit = ()
 
   // Accepted work shared between runs (IndexCheckpoints).
   /** The content hash of each own checkpoint that has one (`content_hash`). */
   private val contents=mutable.Map.empty[Slot,String]
-  private final case class Reference(inputHash: String,source: Slot,outputHash: String)
-  private val references=mutable.Map.empty[Slot,Reference]
+  private[chronicle] final case class Reference(inputHash: String,source: Slot,outputHash: String)
+  private[chronicle] val references=mutable.Map.empty[Slot,Reference]
   private def slot(claim: Claim,key: CheckpointKey): Slot = (claim.jobId,claim.runId,key.stage,key.window,key.part)
   /** Before the archive stores the claim's own checkpoint at the key's coordinates (IndexCheckpoints.write). The first
     * write of a checkpoint decides its content hash with its other columns (ON CONFLICT DO NOTHING): one first stored
@@ -93,8 +96,6 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     references(slot(claim,key))=Reference(key.inputHash,found,IndexCheckpoints.hash(value))
     value
   }
-  /** The job and the run of each generation that was published without a lineage (`planted`). */
-  private val unversioned=mutable.Map.empty[UUID,(UUID,UUID)]
   /** PublishedDecisions.published: what a job reads of its source's publication at the beginning of phase W. */
   def content(claim: Claim): Option[PublishedContent] = for {
     published <- archive.published(claim.sessionId)
@@ -103,15 +104,16 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     if published.revision==claim.revision || (epoch.nonEmpty && epoch==claimed && count<=messages)
   } yield PublishedContent(published.generation,published.revision,count)
   /** PublishedDecisions.chain of a published generation: its versions in their order, each with its number, the
-    * window at which its run's decisions begin, its job and its run; a generation without a lineage alone, from
-    * window 0. Every chain here is whole: a publication's switch writes a version with its job, its run and its
+    * window at which its run's decisions begin, its job and its run. Every chain here is whole: a publication's switch writes a version with its job, its run and its
     * parent, and nothing takes one away but a purge of the source. So the rule's refusal of a chain that is not whole
     * is not stated here, and a published generation that this archive holds without its publisher is no state of it. */
   private def chain(generation: UUID): List[(Int,Int,UUID,UUID)] = versions.get(generation) match {
     case Some(published) => versions.values.filter(version => version.lineage==published.lineage && version.version<=published.version).toList.sortBy(_.version)
       .map(version => (version.version,version.first,version.job,version.run))
-    case None => List(unversioned.get(generation).map((job,run) => (0,0,job,run)).getOrElse(throw new IllegalStateException("the in-memory archive holds no published generation without the run that published it")))
+    case None => missingLineage(generation)
   }
+  protected def missingLineage(generation: UUID): List[(Int,Int,UUID,UUID)] =
+    throw new IllegalStateException("the in-memory archive holds no published generation without the run that published it")
   /** PublishedDecisions.held: the decision that the run `run` of the job `job` holds for the key's input at the key's
     * window, or what it has there instead. Its own decision, when that is verified for the input; else, having none,
     * its reference there, when the reference's input hash is the one computed for the holding run and the input and
@@ -132,7 +134,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
         else if(verified(reference.source,key.input)) Right(reference.source) else Left((Held.Reference,Matched.Input,contents.contains(reference.source)))
     }
   }
-  /** IndexCheckpoints.decision after the run's own accepted work held nothing (DummyArchive.windowDecision): where no
+  /** IndexCheckpoints.decision after the run's own accepted work held nothing (MemoryArchive.windowDecision): where no
     * second embedding space of the claim's annotation identity is registered, `reuse` and nothing else; where one is,
     * PublishedDecisions.read. Nothing for a confirmed owner rebuild's run; else the first of the published
     * decision (a job of another space: the published generation's profile is a registered profile of the claim's
@@ -180,39 +182,19 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   /** The archive removed the own checkpoints `removed` (embedding parts of ended runs): the references that name them
     * go with them, as in the one statement of IndexCheckpoints.removeEnded, and their content hashes. */
   def unnamed(removed: Set[Slot]): Unit = { references.filterInPlace((_,reference) => !removed(reference.source)); contents--=removed }
-  /** The accepted work of other runs that the job's current run took by reference: its coordinates (stage, window, part)
-    * and the job, window and part of the checkpoint each names (ContractStore.references). */
-  def referencesOf(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = archive.job(job).fold(Map.empty)(current => referencesOf(job,current.run))
-  /** The same of the run `run` of the job, whether or not it is the job's run now: a run's references stay when it
-    * has ended. */
-  def referencesOf(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] =
-    references.iterator.collect { case (referrer,reference) if referrer._1==job && referrer._2==run => (referrer._3,referrer._4,referrer._5) -> (reference.source._1,reference.source._4,reference.source._5) }.toMap
-
   // Search entries (ch_search_chunks) and the tags of what is published (ch_lineage_tags, ch_generation_tags).
   /** The pieces that can be searched: a piece's chunk id with the generation that wrote it (its origin). A piece of a
     * published generation without an entry is found by no search. */
-  private val entries=mutable.Map.empty[UUID,UUID]
-  /** A lineage's pieces per tag at its latest version, and the tags of a generation without a lineage (`planted`). */
-  private val tagCounts=mutable.Map.empty[UUID,Map[String,Long]]
-  private val ownTags=mutable.Map.empty[UUID,List[String]]
+  private[chronicle] val entries=mutable.Map.empty[UUID,UUID]
+  /** A lineage's pieces per tag at its latest version. */
+  private[chronicle] val tagCounts=mutable.Map.empty[UUID,Map[String,Long]]
   private def counts(pieces: Iterable[IndexedChunk]): Map[String,Long] = pieces.toList.flatMap(_.chunk.tags.distinct).groupMapReduce(identity)(_ => 1L)(_+_)
   def searchable(chunk: UUID): Boolean = entries.contains(chunk)
-  /** The generated tags of a published generation (GenerationRows.tags): its lineage's tags that a piece carries, or
-    * the own tags of a generation without a lineage. */
-  def generatedTags(generation: UUID): List[String] = versions.get(generation).fold(ownTags.getOrElse(generation,Nil))(version => tagCounts.getOrElse(version.lineage,Map.empty).keys.toList)
-  /** A publication stored without its validation, as a generation without a lineage (ContractStore.storePublication):
-    * its pieces' entries in the place of every entry of the session, and its tags; `job` and `run` published it. */
-  def planted(generation: UUID,replaced: Set[UUID],chunks: List[IndexedChunk],job: UUID,run: UUID): Unit = {
-    unversioned(generation)=(job,run)
-    entries.filterInPlace((_,origin) => !replaced(origin))
-    chunks.foreach(indexed => entries(indexed.chunk.id)=generation)
-    ownTags(generation)=chunks.flatMap(_.chunk.tags).distinct
-  }
+  /** The generated tags of a published generation (GenerationRows.tags): its lineage's tags that a piece carries. */
+  def generatedTags(generation: UUID): List[String] = versions.get(generation).toList.flatMap(version => tagCounts.getOrElse(version.lineage,Map.empty).keys)
   /** The search entries a retirement of a source is to remove (PassageStorage.retire, retireRange): those of its
     * generations `origins` that are no piece in `kept`, the pieces its published generation holds. */
-  private def superseded(origins: Set[UUID],kept: Set[UUID]): Set[UUID] = entries.collect { case (chunk,origin) if origins(origin) && !kept(chunk) => chunk }.toSet
-  /** How many search entries a retirement of the source would remove (ContractStore.retirements). */
-  def retiring(origins: Set[UUID],kept: Set[UUID]): Int = superseded(origins,kept).size
+  private[chronicle] def superseded(origins: Set[UUID],kept: Set[UUID]): Set[UUID] = entries.collect { case (chunk,origin) if origins(origin) && !kept(chunk) => chunk }.toSet
   /** A source's retirement (PostgresArchive.retire): the superseded search entries of its generations go, and the tag
     * counts of the lineages of `replaced`, the generations whose queued retirement this completes, unless `published`,
     * the source's published generation, is a version of the lineage (PassageStorage.retireLineage). */
@@ -223,11 +205,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   }
   /** What goes with a generation, or with its rows: every search entry it wrote and its own tags (a staged generation
     * deleted, a purge, the retirement an explicit rebuild's publication makes). */
-  def dropped(generation: UUID): Unit = { entries.filterInPlace((_,origin) => origin!=generation); ownTags.remove(generation); () }
-
-  /** What the store keeps to answer searches from (ContractStore.searchRows): its search entries, and the generated
-    * tags it reads for published generations, one for each distinct tag of a lineage and of a generation without one. */
-  def searchRows: SearchRows = SearchRows(entries.size,tagCounts.valuesIterator.map(_.size).sum+ownTags.valuesIterator.map(_.size).sum)
+  def dropped(generation: UUID): Unit = { entries.filterInPlace((_,origin) => origin!=generation); () }
 
   // Revisions and their epochs (EpochWriter).
   /** A revision's epoch (None: no line-aligned layout, as a legacy revision) and its message count. */
@@ -291,15 +269,15 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   /** What a purge changes of what is kept here (`purged`, `dropped`: rows that go, none that is rewritten), kept for
     * the unit of an owner's mutations that makes it: the answer puts it back. */
   def kept(): () => Unit = {
-    val held=(contents.toMap,references.toMap,entries.toMap,tagCounts.toMap,ownTags.toMap,revisions.toMap,versions.toMap,stagings.toMap)
+    val held=(contents.toMap,references.toMap,entries.toMap,tagCounts.toMap,revisions.toMap,versions.toMap,stagings.toMap)
     () => {
       contents.clear(); contents++=held._1; references.clear(); references++=held._2; entries.clear(); entries++=held._3; tagCounts.clear(); tagCounts++=held._4
-      ownTags.clear(); ownTags++=held._5; revisions.clear(); revisions++=held._6; versions.clear(); versions++=held._7; stagings.clear(); stagings++=held._8
+      revisions.clear(); revisions++=held._5; versions.clear(); versions++=held._6; stagings.clear(); stagings++=held._7
     }
   }
   private def staged(job: UUID,run: UUID): Option[Staging] = stagings.values.find(staging => staging.job==job && staging.run.contains(run))
-  /** The generation the job's current run has staged and not switched to (ContractStore.staged). */
-  def stagedBy(job: UUID): Option[UUID] = archive.job(job).flatMap(current => staged(job,current.run)).map(_.point.generation)
+  private[chronicle] def stagingPoints: Iterator[(UUID,Option[UUID],StagedGeneration)] =
+    stagings.valuesIterator.map(value => (value.job,value.run,value.point))
   /** The run's staged generation no longer belongs to it, or the claim's job is no longer Running under the claim with a
     * valid lease: the publication stops at the part (PostgresArchive.StaleStaging). */
   private final class Stale extends RuntimeException("stale staged generation",null,false,false)
@@ -325,7 +303,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     val staged=stagings.filter((_,staging) => jobs(staging.job)).keys.toList
     stagings--=staged; staged.foreach(dropped)
     tagCounts--=versions.valuesIterator.filter(_.session==session).map(_.lineage).toSet
-    versions.filterInPlace((_,version) => version.session!=session); unversioned.filterInPlace((_,publisher) => !jobs(publisher._1))
+    versions.filterInPlace((_,version) => version.session!=session)
     references.filterInPlace((referrer,reference) => !jobs(referrer._1) && !jobs(reference.source._1)); contents.filterInPlace((slot,_) => !jobs(slot._1))
     val stored=revisions.keys.filter(_._1==session).toList
     val epochs=stored.flatMap(key => revisions(key)._1).distinct.size
@@ -371,7 +349,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     val start=staging.point
     def written(next: StagedGeneration,cut: Option[ProblemRows.Cut])(batch: Vector[ProblemRows.Passages]): Unit = {
       owned(claim,staging)
-      archive.refuse { case StoreOperation.StagePassages(ordinal) => batch.exists(row => (row.opened++row.closed).exists(_.ordinal==ordinal)); case _ => false }
+      beforePart { case MemoryWrite.StagePassages(ordinal) => batch.exists(row => (row.opened++row.closed).exists(_.ordinal==ordinal)); case _ => false }
       batch.foreach { row =>
         row.opened.foreach(passage => staging.passages.getOrElseUpdate(passage.id,passage))
         row.closed.foreach(passage => staging.passages(passage.id)=staging.passages.get(passage.id).fold(passage)(first => passage.copy(initialSummary=first.initialSummary)))
@@ -394,7 +372,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   /** The pieces of a switched generation by ordinal, as a publication stages them: each as a piece that an append
     * writes again from that chunk, with the chunk's vector where the space stores a vector with a piece (`stored`: the
     * form `piece`), and with none where a piece takes its text's vector (the form `text`; PassageStorage.members). */
-  private def pieces(content: ProblemsPublication,stored: StoredVector): Vector[ProblemRows.Piece] =
+  private def pieces(content: MemoryPublication,stored: StoredVector): Vector[ProblemRows.Piece] =
     content.chunks.toVector.zip(content.links).zipWithIndex.map { case ((indexed,link),ordinal) =>
       val carried=stored match { case StoredVector.Piece => Some(indexed.vector); case _: StoredVector.Text => None }
       ProblemRows.Piece(link.passageOrdinal,ordinal,indexed.chunk,ProblemRows.Embedded.Rewritten(indexed.chunk.id,carried),link.source)
@@ -403,7 +381,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
   // SV.R6, SV.R24; ch_text_vectors_<s>).
   /** By space, owner and the key of a text (StoredVector.key): the vector that the store keeps for that owner's
     * text, the first that a publication of the owner stored for it, as the stored type holds it (StoredVector.half). */
-  private val textVectors=mutable.Map.empty[(String,String,String),List[Double]]
+  private[chronicle] val textVectors=mutable.Map.empty[(String,String,String),List[Double]]
   /** The vector that the space `text` keeps for `owner`'s text `value` once a piece of it with the newly accepted
     * vector `accepted` is written: the one it has, or `accepted` as the stored type rounds it, which it then has. */
   def kept(text: StoredVector.Text,owner: String,chunk: UUID,value: String,accepted: Seq[Double]): List[Double] = {
@@ -425,8 +403,6 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     val referred=vectorReferences.valuesIterator.toSet
     textVectors.filterInPlace((key,_) => referred(key))
   }
-  /** The owners and the keys of the texts that have a stored vector in the space `space` (ContractStore.textVectors). */
-  def textVectors(space: String): Set[(String,String)] = textVectors.keysIterator.collect { case (`space`,owner,key) => (owner,key) }.toSet
   /** A batch's piece as the store keeps it. Of the form `piece`: as it is. Of the form `text`: with its owner's
     * vector of its text, whatever was accepted for the piece itself (SV.R6): for a piece with a newly accepted
     * vector the one that [[kept]] answers; for a piece written again the one that its text has, which its parent's
@@ -443,7 +419,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     }
   }
   /** The parent's rows, read while it is its lineage's latest version. */
-  private def held(parent: PublicationParent): ProblemsPublication = {
+  private def held(parent: PublicationParent): MemoryPublication = {
     latest(parent)
     archive.content(parent.generation).getOrElse(throw DomainError("internal","the parent's rows are gone"))
   }
@@ -470,7 +446,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
       owned(claim,staging)
       val vectors=archive.stored(claim.profile)
       Check(batch.forall(PublicationRules.embedded(_,archive.dimensions,vectors)),"invalid","publication embedding")
-      archive.refuse { case StoreOperation.StagePieces(ordinal) => batch.exists(_.ordinal==ordinal); case _ => false }
+      beforePart { case MemoryWrite.StagePieces(ordinal) => batch.exists(_.ordinal==ordinal); case _ => false }
       batch.foreach(piece => staging.pieces.getOrElseUpdate(piece.ordinal,held(claim,piece,vectors)))
       staging.point=staging.point.copy(step=step)
       attempt.advance()
@@ -489,7 +465,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     val size=PostgresArchive.searchRowsPerStatement
     def write(from: Int): Unit = {
       owned(claim,staging)
-      try archive.refuse { case StoreOperation.SearchEntries(ordinal) => ordinal>=from && ordinal<(from+size).min(total) && staging.pieces.contains(ordinal); case _ => false }
+      try beforePart { case MemoryWrite.SearchEntries(ordinal) => ordinal>=from && ordinal<(from+size).min(total) && staging.pieces.contains(ordinal); case _ => false }
       catch { case failed: StorageFailure => attempt.stoppedAt(from); throw failed }
       staging.pieces.foreach((ordinal,piece) => if(ordinal>=from && ordinal<(from+size).min(total)) entries.getOrElseUpdate(piece.chunk.id,staging.point.generation))
     }
@@ -498,18 +474,18 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     Iterator.iterate(first)(_+size).takeWhile(_<total).filterNot(stoppedBefore.contains).foreach(write)
   }
   /** The staged rows as the generation a reader selects. */
-  private def root(staging: Staging): ProblemsPublication = content(staging.passages.values.toVector,staging.spans.values.toVector.map(span => (span.passageId,span.ordinal,span.span)),staging.context.toVector,staging.pieces.values.toVector,staging)
-  private def content(passages: Vector[ProblemPassages.Passage],spans: Vector[(UUID,Long,ProblemPassages.SourceSpan)],context: Vector[(Long,ProblemPassages.SourceSpan)],pieces: Vector[ProblemRows.Piece],staging: Staging): ProblemsPublication = {
+  private def root(staging: Staging): MemoryPublication = content(staging.passages.values.toVector,staging.spans.values.toVector.map(span => (span.passageId,span.ordinal,span.span)),staging.context.toVector,staging.pieces.values.toVector,staging)
+  private def content(passages: Vector[ProblemPassages.Passage],spans: Vector[(UUID,Long,ProblemPassages.SourceSpan)],context: Vector[(Long,ProblemPassages.SourceSpan)],pieces: Vector[ProblemRows.Piece],staging: Staging): MemoryPublication = {
     val ordered=passages.sortBy(_.ordinal); val ordinals=ordered.map(passage => passage.id->passage.ordinal).toMap
     val members=pieces.sortBy(_.ordinal)
-    new ProblemsPublication(members.map(piece => IndexedChunk(piece.chunk,piece.vector.getOrElse(throw DomainError("internal","a piece without its vector")))).toList,ordered,
+    new MemoryPublication(members.map(piece => IndexedChunk(piece.chunk,piece.vector.getOrElse(throw DomainError("internal","a piece without its vector")))).toList,ordered,
       spans.map((passage,ordinal,span) => ProblemSourceSpan(ordinals.getOrElse(passage,throw DomainError("internal","a staged span without its passage")),ordinal,span)).sortBy(span => (span.passageOrdinal,span.ordinal)),
       members.map(piece => ProblemPieceLink(piece.chunk.id,piece.passageOrdinal,piece.source)),context.sortBy(_._1).map(_._2))
   }
   /** The next version of the parent's lineage (PassageStorage.switchIncremental): per kind its own ranges
     * (PublicationRules.ownRanges, over the windows before the cut that it wrote again) hold its staged rows, and
     * everything outside them the rows the parent holds there. */
-  private def version(staging: Staging,parent: PublicationParent): ProblemsPublication = {
+  private def version(staging: Staging,parent: PublicationParent): MemoryPublication = {
     val before=held(parent)
     val rewritten=PublicationRules.rewriteWindows(parent.cut).filter((lo,_) => staging.pieces.contains(Math.toIntExact(lo))).toList
     val ranges=PublicationRules.ownRanges(parent.cut,rewritten).toMap
@@ -549,7 +525,7 @@ final class MemoryPublications(config: Config,archive: MemoryPublications.Archiv
     }
   }
 }
-object MemoryPublications {
+private[chronicle] object MemoryPublications {
   /** The coordinates of accepted work: job, run, stage, window, part. */
   type Slot=(UUID,UUID,IndexingStage,Int,Int)
   /** A job as the queue keeps it: its source, profile, revision and current run, and of its revision what the key of
@@ -574,7 +550,7 @@ object MemoryPublications {
     def job(id: UUID): Option[Queued]
     def published(session: UUID): Option[Published]
     /** The rows of a switched generation that still has them. */
-    def content(generation: UUID): Option[ProblemsPublication]
+    def content(generation: UUID): Option[MemoryPublication]
     /** The own checkpoint at the coordinates. */
     def accepted(slot: Slot): Option[Json]
     /** The input hash with which the own checkpoint at the coordinates was accepted. */
@@ -595,9 +571,7 @@ object MemoryPublications {
     def supersede(claim: Claim): Unit
     /** Makes `generation`, holding `rows`, the published generation of the claim's source and the claim's job Complete,
       * if the claim is current; refuses rows that are no valid publication of the claim's revision (`invalid`). */
-    def switch(claim: Claim,generation: UUID,rows: ProblemsPublication): Boolean
-    /** Fails as the armed fault says when it is one of a publication's part that `part` accepts. */
-    def refuse(part: StoreOperation => Boolean): Unit
+    def switch(claim: Claim,generation: UUID,rows: MemoryPublication): Boolean
     /** The owner's indexing admits the claim: on, in the claim's indexing epoch. */
     def admitted(claim: Claim): Boolean
     /** The job is Queued or Running with `run`. */

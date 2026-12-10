@@ -87,7 +87,7 @@ object StoreFaults:
 
 /** A [[Metadata]] over the fixture's that tells, unit by unit, the unit's kind (`read` or `transaction`) and the calls
   * of its view that the cases watch, in their order: `ids`, `due`, `artifacts`, `artifact ID`, `delete ID`,
-  * `sweepGrants`, `revokeArtifact ID`, `revokeCredential`. A store that counts its units and its calls by kind: how a
+  * `receiptCount`, `sweepGrants`, `revokeArtifact ID`, `revokeCredential`. A store that counts its units and its calls by kind: how a
   * case sees which entry of the port a caller uses and what it asks there. Nothing else of a unit changes.
   */
 final class StoreCalls(underlying: Metadata):
@@ -110,17 +110,19 @@ final class StoreCalls(underlying: Metadata):
     def add(call: String): Unit = synchronized { made += call; () }
     def all: Vector[String] = synchronized(made.result())
   private final class WatchedReads(tx: MetadataReads,calls: Calls) extends MetadataReads:
-    export tx.{artifact as _,artifacts as _,ids as _,due as _,*}
+    export tx.{artifact as _,artifacts as _,ids as _,due as _,receiptCount as _,*}
     def artifact(id: String): Option[Artifact] = { calls.add("artifact " + id); tx.artifact(id) }
     def artifacts(after: Option[String],limit: Int): Vector[Artifact] = { calls.add("artifacts"); tx.artifacts(after,limit) }
     def ids(after: Option[String],limit: Int): Vector[String] = { calls.add("ids"); tx.ids(after,limit) }
     def due(after: Option[String],limit: Int,now: Double): Vector[String] = { calls.add("due"); tx.due(after,limit,now) }
+    override def receiptCount(a: Artifact): Long = { calls.add("receiptCount"); tx.receiptCount(a) }
   private final class WatchedTxn(tx: MetadataTxn,calls: Calls) extends MetadataTxn:
-    export tx.{artifact as _,artifacts as _,ids as _,due as _,delete as _,sweepGrants as _,revokeArtifact as _,revokeCredential as _,*}
+    export tx.{artifact as _,artifacts as _,ids as _,due as _,receiptCount as _,delete as _,sweepGrants as _,revokeArtifact as _,revokeCredential as _,*}
     def artifact(id: String): Option[Artifact] = { calls.add("artifact " + id); tx.artifact(id) }
     def artifacts(after: Option[String],limit: Int): Vector[Artifact] = { calls.add("artifacts"); tx.artifacts(after,limit) }
     def ids(after: Option[String],limit: Int): Vector[String] = { calls.add("ids"); tx.ids(after,limit) }
     def due(after: Option[String],limit: Int,now: Double): Vector[String] = { calls.add("due"); tx.due(after,limit,now) }
+    override def receiptCount(a: Artifact): Long = { calls.add("receiptCount"); tx.receiptCount(a) }
     def delete(id: String) = { calls.add("delete " + id); tx.delete(id) }
     def sweepGrants(now: Double) = { calls.add("sweepGrants"); tx.sweepGrants(now) }
     def revokeArtifact(id: String) = { calls.add("revokeArtifact " + id); tx.revokeArtifact(id) }

@@ -6,7 +6,7 @@ import io.circe.Json
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
-import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, Fault, FaultProxy, Record, RecordingWire, StagedRow, StagedValue}
+import ponygirls.clickhouse.{ClickHouseEngine, EngineConfig, Engines, Fault, FaultProxy, Record, RecordingWire, StagedRow, StagedValue, UnitLimits}
 import scala.concurrent.duration.*
 
 /** What a case of the ClickHouse storage's content arranges and reads beside the ports: requests whose raw file is a
@@ -557,7 +557,7 @@ final class ClickHouseIngestTest extends munit.FunSuite with ClickHouseContentFi
     // Production's: the engine's answer bound and its bound of a statement, the 5 seconds of an admitted read's
     // statement and the server's bound of a staged row. The suites' engines have production's two.
     val production = StorageLimits.of(EngineConfig.production(fixture.db.endpoint))
-    assertEquals(production, StorageLimits(64L * 1024 * 1024, 20.seconds, 5.seconds, 536870912L - 4096L))
+    assertEquals(production, StorageLimits(64L * 1024 * 1024, 20.seconds, 5.seconds, 536870912L - 4096L, UnitLimits.MaxRows, UnitLimits.MaxBytes))
     assertEquals(fixture.limits, production)
     // An engine whose client accepts answers of 1 MiB: its reads return a row of a sixth of that, less the 512 bytes.
     val (engine, limits) = fixture.configured(_.copy(maxAnswerBytes = 1024L * 1024))

@@ -1,4 +1,6 @@
-package chronicle
+package chronicle.storage.memory
+
+import chronicle.*
 
 import cats.effect.IO
 import chronicle.api.Scope

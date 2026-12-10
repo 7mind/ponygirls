@@ -129,7 +129,7 @@ object ClickHouseFixture {
       else if (selected.contains(" AS named, ") && selected.contains("SELECT named AS ids")) Some(if (selected.contains("FROM heads") || selected.contains("FROM producers")) "sessions of a scope" else "facts of the corpus")
       else if (selected.contains("{wanted:Array(Float32)}")) Some(if (selected.contains(" AS lexical")) "hybrid search" else if (selected.contains(" AS ordered")) "hybrid search without words" else "semantic search")
       else if (selected.contains(" AS matched,") && selected.contains(" AS page,")) Some("lexical search")
-      else if (selected.startsWith("SELECT source, toUInt64(ordinal) AS ordinal, value FROM ch_pieces")) Some("chunks of hits")
+      else if (selected.contains("SELECT source, toUInt64(ordinal) AS ordinal, value FROM ch_pieces")) Some("chunks of hits")
       else if (selected.contains(" AS tagged")) Some("facets")
       else if (selected.contains(" AS listed")) Some("tag page")
       else if (selected.contains(" AS fitting")) Some("published tags")

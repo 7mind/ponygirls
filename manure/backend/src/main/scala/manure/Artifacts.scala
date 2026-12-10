@@ -207,32 +207,76 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       UploadRules.ranges(tx.receipts(id,path),e.size).map((s,e) => e-s).sum
     } // IO result exists only after durable transaction COMMIT.
   }
-  private def repair(tx: MetadataTxn,a: Artifact): Unit =
+  private def validRange(e: ManifestEntry,r: Receipt): Boolean =
+    r.offset >= 0 && r.length > 0 && r.offset <= e.size && r.length <= e.size-r.offset
+
+  private def repairInsideUnit(tx: MetadataTxn,a: Artifact): Unit =
     payloads.stage(a)
     a.manifest.filterNot(_.directory).foreach { e =>
       tx.receipts(a.id,e.path).foreach { r =>
-        val inFile = r.offset >= 0 && r.length > 0 && r.offset <= e.size && r.length <= e.size-r.offset
-        if !inFile || !payloads.receiptValid(a,r) then tx.deleteReceipt(a.id,e.path,r.offset)
+        if !validRange(e,r) || !payloads.receiptValid(a,r) then tx.deleteReceipt(a.id,e.path,r.offset)
       }
       val end = tx.receipts(a.id,e.path).map(r => r.offset+r.length).maxOption.getOrElse(0L)
       payloads.truncateTo(a,e.path,math.min(e.size,end))
     }
+
+  private def verifyBetweenUnits: Boolean = payloads.isInstanceOf[PayloadExecution.VerifyBetweenUnits]
+  private def guardedPayload[A](work: => A): IO[A] = IO.interruptible(root.run(work))
+  private def checkPayload(a: Artifact,live: Boolean): IO[Boolean] =
+    if verifyBetweenUnits then guardedPayload(payloads.complete(a,live)) else blocking(payloads.complete(a,live))
+
+  private def repair[A](select: MetadataReads => Artifact, checkInsideUnit: Boolean)(commit: (MetadataTxn,Artifact) => A): IO[A] =
+    if !verifyBetweenUnits then metadata.transaction { tx =>
+      val current = select(tx)
+      if checkInsideUnit then checkStoredReceipts(tx,current,0)
+      repairInsideUnit(tx,current)
+      commit(tx,current)
+    }
+    else
+      def receipts(tx: MetadataReads,a: Artifact): Vector[(ManifestEntry,Vector[Receipt])] =
+        a.manifest.filterNot(_.directory).map(e => (e,tx.receipts(a.id,e.path)))
+      read { tx =>
+        val current = select(tx)
+        checkStoredReceipts(tx,current,0)
+        (current,receipts(tx,current))
+      }.flatMap { (snapshot,ranges) =>
+        guardedPayload {
+          payloads.stage(snapshot)
+          ranges.flatMap { (e,stored) =>
+            val (keep,drop) = stored.partition { r =>
+              if Thread.currentThread().isInterrupted then throw new InterruptedException
+              validRange(e,r) && payloads.receiptValid(snapshot,r)
+            }
+            // As before, shorten only to the last verified range, and force it before committing receipt changes.
+            val end = keep.map(r => r.offset+r.length).maxOption.getOrElse(0L)
+            payloads.truncateTo(snapshot,e.path,end)
+            drop
+          }
+        }.flatMap { dropped => metadata.transaction { tx =>
+          val current = select(tx)
+          checkStoredReceipts(tx,current,0)
+          Require(current == snapshot && receipts(tx,current) == ranges,"state-conflict")
+          dropped.foreach(r => tx.deleteReceipt(current.id,r.path,r.offset))
+          commit(tx,current)
+        }}
+      }
   private def ready(a: Artifact,successfulPublish: Boolean = false): IO[Artifact] = metadata.transaction { tx =>
     val current = get(tx,a.id)
-    Require(current.state != UploadState.Ready || payloads.complete(current,true), "unavailable")
+    if current.state == UploadState.Ready then
+      // For a store with a writer guard the same live tree was verified or published under this gate.
+      val verified = if verifyBetweenUnits then current.manifestJson == a.manifestJson else payloads.complete(current,true)
+      Require(verified,"unavailable")
     // Only a successful user publish advances activity. A durable P2 mark or
     // startup/crash recovery is not a successful request (§6 activity allowlist).
     val out = current.copy(state=UploadState.Ready,lastActivityAt=if successfulPublish then clock.now else current.lastActivityAt)
     tx.put(out); tx.clearReceipts(a.id); faults("ready_commit"); out
   }.flatTap(a => blocking(payloads.cleanupStage(a)))
   private def recover(a: Artifact): IO[Artifact] =
-    blocking(payloads.complete(a,true)).flatMap { completeLive =>
+    checkPayload(a,true).flatMap { completeLive =>
       if completeLive then blocking(payloads.forceLive(a,faults.apply)) *> ready(a)
-      else blocking(payloads.complete(a,false)).flatMap { completeStage =>
+      else checkPayload(a,false).flatMap { completeStage =>
         if completeStage then blocking(payloads.publish(a,faults.apply)) *> ready(a)
-        else metadata.transaction { tx =>
-          val current = get(tx,a.id)
-          repair(tx,current)
+        else repair(tx => get(tx,a.id),checkInsideUnit=false) { (tx,current) =>
           val out = current.copy(state=UploadState.Uploading); tx.put(out); out
         }
       }
@@ -283,18 +327,37 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
           case _ => IO.raiseError(DomainError("state-conflict"))
         }
         case UploadState.Uploading =>
-          metadata.transaction { tx =>
-            Require(auth.live(tx,identity), "unauthorized")
+          def select(tx: MetadataReads): Artifact =
+            Require(auth.live(tx,identity),"unauthorized")
             val current = owned(tx,identity.userId,id)
+            if verifyBetweenUnits then Require(current == a,"state-conflict")
+            current
+          def mark(tx: MetadataTxn,current: Artifact): Either[DomainError,Artifact] =
+            val publishing = current.copy(state=UploadState.Publishing)
+            tx.put(publishing); faults("publishing_commit"); Right(publishing)
+          def incomplete(structured: Boolean): DomainError =
+            DomainError(if structured then "hash-mismatch" else "incomplete-upload")
+          val outcome = if verifyBetweenUnits then
+            checkPayload(a,false).flatMap {
+              case true => metadata.transaction { tx =>
+                val current = select(tx)
+                checkStoredReceipts(tx,current,0)
+                mark(tx,current)
+              }
+              case false => guardedPayload(payloads.structureComplete(a,false)).flatMap { structured =>
+                // Repair commits before reporting failure, not rolled back by it.
+                repair(select,checkInsideUnit=true)((_,_) => Left(incomplete(structured)): Either[DomainError,Artifact])
+              }
+            }
+          else metadata.transaction { tx =>
+            val current = select(tx)
             checkStoredReceipts(tx,current,0)
-            if !payloads.complete(current,false) then
-              // Repair commits before reporting failure, not rolled back by it.
-              val code = if payloads.structureComplete(current,false) then "hash-mismatch" else "incomplete-upload"
-              repair(tx,current); Left(DomainError(code))
+            if payloads.complete(current,false) then mark(tx,current)
             else
-              val publishing = current.copy(state=UploadState.Publishing)
-              tx.put(publishing); faults("publishing_commit"); Right(publishing)
-          }.flatMap {
+              val code = incomplete(payloads.structureComplete(current,false))
+              repairInsideUnit(tx,current); Left(code)
+          }
+          outcome.flatMap {
             case Left(error) => IO.raiseError(error)
             case Right(publishing) =>
               blocking(faults("after_publishing_commit")) *>
@@ -320,13 +383,9 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         (a.state match
           case UploadState.Publishing => checkRecoveryCapacity(a) *> recover(a).void
           case UploadState.Uploading =>
-            blocking(payloads.complete(a,true)).flatMap { completeLive =>
+            checkPayload(a,true).flatMap { completeLive =>
               if completeLive then checkRecoveryCapacity(a) *> blocking(payloads.forceLive(a,faults.apply)) *> ready(a).void
-              else metadata.transaction { tx =>
-                val current = get(tx,a.id)
-                checkStoredReceipts(tx,current,0)
-                repair(tx,current)
-              }
+              else repair(tx => get(tx,a.id),checkInsideUnit=true)((_,_) => ())
             }
           case UploadState.Ready => blocking(payloads.cleanupStage(a))
         ).as(0).handleErrorWith {
@@ -339,7 +398,10 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         if rows.size == limits.sweepBatch then batch(Some(rows.last.id),total) else IO.pure(total)
       }
     }
-    batch(None,0).flatTap(_ => cleanupOrphans(metadata))
+    def finishOrphanScan(): IO[Unit] = cleanupOrphans(metadata).recoverWith {
+      case _: PayloadExecution.CleanupIncomplete => IO.defer(finishOrphanScan())
+    }
+    batch(None,0).flatTap(_ => finishOrphanScan())
   /** The cleaner writes nothing to the store and is a unit of work that may write all the same: it removes from the
     * root every tree that no stored artifact names, so it has to be ordered after every unit that could have named
     * one, which a unit that only reads is not promised to be. It asks for the ids and nothing else of the artifacts. */

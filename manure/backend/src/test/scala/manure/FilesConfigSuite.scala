@@ -63,8 +63,14 @@ final class FilesConfigSuite extends munit.FunSuite:
 
   private val oneSecond = scala.concurrent.duration.FiniteDuration(1,java.util.concurrent.TimeUnit.SECONDS)
 
-  test("PostgreSQL refuses store payloads before database readiness") {
-    notBuilt(StoreConfig.Postgresql,"PostgreSQL")
+  test("PostgreSQL store payloads need no payload directory or native library") {
+    manure.storage.postgres.PostgresPayloadLeg.settings.use { settings => IO.blocking {
+      val parsed = Config.load(settings.path)
+      assertEquals(parsed.store,StoreConfig.Postgresql)
+      assertEquals(parsed.files,PayloadFiles.InStore)
+      assertEquals(parsed.payloadDirectory,None)
+      assertEquals(parsed.posixLibrary,None)
+    }}.unsafeRunSync()
   }
 
   test("MongoDB store placement validates without a directory or a database connection") {
