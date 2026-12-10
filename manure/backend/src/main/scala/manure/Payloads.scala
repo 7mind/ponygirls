@@ -76,7 +76,11 @@ trait Payloads:
     * logically. The bytes and their address are durable before the corresponding receipt may commit
     * (the file system forces the file, its parent and the stage root). A crash before receipt commit
     * can leave bytes without a receipt; those bytes do not count as acknowledged progress, but
-    * `complete` still judges them as part of the logical file.
+    * `complete` still judges them as part of the logical file. A database backend may instead make
+    * the bytes durable at a physical address first and commit the record that names them in the
+    * unit that commits the receipt: a receipt then never exists without its bytes, bytes that no
+    * committed record names are unreadable and are clean-up's, and a write whose commit outcome is
+    * unknown fails and leaves the range wholly as it was or wholly replaced, never torn.
     */
   def write(a: Artifact, path: String, offset: Long, bytes: Array[Byte]): Unit
   /** Checks the staged bytes for the receipt's exact range and SHA-256 without changing anything.
