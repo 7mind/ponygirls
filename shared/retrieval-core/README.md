@@ -18,7 +18,7 @@ Namespace `ponygirls.retrieval`; all public arguments are explicit.
 ## Layouts
 
 `Direct` uses the operations below. [T4](T4.md) specifies `Manifest`: staged
-versions, joint switches, incarnation fences, bounded collection and optional
+versions, joint switches, incarnation fences, bounded collection and
 carried ranges. Memory implements both layouts; the durable adapters in this
 train still expose `Direct` only.
 
