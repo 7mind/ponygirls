@@ -9,7 +9,7 @@ object RetrievalTables {
     "pony_retrieval_accepted", "pony_retrieval_attributes", "pony_retrieval_audience", "pony_retrieval_chunks",
     "pony_retrieval_enabled_accounts", "pony_retrieval_extra_attributes", "pony_retrieval_generations",
     "pony_retrieval_head_chunks", "pony_retrieval_jobs", "pony_retrieval_lex_rules", "pony_retrieval_manifests",
-    "pony_retrieval_memberships", "pony_retrieval_mf_checkpoint", "pony_retrieval_mf_descriptions", "pony_retrieval_mf_heads",
+    "pony_retrieval_memberships", "pony_retrieval_mf_carried_appends", "pony_retrieval_mf_checkpoint", "pony_retrieval_mf_descriptions", "pony_retrieval_mf_heads",
     "pony_retrieval_mf_lives", "pony_retrieval_mf_pair_pages", "pony_retrieval_mf_pairs", "pony_retrieval_mf_parts",
     "pony_retrieval_mf_pieces", "pony_retrieval_mf_queue", "pony_retrieval_mf_ranges", "pony_retrieval_mf_stages",
     "pony_retrieval_mf_verified", "pony_retrieval_mf_versions", "pony_retrieval_migrations", "pony_retrieval_model_adoptions",
