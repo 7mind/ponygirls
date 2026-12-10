@@ -15,8 +15,8 @@ import scala.collection.mutable
   * one function ([[Uploads]]: the checks of a declaration and of a part, the limits' arithmetic, the commit's
   * comparison, what an attempt answers); what PostgreSQL's statements and keys decide is stated again here, and
   * UploadStoreContract holds the two together. Every member is called under the archive's monitor, so every
-  * operation is one unit; a refused one changes nothing because each decides before it writes, but for the two
-  * recorded refusals (an ended lease, a failed commit), which are written and then refused.
+  * operation is one unit. An exception restores its entry state. The two recorded refusals (an ended lease, a failed
+  * commit) return their refusal from the unit rather than throwing inside it.
   *
   * An attempt holds what its parts brought (`received`) until its commit makes it the revision's, or until the sweep
   * removes it. `owns` says that it still holds it and `cleaned` that nothing of the attempt is left to remove, as
@@ -37,7 +37,7 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
   /** The head an attempt appends to: its messages, its raw and the number of its records. */
   private[chronicle] final case class Base(messages: List[Message],raw: String,rawBytes: Long,records: Int)
   private[chronicle] final class Record(val id: UUID,val owner: String,val key: String,val requestId: UUID,val number: Int,val session: UUID,val declaration: UploadOpen,val digest: String,
-      val epoch: UUID,base: Option[Base],var expires: Instant) extends UploadAttempt {
+      val epoch: UUID,private var base: Option[Base],var expires: Instant) extends UploadAttempt {
     var phase: UploadPhase = UploadPhase.Open
     var failure: Option[String] = None
     var receipt: Option[IngestReceipt] = None
@@ -64,11 +64,30 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
     /** The keys of the parentIds that nothing of the revision has brought yet (`ch_upload_parents`). */
     val pending=mutable.Set.empty[String]
     def parts: Int = digests.size
-    def messageEnd: Int = base.fold(0)(_.messages.size)+messages
-    def rawEnd: Long = base.fold(0L)(_.rawBytes)+rawBytes
-    def recordEnd: Long = base.fold(0)(_.records).toLong+records
+    private val baseMessages=base.fold(0)(_.messages.size)
+    private val baseBytes=base.fold(0L)(_.rawBytes)
+    private val baseRecords=base.fold(0)(_.records)
+    def messageEnd: Int = baseMessages+messages
+    def rawEnd: Long = baseBytes+rawBytes
+    def recordEnd: Long = baseRecords.toLong+records
     def lastPart: Option[String] = digests.lastOption
     def expiresIn: Int = math.max(0L,math.ceil(java.time.Duration.between(archive.now,expires).toNanos/1e9).toLong).toInt
+    def release(): Unit = {
+      base=None; received=Vector.empty; rawState=Array.emptyByteArray; chain=Array.emptyByteArray
+      messageIds.clear(); known.clear(); pending.clear()
+      owns=false; cleaned=true
+    }
+    def kept(): () => Unit = {
+      val disposition=(phase,failure,receipt,terminal,expires,owns,cleaned)
+      val payload=(base,received,digests,messages,rawBytes,records,rawState,chain,maxRecordIndex)
+      import MemoryUnit.*
+      together(contents(messageIds),contents(known),contents(pending),() => {
+        phase=disposition._1; failure=disposition._2; receipt=disposition._3; terminal=disposition._4
+        expires=disposition._5; owns=disposition._6; cleaned=disposition._7
+        base=payload._1; received=payload._2; digests=payload._3; messages=payload._4; rawBytes=payload._5
+        records=payload._6; rawState=payload._7; chain=payload._8; maxRecordIndex=payload._9
+      })
+    }
     /** The revision this attempt commits: the base's raw and messages, then the parts', under the declaration. */
     def revision: IngestRequest = Uploads.envelope(declaration).copy(messages=base.toList.flatMap(_.messages)++received.flatMap(_.messages),
       files=List(RawFile(declaration.rawPath,declaration.digest,base.fold("")(_.raw)+received.map(_.raw).mkString)))
@@ -83,7 +102,8 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
   private def of(owner: String,key: String): Iterator[Record] = attempts.valuesIterator.filter(a => a.owner==owner && a.key==key)
   private def state(config: Config,a: Record): UploadState = Uploads.state(a,UploadPolicy.limits(config))
   /** A unit whose refusal keeps what it recorded (PostgresUploads.settled). */
-  private def settled[A](unit: => Either[DomainError,A]): A = unit.fold(refusal => throw refusal,identity)
+  private def settled[A](result: Either[DomainError,A]): A = result.fold(refusal => throw refusal,identity)
+  private def updating[A](id: UUID)(work: => A): A = MemoryUnit.run(attempts.get(id).fold(() => ())(_.kept()))(work)
   /** The attempt for an operation of its own (PostgresUploads.current): an Open one whose lease has ended is recorded
     * Expired. */
   private def current(owner: String,id: UUID): Record = {
@@ -138,10 +158,10 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
         }
     }
   }
-  def status(config: Config,owner: String,id: UUID): UploadState = settled(Right(state(config,current(owner,id))))
+  def status(config: Config,owner: String,id: UUID): UploadState = updating(id)(state(config,current(owner,id)))
   def appendPart(config: Config,policy: UploadPolicy,owner: String,id: UUID,part: UploadPart,bodyBytes: Long): UploadState = {
     val content=Uploads.received(part,bodyBytes,config)
-    settled {
+    settled(updating(id) {
       val a=current(owner,id)
       Uploads.writable(a).toLeft {
         Uploads.unpurged(archive.source(owner,a.key).exists(_.purged))
@@ -170,12 +190,12 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
           state(config,a)
         }
       }
-    }
+    })
   }
-  def commit(owner: String,id: UUID): IngestReceipt = settled {
+  def commit(owner: String,id: UUID): IngestReceipt = settled(archive.atomic {
     val a=current(owner,id)
     a.receipt.fold(Uploads.writable(a).toLeft(()).flatMap(_ => committing(owner,a)))(Right(_))
-  }
+  })
   /** The only visibility point (PostgresUploads.commit): the recorded refusal, or the archive's head switch. */
   private def committing(owner: String,a: Record): Either[DomainError,IngestReceipt] = Uploads.failing(a,a.pending.size.toLong) match {
     case Some(refusal) =>
@@ -189,14 +209,14 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
       committing()
       val receipt=archive.switch(owner,a.key,a.session,a.revision,a.epoch,a.declaration.requestId,a.digest)
       // What the attempt received is the revision's now: it owns nothing, and nothing of it is left to remove.
-      a.received=Vector.empty; a.owns=false; a.cleaned=true
+      a.release()
       a.phase=UploadPhase.Committed; a.receipt=Some(receipt); a.terminal=Some(archive.now)
       Right(receipt)
   }
-  def abort(config: Config,owner: String,id: UUID): UploadState = settled {
+  def abort(config: Config,owner: String,id: UUID): UploadState = updating(id) {
     val a=current(owner,id)
     if(a.phase==UploadPhase.Open) { a.phase=UploadPhase.Aborted; a.terminal=Some(archive.now) }
-    Right(state(config,a))
+    state(config,a)
   }
 
   /** `ingest` on a source, before it decides anything else (PostgresUploads.admitIngest): refused while an attempt of
@@ -207,15 +227,13 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
   def ingesting(owner: String,key: String): Unit = of(owner,key).filter(a => a.phase==UploadPhase.Open).toList.foreach(expire)
   /** What a purge of the source calls first, in its unit (Auth, Operation.Purge): the source's Open attempt, whatever
     * its lease, ends Aborted with the failure Uploads.purged. */
-  def purged(owner: String,key: String): Unit = of(owner,key).filter(_.phase==UploadPhase.Open).toList.foreach { a =>
-    a.phase=UploadPhase.Aborted; a.failure=Some(Uploads.purged); a.terminal=Some(archive.now)
+  def purged(owner: String,key: String): Unit = of(owner,key).foreach { a =>
+    if(a.phase==UploadPhase.Open) {
+      a.phase=UploadPhase.Aborted; a.failure=Some(Uploads.purged); a.terminal=Some(archive.now)
+    }
+    a.release()
   }
-  /** What a purge changes of the attempts (`purged`: how an Open one ended), kept for the unit of an owner's
-    * mutations that makes it: the answer puts it back. */
-  def kept(): () => Unit = {
-    val held=attempts.valuesIterator.map(a => (a,a.phase,a.failure,a.terminal)).toList
-    () => held.foreach { (a,phase,failure,terminal) => a.phase=phase; a.failure=failure; a.terminal=terminal }
-  }
+  def kept(): () => Unit = MemoryUnit.together((MemoryUnit.map(attempts)::attempts.valuesIterator.map(_.kept()).toList)*)
   /** The maintenance's step (PostgresMaintenance.sweepUploads): an Open attempt whose lease has ended is recorded
     * Expired; what an ended attempt received goes while the attempt still owns it, and the attempt is cleaned; then an
     * ended attempt that did not commit, is cleaned and ended longer ago than the retention is forgotten, with the
@@ -223,8 +241,7 @@ private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
   def sweep(): Unit = {
     attempts.valuesIterator.filter(a => a.phase==UploadPhase.Open && ended(a)).toList.foreach(expire)
     attempts.valuesIterator.filter(a => a.phase!=UploadPhase.Open && !a.cleaned).toList.foreach { a =>
-      if(a.owns) { a.received=Vector.empty; a.owns=false }
-      a.cleaned=true
+      a.release()
     }
     val horizon=archive.now.minusNanos(Uploads.retention.toNanos)
     val retired=attempts.valuesIterator.filter(a => a.cleaned && Set(UploadPhase.Aborted,UploadPhase.Expired,UploadPhase.Failed)(a.phase) && a.terminal.exists(_.isBefore(horizon))).map(_.id).toList
@@ -237,6 +254,7 @@ private[chronicle] object MemoryUploads {
   final case class Source(id: UUID,revision: Int,purged: Boolean)
   /** What the uploads read and change of the archive that keeps them. */
   trait Archive {
+    def atomic[A](work: => A): A
     /** The store's clock, and the instant at which an operation judges the ends of leases by it. */
     def now: Instant
     def reading: Instant

@@ -22,7 +22,7 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
       case SpaceForm.Text => MemoryVectorForm.Text
     }) {
   /** The owner's bulk retry (ContractStore.retryFailed; RetryFailedJobs): the same jobs, the same writes. */
-  def retryFailed(owner: String): Long = synchronized {
+  def retryFailed(owner: String): Long = locked {
     Check(enabled(owner),"unauthorized","owner disabled"); Check(eligibility(owner)._1,"forbidden","indexing is disabled for this account")
     val failed=retrySelection(owner).failed
     requeue(failed,now)
@@ -30,24 +30,24 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   }
   /** The preference row written as given (QueueHooks.indexing): the counters advance when its epoch is another than the
     * row's before, or than 0 for a first row. */
-  def setIndexing(owner: String,allowed: Boolean,epoch: Long): Unit = synchronized { if(indexingChoices.get(owner).fold(0L)(_._2)!=epoch) switched(); indexingChoices(owner)=(allowed,epoch) }
+  def setIndexing(owner: String,allowed: Boolean,epoch: Long): Unit = locked { if(indexingChoices.get(owner).fold(0L)(_._2)!=epoch) switched(); indexingChoices(owner)=(allowed,epoch) }
   /** The account's preference (IndexingPreferences): the epoch advances exactly when the choice turns indexing on or off. */
-  def chooseIndexing(owner: String,on: Boolean): Unit = synchronized { val (allowed,epoch)=eligibility(owner); if(on!=allowed) setIndexing(owner,on,epoch+1) else indexingChoices(owner)=(on,epoch) }
-  def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
-  def queueRow(jobId: UUID): QueueRow = synchronized {
+  def chooseIndexing(owner: String,on: Boolean): Unit = locked { val (allowed,epoch)=eligibility(owner); if(on!=allowed) setIndexing(owner,on,epoch+1) else indexingChoices(owner)=(on,epoch) }
+  def retireGeneration(id: UUID): Unit = locked { retired+=id; () }
+  def queueRow(jobId: UUID): QueueRow = locked {
     val j=jobs(jobId); val (since,bulk)=waiting(jobId)
     QueueRow(j.state,j.attempts,j.claim.fence,j.until,j.claim.indexingEpoch,since,bulk,j.total,j.completed,j.error,j.consecutive)
   }
-  def plant(jobId: UUID,row: QueueRow): Unit = synchronized {
+  def plant(jobId: UUID,row: QueueRow): Unit = locked {
     val j=jobs(jobId)
     j.state=row.state; j.attempts=row.attempts; j.claim=j.claim.copy(fence=row.fence,indexingEpoch=row.indexingEpoch); j.until=row.until; j.total=row.total; j.completed=row.completed
     j.error=row.error; j.consecutive=row.consecutive; waiting(jobId)=(row.waitingSince,row.bulk)
   }
-  def setTargetEpoch(owner: String,epoch: Long): Unit = synchronized { targets(owner)=target(owner).copy(epoch=epoch) }
+  def setTargetEpoch(owner: String,epoch: Long): Unit = locked { targets(owner)=target(owner).copy(epoch=epoch) }
   /** The fault a case asked for (ContractStore.failing) and how many of its failures are still to come. */
   private var fault=Option.empty[StoreFault]
   private var faultsLeft=0
-  def failing(value: StoreFault): Unit = synchronized {
+  def failing(value: StoreFault): Unit = locked {
     // A part of a publication is refused whole: its reply is not lost (PostgresFaults.state refuses the same).
     Check(value.effect==FaultEffect.Refused || !StoreOperation.staged(value.operation),"test",s"the in-memory archive fails no ${value.operation} ${value.effect}")
     fault=Some(value); faultsLeft=value.times
@@ -72,37 +72,37 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
       }
   }
   /** The rows the ledger keeps of a job's window, by budget epoch and authorization (ContractStore.ledger). */
-  def ledgerRecords(jobId: UUID,window: Int): List[LedgerRecord] = synchronized {
+  def ledgerRecords(jobId: UUID,window: Int): List[LedgerRecord] = locked {
     annotationAttempts.iterator.collect { case ((job,_,epoch,ordinal,attempt),value) if job==jobId && ordinal==window => (epoch,attempt) -> LedgerRecord(value.reason,value.keptHash.nonEmpty,value.accepted) }
       .toList.sortBy(_._1).map(_._2)
   }
-  def partialRecords(jobId: UUID): List[PartialRecord] = synchronized {
+  def partialRecords(jobId: UUID): List[PartialRecord] = locked {
     partials.iterator.collect { case ((job,run,epoch,window),(attempt,partial)) if job==jobId =>
       (run.toString,epoch,window) -> PartialRecord(window,partial.covered,partial.continuations,partial.stops.toList,partial.chain,attempt)
     }.toList.sortBy(_._1).map(_._2)
   }
-  def chainMarkers(jobId: UUID): List[Option[UUID]] = synchronized(activeChains.iterator.collect { case ((job,_,_,window),chain) if job==jobId => window -> chain }.toList.sortBy(_._1).map(_._2))
+  def chainMarkers(jobId: UUID): List[Option[UUID]] = locked(activeChains.iterator.collect { case ((job,_,_,window),chain) if job==jobId => window -> chain }.toList.sortBy(_._1).map(_._2))
   /** Everything kept of a job: the job as it is queued, then its ledger, partials, chain markers and accepted parts (ContractStore.written). */
-  def writtenOf(jobId: UUID): List[String] = synchronized {
+  def writtenOf(jobId: UUID): List[String] = locked {
     val job=jobs(jobId)
     def rows[K](kept: Iterator[(K,Any)])(of: K => UUID): List[String] = kept.collect { case (slot,value) if of(slot)==jobId => s"$slot|$value" }.toList.sorted
     s"${job.state}|${job.attempts}|${job.claim.fence}|${job.claim.runId}|${job.error}|${failedStages.get(jobId)}|${job.consecutive}|${job.range}|${job.until}|${job.completed}|${job.total}"::
       rows(annotationAttempts.iterator)(_._1):::rows(partials.iterator)(_._1):::rows(activeChains.iterator)(_._1):::
       rows(acceptedWork.iterator.map((slot,work) => slot -> (work._1,IndexCheckpoints.hash(work._2))))(_._1)
   }
-  def failureStage(jobId: UUID): Option[IndexingStage] = synchronized(failedStages.get(jobId))
-  def acceptedParts(jobId: UUID,stage: IndexingStage): Int = synchronized(acceptedWork.keys.count(slot => slot._1==jobId && slot._3==stage))
-  def workerEvidence(jobId: UUID): WorkerEvidence = synchronized {
+  def failureStage(jobId: UUID): Option[IndexingStage] = locked(failedStages.get(jobId))
+  def acceptedParts(jobId: UUID,stage: IndexingStage): Int = locked(acceptedWork.keys.count(slot => slot._1==jobId && slot._3==stage))
+  def workerEvidence(jobId: UUID): WorkerEvidence = locked {
     val rows=annotationAttempts.iterator.collect { case ((id,_,_,_,_),value) if id==jobId => value }.toList
     WorkerEvidence(jobs(jobId).attempts,rows.size,rows.count(_.reason.nonEmpty))
   }
-  def jobRecord(jobId: UUID): JobRecord = synchronized { val job=jobs(jobId); JobRecord(job.state,job.attempts,job.error,failedStages.get(jobId),job.consecutive,job.until) }
+  def jobRecord(jobId: UUID): JobRecord = locked { val job=jobs(jobId); JobRecord(job.state,job.attempts,job.error,failedStages.get(jobId),job.consecutive,job.until) }
   /** The receipts the archive keeps of the owner's requests (ContractStore.receipts). */
-  def receiptsOf(owner: String): Int = synchronized(owned.receipts.keysIterator.count(_._1==owner))
+  def receiptsOf(owner: String): Int = locked(owned.receipts.keysIterator.count(_._1==owner))
   /** The end of an invitation the archive keeps (ContractStore.endInvitation). */
-  def invitationEnd(invitation: UUID): Instant = synchronized(owned.invites.getOrElse(invitation,owned.refused("holds no such invitation")).expires)
+  def invitationEnd(invitation: UUID): Instant = locked(owned.invites.getOrElse(invitation,owned.refused("holds no such invitation")).expires)
   def leftover(generation: UUID)(body: => Unit): Unit = {
-    def label(format: PassageFormat): Unit = synchronized { generations(generation)=generations(generation).copy(format=Some(format)) }
+    def label(format: PassageFormat): Unit = locked { generations(generation)=generations(generation).copy(format=Some(format)) }
     label(PassageFormat.LegacyAnnotations)
     try body finally label(PassageFormat.ContextAwareProblems)
   }
@@ -112,19 +112,19 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     val held=sharing.toSet
     () => { sharing.clear(); sharing++=held; () }
   }
-  def share(owner: String,reader: String): Unit = synchronized { if(sharing.add((owner,reader))) secured() }
-  def revokeSharing(owner: String,reader: String): Unit = synchronized { if(sharing.remove((owner,reader))) secured() }
+  def share(owner: String,reader: String): Unit = locked { if(sharing.add((owner,reader))) secured() }
+  def revokeSharing(owner: String,reader: String): Unit = locked { if(sharing.remove((owner,reader))) secured() }
   /** Every membership removed at once: what `share` gave, and the members of every group of the owners' mutations
     * (MemoryOwnerRows.dissolve), whose groups and invitations stay. Each one removed advances the security epoch, as
     * its revocation does; where there is none, nothing advances. (PostgreSQL's leg of the run authority empties its
     * table of members by one TRUNCATE, whose trigger advances the epoch once for the statement, whatever the table
     * held.) */
-  def revokeAllSharing(): Unit = synchronized { val held=sharing.size+owned.members.size; sharing.clear(); owned.members=Set.empty; secured(held) }
-  def setEnabled(owner: String,value: Boolean): Unit = synchronized { users.get(owner).filter(_.enabled!=value).foreach { user => users(owner)=user.copy(enabled=value); secured() } }
-  def leftBehind(id: UUID): Int = synchronized(purgedContent.getOrElse(id,0))
+  def revokeAllSharing(): Unit = locked { val held=sharing.size+owned.members.size; sharing.clear(); owned.members=Set.empty; secured(held) }
+  def setEnabled(owner: String,value: Boolean): Unit = locked { users.get(owner).filter(_.enabled!=value).foreach { user => users(owner)=user.copy(enabled=value); secured() } }
+  def leftBehind(id: UUID): Int = locked(purgedContent.getOrElse(id,0))
   /** TestPublications.stored in memory (ContractStore.storePublication): `chunks` as the claim's current-format
     * publication, without the publication's validation and without a lineage, the claim's job Complete. */
-  def storePublication(c: Claim,chunks: List[IndexedChunk]): Unit = synchronized {
+  def storePublication(c: Claim,chunks: List[IndexedChunk]): Unit = locked {
     Check(jobs.get(c.jobId).exists(j => j.state==JobState.Running && j.claim.runId==c.runId),"test","stored publication fixture job missing")
     val h=sources.values.find(_.id==c.sessionId).getOrElse(throw DomainError("test","stored publication fixture source missing"))
     val generation=UUID.randomUUID(); val view=ContentView(c.revision,Some(generation))
@@ -139,45 +139,50 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     val j=jobs(c.jobId); j.state=JobState.Complete; j.error=None; j.until=None; failedStages.remove(c.jobId); ()
   }
   /** ContractStore.textVectors: of the configured space. */
-  def textVectors: Set[(String,String)] = synchronized {
+  def textVectors: Set[(String,String)] = locked {
     val id=space.id
     publications.textVectors.keysIterator.collect { case (`id`,owner,key) => (owner,key) }.toSet
   }
   /** ContractStore.register: the profiles of `declared` registered, and nothing else of a start. */
-  def register(declared: IndexProfileCatalog): Unit = synchronized { registry=declared.profiles.foldLeft(registry)(registered) }
-  def continuationRecords: Map[(UUID,UUID),(UUID,UUID)] = synchronized(continuations.toMap)
-  def spaceChangeRecords: List[EmbeddingSpaceChange.Record] = synchronized(spaceChanges.toList)
-  def runOf(job: UUID): UUID = synchronized(jobs(job).claim.runId)
-  def retainTarget(owner: String,profile: String): Unit = synchronized {
+  def register(declared: IndexProfileCatalog): Unit = locked { registry=declared.profiles.foldLeft(registry)(registered) }
+  def continuationRecords: Map[(UUID,UUID),(UUID,UUID)] = locked(continuations.toMap)
+  def spaceChangeRecords: List[EmbeddingSpaceChange.Record] = locked(spaceChanges.toList)
+  def runOf(job: UUID): UUID = locked(jobs(job).claim.runId)
+  def retainTarget(owner: String,profile: String): Unit = locked {
     Check.text(profile,256)
     targets(owner)=OwnerTarget(profile,if(sources.values.exists(_.owner==owner)) target(owner).epoch+1 else 0)
   }
   /** ContractStore.ingestLegacy: `r` stored, the rules of an ingest judged of `r` with a start of the domain. */
   def ingestLegacy(owner: String,r: IngestRequest): IngestReceipt = ingest(owner,r,LegacyStart.judged(r))
-  def headSnapshot(reader: String,id: UUID): IngestRequest = synchronized(head(reader,id).request)
+  def headSnapshot(reader: String,id: UUID): IngestRequest = locked(head(reader,id).request)
   def publish(c: Claim,chunks: List[IndexedChunk]): Boolean = publishProblems(c,ProblemsPublication.rows(TestPublications.from(c,chunks)))
   /** What is left for retirement (ContractStore.retirements): the queued generations and the search entries a
     * retirement would remove. */
-  def pendingRetirements: Int = synchronized(retirementQueue.size+sources.values.iterator.map { h => val (origins,kept)=held(h.id); publications.superseded(origins,kept).size }.sum)
-  def searchRows: SearchRows = synchronized(publicationSearchRows)
+  def pendingRetirements: Int = locked(retirementQueue.size+sources.values.iterator.map { h => val (origins,kept)=held(h.id); publications.superseded(origins,kept).size }.sum)
+  def searchRows: SearchRows = locked(publicationSearchRows)
   /** ContractStore.vectorWidths: of the session's generations that a publication switched to, the pieces that have a
     * search entry. */
-  def vectorWidths(session: UUID): Set[Int] = synchronized(generations.valuesIterator.filter(_.sessionId==session).flatMap(_.chunks).collect { case indexed if publications.searchable(indexed.chunk.id) => indexed.vector.size }.toSet)
+  def vectorWidths(session: UUID): Set[Int] = locked(generations.valuesIterator.filter(_.sessionId==session).flatMap(_.chunks).collect { case indexed if publications.searchable(indexed.chunk.id) => indexed.vector.size }.toSet)
   /** The generation the job's current run has staged (ContractStore.staged) and the references of that run
     * (ContractStore.references). */
-  def stagedGeneration(job: UUID): Option[UUID] = synchronized {
+  def stagedGeneration(job: UUID): Option[UUID] = locked {
     jobs.get(job).flatMap(current => publications.stagingPoints.collectFirst { case (`job`,Some(run),point) if run==current.claim.runId => point.generation })
   }
-  def resumeHint(job: UUID): Option[String] = synchronized(jobs(job).range.map(_.toString))
-  def referenceRecords(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = synchronized(jobs.get(job).fold(Map.empty)(current => referenceRecords(job,current.claim.runId)))
-  def referenceRecords(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = synchronized {
+  def resumeHint(job: UUID): Option[String] = locked(jobs(job).range.map(_.toString))
+  def referenceRecords(job: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = locked(jobs.get(job).fold(Map.empty)(current => referenceRecords(job,current.claim.runId)))
+  def referenceRecords(job: UUID,run: UUID): Map[(IndexingStage,Int,Int),(UUID,Int,Int)] = locked {
     publications.references.iterator.collect { case (referrer,reference) if referrer._1==job && referrer._2==run =>
       (referrer._3,referrer._4,referrer._5) -> (reference.source._1,reference.source._4,reference.source._5)
     }.toMap
   }
-  def uploadRecord(id: UUID): Option[UploadRecord] = synchronized(memoryUploads.attempts.get(id).map(a => UploadRecord(a.number,a.phase,a.cleaned)))
-  def stagedMessages(id: UUID): Int = synchronized(memoryUploads.attempts.get(id).filter(_.owns).fold(0)(_.received.map(_.messages.size).sum))
-  def liveUploads(owner: String): Int = synchronized(memoryUploads.attempts.valuesIterator.count(a => a.owner==owner && memoryUploads.live(a)))
+  def uploadRecord(id: UUID): Option[UploadRecord] = locked(memoryUploads.attempts.get(id).map(a => UploadRecord(a.number,a.phase,a.cleaned)))
+  def stagedMessages(id: UUID): Int = locked(memoryUploads.attempts.get(id).filter(_.owns).fold(0)(_.received.map(_.messages.size).sum))
+  def uploadPayloadHeld(id: UUID): Boolean = locked(memoryUploads.attempts.get(id).exists { a =>
+    val stored=a.revision
+    stored.messages.nonEmpty || stored.files.exists(_.content.nonEmpty) || a.rawState.nonEmpty || a.chain.nonEmpty
+  })
+  def headPayloadHeld(id: UUID): Boolean = locked(sources.values.exists(h => h.id==id && (h.request.messages.nonEmpty || h.request.files.nonEmpty)))
+  def liveUploads(owner: String): Int = locked(memoryUploads.attempts.valuesIterator.count(a => a.owner==owner && memoryUploads.live(a)))
   /** A publication stored without its validation, as a generation without a lineage (ContractStore.storePublication):
     * its pieces' entries in the place of every entry of the session, and its tags; `job` and `run` published it. */
   private def planted(generation: UUID,replaced: Set[UUID],chunks: List[IndexedChunk],job: UUID,run: UUID): Unit = {
@@ -202,8 +207,8 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
       override def generatedTags(generation: UUID): List[String] = plantedTags.getOrElse(generation,super.generatedTags(generation))
       override def dropped(generation: UUID): Unit = { super.dropped(generation); plantedTags.remove(generation); () }
       override def kept(): () => Unit = {
-        val restore=super.kept(); val tags=plantedTags.toMap
-        () => { restore(); plantedTags.clear(); plantedTags++=tags; () }
+        val restore=super.kept(); val tags=plantedTags.toMap; val lineage=publishers.toMap
+        () => { restore(); plantedTags.clear(); plantedTags++=tags; publishers.clear(); publishers++=lineage; () }
       }
       override def purged(session: UUID,jobs: Set[UUID]): MemoryPublications.Purged = {
         val gone=super.purged(session,jobs)

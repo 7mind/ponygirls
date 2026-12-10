@@ -135,6 +135,12 @@ object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSe
       run(BoundedOwnerStore(seed, new MongoContractStore(deployed, fixture, limited, runtime), seed.annotationCheckpoints))
     }
   })
+  def unstarted(config: Config)(run: (ArchiveLifecycle,AccessEpochs) => Unit): Unit = MongoFixture { fixture =>
+    val storage=fixture.storage(config)
+    storage.direct(_.prepare())
+    run(storage,storage)
+  }
+
   def store(config: Config)(run: ContractStore => Unit): Unit = MongoFixture { fixture =>
     val store = new MongoContractStore(config, fixture)
     store.lifecycle.start(store.declaration(config), _ => ())
