@@ -32,13 +32,14 @@ private[postgres] object RankCompletion {
 
   /** The returned picks already represent logical slots of current compatible installs, not origins. */
   def rank(c: Connection,legSize: Int,time: ReadDeadline.Running)(count: Long => Long,
-    exact: () => Ranked,scan: () => Vector[Pick],finish: Vector[Pick] => Ranked): Ranked = withSavepoint(c,time) {
+    exact: () => Ranked,requireIndex: () => Unit,scan: () => Vector[Pick],finish: Vector[Pick] => Ranked): Ranked = withSavepoint(c,time) {
     requireSnapshot(c)
     val threshold=PostgresCandidatePolicy.exactScanChunks.toLong
     val n=count(math.max(threshold,legSize.toLong)+1L)
     val expected=math.min(n,legSize.toLong)
     val result=if(n<=threshold) exact()
     else {
+      time.run(requireIndex())
       // Force pgvector to register its GUCs before capturing their values on a newly borrowed connection.
       time.run(exec(c,"SELECT vector_dims('[1]'::vector)"))
       val selected=withSettings(c,firstSettings,time) {

@@ -3,11 +3,12 @@ package chronicle
 import cats.effect.unsafe.implicits.global
 import chronicle.api.*
 import io.circe.Json
+import java.lang.reflect.{InvocationTargetException,Proxy}
 import java.time.Clock
 import java.util.UUID
 import java.util.concurrent.{CountDownLatch,TimeUnit}
 import java.util.concurrent.atomic.AtomicReference
-import ponygirls.auth.{AccountJson,AccountRequest,IndexingPolicy,Totp}
+import ponygirls.auth.{AccountJson,AccountRequest,IndexingPolicy,IndexingPreference,IndexingService,Totp}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
 import scala.concurrent.duration.*
@@ -43,6 +44,37 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     def clear(): Unit = events.set(Vector.empty)
     def calls: Vector[(String,String)] = events.get()
   }
+  protected enum LegacyStep { case GroupHeld, InvitationHeld, MemberAdded, GroupDeleted }
+
+  /** Observe the real owner view between statements, before the receipt and admission flush. */
+  private def observing(f: Store)(passed: (String,LegacyStep) => Unit): Auth = {
+    val mutations=new OwnerMutations {
+      private val actual=f.mutations
+      def mutate[A](owner: String)(work: OwnerUnit => A): A = actual.mutate(owner) { real =>
+        val view=Proxy.newProxyInstance(getClass.getClassLoader,Array[Class[?]](classOf[OwnerUnit]),(_,method,raw) => {
+          val args=Option(raw).getOrElse(Array.empty[AnyRef])
+          val result=try method.invoke(real,args*) catch { case error: InvocationTargetException => throw error.getCause }
+          method.getName match {
+            case "held" if result==java.lang.Boolean.TRUE => passed(owner,LegacyStep.GroupHeld)
+            case "invitation" if result.asInstanceOf[Option[UUID]].nonEmpty => passed(owner,LegacyStep.InvitationHeld)
+            case "accepted" => passed(owner,LegacyStep.MemberAdded)
+            case "deleted" => passed(owner,LegacyStep.GroupDeleted)
+            case _ => ()
+          }
+          result
+        }).asInstanceOf[OwnerUnit]
+        work(view)
+      }
+      def groups(owner: String): GroupsResult = actual.groups(owner)
+      def receipt(owner: String,request: UUID): Result = actual.receipt(owner,request)
+      def retryFailedPlan(owner: String): RetryFailedPlan = actual.retryFailedPlan(owner)
+      def reindexPlan(owner: String)(judge: AccountReading => Unit): OwnerReindexPreview = actual.reindexPlan(owner)(judge)
+      def profileSwitchPlan(owner: String)(judge: AccountReading => Unit): OwnerProfileSwitch.Preview = actual.profileSwitchPlan(owner)(judge)
+      def reindexStatus(owner: String,request: UUID)(judge: AccountReading => Unit): ReindexStatusResult = actual.reindexStatus(owner,request)(judge)
+    }
+    Auth.over(f.accounts,mutations,f.setup,f.auth.jobs,f.clock)
+  }
+
   protected type Reading[A] = (AccountReading,Set[String],RetrievalReads,RetrievalReads) => A
   protected trait Store {
     def setup: Config
@@ -50,17 +82,20 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     def authFor(config: Config): Auth
     def auth: Auth
     def mutations: OwnerMutations
+    def accounts: AccountUnits
     def archive: SessionArchive
     def port: SearchUnits
     def profile: RetrievalProfile
     def writes: Writes
     def read[A](group: Option[UUID])(work: Reading[A]): A
     def readerAtSnapshot(thread: Thread,snapshot: CountDownLatch): Unit
-    def waitingForWriter(thread: Thread): Unit
+    def firstLegacyHold(group: UUID,invitation: UUID,step: LegacyStep): Unit
+    def waitingForWriter(thread: Thread,winner: Thread,step: LegacyStep): Unit
     def beforeFence[A](run: => A)(pause: () => Unit): A
     def expireInvitations(): Unit
     def epoch: Long
     def deployNext(): Auth
+    def underDefault[A](enabled: Boolean)(work: SearchUnits => A): A
   }
   protected def fixture(extra: List[String])(run: Store => Unit): Unit
   protected def await(latch: CountDownLatch): Unit =
@@ -123,7 +158,7 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     assertEquals(hits(pieces,reader,ids),expected,"pieces")
     assertEquals(hits(heads,reader,ids),expected,"heads")
   }
-  private def installations(f: Store,ids: Set[String]) = f.port.read { (_,pieces,heads) =>
+  private def installations(port: SearchUnits,ids: Set[String]) = port.read { (_,pieces,heads) =>
     Vector(pieces,heads).map { unit =>
       val records=unit.manifestRecords(None,50).filter(record => ids(record.source))
       assertEquals(records.map(_.source).toSet,ids)
@@ -140,7 +175,7 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     val as=signup(f,a); val bs=signup(f,b); val cs=signup(f,c)
     val ai=identityOf(f,as); val bi=identityOf(f,bs); val ci=identityOf(f,cs)
     val x=install(f,a); val y=install(f,b); val z=install(f,c); val ids=Set(x,y,z)
-    val original=installations(f,ids)
+    val original=installations(f.port,ids)
     sees(f,a,ids,Set(x)); sees(f,b,ids,Set(y)); sees(f,c,ids,Set(z))
     val g1=joined(f,ai,bi); val g2=joined(f,ai,bi)
     val existing=invite(f,ai,g1,b)
@@ -166,7 +201,7 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     edges(f,2)(mutation(f,ai,Operation.DeleteGroup(g1)))
     enabled(f,1)(d.setEnabled(administrator,root,c,true))
     sees(f,c,ids,Set(z)); sees(f,a,ids,Set(x))
-    assertEquals(installations(f,ids),original)
+    assertEquals(installations(f.port,ids),original)
   }}
 
   test("pending rejection, approval and enrollment go through the account API") { fixture(Nil) { f =>
@@ -226,6 +261,26 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     assertEquals(failure.origin,stopped)
     assertEquals(f.writes.calls,namespaces.take(namespaces.indexOf(namespace)+1).map(_ -> method))
   }
+  test("catching a refusal between the joint projection's fact writes still aborts the scope") { fixture(Nil) { f =>
+    val owner="joint-activation"; val source=install(f,owner)
+    val before=snapshot(f,owner,owner,source,None)
+    assertEquals(before,Snapshot(false,Set.empty,Set.empty,Set.empty))
+    val stopped=RetrievalError("invalid","injected refusal after pieces activation")
+    f.writes.clear()
+    var caughtInCallback=false
+    val result=f.writes.during((ns,op) => if(ns==namespaces.head && op=="setAdmissionEnabled") throw stopped) {
+      scala.util.Try(f.port.write { (account,_,_) =>
+        try account.activated(owner,owner,"synthetic projection credential")
+        catch { case `stopped` => caughtInCallback=true }
+      })
+    }
+    assert(caughtInCallback)
+    assertEquals(f.writes.calls,Vector(namespaces.head -> "setAdmissionEnabled"))
+    assertEquals((snapshot(f,owner,owner,source,None),result.failed.toOption),(before,Some(stopped)))
+    enabled(f,1)(f.port.write((account,_,_) => account.activated(owner,owner,"synthetic projection credential")))
+    sees(f,owner,Set(source),Set(source))
+  }}
+
   test("account rollback after either namespace restores directory, session, epoch and reader scope") { fixture(Nil) { f =>
     val as=signup(f,"alder"); val bs=signup(f,"birch")
     val g=joined(f,identityOf(f,as),identityOf(f,bs))
@@ -306,51 +361,81 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
       val g=group(f,ai); val invitation=invite(f,ai,g,bi.user.id)
       val accepting=envelope(Operation.AcceptInvite(invitation,true))
       val deleting=envelope(Operation.DeleteGroup(g))
-      def acceptNow()=f.auth.mutate(bi,accepting)
-      def deleteNow()=f.auth.mutate(ai,deleting)
-      val locked=new CountDownLatch(1); val release=new CountDownLatch(1)
-      val writer=new AtomicReference[Thread]()
-      f.writes.during((ns,op) => if(ns==namespaces.head && op=="setAdmissionMembership" && (Thread.currentThread() eq writer.get())) {
-        locked.countDown(); await(release)
-      }) {
-        val (_,first)=UploadHooks.started("admission-race-winner") {
-          writer.set(Thread.currentThread())
-          if(acceptWins) acceptNow() else deleteNow()
-        }
-        val second=try {
-          await(locked)
-          val (thread,task)=UploadHooks.started("admission-race-contender") {
-            scala.util.Try(if(acceptWins) deleteNow() else acceptNow())
-          }
-          // PostgreSQL: delete waits for the accepting row's group FK lock; accept waits for the
-          // deleted invitation. Memory: whichever starts second waits for the common archive lock.
-          f.waitingForWriter(thread)
-          task
-        } finally release.countDown()
-        UploadHooks.outcome(first)
-        val losing=UploadHooks.outcome(second)
-        if(acceptWins) assert(losing.isSuccess) else assertEquals(losing.failed.get.asInstanceOf[DomainError].code,"not-found")
+      import LegacyStep.*
+      val (winnerId,firstHold,lastHold,waitAt)=
+        if(acceptWins) (bi.user.id,InvitationHeld,MemberAdded,GroupHeld)
+        else (ai.user.id,GroupHeld,GroupDeleted,InvitationHeld)
+      val firstLocked=new CountDownLatch(1); val proceed=new CountDownLatch(1)
+      val lastLocked=new CountDownLatch(1); val release=new CountDownLatch(1)
+      val auth=observing(f) { (owner,step) =>
+        if(owner==winnerId && step==firstHold) { firstLocked.countDown(); await(proceed) }
+        if(owner==winnerId && step==lastHold) { lastLocked.countDown(); await(release) }
       }
+      def acceptNow()=auth.mutate(bi,accepting)
+      def deleteNow()=auth.mutate(ai,deleting)
+      val (winner,first)=UploadHooks.started("admission-race-winner")(if(acceptWins) acceptNow() else deleteNow())
+      val second=try {
+        await(firstLocked)
+        f.firstLegacyHold(g,invitation,firstHold)
+        proceed.countDown()
+        await(lastLocked)
+        val (thread,task)=UploadHooks.started("admission-race-contender") {
+          scala.util.Try(if(acceptWins) deleteNow() else acceptNow())
+        }
+        // Delete waits at the owned-group SELECT on the new member's FK hold; accept waits at
+        // the invitation SELECT on the legacy cascade. Memory excludes at the archive lock.
+        f.waitingForWriter(thread,winner,waitAt)
+        task
+      } finally { proceed.countDown(); release.countDown() }
+      UploadHooks.outcome(first)
+      val losing=UploadHooks.outcome(second)
+      if(acceptWins) assert(losing.isSuccess) else assertEquals(losing.failed.get.asInstanceOf[DomainError].code,"not-found")
       assertEquals(f.writes.calls.size,if(acceptWins) 6 else 2)
       assertEquals(snapshot(f,bi.user.id,bi.user.id,x,Some(g)),Snapshot(true,Set.empty,Set.empty,Set.empty))
       assertEquals(f.auth.groups(bi).invitations,Nil)
     }
   }}
 
+  private def fields(port: SearchUnits,reader: String,ids: Set[String]): Vector[List[ValueCount]] = port.read { (_,pieces,heads) =>
+    val request=ValuesQuery(query(reader,ids).scope,ValueCorpus.Heads,field.key,ValueOrder.ByValue,None,None,10,ValuesBudget.Unrestricted)
+    Vector(pieces.values(request),heads.values(request))
+  }
+  private def semantic(port: SearchUnits,profile: RetrievalProfile,reader: String,ids: Set[String]): List[String] = port.read { (_,pieces,_) =>
+    val vector=List.tabulate(profile.space.dimensions)(i => if(i==0) 1d else 0d)
+    pieces.search(query(reader,ids).copy(mode=RetrievalMode.Semantic),Some(vector)).hits.map(_.id)
+  }
+
+  test("a deployed default changes inherited consent without writing either namespace") { fixture(Nil) { f =>
+    val owner="inherits-default"
+    signup(f,owner)
+    val id=install(f,owner); val ids=Set(id)
+    val original=installations(f.port,ids)
+    val storedFields=fields(f.port,owner,ids)
+    assert(storedFields.forall(_.size==1))
+    val preference=f.port.write((account,_,_) => account.accounts.indexing(IndexingService.Chronicle,indexing).get(owner))
+    assertEquals(preference,IndexingPreference.inherited)
+    def inspect(port: SearchUnits,enabled: Boolean): Unit = {
+      assertEquals(installations(port,ids),original)
+      assertEquals(fields(port,owner,ids),storedFields)
+      assertEquals(semantic(port,f.profile,owner,ids),if(enabled) List(id) else Nil)
+      port.read { (_,pieces,heads) =>
+        val expected=if(enabled) ids else Set.empty[String]
+        assertEquals(hits(pieces,owner,ids),expected)
+        assertEquals(hits(heads,owner,ids),expected)
+      }
+    }
+    inspect(f.port,true)
+    for (enabled <- List(false,true)) silent(f)(f.underDefault(enabled)(port => inspect(port,enabled)))
+  }}
+
   test("consent, override, target switch and rebuild make no index writes") { fixture(Nil) { f =>
     val as=signup(f,"alder"); val ai=identityOf(f,as); val root=admin(f)
     val x=install(f,ai.user.id); val ids=Set(x)
-    val installed=installations(f,ids)
-    def fields(): Vector[List[ValueCount]] = f.port.read { (_,pieces,heads) =>
-      val request=ValuesQuery(query(ai.user.id,ids).scope,ValueCorpus.Heads,field.key,ValueOrder.ByValue,None,None,10,ValuesBudget.Unrestricted)
-      Vector(pieces.values(request),heads.values(request))
-    }
-    def semantic() = f.port.read { (_,pieces,_) =>
-      val vector=List.tabulate(f.profile.space.dimensions)(i => if(i==0) 1d else 0d)
-      pieces.search(query(ai.user.id,ids).copy(mode=RetrievalMode.Semantic),Some(vector)).hits.map(_.id)
-    }
-    val storedFields=fields()
-    assert(storedFields.forall(_.size==1)); assertEquals(semantic(),List(x))
+    val installed=installations(f.port,ids)
+    def currentFields()=fields(f.port,ai.user.id,ids)
+    def currentSemantic()=semantic(f.port,f.profile,ai.user.id,ids)
+    val storedFields=currentFields()
+    assert(storedFields.forall(_.size==1)); assertEquals(currentSemantic(),List(x))
     def indexingRequest(path: String,session: String,actor: String,body: Json): Unit = silent(f) {
       val reply=AccountPlane.resource(f.auth.accounts,f.auth.declared,f.clock).use { plane =>
         plane.api.handleIndexing(indexing,plane.declared,f.auth.indexing(plane),AccountRequest("POST",path,Some(body),
@@ -362,15 +447,15 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     def overrideChoice(value: String): Unit = indexingRequest("/admin/indexing",root,administrator,Json.obj(
       "userId" -> Json.fromString(ai.user.id),"override" -> Json.fromString(value),"currentPassword" -> Json.fromString(AccountFixtures.password)))
     choice("disabled")
-    assertEquals(fields(),storedFields); sees(f,ai.user.id,ids,Set.empty); assertEquals(semantic(),Nil)
+    assertEquals(currentFields(),storedFields); sees(f,ai.user.id,ids,Set.empty); assertEquals(currentSemantic(),Nil)
     choice("enabled")
-    assertEquals(semantic(),List(x)); sees(f,ai.user.id,ids,ids)
+    assertEquals(currentSemantic(),List(x)); sees(f,ai.user.id,ids,ids)
     val stale=intercept[DomainError] {
       f.beforeFence(sees(f,ai.user.id,ids,ids))(() => { choice("disabled"); choice("enabled") })
     }
     assertEquals(stale.code,"unavailable")
     overrideChoice("disabled")
-    assertEquals(fields(),storedFields); sees(f,ai.user.id,ids,Set.empty); assertEquals(semantic(),Nil)
+    assertEquals(currentFields(),storedFields); sees(f,ai.user.id,ids,Set.empty); assertEquals(currentSemantic(),Nil)
     overrideChoice("inherit")
     // Create a legacy source so that rebuild must also change real job authority.
     f.archive.ingest(ai.user.id,Fixtures.snapshot())
@@ -382,7 +467,7 @@ abstract class AccountAdmissionContract extends munit.FunSuite {
     assertEquals(plan.currentTargetProfile,switch.targetProfile)
     val rebuilt=silent(f)(deployed.mutate(ai,envelope(Operation.ApplyOwnerReindex(plan.targetProfile,plan.selectionHash,true))))
     assertEquals(rebuilt.asInstanceOf[Result.OwnerReindexed].result.heads,1L)
-    assertEquals(installations(f,ids),installed); assertEquals(fields(),storedFields)
-    assertEquals(semantic(),List(x)); sees(f,ai.user.id,ids,ids)
+    assertEquals(installations(f.port,ids),installed); assertEquals(currentFields(),storedFields)
+    assertEquals(currentSemantic(),List(x)); sees(f,ai.user.id,ids,ids)
   }}
 }

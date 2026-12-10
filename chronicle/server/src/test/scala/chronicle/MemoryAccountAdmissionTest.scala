@@ -27,6 +27,7 @@ final class MemoryAccountAdmissionTest extends AccountAdmissionContract {
       def authFor(config: Config): Auth = storage.authFor(config,budget)
       val auth=storage.auth
       val mutations=storage.mutations
+      val accounts=storage.accounts
       val archive=storage.archive
       val port=storage.searchUnits
       val profile=SearchUnits.profile(catalog.preferred)
@@ -35,8 +36,11 @@ final class MemoryAccountAdmissionTest extends AccountAdmissionContract {
         val members=rows.owned.members.collect { case (id,member) if group.contains(id) => member }
         work(account,members,pieces,heads)
       }
-      def readerAtSnapshot(thread: Thread,snapshot: CountDownLatch): Unit = waitingForWriter(thread)
-      def waitingForWriter(thread: Thread): Unit = {
+      def readerAtSnapshot(thread: Thread,snapshot: CountDownLatch): Unit = waitsForArchive(thread)
+      // Memory has no independently acquirable row locks. The winner already holds the archive lock.
+      def firstLegacyHold(group: UUID,invitation: UUID,step: LegacyStep): Unit = ()
+      def waitingForWriter(thread: Thread,winner: Thread,step: LegacyStep): Unit = waitsForArchive(thread)
+      private def waitsForArchive(thread: Thread): Unit = {
         val deadline=System.nanoTime()+UploadHooks.patience.toNanos
         while(!state.waitingForLock(thread) && thread.isAlive && System.nanoTime()<deadline) Thread.onSpinWait()
         assert(state.waitingForLock(thread),"the contender must wait for the archive lock")
@@ -47,6 +51,12 @@ final class MemoryAccountAdmissionTest extends AccountAdmissionContract {
       }
       def expireInvitations(): Unit = testClock.advance((OwnerMutations.invitationHours+1).hours)
       def epoch: Long = storage.epochs.security()
+      def underDefault[A](enabled: Boolean)(work: SearchUnits => A): A = {
+        val config=initial.copy(indexingPolicy=initial.indexingPolicy.copy(defaultEnabled=enabled))
+        val handle=new MemoryStorage(state,config,catalog,testClock,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,budget)
+        handle.lifecycle.start(ArchiveDeclaration.of(config,catalog),_ => ())
+        work(handle.searchUnits)
+      }
       def deployNext(): Auth = {
         val config=next(initial)
         state.start(ArchiveDeclaration.of(config,IndexProfileCatalog.current(config)),_ => ())

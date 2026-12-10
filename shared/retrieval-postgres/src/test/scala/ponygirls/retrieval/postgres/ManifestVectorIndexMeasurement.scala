@@ -2,11 +2,12 @@ package ponygirls.retrieval.postgres
 
 import java.lang.management.ManagementFactory
 import java.nio.file.{Files,Path}
-import java.sql.{Connection,ResultSet}
+import java.sql.{Connection,DriverManager,ResultSet}
 import ponygirls.auth.IndexingPreferenceSql
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures.field
 import scala.collection.mutable
+import scala.util.Using
 
 /** Synthetic, dense Float32 payload. SQL bulk-loads the same rank layout without measuring staging or seal throughput. */
 object ManifestVectorIndexMeasurement {
@@ -96,25 +97,41 @@ object ManifestVectorIndexMeasurement {
       }
     }
     val loaded=System.nanoTime()
-    val indexStartLoad=loadAverage
-    PostgresBackend.tx { c =>
-      exec(c,"SELECT set_config('maintenance_work_mem',?,true)",if(corpus==Corpus.ClusteredMillion) "6GB" else "2GB")
-      exec(c,"SET LOCAL max_parallel_maintenance_workers=4")
-      exec(c,ManifestVectorIndex.createSql(Dimensions))
-    }
-    val indexed=System.nanoTime()
-    val indexEndLoad=loadAverage
-    PostgresBackend.tx { c =>
-      exec(c,"ANALYZE")
+    val loadEnd=loadAverage
+    Using.resource(DriverManager.getConnection(PostgresBackend.url,"postgres","")) { c =>
+      val maintenance=if(corpus==Corpus.ClusteredMillion) "6GB" else "2GB"
+      exec(c,"SELECT set_config('maintenance_work_mem',?,false)",maintenance)
+      exec(c,"SET max_parallel_maintenance_workers=4")
       val pg=one(c,"SHOW server_version")(_.getString(1)).get
       val pgvector=one(c,"SELECT extversion FROM pg_extension WHERE extname='vector'")(_.getString(1)).get
-      val indexBytes=one(c,s"SELECT pg_relation_size('pony_retrieval_mf_hnsw_$Dimensions')")(_.getLong(1)).get
-      println(s"PostgreSQL $pg pgvector $pgvector index_bytes=$indexBytes corpus=$corpus sources=${corpus.sources} slots=$Slots dimensions=$Dimensions pieces=${corpus.sources*Slots} " +
-        f"load_s=${millis(loaded-start)/1000}%.1f index_s=${millis(indexed-loaded)/1000}%.1f loadavg=$loadStart/$indexStartLoad/$indexEndLoad")
+      val index=ManifestVectorIndex.name(Dimensions)
+      println(s"PostgreSQL $pg pgvector $pgvector corpus=$corpus sources=${corpus.sources} slots=$Slots dimensions=$Dimensions pieces=${corpus.sources*Slots} " +
+        f"load_s=${millis(loaded-start)/1000}%.1f loadavg=$loadStart/$loadEnd")
+      def timed(label: String)(run: => Unit): Unit = {
+        val before=loadAverage
+        val start=System.nanoTime()
+        run
+        println(f"$label seconds=${millis(System.nanoTime()-start)/1000}%.3f loadavg=$before/$loadAverage")
+      }
+      timed(s"Concurrent build maintenance_work_mem=$maintenance max_parallel_maintenance_workers=4") {
+        exec(c,ManifestVectorIndex.buildSql(Dimensions))
+      }
+      require(ManifestVectorIndex.state(c,Dimensions)==ManifestVectorIndex.State.Ready)
+      timed(s"ANALYZE $relation") { exec(c,ManifestVectorIndex.analyzeSql) }
+      val indexBytes=one(c,"SELECT pg_relation_size(to_regclass(?))",index)(_.getLong(1)).get
+      println(s"index_bytes=$indexBytes")
+      exec(c,"ANALYZE pony_retrieval_mf_heads,pony_retrieval_mf_ranges,pony_retrieval_mf_descriptions,pony_retrieval_mf_pairs,"+
+        "pony_retrieval_enabled_accounts,pony_retrieval_memberships")
     }
   }
 
-  private def measure(corpus: Corpus,dir: Path,retryOnly: Boolean): Unit = {
+  private def roleWorkMem(c: Connection,expected: String): String = {
+    val actual=one(c,"SHOW work_mem")(_.getString(1)).get
+    require(actual==expected,s"expected role work_mem=$expected, new session has $actual")
+    actual
+  }
+
+  private def measure(corpus: Corpus,dir: Path,workMem: String,retryOnly: Boolean): Unit = {
     require(Files.isDirectory(dir),"the measurement run directory must already exist")
     val broad=request(BroadReader)
     val below=AttributeFilter.Equal(field,AttributeValue("below"))
@@ -125,7 +142,6 @@ object ManifestVectorIndexMeasurement {
         ("filtered-below",filtered(below)),("filtered-above",filtered(above)))
     val approx=PostgresRetrieval.manifest(namespace,Some(profile),size,Some(service -> policy),ManifestRankScan.Approximate)
     val ranking=new RankingSql(ns,size,true,IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,_),manifest=true)
-    val mem="4MB"
     // In the diagnostic only, make the first real HNSW scan short at its SQL cut. Do not change the
     // admission, counted universe, retry query, retry budgets, exact rank or scoring.
     def shorten(sql: String): String = {
@@ -136,14 +152,16 @@ object ManifestVectorIndexMeasurement {
     }
     for((name,r) <- cases) PostgresBackend.tx { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-      exec(c,"SELECT set_config('work_mem',?,true)",mem)
+      val mem=roleWorkMem(c,workMem)
+      println(s"$corpus $name fresh session work_mem=$mem")
       val v=one(c,s"SELECT ${coordinates(corpus,"1","1")}::vector::text")(_.getString(1)).get
       val query=v.stripPrefix("[").stripSuffix("]").split(',').toList.map(_.toDouble)
       val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(query,Dimensions))
-      def plan(label: String,p: RetrievalPlan): String = {
+      def plan(label: String,p: RetrievalPlan,cursor: Boolean = false): String = {
         val sql=exact.guardedPage(p)
         val order=if(label=="exact" || label=="finish") " ORDER BY page.page_order,page.place" else ""
-        val text=rows(c,"EXPLAIN (ANALYZE, BUFFERS) "+sql.sql+order,sql.args*)(_.getString(1)).mkString("\n")
+        val explain=if(cursor) "EXPLAIN (SETTINGS) DECLARE measurement_plan NO SCROLL CURSOR FOR " else "EXPLAIN (ANALYZE, BUFFERS) "
+        val text=rows(c,explain+sql.sql+order,sql.args*)(_.getString(1)).mkString("\n")
         Files.writeString(dir.resolve(s"$name-$label.plan"),text+"\n")
         text
       }
@@ -159,7 +177,7 @@ object ManifestVectorIndexMeasurement {
       val finishTimes=mutable.ArrayBuffer.empty[Double]
       val loads=mutable.ArrayBuffer(startLoad)
       val retryTimes=mutable.ArrayBuffer.empty[Double]
-      var shorts=0
+      val firstRows=mutable.ArrayBuffer.empty[Int]
       for(_ <- 0 until Runs) {
         val startExact=System.nanoTime()
         val answer=exact.rank(c,r,Some(query))
@@ -182,7 +200,7 @@ object ManifestVectorIndexMeasurement {
                 case "ann" =>
                   if(passes==0) {
                     firstTimes+=elapsed
-                    if(fetches-1<size) shorts+=1
+                    firstRows+=fetches-1
                   } else retryTimes+=elapsed
                   passes+=1
                 case "exact" => exactPassTimes+=elapsed
@@ -202,11 +220,43 @@ object ManifestVectorIndexMeasurement {
         loads+=loadAverage
       }
       plan("exact",ranking.rank(r,Some(profile),Some(query)))
+      var firstEnd=if(firstRows.isEmpty) "exact-only"
+        else if(retryOnly) "forced-cut"
+        else if(firstRows.forall(_==size)) "full-window"
+        else "short (see bound probes)"
       if(firstTimes.nonEmpty) {
         CandidateSql.configureStatements.foreach(exec(c,_))
         val ann=ranking.approximate(r,profile,wanted)
         val firstPlan=plan("first",if(retryOnly) ann.copy(sql=shorten(ann.sql)) else ann)
-        require(firstPlan.contains(s"Index Scan using pony_retrieval_mf_hnsw_$Dimensions"),s"$name did not plan an HNSW scan")
+        val indexScan=s"Index Scan using ${ManifestVectorIndex.name(Dimensions)}"
+        require(firstPlan.contains(indexScan),s"$name did not plan an HNSW scan")
+        require(plan("cursor",ann,cursor=true).contains(indexScan),s"$name did not plan an HNSW cursor")
+        if(!retryOnly && firstRows.exists(_<size)) {
+          // pgvector exposes neither the visited-tuple count nor the stop reason in EXPLAIN. Change one
+          // bound at a time outside timing; only an increase in emitted rows identifies a limiting bound.
+          val guarded=exact.guardedPage(ann)
+          def slots(): Int = {
+            var n=0
+            RankingRead.stream(c,guarded,"",r.deadline.start()) { row =>
+              require(row.getBoolean("rule_ok"))
+              if(row.getString("publication")!=null) n+=1
+            }
+            n
+          }
+          val baseline=slots()
+          val probes=List(("tuple-bound","hnsw.max_scan_tuples","1000000"),("scan-memory","hnsw.scan_mem_multiplier","64"))
+          val limiting=probes.flatMap { (label,setting,value) =>
+            val point=c.setSavepoint()
+            try {
+              exec(c,"SELECT set_config(?,?,true)",setting,value)
+              require(plan(s"bound-$label",ann,cursor=true).contains(indexScan))
+              val n=slots()
+              println(s"$corpus $name work_mem=$mem relaxed_$label=$n baseline=$baseline")
+              Option.when(n>baseline)(label)
+            } finally { c.rollback(point); c.releaseSavepoint(point) }
+          }
+          firstEnd=if(limiting.size==1) limiting.head else "short-undetermined"
+        }
         if(retryTimes.nonEmpty) {
           exec(c,"SET LOCAL hnsw.max_scan_tuples=1000000")
           exec(c,"SET LOCAL hnsw.scan_mem_multiplier=64")
@@ -222,7 +272,7 @@ object ManifestVectorIndexMeasurement {
       if(countTimes.nonEmpty) plan("count",ranking.countSlots(r,profile,math.max(PostgresCandidatePolicy.exactScanChunks.toLong,size.toLong)+1L))
       println(s"$corpus $name work_mem=$mem runs=$Runs ${size}leg exact_ms=${median(exactTimes.toVector)} approx_ms=${median(approxTimes.toVector)} " +
         s"count_ms=${median(countTimes.toVector)} first_ms=${median(firstTimes.toVector)} exact_pass_ms=${median(exactPassTimes.toVector)} " +
-        s"short=$shorts/$Runs retry_ms=${median(retryTimes.toVector)} integrity_ms=${median(integrityTimes.toVector)} finish_ms=${median(finishTimes.toVector)} " +
+        s"first_end=$firstEnd first_rows=${firstRows.mkString(",")} retry_ms=${median(retryTimes.toVector)} integrity_ms=${median(integrityTimes.toVector)} finish_ms=${median(finishTimes.toVector)} " +
         s"loadavg=${loads.mkString(",")}")
     }
   }
@@ -268,7 +318,7 @@ object ManifestVectorIndexMeasurement {
     result
   }
 
-  private def diagnose(corpus: Corpus,dir: Path,planted: Boolean,session: Int,slot: Int): Unit = {
+  private def diagnose(corpus: Corpus,dir: Path,workMem: String,planted: Boolean,session: Int,slot: Int): Unit = {
     require(Files.isDirectory(dir),"the measurement run directory must already exist")
     val broad=request(BroadReader)
     val above=AttributeFilter.Or(AttributeFilter.Equal(field,AttributeValue("below")),AttributeFilter.Equal(field,AttributeValue("edge")))
@@ -279,7 +329,7 @@ object ManifestVectorIndexMeasurement {
     val ranking=new RankingSql(ns,size,true,IndexingPreferenceSql.allowsAllSql(service,policy.defaultEnabled,_),manifest=true)
     PostgresBackend.tx { c =>
       c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
-      exec(c,"SET LOCAL work_mem='4MB'")
+      println(s"$corpus fresh session work_mem=${roleWorkMem(c,workMem)}")
       val plants=if(planted) plant(c) else Vector.empty
       val query=if(planted) 1d :: List.fill(Dimensions-1)(0d) else {
         val v=one(c,s"SELECT ${coordinates(corpus,session.toString,slot.toString)}::vector::text")(_.getString(1)).get
@@ -308,7 +358,7 @@ object ManifestVectorIndexMeasurement {
         Files.writeString(dir.resolve(s"$label.plan"),text+"\n")
         text
       }
-      def hnsw(plan: String): Boolean = plan.contains(s"Index Scan using pony_retrieval_mf_hnsw_$Dimensions")
+      def hnsw(plan: String): Boolean = plan.contains(s"Index Scan using ${ManifestVectorIndex.name(Dimensions)}")
       def settings: Vector[(String,String)] = scanSettings.map(name => name -> one(c,"SELECT current_setting(?)",name)(_.getString(1)).get).toVector
       def withSettings[A](observed: Vector[(String,String)])(run: => A): A = {
         val point=c.setSavepoint()
@@ -400,12 +450,11 @@ object ManifestVectorIndexMeasurement {
   def main(args: Array[String]): Unit = args.toList match {
     case "load" :: Nil => load(Corpus.Random)
     case "load" :: corpus :: Nil => load(Corpus.valueOf(corpus))
-    case "measure" :: dir :: Nil => measure(Corpus.Random,Path.of(dir),false)
-    case "measure" :: dir :: corpus :: Nil => measure(Corpus.valueOf(corpus),Path.of(dir),false)
-    case "measure-retry" :: dir :: Nil => measure(Corpus.Random,Path.of(dir),true)
-    case "diagnose" :: dir :: corpus :: Nil => diagnose(Corpus.valueOf(corpus),Path.of(dir),false,1,1)
-    case "diagnose" :: dir :: corpus :: session :: slot :: Nil => diagnose(Corpus.valueOf(corpus),Path.of(dir),false,session.toInt,slot.toInt)
-    case "diagnose-planted" :: dir :: corpus :: Nil => diagnose(Corpus.valueOf(corpus),Path.of(dir),true,1,1)
-    case _ => throw new IllegalArgumentException("expected load [corpus], measure[-retry] <dir> [corpus], or diagnose[-planted] <dir> <corpus> [session slot for unplanted], using an owned cluster")
+    case "measure" :: dir :: mem :: corpus :: Nil => measure(Corpus.valueOf(corpus),Path.of(dir),mem,false)
+    case "measure-retry" :: dir :: mem :: Nil => measure(Corpus.Random,Path.of(dir),mem,true)
+    case "diagnose" :: dir :: mem :: corpus :: Nil => diagnose(Corpus.valueOf(corpus),Path.of(dir),mem,false,1,1)
+    case "diagnose" :: dir :: mem :: corpus :: session :: slot :: Nil => diagnose(Corpus.valueOf(corpus),Path.of(dir),mem,false,session.toInt,slot.toInt)
+    case "diagnose-planted" :: dir :: mem :: corpus :: Nil => diagnose(Corpus.valueOf(corpus),Path.of(dir),mem,true,1,1)
+    case _ => throw new IllegalArgumentException("expected load [corpus], measure <dir> <work_mem> <corpus>, measure-retry <dir> <work_mem>, or diagnose[-planted] <dir> <work_mem> <corpus> [session slot for unplanted], using an owned cluster")
   }
 }

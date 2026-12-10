@@ -35,16 +35,18 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
   private[chronicle] def writeJoined[A](work: (MemoryArchive,AccountUnit,RetrievalUnit,RetrievalUnit) => A): A = archive.committed {
     // The account row undo and the archive undo enclose Rows.unit. The joint exit (which can refuse even if
     // work returned) is their last action; nothing can refuse after the retrieval root has switched.
-    def writeFact(joint: Joint,fact: AccountAdmission.Fact): Unit = SearchUnitsViews.scoped { scope =>
-      val (pieces,heads)=views(joint,scope)
-      fact.write(pieces); fact.write(heads)
-    }
-    archive.accounts.joined[Joint,A](rows.unit)(refresh,writeFact) { (account,joint) =>
-      refresh(joint)
-      SearchUnitsViews.scoped { scope =>
+    def writeFact(scoped: ScopedJoint,fact: AccountAdmission.Fact): Unit = {
+      val (joint,scope)=scoped
+      scope.mutate {
         val (pieces,heads)=views(joint,scope)
-        work(archive,scope.writeAccount(account),pieces,heads)
+        fact.write(pieces); fact.write(heads)
       }
+    }
+    archive.accounts.joined[ScopedJoint,A](scopedRows)(scoped => refresh(scoped._1),writeFact) { (account,scoped) =>
+      val (joint,scope)=scoped
+      refresh(joint)
+      val (pieces,heads)=views(joint,scope)
+      work(archive,scope.writeAccount(account),pieces,heads)
     }
   }
 
@@ -63,11 +65,16 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
 
   /** Called under the account unit's existing archive lock and both undo scopes. No policy refresh is
     * needed: the only index operations are admission facts, and the next seam read refreshes consent. */
-  private[memory] def writeAdmission[A](work: AccountAdmission.Pending => A): A = rows.unit { joint =>
+  private[memory] def writeAdmission[A](work: AccountAdmission.Pending => A): A = scopedRows { (joint,scope) =>
     val pending=new AccountAdmission.Pending
     val answer=work(pending)
-    SearchUnitsViews.scoped(scope => pending.flush(views(joint,scope)))
+    pending.flush(views(joint,scope))
     answer
+  }
+
+  private type ScopedJoint = (Joint,SearchUnitsViews.Scope)
+  private def scopedRows[A](work: ScopedJoint => A): A = rows.unit { joint =>
+    SearchUnitsViews.scoped(scope => work((joint,scope)))
   }
 
   private def views(joint: Joint,scope: SearchUnitsViews.Scope): (RetrievalUnit,RetrievalUnit) =

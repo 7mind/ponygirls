@@ -131,6 +131,144 @@ attempt begin and every append, but not the common incarnation creation.
 The carried child wrote 336 payload rows; the whole child wrote 80,096. This is a measurement of the stated
 synthetic shape, not a production latency guarantee.
 
+### Statement counts for Manifest writes
+
+`ManifestStatementTest` counts completed SQL statements from PostgreSQL's `CommandComplete` protocol events,
+as received by pgjdbc. This includes repeated executions, `SAVEPOINT` and `RELEASE`, pgjdbc's isolation-level
+queries, and implicit `BEGIN` in the first call of each caller transaction. Setup, commits between calls, and
+caller authority SQL are excluded. Chronicle's first head uses a namespace bound at startup, 20 description
+pairs (12 tags), and ten unembedded value chunks. Its calls all share one caller transaction. The vector
+versions commit after begin, each part, each seal, and install; their extra `BEGIN` commands are counted there.
+
+| Call | First head, before → after | Replacement, before → after | 16 vectors, before → after | 1,024 vectors, before → after | 16-range carry, before → after |
+|---|---:|---:|---:|---:|---:|
+| `incarnation` | 2 → 2 | 2 → 2 | 2 → 2 | 2 → 2 | 2 → 2 |
+| `createIncarnation` | 10 → 7 | — | 10 → 7 | 10 → 7 | — |
+| `manifestHead` | 1 → 1 | 1 → 1 | 1 → 1 | 1 → 1 | 1 → 1 |
+| `beginDescription` | 12 → 10 | 12 → 10 | 12 → 10 | 12 → 10 | 12 → 10 |
+| `appendDescription` | 12 → 7 | 12 → 7 | 12 → 7 | 12 → 7 | 12 → 7 |
+| `beginStage` | 16 → 13 | 16 → 13 | 16 → 13 | 16 → 13 | 18 → 15 |
+| `stagePart` | 16 → 13 | 16 → 13 | 17 → 14 | 17 → 14 each × 2 | 34 → 32 |
+| `sealStage`, intermediate | — | — | — | 15 → 12 | 15 → 12 each × 15 |
+| `sealStage`, final | 16 → 13 | 16 → 13 | 17 → 14 | 17 → 14 | 18 → 15 |
+| `installStage` | 16 → 11 | 22 → 12 | 17 → 12 | 17 → 12 | 23 → 13 |
+| Executed total | 101 → 77 | 97 → 71 | 104 → 80 | 136 → 106 | 345 → 275 |
+
+The 768-dimensional fixture uses exact `1.0` components and fixed-width IDs. At 9,641 prepared bytes per
+piece (6,144 offered bytes and 3,073 vector-text bytes), 870 fit the 8 MiB leaf; the 1,024-piece version uses
+870 + 154. The 3- and 768-dimensional versions had identical counts, as did vector leaves with 16, 154, and
+870 pieces. The 16,384-piece carry uses 3 dimensions: 16 ordinary 1,024-piece origins would exceed the unchanged
+per-leaf cap at 768 dimensions. The lane pins that same 16-range SQL path with 16 pieces per origin; the
+full-size carry gave identical counts.
+
+The lock order is unchanged. The lexical marker is locked before the mutation savepoint, then the source
+advisory guard, then any owner guards in key order. Fresh reads stay separate from the acquisition of those
+guards: a statement snapshot taken *before* successful acquisition might miss the previous writer's commit.
+The row-write order after those guards is also unchanged:
+
+- Create binds an unbound marker before the incarnation write; an already locked, compatible marker needs no second lookup.
+- Description writes the draft or writes page → pairs → draft progress. Begin-stage inserts the attempt, takes
+  the parent FK lock if applicable, records the latest version, then assigns the description. Replacement
+  attempts retire the old attempt first, as before.
+- Whole append writes origin → pieces → range → stage progress. Carry writes ranges (including their
+  existing-origin FK locks) → replay record (range FK) → stage progress. Carry still reads one origin slice
+  per statement rather than buffering up to the whole append. Seal inserts exact IDs before stage checkpoint
+  and parent release; the final metadata check stays after duplicate detection and before the checkpoint.
+- Install writes head → version receipt → old stage retirement → attached description retirement and its queue
+  record → stage queue record if unpinned; a distinct old head description is retired last. No pairs or pieces
+  are read by the switch. Expiry still uses the database clock after validation when a deadline exists.
+
+Probes and proofs remain at their original validation/write boundaries. Ordered `RETURNING` chains combine
+writes with dependencies without changing which rows are locked or the stored data; the savepoint and joint
+scope failure paths are unchanged. Existing PostgreSQL and memory contract cases run unchanged in the lane.
+
+To reproduce, run `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestStatementMeasurement`
+via `bash scripts/backend-sbt.sh` in `nix develop .#chronicle`, pointing `CHRONICLE_TEST_JDBC` at an owned
+cluster with the lane's defaults. Pass `--counts-only` to omit the timing run. The program measures 1,000 new heads per repetition, one committed
+transaction per head on one connection after 200 warmup heads. On PostgreSQL 18.7 with `fsync`,
+`synchronous_commit`, and `full_page_writes` on, the before/after medians were 13.241/13.517 s; this did not
+show a wall-time improvement. Each sample includes its one-minute load at start and finish:
+
+| Before seconds (load start → finish) | After seconds (load start → finish) |
+|---:|---:|
+| 12.879 (55.74 → 64.60) | 13.517 (48.53 → 48.85) |
+| 13.763 (64.60 → 58.36) | 15.593 (48.85 → 50.14) |
+| 13.241 (58.36 → 60.00) | 11.111 (50.14 → 49.55) |
+
+### Where a first head install spends its time
+
+Pass `--profile-head` to `ManifestStatementMeasurement` on the same owned fixture. Each trial uses a fresh
+schema and connection, 200 committed warm-up heads, then 1,000 new heads. PostgreSQL 18.7 defaults were
+`fsync`, `synchronous_commit`, and `full_page_writes` on, except for the named session variant. The traced
+trial took **14.188 s**, one-minute load **54.09→63.11**. It times each call and measures from the socket write
+of `Execute` (or simple `Query`) through the driver's socket read of `CommandComplete`. That window includes
+loopback, server work and scheduling. Non-wire is the residual, including Scala digest, encoding and lexical
+work, JDBC binding/decoding and tracing overhead; it is not a CPU profile.
+
+| Call | Wall s | Share | Non-wire s |
+|---|---:|---:|---:|
+| `incarnation` | 0.2597 | 1.83% | 0.0791 |
+| `createIncarnation` | 0.6210 | 4.38% | 0.1669 |
+| `manifestHead` | 0.2619 | 1.85% | 0.0447 |
+| `beginDescription` | 1.1603 | 8.18% | 0.3873 |
+| `appendDescription` | 1.7121 | 12.07% | 0.3291 |
+| `beginStage` | 2.1962 | 15.48% | 0.5617 |
+| `stagePart` | 2.7689 | 19.52% | 1.2252 |
+| `sealStage` | 2.4611 | 17.35% | 1.1985 |
+| `installStage` | 1.3632 | 9.61% | 0.4336 |
+| `commit` | 1.2985 | 9.15% | 0.0228 |
+| `other` | 0.0851 | 0.60% | 0.0851 |
+
+| SQL ID | First 80 characters (whitespace and savepoint IDs normalized) | Executions | Total s | Mean ms |
+|---|---|---:|---:|---:|
+| `79663c1` | `COMMIT` | 1,000 | 1.2757 | 1.2757 |
+| `36653ca` | `WITH opened AS (INSERT INTO pony_retrieval_mf_stages(namespace,token,source_id,e` | 1,000 | 0.8115 | 0.8115 |
+| `10c42d4` | `WITH page AS (INSERT INTO pony_retrieval_mf_pair_pages VALUES($1,$2,$3,$4) RETUR` | 1,000 | 0.6811 | 0.6811 |
+| `9ea3d46` | `SHOW TRANSACTION ISOLATION LEVEL` | 12,000 | 0.6549 | 0.0546 |
+| `e109834` | `WITH origin AS (INSERT INTO pony_retrieval_mf_parts VALUES($1,$2,$3,$4) RETURNIN` | 1,000 | 0.5881 | 0.5881 |
+| `e341fe3` | `SELECT CASE WHEN r.namespace IS NULL THEN NOT (EXISTS(SELECT 1 FROM pony_retriev` | 7,000 | 0.5532 | 0.0790 |
+| `2c06c9b` | `SELECT COALESCE((SELECT sum(indexing_pref.epoch) FROM ponygirls_indexing_prefere` | 5,000 | 0.4752 | 0.0950 |
+| `2fc3396` | `SELECT d.root,d.spec,d.policy_epoch,d.next,d.assigned,p.count AS page_size FROM` | 1,000 | 0.4306 | 0.4306 |
+| `b7b20c0` | `RELEASE SAVEPOINT JDBC_SAVEPOINT_N` | 7,000 | 0.4039 | 0.0577 |
+| `96748a5` | `SELECT s.*,h.token AS head_token,h.version AS head_version,h.root AS head_root,h` | 2,000 | 0.4018 | 0.2009 |
+| `01a6d7f` | `INSERT INTO pony_retrieval_mf_verified(namespace,token,ordinal,chunk_id) VALUES` | 1,000 | 0.3177 | 0.3177 |
+| `dcab422` | `SAVEPOINT JDBC_SAVEPOINT_N` | 7,000 | 0.3126 | 0.0447 |
+| `a805bbb` | `SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))` | 7,000 | 0.2902 | 0.0415 |
+| `06c2d42` | `WITH address AS MATERIALIZED (SELECT r.*,p.digest AS part_digest,p.count AS part` | 1,000 | 0.2368 | 0.2368 |
+| `ba0390a` | `WITH gate AS MATERIALIZED(SELECT CASE WHEN r.namespace IS NULL THEN NOT (EXISTS(` | 1,000 | 0.2172 | 0.2172 |
+| Other SQL | | 23,000 | 2.0758 | |
+
+Across all 78,000 executions, overlapping intervals (e.g. pipelined `BEGIN`) are only counted once in the
+**9.654 s wire / 4.534 s non-wire** split. Time waiting on SQL dominates (68%). `COMMIT` is the largest
+individual statement, but stage append and seal together account for more wall time than commit and also
+carry the largest non-wire costs. No single cheap guard dominates.
+
+| Untraced variant | Trial 1 s (load start→end) | Trial 2 | Trial 3 | Median s |
+|---|---:|---:|---:|---:|
+| Default | 12.005 (62.46→60.32) | 11.799 (48.98→45.78) | 9.941 (42.86→40.98) | 11.799 |
+| One transaction | 9.329 (59.09→54.93) | 8.792 (50.22→48.06) | 7.066 (40.98→41.30) | 8.792 |
+| `synchronous_commit=off` | 9.123 (54.93→51.67) | 10.373 (48.06→49.83) | 11.038 (45.78→45.82) | 10.373 |
+| `plan_cache_mode=force_generic_plan` | 11.301 (51.67→50.41) | 11.984 (49.83→48.98) | 11.494 (45.68→43.81) | 11.494 |
+
+pgjdbc's threshold was 5. All trials had 29 named server-side statements after warm-up; 27 executed in
+measurement. `pg_prepared_statements` recorded 51,000 generic and zero custom executions (50,001 generic
+in one transaction). Isolation queries, transaction starts and savepoints were not named. Forcing generic
+plans did not change plan selection; the timing difference is not evidence of a planning win. The one-
+transaction and async-commit variants change commit frequency or durability and are not proposed defaults.
+
+`EXPLAIN (ANALYZE, BUFFERS)` used real bindings on a scratch head, rolling back both the explain savepoints
+and the enclosing transaction (load 63.11→63.11). `COMMIT` cannot be explained this way. Fresh EXPLAIN plans
+are diagnostic, not the warmed generic-plan timings: stage begin (`36653ca`, 0.273 ms planning / 0.185 ms
+execution) inserted stage and version, sought the draft by primary key, and spent 0.005 ms on the parent FK
+trigger. Pair page (`10c42d4`, 0.395/0.642 ms) inserted 20 indexed rows, sorted them in memory and updated the
+draft by primary key; 152 shared hits, two dirtied/written, no reported triggers. Buffer counts include index
+maintenance; the plans do not time it separately.
+
+Cheapest behavior-preserving next change: reuse the already computed appended digest for the part summary
+when the starting progress is empty. Currently the first append hashes the same ten pieces twice. A warmed
+standalone pass took 0.0769 s for 1,000 heads (load 41.30→41.30), suggesting about **0.077 ms/head** saved for
+this shape. This is an estimate, not a measured speedup or a product change.
+
 ## Held publication maintenance (E13 / v10)
 
 Migration 10 adds the restore binding to the stage header and the legacy tie flag and nullable ordinal to the
@@ -320,11 +458,8 @@ opts in. It requires the caller's existing REPEATABLE READ or SERIALIZABLE trans
 writes); READ COMMITTED refuses `config`, not a fallback. Explicit `among`, lexical rank and BestEffort keep
 the single-statement exact path, also under READ COMMITTED. No new transaction, connection or write is needed.
 
-`ManifestVectorIndex.createSql(dimensions)` defines the separate, dimension-partial HNSW index on Manifest's
-`pony_retrieval_mf_pieces`, using `l2_normalize(embedding)::halfvec(dimensions)` with `halfvec_cosine_ops` and
-`vector_dims(embedding)=dimensions`. Opt-in assumes this index is valid and the deployment's plans use it;
-only fixtures install it here. It is shared by Manifest namespaces of that dimension, not by Direct namespaces. Its origin scan joins ranges against current T2-scoped, consenting,
-profile-and-space-compatible installs before limiting **logical slots**. Retained install-token/ordinal pairs
+Its HNSW origin scan joins ranges against current T2-scoped, consenting, profile-and-space-compatible
+installs before limiting **logical slots**. Retained install-token/ordinal pairs
 are batched with the existing input bindings, checked for unique slots within the selected installs' declared
 ranges, and ranked by the same binary64 stored-vector distances as exact rank. An unreadable selected vector
 is incomplete. The vector leg does not check payload outside that window; installation seal and
@@ -332,8 +467,10 @@ maintenance readback verify the full stored version. Exact rank still checks all
 
 Every opted-in request counts the admitted installs' declared logical slots up to `max(20,001, legSize + 1)`
 before scanning vectors, with or without attribute filters. The count sums install metadata; it neither
-expands slots nor reads their payload. At 20,000 or below it scans exactly without sending an ANN statement;
-above 20,000 it runs ANN and retries once only if short.
+expands slots nor reads their payload. At 20,000 or below it scans exactly without checking the index.
+Above 20,000 one catalog statement in the caller's snapshot checks the required dimension's index before
+ANN. Anything but `Ready` refuses `config` and names the index; it does not scan in its place. With a
+ready index it runs ANN and retries once only if short.
 First-pass budgets are 200,000 scan tuples and 4 × `work_mem`; the retry uses 1,000,000 and 64 ×, with the same
 `ef_search=1000` and strict iterative order. Its statement timeout is at most 5 s, the caller's remaining time
 and the connection's stricter timeout. Settings are restored on success; a failed retry rolls back its own
@@ -343,28 +480,114 @@ leaves earlier caller writes intact. Failure to restore abandons the caller tran
 `min(legSize, admitted logical pieces)` **before** exclusions, fusion, grouping and paging, not ANN recall.
 Neither exclusions nor words refill the vector leg.
 
+### Operating the Manifest vector index
+
+Build after loading the data, before enabling any approximate caller. The adapter does not execute this DDL
+in migrations, initialization or reads. One index serves **all Manifest namespaces of that dimension** in the
+database (in the shared Manifest schema); Direct does not use it. Use the same search path as the application,
+resolving `pony_retrieval_mf_pieces` and pgvector. `ManifestVectorIndex.name(dimensions)` gives the index name;
+`buildSql(dimensions)`, `dropSql(connection, dimensions)` and `analyzeSql` give the commands. The index is the one
+of that name **in the schema of the pieces relation** as the search path resolves it; an index of the same name in
+another schema of the path is not it (PostgreSQL creates an index in its table's schema). For 768 dimensions:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS pony_retrieval_mf_hnsw_768
+  ON pony_retrieval_mf_pieces USING hnsw
+  ((l2_normalize(embedding)::halfvec(768)) halfvec_cosine_ops)
+  WHERE vector_dims(embedding) = 768;
+ANALYZE pony_retrieval_mf_pieces;
+```
+
+Run concurrent DDL outside transaction blocks. A concurrent build permits ordinary writes but can wait on
+open transactions, and its graph build needs memory and I/O. Size `maintenance_work_mem` for the index
+build, allowing for the host's other work. `ManifestVectorIndex.state(connection, dimensions)` reports
+`Absent` if the pieces relation has no relation of that name in its schema (or the pieces relation does not
+resolve), `Foreign` if that name is another relation's or has another definition, `Invalid` if the right index is
+not valid, ready and live, `Pending` if it is the right, valid index that PostgreSQL's planner leaves out for
+the calling transaction, and `Ready` otherwise. `Pending` means `pg_index.indcheckxmin` is set and the catalog
+row's `xmin` does not precede the transaction's snapshot xmin; a plain `CREATE INDEX` or `REINDEX` over broken
+HOT chains sets the flag, a concurrent build does not. The index is `Ready` for any transaction whose snapshot
+permits, so a read refused as `Pending` is retried after older transactions end; nothing is rebuilt. Known
+limit: the check compares the catalog row's raw `xmin`, where the planner treats a frozen row as older than every
+snapshot; for a flagged index whose catalog row is more than about two billion transactions old it can answer
+`Pending` where the planner would use the index. An index built by the concurrent statement above never carries
+the flag. The check
+reads the catalog in the caller's snapshot. A canceled build can leave an invalid index; `IF NOT EXISTS` does
+not repair it. After checking that it is `Invalid` and no build is still running, drop it, build again, analyze
+and check for `Ready` from a fresh session. `dropSql(connection, dimensions)` names the index schema-qualified
+from the resolved pieces relation (`<schema>` below), never by a bare name:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS <schema>.pony_retrieval_mf_hnsw_768;
+```
+
+Do not drop a `Foreign` object using that command; resolve the name/definition conflict first. Disable opt-in
+and drain active approximate reads before changing an index in service. Check the actual cursor plan before
+enabling ANN: readiness checks the catalog definition, not the planner's choice. For scans, set the **database
+role's** `work_mem` to match deployment. The first-pass memory budget is 16 MB at 4 MB `work_mem` and 256 MB
+at the team deployment's 64 MB; raising the tuple limit alone does not raise the memory limit.
+
+On the owned 200,704-piece clustered fixture (768 dimensions, PostgreSQL 18.7 / pgvector 0.8.7), the concurrent
+build took 24.632 s at `maintenance_work_mem=2GB` and `max_parallel_maintenance_workers=4` (1-minute host load
+32.13 → 31.64). `ANALYZE` on the pieces relation took 0.930 s (31.64 → 31.64). These are fixture observations,
+not production build estimates.
+
+### Measuring Manifest rank
+
 `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestVectorIndexMeasurement load [corpus]`
 bulk-loads a synthetic 768-dimension rank fixture and builds the Manifest index on a fresh owned cluster.
 Use `CHRONICLE_TEST_JDBC` in the pinned Chronicle shell. `Random` (default) and `Clustered` have 200,704
 pieces; `ClusteredMillion` has 999,992; `Threshold` has 20,188. Clustered pieces alternate among four centres
 per session drawn from 2,048 deterministic centres, with independent hashed-coordinate noise at 15% amplitude.
 
-- `diagnose <existing-run-dir> <corpus> [session slot]` queries the unmodified fixture (default: session 1,
+Set `work_mem` on the fixture role in the owned database (for example `ALTER ROLE postgres IN DATABASE bench
+SET work_mem = '64MB'`); each measurement checks `SHOW work_mem` in a fresh session against its explicit argument.
+
+- `diagnose <existing-run-dir> <work_mem> <corpus> [session slot]` queries the unmodified fixture (default: session 1,
   slot 1).
   It measures bare HNSW on physical origins, replays the adapter cursor with the settings observed at its
   `DECLARE`, and compares the resulting logical picks with the reranked and grouped witnesses. Each ANN cut
   has an exhaustive control using exactly the same halfvec cosine expression, as well as a control using the
   adapter's ungrouped stored-vector cut. The filtered scope admits the first 103 sessions; the bare scan does
   not know that filter. Plans are written to the run directory.
-- `diagnose-planted <existing-run-dir> <corpus>` reuses the loaded graph, updating 110 stored vectors in a
+- `diagnose-planted <existing-run-dir> <work_mem> <corpus>` reuses the loaded graph, updating 110 stored vectors in a
   transaction that rolls back after the measurement. The query points along the first coordinate. Ten
   neighbours have cosines 0.99–0.90, 100 more grade from 0.89 to 0.75, and the exhaustive control verifies
   that the background is at or below 0.5. Some installs change pins and rotate the origin range, so their
   planted piece's logical ordinal differs from its stored slot. At most two plants share a source, matching
   the witness cap. Run unmodified diagnostics first, on the unchanged graph.
-- `measure <existing-run-dir> [corpus]` retains the warm exact and opted-in timing breakdown for broad and
-  selective reads. `measure-retry <existing-run-dir>` times a real wider pass by forcing only the first
-  ANN SQL cut short in the random fixture.
+- `measure <existing-run-dir> <work_mem> <corpus>` retains the warm exact and opted-in timing breakdown for
+  broad and selective reads, and records the first-pass row counts. A short pass probes the bounds independently
+  outside timing. `measure-retry <existing-run-dir> <work_mem>` times a real wider pass by forcing only the
+  first ANN SQL cut short in the random fixture.
+
+**Warm timings on one 200,704-piece clustered graph.** For each scope and role setting, two warm-ups and
+five timed reads per handle. The clustered query is session 1/slot 1. Times below are medians in milliseconds;
+load is the range of sampled 1-minute host load during the set. The opted-in total includes the count and
+index check when applicable; `Scan` is the first ANN pass or, below the cutoff, the counted exact pass.
+The large scopes planned HNSW in both cursor and analyzed plans. A full window is not a recall claim.
+
+`work_mem=4MB` (first-pass cap 16 MB):
+
+| Scope (admitted pieces) | Exact | Opted-in | Count | Scan | Finish | First ANN stop | Host load |
+|---|---:|---:|---:|---:|---:|---|---:|
+| Broad (200,704) | 24,588.4 | 320.2 | 16.8 | 141.5 | 156.3 | Full (5/5) | 31.72–35.34 |
+| Narrow (1,176) | 138.9 | 145.6 | 3.5 | 138.4 | — | Not sent | 30.75–31.86 |
+| Filtered below (19,992) | 2,239.5 | 2,255.2 | 12.3 | 2,238.3 | — | Not sent | 29.36–30.75 |
+| Filtered above (20,188) | 2,313.5 | 410.3 | 16.8 | 238.7 | 149.4 | Full (5/5) | 25.93–29.76 |
+
+`work_mem=64MB` (first-pass cap 256 MB):
+
+| Scope (admitted pieces) | Exact | Opted-in | Count | Scan | Finish | First ANN stop | Host load |
+|---|---:|---:|---:|---:|---:|---|---:|
+| Broad (200,704) | 22,429.6 | 311.6 | 16.5 | 136.3 | 149.6 | Full (5/5) | 23.09–35.47 |
+| Narrow (1,176) | 154.6 | 160.4 | 3.6 | 150.1 | — | Not sent | 44.81 |
+| Filtered below (19,992) | 2,250.0 | 2,378.5 | 12.1 | 2,356.5 | — | Not sent | 44.69–50.77 |
+| Filtered above (20,188) | 2,342.0 | 476.3 | 18.4 | 277.9 | 160.8 | Full (5/5) | 49.53–54.69 |
+
+No first pass stopped short at either memory setting: all ANN passes returned 1,000 slots with no wider pass;
+the narrow and below-threshold scopes did not send ANN. The shared host's load varied between these sets, so
+latency differences do not isolate the effect of `work_mem`.
 
 **Where the neighbours went.** PostgreSQL 18.7 / pgvector 0.8.7, one build of each graph. The bare
 statement and the actual adapter cursor both planned `pony_retrieval_mf_hnsw_768`. The ANN `DECLARE`s
@@ -397,7 +620,7 @@ rank ten. The closest pieces were not near-ties with the returned pieces. The lo
 not the lateral admission join or conversion to halfvec: the exhaustive halfvec cut contained all ten
 of the exact stored-vector neighbours for both million-piece queries.
 
-Single broad-query samples in milliseconds (1-minute host load at start/end in parentheses). The adapter
+Earlier single broad-query samples at `work_mem=4MB`, in milliseconds (1-minute host load at start/end in parentheses). The adapter
 samples include the settings probe; the exact column is the ungrouped stored-vector cut.
 
 | Fixture/query | Bare HNSW | Opted-in adapter | Exact cut |

@@ -1,8 +1,9 @@
 package ponygirls.retrieval.postgres
 
 import java.lang.reflect.{InvocationTargetException,Proxy}
-import java.sql.{Connection,SQLException}
+import java.sql.{Connection,DriverManager,SQLException}
 import java.util.UUID
+import scala.util.Using
 import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures.{field,profile,provenance,vector}
@@ -32,11 +33,40 @@ private[postgres] object RankCompletionTrace {
   }
 }
 
-class ManifestVectorIndexTest extends munit.FunSuite {
+private[postgres] object ManifestVectorIndexFixture {
   import Jdbc.*
   import ManifestRankAdmissionFixture.*
 
+  def pad(c: Connection,index: PostgresRetrieval,owner: String): Unit = {
+    val padding=unit(c,index) { u =>
+      u.setAdmissionEnabled(owner,true)
+      val rows=Vector(InputChunk("seed","distant",provenance) -> Some(List(-1d,0d,0d)))
+      val mode=ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+      install(u,"padding","whole",owner,header.copy(attributes=attributes("padding")),mode,rows,Vector(pieces(0,rows)),None)
+    }
+    val ns=key(index.namespace)
+    val count=PostgresCandidatePolicy.exactScanChunks+1
+    // Bulk-fill a single distant range to cross the real branch threshold without making 20,000 staging calls.
+    val part=one(c,"SELECT part FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=?",ns,padding.id)(_.getString(1)).get
+    require(exec(c,"""INSERT INTO pony_retrieval_mf_pieces
+      SELECT namespace,part,i,rtrim(encode(convert_to('padding-'||i,'UTF8'),'base64'),'='),body,provenance,embedding,
+        offered,segments,terms,frequencies,lex_keys,plain_starts,plain_places,parts_starts,parts_places
+      FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i WHERE namespace=? AND part=? AND slot=0""",count-1,ns,part)==count-1)
+    require(exec(c,"UPDATE pony_retrieval_mf_parts SET count=? WHERE namespace=? AND part=?",count,ns,part)==1)
+    require(exec(c,"UPDATE pony_retrieval_mf_ranges SET count=? WHERE namespace=? AND token=?",count,ns,padding.id)==1)
+    require(exec(c,"UPDATE pony_retrieval_mf_heads SET chunk_count=? WHERE namespace=? AND token=?",count,ns,padding.id)==1)
+  }
+}
+
+class ManifestVectorIndexTest extends munit.FunSuite {
+  import Jdbc.*
+  import ManifestRankAdmissionFixture.*
+  import ManifestVectorIndex.{State,createSql,name,relation,state}
+  import ManifestVectorIndexFixture.pad
+
   private val window=2
+  private val dimensions=profile.space.dimensions
+  private val indexName=name(dimensions)
   private val mode=ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
   private val reader="reader"
   private val group="shared"
@@ -46,11 +76,11 @@ class ManifestVectorIndexTest extends munit.FunSuite {
     exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
     exec(c,s"CREATE SCHEMA $schema")
     exec(c,s"SET LOCAL search_path TO $schema,public")
-    val exact=index("completion",profile,window)
+    val exact=index(schema,profile,window)
     val approx=PostgresRetrieval.manifest(exact.namespace,Some(profile),window,Some(service -> policy),ManifestRankScan.Approximate)
     exact.initialize(c)
-    assert(one(c,"SELECT to_regclass('pony_retrieval_mf_hnsw_3') IS NULL")(_.getBoolean(1)).contains(true))
-    exec(c,ManifestVectorIndex.createSql(profile.space.dimensions))
+    assertEquals(state(c,dimensions),State.Absent)
+    exec(c,createSql(dimensions))
     try run(c,schema,exact,approx)
     finally {
       c.rollback()
@@ -60,25 +90,6 @@ class ManifestVectorIndexTest extends munit.FunSuite {
   private def row(id: String,text: String,v: List[Double]) = InputChunk(id,text,provenance) -> Some(v)
   private def publish(u: RetrievalUnit,id: String,owner: String,rows: Vector[(InputChunk,Option[List[Double]])]): ManifestPin =
     install(u,id,"whole",owner,description,mode,rows,Vector(pieces(0,rows)),None)
-
-  private def pad(c: Connection,index: PostgresRetrieval,owner: String): Unit = {
-    val padding=unit(c,index) { u =>
-      u.setAdmissionEnabled(owner,true)
-      val rows=Vector(row("seed","distant",List(-1d,0d,0d)))
-      install(u,"padding","whole",owner,description.copy(attributes=attributes("padding")),mode,rows,Vector(pieces(0,rows)),None)
-    }
-    val ns=key(index.namespace)
-    val count=PostgresCandidatePolicy.exactScanChunks+1
-    // Bulk-fill a single distant range to cross the real branch threshold without making 20,000 staging calls.
-    val part=one(c,"SELECT part FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=?",ns,padding.id)(_.getString(1)).get
-    assertEquals(exec(c,"""INSERT INTO pony_retrieval_mf_pieces
-      SELECT namespace,part,i,rtrim(encode(convert_to('padding-'||i,'UTF8'),'base64'),'='),body,provenance,embedding,
-        offered,segments,terms,frequencies,lex_keys,plain_starts,plain_places,parts_starts,parts_places
-      FROM pony_retrieval_mf_pieces CROSS JOIN generate_series(1,?) i WHERE namespace=? AND part=? AND slot=0""",count-1,ns,part),count-1)
-    assertEquals(exec(c,"UPDATE pony_retrieval_mf_parts SET count=? WHERE namespace=? AND part=?",count,ns,part),1)
-    assertEquals(exec(c,"UPDATE pony_retrieval_mf_ranges SET count=? WHERE namespace=? AND token=?",count,ns,padding.id),1)
-    assertEquals(exec(c,"UPDATE pony_retrieval_mf_heads SET chunk_count=? WHERE namespace=? AND token=?",count,ns,padding.id),1)
-  }
 
   test("ANN cuts admitted current logical pieces, including multiple installs reached from one origin") {
     fixture { (c,schema,exact,approx) =>
@@ -234,6 +245,199 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         if(phase=="count") assertEquals(found,exact.rank(c,query,Some(vector)))
         else assertEquals(found.legRows,Some(window.toLong))
       }
+    }
+  }
+
+  private def drop(c: Connection): Unit = { exec(c,s"DROP INDEX $indexName"); () }
+  private def replace(c: Connection,original: String,replacement: String): Unit = {
+    drop(c)
+    val definition=createSql(dimensions)
+    assert(definition.contains(original))
+    exec(c,definition.replace(original,replacement))
+    ()
+  }
+  // Set the two failure bits independently in the owned superuser fixture rather than racing an interrupted build.
+  private val indexCases: List[(String,State,Connection => Unit)] = List(
+    ("ready",State.Ready,_ => ()),
+    ("absent",State.Absent,drop),
+    ("invalid",State.Invalid,c => { exec(c,"UPDATE pg_index SET indisvalid=false WHERE indexrelid=to_regclass(?)",indexName); () }),
+    ("not ready",State.Invalid,c => { exec(c,"UPDATE pg_index SET indisready=false WHERE indexrelid=to_regclass(?)",indexName); () }),
+    ("wrong name",State.Absent,c => { exec(c,s"ALTER INDEX $indexName RENAME TO another_vector_index"); () }),
+    ("wrong access method",State.Foreign,c => { drop(c); exec(c,s"CREATE INDEX $indexName ON $relation (slot)"); () }),
+    ("wrong relation",State.Foreign,c => {
+      exec(c,"CREATE TABLE other_vector_relation (embedding vector)")
+      replace(c,s"ON $relation","ON other_vector_relation")
+    }),
+    ("wrong operator class",State.Foreign,c => replace(c,"halfvec_cosine_ops","halfvec_l2_ops")),
+    ("wrong expression",State.Foreign,c => replace(c,"l2_normalize(embedding)","embedding")),
+    ("wrong predicate",State.Foreign,c => replace(c,s"= $dimensions",s"= ${dimensions+1}"))
+  )
+  for((label,expected,configure) <- indexCases) test(s"opted-in rank above the threshold checks index state: $label") {
+    fixture { (c,schema,exact,approx) =>
+      configure(c)
+      pad(c,exact,reader)
+      c.commit()
+      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+      exec(c,s"SET LOCAL search_path TO $schema,public")
+      exec(c,"CREATE TEMP TABLE earlier_index_check_write (n int)")
+      exec(c,"INSERT INTO earlier_index_check_write VALUES (1)")
+      assertEquals(state(c,dimensions),expected)
+      var phases=Vector.empty[String]
+      val traced=RankCompletionTrace.connection(c) { sql =>
+        if(sql.startsWith("DECLARE ")) phases :+= RankCompletionTrace.phase(sql)
+        else if(sql.contains("pg_catalog.pg_index")) phases :+= "index"
+      }
+      if(expected==State.Ready) {
+        // Test the production ANN statement with deterministic surrogate ordering, not graph recall.
+        exec(c,"SET LOCAL enable_indexscan=off")
+        assertEquals(approx.rank(traced,request(reader),Some(vector)).legRows,Some(window.toLong))
+        assertEquals(phases,Vector("count","index","ann","finish"))
+      } else {
+        val refused=intercept[RetrievalError](approx.rank(traced,request(reader),Some(vector)))
+        assertEquals(refused.code,"config")
+        assert(refused.getMessage.contains(indexName) && refused.getMessage.contains("build"))
+        assertEquals(phases,Vector("count","index"))
+      }
+      assertEquals(rows(c,"SELECT n FROM earlier_index_check_write")(_.getInt(1)),List(1))
+      assertEquals(exec(c,"INSERT INTO earlier_index_check_write VALUES (2)"),1)
+    }
+  }
+
+  test("operator commands leave an invalid index unchanged until it is dropped and rebuilt") {
+    fixture { (c,schema,_,_) =>
+      exec(c,"UPDATE pg_index SET indisvalid=false WHERE indexrelid=to_regclass(?)",indexName)
+      c.commit()
+      c.setAutoCommit(true)
+      try {
+        exec(c,s"SET search_path TO $schema,public")
+        exec(c,ManifestVectorIndex.buildSql(dimensions))
+        assertEquals(state(c,dimensions),State.Invalid)
+        exec(c,ManifestVectorIndex.dropSql(c,dimensions))
+        assertEquals(state(c,dimensions),State.Absent)
+        exec(c,ManifestVectorIndex.buildSql(dimensions))
+        exec(c,ManifestVectorIndex.analyzeSql)
+        assertEquals(state(c,dimensions),State.Ready)
+      } finally c.setAutoCommit(false)
+    }
+  }
+
+  test("an index the planner cannot use yet in the caller's snapshot is not Ready until the snapshot permits") {
+    fixture { (c,schema,exact,approx) =>
+      pad(c,exact,reader)
+      c.commit()
+      // The planner's own answer, to hold the catalog statement to it: with the alternatives disabled, an ordered
+      // scan uses the index exactly when the planner may.
+      def plannerUsesIndex(): Boolean = {
+        exec(c,"SET LOCAL enable_seqscan=off")
+        exec(c,"SET LOCAL enable_sort=off")
+        val plan=rows(c,s"""EXPLAIN SELECT 1 FROM $relation ch WHERE ch.namespace=? AND ${ManifestVectorIndex.predicate(dimensions,"ch.embedding")}
+          ORDER BY ${ManifestVectorIndex.expression(dimensions,"ch.embedding")} <=> ${ManifestVectorIndex.expression(dimensions,"?::vector")} LIMIT $window""",
+          key(exact.namespace),VectorText(ponygirls.retrieval.postgres.Vectors.sql(vector,dimensions)))(_.getString(1)).mkString("\n")
+        exec(c,"SET LOCAL enable_seqscan=on")
+        exec(c,"SET LOCAL enable_sort=on")
+        plan.contains(s"Index Scan using $indexName")
+      }
+      def begin(): Unit = {
+        c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+        exec(c,s"SET LOCAL search_path TO $schema,public")
+      }
+      val phases=Vector.newBuilder[String]
+      val traced=RankCompletionTrace.connection(c) { sql =>
+        if(sql.startsWith("DECLARE ")) phases += RankCompletionTrace.phase(sql)
+        else if(sql.contains("pg_catalog.pg_index")) phases += "index"
+      }
+      // Three sessions. The first holds the xmin horizon back with an assigned transaction id. The second sets, as a
+      // plain CREATE INDEX over broken HOT chains would, the flag on the catalog row and commits after the first's id.
+      // The third, `c`, is the caller: it sees the row and cannot pass the horizon.
+      Using.resource(DriverManager.getConnection(PostgresBackend.url,"postgres","")) { holder =>
+        holder.setAutoCommit(false)
+        exec(holder,"SELECT pg_current_xact_id()")
+        PostgresBackend.tx { flagger =>
+          assertEquals(exec(flagger,"UPDATE pg_index SET indcheckxmin=true WHERE indexrelid=to_regclass(?)",s"$schema.$indexName"),1)
+        }
+        begin()
+        assertEquals(state(c,dimensions),State.Pending)
+        assert(!plannerUsesIndex())
+        exec(c,"CREATE TEMP TABLE earlier_index_check_write (n int)")
+        exec(c,"INSERT INTO earlier_index_check_write VALUES (1)")
+        val refused=intercept[RetrievalError](approx.rank(traced,request(reader),Some(vector)))
+        assertEquals(refused.code,"config")
+        assert(refused.getMessage.contains(indexName) && refused.getMessage.contains("Pending"))
+        assertEquals(phases.result(),Vector("count","index"))
+        assertEquals(rows(c,"SELECT n FROM earlier_index_check_write")(_.getInt(1)),List(1))
+        assertEquals(exec(c,"INSERT INTO earlier_index_check_write VALUES (2)"),1)
+        c.rollback()
+        holder.rollback()
+      }
+      // The horizon has passed the catalog row: the flag is still set and no longer excludes the index.
+      begin()
+      assertEquals(state(c,dimensions),State.Ready)
+      assert(plannerUsesIndex())
+      exec(c,"SET LOCAL enable_indexscan=off")
+      phases.clear()
+      assertEquals(approx.rank(traced,request(reader),Some(vector)).legRows,Some(window.toLong))
+      assertEquals(phases.result(),Vector("count","index","ann","finish"))
+    }
+  }
+
+  test("the index is the pieces relation's own, whatever same-named index another schema of the path holds") {
+    fixture { (c,schema,_,_) =>
+      val other="vector_index_other_"+UUID.randomUUID().toString.replace("-","")
+      exec(c,s"CREATE SCHEMA $other")
+      // An unrelated table of another schema, with an index of the adapter's own definition and name.
+      exec(c,s"CREATE TABLE $other.unrelated (embedding vector)")
+      val unrelated=createSql(dimensions).replace(s"INDEX $indexName ON $relation",s"INDEX $indexName ON $other.unrelated")
+      assertNotEquals(unrelated,createSql(dimensions))
+      exec(c,unrelated)
+      c.commit()
+      c.setAutoCommit(true)
+      def registered(owner: String): Boolean = one(c,"SELECT to_regclass(?) IS NOT NULL",s"$owner.$indexName")(_.getBoolean(1)).get
+      try for(path <- List(List(other,schema,"public"),List(schema,other,"public"))) {
+        exec(c,s"SET search_path TO ${path.mkString(",")}")
+        assert(registered(schema) && registered(other))
+        assertEquals(state(c,dimensions),State.Ready)
+        val drop=ManifestVectorIndex.dropSql(c,dimensions)
+        assertEquals(drop,s"DROP INDEX CONCURRENTLY IF EXISTS $schema.$indexName")
+        exec(c,drop)
+        assert(!registered(schema) && registered(other))
+        assertEquals(state(c,dimensions),State.Absent)
+        exec(c,ManifestVectorIndex.buildSql(dimensions))
+        assert(registered(schema) && registered(other))
+        assertEquals(state(c,dimensions),State.Ready)
+      } finally {
+        c.setAutoCommit(false)
+        exec(c,s"DROP SCHEMA IF EXISTS $other CASCADE")
+        c.commit()
+      }
+    }
+  }
+
+  test("with the index absent, exact rank and the small counted branch add no catalog statement") {
+    fixture { (c,schema,exact,approx) =>
+      drop(c)
+      pad(c,exact,reader)
+      unit(c,exact)(u => publish(u,"current",reader,Vector(row("one","copper",vector))))
+      c.commit()
+      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+      exec(c,s"SET LOCAL search_path TO $schema,public")
+      def read(index: PostgresRetrieval,r: RankRequest): (Ranked,Vector[String]) = {
+        val statements=Vector.newBuilder[String]
+        val traced=RankCompletionTrace.connection(c) { sql =>
+          statements+=(if(sql.startsWith("DECLARE ")) RankCompletionTrace.phase(sql)
+            else if(sql.startsWith("FETCH ")) "fetch" else if(sql.startsWith("CLOSE ")) "close" else sql)
+        }
+        index.rank(traced,r,Some(vector)) -> statements.result()
+      }
+      val broad=request(reader)
+      val (large,largeStatements)=read(exact,broad)
+      assertEquals(large.legRows,Some(window.toLong))
+      assertEquals(largeStatements,Vector("exact","fetch","fetch","fetch","close"))
+      val small=broad.copy(scope=broad.scope.copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("active")))))
+      val (wanted,exactStatements)=read(exact,small)
+      assertEquals(wanted.refs.map(_.source),List("current"))
+      assertEquals(read(approx,small),wanted -> (Vector("count","fetch","fetch","close")++exactStatements))
+      val among=broad.copy(scope=broad.scope.copy(among=Some(SourceIds.of(Set("current")))))
+      assertEquals(read(approx,among),wanted -> exactStatements)
     }
   }
 
