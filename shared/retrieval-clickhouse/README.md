@@ -101,8 +101,8 @@ can still inspect a fact but does not treat it as populated data.
 |---|---|
 | `life` | Live or detached incarnation fence by source |
 | `version` | Immutable version binding, latest attempt and installed bit; retained through attempt collection |
-| `attempt` | Stage spec, exact owner epochs, append and seal checkpoints, retirement flag |
-| `range` | One flat `(logicalFirst,count,originPart,partFirst)` identity slice; names its immutable chunk and optional vector blocks, with offered replay identity and stored digest summary |
+| `attempt` | Stage spec (including an optional exact parent), owner epochs, checkpoints, retirement flag and temporary inbound parent-pin count |
+| `range` | One flat `(logicalFirst,count,originPart,partFirst)` slice (identity for fresh pieces); names its immutable chunk and optional vector blocks, with offered replay identity and stored digest summary |
 | `piece-id` | Exact chunk ID key within the attempt, proved unique by seal; content digest for pinned visibility |
 | `head` | Install receipt/pin, version binding, count and current metadata root; logical publication, no jobs |
 | `description`, `pair-page` | Bounded header, owner epochs, preparation/attachment checkpoint and raw canonical pair pages with folded scope terms; retired request markers survive page collection |
@@ -148,14 +148,34 @@ page, one exact-ID batch or one queued discovery step. Reachability is serialize
 writes. This is logical unlink only: the engine's pass over the configured stage tables reclaims unregistered
 payload after both recorded floors permit it (production snapshot/staging horizons: 10 min/1 h). The pass is
 not a bounded delete operation or a latency guarantee. For retained profiles, include their stage tables in the
-collector's inventory. Carried parents and `Carried` parts refuse `unavailable/carried-ranges-not-implemented`;
-carry must register secondary range edges to existing origin names and preserve them through their last pin.
+collector's inventory.
+
+### Carried ranges
+
+No tables, kinds or existing staged rows change. `beginStage` pins the same-incarnation current parent by
+incrementing the count on its attempt row (zero in existing whole-only rows), after checking owners, admission
+owner, rule, profile and form. A carried append resolves at most one bounded set of the parent's own flat ranges.
+It registers the same immutable stage names under the child, translating both the logical first slot and the
+starting offset within each original part. It digests the actual components in logical order and keeps an exact
+append replay receipt on the first child range. Seal verifies those ranges exactly like fresh ones, then releases
+the temporary parent pin; an abandoned attempt releases it at the end of its bounded drain instead. Supersession
+and purge can retire a pinned parent immediately, but its range map stays until the last temporary pin leaves.
+
+Every live range is an engine stage registration. The collector can unlink an old range without dropping the
+origin: it asks whether another flat range in that source incarnation still names the same physical stage. The
+step reads at most one match, drops one range and reports a reclaimed part only for the last registration. The
+lookup is scoped to the incarnation and may have to reconstruct its historical rows. The engine's slot CAS fences
+this check against new edges; its two collection floors still protect older readers. Purge detaches the whole
+incarnation, not just the parent. There is no chain traversal or origin metadata in a serving read. At versions 2
+and 5 of the chain test a lexical search sends exactly four requests: opening snapshot, lexical binding point,
+one selection over `retrieval.stage-head` and `retrieval.stage-range`, and the engine snapshot-floor check.
 
 | Operation | Adapter limit/accounting (production engine may impose smaller configured bounds) |
 |---|---|
 | Header, pair page, inline describe | 128 KiB per control row, charged as JSON-escaped key/body/typed strings and arrays plus 512 bytes framing. Up to 256 canonical pairs per append or inline description. A prepared description has no inline pairs in its header. Append reads the previous pair page to check ordering; neither install nor refresh reads a pair page. Header and page charges are independent. Header preparation admits fixed fields first and meters owner epochs in bounded batches. |
 | Whole append | Up to 1,024 pieces of at most 100,000 logical pieces/version. Up to 16 MiB combined staged JSON, with 512 bytes plus encoded namespace/source per staged row for framing; at most 1,024 chunk + 1,024 vector rows, two bounded control rows. The staged JSON is the INSERT **body**, not the 1 MiB request target; no oversized SQL literal or parameter is used. |
-| Seal | One range/page each step (or the empty version), at most 1,024 payload points per column family; exact ID queries of at most 16 keys apiece, at most 1,025 control rows, at most 128.125 MiB by the independent row ceilings. Last checked summary and complete metadata coverage decide seal; no total payload read. |
+| Carried append | Up to 4,096 logical pieces and 16 intersected parent ranges per unit. It consumes one origin at a time (each bounded by the whole-part payload cap), writes at most 16 flat range registrations and one stage checkpoint, and stages no chunk/vector bytes. Larger spans or more fragmented slices require multiple appends. |
+| Seal | One range/page each step (or the empty version), at most 1,024 payload points per column family; exact ID queries of at most 16 keys apiece, at most 1,025 control rows plus up to three to release a parent pin, at most 128.5 MiB by the independent row ceilings. Last checked summary and complete metadata coverage decide seal; no total payload read. |
 | Exact keys and readback | Keys for stored version/request/piece identity admit 16 KiB raw UTF-8 before base64url, a transport cap, not an `invalid` source-id rule. Source/account limits are the port's 8,192 raw UTF-8 bytes. Maintenance: 1,024 logical pieces/sample or 1,024 head records, 8 MiB combined charged head and metadata rows for a records page. |
 | Collection | One discovery, one range, one pair page or at most 256 exact-ID keys per step; at most 258 control rows plus the engine header. `reclaimedParts` counts unlinked origins, never claimed physical deletions. A lookup can scan historical rows beneath its prefix. |
 | Switch | At most 16 new CAS operations across the scope and 8 rows per CAS. At entry admit the smaller of 128 adapter rows and configured rows minus one; admit the smaller of that row budget times 128 KiB and configured block bytes minus the 512-byte engine header. At production limits that is 129 rows including the header and 16 MiB plus header. Before each mutation meter the complete switch plan against the remaining row/block budget and the configured per-row JSON cap (at most 128 KiB). Costs are fixed head, stage, receipt, metadata and retirement roots, plus actual owner checks in groups of at most 16. The engine is authoritative for combined adapter and caller changes. |
