@@ -209,8 +209,8 @@ final class ClickHousePayloadsSuite extends PayloadsContract(ClickHousePayloadLe
     }.unsafeRunSync()
   }
 
-  test("an orphan pass commits its checkpoint and revisits a root moved before that checkpoint") { run { (_,session,_) =>
-    val p = new ClickHousePayloads(session,limits,orphanPassUnits=1)
+  test("an orphan pass commits its checkpoint and revisits a root moved before that checkpoint") { run { (_,session,p) =>
+    val bounded = new ClickHousePayloads(session,limits,orphanPassUnits=1)
     val known = Vector.fill(64)(specimen(Vector(ManifestEntry("dir",true))))
     val orphan = specimen(Vector(ManifestEntry("dir",true)))
     session.run(session.writing { _ =>
@@ -218,7 +218,7 @@ final class ClickHousePayloadsSuite extends PayloadsContract(ClickHousePayloadLe
       p.stage(orphan)
     })
     val before = head(session)
-    def pass(keep: Vector[Artifact]): Unit = session.run(session.writing(_ => p.cleanupOrphans(keep.map(_.id).toSet)))
+    def pass(keep: Vector[Artifact]): Unit = session.run(session.writing(_ => bounded.cleanupOrphans(keep.map(_.id).toSet)))
     intercept[PayloadExecution.CleanupIncomplete](pass(known))
     assertEquals(head(session),before + 1)
     assert(p.structureComplete(orphan,false))
@@ -226,7 +226,9 @@ final class ClickHousePayloadsSuite extends PayloadsContract(ClickHousePayloadLe
     val retained = known.tail
     intercept[PayloadExecution.CleanupIncomplete](pass(retained))
     assert(!p.structureComplete(orphan,false))
-    p.cleanupOrphans(retained.map(_.id).toSet)
+    val retainedIds = retained.map(_.id).toSet
+    intercept[PayloadExecution.CleanupIncomplete](bounded.cleanupOrphans(retainedIds))
+    p.cleanupOrphans(retainedIds)
     retained.foreach(a => assert(p.structureComplete(a,false),clue(a.id)))
   }}
 

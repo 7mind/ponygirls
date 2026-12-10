@@ -403,9 +403,7 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
       // the queue, while the service still holds the gate. Each detach also checks the current artifact row.
       if cleanupStep(view,known) then scope.afterCommit(cleanupPass(known,orphanPassUnits - 1))
     case None =>
-      // Direct port callers have no metadata writer. Each unit still checks metadata before detaching a root.
-      def step: IO[Unit] = session.writing(cleanupStep(_,known)).flatMap(more => if more then IO.defer(step) else IO.unit)
-      session.run(step)
+      session.run(cleanupPass(known,orphanPassUnits))
 
   def open(a: Artifact,path: String): OpenedPayload =
     Manifest.path(path)
