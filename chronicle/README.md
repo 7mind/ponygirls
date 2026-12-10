@@ -1090,7 +1090,9 @@ and `progress` false, the ledger and the accepted work `stale-claim`, a failure'
 failure's record that its `deadline` cut is `OutcomeUnknown` (state `deadline`).
 
 **What is not built.** The owner's purge and its cleanup, bulk retry, rebuild and profile switch are deferred
-until the two stores have a design for operations that span multiple units. A publication's
+until the two stores have a design for operations that span multiple units. The owner's mass retry of its failed
+jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
+`NotBuilt` (A5), and its contract cases are no cases of this store (`StorePart.UnchangedEpochCohort`). A publication's
 resume hint, which this store never has (it has no last phase: the port's sentence). Of a change of the embedding space
 (U7): the rule of a window's decision where a second embedding space of an annotation identity is registered, the
 start's retargeting under another space with its record, and the runs that a run continues (A3-4). A start under
@@ -1191,7 +1193,9 @@ one of them for one of the two values it is written over, whose other case runs)
 decision there until slice A3-4. Or it is a case of the stored form of an embedding space's vectors
 (`StorePart.StoredForm`: four registrations of `SearchIndexContract` and four of `StorageMaintenanceContract`): this
 store keeps a vector for each piece and has no form, and the specification of the forms builds nothing here
-(`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`, SV.R24). A
+(`docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md`, SV.R24). Or it plans or applies the owner's mass
+retry of its failed jobs (`StorePart.UnchangedEpochCohort`: one registration of `ClaimRuleContract`, which waits for
+accounts as well): this store has neither the bulk retry nor the rebuild that the mass retry is made of (A5). A
 row's numbers need not add up: a registration that is written over several values is several cases, and a PostgreSQL
 leg may have cases of its own. A number written as a sum is of a contract that has two legs on that store.
 
@@ -1211,7 +1215,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClaimOrderQueueContract` | 7 | 7 | 5 | 2: Accounts 2 |
 | `ClaimOrderReplayContract` | 4 | 4 | 1 | 3: Accounts 3 |
 | `ClaimOrderRerunContract` | 5 | 6 | 3 | 2: Accounts 2 |
-| `ClaimRuleContract` | 6 | 6 | 4 | 2: Accounts 2 |
+| `ClaimRuleContract` | 7 | 7 | 4 | 3: Accounts 3, UnchangedEpochCohort 1 |
 | `CollectorProgressContract` | 2 | 3 | 2 | none |
 | `ExpressionHintsContract` | 11 | 12 | 8 | 3: Accounts 3 |
 | `IndexCheckpointsContract` | 11 | 16 | 7 | 3: Accounts 1, SecondSpace 2 |
@@ -1250,7 +1254,7 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ReadBudgetClickHouseTest` | 3 |
 
 The pre-account-plane ClickHouse census: 50 suites, 502 cases: 34 legs of 32 contracts with 350 cases, and 16 suites of the storage alone with 152.
-The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
+The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 107, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, UnchangedEpochCohort 1, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
 #### Partial Accounts handoff
@@ -1265,7 +1269,8 @@ This inventory uses registration line numbers in `chronicle/server/src/test/scal
 all its parameter variants and all applicable legs. The middle column needs the Accounts gate and fixture or leg
 wiring, but no additional deferred operation is identified. The last column needs that wiring **and** the reason
 shown: **P** purge/cleanup, **B** bulk retry, **R** rebuild/retirement, **A** Archive, **U** Uploads, **X** Raw,
-**V** StoredForm, **L** a last publication phase. A request rejected before dispatch does not by itself need the
+**V** StoredForm, **L** a last publication phase, **M** the owner's mass retry (`StorePart.UnchangedEpochCohort`,
+which needs B and R), **S** a second registered embedding space. A request rejected before dispatch does not by itself need the
 implementation of the rejected operation.
 
 | Test file | Accounts gate and wiring | Additional blockers |
@@ -1280,13 +1285,13 @@ implementation of the rejected operation.
 | `ClaimOrderReplayTest.scala` | — | 48, 136, 141 (B) |
 | `ClaimOrderRerunTest.scala` | 75, 86 | — |
 | `ClaimOrderTest.scala` | 80, 101 | — |
-| `ClaimRuleContract.scala` | 104, 116 | — |
+| `ClaimRuleContract.scala` | 104, 116 | 179 (M) |
 | `CredentialsTest.scala` (no leg) | 33, 65, 89, 111, 124, 159, 177, 206, 215, 235, 259, 294, 305 | — |
 | `ExpressionHintsTest.scala` | 86, 124 | 108 (P) |
 | `IndexCheckpointsTest.scala` | 85 | — |
 | `JobHoldsTest.scala` | 89, 275 | 228 (R) |
 | `MessageContextTest.scala` | 212 | 220 (P) |
-| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 533, 565, 589 | 253 (P, B); 312, 360 (B); 389, 410, 423, 449 (R); 466 (P); 482 (P, U) |
+| `OwnerMutationsTest.scala` (no leg) | 82, 107, 169, 186, 203, 234, 294, 342, 533, 565, 589 | 253 (P, B); 312, 360 (B); 389, 410, 423, 449 (R); 466 (P); 482 (P, U); 637, 681, 738, 766, 779, 804, 857, 890 (M); 699, 830, 870 (M, S) |
 | `ProviderHoldTest.scala` | 366, 378, 436, 443 | 451 (B) |
 | `PublicationTest.scala` | 316, 449 | 346, 431 (R); 394 (R, L) |
 | `RawStoreTest.scala` (no leg) | — | 78, 111, 173, 193, 224, 244, 262, 282, 298, 320, 372, 437 (X); 134, 416 (X, P) |
@@ -1418,8 +1423,8 @@ set, on the shared store of units of work (`shared/mongodb-runtime`; owner decis
 `docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It has archive startup, epochs, content, Find, the context
 of a message, jobs, publications, the search index, Activity, expression hints, collectors, publication upkeep,
 account units, run authorization, owner mutations and rebuild, part uploads and raw files. Not yet built on MongoDB: the archive
-index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the embedding
-parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
+index, `SearchIndex.embeddingProgress`, the owner's mass retry of its failed jobs, the rule of a second registered
+embedding space, the removal of the embedding parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
 **No configuration selects it and `Main` does not name it**:
 PostgreSQL is the only store a deployment can run on.
@@ -1449,8 +1454,16 @@ has a part of its own below):
   A concern's building blocks are in further files of its own, and another concern reads and writes its documents
   through them (a job through `JobDocs`, a source through `Sources`, the generation of a view through
   `PublicationPorts.forView`).
-- **What answers `NotBuilt`.** `archiveIndex` and `SearchIndex.embeddingProgress`. (The uploads and the raw files'
-  port, the owner's mutations and the rebuild are built.) And `IndexCheckpoints.windowDecision` does where a second embedding space of the
+- **What answers `NotBuilt`.** `archiveIndex` and `SearchIndex.embeddingProgress`; and, of the owner's mutations,
+  the plan and the apply of the mass retry (`OwnerMutations.massRetryPlan`, `OwnerUnit.massRetry`). The mass retry
+  makes the jobs that it renews members of a cohort at the owner's unchanged target epoch, and this storage's worker
+  sees a cohort's member only above target epoch 0 (`Rebuilds.member` and `Rebuilds.exact` answer "no member" for a
+  target epoch 0 without reading: here a rebuild alone makes members, and a rebuild moves the epoch), so a
+  renewed job of an owner that never rebuilt would be an ordinary job here; and `Rebuilds.member` reads one member
+  of a source at an epoch, where a mass retry can give a source a second one. Building it changes those reads, which
+  the worker and the publication use, and is put to the owner (Q567); until then the contract cases of the mass
+  retry are no cases of this store (`StorePart.UnchangedEpochCohort`). (The uploads and the raw files'
+  port, the other owner's mutations and the rebuild are built.) And `IndexCheckpoints.windowDecision` does where a second embedding space of the
   claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
   rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
   a port is theirs alone: automatic retargeting on a second embedding space and removal of the embedding parts of
@@ -2431,7 +2444,8 @@ are those that the concerns state, each in the file of its hooks: Content, Find 
 (`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
 (`MongoSearchHooks.parts`), Uploads and Raw (`MongoFileHooks.parts`) and Accounts. The legs use the same assertions as the other stores. Remaining parts
 include the archive index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
-(`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
+(`SecondSpace`), the stored form of an embedding space's vectors (`StoredForm`) or a cohort at its owner's
+unchanged target epoch, which is the owner's mass retry (`UnchangedEpochCohort`); and a case of a publication's
 last phase is no case of this store, which has none
 (`MongoAdapter.lastPhase`), as on ClickHouse. No leg states a bound, a lease or a wait of its own.
 
@@ -2471,7 +2485,7 @@ is several cases.
 | `ClaimOrderQueueContract` | 5 | 7 | none |
 | `ClaimOrderReplayContract` | 1 | 4 | none |
 | `ClaimOrderRerunContract` | 3 | 5 | none |
-| `ClaimRuleContract` | 4 | 6 | none |
+| `ClaimRuleContract` | 4 | 6 | 1: UnchangedEpochCohort 1 |
 | `CollectorProgressContract` | 2 | 2 | none |
 | `ExpressionHintsContract` | 8 | 11 | none |
 | `IndexCheckpointsContract` | 7 | 8 | 2: SecondSpace 2 |
@@ -2494,10 +2508,10 @@ is several cases.
 
 | `CredentialsContract` | — | 13 | none |
 | `IndexingReadPolicyContract` | — | 1 | 1: Archive |
-| `OwnerMutationsContract` | — | 20 | none |
+| `OwnerMutationsContract` | — | 20 | 11: SecondSpace 3, UnchangedEpochCohort 11 (includes overlapping parts) |
 | `OwnerOperationBoundContract` | — | 7 | none |
 | `OwnerProfileContract` | — | 6 | none (includes one MongoDB profile-switch case) |
-| `RebuildRetirementContract` | — | 1 | none |
+| `RebuildRetirementContract` | — | 1 | 3: UnchangedEpochCohort 3 |
 | `RunAuthorizationContract` | — | 9 | none |
 
 | Suite of the MongoDB storage alone | Cases |
@@ -2549,6 +2563,12 @@ run that the gate passed. The cases that still wait depend on parts this store l
   discarded-embedding-parts cases also wait on this phase, independently of Accounts.
 - StoredForm: the per-owner vector ranking case of `SearchIndexContract`; the two purge/erasure cases of
   `StorageMaintenanceContract` (SV.R20 and N4); and its SV.R17 purge-before-maintenance case, which also needs Archive.
+- UnchangedEpochCohort: every case that plans or applies the owner's mass retry: eleven of
+  `OwnerMutationsContract` (three of them need SecondSpace too), the claim order of the jobs that a mass retry
+  queues in `ClaimRuleContract`, and three of `RebuildRetirementContract`: what a mass retry and its renewed job
+  retire, and the two cases of a session with two members at one target epoch (a second mass retry of a session that
+  an earlier one renewed), which is the state this storage's read of one member of a source at an epoch does not
+  have.
 
 Contract suites without a leg on MongoDB: those that have none on ClickHouse (the list under its tables), except
 `RawStoreContract` and `UploadStoreContract`. Counts come from the JUnit XML for the MongoDB lane;

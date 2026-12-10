@@ -434,7 +434,8 @@ enum StorePart {
     *    (MongoOwnerReindex.scala) answer "no member" for a target epoch 0 without reading, because there a rebuild
     *    alone makes members, and a rebuild moves the epoch. A renewed job of an owner that never rebuilt would be
     *    an ordinary job to that worker: it could take another run's work, would not have to publish a root, would
-    *    never complete its member and would retire nothing;
+    *    never complete its member and would retire nothing. For the same reason `Rebuilds.member` reads one member
+    *    of a source at an epoch, where a mass retry can give a source a second one;
     *  - the store on ClickHouse has neither of the two operations that the mass retry is made of: the plan and the
     *    apply of the retry of failed jobs and of the rebuild answer `NotBuilt` there (its slice A5). */
   case UnchangedEpochCohort

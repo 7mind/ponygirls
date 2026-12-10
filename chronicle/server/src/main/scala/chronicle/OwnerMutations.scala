@@ -77,14 +77,27 @@ import java.util.UUID
   * '''The views of a unit''', '''no unit inside a unit''', '''the order of what a unit takes''' and '''the failures
   * of the store''' are as [[AccountUnits]] states them: a unit of this port is a unit of those.
   *
-  * '''The stores.''' PostgreSQL has the port ([[PostgresOwnerMutations]]), and so has the in-memory archive of the
-  * contract suites: every member, with its contract cases on both. Chronicle's storage on ClickHouse and its storage
-  * on MongoDB build no owner's mutations at all, so they have none of the members: of the two that the mass retry
-  * added, neither its plan ([[massRetryPlan]]) nor its apply ([[OwnerUnit.massRetry]]), as they have neither the plan
-  * nor the apply of the retry of failed jobs. On ClickHouse the port comes with the account plane (slice A5 of that
-  * storage's design); the storage on MongoDB answers `NotBuilt` for the port and names no unit that would build it
-  * (`storage.mongodb.UnbuiltPorts.mutations`). The contract cases of the port are cases of the stores that have the
-  * account plane, and no case of those two stores. */
+  * '''The stores.''' The two members of the owner's mass retry, its plan ([[massRetryPlan]]) and its apply
+  * ([[OwnerUnit.massRetry]]), are built on PostgreSQL ([[PostgresOwnerMutations]]) and in the in-memory archive of
+  * the contract suites, with their contract cases on both. The two other stores have the port and answer their
+  * `NotBuilt` for these two members:
+  *  - Chronicle's storage on MongoDB (`storage.mongodb.MongoOwnerMutations`) has the retry of failed jobs with its
+  *    plan and the rebuild with its plan and its status, and not the mass retry. A mass retry makes the jobs that it
+  *    renews members of a cohort at the owner's unchanged target epoch, and that storage's worker sees a cohort's
+  *    member only above target epoch 0: `storage.mongodb.Rebuilds.member` and `Rebuilds.exact` answer "no member"
+  *    for a target epoch 0 without reading, because there a rebuild alone makes members, and a rebuild moves the
+  *    epoch. A renewed job of an owner that never rebuilt would be an ordinary job to that worker: it could take
+  *    another run's work, would not have to publish a root, would never complete its member and would retire
+  *    nothing. For the same reason `Rebuilds.member` reads one member of a source at an epoch, where a mass retry
+  *    can give a source a second one. Building the mass retry there changes those reads, which the worker and the
+  *    publication of that storage use; whether it is built now is put to the owner (question Q567 of 2026-12-10).
+  *  - Chronicle's storage on ClickHouse (`storage.clickhouse.ClickHouseOwnerMutations`) has neither of the two
+  *    operations that the mass retry is made of: the plan and the apply of the retry of failed jobs and of the
+  *    rebuild answer `NotBuilt` there (slice A5 of that storage's design), and so do the two members of the mass
+  *    retry.
+  * The contract cases of the mass retry name what they need of a store (`StorePart.UnchangedEpochCohort` of the
+  * contract suites) and are cases of the stores that have it, the in-memory archive and PostgreSQL: on the two
+  * other stores they are not defined, as every case is that needs a part which its store does not have. */
 trait OwnerMutations {
   /** One unit of work of `owner` that may write. It has taken the owner's mutation mutex when `work` begins. */
   def mutate[A](owner: String)(work: OwnerUnit => A): A
