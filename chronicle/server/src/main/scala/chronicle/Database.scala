@@ -320,10 +320,23 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
   private[chronicle] val messageSearch=new PostgresMessageSearch(db,this,new MessageSearchCursors,SessionMessageSearchPolicy.scanDeadlineMillis)
   def searchSessionMessages(reader: String,id: UUID,view: ContentView,literal: String,cursor: Option[String],limit: Int,budget: ReadBudget): SessionMessageSearchResult =
     messageSearch.searchSessionMessages(reader,id,view,literal,cursor,limit,budget)
-  val visible = """EXISTS(SELECT 1 FROM ch_users ou WHERE ou.id=s.owner AND ou.enabled) AND EXISTS(SELECT 1 FROM ch_users ru WHERE ru.id=? AND ru.enabled) AND (s.owner=? OR EXISTS(SELECT 1 FROM ch_members a JOIN ch_members b ON a.group_id=b.group_id WHERE a.user_id=? AND b.user_id=s.owner)) AND NOT s.tombstone"""
+  /** What [[visible]] asks of the reader, and of the reader and the owner `owner` (an SQL expression) together: the
+    * reader is an enabled user, and the owner is the reader or a member of a group that the reader is a member of.
+    * Three arguments, each the reader. */
+  private def readerOf(owner: String): String =
+    s"EXISTS(SELECT 1 FROM ch_users ru WHERE ru.id=? AND ru.enabled) AND ($owner=? OR EXISTS(SELECT 1 FROM ch_members a JOIN ch_members b ON a.group_id=b.group_id WHERE a.user_id=? AND b.user_id=$owner))"
+  val visible = s"EXISTS(SELECT 1 FROM ch_users ou WHERE ou.id=s.owner AND ou.enabled) AND ${readerOf("s.owner")} AND NOT s.tombstone"
   private[chronicle] def ownerIndexingAllowed(ownerSql: String): String = ChronicleIndexing.allowsOwnerSql(config.indexingPolicy.defaultEnabled,ownerSql)
   private[chronicle] val indexingAllowed = ownerIndexingAllowed("s.owner")
   private[chronicle] val indexVisible = s"($visible) AND $indexingAllowed"
+  /** The owners of the sources that [[indexVisible]] passes, as a select of their ids: the enabled users who are the
+    * reader or members of a group of the reader's, where the reader is an enabled user, and whose indexing is on. A
+    * source `s` passes [[indexVisible]] exactly when its owner is one of them and it is no tombstone: of a source
+    * [[indexVisible]] reads its owner and its tombstone and nothing else, and what it asks of the owner is asked
+    * here of the user's own row, by the same texts ([[readerOf]], [[ownerIndexingAllowed]]) over the user's id,
+    * which is the owner's value where a source has that owner. A statement can so ask the owners' conditions once,
+    * and not once a source. Three arguments, each the reader, in [[indexVisible]]'s order. */
+  private[chronicle] val indexedOwners = s"SELECT ou.id FROM ch_users ou WHERE ou.enabled AND ${readerOf("ou.id")} AND ${ownerIndexingAllowed("ou.id")}"
   def sourceKey(r: IngestRequest): String = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson,r.source)))
   val knownProfiles: Set[String] = db.profiles.knownProfiles
   def ingest(owner: String, r: IngestRequest): IngestReceipt = {
