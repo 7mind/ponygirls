@@ -17,6 +17,8 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
     MutationReceipts.get(view, owner, request).map(_.result).getOrElse(throw OwnerMutations.noReceipt)
   }
   def retryFailedPlan(owner: String): RetryFailedPlan = storage.reading(view => retry.plan(view, owner))
+  // The owner's mass retry is not built on this storage yet: its plan, and its apply in the owner's unit below.
+  def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = throw new NotBuilt("OwnerMutations.massRetryPlan", None)
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = storage.reading(view => units.joinReading(view) { joined => judged(joined); rebuild.preview(view, owner) })
   def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = storage.reading(view => units.joinReading(view) { joined => judged(joined); rebuild.switchPlan(view, owner) })
   def reindexStatus(owner: String, request: UUID)(judged: AccountReading => Unit): ReindexStatusResult = storage.reading(view => units.joinReading(view) { joined => judged(joined); rebuild.status(view, owner, request) })
@@ -81,6 +83,7 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
     def retryJob(job: UUID): Unit = retry.one(view, changes, owner, job)
     def retryFailed(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): RetryFailedResult =
       retry.failed(view, changes, owner, request, targetProfile, selectionHash, confirm)
+    def massRetry(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): MassRetryResult = throw new NotBuilt("OwnerUnit.massRetry", None)
     def purge(source: UUID): Boolean = purged.mark(view, changes, owner, source)
     def reindex(request: UUID, targetProfile: String, selectionHash: String, confirm: Boolean): OwnerReindexOutcome = rebuild.rebuild(view, changes, owner, request, targetProfile, selectionHash, confirm)
     def profileSwitch(request: OwnerProfileSwitch.Apply): Unit = rebuild.switch(view, changes, owner, request)
