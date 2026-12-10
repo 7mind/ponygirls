@@ -131,17 +131,25 @@ final class PostgresPayloadBoundsSuite extends munit.FunSuite:
     }}
   }
 
-  test("orphan scan crosses a page boundary and refuses rather than reporting completion beyond its bound") {
-    exercise(limits.copy(cleanupEntries=65)) { (p,_) => IO.blocking {
-      val keep = Vector.fill(65)(artifact(leaf,Array.emptyByteArray))
-      keep.foreach(p.stage)
-      p.cleanupOrphans(keep.map(_.id).toSet)
-      val over = artifact(leaf,Array.emptyByteArray)
-      p.stage(over)
-      intercept[IOException](p.cleanupOrphans(keep.map(_.id).toSet))
-      assert(p.structureComplete(over,false))
-      assert(keep.forall(p.structureComplete(_,false)))
-    }}
+  test("orphan scan crosses a page boundary and resumes beyond a full pass of retained versions after reopening") {
+    val bounded = limits.copy(cleanupEntries=65)
+    val keep = Vector.fill(65)(artifact(leaf,Array.emptyByteArray))
+    val known = keep.map(_.id).toSet
+    val orphan = artifact(leaf,Array.emptyByteArray)
+    PostgresPayloadLeg.migrated.use { config =>
+      val open = PostgresPayloadLeg.at(config,bounded)
+      open.use(p => IO.blocking {
+        keep.foreach(p.stage)
+        p.cleanupOrphans(known) // Exactly at the bound.
+        p.stage(orphan)
+        intercept[IOException](p.cleanupOrphans(known))
+        assert(p.structureComplete(orphan,false))
+      }) *> open.use(p => IO.blocking {
+        p.cleanupOrphans(known)
+        assert(!p.structureComplete(orphan,false))
+        assert(keep.forall(p.structureComplete(_,false)))
+      })
+    }.unsafeRunSync()
   }
 
   test("a replacement publishes atomically, and its retired predecessor remains pinned until the last close") {

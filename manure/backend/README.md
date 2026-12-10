@@ -92,9 +92,9 @@ One process uses one store. `files` independently selects where the artifact byt
 - `"filesystem"` (default): staged and live bytes stay under `data_dir`, on every metadata store. For a durable
   deployment, back up the quiesced metadata store **and** payload root together, as before.
 - `"store"`: staged and live bytes belong to the selected store; a durable store's backup must include those bytes,
-  not a separate payload root. Currently supported only with `"storage": "memory"`, for simulations: metadata and
-  bytes both disappear when the process ends. PostgreSQL, MongoDB and ClickHouse refuse this placement at startup
-  before attempting a connection. Changing either setting is not a data transfer.
+  not a separate payload root. Supported with PostgreSQL (durable) and memory (metadata and bytes disappear when
+  the process ends). MongoDB and ClickHouse refuse this placement at startup before attempting a connection.
+  Changing either setting is not a data transfer.
 
 `Payloads` defines staging, receipt and publication independently of metadata. An opened payload exposes size,
 bounded offset reads and close, and remains readable after deletion.
@@ -134,6 +134,12 @@ already compressed or binary data. 64 KiB matches an HTTP stream block and bound
 piece. Missing pieces and short piece tails read as zeros up to the entry's logical size. Exact UTF-8 paths are
 stored separately from their SHA-256 index keys; a collision is refused, never allowed to alias a file.
 
+A local JVM measurement on an owned PostgreSQL database used the same deterministic, incompressible 512 MiB
+file on each placement (4 MiB upload chunks, warm reads, localhost database and in-process HTTP route). The
+completion hash took **0.69 s** on the filesystem and **1.68 s** in PostgreSQL. The full HTTP body, consumed
+and checked against its SHA-256, took **1.95 s** and **1.56 s**, respectively. These are one-run measurements,
+not network guarantees.
+
 One additional PostgreSQL session holds a database-local advisory lock before migrations and recovery. It also
 runs the payload transactions, outside the metadata pool and never reconnecting on loss. Payload writes commit
 synchronously before metadata acknowledges them. No directory identity is needed; the serialized process-local
@@ -149,19 +155,27 @@ not PostgreSQL page, TOAST or WAL counts. A deletion transaction charges a singl
 rows (1 MiB at their maximum size) and their keys, or one entry/version after proving its child range empty.
 Truncation also reserves one entry's old/new size row and index values within that same unit; the final boundary
 shrink rewrites at most one piece. Including the probes and both sides of updates, these deletion/truncation steps
-fit 64 logical row values, 128 index values and 1.125 MiB. No cleanup probe loads a payload value. Version scans page at 64 keys, fail if
-more than the configured cleanup entry limit are probed, and retain every retired marker until its children are gone.
+fit 64 logical row values, 128 index values and 1.125 MiB. No cleanup probe loads a payload value. Version scans
+page at 64 keys and retain every retired marker until its children are gone. If a scan reaches the configured cleanup
+entry limit with versions left, it commits its cursor and reports an incomplete pass. Startup continues in a new
+metadata unit; a later sweep or a restart also resumes with freshly read known IDs.
 
 The byte ceiling is the least of quota, `max_artifact_bytes` and `max_file_bytes × max_files_per_artifact`
 (default **2 GiB** per artifact, **512 MiB** per file). For files of sizes `s`, uploads spend one transaction per
 write (`ceil(s / chunk_bytes)` writes per file), plus one stage-version transaction, one per tree entry and one
-publication. Completion hashes in 1 MiB blocks; a whole HTTP fetch spends one read transaction per 64 KiB block,
-plus an open and a close check. At defaults four full files take 2,048 payload writes and 32,768 body reads (four opens); fragmentation
-adds up to a partial block per file. Deletion retires the version, then costs one transaction per 16 stored pieces
+publication. Completion hashes in 1 MiB blocks outside the metadata transaction, under the same payload writer
+exclusion. The metadata writer rechecks authorization, expiry and the artifact before publishing. HTTP fetches
+read up to 1 MiB in one transaction, fetching only pieces that intersect the selected range. At defaults four full files take
+2,048 payload writes and 2,048 body reads, plus opens and close checks; fragmentation adds up to a partial block
+per file. At 5 ms PostgreSQL round-trip latency, 512 read units add about 5.1 s for a SELECT and commit per
+unit. Transferring 512 MiB of incompressible bytes alone takes at least 42.9 s at 100 Mbit/s, before round trips
+or hashing. A longer transfer needs a longer caller deadline and a compatible server deadline, as on the
+filesystem; this adapter does not extend either. Deletion retires the version,
+then costs one transaction per 16 stored pieces
 rounded up **per file**, one per tree entry, one for the version marker, and bounded key scans. For those four
 full files that is 2,048 piece-deletion transactions, plus entry, version and scan work. A point-in-time export
 can use one repeatable-read snapshot and follow staged/live version IDs to entries and piece numbers in key order;
-it should not export the retired queue as payload content.
+it should not export the retired queue or the orphan scan cursor as payload content.
 
 For ClickHouse, `clickhouse` contains `url`, `database`, `user` and optional absolute `passwordFile`. For MongoDB,
 `mongodb` contains `uri`, `database` and optional `login` with `user`, absolute `passwordFile` and authentication

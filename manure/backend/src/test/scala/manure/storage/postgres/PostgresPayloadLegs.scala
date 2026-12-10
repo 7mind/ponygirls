@@ -10,7 +10,7 @@ private[manure] object PostgresPayloadLeg extends PayloadsContract.Persistent:
   def config: Resource[IO,(Config,String)] = BackendFixture.configuration.map { (base,token,_) => (base,token) }
   def migrated: Resource[IO,Config] = config.evalMap { (base,_) =>
     // The port's persistent scenario owns its backing store, not Main's metadata-driven orphan sweeper.
-    JdbcDatabase.resource(base.database).use(_.migrate("manure",List(PostgresPayloads.migration))).as(base)
+    JdbcDatabase.resource(base.database).use(_.migrate("manure",PostgresPayloads.migrations)).as(base)
   }
   def at(config: Config,limits: Limits): Resource[IO,Payloads] =
     val session = new PostgresPayloadSession(config)

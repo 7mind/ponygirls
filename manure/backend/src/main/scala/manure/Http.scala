@@ -591,10 +591,13 @@ final class Http(config: Config, artifacts: Artifacts, catalogue: Catalogue, aut
         case Right((start,end)) =>
           held.open(artifacts.openContent(id,path,grant,password,identity)) { opened =>
             val (_,file) = opened.value
+            val blockBytes = file match
+              case sized: PayloadExecution.ReadBlock => sized.readBlockBytes.toLong
+              case _ => 65536L
             val read = Stream.unfoldChunkEval(start) { offset =>
               if offset >= end then IO.pure(None)
               else IO.blocking {
-                val bytes = file.read(offset,math.min(65536L,end-offset).toInt)
+                val bytes = file.read(offset,math.min(blockBytes,end-offset).toInt)
                 Require(bytes.nonEmpty, "unavailable")
                 Some((fs2.Chunk.array(bytes),offset+bytes.length))
               }

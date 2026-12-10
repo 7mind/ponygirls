@@ -1,6 +1,5 @@
 package manure.storage.postgres
 
-import java.io.IOException
 import java.nio.channels.ClosedChannelException
 import java.security.MessageDigest
 import java.sql.Connection
@@ -11,25 +10,28 @@ import scala.util.Using
 
 private[manure] object PostgresPayloads:
   private val PieceBytes = 64 * 1024
-  private val HashBytes = 1024 * 1024
+  private val ReadBytes = 1024 * 1024
   private val DeletePieces = 16
   private val VersionPage = 64
   private val Staged = 0
   private val Live = 1
   private val Retired = 2
 
-  val migration: Migration =
-    val source = getClass.getResourceAsStream("/007_payloads.sql")
+  private def migration(version: Int,name: String,resource: String): Migration =
+    val source = getClass.getResourceAsStream(resource)
     Require(source != null,"unavailable")
-    Migration(7,"store-payloads",Using.resource(scala.io.Source.fromInputStream(source,"UTF-8"))(_.mkString))
+    Migration(version,name,Using.resource(scala.io.Source.fromInputStream(source,"UTF-8"))(_.mkString))
+  val migrations: List[Migration] = List(migration(7,"store-payloads","/007_payloads.sql"),
+    migration(8,"store-payload-orphan-scan","/008_payload_orphan_scan.sql"))
 
 /** Fixed-offset sparse pieces. Only the version state changes at publication; immutable live versions can be
   * unlinked without deleting any pieces an open response still owns. Retired versions are the durable GC queue. */
-private[manure] final class PostgresPayloads(session: PostgresPayloadSession,limits: Limits) extends Payloads:
+private[manure] final class PostgresPayloads(session: PostgresPayloadSession,limits: Limits) extends Payloads,PayloadExecution.VerifyBetweenUnits:
   import PostgresPayloads.*
 
   private final case class Entry(id: Long,directory: Boolean,size: Option[Long])
   private final case class Version(id: Long,artifact: String,state: Int)
+  private final case class OrphanScan(after: Long,through: Long)
   // Only accessed under the session monitor, including the open/retire ordering.
   private val pins = mutable.LongMap.empty[Int]
   private def read[A](body: Connection => A): A = session.unit(false)(body)
@@ -214,7 +216,8 @@ private[manure] final class PostgresPayloads(session: PostgresPayloadSession,lim
     val hash = MessageDigest.getInstance("SHA-256")
     var offset = 0L
     while offset < size do
-      val bytes = new Array[Byte](math.min(HashBytes.toLong,size-offset).toInt)
+      if Thread.currentThread().isInterrupted then throw new InterruptedException
+      val bytes = new Array[Byte](math.min(ReadBytes.toLong,size-offset).toInt)
       read(c => fill(c,entry,offset,bytes,0,bytes.length))
       hash.update(bytes)
       offset += bytes.length
@@ -257,31 +260,50 @@ private[manure] final class PostgresPayloads(session: PostgresPayloadSession,lim
       if live then Jdbc.exec(c,"UPDATE manure.payload_versions SET state=? WHERE artifact=? AND state<2",Retired,artifact)
       else Jdbc.exec(c,"UPDATE manure.payload_versions SET state=? WHERE artifact=? AND state=? AND state<2",Retired,artifact,Staged)
     }
-    scan(Some(artifact)) { version => if version.state == Retired then reap(version.id) }
-
-  private def scan(artifact: Option[String])(visit: Version => Unit): Unit =
     var after = 0L
-    var seen = 0L
     var more = true
     while more do
-      val count = math.min(VersionPage.toLong,limits.cleanupEntries.toLong-seen+1).toInt
-      val page = read { c =>
-        def row(r: java.sql.ResultSet): Version = Version(r.getLong(1),r.getString(2),r.getInt(3))
-        artifact match
-          case Some(id) => Jdbc.rows(c,"SELECT version,artifact,state FROM manure.payload_versions WHERE artifact=? AND version>? ORDER BY version LIMIT ?",id,after,count)(row)
-          case None => Jdbc.rows(c,"SELECT version,artifact,state FROM manure.payload_versions WHERE version>? ORDER BY version LIMIT ?",after,count)(row)
-      }
-      seen += page.size
-      if seen > limits.cleanupEntries then throw new IOException("payload version scan bound exceeded")
-      page.foreach(visit)
+      val page = read(c => Jdbc.rows(c,"SELECT version,artifact,state FROM manure.payload_versions WHERE artifact=? AND version>? ORDER BY version LIMIT ?",
+        artifact,after,VersionPage)(versionRow))
+      page.foreach(v => if v.state == Retired then reap(v.id))
       page.lastOption.foreach(v => after = v.id)
-      more = page.size == count
+      more = page.size == VersionPage
 
-  def cleanupOrphans(known: Set[String]): Unit = scan(None) { version =>
-    if version.state == Retired || !known(version.artifact) then
-      if version.state != Retired then change(c => Jdbc.exec(c,"UPDATE manure.payload_versions SET state=? WHERE version=?",Retired,version.id))
-      reap(version.id)
-  }
+  private def versionRow(r: java.sql.ResultSet): Version = Version(r.getLong(1),r.getString(2),r.getInt(3))
+
+  private def orphanPage(scan: OrphanScan,count: Int): Vector[Version] = read(c => Jdbc.rows(c,
+    "SELECT version,artifact,state FROM manure.payload_versions WHERE version>? AND version<=? ORDER BY version LIMIT ?",
+    scan.after,scan.through,count)(versionRow))
+
+  def cleanupOrphans(known: Set[String]): Unit =
+    var scan = read { c =>
+      Jdbc.rows(c,"SELECT after_version,through_version FROM manure.payload_orphan_scan WHERE singleton") { r =>
+        OrphanScan(r.getLong(1),r.getLong(2))
+      }.headOption.getOrElse {
+        val tail = Jdbc.rows(c,"SELECT version FROM manure.payload_versions ORDER BY version DESC LIMIT 1")(_.getLong(1))
+        OrphanScan(0L,tail.headOption.getOrElse(0L))
+      }
+    }
+    var remaining = limits.cleanupEntries
+    var exhausted = false
+    while remaining > 0 && !exhausted do
+      val count = math.min(VersionPage,remaining)
+      val page = orphanPage(scan,count)
+      page.foreach { version =>
+        if version.state == Retired || !known(version.artifact) then
+          if version.state != Retired then change(c => Jdbc.exec(c,"UPDATE manure.payload_versions SET state=? WHERE version=?",Retired,version.id))
+          reap(version.id)
+      }
+      exhausted = page.size < count || page.lastOption.exists(_.id == scan.through)
+      remaining -= page.size
+      if !exhausted then
+        scan = scan.copy(after=page.last.id)
+        // A crash repeats at most this page. Never advance past work that has not been processed.
+        change(c => Jdbc.exec(c,"""INSERT INTO manure.payload_orphan_scan(singleton,after_version,through_version) VALUES (true,?,?)
+          ON CONFLICT (singleton) DO UPDATE SET after_version=EXCLUDED.after_version,through_version=EXCLUDED.through_version""",
+          scan.after,scan.through))
+    if !exhausted && orphanPage(scan,1).nonEmpty then throw new PayloadExecution.CleanupIncomplete
+    change(c => Jdbc.exec(c,"DELETE FROM manure.payload_orphan_scan WHERE singleton"))
 
   def open(a: Artifact,path: String): OpenedPayload = session.synchronized {
     Manifest.path(path)
@@ -295,7 +317,8 @@ private[manure] final class PostgresPayloads(session: PostgresPayloadSession,lim
     new Opened(version,file,listed.size)
   }
 
-  private final class Opened(version: Long,entry: Long,length: Long) extends OpenedPayload:
+  private final class Opened(version: Long,entry: Long,length: Long) extends OpenedPayload,PayloadExecution.ReadBlock:
+    val readBlockBytes: Int = ReadBytes
     private var closed = false
     private def checkOpen(): Unit = if closed then throw new ClosedChannelException
     def size(): Long = synchronized { checkOpen(); length }
@@ -306,7 +329,7 @@ private[manure] final class PostgresPayloads(session: PostgresPayloadSession,lim
       val output = new Array[Byte](size)
       var done = 0
       while done < size do
-        val count = math.min(size-done,PieceBytes)
+        val count = math.min(size-done,ReadBytes)
         PostgresPayloads.this.read(c => fill(c,entry,offset+done,output,done,count))
         done += count
       output

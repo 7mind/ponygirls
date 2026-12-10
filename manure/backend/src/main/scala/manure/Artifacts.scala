@@ -217,18 +217,25 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
       val end = tx.receipts(a.id,e.path).map(r => r.offset+r.length).maxOption.getOrElse(0L)
       payloads.truncateTo(a,e.path,math.min(e.size,end))
     }
+  private def verifyBetweenUnits: Boolean = payloads.isInstanceOf[PayloadExecution.VerifyBetweenUnits]
+  private def checkPayload(a: Artifact,live: Boolean): IO[Boolean] =
+    if verifyBetweenUnits then IO.interruptible(root.run(payloads.complete(a,live)))
+    else blocking(payloads.complete(a,live))
   private def ready(a: Artifact,successfulPublish: Boolean = false): IO[Artifact] = metadata.transaction { tx =>
     val current = get(tx,a.id)
-    Require(current.state != UploadState.Ready || payloads.complete(current,true), "unavailable")
+    if current.state == UploadState.Ready then
+      // For a store with a writer guard the same live tree was verified or published under this gate.
+      val verified = if verifyBetweenUnits then current.manifestJson == a.manifestJson else payloads.complete(current,true)
+      Require(verified,"unavailable")
     // Only a successful user publish advances activity. A durable P2 mark or
     // startup/crash recovery is not a successful request (§6 activity allowlist).
     val out = current.copy(state=UploadState.Ready,lastActivityAt=if successfulPublish then clock.now else current.lastActivityAt)
     tx.put(out); tx.clearReceipts(a.id); faults("ready_commit"); out
   }.flatTap(a => blocking(payloads.cleanupStage(a)))
   private def recover(a: Artifact): IO[Artifact] =
-    blocking(payloads.complete(a,true)).flatMap { completeLive =>
+    checkPayload(a,true).flatMap { completeLive =>
       if completeLive then blocking(payloads.forceLive(a,faults.apply)) *> ready(a)
-      else blocking(payloads.complete(a,false)).flatMap { completeStage =>
+      else checkPayload(a,false).flatMap { completeStage =>
         if completeStage then blocking(payloads.publish(a,faults.apply)) *> ready(a)
         else metadata.transaction { tx =>
           val current = get(tx,a.id)
@@ -283,18 +290,25 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
           case _ => IO.raiseError(DomainError("state-conflict"))
         }
         case UploadState.Uploading =>
-          metadata.transaction { tx =>
+          val checked = if verifyBetweenUnits then checkPayload(a,false).map(Some(_)) else IO.pure(None)
+          checked.flatMap { before => metadata.transaction { tx =>
             Require(auth.live(tx,identity), "unauthorized")
             val current = owned(tx,identity.userId,id)
             checkStoredReceipts(tx,current,0)
-            if !payloads.complete(current,false) then
+            val verified = before match
+              case Some(value) =>
+                // The gate and store guard protect the staged version, not the credential or expiry.
+                Require(current == a,"state-conflict")
+                value
+              case None => payloads.complete(current,false)
+            if !verified then
               // Repair commits before reporting failure, not rolled back by it.
               val code = if payloads.structureComplete(current,false) then "hash-mismatch" else "incomplete-upload"
               repair(tx,current); Left(DomainError(code))
             else
               val publishing = current.copy(state=UploadState.Publishing)
               tx.put(publishing); faults("publishing_commit"); Right(publishing)
-          }.flatMap {
+          }}.flatMap {
             case Left(error) => IO.raiseError(error)
             case Right(publishing) =>
               blocking(faults("after_publishing_commit")) *>
@@ -320,7 +334,7 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         (a.state match
           case UploadState.Publishing => checkRecoveryCapacity(a) *> recover(a).void
           case UploadState.Uploading =>
-            blocking(payloads.complete(a,true)).flatMap { completeLive =>
+            checkPayload(a,true).flatMap { completeLive =>
               if completeLive then checkRecoveryCapacity(a) *> blocking(payloads.forceLive(a,faults.apply)) *> ready(a).void
               else metadata.transaction { tx =>
                 val current = get(tx,a.id)
@@ -339,7 +353,10 @@ final class Artifacts(metadata: Metadata, payloads: Payloads, limits: Limits,
         if rows.size == limits.sweepBatch then batch(Some(rows.last.id),total) else IO.pure(total)
       }
     }
-    batch(None,0).flatTap(_ => cleanupOrphans(metadata))
+    def finishOrphanScan(): IO[Unit] = cleanupOrphans(metadata).recoverWith {
+      case _: PayloadExecution.CleanupIncomplete => IO.defer(finishOrphanScan())
+    }
+    batch(None,0).flatTap(_ => finishOrphanScan())
   /** The cleaner writes nothing to the store and is a unit of work that may write all the same: it removes from the
     * root every tree that no stored artifact names, so it has to be ordered after every unit that could have named
     * one, which a unit that only reads is not promised to be. It asks for the ids and nothing else of the artifacts. */
