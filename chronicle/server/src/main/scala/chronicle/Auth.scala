@@ -321,6 +321,10 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
     i.requireOperator(Operation.PreviewRetryFailed()); i.requireScope(Scope.Read)
     mutations.retryFailedPlan(i.user.id)
   }
+  def previewMassRetry(i: Identity): MassRetryPlan = {
+    i.requireBrowser(); i.requireScope(Scope.Read)
+    mutations.massRetryPlan(i.user.id)(unit => { credentials.current(unit,i); () })
+  }
   def previewOwnerReindex(i: Identity): OwnerReindexPlan = {
     i.requireBrowser(); i.requireScope(Scope.Read)
     val plan=mutations.reindexPlan(i.user.id)(unit => { credentials.current(unit,i); () })
@@ -353,10 +357,10 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
   /** A token's job mutation (POST /api/jobs/v1): `mutate` with its receipt's outcome. */
   def operateJob(i: Identity,e: ClientEnvelope): Receipted = receipted(i,e)
   private def receipted(i: Identity,e: ClientEnvelope): Receipted = { i.requireOperator(e.operation)
-    e.operation match { case _: Operation.ApplyRetryFailed | _: Operation.ApplyOwnerReindex => i.requireScope(Scope.Read); case _ => () }
+    e.operation match { case _: Operation.ApplyRetryFailed | _: Operation.ApplyMassRetry | _: Operation.ApplyOwnerReindex => i.requireScope(Scope.Read); case _ => () }
     mutations.mutate(i.user.id) { unit =>
     if(!i.browser) currentToken(unit,i)
-    e.operation match { case _: Operation.ApplyOwnerReindex => credentials.current(unit,i); case _ => () }
+    e.operation match { case _: Operation.ApplyMassRetry | _: Operation.ApplyOwnerReindex => credentials.current(unit,i); case _ => () }
     val digest = Wire.hash(Wire.canonical(Wire.encode(Operation.codecJson,e.operation)))
     unit.receipted(e.requestId,digest,i.token.map(_.id)) {
       // A token's fresh execution is charged before any effect; a replay of a stored result is not.
@@ -375,10 +379,14 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
     Check(held,"unauthorized","invalid agent credential")
   }
   private def mutationResult(unit: OwnerUnit,i: Identity,e: ClientEnvelope): Result = e.operation match {
-    case _: Operation.ApplyRetryFailed | _: Operation.ApplyOwnerReindex =>
+    case _: Operation.ApplyRetryFailed | _: Operation.ApplyMassRetry | _: Operation.ApplyOwnerReindex =>
       // Eligibility can return A→AB→A; a rejected request ID must never become executable again: the step's refusal
       // is the request's result, stored under its id in the unit that undid the step.
-      val detail=if(e.operation.isInstanceOf[Operation.ApplyRetryFailed]) "retry selection changed; preview again" else "owner reindex selection changed; preview again"
+      val detail=e.operation match {
+        case _: Operation.ApplyRetryFailed => "retry selection changed; preview again"
+        case _: Operation.ApplyMassRetry => "mass retry selection changed; preview again"
+        case _ => "owner reindex selection changed; preview again"
+      }
       unit.attempt(mutation(unit,i,e)) { case failure: DomainError if failure.code=="conflict" => Result.Error(Failure("conflict",detail)) }
     case _ => mutation(unit,i,e)
   }
@@ -410,6 +418,7 @@ final class Auth private (units: AccountUnits, mutations: OwnerMutations, postgr
         unit.removed(id,owner); receipt("LeaveGroup",Some(id))
       case Operation.DeleteGroup(id) => groupOwner(id); unit.deleted(id); receipt("DeleteGroup",Some(id))
       case Operation.ApplyRetryFailed(targetProfile,selectionHash,confirm) => Result.RetryFailed(unit.retryFailed(e.requestId,targetProfile,selectionHash,confirm))
+      case Operation.ApplyMassRetry(targetProfile,selectionHash,confirm) => Result.MassRetried(unit.massRetry(e.requestId,targetProfile,selectionHash,confirm))
       case Operation.ApplyOwnerReindex(targetProfile,selectionHash,confirm) =>
         val result=unit.reindex(e.requestId,targetProfile,selectionHash,confirm)
         Result.OwnerReindexed(OwnerReindexResult(result.requestId,result.targetProfile,result.heads,result.queued,result.alreadyCurrent,result.invalidatedClaims))
