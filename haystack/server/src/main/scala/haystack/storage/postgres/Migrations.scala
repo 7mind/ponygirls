@@ -5,7 +5,7 @@ import haystack.domain.{Fault,ItemKey,OperationDigest,QualifiedId}
 import haystack.storage.{Retirement,StoreStanding,TransferRefusal,TransferRefused}
 import java.sql.{Connection,PreparedStatement}
 import ponygirls.auth.AccountExportSql
-import ponygirls.retrieval.postgres.RetrievalTables
+import ponygirls.retrieval.postgres.{PostgresRetrieval, RetrievalTables}
 import java.time.temporal.ChronoUnit
 import java.util.Locale
 import ponygirls.runtime.JdbcDatabase
@@ -177,6 +177,9 @@ object Migrations {
     ponygirls.auth.AccountSql.initialize(c)
     ponygirls.auth.ImperativeAccountSql.initialize(c)
     ponygirls.auth.IndexingPreferenceSql.initialize(c)
+    // Upgrade an installed index for offline transfer without projecting anything or creating an unused index.
+    if (Sql.rows(c,"SELECT to_regclass('pony_retrieval_migrations') IS NOT NULL")(_.getBoolean(1)).head)
+      PostgresRetrieval.migrate(c)
     ()
   }
 }

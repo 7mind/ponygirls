@@ -225,6 +225,16 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(answered.map(_._1), Vector(200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 409, 404, 400))
     val before = physical(at)
     assertEquals(before.map(_._2), Vector(6L, 10L, 13L, 1L, 7L, 2L, 1L, 1L, 0L, 0L, 0L))
+    // Reproduce a served v7 source: v8 added these relations and recorded its migration, with no change to the v7 data.
+    at.database.transaction { c =>
+      val staged = RetrievalTables.tables.filter(_.startsWith("pony_retrieval_mf_")).toVector.sorted
+      Sql.update(c, s"DROP VIEW ${RetrievalTables.views.toVector.sorted.mkString(",")}")
+      Sql.update(c, s"DROP TABLE ${staged.mkString(",")}")
+      assertEquals(Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version=8"), 1)
+    }.unsafeRunSync()
+    val notCurrent = failure("source", "source-not-current", "TransferRefused", "the source is not laid out as this binary reads it: run migrate on it with this binary first")
+    assertEquals(command(at, "migrate-store", onPostgres), (1, List(notCurrent), ""))
+    assertEquals(command(at, "migrate", onPostgres), (0, Nil, ""))
     // The server is stopped; the file selects PostgreSQL still, and the command reads both sections whatever it selects.
     // The account rows: the fingerprints of the two declared users, the session, the issued token.
     assertEquals(command(at, "migrate-store", onPostgres), (0, lines(10, 13, 6, Vector(2, 1, 1, 0, 0, 0)), ""))
@@ -235,11 +245,26 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     // No server starts on PostgreSQL any more, whatever its file selects it by: the line says where the store went and when.
     val refused = retired(at, name(at.clickhouse))
     def retrievalState = at.database.transaction { c =>
-      RetrievalTables.tables.toVector.sorted.map { table =>
+      val layout = Sql.rows(c, """SELECT names.name, jsonb_build_object(
+        'relation', to_jsonb(r) - ARRAY['relpages','reltuples','relallvisible','relallfrozen','relfrozenxid','relminmxid'],
+        'schema', n.nspname, 'view', CASE WHEN r.relkind='v' THEN pg_get_viewdef(r.oid) END,
+        'columns', ARRAY(SELECT to_jsonb(a) || jsonb_build_object('default', pg_get_expr(d.adbin,d.adrelid))
+          FROM pg_attribute a LEFT JOIN pg_attrdef d ON d.adrelid=a.attrelid AND d.adnum=a.attnum
+          WHERE a.attrelid=r.oid AND a.attnum>0 AND NOT a.attisdropped ORDER BY a.attnum),
+        'constraints', ARRAY(SELECT conname || ':' || pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid=r.oid ORDER BY conname),
+        'indexes', ARRAY(SELECT pg_get_indexdef(indexrelid) FROM pg_index WHERE indrelid=r.oid ORDER BY indexrelid),
+        'triggers', ARRAY(SELECT tgenabled::text || ':' || pg_get_triggerdef(oid) FROM pg_trigger WHERE tgrelid=r.oid ORDER BY tgname),
+        'inheritance', ARRAY(SELECT inhparent::regclass::text FROM pg_inherits WHERE inhrelid=r.oid ORDER BY inhseqno)
+      )::text FROM unnest(string_to_array(?, ',')) AS names(name)
+      JOIN pg_class r ON r.oid=to_regclass(names.name) JOIN pg_namespace n ON n.oid=r.relnamespace ORDER BY names.name""",
+        Seq(RetrievalTables.names.toVector.sorted.mkString(",")))(r => r.getString(1) -> r.getString(2))
+      assertEquals(layout.map(_._1).toSet, RetrievalTables.names)
+      val rows = RetrievalTables.tables.toVector.sorted.map { table =>
         table -> Sql.rows(c, s"""SELECT count(*),
           md5(coalesce(string_agg(t.xmin::text || ':' || to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text, t.xmin::text), ''))
           FROM $table t""")(r => r.getLong(1) -> r.getString(2)).head
       }
+      layout -> rows
     }.unsafeRunSync()
     val retrievalBefore = retrievalState
     assertEquals(command(at, "migrate", onPostgres), (1, List(refused), ""))
