@@ -1409,7 +1409,10 @@ of the rows were below their session's published revision.
 unit's host: a synthetic archive of the shape of that reading (115,161 rows in 138 MB, 90,328 of them below a
 publication), the statements typed through psql and not sent by the server, the deployment's planner and write-ahead-log
 settings on the server's command line, a host under foreign load, once. Its times are that host's and say nothing of
-production's; its sizes and its plans are what the shape gives. Nothing of this section has been tried on production.
+production's; its sizes and its plans are what the shape gives. The figures of the index's builds and sizes are of a
+second run of that day on the same archive, with the index's first key as it is now; the figures of the marking are of
+the first run, when the key was the whole project, and were not measured again: a marking reads the index as the list of
+the rows that are not marked, by no key. Nothing of this section has been tried on production.
 
 - **What a mark means.** A row may be marked only while its session has a published generation and that generation's
   revision is greater than the row's. Never marked: the row of the published generation's revision; a row of a later
@@ -1464,7 +1467,7 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
   migration 006 to the end of its first transaction, whatever it finds there, so a start that builds the index keeps the
   table's readers and writers waiting for the time of the build longer than a start that does not. Production's table is
   far below the bound (139 MB on 2026-12-10): the first start of this release there adds the column and builds the index
-  itself. Measured: the file's two statements took 5 ms and 134 ms inside one transaction, as a start applies them, and
+  itself. Measured: the file's two statements took 5 ms and 149 ms inside one transaction, as a start applies them, and
   the index was 10.0 MB (9,961,472 bytes: every row is in it, since nothing is marked at the migration).
 - **The commands, before the upgrade of an archive above the bound.** The refusal names them. For a missing index it
   reads `ch_revision_info has <bytes> bytes, more than the 1073741824 a start builds index ch_revision_info_project on;
@@ -1492,10 +1495,10 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
   CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;
   ```
 
-  The commands may be run on an archive of any size before the upgrade: a start that finds the column and a valid index
-  makes neither. A case runs each list as printed, writes rows as the release before writes them, and starts this
-  release after it. They have not been run on production. Measured, with no other session: the column's command 3.5 ms,
-  the concurrent build 0.21 s; a build beside writers was not run.
+  The commands may be run on an archive of any size, whatever the projects of its rows (the key is bounded), before the
+  upgrade: a start that finds the column and a valid index makes neither. A case runs each list as printed, writes rows
+  as the release before writes them, and starts this release after it. They have not been run on production. Measured,
+  with no other session: the column's command 3.0 ms, the concurrent build 0.19 s; a build beside writers was not run.
 - **Who marks.** Two callers of one statement. *The worker*, right after the switch of a publication, as the last step
   of its retirement and in transactions of its own, never in the switch's: the rows of its job's session that are below
   the revision that is published when the statement runs. *The maintenance pass*, which begins a minute after the one
@@ -1516,12 +1519,13 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
   entries go with the next vacuum, and the heap keeps the space for later rows. Measured: a statement of 10,000 marks
   wrote 21 to 26 MB of write-ahead log with page images compressed (lz4, the deployment's setting) and 28 to 40 MB
   without; the first marking wrote 203 MB (281 MB without compression) and grew the heap from 138 MB to 247 MB, each of
-  the 90,328 rows written once more; the vacuum after it took 0.6 s. A pass with nothing to mark is one statement: after
-  that vacuum and its analyze it read the rows that are not marked through the new index and took about 40 ms; before
-  them it read the whole heap and took 150 to 180 ms. The worker's statement for its one session took under 1 ms for a
-  session of one revision or of five, and 2 to 3 ms for one of 2,008 (5 to 6 ms before the vacuum). The index keeps the
-  size of its first build, 10.0 MB, with a fifth of its entries left after that vacuum; built anew over the marked
-  archive it was 2.2 MB.
+  the 90,328 rows written once more; the vacuum after it took 0.6 s. Of a pass with nothing to mark the marking is one
+  statement, and the next figures are of that statement alone, typed on the scratch archive: not of `tune` with its
+  merge of the pending list, nor of a pass with its other steps. After that vacuum and its analyze it read the rows
+  that are not marked through the new index and took about 40 ms; before them it read the whole heap and took 150 to
+  180 ms. The worker's statement for its one session, likewise alone, took under 1 ms for a session of one revision or
+  of five, and 2 to 3 ms for one of 2,008 (5 to 6 ms before the vacuum). The index keeps the size of its first build,
+  10.0 MB, with a fifth of its entries left after that vacuum; built anew over the marked archive it was 2.2 MB.
 - **When a marking fails.** *In a pass* a statement that fails ends the marking of that pass and nothing else of it:
   the pass logs what its earlier statements marked, then one line at WARN, and goes on to its later steps, the removal
   of abandoned staged generations and the retirements; the next pass, a minute later, marks again. What the failed
@@ -1555,14 +1559,17 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
   the operator's commands set none, and a start settles nothing about it. The planner was not seen to read the
   statistics of this index's expression, which is the expression of a partial index. Measured: with the statistics
   stored and with the target 0 it expected the same number of rows under every project, 0.5% of the rows that are not
-  marked, and the 192 plans of the measurement's statements under a filter had the same shape under both. So the second
-  command and the start's correction that the place index of migration 042 needs have nothing to do here. An `ANALYZE`
-  stores one row of statistics for the index, which no plan was seen to use.
+  marked, and the 192 plans of the measurement's statements under a filter had the same shape under both. (That was
+  with the whole project as the key. With the key as it is now and its statistics stored, the second run's plans
+  expected one number of rows again under each of the three projects that it read; the target 0 was not measured
+  again.) So the second command and the start's correction that the place index of migration 042 needs have nothing
+  to do here. An `ANALYZE` stores one row of statistics for the index, which no plan was seen to use.
 - **The release before, and the way back.** The release before this one needs nothing. It starts and serves on a
   database that has the column, the index and ledger row 45: its statement that inserts a revision's row names its
   columns and not the flag, so every row that it writes is born unmarked; none of its statements reads or writes the
   flag; none names the flag, so none implies the index's predicate and none can use the index; it keeps the index with
-  the rows that it inserts; and no statement of it reads ledger row 45. It marks nothing: what its publications
+  the rows that it inserts, whatever their project, since the index's key is bounded; and no statement of it reads
+  ledger row 45. It marks nothing: what its publications
   supersede stays unmarked, which is the state after the migration, and the reading above stays 0. Migration 045 has no
   down-script. After the way forward again the passes mark what the window left, in the bounds above. The rollback
   rehearsal (`chronicle/scripts/test-rollback-rehearsal.sh`) has the migration in its table of ways back, with no
