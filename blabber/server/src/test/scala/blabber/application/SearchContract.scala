@@ -155,12 +155,18 @@ trait SearchContract { self: ContractBase =>
     })
   }
 
-  check("U13-06: the library refuses one chunk more than the bound the configuration's check uses") { world =>
-    val chunks = (0 to MessageProjection.MaxSourceChunks).map(i => InputChunk(i.toString, "x", ChunkProvenance("body", None, Some(i), Some(i + 1)))).toList
-    world.store.transaction(_.indexSource(SourceProjection("bound/1", "v", chunks, Vector.empty, Set("r:bound"), true, false, None))).attempt.map {
-      case Left(refused: RetrievalError) => assertEquals(refused.code, "invalid")
-      case other => fail(s"the index did not refuse the oversized projection: $other")
-    }
+  test(s"U13-06: the library refuses one chunk more than the bound the configuration's check uses [$label]") {
+    run(adapter.searchRestart(IndexingPolicy.defaults, IndexingPolicy.defaults, ScriptedEmbedding.space).use { (_, profiled) =>
+      val chunks = (0 to MessageProjection.MaxSourceChunks).map(i => InputChunk(i.toString, "x", ChunkProvenance("body", None, Some(i), Some(i + 1)))).toList
+      val projection = SourceProjection("bound/1", "v", chunks, Vector.empty, Set("r:bound"), true, false, None)
+      profiled.flatMap { storage =>
+        val index = storage.index.getOrElse(fail("a storage with a profile has the worker's index"))
+        index.unit { unit =>
+          val refused = intercept[RetrievalError](unit.put(projection))
+          assertEquals(refused.code, "invalid")
+        }
+      }
+    })
   }
 
   test(s"a search's query gives the id prefixes of the rooms it covers, one for each and no other: the named room; a member's rooms, the archived ones only where they are included; and every message of such a room has an id under its room's prefix [${label}]") {

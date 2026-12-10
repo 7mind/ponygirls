@@ -2199,8 +2199,9 @@ nix develop .#backend --command blabber/scripts/test-postgres.sh
 ```
 
 `domain.OutlookRuleSuite` is the table of ruling R25 over `Outlook.of`, every row and the precedence between rows.
-Search: `application.SearchContract` runs on memory, PostgreSQL, MongoDB and ClickHouse (and behind the batching
-pull adapter). It covers the query's room id-prefix hints and their role in delivery checks, a source with one chunk
+Search: `application.SearchContract` runs on memory, PostgreSQL, MongoDB and ClickHouse. The batching pull suite
+also registers it, using the plain memory fixture for the cases that open a profiled store. The contract covers the
+query's room id-prefix hints and their role in delivery checks, a profiled index's refusal of a source with one chunk
 beyond the library's bound (U13-06), and startup reprojection when indexing switches from off to on with an
 embedding profile. The configuration and chunking sides of U13-06 stay in `ConfigSuite` and
 `retrieval.ProjectionSuite`, which need no store. Whether the index prunes out-of-prefix rows is store-specific:
