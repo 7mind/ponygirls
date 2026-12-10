@@ -55,6 +55,8 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
           val reads = index.reads(c)
           new RetrievalReads {
             export reads.{accepted, requireCurrent, visible, outstanding, values, facets}
+            def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = throw new AssertionError("unexpected rank")
+            def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = throw new AssertionError("unexpected membership")
             def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
               val page = reads.search(query, vector)
               if (searches.incrementAndGet() == 1)
@@ -100,6 +102,8 @@ class PostgresFindTest extends FindContract(PostgresStorageAdapter) {
       private def called: Nothing = throw new AssertionError("the index was called")
       def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = called
       def requireCurrent(claim: WorkClaim): Unit = called
+      def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = throw new AssertionError("unexpected rank")
+      def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = throw new AssertionError("unexpected membership")
       def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = called
       def visible(query: RetrievalQuery, id: String): Boolean = called
       def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = called

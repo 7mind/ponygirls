@@ -342,7 +342,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
         val chunks=head.indexed.zipWithIndex.flatMap((chunk,ordinal) => job.accepted.get(ordinal).map(accepted => Embedded(chunk,accepted.vector)))
         rows=rows.copy(sources=rows.sources.updated(claim.sourceId,head.copy(published=Some(generation))),
           jobs=rows.jobs.updated(claim.jobId,job.copy(state=JobState.Complete,leaseUntil=None)),
-          generations=rows.generations.updated(generation,Generation(claim.sourceId,head.version,p.id,p.space.id,head.owners)),
+          generations=rows.generations.updated(generation,Generation(claim.sourceId,head.version,p.id,p.space.id,head.owners,head.indexed.size)),
           chunks=rows.chunks.updated(claim.sourceId,Publication(generation,p.id,chunks)))
         generation
       }
@@ -402,6 +402,155 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
         RetrievalPage(ranked.drop(query.offset).take(query.limit).map(r => hits(r.candidate).copy(score=r.score)),ranked.size.toLong,CountScope.CandidateWindow,Some(rankingLimit(query.mode)),pending.toLong)
       }
     }
+    private final case class RankPiece(source: String,key: String,version: String,publication: Option[String],ordinal: Int,
+      analyzed: Analyzed,word: Option[Long],distance: Option[Double]) {
+      def id: String = analyzed.chunk.id
+      def tie: (String,Int,String) = (key,ordinal,id)
+      def credit: Long = word.getOrElse(0L)
+      def pieceMatch: PieceMatch = PieceMatch(key,ordinal,id,credit)
+    }
+
+    private def installed(source: Source,consent: ConsentFence): Option[(Generation,Publication)] = source.published.flatMap { pin =>
+      val g=rows.generations.getOrElse(pin,throw RetrievalError.unavailable(UnavailableReason.Incomplete))
+      Option.when(consent.allows(g.owners)) {
+        val publication=rows.chunks.getOrElse(g.source,throw RetrievalError.unavailable(UnavailableReason.Incomplete))
+        if(publication.generation!=pin || publication.profile!=g.profile || publication.chunks.size!=g.chunkCount)
+          throw RetrievalError.unavailable(UnavailableReason.Incomplete)
+        (g,publication)
+      }
+    }
+
+    def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = {
+      val time=request.deadline.start()
+      time.run {
+        import RetrievalMode.*
+        val mode=request.mode
+        val limit=RankRequest.rankingLimit(mode,candidatesPerLeg)
+        request.check(limit)
+        val inScope=scopedBy(request.scope)
+        val embedding=Option.when(mode!=Lexical) {
+          val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
+          val wanted=stored(vector.getOrElse(throw RetrievalError.unavailable(UnavailableReason.EmbeddingFailed)),p.space.dimensions)
+          (p,wanted)
+        }
+        val consent=new ConsentFence
+        val pieces=rows.sources.iterator.flatMap { (id,source) =>
+          time.check()
+          if(!inScope(id,source)) Iterator.empty
+          else {
+            val key=request.sourceOrder.key(id)
+            if(mode==Lexical) {
+              if(!consent.allows(source.owners)) Iterator.empty
+              else source.input.iterator.zipWithIndex.flatMap { (chunk,n) =>
+                time.check()
+                LexicalRule.evaluate(request.plan.get,chunk.doc).map(credit => RankPiece(id,key,source.version,None,n,chunk,Some(credit),None))
+              }
+            } else installed(source,consent).iterator.flatMap { (generation,publication) =>
+              val (p,wanted)=embedding.get
+              val compatible=generation.profile==p.id && generation.space==p.space.id
+              val wordPlan=request.plan.filter(_ => mode==Hybrid)
+              if(!compatible && !(request.reach==HybridReach.Every && wordPlan.exists(_.effective))) Iterator.empty
+              else publication.chunks.iterator.zipWithIndex.map { (chunk,n) =>
+                time.check()
+                val distance=Option.when(compatible)(Vectors.cosineDistance(chunk.vector,wanted))
+                RankPiece(id,key,generation.version,Some(publication.generation),n,chunk.analyzed,None,distance)
+              }
+            }
+          }
+        }.toVector
+        val byKey=pieces.iterator.map(piece => piece.tie -> piece).toMap
+        def wordPiece(p: PieceMatch): RankPiece = byKey((p.sourceKey,p.ordinal,p.pieceId))
+        def nearestOrder(piece: RankPiece): (Double,(String,Int,String)) = (piece.distance.get,piece.tie)
+        val (candidates,legRows)=if(mode==Lexical) {
+          (request.policy.lexical(request.plan.get,pieces.map(_.pieceMatch)).map(wordPiece),None)
+        } else {
+          val embedded=pieces.filter(_.distance.nonEmpty)
+          val nearest=(request.window match {
+            case SemanticWindow.Chunks => embedded
+            case SemanticWindow.Sources => embedded.groupBy(_.key).valuesIterator.map(_.minBy(nearestOrder)).toVector
+          }).sortBy(nearestOrder).take(candidatesPerLeg)
+          request.scan.requireComplete(embedded.size.toLong,nearest.size.toLong,candidatesPerLeg)
+          val words=if(mode==Hybrid) request.plan.toVector.flatMap { plan =>
+            val matching=pieces.iterator.flatMap { piece =>
+              time.check()
+              LexicalRule.evaluate(plan,piece.analyzed.doc).map(credit => piece.pieceMatch.copy(credit=credit))
+            }
+            // Every may include installed pieces without vectors, even when the vector leg was short.
+            request.policy.hybrid(plan,matching,candidatesPerLeg,vectorCoversWordReach=nearest.size==pieces.size).map(wordPiece)
+          } else Vector.empty
+          val exclusions=request.excluded.filter(_.plan.effective)
+          val union=LexicalRule.applyExcluded((nearest++words).distinctBy(_.tie),exclusions)(_.analyzed.doc)
+          val evaluated=if(mode==Hybrid) union.map { piece =>
+            time.check()
+            piece.copy(word=request.plan.flatMap(LexicalRule.evaluate(_,piece.analyzed.doc)))
+          } else union
+          (evaluated,Some(nearest.size.toLong))
+        }
+        def number(ordered: Vector[RankPiece]): Map[(String,Int,String),Int] =
+          ordered.iterator.zipWithIndex.map((piece,i) => piece.tie -> (i+1)).toMap
+        val lexicalRanks=if(mode==Hybrid) number(candidates.sortBy(p => (-p.credit,p.tie))) else Map.empty
+        val vectorRanks=if(mode==Hybrid) number(candidates.filter(_.distance.nonEmpty).sortBy(nearestOrder)) else Map.empty
+        val groups=candidates.groupBy(_.key).iterator.map { (key,group) =>
+          time.check()
+          val best=group.map { piece =>
+            val score=mode match {
+              case Lexical => piece.credit.toDouble
+              case Semantic => 1.0-piece.distance.get
+              case Hybrid =>
+                val word=if(piece.credit>0L) CandidatePolicy.reciprocal(lexicalRanks(piece.tie)) else 0.0
+                word+vectorRanks.get(piece.tie).fold(0.0)(CandidatePolicy.reciprocal)
+            }
+            piece -> score
+          }.sortBy((piece,score) => (if(mode==Semantic) piece.distance.get else -score,piece.ordinal,piece.id)).take(request.perSource)
+          (key,best)
+        }.toVector.sortBy((key,best) => (-best.head._2,key))
+        val page=request.page match {
+          case RankPage.WholeWindow => groups
+          case RankPage.Page(offset,count) => groups.drop(offset).take(count)
+        }
+        val refs=page.iterator.flatMap { (_,best) =>
+          best.iterator.zipWithIndex.map { case ((piece,score),i) =>
+            RankedRef(piece.source,piece.version,piece.publication,piece.ordinal,piece.id,piece.word.nonEmpty,piece.credit,piece.distance,score,i+1)
+          }
+        }.toList
+        consent.verify()
+        Ranked(refs,groups.size.toLong,if(mode==Lexical) CountScope.ExactMatches else CountScope.CandidateWindow,
+          Option.when(mode!=Lexical)(limit),legRows)
+      }
+    }
+
+    def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = {
+      val time=request.deadline.start()
+      time.run {
+        request.check()
+        val inScope=scopedBy(request.scope)
+        val consent=new ConsentFence
+        val clauses=request.clauses.zipWithIndex.collect { case (clause,i) if clause.plan.plan.effective =>
+          val admits=scopedBy(request.scope.copy(filters=clause.filters))
+          (clause.plan,clause.excluded.filter(_.plan.effective),i,admits)
+        }
+        val heads=request.corpus==ValueCorpus.Heads
+        val scoped=rows.sources.iterator.filter { (id,source) => time.check(); inScope(id,source) }
+        val result=scoped.toVector.sortBy((id,_) => request.sourceOrder.key(id)).foldLeft(initial) { case (result,(id,source)) =>
+          time.check()
+          val selected=if(heads) Option.when(consent.allows(source.owners))((source.version,None,source.input))
+            else installed(source,consent).map((g,p) => (g.version,Some(p.generation),p.chunks.map(_.analyzed)))
+          selected.fold(result) { case (version,pin,chunks) =>
+            val matches=clauses.flatMap { (plan,excluded,i,admits) =>
+              def veto(chunk: Analyzed): Boolean = { time.check(); excluded.exists(LexicalRule.matches(_,chunk.doc)) }
+              if(!admits(id,source) || (heads && excluded.nonEmpty && chunks.exists(veto))) None
+              else chunks.iterator.zipWithIndex.collectFirst {
+                case (chunk,n) if !veto(chunk) && LexicalRule.matches(plan,chunk.doc) => MemberMatch(i,n,chunk.chunk.id)
+              }
+            }
+            if(matches.isEmpty) result else append(result,MemberRef(id,version,pin,matches))
+          }
+        }
+        consent.verify()
+        result
+      }
+    }
+
     /** Every cached allowance stays current from before it is read through the first verification, giving all
       * allowances a common instant after the last observation and before verification starts. */
     private final class ConsentFence {
@@ -536,7 +685,7 @@ object MemoryRetrieval {
     def queued(source: String,epoch: Long,profile: String): Job = Job(source,epoch,profile,newId(),JobState.Queued,0L,0,None,None,None,Map.empty)
   }
   /** What a publication was built from: `owners` are those of that version, empty when written by an index that was not account-controlled. */
-  private final case class Generation(source: String,version: String,profile: String,space: String,owners: Set[String])
+  private final case class Generation(source: String,version: String,profile: String,space: String,owners: Set[String],chunkCount: Int)
   private final case class Analyzed(chunk: InputChunk,doc: LexDoc)
   private final case class Embedded(analyzed: Analyzed,vector: List[Double])
   /** The published chunks of one source: those of one generation, replaced as a whole. */
@@ -563,6 +712,15 @@ object MemoryRetrieval {
     /** The rows of `namespace` as one value, for a suite that holds that a call wrote nothing: two answers are equal
       * exactly while no unit of work changed a row of the namespace between them. */
     private[retrieval] def held(namespace: String): AnyRef = synchronized((lexicalRules.get(namespace),namespaces.get(namespace)))
+    /** Fault fixture: lose one physical vector row, without changing the publication's admitted piece count. */
+    private[retrieval] def omitPublishedVector(namespace: String,source: String,ordinal: Int): Unit = synchronized {
+      require(!open,"cannot damage a publication in a running unit")
+      val state=namespaces(namespace)
+      val publication=state.chunks(source)
+      require(publication.chunks.isDefinedAt(ordinal),"fault fixture requires an existing vector")
+      namespaces=namespaces.updated(namespace,state.copy(chunks=state.chunks.updated(source,
+        publication.copy(chunks=publication.chunks.patch(ordinal,Nil,1)))))
+    }
     private[MemoryRetrieval] def exclusive[A](namespace: String)(work: Namespace => (Namespace,A)): A = synchronized {
       if(open) throw new IllegalStateException("memory retrieval invariant: a unit of work inside another")
       open=true

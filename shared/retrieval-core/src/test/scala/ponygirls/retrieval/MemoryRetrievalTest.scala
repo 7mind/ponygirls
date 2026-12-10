@@ -1,6 +1,7 @@
 package ponygirls.retrieval
 
 import java.time.Instant
+import RankRequest.SemanticScan
 import scala.concurrent.duration.*
 
 /** What the in-memory index alone states; the port's contract runs on it beside PostgreSQL in `retrieval-postgres`. */
@@ -74,6 +75,26 @@ class MemoryRetrievalTest extends munit.FunSuite {
     val charged=requested.copy(budget=ValuesBudget.Admitted(5.seconds,_ => fail("charged a mixed selection")))
     assertEquals(intercept[RetrievalError](memory.read(_.values(charged))).reason,Some(UnavailableReason.IndexingPolicyChanged))
     assertEquals(memory.read(_.values(requested)),Nil)
+  }
+
+  test("T3 completed checks the vector leg before union, while best effort permits a short leg") {
+    SemanticScan.Completed.requireComplete(1L,1L,2)
+    SemanticScan.Completed.requireComplete(7L,2L,2)
+    SemanticScan.BestEffort.requireComplete(7L,1L,2)
+    val refused=intercept[RetrievalError](SemanticScan.Completed.requireComplete(7L,1L,2))
+    assertEquals((refused.code,refused.reason),("unavailable",Some(UnavailableReason.Incomplete)))
+  }
+
+  test("T3 read deadline preserves an early failure and supersedes it at expiry") {
+    assertEquals(ReadDeadline.StoreDefault.start().remainingNanos,None)
+    var current=100L
+    val deadline=new ReadDeadline.Running(current,Some(10L),() => current)
+    val failure=RetrievalError("invalid","invalid scope")
+    current=109L
+    assertEquals(deadline.run("selected"),"selected")
+    assertEquals(intercept[RetrievalError](deadline.run(throw failure)),failure)
+    val late=intercept[RetrievalError](deadline.run { current=110L; throw failure })
+    assertEquals(late.reason,Some(UnavailableReason.DeadlineExceeded))
   }
 
 }

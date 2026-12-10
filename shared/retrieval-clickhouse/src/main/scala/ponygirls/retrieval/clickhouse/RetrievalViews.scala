@@ -49,6 +49,9 @@ private[clickhouse] final case class Projecting(source: SourceProjection, key: S
 /** The calls of the index that write nothing, over a view of the engine that reads: one state for all of them, the
   * state at the head the view's unit opened at. */
 private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadView) extends RetrievalReads {
+  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+
   protected val statements: RetrievalStatements = index.statements
   protected val controls: Boolean = index.controlsIndexing
 

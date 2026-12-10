@@ -67,6 +67,11 @@ trait RetrievalReads {
     * PostgreSQL). At most [[IdPrefixes.Max]] prefixes, each of at most as many bytes as a source id has
     * ([[RetrievalChecks.MaxSourceIdBytes]]): more, or a longer one, is no [[IdPrefixes]]. */
   def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage
+  /** T3: retain the selected page and evidence from one ranking execution, without reading bodies.
+    * Neither these refs nor membership refs authorize delivery: see T3.md for pinned consumption. */
+  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked
+  /** T3: fold the complete scoped membership in this unit; append only accumulates read results. */
+  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A
   /** Delivery eligibility, not textual membership: the source must be in scope now, but need not have a chunk or
     * match the query's words. In an account-controlled index, lexical also requires that each owner of the head
     * allows indexing; semantic or hybrid requires a publication under the profile whose owners each allow it.
@@ -132,7 +137,7 @@ trait RetrievalReads {
   * stores' common vocabulary (`ponygirls.storage.StorageFailureClass`); they are no [[RetrievalError]].
   *
   * '''Units that only read.''' [[RetrievalReads]] holds the calls that write nothing: `accepted`, `requireCurrent`,
-  * `search`, both `visible`, `outstanding`, `values` and `facets`. A unit of work that makes no other call only reads; an index offers such units an
+  * `search`, `rank`, `members`, both `visible`, `outstanding`, `values` and `facets`. A unit of work that makes no other call only reads; an index offers such units an
   * entry of their own (`RetrievalStore.read`, [[MemoryRetrieval.read]]), whose view is [[RetrievalReads]] alone.
   *
   * '''Lexical identity.''' The first data of a namespace binds [[lexical.LexicalRule.id]] independently of its
@@ -189,13 +194,15 @@ trait RetrievalReads {
   * embedding calls a worker makes between units of work.
   *
   * '''Order.''' Equal scores are ordered by source id, and the due job of the first source by id is claimed first; ids
-  * are compared by unsigned byte order of the unpadded base64url form of their UTF-8 bytes.
+  * are compared by unsigned byte order of the unpadded base64url form of their UTF-8 bytes in ordinary reads and
+  * claims. T3 rank and membership use the request's explicit namespace order.
   *
   * '''Refusals.''' `config`: a namespace's lexical identity differs, or is missing for existing data.
   * `invalid`: an argument outside its bounds, or a search text containing NUL. `conflict`: a version or an accepted vector reused with
   * other content. `stale-claim`: a claim that is not current. `incomplete-generation`: a publication with chunks that
   * have no vector. `unavailable`: no profile for the mode or the claim ([[UnavailableReason.NotConfigured]] for a
-  * query), or no query vector ([[UnavailableReason.EmbeddingFailed]]); never a fallback to another mode. */
+  * query), or no query vector ([[UnavailableReason.EmbeddingFailed]]); never a fallback to another mode.
+  * See T3.md for ranking and membership's incomplete-window, deadline and capacity refusals. */
 trait RetrievalUnit extends RetrievalReads {
   /** Projects the source: stores its head and replaces its attributes, audience, eligibility, archive flag, expiry and
     * owners (the exact account ids of this version's contributors; none in an index without account control, whatever
