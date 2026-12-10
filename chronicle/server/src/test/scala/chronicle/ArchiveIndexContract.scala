@@ -157,16 +157,18 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     val first=browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,2))
     assertEquals(intercept[DomainError](browse(s,"a",query("project:p",ArchiveSort.Title,SortDirection.Asc,first.nextCursor,2))).code,"invalid")
   }}
+  // The display projection expands each admitted NUL from one byte to six.
+  private val wideMetadataField="\u0000"*8192
   List(ArchiveSort.Title,ArchiveSort.Project,ArchiveSort.Branch,ArchiveSort.Producer,ArchiveSort.Model).foreach { sort =>
-    test(s"BG GoodCommunication regression: admitted unbounded $sort keys page in transport-sized envelopes in both directions") { withStore { s =>
-      val longKey="X"*50000
+    test(s"BG GoodCommunication regression: large stored $sort keys page in transport-sized envelopes in both directions") { withStore { s =>
+      val longKey=wideMetadataField
       def metadata(base: Metadata,value: String): Metadata = sort match {
         case ArchiveSort.Title => base.copy(title=value)
         case ArchiveSort.Project => base.copy(project=Some(value))
         case ArchiveSort.Branch => base.copy(gitBranch=Some(value))
         case ArchiveSort.Producer => base.copy(producer=value)
         case ArchiveSort.Model => base.copy(model=Some(value))
-        case _ => throw new AssertionError("unbounded metadata sort required")
+        case _ => throw new AssertionError("metadata sort required")
       }
       (0 until 2).foreach { _ =>
         val request=snapshot(List("small message"))
@@ -737,7 +739,9 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
     assertEquals(intercept[DomainError](cards(s,"a",card("mode:lexical needle"),switching)).code,"unavailable")
     // A page whose selected rows are beyond the search's own bound is refused for an unrestricted caller too, in that
     // bound's words: the result of this page is beyond the result's bound as well, which refuses with the same code.
-    val heavy=snapshot(List("needle heavy")); s.archive.ingest("c",heavy.copy(metadata=heavy.metadata.copy(title="T"*(ArchiveSearchPolicy.maximumSourceBytes.toInt+1))))
+    val heavy=snapshot(List("needle heavy")); val wide=Some(wideMetadataField)
+    s.archive.ingest("c",heavy.copy(metadata=heavy.metadata.copy(title=wideMetadataField,producer=wideMetadataField,
+      project=wide,gitBranch=wide,gitCommit=wide,gitRemote=wide,model=wide)))
     val refused=intercept[DomainError](cards(s,"c",card("")))
     assertEquals((refused.code,refused.detail),("read-budget","archive search source byte budget exceeded"))
     assertEquals(browse(s,"c",card("")).total,1L)

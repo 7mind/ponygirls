@@ -252,7 +252,7 @@ abstract class UploadStoreContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals(uploads.limits,UploadPolicy.limits(limited))
     assertEquals(List(within.copy(rawBytes=bytes(head++answer)+1),within.copy(messageCount=3)).map(open => code(uploads.open("a",open))),List("too-large","too-large"),"declared past the limits")
     assertEquals(List[UploadOpen => UploadOpen](_.copy(digest="not a digest"),_.copy(messageChain="A"*64),_.copy(rawPath="../session.jsonl"),_.copy(expectedRevision= -1),
-      open => open.copy(metadata=open.metadata.copy(title="t"*(UploadPolicy.maxDeclarationFieldBytes+1))),_.copy(base=Some(head.base))).map(change => code(uploads.open("a",change(within)))),List.fill(6)("invalid"))
+      _.copy(rawPath="p"*(UploadPolicy.maxDeclarationFieldBytes+1)),_.copy(base=Some(head.base))).map(change => code(uploads.open("a",change(within)))),List.fill(6)("invalid"))
     assertEquals(s.liveUploads("a"),0,"a refused declaration starts no attempt")
     val opened=uploads.open("a",within)
     assertEquals(opened.limits,UploadPolicy.limits(limited))

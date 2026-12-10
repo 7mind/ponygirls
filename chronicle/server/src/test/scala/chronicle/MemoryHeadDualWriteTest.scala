@@ -10,9 +10,11 @@ final class MemoryHeadDualWriteTest extends HeadDualWriteContract {
     val catalog=IndexProfileCatalog.current(config)
     val clock=new StoreClock(MemoryStore.start)
     val hook=new AfterHeadWrite
-    val state=new MemoryArchive(config,catalog,clock,MemoryVectorForm.Text) {
+    class State extends MemoryArchive(config,catalog,clock,MemoryVectorForm.Text) {
+      def revisionAndAttemptCounts: (Long,Long) = (revisions.size.toLong,memoryUploads.attempts.size.toLong)
       override protected def afterHeadWrite(): Unit = hook.run()
     }
+    val state=new State
     val storage=new MemoryStorage(state,config,catalog,clock,UploadPolicy.production,
       RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
     storage.lifecycle.start(ArchiveDeclaration.of(config,catalog),_ => ())
@@ -20,7 +22,7 @@ final class MemoryHeadDualWriteTest extends HeadDualWriteContract {
       val archive=storage.archive
       val uploads=storage.uploads
       val units: MemorySearchUnits=storage.searchUnits
-      val fieldCeiling=None
+      def revisionAndAttemptCounts: (Long,Long) = state.revisionAndAttemptCounts
       def expire(attempt: UUID): Unit = clock.advance(UploadPolicy.production.ttl)
       def read[A](work: Reader[A]): A = units.readJoined { (rows,_,pieces,heads) =>
         work(id => rows.head(owner,id).revision,pieces,heads)
