@@ -248,9 +248,15 @@ final class MongoFilePurgeTest extends munit.FunSuite {
   private def entriesLeft(fixture: MongoFixture): Long =
     (owned.filterNot(_ == Ingests.collection)).map(collection => fixture.db.rows(collection.name).size.toLong * collection.entries).sum
 
+  /** The entries of the write that marks an attempt cleaned, written here and not taken from the storage's constant: the five
+    * of the document (its `_id` and its four indexes) and one more for the index `uncleaned`, whose key changes from false
+    * to true, so that the old and the new value of that key and the unchanged keys of the others are counted. */
+  private val CleanedEntries = 6L
+
   /** The purge's maintenance of a source with an upload begun, under a bound of `entriesLeft + over` index entries a unit,
     * and what each unit wrote counted as the storage counts a write: the entries of the rows it deleted, and the entries
-    * of the attempt's mark `cleaned` where the unit made it. */
+    * of the attempt's mark `cleaned` where the unit made it. The cases that use it assert the storage's own count of a
+    * unit's index entries; the runtime refuses nothing outside an attempt, so no refusal of it is asserted. */
   private def tightly(fixture: MongoFixture, over: Long): (Long, Vector[Long]) = {
     val setup = started(fixture, UnitSeam.none, Limits.production)
     val uploads = setup.uploads(config, UploadPolicy.production)
@@ -272,7 +278,7 @@ final class MongoFilePurgeTest extends munit.FunSuite {
         val now = entriesLeft(fixture)
         val marked = !cleaned && setup.reading(unit => UploadRows.get(unit, open).exists(_.cleaned))
         cleaned ||= marked
-        written :+= held - now + (if (marked) UploadRows.CleanedWrite else 0L)
+        written :+= held - now + (if (marked) CleanedEntries else 0L)
         held = now
       }
     }
@@ -283,12 +289,46 @@ final class MongoFilePurgeTest extends munit.FunSuite {
   }
 
   test("a unit filled exactly to the index-entry bound, with the update of the attempt's mark counted as both values of its changed key, is not over it") { MongoFixture { fixture =>
-    val (bound, written) = tightly(fixture, UploadRows.CleanedWrite)
+    val (bound, written) = tightly(fixture, CleanedEntries)
     assertEquals(written.head, bound, s"one unit took every row and made the mark: $written")
   }}
 
   test("a unit whose bound is one entry short of the rows and the attempt's mark takes one row less, and no unit writes more index entries than its bound") { MongoFixture { fixture =>
-    val (bound, written) = tightly(fixture, UploadRows.CleanedWrite - 1)
+    val (bound, written) = tightly(fixture, CleanedEntries - 1)
     assert(written.size > 1 && written.forall(_ <= bound), s"entries written by each unit under a bound of $bound: $written")
+  }}
+
+  test("a resumed purge at bounds that hold back the mark marks the selected attempt that has no staging and does not stand its empty probe for the other attempt, whose staging keeps the marker until a pass that can take it") { MongoFixture { fixture =>
+    val setup = started(fixture, UnitSeam.none, limits)
+    val uploads = setup.uploads(config, UploadPolicy.production)
+    val identity = source()
+    val created = uploads.open("a", declaration(identity, 0, first, None)).uploadId
+    send(uploads, "a", created, part(0, first))
+    val receipt = uploads.commit("a", created)
+    // An attempt without staging that the lookup meets first (it is older in the index than the open one below).
+    setup.writing { unit =>
+      val attempt = UploadRows.get(unit, created).get
+      UploadRows.put(unit, attempt.copy(id = UUID.randomUUID(), attempt = attempt.attempt + 1, cleaned = false))
+    }
+    val open = uploads.open("a", declaration(identity, 1, first ++ delta, Some(first))).uploadId
+    send(uploads, "a", open, part(0, delta))
+    assert(setup.mutations.mutate("a")(_.purge(receipt.sessionId)))
+    // The source's rows are gone, as after an earlier pass that was stopped.
+    setup.writing { unit =>
+      Vector(Revisions.collection, Pieces.collection, Heads.collection, RawStrides.collection).foreach(collection => collection.in(unit).deleteAll(MongoFileBytes.source(receipt.sessionId)))
+    }
+    assertEquals(left(fixture).filter(entry => !Set(UploadRows.parts.name, UploadRows.bytes.collection.name, UploadRows.messageIds.name)(entry._1)).values.sum, 0)
+    val staged = Vector(UploadRows.parts, UploadRows.bytes.collection, UploadRows.messageIds).map(collection => fixture.db.rows(collection.name).size)
+    assert(staged.forall(_ > 0))
+    val scaled = fixture.storage(fixture.store(), config, limits.copy(unit = UnitBounds(documents = 16, indexEntries = 7)), UnitSeam.none)
+    // At these bounds a unit holds back six entries of seven for the mark, so it takes no row of the staging: the pass fails.
+    val failure = intercept[StorageFailure](scaled.maintenance.deletePurged.unsafeRunSync())
+    assertEquals((failure.failureClass, failure.state), (StorageFailureClass.Fault, Some(UnitBounds.State)))
+    assertEquals(marked(fixture), 1, "the other attempt's staging is left, so the marker is")
+    assertEquals(Vector(UploadRows.parts, UploadRows.bytes.collection, UploadRows.messageIds).map(collection => fixture.db.rows(collection.name).size), staged)
+    assertEquals(setup.reading(unit => UploadRows.uncleaned(unit, "a", Uploads.sourceKey(identity)).map(_.id)), Some(open), "the selected attempt was marked cleaned by the pass")
+    setup.maintenance.deletePurged.unsafeRunSync()
+    nothing(fixture)
+    assertEquals(marked(fixture), 0)
   }}
 }

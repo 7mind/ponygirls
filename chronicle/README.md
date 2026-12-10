@@ -1724,7 +1724,7 @@ its revision (`Content.claimed`).
   the largest counted size is 16 MiB (16 777 216: a revision row or a head, one document), against 320 KiB for a piece
   (`2 * 65 536 + 131 072 + 65 536`), 1 088 KiB for a stride and 4 096 for a name. The attempt is found by the index `uncleaned` (owner, source key, cleaned), which examines
   one entry whatever the cleaned history of the key holds. What stays is the attempt's document, its receipt and
-  digests (see above). `MongoFilePurgeTest` (10 cases) holds each sentence.
+  digests (see above). `MongoFilePurgeTest` (11 cases) holds each sentence.
 - **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
   of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
@@ -2511,7 +2511,7 @@ is several cases.
 | `MongoContentRowsTest` | 10 |
 | `MongoDecisionsTest` | 8 |
 | `MongoFileCommitTest` | 13 |
-| `MongoFilePurgeTest` | 10 |
+| `MongoFilePurgeTest` | 11 |
 | `MongoFindTest` | 9 |
 | `MongoIngestTest` | 19 |
 | `MongoJobCostsTest` | 4 |
@@ -2536,8 +2536,8 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 76 suites and 881 cases with the parts Accounts, Uploads and Raw on: 38 suites that are
-legs of contracts with 548 cases, and 38 suites of the storage with 333 (five of these, `MongoIndexingReadPolicyTest`,
+The MongoDB lane registers 76 suites and 882 cases with the parts Accounts, Uploads and Raw on: 38 suites that are
+legs of contracts with 548 cases, and 38 suites of the storage with 334 (five of these, `MongoIndexingReadPolicyTest`,
 `MongoOwnerOperationBoundTest`, `MongoOwnerProfilesTest`, `MongoRebuildRetirementTest` and `MongoRunAuthorizationTest`,
 are counted with their contracts above). Counted from the JUnit XML of a
 run that the gate passed. The cases that still wait depend on parts this store lacks:

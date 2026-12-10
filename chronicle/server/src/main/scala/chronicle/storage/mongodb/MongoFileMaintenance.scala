@@ -43,12 +43,15 @@ private[mongodb] object MongoFilePurge {
       staged.fold(Vector.empty[(Collection, Bson)])(a => UploadRows.staged(a.id))
     val (heldDocuments, heldEntries) = staged.fold((0L, 0L))(_ => (1L, UploadRows.CleanedWrite))
     val left = Ingest.clear(unit, ranges, bounds.documents.toLong - heldDocuments, bounds.indexEntries.toLong - heldEntries, limits)
-    if (left.isEmpty) staged.foreach { a =>
+    def unfit: StorageFailure = StorageFailure(StorageFailureClass.Fault, Some(UnitBounds.State), new IllegalStateException(
+      s"a unit of this store may write ${bounds.documents} documents and ${bounds.indexEntries} index entries, and cannot take one row of the files of a purged source or the mark of its attempt"))
+    // Where the unit wrote nothing and ranges are left, `clear` may have stopped before it probed them: the ranges that hold no row are done.
+    val pending = if (left.isEmpty || unit.wrote) left else left.filter((collection, range) => collection.in(unit).first(Query(range).projected(ContentRows.keyAlone)).nonEmpty)
+    if (pending.nonEmpty && !unit.wrote) throw unfit
+    if (pending.isEmpty) staged.foreach { a =>
+      if (bounds.documents < heldDocuments || bounds.indexEntries < heldEntries) throw unfit
       bounds.admit(heldDocuments, heldEntries)
       UploadRows.put(unit, a.copy(cleaned = true, writer = None))
-    } else if (!unit.wrote && left.exists((collection, range) => collection.in(unit).first(Query(range).projected(ContentRows.keyAlone)).nonEmpty)) {
-      throw StorageFailure(StorageFailureClass.Fault, Some(UnitBounds.State), new IllegalStateException(
-        s"a unit of this store may write ${bounds.documents} documents and ${bounds.indexEntries} index entries, and cannot take one row of the files of a purged source"))
     }
     unit.wrote
   }
