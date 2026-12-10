@@ -19,9 +19,9 @@ const SEARCH_TEXT = 'mode:semantic source', FIRST_BATCH = 10, TOTAL_ROWS = 23, M
 const TITLE = index => `Search conversation ${index}`;
 // Search's own note in the Search syntax popover, after the paragraphs of the help (the owner's decision Q139 on the
 // artifact 320bcdaef95ef9dd0e0e395d36974acd, "The texts"), as it was corrected for truth after the review of the
-// second deployment's line under the owner's standing answer Q559: what words match and what meaning finds, and the
-// route's two bounds.
-const SEARCH_HELP_NOTE = { text: "In Search ordered by relevance, when the mode is not lexical, every alternative of the query has a text that is not negated, and the query is small enough (no part of it expands to more than 16 alternatives, no alternative's joined text exceeds 2048 characters): texts joined by AND are searched as one text, so words match only where one passage or one metadata value holds them all, while a passage found by meaning need not hold them; NOT leaves out passages that contain the word.", code: ['AND', 'NOT'] };
+// second deployment's line under the owner's standing answer Q559: what words match and what meaning finds, the
+// route's two bounds, and that a very common word is no condition (the help's own sentence above the note).
+const SEARCH_HELP_NOTE = { text: "In Search ordered by relevance, when the mode is not lexical, every alternative of the query has a text that is not negated, and the query is small enough (no part of it expands to more than 16 alternatives, no alternative's joined text exceeds 2048 characters): texts joined by AND are searched as one text, so words match only where one passage or one metadata value holds them all (very common words aside, as above), while a passage found by meaning need not hold them; NOT leaves out passages that contain the word, unless it is a very common word.", code: ['AND', 'NOT'] };
 async function scene(configure, { width = 1440, height = 1000, theme = 'light', text = SEARCH_TEXT, probe = false } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme }), page = await context.newPage(), fixture = new SearchFixture();
   page.setDefaultTimeout(10_000); page.on('pageerror', error => errors.push(error.message)); page.on('dialog', dialog => { dialogs.push(dialog.type()); void dialog.dismiss(); });
@@ -329,7 +329,7 @@ try {
     assert.deepEqual(await sessionPinOf(page, published), pinOf(fixture.view)); assert.deepEqual(await sessionPinOf(page, archiveOnly), { revision: 1, generationId: null });
     assert.match(await link(first, TITLE(1)).getAttribute('href'), /\?at=m65&find=source&gen=[^&]+&rev=1&span=0-21$/, 'the title link keeps the published pin of its landing match'); await context.close();
   });
-  await group('the Search syntax help\'s paragraphs read as the owner confirmed them, paragraph by paragraph and code span by code span; Search\'s note on texts joined by AND, as it was corrected for truth afterwards (ruling 4 of unit SD), is its last paragraph before the first submit, with results and with a failure', async () => {
+  await group('the Search syntax help\'s paragraphs read as the owner confirmed them, paragraph by paragraph and code span by code span; Search\'s note on texts joined by AND, as it was corrected for truth afterwards (rulings 4 and 5 of unit SD), is its last paragraph before the first submit, with results and with a failure', async () => {
     const { page, fixture, context } = await scene();
     const help = searchMain(page).getByRole('button', { name: 'Search syntax', exact: true }), expected = [...SYNTAX_HELP, SEARCH_HELP_NOTE];
     assert.equal(await page.locator('[data-state="intro"]').count(), 1); await help.click();
