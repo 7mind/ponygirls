@@ -516,6 +516,60 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       try assertEquals((sessions("a","needle"),sessions("b","needle")),(Set.empty[UUID],Set(f.shared,f.sharedRare))) finally s.enable("a")
       assertEquals(sessions("a","needle"),f.admitted)
     },
+    "specified: unit SD (the second deployment's line), the web's door, the member: the admission of a clause of the web's Search has a list of ids exactly where the clause has no field, and it is the agents' list, text and arguments, for each reader; under a field of each kind that an expression has, under a negated field and under fields joined by AND and by OR it has none; and it has no select for one session for any clause. So a clause without a field sends in way Index the statements that the agents' door sends without a filter, over the list, and its count and way Sessions read the clause's relation; a clause under a field sends in every way the statements of the relation, whose walk asks the relation for a row's session" -> { (s,f) =>
+      val form=stored(s); val module=retrieval(s)
+      /** The admission of the one clause of `typed`, and whether the clause has a field. */
+      def built(reader: String,typed: String): (Admission,Boolean) = {
+        val query=ArchiveQuery(typed,ArchiveSort.LastTimestamp,SortDirection.Desc,None,10,true)
+        val clause=ArchiveClauses.route(query,ArchiveExpression.parse(typed)) match { case ClauseRoute.Clauses(List(one)) => one; case other => fail(s"$reader, `$typed`: not one clause: $other") }
+        (s.archiveIndex.admitted(reader,clause.filter),clause.filter!=ArchiveExpression.True)
+      }
+      // The texts of a clause: by meaning, and in hybrid mode with a word, under the web's reach of the word leg.
+      val texts=List(semantic,hybrid("needle").copy(reach=WordReach.Every))
+      def said(text: PieceText): String = s"${text.mode}, ${text.words.fold("no word")(_ => "a word")}"
+      def begins(statement: SearchStatement,relation: SearchStatement): Boolean = statement.sql.startsWith(s"WITH ${relation.sql},") && statement.args.startsWith(relation.args)
+      for(reader <- List("a","b","c"); typed <- List("needle","mode:semantic needle","needle NOT copper")) {
+        val label=s"$reader, `$typed`"
+        val (web,fielded)=built(reader,typed)
+        assertEquals(fielded,false,label)
+        val agents=admission(s,reader).ids.getOrElse(fail(s"$reader: the agents' admission without a filter and a scope has no list of ids"))
+        assertEquals(web.ids.map(list => (list.sql,list.args)),Some((agents.sql,agents.args)),s"$label: the list of ids, the agents' text and arguments")
+        assertEquals((web.session.isDefined,web.filtered,web.scope),(false,false,None),s"$label: no select for one session, no filter, no scope")
+        for(text <- texts; way <- List(VectorWay.Index,VectorWay.Sessions)) {
+          val statement=module.candidates(web,text,form,way)
+          assert(begins(statement,if(way==VectorWay.Index) agents else web.relation),s"$label, ${said(text)}, $way: the statement begins with ${if(way==VectorWay.Index) "the list of ids" else "the relation"}")
+          // From the vector leg on, a walk of the web's admission is the walk of the agents' admission of that text.
+          if(way==VectorWay.Index) assertEquals(statement.sql,module.candidates(admission(s,reader),text,form,way).sql,s"$label, ${said(text)}: the walk is the agents' walk of that text")
+        }
+        assert(module.count(web,form).sql.startsWith(s"WITH ${web.relation.sql}") && !module.count(web,form).sql.contains(agents.sql),s"$label: the count reads the relation")
+      }
+      // Under a field: a field of each kind (ArchivePredicate), a negated one, and fields joined by AND and by OR.
+      val fields=List("user:b","tag:wordtag","project:main","branch:main","producer:pi","model:m","yolo-profile:p","agent:main","format:pi","status:complete","status:unscheduled","after:2000-01-01T00:00:00Z","before:2100-01-01T00:00:00Z",
+        "NOT user:b","NOT project:main","project:main user:b","(project:main OR user:b)","NOT (project:main OR user:b)")
+      for(reader <- List("a","b"); field <- fields; typed <- List(s"$field needle",s"mode:semantic $field needle")) {
+        val label=s"$reader, `$typed`"
+        val (web,fielded)=built(reader,typed)
+        assertEquals(fielded,true,label)
+        assertEquals((web.ids,web.session.isDefined,web.filtered,web.scope),(None,false,true,None),s"$label: no list of ids, no select for one session, a filter, no scope")
+        for(text <- texts; way <- List(VectorWay.Index,VectorWay.Sessions)) {
+          val statement=module.candidates(web,text,form,way)
+          assert(begins(statement,web.relation),s"$label, ${said(text)}, $way: the statement begins with the clause's relation")
+          if(way==VectorWay.Index) assert(statement.sql.contains("CASE WHEN ch.session_id IN (SELECT a.id FROM admitted a) THEN ") && !statement.sql.contains("lineages") && !statement.sql.contains("lists AS MATERIALIZED("),
+            s"$label, ${said(text)}: the walk asks the relation for a row's session, and the statement has neither the list's lineages nor a bounded read")
+        }
+      }
+      // The fields above are of the twelve kinds that an expression has at this unit (ArchivePredicate), each as
+      // the kind it is meant to be; a kind that is added later is not found by this line and has to be named here.
+      def kinds(filter: ArchiveExpression): Set[String] = filter match {
+        case ArchiveExpression.Field(field) => Set(field.productPrefix)
+        case ArchiveExpression.And(left,right) => kinds(left)++kinds(right)
+        case ArchiveExpression.Or(left,right) => kinds(left)++kinds(right)
+        case ArchiveExpression.Not(nested) => kinds(nested)
+        case _ => Set.empty
+      }
+      assertEquals(fields.flatMap(field => kinds(ArchiveExpression.parse(s"$field needle").expression)).toSet,
+        Set("User","Tag","Project","Branch","Producer","Model","YoloProfile","Agent","Format","Status","After","Before"))
+    },
     "specified: unit AL (the admitted list), C1: the sessions that the statement of way Index has in admitted, without a filter and without a scope, are the sessions of the relation and of today's corpus, one row a session: by meaning, in hybrid mode without a word and with one; for each reader, with an owner's indexing off, with an owner disabled and with the reader disabled; and with an owner who is a member of another group alone, with a third user: nothing of that owner's is listed for the reader, is a candidate or is on the reader's page, by meaning and in hybrid mode with a word that the owner's pieces hold, and the third user, a member of both groups, has the sessions of both" -> { (s,f) =>
       val form=stored(s); val module=retrieval(s)
       /** The sessions `reader` is admitted to by the relation: those of today's corpus and, one row a session,

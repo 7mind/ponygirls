@@ -555,6 +555,57 @@ abstract class ArchiveClauseSearchCases(form: SpaceForm) extends munit.FunSuite 
       }
     }
   }}
+
+  test("unit SD (the second deployment's line), who may be found under a field whose leg walks the index: where the pieces under a clause's field are more than the exact bound the clause is counted and then walked through the vector index, and its rows are those of the same request ranked exactly through its sessions: the field's sessions and no other, each counted once. A session of the reader's own outside the field is no row and is not counted, although each of its pieces holds the word and lies nearer the query than every piece under the field, and although the same text without the field finds it, by meaning first; under a project, under a user and under a negated project, by meaning and in the default mode") { database { s =>
+    // The case's pieces lie on a spiral around the query's vector, evenly over a cap of 1.3 rad, in the order of
+    // their places (PieceArchive's arrangement, on which a walk of either stored form returns its window): the
+    // piece of a smaller place is the nearer.
+    val places=beyondWindow+5+2*SearchPolicy.candidatesPerLeg
+    def placed(place: Int): List[Double] = {
+      val theta=1.3/math.sqrt(places.toDouble)*math.sqrt(place.toDouble); val turn=place*2.399
+      List(math.cos(theta),math.sin(theta)*math.cos(turn),math.sin(theta)*math.sin(turn))
+    }
+    /** A session of `owner` in `project`, of one message, with `pieces` pieces at the places from `first` on. Each
+      * piece holds the word, and each has a text of its own: in a space of the form `text` an owner's pieces of
+      * one text share one vector. No metadata value of the head holds the word. */
+    def worded(owner: String,title: String,project: String,first: Int,pieces: Int): UUID = {
+      val session=s.archive.ingest(owner,head(title,List(s"needle, the one message of the session $title of this case"),project)).sessionId
+      val taken=claim(s,owner); assertEquals(taken.sessionId,session)
+      s.storePublication(taken,List.tabulate(pieces) { index =>
+        val text=s"needle $title $index"
+        IndexedChunk(Chunk(UUID.randomUUID(),session,text,passage,Nil,List(Span("m0",0,text.length)),0.0),placed(first+index))
+      })
+      session
+    }
+    // Outside every field of the case: the reader's own, in another project, more pieces than a window, the nearest.
+    val outside=worded("a","outside","other",1,beyondWindow)
+    // Under `project:rare`: a few pieces of the reader's own, and twice a window of an owner whom the reader may
+    // read. Under `user:b` the second alone, so that the first is outside that field and nearer than all of it.
+    val own=worded("a","own","rare",beyondWindow+1,5)
+    s.share("b","a")
+    val theirs=worded("b","their","rare",beyondWindow+6,2*SearchPolicy.candidatesPerLeg)
+    // The exact bound of the walking door is below the pieces under each field; the product's is above them.
+    val walking=SemanticLegBudget.production.copy(exactScanChunks=100)
+    door(s,budget=walking) { walked => door(s) { ranked =>
+      for(mode <- List("","mode:semantic ")) {
+        // Without a field the same text finds the session outside: it is the reader's, and by meaning the first.
+        val unfielded=ids(searched(walked.index,card(s"${mode}needle")))
+        assert(unfielded.contains(outside) && (mode.isEmpty || unfielded.headOption.contains(outside)),s"`${mode}needle`: the session outside the fields is found, by meaning first: $unfielded")
+        for((field,under) <- List("project:rare" -> List(own,theirs),"user:b" -> List(theirs),"NOT project:other" -> List(own,theirs))) {
+          val typed=s"$mode$field needle"
+          val (found,sent)=walked.sent(searched(walked.index,card(typed)))
+          assertEquals(clauseStatements(sent),List("count","index"),s"`$typed`: the count, and then the walk through the vector index, whole in its first pass")
+          val (exact,exactly)=ranked.sent(searched(ranked.index,card(typed)))
+          assertEquals(clauseStatements(exactly),List("count","sessions"),s"`$typed`, under the product's budget: the count, and then the exact ranking")
+          assertEquals((ids(found).toSet,found.page.total),(under.toSet,under.size.toLong),s"`$typed`: the sessions under the field and no other, each counted once")
+          assertEquals((ids(found).toSet,found.page.total),(ids(exact).toSet,exact.page.total),s"`$typed`: the walk's rows and total are the exact ranking's")
+          // By meaning a session's score is its nearest piece's, which a full window of either way holds: one order.
+          if(mode.nonEmpty) assertEquals(ids(found),ids(exact),s"`$typed`: the walk's rows in the exact ranking's order")
+          assert(!ids(found).contains(outside),s"`$typed`: the session outside the field is no row")
+        }
+      }
+    }}
+  }}
 }
 class ArchiveClauseSearchTest extends ArchiveClauseSearchCases(SpaceForm.Text)
 class ArchiveClauseSearchPieceTest extends ArchiveClauseSearchCases(SpaceForm.Piece)
