@@ -15,9 +15,9 @@ private[mongodb] final class MongoStagedFixture(store: MongoStore, profile: Retr
   private val Prefix = "policy/"
   private val Owner = "owner"
   private val documents = PreferenceDocuments(collection, Prefix, TestPreferences.key, initial.allowed)
-  private val left = index("left")
-  private val right = index("right")
-  private def index(side: String): MongoRetrieval = new MongoRetrieval(s"$fixture-$side", Some(profile), window, Some(documents), RetrievalLimits.production, RetrievalLayout.Manifest)
+  private val left = index("left", profile)
+  private val right = index("right", profile)
+  private def index(side: String, serving: RetrievalProfile): MongoRetrieval = new MongoRetrieval(s"$fixture-$side", Some(serving), window, Some(documents), RetrievalLimits.production, RetrievalLayout.Manifest)
   private def keys(index: MongoRetrieval): StagedKeys = new StagedKeys(index.ns)
   store.direct.ensure(collection, Nil)
   store.write { unit => caller(unit).set(initial) }
@@ -43,8 +43,11 @@ private[mongodb] final class MongoStagedFixture(store: MongoStore, profile: Retr
   // A range can disappear before its origin. Remember the address while the range is still there
   // so hasPart observes the physical part rather than the parent manifest's reachability.
   private val origins = scala.collection.concurrent.TrieMap.empty[String, String]
-  def unit[A](work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = store.write { unit =>
-    MongoRetrieval.joint(unit, Vector(left, right)) { views =>
+  def unit[A](work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = jointly(right)(work)
+  override def withTargetProfile[A](serving: RetrievalProfile)(work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A =
+    jointly(index("right", serving))(work)
+  private def jointly[A](target: MongoRetrieval)(work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = store.write { unit =>
+    MongoRetrieval.joint(unit, Vector(left, target)) { views =>
       val result = work(views(0), views(1), caller(unit))
       if (unit.wrote) Vector(left, right).foreach { index =>
         val query = StagedKeys.prefix(s"r/${index.ns}/").projected(Doc("origin" -> Doc.int(1)))
@@ -59,6 +62,7 @@ private[mongodb] final class MongoStagedFixture(store: MongoStore, profile: Retr
   def maxSealSteps(logicalPieces: Int): Int = logicalPieces + 128
   def maxCollectionSteps: Int = 128
   def descriptionPagePairs: Int = StagedView.PageRows
+  override def publishedVectorPagePieces: Int = StagedView.PageRows
   def hasDescriptionPage(token: DescriptionToken, first: Int): Boolean = store.read { unit =>
     val key = new StagedKeys(Keys.base64(token.namespace))
     val rows = unit.in(Staged)

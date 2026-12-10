@@ -48,13 +48,13 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
     if (plan.predicate != Predicate.NoChunks) {
       scan.selected(false, None, Set.empty, request.sourceOrder, SourceOrder.Encoded).foreach { (_, source) =>
         val best = new Top[Piece](request.perSource)(using wordOrder)
-        val retained = new Top[Piece](request.perSource)(using wordOrder)
+        val retained = new Top[Piece](WordCandidates.PerSession)(using Ordering.by(_.tie))
         var seen = 0
-        scan.pieces(source.head, plan.effective) { (n, id, analyzed) =>
+        scan.pieces(source.head, plan.effective) { (n, tie, id, analyzed) =>
           LexicalRule.evaluate(plan, analyzed()).foreach { credit =>
-            val piece = Piece(source, n, id, Some(credit), None, excluded = false)
+            val piece = Piece(source, n, tie, id, Some(credit), None, excluded = false)
             if (!bounded || matches < WordCandidates.LexicalLimit) best.add(piece)
-            if (bounded && seen < WordCandidates.PerSession) retained.add(piece)
+            if (bounded) retained.add(piece)
             seen += 1
             matches += 1L
             if (bounded && matches == WordCandidates.LexicalLimit.toLong + 1L) full.clear()
@@ -63,7 +63,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
         if (seen > 0) {
           total += 1L
           if (!bounded || matches <= WordCandidates.LexicalLimit) full.add(best.ordered)
-          if (bounded) first.add(retained.ordered)
+          if (bounded) first.add(retained.ordered.sorted(using wordOrder).take(request.perSource))
         }
       }
     }
@@ -90,11 +90,12 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
         // The manifest supplies the expected slots even when an entire vector page is missing.
         if (request.scan == RankRequest.SemanticScan.Completed && found.exists(_.isNaN)) incomplete()
       }
-      val first = if (request.window == SemanticWindow.Sources) distances.flatMap(closest) else None
-      scan.pieces(source.head, plan.exists(_.effective) || exclusions.nonEmpty) { (n, id, analyzed) =>
+      val perSource = Option.when(request.window == SemanticWindow.Sources)(new Top[Piece](1)(using vectorOrder))
+      val vectorCut = perSource.getOrElse(nearest)
+      scan.pieces(source.head, plan.exists(_.effective) || exclusions.nonEmpty) { (n, tie, id, analyzed) =>
         val distance = distances.map(_(n)).filterNot(_.isNaN)
-        val piece = Piece(source, n, id, None, distance, excluded = false)
-        val takeVector = distance.nonEmpty && (request.window == SemanticWindow.Chunks || first.contains(n)) && nearest.accepts(piece)
+        val piece = Piece(source, n, tie, id, None, distance, excluded = false)
+        val takeVector = distance.nonEmpty && vectorCut.accepts(piece)
         val probe = plan.exists(_.effective) && (!bounded || wordMatches <= WordCandidates.HybridLimit)
         val word = if (takeVector || probe) plan.flatMap(LexicalRule.evaluate(_, analyzed())) else None
         if (probe && bounded && word.nonEmpty) {
@@ -106,10 +107,11 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
         val takeWord = probe && wordEligible && words.accepts(scored)
         if (takeVector || takeWord) {
           val candidate = scored.copy(excluded = exclusions.exists { term => time.check(); LexicalRule.matches(term, analyzed()) })
-          if (takeVector) nearest.add(candidate)
+          if (takeVector) vectorCut.add(candidate)
           if (takeWord) words.add(candidate)
         }
       }
+      perSource.foreach(_.ordered.foreach(nearest.add))
     }
     val legRows = nearest.size.toLong
     request.scan.requireComplete(expected, legRows, perLeg)
@@ -126,7 +128,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
           word + vectorRanks.get(piece.tie).fold(0.0)(CandidatePolicy.reciprocal)
         }
         piece -> score
-      }.sortBy { (p, score) => (if (request.mode == Semantic) p.distance.get else -score, p.ordinal, p.id) }
+      }.sortBy { (p, score) => (if (request.mode == Semantic) p.distance.get else -score, p.tieOrdinal, p.id) }
         .take(request.perSource)
     }.toVector.sortBy { group => val (p, score) = group.head; (-score, p.source.key) }
     val page = request.page match {
@@ -157,7 +159,7 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
         val admitted = if (holds(0)) clauses.filter(c => holds(c.index + 1)) else Vector.empty
         val lowest = mutable.Map.empty[Int, MemberMatch]
         val vetoed = mutable.BitSet.empty
-        if (admitted.nonEmpty) scan.pieces(source.head, analysis = true) { (n, id, doc) =>
+        if (admitted.nonEmpty) scan.pieces(source.head, analysis = true) { (n, _, id, doc) =>
           admitted.foreach { clause =>
             time.check()
             val seeking = !lowest.contains(clause.index)
@@ -181,26 +183,19 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, views: Retr
 }
 
 private[mongodb] object RetrievalRanking {
-  private final case class Piece(source: RankingScan.Selected, ordinal: Int, id: String, word: Option[Long],
+  private final case class Piece(source: RankingScan.Selected, ordinal: Int, tieOrdinal: Long, id: String, word: Option[Long],
     distance: Option[Double], excluded: Boolean) {
-    def tie: (String, Int, String) = (source.key, ordinal, id)
+    def tie: (String, Long, String) = (source.key, tieOrdinal, id)
     def credit: Long = word.getOrElse(0L)
   }
   private final case class Clause(index: Int, plan: TermPlan, excluded: Vector[TermPlan])
 
-  private val wordOrder = Ordering.by[Piece, (Long, (String, Int, String))](p => (-p.credit, p.tie))
-  private val vectorOrder = Ordering.by[Piece, (Double, (String, Int, String))](p => (p.distance.get, p.tie))
+  private val wordOrder = Ordering.by[Piece, (Long, (String, Long, String))](p => (-p.credit, p.tie))
+  private val vectorOrder = Ordering.by[Piece, (Double, (String, Long, String))](p => (p.distance.get, p.tie))
   private val lexicalGroupOrder = Ordering.by[Vector[Piece], (Long, String)](g => (-g.head.credit, g.head.source.key))
 
   private def incomplete(): Nothing = throw RetrievalError.unavailable(UnavailableReason.Incomplete)
-  private def closest(distances: Array[Double]): Option[Int] = {
-    var best = -1
-    distances.indices.foreach { n =>
-      if (!distances(n).isNaN && (best < 0 || distances(n) < distances(best))) best = n
-    }
-    Option.when(best >= 0)(best)
-  }
-  private def number(pieces: Vector[Piece]): Map[(String, Int, String), Int] =
+  private def number(pieces: Vector[Piece]): Map[(String, Long, String), Int] =
     pieces.iterator.zipWithIndex.map((p, i) => p.tie -> (i + 1)).toMap
   private def references(group: Vector[(Piece, Double)]): Iterator[RankedRef] =
     group.iterator.zipWithIndex.map { case ((piece, score), i) =>

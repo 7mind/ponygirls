@@ -2,7 +2,7 @@ package ponygirls.retrieval.mongodb
 
 import java.nio.charset.StandardCharsets.UTF_8
 import java.util.HexFormat
-import org.bson.{BsonDocument, BsonString, BsonValue}
+import org.bson.{BsonDocument, BsonNull, BsonString, BsonValue}
 import ponygirls.mongodb.{Doc, MongoFailure, Query, Stored}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.RuleId
@@ -96,13 +96,55 @@ private[mongodb] object StagedDocuments {
   def stageToken(value: StageToken): BsonDocument = Doc("namespace" -> Doc.text(value.namespace), "source" -> Doc.text(value.source),
     "incarnation" -> life(value.incarnation), "version" -> Doc.text(value.version), "id" -> Doc.text(value.id))
   def stageToken(s: Stored): StageToken = StageToken(s.text("namespace"), s.text("source"), life(s.nested("incarnation")), s.text("version"), s.text("id"))
-  def immutable(s: StageSpec): BsonDocument = Doc("rule" -> rule(s.rule), "mode" -> mode(s.mode), "count" -> Doc.int(s.chunkCount),
-    "owners" -> Doc.texts(s.owners.toVector.sorted), "admissionOwner" -> Doc.optional(s.admissionOwner)(Doc.text), "digest" -> Doc.text(s.contentDigest))
-  def attempt(s: StageSpec): BsonDocument = {
+  def vectors(identity: Stored): Option[ManifestMode.Vectors] = {
+    val bound = if (identity.document.containsKey("held")) mode(identity.nested("held"), "vectors") else mode(identity, "mode")
+    bound match {
+      case v: ManifestMode.Vectors => Some(v)
+      case ManifestMode.WordsOnly => None
+    }
+  }
+  def held(value: HeldPublication): BsonDocument = Doc("namespace" -> Doc.text(value.namespace), "source" -> Doc.text(value.source),
+    "incarnation" -> life(value.incarnation), "pin" -> pin(value.pin), "owners" -> Doc.texts(value.owners.toVector.sorted),
+    "admissionOwner" -> Doc.optional(value.admissionOwner)(Doc.text), "rule" -> rule(value.rule), "vectors" -> mode(value.vectors),
+    "count" -> Doc.int(value.chunkCount), "digest" -> Doc.text(value.contentDigest))
+  def held(value: Stored): HeldPublication = {
+    val binding = mode(value, "vectors") match {
+      case v: ManifestMode.Vectors => v
+      case _ => throw MongoFailure.stored(value.collection, "vectors")
+    }
+    HeldPublication(value.text("namespace"), value.text("source"), life(value.nested("incarnation")), pin(value.nested("pin")),
+      value.texts("owners").toSet, value.textOption("admissionOwner"), rule(value.nested("rule")), binding, value.int("count"), value.text("digest"))
+  }
+  def restoreSpec(token: StageToken, stage: Stored): Option[RestoreSpec] = {
+    val identity = stage.nested("identity")
+    Option.when(identity.document.containsKey("held")) {
+      val attempt = stage.nested("attempt")
+      val target = StageSpec(token.source, token.incarnation, token.version, Fields.nested(attempt, "expected").map(head),
+        authority(attempt.nested("authority")), rule(identity.nested("rule")), mode(identity, "mode"), identity.int("count"),
+        descriptionToken(attempt.nested("description")), identity.texts("owners").toSet, identity.textOption("admissionOwner"),
+        Option.when(attempt.document.containsKey("parent"))(pin(attempt.nested("parent"))), identity.text("digest"),
+        Fields.nested(attempt, "replaces").map(stageToken))
+      RestoreSpec(target, held(identity.nested("held")), attempt.text("checkpoint"))
+    }
+  }
+  def immutable(s: StageSpec, publication: Option[HeldPublication]): BsonDocument = {
+    val doc = Doc("rule" -> rule(s.rule), "mode" -> mode(s.mode), "count" -> Doc.int(s.chunkCount),
+      "owners" -> Doc.texts(s.owners.toVector.sorted), "admissionOwner" -> Doc.optional(s.admissionOwner)(Doc.text), "digest" -> Doc.text(s.contentDigest))
+    publication.foreach(p => doc.append("held", held(p)))
+    doc
+  }
+  def attempt(s: StageSpec, checkpoint: Option[String]): BsonDocument = {
     val doc = Doc("expected" -> Doc.optional(s.expected)(head), "authority" -> authority(s.authority),
       "description" -> descriptionToken(s.description), "replaces" -> Doc.optional(s.replaces)(stageToken))
     s.parent.foreach(p => doc.append("parent", pin(p)))
+    checkpoint.foreach(p => doc.append("checkpoint", Doc.text(p)))
     doc
+  }
+  def ordinal(piece: Stored): HeldOrdinal = Option(piece.document.get("legacyOrdinal")) match {
+    case None => HeldOrdinal.Dense
+    case Some(_: BsonNull) => HeldOrdinal.Legacy(None)
+    case Some(n) if n.isInt32 && n.asInt32().getValue >= 0 => HeldOrdinal.Legacy(Some(n.asInt32().getValue))
+    case _ => throw MongoFailure.stored(piece.collection, "legacyOrdinal")
   }
   def progress(p: StageProgress): BsonDocument = Doc("next" -> Doc.int(p.next), "digest" -> Doc.text(p.digest))
   def progress(s: Stored): StageProgress = StageProgress(s.int("next"), s.text("digest"))

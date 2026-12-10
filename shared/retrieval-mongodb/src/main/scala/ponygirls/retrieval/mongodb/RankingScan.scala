@@ -12,7 +12,7 @@ private[mongodb] trait RankingInput {
   def checkRule(): Unit
   def selected(publications: Boolean, only: Option[RetrievalProfile], attributes: Set[AttributeKey], order: SourceOrder,
     scanOrder: SourceOrder): Iterator[(Stored, RankingScan.Selected)]
-  def pieces(head: Head, analysis: Boolean)(visit: (Int, String, () => LexDoc) => Unit): Unit
+  def pieces(head: Head, analysis: Boolean)(visit: (Int, Long, String, () => LexDoc) => Unit): Unit
   def distances(selected: RankingScan.Selected, wanted: Array[Double]): Array[Double]
 }
 
@@ -138,7 +138,7 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
 
   /** Chunk slices are contiguous in manifest order, including across BSON batches. Decode the posting stream
     * only when a caller needs this piece's full plan. The identity is kept separately from the posting slices. */
-  def pieces(head: Head, analysis: Boolean)(visit: (Int, String, () => LexDoc) => Unit): Unit = {
+  def pieces(head: Head, analysis: Boolean)(visit: (Int, Long, String, () => LexDoc) => Unit): Unit = {
     val fields = Vector("pieces.n", "pieces.id") ++ Option.when(analysis)(s"pieces.${LexicalPages.Analysis}")
     var ordinal = -1
     var id = Option.empty[String]
@@ -147,7 +147,7 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
     def finish(): Unit = id.foreach { key =>
       time.check()
       lazy val decoded = if (analysis) LexicalPages.analysis(LexicalPages.slices(parts.iterator, LexicalPages.Analysis)) else EmptyDoc
-      visit(ordinal, key, () => decoded)
+      visit(ordinal, ordinal.toLong, key, () => decoded)
       parts.clear()
     }
     pages(Chunks, head.pages, fields, allowMissing = false).foreach { page =>

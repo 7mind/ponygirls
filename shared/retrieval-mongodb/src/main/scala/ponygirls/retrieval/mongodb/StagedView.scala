@@ -131,8 +131,8 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     None
   }
 
-  private final class Read(val time: ReadDeadline.Running) {
-    private val budget = new SearchBudget(index.searchLimits)
+  private final class Read(val time: ReadDeadline.Running, limits: SearchLimits) {
+    private val budget = new SearchBudget(limits)
     private def within(): Option[FiniteDuration] = time.remainingNanos.map { ns =>
       val left = ns.nanos
       if (left < 1.milli) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
@@ -159,7 +159,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
   }
   private def withRead[A](deadline: ReadDeadline = ReadDeadline.StoreDefault)(operation: Read => A): A = {
     val time = deadline.start()
-    time.run(operation(new Read(time)))
+    time.run(operation(new Read(time, index.searchLimits)))
   }
   private def metadataRoot(current: Stored, read: Read): Stored = {
     val root = read.row(current.text("meta")).filterNot(_.flag("retired")).getOrElse(incomplete())
@@ -360,12 +360,13 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
         metadata -> Selected(id, order.key(id), h.pin.version, pub, Head(root, current.nested("identity").int("count"), Vector.empty))
       }
     }
-    def pieces(head: Head, analyzed: Boolean)(visit: (Int, String, () => LexDoc) => Unit): Unit = {
-      val fields = Vector("chunk") ++ Option.when(analyzed)("analysis")
+    def pieces(head: Head, analyzed: Boolean)(visit: (Int, Long, String, () => LexDoc) => Unit): Unit = {
+      val fields = Vector("chunk", "legacyOrdinal") ++ Option.when(analyzed)("analysis")
       logical(read, head.id, 0, head.count, fields) { (slot, piece) =>
         if (ordinary) { candidates += 1L; read.candidateBounds(candidates) }
         lazy val doc = if (analyzed) required(analysis(piece)) else EmptyAnalysis
-        visit(slot, piece.text("chunk"), () => doc)
+        val tie = required(ordinal(piece)).at(slot).fold(Long.MaxValue)(_.toLong)
+        visit(slot, tie, piece.text("chunk"), () => doc)
       }
     }
     def distances(selected: Selected, wanted: Array[Double]): Array[Double] = {
@@ -382,7 +383,7 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
       distances
     }
   }
-  override private[mongodb] def rankingInput(scope: RetrievalScope, time: ReadDeadline.Running): RankingInput = new Scan(new Read(time), scope, ordinary = false)
+  override private[mongodb] def rankingInput(scope: RetrievalScope, time: ReadDeadline.Running): RankingInput = new Scan(new Read(time, index.searchLimits), scope, ordinary = false)
 
   override def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = withRead() { read =>
     import RetrievalMode.*
@@ -487,10 +488,49 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
     required(logical(read, rootId(current), first, count, Vector.empty) { (ordinal, p) =>
       val c = chunk(p)
       if (analysis(p) != LexicalRule.analyze(c.segments)) incomplete()
-      val v = checkedVector(p, binding(current)).map(_.iterator.map(_.toDouble).toList)
-      result += ManifestPiece(ordinal, c.id, StageProgress.pieceDigest(c, v), v.nonEmpty)
+      val v = checkedVector(p, vectors(current.nested("identity")).getOrElse(ManifestMode.WordsOnly)).map(_.iterator.map(_.toDouble).toList)
+      result += ManifestPiece(ordinal, c.id, HeldProgress.pieceDigest(RestorePiece(c, StagedDocuments.ordinal(p), v)), v.nonEmpty)
     })
     result.result()
+  }
+
+  override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors = {
+    val time = deadline.start()
+    time.run {
+      SourceAdmission.checkKey(id); valid(pin)
+      invalid(first >= 0 && (count > 0 || (first == 0 && count == 0)), "invalid held vector range")
+      if (count > PageRows) capacity()
+      val read = new Read(time, index.searchLimits.copy(bytes = index.searchLimits.bytes.min(PartBytes.toLong)))
+      read.binding()
+      required {
+        val current = read.row(keys.head(id)).filter(rootHead(_).pin == pin)
+          .getOrElse(throw RetrievalError("conflict", "held publication pin is not current"))
+        val incarnation = decodeLife(current.nested("incarnation"))
+        conflict(current.text("source") == id && incarnation.live && read.row(keys.life(id)).exists(decodeLife(_) == incarnation),
+          "held publication incarnation is not current")
+        val identity = current.nested("identity")
+        val attributed = owners(current)
+        conflict(attributed.nonEmpty, "named publication has no held attribution")
+        val binding = vectors(identity).getOrElse(throw RetrievalError("conflict", "named publication does not hold vectors"))
+        val size = identity.int("count")
+        val digest = identity.text("digest")
+        invalid(first.toLong + count <= size && (count > 0 || size == 0), "held vector range outside publication")
+        val attempt = StageToken(index.namespace, id, incarnation, pin.version, pin.id)
+        val stored = read.row(keys.stage(attempt)).getOrElse(incomplete())
+        if (rootId(current) != pin.id || stored.flag("retired") || stageToken(stored.nested("token")) != attempt ||
+          stored.nested("identity").document != identity.document || !Fields.nested(stored, "verified").exists(v =>
+            v.flag("sealed") && progress(v.nested("progress")) == StageProgress(size, digest))) incomplete()
+        val held = HeldPublication(index.namespace, id, incarnation, pin, attributed, identity.textOption("admissionOwner"),
+          rule(identity.nested("rule")), binding, size, digest)
+        time.run(HeldAccess.Export(held).requireProof(proof))
+        val pieces = Vector.newBuilder[PublishedVector]
+        logical(read, rootId(current), first, count, Vector("chunk", "vector", "legacyOrdinal")) { (slot, piece) =>
+          val components = checkedVector(piece, binding).getOrElse(incomplete())
+          pieces += PublishedVector(slot, piece.text("chunk"), ordinal(piece), components.iterator.map(_.toDouble).toList)
+        }
+        PublishedVectors(held, pieces.result())
+      }
+    }
   }
 
   override private[mongodb] def indexState(now: java.time.Instant, within: Option[FiniteDuration]): IndexState =
@@ -505,7 +545,8 @@ private[mongodb] class StagedView(index: MongoRetrieval, protected val snapshot:
       val filter = new Scope(scope, read, envelope = true)
       read.binding()
       val heads = headers(scope, SourceOrder.Utf8, read).filter(current =>
-        filter.eligible(current) && (corpus == ValueCorpus.Heads || read.consent(owners(current))))
+        filter.eligible(current) && ((corpus == ValueCorpus.Heads && !current.nested("identity").document.containsKey("held")) ||
+          read.consent(owners(current))))
       val roots = heads.map { current =>
         val root = metadataRoot(current, read)
         root.text("root") -> StagedValues.Root(current.id, root.int("count"))
