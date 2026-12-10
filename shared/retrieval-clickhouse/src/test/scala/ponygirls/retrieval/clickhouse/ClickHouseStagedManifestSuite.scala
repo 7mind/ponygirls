@@ -2,10 +2,9 @@ package ponygirls.retrieval.clickhouse
 
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
-import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, RecordingWire, Row, ServerSuite, UnitLimits, WriteView}
+import ponygirls.clickhouse.{Engines, RecordingWire, ServerSuite, UnitLimits}
 import ponygirls.retrieval.*
-import ponygirls.retrieval.contract.{ControlledFixtures, ManifestCallerRows}
-import ponygirls.storage.{StorageFailure, StorageFailureClass}
+import ponygirls.retrieval.contract.ControlledFixtures
 import ponygirls.retrieval.lexical.LexicalRule
 
 final class ClickHouseStagedManifestSuite extends ServerSuite {
@@ -21,7 +20,7 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
     val staged = new ClickHouseRetrieval(direct.namespace, None, 1, None, RetrievalLayout.Manifest)
     run(Engines.engine(db, Engines.Units).evalTap(_.createTables(direct.tables ++ staged.tables)).use { engine => IO.blocking {
       val old = direct.units(engine)
-      val next = staged.units(engine, Engines.Units)
+      val next = staged.units(engine)
       old.unit { u =>
         u.setAdmissionEnabled(account, true)
         u.setAdmissionEnabled(reader, true)
@@ -53,7 +52,7 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
     val at = ManifestWire.PairPagePairs
     val values = Vector.tabulate(at + 1)(n => ProjectionAttribute(ControlledFixtures.field, AttributeValue(ManifestWire.digit(n))))
     run(Engines.engine(db, Engines.Units).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
-      val store = staged.units(engine, Engines.Units)
+      val store = staged.units(engine)
       val token = store.unit { u =>
         val life = u.createIncarnation(source, Incarnation.Initial)(true)
         u.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Install("next", None, Set.empty), "pairs", metadata, values.size))
@@ -71,7 +70,7 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
     val offered = metadata.copy(audience = Set("a" * (118 * 1024)))
     val pair = ProjectionAttribute(ControlledFixtures.field, AttributeValue("v" * (16 * 1024)))
     run(Engines.engine(db, Engines.Units).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
-      val store = staged.units(engine, Engines.Units)
+      val store = staged.units(engine)
       val desc = store.unit { u =>
         val life = u.createIncarnation(source, Incarnation.Initial)(true)
         u.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Install("v", None, Set.empty), "prepare", offered, 2))
@@ -91,14 +90,13 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
     } })
   }
 
-  store.test("an understated budget refuses before mutation; an overstated budget cannot bypass engine admission") { db =>
+  store.test("the switch uses the current engine budget and refuses before mutation") { db =>
     val limits = Engines.Units.copy(rows = 4)
     val staged = new ClickHouseRetrieval("switch-limit", None, 1, None, RetrievalLayout.Manifest)
     val wire = new RecordingWire(db.wire())
     run(Engines.over(db, limits, wire).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
-      def joint[A](supplied: UnitLimits)(work: (RetrievalUnit, WriteView) => A): A =
-        engine.write(view => ClickHouseRetrieval.joint(view, supplied)(j => work(j.view(staged), view))).unsafeRunSync()
-      def unit[A](work: RetrievalUnit => A): A = joint(limits)((u, _) => work(u))
+      def unit[A](work: RetrievalUnit => A): A =
+        engine.write(view => ClickHouseRetrieval.joint(view)(j => work(j.view(staged)))).unsafeRunSync()
       val life = unit(_.createIncarnation(source, Incarnation.Initial)(true))
       def prepare(version: String, expected: Option[ManifestHead]): StageToken = {
         val root = unit(_.beginDescription(DescriptionSpec(source, life, DescriptionTarget.Install(version, expected, Set.empty), version, metadata, 0)))
@@ -108,11 +106,11 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
         assert(unit(_.sealStage(token, empty, 0)(Some(authority))).sealedVersion)
         token
       }
-      def refusesBeforeWrite(supplied: UnitLimits, token: StageToken, expected: Option[ManifestHead]): Unit = {
+      def refusesBeforeWrite(token: StageToken, expected: Option[ManifestHead]): Unit = {
         val sent = wire.requests.size
         val commits = wire.commits.size
         var caught = false
-        val error = intercept[RetrievalError](joint(supplied) { (u, _) =>
+        val error = intercept[RetrievalError](unit { u =>
           intercept[RetrievalError](u.installStage(token)(Some(authority)))
           caught = true
           assertEquals(u.manifestHead(source), expected)
@@ -125,31 +123,10 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
         assertEquals(unit(_.stageStatus(token)).installed, None)
       }
       val first = prepare("first", None)
-      refusesBeforeWrite(limits.copy(rows = 2), first, None)
       unit(_.installStage(first)(Some(authority)))
       val before = unit(_.manifestHead(source))
       val second = prepare("second", before)
-      refusesBeforeWrite(limits, second, before)
-      val caller = Row("test.switch", "caller", "uncommitted", Columns.empty)
-      val full = intercept[StorageFailure](joint(limits.copy(rows = 16)) { (u, view) =>
-        val pin = u.installStage(second)(Some(authority))
-        view.put(caller)
-        assertEquals(u.manifestHead(source).map(_.pin), Some(pin))
-      })
-      assertEquals(full.failureClass, StorageFailureClass.UnitTooLarge)
-      assertEquals(unit(_.manifestHead(source)), before)
-      assertEquals(unit(_.stageStatus(second)).installed, None)
-      assertEquals(engine.read(_.get(caller.kind, caller.key)).unsafeRunSync(), None)
-    } })
-  }
-
-  store.test("the contract fixture takes the configured unit limits, and production admits the documented switch budget") { db =>
-    val configured = Engines.config(db, Engines.Units.copy(rows = 31, bytes = 4L * 1024 * 1024))
-    run(ClickHouseEngine.resource(configured).evalTap(_.createTables(Nil)).use { engine => IO.blocking {
-      val fixture = new ClickHouseManifestFixture(db, engine, configured, ControlledFixtures.profile, 1,
-        ManifestCallerRows(Some(authority), true, 0L, Map.empty, Set.empty))
-      assertEquals(fixture.switchLimits, configured.units)
-      assertEquals(ManifestSwitchBudget.forUnit(fixture.switchLimits).rows, 30)
+      refusesBeforeWrite(second, before)
       assertEquals(ManifestSwitchBudget.forUnit(UnitLimits.production), ManifestSwitchBudget(16, 128, 16L * 1024 * 1024, 128L * 1024))
     } })
   }
@@ -160,7 +137,7 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
     val direct = new ClickHouseRetrieval("early-return", None, 1, policy)
     val staged = new ClickHouseRetrieval(direct.namespace, None, 1, None, RetrievalLayout.Manifest)
     run(Engines.over(db, Engines.Units, wire).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
-      staged.units(engine, Engines.Units).unit(_.createIncarnation(source, Incarnation.Initial)(true)).unsafeRunSync()
+      staged.units(engine).unit(_.createIncarnation(source, Incarnation.Initial)(true)).unsafeRunSync()
       if (visible) engine.read { view =>
         val index = direct.reads(view)
         val before = wire.requests.size
@@ -185,7 +162,7 @@ final class ClickHouseStagedManifestSuite extends ServerSuite {
     val policy = PreferenceRows("test.policy", "owners/", owner => { lookedUp = true; Names.digest(owner) }, "n1", "n2", defaultEnabled = true)
     val staged = new ClickHouseRetrieval("header-limit", None, 1, Some(policy), RetrievalLayout.Manifest)
     run(Engines.engine(db, Engines.Units).evalTap(_.createTables(staged.tables)).use { engine => IO.blocking {
-      val store = staged.units(engine, Engines.Units)
+      val store = staged.units(engine)
       val life = store.unit(_.createIncarnation(source, Incarnation.Initial)(true)).unsafeRunSync()
       val large = metadata.copy(audience = Set("x" * (129 * 1024)))
       val owners = Set(account)

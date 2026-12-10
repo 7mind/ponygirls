@@ -3,7 +3,7 @@ package ponygirls.retrieval.clickhouse
 import cats.effect.IO
 import cats.effect.unsafe.implicits.global
 import ponygirls.auth.{IndexingChoice, IndexingPolicy, IndexingPreference}
-import ponygirls.clickhouse.{ClickHouseEngine, Columns, EngineConfig, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, Columns, Engines, KeyRange, OwnedServer, ReadView, Row, StagedTable, StagedValue, TestDatabase, WriteView}
 import java.time.Instant
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, RetrievalProfile, RetrievalStore}
 import ponygirls.retrieval.contract.{Backend, BackendSuite, ManifestCapabilities, ManifestCallerRows, ManifestFixture}
@@ -32,11 +32,10 @@ private[clickhouse] object TestPreferences {
 /** ClickHouse through `ClickHouseRetrieval`: one engine over a database of the owned server, a unit of the engine for
   * each unit of work. Every index of the backend shares the database's `control` table, as the namespaces of a service
   * do. */
-private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine, manifestConfig: Option[EngineConfig]) extends Backend {
-  def this(db: TestDatabase, engine: ClickHouseEngine) = this(db, engine, None)
+private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engine: ClickHouseEngine) extends Backend {
   def manifestCapabilities: ManifestCapabilities = ClickHouseBackend.capabilities
   override def manifestFixture(profile: RetrievalProfile, window: Int, initial: ManifestCallerRows): ManifestFixture =
-    new ClickHouseManifestFixture(db, engine, manifestConfig.getOrElse(sys.error("missing fixture engine configuration")), profile, window, initial)
+    new ClickHouseManifestFixture(db, engine, profile, window, initial)
   private var created = Set.empty[StagedTable]
   private var opened = Set.empty[String]
   /** The namespaces that indexes were opened over since the last call. */
@@ -158,9 +157,8 @@ private[clickhouse] trait OnClickHouse extends BackendSuite {
   protected def clickhouse: ClickHouseBackend = synchronized {
     opened.getOrElse {
       val db = new TestDatabase(OwnedServer.required)
-      val config = Engines.config(db, Engines.Units)
-      val (engine, release) = ClickHouseEngine.resource(config).allocated.unsafeRunSync()
-      val started = (new ClickHouseBackend(db, engine, Some(config)), release)
+      val (engine, release) = ClickHouseEngine.resource(Engines.config(db, Engines.Units)).allocated.unsafeRunSync()
+      val started = (new ClickHouseBackend(db, engine), release)
       opened = Some(started)
       started
     }._1

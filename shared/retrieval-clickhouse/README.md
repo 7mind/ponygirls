@@ -17,8 +17,7 @@ index.migrate(engine): IO[Unit]                      // the namespace's rows at 
 index.migrate(view: WriteView, beyond): Option[String] // one unit of the same, inside a unit of the caller
 index.on(view: WriteView): RetrievalUnit             // inside the caller's unit of work
 index.reads(view: ReadView): RetrievalReads          // inside a unit of the caller that only reads
-index.units(engine): RetrievalStore                  // Direct; unit, read, claim, failureCode for the worker
-index.units(engine, config.units): RetrievalStore    // Manifest; the limits of this very engine
+index.units(engine): RetrievalStore                  // unit, read, claim, failureCode for the worker
 PreferenceRows(kind, prefix, key: String => String, enabled: String, epoch: String, defaultEnabled)
 ```
 
@@ -128,19 +127,16 @@ old ranges and pair pages from the answer, not necessarily from ClickHouse's sna
 The logical publication exists even for an incompatible or WordsOnly install,
 but only compatible vector installs participate in ordinary semantic/Hybrid search; its pending is always zero.
 
-Wrap a caller-owned writing unit as `engine.write(view => ClickHouseRetrieval.joint(view, config.units) { joint => … })`.
+Wrap a caller-owned writing unit as `engine.write(view => ClickHouseRetrieval.joint(view) { joint => … })`.
 Use `joint.view(index)` for every participating namespace and the **same** `view` for service, authority and
 preference rows. Authority probes must read that view and not mutate it; use monotonic per-owner preference
 epochs; register the service claim's commit-time lease with `view.relyOnLease` where applicable. All guards
 and pointers are decided in one engine slot: a newer preference, authority or caller commit invalidates the
 slot. Do not mix earlier writers that bypass these guards. Make the joint exit the writing unit's exit: no user
 code or catch between them. The scope restores its starting overlay and raises any caught port refusal;
-the caller's final authority update likewise must fail the unit on refusal. `units(engine, config.units).unit`
-supplies a scope automatically for a Manifest handle. In both paths the explicit limits **must** be the
-`EngineConfig.units` used to construct that engine. Understating them can refuse a switch that would fit,
-with `unavailable/capacity-exceeded` before the switch writes. Overstating them cannot authorize an oversized
-commit: the engine refuses `unit-too-large` and commits nothing, including caller writes. The carried-ranges
-unit will replace the explicit parameter with a read-only engine accessor. Bare `on(view)` can prepare or read, but a new install, prepared
+the caller's final authority update likewise must fail the unit on refusal. `units(engine).unit`
+supplies a scope automatically for a Manifest handle. Both paths use the writing view's configured engine
+budget; admission of the combined unit at engine commit still includes caller effects. Bare `on(view)` can prepare or read, but a new install, prepared
 refresh or purge outside a scope refuses `config`; a read-only replay of a still-current receipt is not a switch.
 On `outcome-unknown`, ask for the same incarnation, token/checkpoint or receipt, never issue a fresh switch to
 replace an unknown result. Do not retry using a different authority/policy fence without re-preparing.

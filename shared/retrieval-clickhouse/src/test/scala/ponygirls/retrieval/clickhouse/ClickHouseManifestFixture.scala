@@ -7,7 +7,7 @@ import ponygirls.clickhouse.*
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{ManifestCaller, ManifestCallerRows, ManifestFixture}
 
-private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engine: ClickHouseEngine, config: EngineConfig, profile: RetrievalProfile,
+private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engine: ClickHouseEngine, profile: RetrievalProfile,
   window: Int, initial: ManifestCallerRows) extends ManifestFixture {
   import ManifestWire.{get, given}
   private val owner = "owner"
@@ -16,7 +16,6 @@ private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engi
   private val preferencePrefix = callerKey + "/"
   private val pref = PreferenceRows(kind, preferencePrefix, Names.digest, "n1", "n2", defaultEnabled = true)
   private def index(): ClickHouseRetrieval = new ClickHouseRetrieval(UUID.randomUUID().toString, Some(profile), window, Some(pref), RetrievalLayout.Manifest)
-  val switchLimits: UnitLimits = config.units
   val left = index()
   val right = index()
   engine.createTables(left.tables).unsafeRunSync()
@@ -34,7 +33,7 @@ private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engi
     view.put(Row(kind, preferencePrefix + pref.key(owner), "", columns))
   }
   def unit[A](work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = engine.write { view =>
-    ClickHouseRetrieval.joint(view, switchLimits) { joint =>
+    ClickHouseRetrieval.joint(view) { joint =>
       val caller = new ManifestCaller {
         def get: ManifestCallerRows = getCaller(view)
         def set(value: ManifestCallerRows): Unit = ClickHouseManifestFixture.this.set(view, value)
