@@ -130,7 +130,7 @@ private[manure] object CatalogueSql:
   * those of the transactions these reads ran in before, row locks included. */
 private[manure] sealed abstract class PostgresView(c: Connection) extends MetadataReads:
   import Jdbc.*
-  private def readArtifact(r: ResultSet): Artifact = Artifact(
+  private[manure] def readArtifact(r: ResultSet): Artifact = Artifact(
     text(r,"id"),text(r,"name"),ArtifactKind.parse(text(r,"kind")),Visibility.parse(text(r,"visibility")),
     text(r,"created_by_user"),text(r,"created_by_token"),text(r,"created_at"),time(r,"created_at_s"),
     optional(r,"expires_at"),optionalTime(r,"expires_at_s"),UploadState.parse(text(r,"state")),
