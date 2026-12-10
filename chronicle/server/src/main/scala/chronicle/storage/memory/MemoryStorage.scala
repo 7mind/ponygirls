@@ -18,7 +18,7 @@ final class MemoryStorage private[chronicle] (state: MemoryArchive,config: Confi
   val raws: RawStore = rawsWithWindow(rawWindowBytes)
   val uploads: UploadStore = uploadsFor(config,uploadPolicy)
   def search: SearchIndex = state
-  private[chronicle] lazy val searchUnits: MemorySearchUnits = new MemorySearchUnits(state,catalog.preferred,clock)
+  private[chronicle] lazy val searchUnits: MemorySearchUnits = state.searchUnits(catalog.preferred)
   val embeddingStanding: EmbeddingStanding = new MemoryEmbeddingStanding(state)
   def archiveIndex: ArchiveIndex = state
   def epochs: AccessEpochs = state

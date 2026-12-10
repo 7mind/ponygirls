@@ -3,8 +3,8 @@ package chronicle
 import java.time.Instant
 import ponygirls.retrieval.*
 
-/** Do not let a retained retrieval view observe memory outside the archive lock or use a returned JDBC
-  * connection. In particular a read view is not a castable write view (MemoryRetrieval.Joint.view is writable). */
+/** Do not let retained views observe memory outside the archive lock or use a returned JDBC connection.
+  * A read view is not a castable write view (MemoryRetrieval.Joint.view is writable). */
 private[chronicle] object SearchUnitsViews {
   def scoped[A](work: Scope => A): A = {
     val scope=new Scope
@@ -14,10 +14,12 @@ private[chronicle] object SearchUnitsViews {
     private val thread=Thread.currentThread()
     private var open=true
     private[SearchUnitsViews] def end(): Unit = open=false
-    private def checked[A](view: A): A = {
+    private def check(): Unit =
       if(Thread.currentThread()!=thread || !open) throw new IllegalStateException("search unit view used outside its callback")
-      view
-    }
+    private def checked[A](view: A): A = { check(); view }
+    private val accounts=new SearchUnitsAccountViews(() => check())
+    def readAccount(view: AccountReading): AccountReading = accounts.read(view)
+    def writeAccount(view: AccountUnit): AccountUnit = accounts.write(view)
     def reads(view: RetrievalReads): RetrievalReads = new Reading(checked(view))
     def writes(view: RetrievalUnit): RetrievalUnit = new Writing(checked(view))
   }

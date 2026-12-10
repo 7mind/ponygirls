@@ -37,6 +37,8 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
 private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,vectorForm: MemoryVectorForm) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
   private val lock=new ReentrantLock()
   private val units=new MemoryUnit.Scope
+  private lazy val searchState=new MemorySearchUnits.State
+  private[memory] def searchUnits(profile: IndexProfile): MemorySearchUnits = new MemorySearchUnits(this,profile,clock,searchState)
   private def withLock[A](work: => A): A = {
     lock.lock()
     try work finally lock.unlock()

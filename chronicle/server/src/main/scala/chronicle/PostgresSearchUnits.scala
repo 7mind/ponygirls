@@ -19,17 +19,26 @@ private[chronicle] final class PostgresSearchUnits(db: Database,indexing: Indexi
 
   def read[A](work: (AccountReading,RetrievalReads,RetrievalReads) => A): A =
     readJoined((_,account,pieces,heads) => work(account,pieces,heads))
-  private[chronicle] def readJoined[A](work: (Connection,AccountReading,RetrievalReads,RetrievalReads) => A): A =
-    IndexedRead.transaction(db) { c =>
-      SearchUnitsViews.scoped(scope => work(c,accounts.reading(c),scope.reads(pieces.reads(c)),scope.reads(heads.reads(c))))
+  private[chronicle] def readJoined[A](work: (Connection,AccountReading,RetrievalReads,RetrievalReads) => A): A = {
+    val (answer,observed)=db.transaction { c =>
+      c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+      // Setting the isolation level does not establish a PostgreSQL snapshot; the epoch query does.
+      val observed=IndexedRead.epoch(c)
+      val answer=SearchUnitsViews.scoped(scope => work(c,scope.readAccount(accounts.reading(c)),scope.reads(pieces.reads(c)),scope.reads(heads.reads(c))))
+      (answer,observed)
     }
+    IndexedRead.verify(db,observed)
+    answer
+  }
 
   def write[A](work: (AccountUnit,RetrievalUnit,RetrievalUnit) => A): A =
     writeJoined((_,account,pieces,heads) => work(account,pieces,heads))
+  /** When touching a publication, take owner target and preference locks before Chronicle's source and job
+    * locks, and those before retrieval guards. The caller knows the owner and takes the locks in this order. */
   private[chronicle] def writeJoined[A](work: (Connection,AccountUnit,RetrievalUnit,RetrievalUnit) => A): A = db.transaction { c =>
     c.setTransactionIsolation(Connection.TRANSACTION_READ_COMMITTED)
     PostgresRetrieval.joint(c,List(pieces,heads)) { joint =>
-      SearchUnitsViews.scoped(scope => work(c,accounts.joined(c),scope.writes(joint.view(pieces)),scope.writes(joint.view(heads))))
+      SearchUnitsViews.scoped(scope => work(c,scope.writeAccount(accounts.joined(c)),scope.writes(joint.view(pieces)),scope.writes(joint.view(heads))))
     }
   }
 }

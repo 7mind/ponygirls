@@ -22,10 +22,13 @@ final class PostgresSearchUnitsTest extends SearchUnitsContract {
         def archive: SessionArchive = postgres
         val session: Session = seeded
         val profile=SearchUnits.profile(catalog.preferred)
-        def read[A](work: Reader[A]): A = units.readJoined { (c,account,pieces,heads) =>
+        def read[A](work: Reader[A]): A = readOn(units)(work)
+        def readFromAnotherHandle[A](work: Reader[A]): A = readOn(new PostgresSearchUnits(db,indexing))(work)
+        def readOn[A](handle: PostgresSearchUnits)(work: Reader[A]): A = handle.readJoined { (c,account,pieces,heads) =>
           work(new Rows(c),account,pieces,heads)
         }
         def write[A](work: Writer[A]): A = units.writeJoined { (c,account,pieces,heads) =>
+          OwnerTargets.read(c,owner,true)
           work(new Rows(c) with WritingRows {
             def switchRevision(): Unit =
               Check(Sql.exec(c,"UPDATE ch_sources SET revision=? WHERE id=?",session.previous,session.id)==1,"test","fixture head was not updated")
@@ -44,9 +47,9 @@ final class PostgresSearchUnitsTest extends SearchUnitsContract {
         }
         def observerAtBoundary(thread: Thread,inSnapshot: CountDownLatch): Unit = await(inSnapshot)
         def pauseBeforeFence[A](work: Reader[A])(hold: () => Unit): A = read { (rows,account,pieces,heads) =>
-          val answer=work(rows,account,pieces,heads)
+          // Commit the preference change before the callback has sent its first statement.
           hold()
-          answer
+          work(rows,account,pieces,heads)
         }
       })
     }

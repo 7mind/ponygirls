@@ -18,8 +18,9 @@ final class MemorySearchUnitsTest extends SearchUnitsContract {
         super.indexing()
       }
     }
-    val storage=new MemoryStorage(state,config,catalog,clock,UploadPolicy.production,
+    def handle()=new MemoryStorage(state,config,catalog,clock,UploadPolicy.production,
       RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,clock))
+    val storage=handle()
     storage.lifecycle.start(ArchiveDeclaration.of(config,catalog),_ => ())
     val seeded=seed(storage.archive,storage.mutations)
     run(new JointStore {
@@ -28,7 +29,9 @@ final class MemorySearchUnitsTest extends SearchUnitsContract {
       def archive: SessionArchive = storage.archive
       val session: Session = seeded
       val profile=SearchUnits.profile(catalog.preferred)
-      def read[A](work: Reader[A]): A = storage.searchUnits.readJoined { (archive,account,pieces,heads) =>
+      def read[A](work: Reader[A]): A = readOn(storage)(work)
+      def readFromAnotherHandle[A](work: Reader[A]): A = readOn(handle())(work)
+      def readOn[A](handle: MemoryStorage)(work: Reader[A]): A = handle.searchUnits.readJoined { (archive,account,pieces,heads) =>
         work(new Rows(archive),account,pieces,heads)
       }
       def write[A](work: Writer[A]): A = storage.searchUnits.writeJoined { (archive,account,pieces,heads) =>

@@ -44,10 +44,11 @@ abstract class SearchUnitsContract extends munit.FunSuite {
     def session: Session
     def profile: RetrievalProfile
     def read[A](work: Reader[A]): A
+    def readFromAnotherHandle[A](work: Reader[A]): A
     def write[A](work: Writer[A]): A
     /** Observe that the reader has either taken its snapshot or is excluded from it by the writer. */
     def observerAtBoundary(thread: Thread,inSnapshot: CountDownLatch): Unit
-    /** Pause after materializing the answer, but before reading the fresh epoch. */
+    /** Pause the reader at the store's revocation boundary, before its fresh epoch check. */
     def pauseBeforeFence[A](work: Reader[A])(pause: () => Unit): A
   }
   protected def fixture(run: JointStore => Unit): Unit
@@ -91,9 +92,9 @@ abstract class SearchUnitsContract extends munit.FunSuite {
   private def staged(f: JointStore): Staged = f.port.write((_,pieces,heads) => prepare(f,pieces,heads))
 
   private def change(f: JointStore,tokens: Staged): Writer[State] = (rows,account,pieces,heads) => {
+    account.accounts.indexing(IndexingService.Chronicle,indexing).setChoice(owner,IndexingChoice.Enable)
     rows.switchRevision()
     rows.joinMember()
-    account.accounts.indexing(IndexingService.Chronicle,indexing).setChoice(owner,IndexingChoice.Enable)
     Check(account.updated(disabled,account.credential(disabled).get,false),"test","fixture user was not updated")
     val piece=pieces.installStage(tokens.pieces)(Some(authority))
     val head=heads.installStage(tokens.heads)(Some(authority))
@@ -106,18 +107,33 @@ abstract class SearchUnitsContract extends munit.FunSuite {
   test("Chronicle rows, account rows and both installed heads are visible to the writer and commit together") { fixture { f =>
     val committed=f.write(change(f,staged(f)))
     assertEquals(f.read(inspect(f)),committed)
+    assertEquals(f.readFromAnotherHandle(inspect(f)),committed)
     assertEquals(f.archive.session(member,f.session.id).revision,committed.revision)
   }}
 
-  test("retrieval views are usable only in their callback; read views do not expose writes") { fixture { f =>
+  test("account and retrieval views are restricted to their callback and thread") { fixture { f =>
     val source=f.session.id.toString
-    val readAgain=f.port.read { (_,pieces,heads) =>
+    val (readAgain,accountAgain,reads)=f.port.read { (account,pieces,heads) =>
       assert(!pieces.isInstanceOf[RetrievalUnit] && !heads.isInstanceOf[RetrievalUnit])
-      () => pieces.manifestHead(source)
+      val accounts=account.accounts
+      val (_,other)=UploadHooks.started("search-units-account-view") { scala.util.Try(accounts.tokens(owner)) }
+      assert(UploadHooks.outcome(other).failed.toOption.exists(_.isInstanceOf[IllegalStateException]))
+      (() => pieces.manifestHead(source),() => account.enabled(owner),accounts)
     }
-    val writeAgain=f.port.write((_,_,heads) => () => heads.createIncarnation(source,Incarnation.Initial)(true))
+    val (writeAgain,accountUnit,store,sessions,preferences)=f.port.write { (account,_,heads) =>
+      val store=account.accounts
+      (() => heads.createIncarnation(source,Incarnation.Initial)(true),account,store,
+        store.sessions(() => Vector.empty),store.indexing(IndexingService.Chronicle,indexing))
+    }
     intercept[IllegalStateException](readAgain())
+    intercept[IllegalStateException](accountAgain())
+    intercept[IllegalStateException](reads.tokens(owner))
     intercept[IllegalStateException](writeAgain())
+    intercept[IllegalStateException](accountUnit.shared(owner))
+    intercept[IllegalStateException](store.tokens(owner))
+    intercept[IllegalStateException](sessions.sessionOwner("retained subview"))
+    intercept[IllegalStateException](sessions.retained(owner))
+    intercept[IllegalStateException](preferences.get(owner))
     assertEquals(f.port.read((_,_,heads) => heads.incarnation(source)),Incarnation.Initial)
   }}
 
