@@ -812,6 +812,52 @@ abstract class NarrowFilterLegCases(form: SpaceForm) extends munit.FunSuite {
       }
     }
   )
+
+  // ---- The completion's bound ----
+
+  private val crowded=1200
+  /** Two sessions of owner `c`, each of a batch of the vector index's scan and the nearest to `east`, as `hidden` of
+    * the states; and behind them three sessions of reader `a`, of 400 pieces each, each piece with a text and a
+    * vector of its own: 1,200 pieces, more than the limit of a first count, of which a pass that ends with its
+    * first batch reaches none. */
+  private def crowd(s: PostgresStore): List[UUID] = {
+    val batch=CandidatePolicy.efSearch; val each=crowded/3
+    (0 until 2).foreach(n => publish(s,"c",thread(s"hidden $n","main",batch),0.002+0.125*n,0.125/batch))
+    val wide=List.tabulate(3)(n => publish(s,"a",thread(s"wide $n","wide",each),0.3+0.1*n,0.1/each))
+    s.db.transaction { c => Sql.exec(c,"ANALYZE"); () }
+    wide
+  }
+
+  cases("the crowd",crowd)(
+    "unit MF (the medium filter), the completion's bound through the port (unit SD, the coordinator's ruling 3): the count that follows the second pass goes one piece past the completion's bound, and it decides: of a reader's 1,200 pieces behind a crowd on which both passes spend their scan, under a completion's bound of 1,200 the leg is ranked exactly in a third execution, and under a bound of 1,199 the request is refused unavailable as incomplete and nothing is ranked; for the list and for a search in a column's order" -> { (s,wide) =>
+      // Both passes end after one batch of the scan, which holds pieces of the crowd alone. The exact bound (50) is
+      // below the reader's 1,200 pieces, so the leg is walked twice and its set is counted twice: up to the first
+      // count's limit, and after the second pass up to one piece past the completion's bound.
+      def starved(completed: Int): SemanticLegBudget = SemanticLegBudget.production.copy(firstScanTuples=1,secondScanTuples=1,exactScanChunks=50,completedScanChunks=completed)
+      val first=SemanticLeg.visibleCap(starved(crowded)).toLong
+      assertEquals(first,SearchPolicy.candidatesPerLeg+1L,"the first count's limit, which is below the reader's pieces")
+      for(search <- List(false,true)) {
+        val route=if(search) "a search in a column's order" else "the list"
+        val request=Request("a","mode:semantic needle",east,search)
+        /** Under a completion's bound of `completed` pieces: what the request is answered (the sessions of its rows
+          * and its total; or its refusal), what it sent of its leg, and the number that each of its counts gives. */
+        def under(completed: Int): (Either[(String,String),(Set[UUID],Long)],List[String],List[Long]) = door(s,starved(completed)) { d =>
+          val (answer,sent)=d.executed(Try(request.send(d.index)).toEither.left.map { case refused: DomainError => (refused.code,refused.detail); case other => throw other })
+          (answer.map(page => (page.rows.map(_.head.id).toSet,page.total)),sequence(sent),sentBy(sent)._1.map(count => s.db.transaction(c => Sql.one(c,count.sql,bound(count)*)(_.getLong(1)).get)))
+        }
+        val (within,ranked,counted)=under(crowded)
+        assertEquals(within,Right((wide.toSet,3L)),s"$route: a visible set of the completion's bound, 1,200 pieces, is ranked exactly after the count that follows the second pass")
+        val (beyond,walked,recounted)=under(crowded-1)
+        assertEquals(beyond,Left(("unavailable",SemanticLeg.incompleteDetail)),s"$route: a visible set of one piece more than the completion's bound is refused as incomplete: the count that follows the second pass goes past the bound, and no set above it is ranked exactly")
+        // What was sent: the five settings, the first pass and its count, the second pass's two settings, that
+        // pass and its count; and the exact ranking where the set is within the bound.
+        val twice=List.fill(5)("set")++(if(search) List("drop","kept index","rows","count","set","set","drop","kept index","rows","count") else List("index","count","set","set","index","count"))
+        val exact=if(search) List("drop","kept exact","rows") else List("exact")
+        assertEquals((ranked,counted),(twice++exact,List(first,crowded.toLong)),s"$route, a bound of 1,200: the passes, and what the two counts give")
+        assertEquals((walked,recounted),(twice,List(first,crowded.toLong)),s"$route, a bound of 1,199: the passes, and what the two counts give")
+      }
+    }
+  )
 }
 class NarrowFilterLegTest extends NarrowFilterLegCases(SpaceForm.Text)
 class NarrowFilterLegPieceTest extends NarrowFilterLegCases(SpaceForm.Piece)
