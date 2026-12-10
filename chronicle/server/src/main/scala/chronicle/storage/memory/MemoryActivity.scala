@@ -7,12 +7,9 @@ import java.time.{Clock,Instant}
 import java.time.temporal.ChronoUnit
 import java.util.UUID
 
-/** The in-memory archive as its Activity index reads it, in one reading (MemoryArchive.activityReading): its queue, and what
-  * the queue's snapshot leaves out and Activity lists: every job's row (the code of its last failure, its completed
-  * windows), the stage of the jobs' last failures, every stored revision as it was ingested (a purged source has none) and
-  * the revision each source has published. */
-final case class ActivityJobReading(error: Option[String],completed: Int)
-final case class ActivityReading(queue: QueueSnapshot,jobs: Map[UUID,ActivityJobReading],stages: Map[UUID,IndexingStage],revisions: Map[(UUID,Int),IngestRequest],published: Map[UUID,Int])
+private[memory] final case class ActivityJobReading(error: Option[String],completed: Int,stage: Option[IndexingStage])
+private[memory] final case class ActivityReading(queue: QueueSnapshot,viewer: QueueSnapshot.Owner,heads: Map[UUID,String],
+    jobs: Map[UUID,ActivityJobReading],revisions: Map[(UUID,Int),IngestRequest],published: Map[UUID,Int],reports: List[(CollectorProgressUpdate,Instant)])
 
 /** Activity over the in-memory archive: the reads of PostgresActivity over what MemoryArchive
   * keeps, each over one reading of the archive and judged at the instant of `clock`, the index's own, as PostgresActivity
@@ -23,55 +20,39 @@ final case class ActivityReading(queue: QueueSnapshot,jobs: Map[UUID,ActivityJob
   * ActivityMetadataCorpus). The claim-order reads add MemoryActivityQueue's view of the queue to them, as
   * PostgresActivity adds ActivityQueueSql's.
   *
-  * What PostgreSQL has and this index has not: the fence of the indexing revision around a read (IndexedRead; here one
-  * reading is the whole read), and timestamptz, which keeps microseconds where the archive keeps the instants it was
-  * given. */
-final class MemoryActivity(archive: MemoryArchive,collectors: CollectorProgressStore,catalog: IndexProfileCatalog,view: ActivityClaimOrderView,clock: Clock) extends ActivityEvaluation(clock) {
-  /** One reading of the archive with the viewing owner in it: the owner's authority (OwnerTargets.read), `unauthorized`
-    * unless the owner exists and is enabled, `unavailable` when its target is no profile the store has registered (the
-    * profiles of the archive's own catalog: the store's deployment registered them at its start). */
-  private def reading(owner: String): (ActivityReading,QueueSnapshot.Owner) = {
-    val read=archive.activityReading
-    val viewer=read.queue.owners.get(owner).filter(_.enabled).getOrElse(throw DomainError("unauthorized","owner disabled"))
-    Check(archive.knownProfiles(viewer.profile),"unavailable","index profile has no verified descriptor")
-    (read,viewer)
-  }
+  * One archive snapshot replaces PostgreSQL's indexed-read transaction. Collector receipt times have PostgreSQL's
+  * microsecond precision; job lease instants retain the precision the archive was given. */
+private[memory] final class MemoryActivity(archive: MemoryArchive,catalog: IndexProfileCatalog,view: ActivityClaimOrderView,clock: Clock) extends ActivityEvaluation(clock) {
   /** `heads` and `jobs` of ActivityMetadataCorpus with what PostgresActivity.jobPage joins to them: the viewer's live
     * sources, each under the collector of its head revision's namespace, and every job of theirs, of whatever revision and
     * profile, with its own revision's envelope and its read-side state (IndexedJobRead.effective: a Running attempt that
     * its owner's indexing no longer admits, off or in another indexing epoch, reads as parked: Queued, its charge
     * refunded, without its lease and its window counts). A source's published revision shows only while its owner's
     * indexing is on. */
-  private def corpus(read: ActivityReading,viewer: QueueSnapshot.Owner,now: Instant): ActivityRows = {
-    val reports=collectors.status(viewer.id)
-    val live=read.queue.rows.filter(row => row.owner==viewer.id && !row.tombstone)
-    val heads=live.map(row => row.job.source -> row.head).distinct.flatMap((source,head) => read.revisions.get((source,head)).map(request => source -> collector(request.source.collectorNamespace,reports))).toMap
-    val jobs=live.flatMap { row =>
+  private def corpus(read: ActivityReading,now: Instant): ActivityRows = {
+    val viewer=read.viewer
+    val jobs=read.queue.rows.filter(row => row.owner==viewer.id && !row.tombstone).map { row =>
       val job=row.job
-      for(collectorId <- heads.get(job.source); request <- read.revisions.get((job.source,job.revision))) yield {
-        val stored=read.jobs(job.id)
-        val stage=read.stages.get(job.id).map(value => IndexingFailureStage.parse(value.toString).getOrElse(throw DomainError("internal","invalid persisted failure stage")))
-        val parked=job.state==JobState.Running && (!viewer.allowed || ClaimRule.invalidated(job,viewer.indexingEpoch))
-        val info=if(parked) JobInfo(job.id,job.source,job.revision,JobState.Queued,math.max(job.attempts-1,0),stored.error,0,None,stage)
-          else JobInfo(job.id,job.source,job.revision,job.state,job.attempts,stored.error,stored.completed,job.total,stage)
-        val session=SessionInfo(ContentView(job.revision,None),job.source,viewer.id,row.head,read.published.get(job.source).filter(_ => viewer.allowed),request.metadata,request.source,request.completion,request.redacted)
-        listed(info,job.profile,job.revision==row.head,job.profile==viewer.profile,if(parked) None else job.until,now,collectorId,session,ArchiveProjection.latest(request.metadata,request.messages.iterator).map(_.toString))
-      }
+      val request=read.revisions((job.source,job.revision))
+      val stored=read.jobs(job.id)
+      val stage=stored.stage.map(value => IndexingFailureStage.parse(value.toString).getOrElse(throw DomainError("internal","invalid persisted failure stage")))
+      val parked=job.state==JobState.Running && (!viewer.allowed || ClaimRule.invalidated(job,viewer.indexingEpoch))
+      val info=if(parked) JobInfo(job.id,job.source,job.revision,JobState.Queued,math.max(job.attempts-1,0),stored.error,0,None,stage)
+        else JobInfo(job.id,job.source,job.revision,job.state,job.attempts,stored.error,stored.completed,job.total,stage)
+      val session=SessionInfo(ContentView(job.revision,None),job.source,viewer.id,row.head,read.published.get(job.source).filter(_ => viewer.allowed),request.metadata,request.source,request.completion,request.redacted)
+      listed(info,job.profile,job.revision==row.head,job.profile==viewer.profile,if(parked) None else job.until,now,read.heads(job.source),session,ArchiveProjection.latest(request.metadata,request.messages.iterator).map(_.toString))
     }
-    ActivityRows(heads.toList,jobs,reports)
+    ActivityRows(read.heads.toList,jobs,read.reports)
   }
-  /** The ordinary reads (PostgresActivity.reading): only of an owner whose target profile this deployment executes. */
-  protected def rows(owner: String,now: Instant): ActivityRows = {
-    val (read,viewer)=reading(owner)
-    catalog.resolve(viewer.profile)
-    corpus(read,viewer,now)
-  }
+  /** The ordinary reads also require a deployment that executes the stored target (PostgresActivity.reading). */
+  protected def rows(owner: String,now: Instant): ActivityRows =
+    corpus(archive.activityReading(owner,Some(catalog.knownProfiles)),now)
   /** The claim-order reads (PostgresActivity.claimReading): the owner's authority only (a retained target that this
     * deployment does not execute is no failure of the read), and an observation instant of microseconds, at which the
     * lease flags, the reasons, the candidates and the ranks are all judged. */
   private def claimReading(owner: String): (ActivityReading,MemoryActivityQueue,Instant) = {
-    val (read,viewer)=reading(owner); val now=clock.instant().truncatedTo(ChronoUnit.MICROS)
-    (read,new MemoryActivityQueue(read.queue,viewer,catalog.knownProfiles,view,now),now)
+    val read=archive.activityReading(owner,None); val now=clock.instant().truncatedTo(ChronoUnit.MICROS)
+    (read,new MemoryActivityQueue(read.queue,read.viewer,catalog.knownProfiles,view,now),now)
   }
   def claimOrderSummary(user: UserInfo): ActivityClaimOrderSummaryResult = {
     val (_,queue,now)=claimReading(user.id)
@@ -87,7 +68,7 @@ final class MemoryActivity(archive: MemoryArchive,collectors: CollectorProgressS
       case ActivityClaimOrderSort.JobClass => (ActivityOrder("",ActivityPositionKind.Text,true),row => queue.entry(row.job.id).job.bulk.flatMap(bulk => text(if(bulk) "bulk" else "fresh")))
       case ActivityClaimOrderSort.WaitingReason => (ActivityOrder("",ActivityPositionKind.Count,true),row => queue.entry(row.job.id).waiting.flatMap(reason => number(ActivityQueueSql.reasonOrder.indexOf(reason)+1L)))
     }
-    val page=jobPage(owner,q,expression,now,corpus(read,queue.viewer,now).jobs,Some(query.order),ordered)
+    val page=jobPage(owner,q,expression,now,corpus(read,now).jobs,Some(query.order),ordered)
     ActivityClaimOrderJobsResult(page,ActivityQueueSql.claimOrder(view.mode),page.jobs.map(row => queue.claimOrder(row.job.id)))
   }
 }

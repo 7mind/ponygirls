@@ -5,6 +5,19 @@ import scala.collection.mutable
 /** An undo snapshot belongs to one lock acquisition (or savepoint inside it). Capture before running work;
   * on refusal restore values without evaluating any more store logic. */
 private[memory] object MemoryUnit {
+  /** The archive owns one scope, used under its reentrant lock. A nested savepoint leaves the outer write open. */
+  final class Scope {
+    private var writing=false
+
+    def run[A](restore: => () => Unit)(work: => A): A = {
+      val outer=writing
+      writing=true
+      try MemoryUnit.run(restore)(work) finally writing=outer
+    }
+
+    def requireCommitted(): Unit = if(writing) throw new IllegalStateException("archive write is open")
+  }
+
   def run[A](restore: () => Unit)(work: => A): A =
     try work catch { case failure: Throwable => restore(); throw failure }
 

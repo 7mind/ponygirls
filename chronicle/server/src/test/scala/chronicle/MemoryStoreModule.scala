@@ -29,8 +29,5 @@ private[chronicle] object MemoryStoreModule extends ModuleDef {
   make[CollectorProgressStore].from((store: MemoryStorage) => store.collectors)
   make[StorageMaintenance].from((store: MemoryStorage) => store.maintenance)
   make[ModelsMount].fromValue(ModelsMount.Absent("this storage keeps no readings of the models"))
-  // The graph needs hints, but the memory archive does not yet supply them.
-  make[ExpressionHintIndex].from { (config: Config) =>
-    new DummyHints(HintTestData.Seed(Nil,Nil,Nil,config.users.filter(_.enabled).map(_.id),Set.empty,Set.empty)).index
-  }
+  make[ExpressionHintIndex].from((store: MemoryStorage) => store.hints)
 }
