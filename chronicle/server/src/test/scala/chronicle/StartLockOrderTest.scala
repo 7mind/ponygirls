@@ -337,6 +337,18 @@ final class StartLockOrderTest extends munit.FunSuite {
   // start: the read names the queue alone; a unit asks for its owner's lock while it has named no relation, then
   // reads the registry of the spaces, which only the first application of migration 044 locks, then names the
   // queue and its space's two tables, which a start locks only in the transaction that creates them.
+  //
+  // Unit FR (the filter's relation; FR.R6, ruling 1). The marking of superseded revisions adds transactions of its
+  // own, as the erasure does, and writes none of its statements into a transaction that existed: `tune` makes them
+  // for every session, behind its one transaction of that release, and the worker's retirement makes them for its
+  // claim's session, after everything else it does. A start locks ch_revision_info, ch_generations and ch_sources
+  // exclusively, in that order (StartLocks.tables), and holds each to its transaction's end: a marking names those
+  // three in that order, and its transaction names no other table that a start locks, so it waits for a start
+  // before it holds anything, or a start waits for it at the first of the three.
+  /** The statement of a marking, told among the recorded ones by the assignment that no other statement makes. */
+  private val marks="SET superseded=true"
+  /** The tables that a start locks which a marking's transaction names, in the order in which it first names them. */
+  private val marked=List("ch_revision_info","ch_generations","ch_sources")
   /** What a pass finds to do in each of its steps: a superseded range and a replaced generation that their workers
     * did not retire, a purged session, and an abandoned staged generation. */
   private def worked(f: Archive): Unit = {
@@ -361,14 +373,15 @@ final class StartLockOrderTest extends munit.FunSuite {
     ("retire",_.retire,Set(Nil,List("ch_sources","ch_generations"),List("ch_sources","ch_chunks","ch_search_chunks","ch_generations","ch_lineage_segments"),
       List("ch_chunks","ch_search_chunks","ch_sources","ch_generations","ch_lineage_segments"),List("ch_index_checkpoints","ch_jobs","ch_sources","ch_index_checkpoint_refs"))))
   for(form <- List(SpaceForm.Piece,SpaceForm.Text))
-  test(s"A10: a maintenance pass, on a space of the form ${form.toString.toLowerCase}: every transaction of its six steps that the release before the forms had asks for the tables that a start locks in the order of that release; the erasure adds transactions of its own to deletePurged and to retire and to no other step: its read of the queue names none of those tables, and a unit names the registry of the spaces alone, after it has asked for its owner's lock") { reading(form) { (store,db,transactions) =>
+  test(s"A10: a maintenance pass, on a space of the form ${form.toString.toLowerCase}: every transaction of its six steps that the release before the forms had asks for the tables that a start locks in the order of that release; the erasure adds transactions of its own to deletePurged and to retire and to no other step: its read of the queue names none of those tables, and a unit names the registry of the spaces alone, after it has asked for its owner's lock; the marking of superseded revisions adds transactions of its own to tune and to no other step, each of which names ch_revision_info, ch_generations and ch_sources in that order and no other of those tables") { reading(form) { (store,db,transactions) =>
     val f=new Archive(store)
     worked(f)
     transactions.taken()
     val pass=new PostgresMaintenance(db.maintenance,logstage.IzLogger())
     val units=steps.map { (name,step,pinned) =>
       step(pass).unsafeRunSync()
-      val (erasing,had)=transactions.taken().partition(_.exists(_.contains("ch_text_erasures")))
+      val (marking,others)=transactions.taken().partition(_.exists(_.contains(marks)))
+      val (erasing,had)=others.partition(_.exists(_.contains("ch_text_erasures")))
       val orders=had.map(StartLocks.named)
       val known=pinned.flatten
       assertEquals(orders.map(_.filter(known)).toSet,pinned,s"$name: the order of the tables that its transactions named at f906b4eb2, of ${orders.distinct.mkString("; ")}")
@@ -383,10 +396,29 @@ final class StartLockOrderTest extends munit.FunSuite {
         assertEquals(sent.take(asked).filter(_.contains("ch_")),Nil,s"$name: an erasing unit names no relation before it has asked for its owner's lock")
         assertEquals(sent.drop(asked+1).filter(_.contains("ch_")).map(_.contains("ch_embedding_spaces")).take(1),List(true),s"$name: the unit's first relation after the lock is the registry of the spaces")
       }
+      // The marking's own: in tune, which has rows to mark here (`worked` revises a session that it published), and
+      // in no other step.
+      assertEquals(marking.nonEmpty,name=="tune",s"$name: the markings of superseded revisions")
+      marking.foreach(sent => assertEquals(StartLocks.named(sent),marked,s"$name: a marking"))
       name -> asking.size
     }
     // A space of the form piece queues nothing, and no unit runs. On one of the form text the purge's keys meet
     // the first erasure of the pass, and those of the removed staged generation and of the retirements its second.
     assertEquals(units.map((name,count) => name -> (count>0)),steps.map((name,_,_) => name -> (form==SpaceForm.Text && (name=="deletePurged" || name=="retire"))))
+  }}
+
+  test("FR.R6: the marking of superseded revisions by the worker's retirement, on a space of the form piece, is a transaction of its own that names ch_revision_info, ch_generations and ch_sources in the order in which a start locks them, and no other table that a start locks; it marks the row below the published revision") { recorded { (f,transactions) =>
+    val session=f.first("a",steady(6)); drain(f.worker)
+    f.revise("a",session,steady(7))
+    transactions.taken()
+    drain(f.worker)
+    val marking=transactions.taken().filter(_.exists(_.contains(marks)))
+    assert(marking.nonEmpty,"the retirement sent no marking")
+    marking.foreach { sent =>
+      assertEquals(StartLocks.named(sent),marked,sent.mkString("; "))
+      // The transaction's own: no other statement of it names a relation of the archive.
+      assertEquals(sent.filterNot(_.contains(marks)).filter(_.contains("ch_")),Nil)
+    }
+    assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT revision FROM ch_revision_info WHERE session_id=? AND superseded ORDER BY revision",session)(_.getInt(1))),List(1))
   }}
 }
