@@ -2615,7 +2615,7 @@ retargeting's own statement and with a job's own read of a published decision, o
     head revision under that profile is Queued or Running (held and deferred ones included); and that job was not
     retried since a start or a rebuild last queued it. The session waits to be embedded again as it stands;
   - *waiting*: published under a profile of another embedding space, and not pending. A session that got a newer
-    revision since it was published, and a session whose job its owner retried (**Retry indexing job**, **Retry
+    revision since it was published, and a session whose job its owner retried (**Retry indexing**, **Retry
     failed**), is embedded again by the job of its head while that job is queued or running under the deployment's
     profile and its owner targets that profile: once the job has published, the session is embedded. No queued or
     running job of their head under the deployment's profile embeds the other waiting sessions, for example where
@@ -2844,7 +2844,7 @@ retargeting's own statement and with a job's own read of a published decision, o
     new revision is then published. Where an append adds a message to that very window (the last one of the
     published revision), the window is no longer of published content, and the annotation model is asked for it
     unless the lookup finds a verified decision.
-  - *What its owner can do.* **Retry indexing job** and **Retry failed** queue the job again with its run: it takes
+  - *What its owner can do.* **Retry indexing** and **Retry failed** queue the job again with its run: it takes
     the windows it had taken, fails at the same window with the same code, and asks no annotation model; its
     session stays a waiting one meanwhile, and no reader is refused for the retry. **Rebuild
     archive index** lets the annotation model decide again, for the owner's whole archive: it annotates and embeds
@@ -2858,7 +2858,7 @@ retargeting's own statement and with a job's own read of a published decision, o
     `unmatchedOwnCandidate` when the v1 profile id is given to the count ("The count before a change" above).
 - **A carried failure** is no error of its own: a job that had failed at a head ahead of its session's publication,
   or of a session never published, is written under the new profile with the error, the failure stage and the
-  attempts it had. Nothing runs until its owner retries it (**Retry indexing job**, **Retry failed**). What the
+  attempts it had. Nothing runs until its owner retries it (**Retry indexing**, **Retry failed**). What the
   retried job asks of the annotation model depends on the publication of its session under the job's annotation
   identity. Published so under another embedding space, as after a change: only a window that is not wholly of
   published content, and of those only where it finds no decision that a run had accepted ("The job of a session"
@@ -3700,8 +3700,8 @@ run" or "a run" without one of the two names is of an earlier run.
     relation named above, which joins each admitted session's generation and asks the owner's conditions once a
     session, is still what the count and the exact pass after a short walk hold, and what every statement under a
     scope holds that has the admitted sessions; and the check that precedes every search in those two
-    modes (whether a session that the index shows the reader is being embedded again after a change of the
-    embedding model) still asks the owner's conditions once a source.
+    modes (whether a session that the index shows the reader is *pending* after a change of the embedding
+    model: "What a reader is answered" above) still asks the owner's conditions once a source.
     Under a filter and without a scope the count and the exact pass hold that relation, with the filter. The
     statement of a walk there executes it in no semantic search, and in a hybrid search only for a text whose
     words together more than 10,000 word lists hold, or that has no indexable part: each row that the walk is
@@ -3715,15 +3715,16 @@ run" or "a run" without one of the two names is of an earlier run.
     two ways; the relation is not executed. Where more lists hold them, or the text has no indexable part, the
     statement builds the relation and reads in one of the two ways over it: through the word index with a test of
     each list row against the relation's ids, or through both indexes for the relation's sessions.
-    The list's sessions are that relation's in every state in which each published generation that is set names a
-    row of the generations, which every writer of the server keeps; the pointer itself has no constraint. In the
+    The list's sessions are those of the relation without a filter and a scope in every state in which each
+    published generation that is set names a row of the generations, which every writer of the server keeps; the
+    pointer itself has no constraint. In the
     other state the list holds such a source and the relation does not. No row of it is found with either; but the
     count that chooses between the two ways of reading the word lists (the word index where the search admits at
     least half of the sources whose published generation is set) counts it with the list, so the other way can be
     chosen there, for the same rows.
     Measured on production on 2026-12-09 for the reader who owns most sessions, as typed statements in three rounds
-    and not through the server: that relation of 22,980 sessions took 97 to 119 ms, and the list of the same
-    sessions' ids 4.9 to 5.2 ms.
+    and not through the server: the relation without a filter and a scope, of 22,980 sessions, took 97 to
+    119 ms, and the list of the same sessions' ids 4.9 to 5.2 ms.
     The exact pass of the `text` space also joined every reference by a hash that outgrew the role's 64 MB
     and wrote 393 MiB of temporary files a statement, the only statement of the rehearsal that did. The release before
     this one builds the count and the exact pass of a `piece` space over the same join (read in its code; it answered
