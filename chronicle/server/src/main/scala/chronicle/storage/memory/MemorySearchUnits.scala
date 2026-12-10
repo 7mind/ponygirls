@@ -8,8 +8,8 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
     state: MemorySearchUnits.State,afterMutation: (String,String) => Unit) extends SearchUnits {
   import MemoryRetrieval.Joint
   import state.{policy,rows}
+  private val pieces=MemoryRetrieval.manifest(SessionProjection.piecesNamespace,Some(SearchUnits.profile(profile)),SearchPolicy.candidatesPerLeg,rows,() => clock.instant(),Some(policy))
   private[memory] val publicationProfile=SearchUnits.profile(profile)
-  private val pieces=MemoryRetrieval.manifest(SessionProjection.piecesNamespace,Some(publicationProfile),SearchPolicy.candidatesPerLeg,rows,() => clock.instant(),Some(policy))
   private val heads=MemoryRetrieval.manifest(SessionProjection.headsNamespace,None,SearchPolicy.candidatesPerLeg,rows,() => clock.instant(),Some(policy))
   private def refresh(joint: Joint): Unit = joint.set(policy,archive.searchManifestPolicy)
 
@@ -53,12 +53,10 @@ private[chronicle] final class MemorySearchUnits private[memory] (archive: Memor
   private[chronicle] def writePublicationJoined[A](work: (PublicationPieces,AccountReading,RetrievalUnit,RetrievalUnit,PiecesPreparationJournal.Journal) => A): A =
     archive.committed {
       archive.accounts.read { account =>
-        rows.unit { joint =>
+        scopedRows { (joint,scope) =>
           refresh(joint)
-          SearchUnitsViews.scoped { scope =>
-            val (pieces,heads)=views(joint,scope)
-            work(archive.publicationPieces,scope.readAccount(account),pieces,heads,new MemoryPiecesPreparation(joint,state.preparation))
-          }
+          val (pieces,heads)=views(joint,scope)
+          work(archive.publicationPieces,scope.readAccount(account),pieces,heads,new MemoryPiecesPreparation(joint,state.preparation))
         }
       }
     }

@@ -94,7 +94,8 @@ private object PostgresPiecesPreparationFixture extends PiecesPreparationContrac
         case Step.Record => "INSERT INTO ch_pieces_preparation"
       }
       var calls=0
-      probe.statement=sql => if(sql.startsWith(selected)) {
+      // These writes can be part of a larger statement (insert and advance, or verify and seal).
+      probe.statement=sql => if(sql.contains(selected)) {
         calls+=1
         if(calls==nth) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
       }
