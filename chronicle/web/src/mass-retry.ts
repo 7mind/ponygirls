@@ -6,7 +6,11 @@ import type { RebuildCohort } from './reindex-status.ts';
   * `UnmatchedDecision.code`): a retry of such a job fails again at the same window, and a mass retry renews it. */
 export const UNMATCHED_DECISION = 'annotation-decision-unmatched';
 /** The cohort of a mass retry: the conversations that it renewed, under its request and its target profile. A mass
-  * retry that renewed none has no cohort (the server answers its status `not-found`): nothing is tracked or asked. */
+  * retry that renewed none has no cohort (the server answers its status `not-found`): nothing is tracked or asked
+  * for that request. The page's observation takes it for no new acceptance (useRebuildProgress), so the progress
+  * region of an earlier mass retry that the page still tracks stays: it names its own request and target profile
+  * and goes on reading its own cohort while that has pending conversations. A later mass retry that renews a
+  * conversation takes its place. */
 export function massRetryCohort(result: MassRetryResult): RebuildCohort | null {
   return result.counts.renewed > 0n ? { requestId: result.requestId, targetProfile: result.targetProfile, total: result.counts.renewed, kind: 'mass retry' } : null;
 }

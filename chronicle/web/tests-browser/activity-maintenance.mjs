@@ -565,13 +565,13 @@ try {
     await context.close();
   });
 
-  await rig.run('a mass retry that renews no conversation shows its result, no progress region, and reads no status', async () => {
+  await rig.run('a mass retry that renews no conversation shows its result and has no progress of its own: on a page that tracks no earlier one there is no progress region and no status is read', async () => {
     const { context, page, fixture } = await massScene(() => {});
     await applyMass(page); await massResult(page).waitFor();
     const id = calls(fixture, api.Operation_ApplyMassRetry)[0].requestId; assert.equal(fixture.massRetryExecutions, 1);
     assert.deepEqual(await massResult(page).locator('h3, p').allInnerTexts(), ['Mass retry applied', 'Server queued 1 indexing jobs: 1 as a plain retry, 0 to be annotated and embedded again (0 windows). This does not establish Complete job state or index publication.', `Target profile target-profile · request ${id}`, ...RESULT_NOTES]);
     await advanceClock(page, REINDEX_STATUS_POLL_MS * 3);
-    assert.equal(await massProgress(page).count(), 0, 'no progress region without a renewed conversation'); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 0, 'the request has no cohort: its status is never asked');
+    assert.equal(await massProgress(page).count(), 0, 'no progress region: the request renewed no conversation, and the page tracks no earlier mass retry'); assert.equal(calls(fixture, api.Operation_GetReindexStatus).length, 0, 'the request has no cohort and the page tracks no other: no status is asked');
     await context.close();
   });
 
@@ -775,6 +775,45 @@ try {
     assert.deepEqual(await card.getByRole('definition').allTextContents(), ['unknown', 'counted in the preview']); assert.equal(await massTrigger(unknown.page).isDisabled(), true); assert.equal(await card.getByRole('link').count(), 0);
     assert.equal(calls(unknown.fixture, api.Operation_PreviewMassRetry).length, 0);
     await unknown.context.close();
+  });
+
+  // Amendment 5, A5.1: "no progress is tracked and no status is asked" is of the request that renewed none, and of it alone.
+  await rig.run('a later mass retry that renews no conversation leaves the progress of an earlier one as it is: the region names the earlier request, its status alone is read, and the reads go on while it has a pending conversation', async () => {
+    // The owner has two current jobs: one failed for a stored decision that does not verify, the other queued.
+    const other = '00000000-0000-4000-8000-0000000000b2';
+    const { context, page, fixture } = await massScene(fixture => {
+      fixture.jobs = [...fixture.jobs, new api.JobInfo(other, '00000000-0000-4000-8000-0000000000b3', fixture.headRevision, api.JobState.Queued, 0, undefined, 0, undefined, undefined)];
+      unmatched(fixture, () => true); fixture.statusCounts = [0n, 0n, 0n, 1n];
+    });
+    // The first mass retry renews the one conversation: its cohort is tracked and read.
+    await applyMass(page); await massProgress(page).getByText('0 complete · 0 superseded · 0 failed · 1 pending', { exact: true }).waitFor();
+    const first = calls(fixture, api.Operation_ApplyMassRetry)[0].requestId;
+    const tracked = ['Mass retry progress', `Accepted mass retry ${first} · target profile target-profile`, 'Conversations to annotate again: 1. Acceptance is not completion; conversations that fail later are not added.', '0 complete · 0 superseded · 0 failed · 1 pending', WAITING, AS_OF_READ];
+    assert.deepEqual(await massProgress(page).locator('h3, p').allInnerTexts(), tracked);
+    await massCard(page).getByText('0 eligible', { exact: true }).waitFor();
+    // Then the other job fails with another code, and the owner's summary is read again: one current failed job.
+    const failed = job => job.id === other ? job.with({ state: api.JobState.Failed, attempts: 3, error: 'model-http' }) : job;
+    fixture.jobs = fixture.jobs.map(failed); fixture.activityJobs = fixture.activityJobs.map(row => row.job.id === other ? row.with({ job: failed(row.job), retryable: true }) : row);
+    await button(main(page), 'Refresh snapshots').click(); await massCard(page).getByText('1 eligible', { exact: true }).waitFor();
+    // The second mass retry, on the same page, re-queues that job and renews none: its result is shown under its own request.
+    await applyMass(page); await fixture.waitCall(api.Operation_ApplyMassRetry, 2);
+    const second = calls(fixture, api.Operation_ApplyMassRetry)[1].requestId; assert.notEqual(second, first);
+    await massResult(page).getByText(`Target profile target-profile · request ${second}`, { exact: true }).waitFor(); await massDialog(page).waitFor({ state: 'detached' });
+    assert.deepEqual(await massResult(page).locator('h3, p').allInnerTexts(), ['Mass retry applied', 'Server queued 1 indexing jobs: 1 as a plain retry, 0 to be annotated and embedded again (0 windows). This does not establish Complete job state or index publication.', `Target profile target-profile · request ${second}`, ...RESULT_NOTES]);
+    assert.equal(fixture.massRetryExecutions, 2);
+    // The region is the first request's still: nothing is tracked or asked for the second, which has no cohort.
+    assert.equal(await massProgress(page).count(), 1); assert.deepEqual(await massProgress(page).locator('h3, p').allInnerTexts(), tracked, 'the earlier mass retry\'s region stays, under its own request and target profile');
+    const reads = () => calls(fixture, api.Operation_GetReindexStatus).map(call => call.operation.requestId);
+    assert.deepEqual(reads(), [first], 'no status is asked under the second request');
+    // The first cohort is read again while it has a pending conversation, and to its end; no read is ever of the second request.
+    await advanceClock(page, REINDEX_STATUS_POLL_MS); await fixture.waitCall(api.Operation_GetReindexStatus, 2);
+    assert.deepEqual(reads(), [first, first]); assert.deepEqual(await massProgress(page).locator('h3, p').allInnerTexts(), tracked);
+    fixture.statusCounts = [1n, 0n, 0n, 0n];
+    await advanceClockUntil(page, async () => await massProgress(page).getByText('All 1 conversations were published by this mass retry.', { exact: true }).count() > 0, REINDEX_STATUS_POLL_MS * 3, 'the earlier cohort was not read to its end');
+    assert.deepEqual(await massProgress(page).locator('h3, p').allInnerTexts(), ['Mass retry progress', `Accepted mass retry ${first} · target profile target-profile`, 'Conversations to annotate again: 1. Acceptance is not completion; conversations that fail later are not added.', '1 complete · 0 superseded · 0 failed · 0 pending', 'All 1 conversations were published by this mass retry.', AS_OF_READ]);
+    await advanceClock(page, REINDEX_STATUS_POLL_MS * 3); assert.deepEqual(reads(), [first, first, first], 'every status read is of the first request, and a settled cohort is not read again');
+    assert.equal(await massResult(page).getByText(`Target profile target-profile · request ${second}`, { exact: true }).count(), 1); assert.equal(calls(fixture, api.Operation_ApplyMassRetry).length, 2);
+    await context.close();
   });
 
   rig.finish();
