@@ -187,6 +187,22 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
     }.unsafeToFuture()
   }
 
+  test("a retired source cannot authorize an empty replacement target") {
+    (TransferPostgresFixture.resource,target,target).tupled.use { case ((config,_,_),reserved,replacement) =>
+      for
+        _ <- Main.resources(config).use(_ => IO.unit)
+        stopped <- run(config,reserved,step => IO.whenA(step == TransferStep.Retired)(IO.raiseError(Interrupted))).attempt
+        _ <- IO(assert(stopped.left.toOption.contains(Interrupted)))
+        // Both adapters are offered with the same configured target name. Only the reserved one has its marker.
+        refused <- run(config,replacement,_ => IO(fail("replacement reached a mutation checkpoint"))).attempt
+        _ <- IO(assertEquals(code(refused),"target-occupied"))
+        state <- replacement.open(config.copy(store=replacement.settings),RootLease.processLocal()).use(_.state)
+        _ <- IO(assertEquals(state,ImportState.Empty))
+        _ <- run(config,reserved,_ => IO.unit)
+      yield ()
+    }.unsafeToFuture()
+  }
+
   test("the target holds the same portable binding and applied root-identity receipt") {
     (TransferPostgresFixture.resource,target).tupled.use { case ((config,_,_),to) =>
       val provider = new RootAuthorityProvider:

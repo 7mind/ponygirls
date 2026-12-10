@@ -41,7 +41,9 @@ private[manure] final class StoreMigration(from: StoreRetirement,to: StoreImport
           val valid = candidate.origin == origin && candidate.target == target && candidate.digest == id && owner.forall(_ == candidate.owner) &&
             (state match
               case ImportState.Present(marker) => candidate == marker.source
-              case ImportState.Empty => owner.isEmpty
+              // A committed retirement always follows a durable reservation. A missing target cannot be an
+              // interrupted step; never assign this transfer token to a replacement database.
+              case ImportState.Empty => owner.isEmpty && retired.isEmpty
               case ImportState.Occupied => false)
           IO.raiseUnless(valid)(TransferFailure.Occupied) *> checkpoint(Validated) *>
             IO.whenA(state == ImportState.Empty)(to.begin(candidate) *> checkpoint(Began)) *>

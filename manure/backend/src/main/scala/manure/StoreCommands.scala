@@ -24,7 +24,9 @@ private[manure] object StoreCommands:
         s"${uri.getScheme}://${uri.getHost}:${uri.getPort}/${endpoint.database}"
       case StoreConfig.Mongo(endpoint,_) =>
         val uri = new ConnectionString(endpoint.uri)
-        s"mongodb://${uri.getHosts.asScala.sorted.mkString(",")}/${endpoint.database}"
+        val scheme = if uri.isSrvProtocol then "mongodb+srv" else "mongodb"
+        val replica = Option(uri.getRequiredReplicaSetName).getOrElse("")
+        s"$scheme://${uri.getHosts.asScala.sorted.mkString(",")}/${endpoint.database}?replicaSet=$replica"
       case _ => throw TransferFailure.Configuration
     val target = SecretCodec.sha256(Exact.utf8(address))
     val provider = config.rootAuthority.map(RootAuthorityProvider.kubernetes)
