@@ -25,7 +25,7 @@ private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Conf
         .headOption.getOrElse(throw TransferFailure.Invalid)
     }
     def tree(a: Artifact): IO[PayloadTree] = PostgresPayloadExport.tree(run,a)
-    def admission(a: Artifact,limits: Limits): IO[Set[PayloadLimit]] = run.transaction(PostgresPayloadExport.admission(_,a,limits))
+    def admission(a: Artifact,limits: Limits): IO[PayloadAdmission] = run.transaction(PostgresPayloadExport.admission(_,a,limits))
     def storeAdmission(limits: Limits): IO[Vector[(PayloadLimit,Long)]] = run.transaction(PostgresPayloadExport.storeAdmission(_,limits))
     def validateReceipts: IO[Unit] =
       def loop(after: Option[String]): IO[Unit] = run.transaction { c =>
@@ -107,8 +107,10 @@ private[manure] object PostgresTransfer:
   private[postgres] def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =
     val id = Exact.utf8(a.id)
     if a.state == UploadState.Ready then
-      val stored = Jdbc.rows(c,"SELECT count(*) FROM manure.receipts WHERE artifact_id=?",id)(_.getLong(1)).head
-      UploadBudget(stored,stored,true)
+      val (stored,maxLength) = Jdbc.rows(c,"SELECT count(*),coalesce(max(length),0) FROM manure.receipts WHERE artifact_id=?",id) { r =>
+        (r.getLong(1),r.getLong(2))
+      }.head
+      UploadBudget(stored,stored,true,maxLength)
     else
       val required = a.manifest.iterator.filterNot(_.directory).foldLeft(0L) { (count,file) =>
         val chunks = if file.size == 0 then 0L else 1 + (file.size - 1) / chunkBytes
@@ -117,14 +119,14 @@ private[manure] object PostgresTransfer:
       // The receipt key is (artifact,path,offset). Only receipts on the target's grid fill one of the required
       // slots; a changed grid can also leave a conflicting length at the same offset. Check it in one query,
       // without hydrating a large receipt set before checking the target's ceiling.
-      val (stored,compatible) = Jdbc.rows(c,"""WITH files AS (
+      val (stored,compatible,maxLength) = Jdbc.rows(c,"""WITH files AS (
         SELECT convert_to(path,'UTF8') AS path,size FROM jsonb_to_recordset(?::jsonb) AS f(path text,kind text,size bigint)
         WHERE kind='file'
       ) SELECT count(*), count(*) FILTER(WHERE CASE WHEN r."offset">=0 AND r."offset"<f.size
-        THEN mod(r."offset",?)=0 AND r.length=least(f.size-r."offset",?) ELSE false END)
+        THEN mod(r."offset",?)=0 AND r.length=least(f.size-r."offset",?) ELSE false END),coalesce(max(r.length),0)
         FROM manure.receipts r LEFT JOIN files f ON f.path=r.path WHERE r.artifact_id=?""",
-        a.manifestJson,chunkBytes,chunkBytes,id)(r => (r.getLong(1),r.getLong(2))).head
-      UploadBudget(stored,Math.addExact(stored,required-compatible),stored==compatible)
+        a.manifestJson,chunkBytes,chunkBytes,id)(r => (r.getLong(1),r.getLong(2),r.getLong(3))).head
+      UploadBudget(stored,Math.addExact(stored,required-compatible),stored==compatible,maxLength)
 
   private def exists(c: Connection,table: String): Boolean = Jdbc.rows(c,"SELECT to_regclass(?) IS NOT NULL",table)(_.getBoolean(1)).head
   final case class Layout(relations: Map[String,Long],missing: Set[String],unexpected: Set[String],guarded: Set[String]):

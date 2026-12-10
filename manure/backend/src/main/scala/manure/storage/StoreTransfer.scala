@@ -93,7 +93,7 @@ private[manure] enum ImportState:
   case Present(marker: ImportMarker)
 
 /** Receipt use when imported and when finished on the configured chunk grid. */
-private[manure] final case class UploadBudget(stored: Long,atFinish: Long,compatible: Boolean):
+private[manure] final case class UploadBudget(stored: Long,atFinish: Long,compatible: Boolean,maxReceiptBytes: Long):
   def required: Long = math.max(stored,atFinish)
 
 private[manure] trait StoreImport extends StoreExport:

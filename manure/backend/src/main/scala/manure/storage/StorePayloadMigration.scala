@@ -18,11 +18,16 @@ private[manure] final class StorePayloadMigration(from: StoreRetirement,to: Payl
         case _ =>
           val read = PayloadTransfer.source(view)
           for
-            violations <- PayloadTransfer.artifacts(view,None,Map.empty[PayloadLimit,Long]) { (counts,a) =>
-              read.admission(a,to.payloadLimits).map(_.foldLeft(counts)((totals,limit) => totals.updated(limit,totals.getOrElse(limit,0L)+1L)))
+            admission <- PayloadTransfer.artifacts(view,None,(Map.empty[PayloadLimit,Long],true)) { case ((counts,compatible),a) =>
+              read.admission(a,to.payloadLimits).map { found =>
+                val next = found.limits.foldLeft(counts)((totals,limit) => totals.updated(limit,totals.getOrElse(limit,0L)+1L))
+                (next,compatible && found.compatibleGrid)
+              }
             }
+            (violations,compatible) = admission
             global <- read.storeAdmission(to.payloadLimits)
             _ <- IO.raiseWhen(violations.nonEmpty || global.nonEmpty)(PayloadLimit.refusal(violations.toVector ++ global))
+            _ <- IO.raiseUnless(compatible)(TransferFailure.PayloadChunks)
             metadata <- TransferDigest.read(view,_ => ())
             digest <- PayloadTransfer.digest(view,metadata,TransferFailure.PayloadState)
             _ <- read.validateReceipts
@@ -44,6 +49,7 @@ private[manure] final class StorePayloadMigration(from: StoreRetirement,to: Payl
   yield ()
 
   private def continue(source: ImportSource,start: ImportMarker): IO[Unit] = for
+    _ <- to.preparePayloads(start)
     end <- from.exporting { view =>
       def loop(mark: ImportMarker): IO[ImportMarker] =
         if mark.progress.finished then IO.pure(mark)

@@ -52,7 +52,11 @@ private[manure] final class ClickHouseTransfer(engine: ClickHouseEngine,config: 
       throw TransferFailure.Oversized(a.id)
 
   def begin(source: ImportSource): IO[Unit] =
-    engine.createTables(index.tables ++ Option.when(stored)(ClickHousePayloads.Table).toList) *> engine.writeHolding { view =>
+    // Prepare only the control log for a store-backed reservation. A filesystem service may have won the
+    // race since state: the mere existence of the staged payload table would disable its collection.
+    val control = if stored then StoreLayout.readable(engine).flatMap(exists => IO.unlessA(exists)(engine.createTables(Nil)))
+      else engine.createTables(index.tables)
+    control *> engine.writeHolding { view =>
       root.validate()
       checkPlacement(view)
       if !empty(view) || marker(view).nonEmpty || (stored && ClickHousePayloadTransfer.occupied(view)) then throw TransferFailure.Occupied
@@ -77,6 +81,12 @@ private[manure] final class ClickHouseTransfer(engine: ClickHouseEngine,config: 
   private def payload(view: ReadView): PayloadProgress =
     view.get(Root,PayloadKey).map(row => PayloadProgress.read(row.body)).getOrElse(throw TransferFailure.Invalid)
   private def savePayload(view: WriteView,value: PayloadProgress): Unit = view.put(text(Root,PayloadKey,value.text))
+  def preparePayloads(mark: ImportMarker): IO[Unit] = engine.read { view =>
+    checkPlacement(view)
+    if !stored || ClickHousePayloadLease.placement(view).isEmpty then throw TransferFailure.Changed
+    importing(view,mark)
+  } *> engine.createTables(index.tables :+ ClickHousePayloads.Table)
+
   def payloadProgress(mark: ImportMarker): IO[PayloadProgress] = engine.read { view =>
     importing(view,mark)
     payload(view)

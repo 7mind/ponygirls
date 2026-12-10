@@ -17,6 +17,7 @@ final class PayloadTransferClickHouseSuite extends PayloadTransferContract:
     head = StoreLayout.readable(engine).flatMap(exists => if exists then engine.read(view => Some(view.head)) else IO.pure(None))
   yield Target(StoreConfig.ClickHouse(endpoint,DatabaseWait.defaultBound),config =>
     Resource.make(IO(RootLease.processLocal()))(RootDirectories.close).map(root => new ClickHouseTransfer(engine,config,root)),head,
+    IO.blocking(db.rows(s"EXISTS TABLE ${ClickHousePayloads.Table.name}").map(_.whole("result")) == Vector(1L)),
     id => engine.writeHolding { view =>
       import ClickHousePayloads.*
       val stage = version(view.get(Root,id),false).get

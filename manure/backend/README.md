@@ -163,13 +163,16 @@ unowned trees and the payload cleanup cursor stay behind.
 
 Read-only admission drains PostgreSQL writers and holds its payload advisory exclusion and table locks throughout
 preflight. It checks declared and actual logical file lengths against the lesser of `max_file_bytes` and **64 MiB**,
-plus artifact bytes, manifest entries/UTF-8 bytes, the chunk grid and receipt budget through finish, search chunks,
-content grants, values and edit history, quota and unfinished-upload counts. A size or capacity refusal leaves both
-stores untouched: `transfer-payload-limit`, with `<limit name>: <count> affected artifact(s), limit <maximum> <unit>`
-for each exceeded limit, without names or content. An incompatible receipt grid is `transfer-upload-chunk-size`.
+plus artifact bytes, manifest entries/UTF-8 bytes, receipt lengths (`chunk_bytes`) and counts through finish,
+search chunks, content grants, values and edit history, quota and unfinished-upload counts. It scans artifact
+headers and grant keys in primary-key pages of 1,024 during the same freeze, keeping only aggregate counters for
+users with unfinished uploads and artifacts with content grants. A size or capacity refusal leaves both stores
+untouched: `transfer-payload-limit`, with `<limit name>: <count> affected artifact(s), limit <maximum> <unit>`
+for each exceeded limit, without names or content. Other chunk-grid incompatibilities are `transfer-upload-chunk-size`.
 
 After admission the command reserves a nonservable ClickHouse target, then commits the PostgreSQL retirement.
-It writes payload trees before metadata. Each payload unit commits one tree header, entry, or **up to 1 MiB raw**
+It creates the payload table only under that durable reservation; an interruption during physical preparation can
+resume on the same target. Then it writes payload trees before metadata. Each payload unit commits one tree header, entry, or **up to 1 MiB raw**
 with its cursor. A dense, MiB-aligned GiB takes 1,024 block units: 1,024 source copy selects, up to 1,024 staged INSERTs and
 1,024 cursor/control commits. A dense block adds up to seven ClickHouse point reads when copying (including the
 cursor and inventory) and three snapshot reads when verifying, before runtime head, floor and commit read-back

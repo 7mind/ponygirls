@@ -18,9 +18,11 @@ private[manure] trait PayloadExportView extends ExportView:
 
 private[manure] trait PayloadSourceView extends PayloadExportView:
   def artifact(id: String): IO[Artifact]
-  def admission(a: Artifact,limits: Limits): IO[Set[PayloadLimit]]
+  def admission(a: Artifact,limits: Limits): IO[PayloadAdmission]
   def storeAdmission(limits: Limits): IO[Vector[(PayloadLimit,Long)]]
   def validateReceipts: IO[Unit]
+
+private[manure] final case class PayloadAdmission(limits: Set[PayloadLimit],compatibleGrid: Boolean)
 
 private[manure] final case class PayloadLimit(name: String,maximum: Long,unit: String)
 private[manure] object PayloadLimit:
@@ -54,6 +56,8 @@ private[manure] enum PayloadChange:
 
 private[manure] trait PayloadStoreImport extends StoreImport:
   def payloadLimits: Limits
+  /** Repeatable physical preparation of the reserved target, before either copy phase. */
+  def preparePayloads(mark: ImportMarker): IO[Unit]
   def payloadProgress(mark: ImportMarker): IO[PayloadProgress]
   def takePayload(mark: ImportMarker,expected: PayloadProgress,next: PayloadProgress,change: PayloadChange): IO[Unit]
 

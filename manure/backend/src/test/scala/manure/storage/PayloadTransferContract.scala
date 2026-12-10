@@ -1,6 +1,6 @@
 package manure.storage
 
-import cats.effect.{ExitCode,IO,Resource}
+import cats.effect.{ExitCode,IO,Ref,Resource}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import java.nio.file.Path
@@ -14,7 +14,7 @@ import ponygirls.storage.{Files as PayloadFiles,StorageFailure,StorageFailureCla
 
 private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
   protected final case class Target(settings: StoreConfig,open: Config => Resource[IO,PayloadStoreImport],
-    head: IO[Option[Long]],corrupt: String => IO[Unit],settingsFile: (Config,String) => IO[Path])
+    head: IO[Option[Long]],payloadTable: IO[Boolean],corrupt: String => IO[Unit],settingsFile: (Config,String) => IO[Path])
   protected def target: Resource[IO,Target]
   private case object Interrupted extends RuntimeException("interrupted at payload transfer checkpoint")
   private val targetId = "e" * 64
@@ -82,6 +82,8 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
         session.lease.use(_ => IO.blocking(new PostgresPayloads(session,source.limits).write(uploading,path,tailAt,tail))) }
       interrupted <- transfer(source,to,source.limits)(step => IO.whenA(step == TransferStep.Retired)(IO.raiseError(Interrupted))).attempt
       _ <- IO(assertEquals(interrupted,Left(Interrupted)))
+      table <- to.payloadTable
+      _ <- IO(assert(!table,"payload table appeared before retired-source preparation"))
       _ <- pending(target)
       unknown <- to.open(target).use { out => transfer(source,to,source.limits) { step =>
         if step != TransferStep.PayloadPage then IO.unit
@@ -161,9 +163,13 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
       _ <- Main.resources(source).use(_ => IO.unit)
       reserved <- transfer(source,to,source.limits)(step => IO.whenA(step == TransferStep.Began)(IO.raiseError(Interrupted))).attempt
       _ <- IO(assertEquals(reserved,Left(Interrupted)))
+      table <- to.payloadTable
+      _ <- IO(assert(!table,"payload table appeared before retired-source preparation"))
       _ <- pending(source.copy(store=to.settings))
       _ <- sql(source)(PostgresTransfer.requireActive)
       _ <- quiet(source,to)
+      prepared <- to.payloadTable
+      _ <- IO(assert(prepared,"resumption did not prepare the payload table"))
     yield ()
   }
 
@@ -214,6 +220,50 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
       _ <- IO(assertEquals(after,head))
       _ <- sql(source)(PostgresTransfer.requireActive)
       _ <- Main.resources(source).use(_ => IO.unit)
+    yield ()
+  }
+
+  check("a competing filesystem startup does not inherit a staged payload table") { (base,_,to) =>
+    val source = stored(base)
+    val filesystem = base.copy(store=to.settings)
+    for
+      _ <- Main.resources(source).use(_ => IO.unit)
+      started <- Ref.of[IO,Option[Long]](None)
+      raced <- transfer(source,to,source.limits)(step => IO.whenA(step == TransferStep.Validated)(
+        Main.resources(filesystem).use(_ => IO.unit) *> to.head.flatMap(started.set))).attempt
+      before <- started.get
+      after <- to.head
+      table <- to.payloadTable
+      _ <- IO {
+        assertEquals(failure(raced)._1,"payload-placement-conflict")
+        assert(before.nonEmpty)
+        assertEquals(after,before)
+        assert(!table,"the refused reservation changed the filesystem target's physical schema")
+      }
+      _ <- StoreCollection.command(filesystem)
+      _ <- sql(source)(PostgresTransfer.requireActive)
+    yield ()
+  }
+
+  check("an imported empty Ready directory can be deleted and the target restarted") { (base,token,to) =>
+    val source = stored(base)
+    val target = source.copy(store=to.settings)
+    for
+      ready <- Main.resources(source).use { service => for
+        identity <- bearer(service,token)
+        a <- start(service,identity,"empty directory",Vector.empty)
+        ready <- service.artifacts.finish(identity,a.id)
+      yield ready }
+      _ <- quiet(source,to)
+      _ <- Main.resources(target).use { service => for
+        identity <- bearer(service,token)
+        present <- service.artifacts.info(identity,ready.id)
+        _ <- IO(assertEquals(present.state,UploadState.Ready))
+        _ <- service.artifacts.delete(identity,ready.id)
+      yield () }
+      _ <- Main.resources(target).use { service =>
+        bearer(service,token).flatMap(id => service.artifacts.info(id,ready.id)).attempt.flatMap(r => IO(assertEquals(failure(r)._1,"not-found")))
+      }
     yield ()
   }
 
@@ -279,6 +329,55 @@ private[manure] abstract class PayloadTransferContract extends munit.FunSuite:
         Exact.utf8(a.id),Exact.utf8(path),1L,1L,Exact.utf8(SecretCodec.sha256(small.take(1)))))
       over <- transfer(source,to,limits)(_ => IO(fail("too many receipts passed admission"))).attempt
       _ <- IO(assertEquals(failure(over),("transfer-payload-limit","receipt count: 1 affected artifact(s), limit 1 receipts")))
+      _ <- sql(source)(PostgresTransfer.requireActive)
+      h <- to.head
+      _ <- IO(assertEquals(h,None))
+    yield ()
+  }
+
+  check("overlength receipts count distinct artifacts; shorter off-grid receipts still refuse") { (base,token,to) =>
+    val source = stored(base)
+    val payload = bytes.take(2*page)
+    val chunk = payload.take(page)
+    val smaller = page / 4
+    for
+      _ <- Main.resources(source).use { service => bearer(service,token).flatMap { identity =>
+        Vector("first","second").traverse_ { name => for
+          a <- start(service,identity,name,Vector(manifest(path,payload)))
+          _ <- write(service,identity,a,path,0,chunk)
+        yield () }
+      }}
+      tooLong <- transfer(source,to,source.limits.copy(chunkBytes=smaller))(_ => IO(fail("overlength receipt passed admission"))).attempt
+      _ <- IO(assertEquals(failure(tooLong),("transfer-payload-limit",s"receipt length: 2 affected artifact(s), limit $smaller bytes")))
+      offGrid <- transfer(source,to,source.limits.copy(chunkBytes=2*page))(_ => IO(fail("incompatible chunk grid passed admission"))).attempt
+      _ <- IO(assertEquals(failure(offGrid)._1,"transfer-upload-chunk-size"))
+      _ <- sql(source)(PostgresTransfer.requireActive)
+      h <- to.head
+      _ <- IO(assertEquals(h,None))
+    yield ()
+  }
+
+  check("grant admission combines counts across grant-hash pages without double counting artifacts") { (base,token,to) =>
+    val source = stored(base)
+    val limit = 1024
+    val limits = source.limits.copy(maxGrantsPerArtifact=limit)
+    def seed(c: java.sql.Connection,artifacts: Vector[Artifact],from: Int,to: Int): Unit =
+      val now = SystemDomainClock.now
+      artifacts.zipWithIndex.foreach { (artifact,index) =>
+        Jdbc.exec(c,"""INSERT INTO manure.content_grants(grant_hash,artifact_id,expires_at,created_at,expires_at_value,created_at_value)
+          SELECT convert_to(lpad(n::text,62,'0')||lpad(?::text,2,'0'),'UTF8'),?,?,?,?,? FROM generate_series(?,?) n""",
+          index,Exact.utf8(artifact.id),Exact.timestamp(now+3600),Exact.timestamp(now),now+3600,now,from,to)
+      }
+    for
+      artifacts <- Main.resources(source).use { service => bearer(service,token).flatMap { identity =>
+        Vector("first","second","third").traverse(name => start(service,identity,name,Vector.empty))
+      }}
+      _ <- sql(source)(seed(_,artifacts,1,limit))
+      at <- transfer(source,to,limits)(step => IO.whenA(step == TransferStep.Validated)(IO.raiseError(Interrupted))).attempt
+      _ <- IO(assertEquals(at,Left(Interrupted)))
+      _ <- sql(source)(seed(_,artifacts.take(2),limit+1,limit+2))
+      over <- transfer(source,to,limits)(_ => IO(fail("content grant overflow passed admission"))).attempt
+      _ <- IO(assertEquals(failure(over),("transfer-payload-limit",s"content grants: 2 affected artifact(s), limit $limit grants")))
       _ <- sql(source)(PostgresTransfer.requireActive)
       h <- to.head
       _ <- IO(assertEquals(h,None))

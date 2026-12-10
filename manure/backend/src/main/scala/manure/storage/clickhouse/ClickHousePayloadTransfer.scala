@@ -38,12 +38,12 @@ private[clickhouse] object ClickHousePayloadTransfer:
       val live = a.state == UploadState.Ready
       val slot = Inventory.append(view,Inventory.Roots,a.id)
       view.put(Row(Root,a.id,"",Columns.empty.copy(s1=if live then "" else v,s2=if live then v else "",n1=slot)))
-      if !live then
-        val shape = v + "/manifest"
-        val index = new Inventory.NewData(view,v)
-        index.add(shape)
-        view.put(Row(Data,shape,SecretCodec.sha256(a.manifestJson),Columns.empty))
-        index.seal()
+      // Publication keeps this product row in a live version too. It is the only inventory key of an empty tree.
+      val shape = v + "/manifest"
+      val index = new Inventory.NewData(view,v)
+      index.add(shape)
+      view.put(Row(Data,shape,SecretCodec.sha256(a.manifestJson),Columns.empty))
+      index.seal()
     case PayloadChange.Entry(artifact,node) =>
       val v = importedVersion(view,artifact)
       val key = entry(v,node.path)
