@@ -21,7 +21,8 @@ place; the migration indexes stage headers but changes neither payload nor exist
 Manifest binds layout in the existing lexical marker (a distinct rule-name discriminator), including for an already-open
 Direct handle. Both layouts keep the same statements for admission account and group facts; these facts neither bind nor
 check a layout. Every ordinary Direct read uses the same SQL, marker lookup and relations as before; no Manifest
-lookup, join, count or vector index is added.
+lookup, join, count or vector index is added. After initialization, `ManifestNamespace.bind(c,index)` can bind a
+profileless Manifest namespace on the caller’s READ COMMITTED startup transaction without creating a source.
 
 A live incarnation and separate anti-replay version identity fence stage attempts. Each whole leaf writes one
 part header, one `(logical first, count, origin part, part first=0)` range and one row per piece: ID, body, raw

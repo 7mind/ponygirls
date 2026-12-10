@@ -9,6 +9,30 @@ import scala.collection.mutable.ListBuffer
 import scala.util.Using
 
 final class PostgresHeadDualWriteTest extends HeadDualWriteContract {
+  test("independent first ingests do not contend for a heads namespace binding") { fixture { (f,arm) =>
+    f.units.read { (_,pieces,heads) =>
+      assertEquals(pieces.manifestRecords(None,1),Nil)
+      assertEquals(heads.manifestRecords(None,1),Nil)
+    }
+    val a=Fixtures.snapshot(); val b=Fixtures.snapshot()
+    val beforeCommit=new CountDownLatch(1); val release=new CountDownLatch(1)
+    arm(() => { beforeCommit.countDown(); await(release) })
+    val (_,first)=UploadHooks.started("first-head-a")(f.archive.ingest(owner,a))
+    val second=try scala.util.Try {
+      await(beforeCommit)
+      val (_,other)=UploadHooks.started("first-head-b")(f.archive.ingest(owner,b))
+      UploadHooks.outcome(other)
+    } finally release.countDown()
+    val committedA=UploadHooks.outcome(first)
+    val committedB=second.get
+    assertNotEquals(committedA.sessionId,committedB.sessionId)
+    assertEquals((committedA.revision,committedB.revision),(1,1))
+    f.units.read { (_,_,heads) =>
+      assertEquals(heads.manifestRecords(None,3).map(held => held.source -> held.head.pin.version).toSet,
+        Set(committedA.sessionId.toString -> "1",committedB.sessionId.toString -> "1"))
+    }
+  }}
+
   protected def fixture(run: (Store,(() => Unit) => Unit) => Unit): Unit = {
     PostgresAdapter.required()
     val config=Fixtures.config().copy(indexingPolicy=indexing)
