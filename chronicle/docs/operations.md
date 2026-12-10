@@ -2644,7 +2644,9 @@ retargeting's own statement and with a job's own read of a published decision, o
   sessions that you can read are embedded; word search is not affected". E is the number of the reader's embedded
   sessions and T that of its embedded and pending ones. Every wire carries the code and the text, and the operation
   record has `outcome=embedding-change`. A search that is refused so has asked the embedding server first (the
-  search's text, or each text operand of an archive search, is embedded before the index is asked): during a change
+  search's text, or of an archive search each text operand, or, where the dashboard's Search is answered by clauses,
+  each clause's texts as one text, each distinct such text once, and no negated text
+  (`CONTRACT.md`, "Search by clauses"), is embedded before the index is asked): during a change
   the embedding server gets those requests from every refused search, beside the requests of the jobs. So this
   refusal follows the query's embedding: a search whose query embedding is held or fails is answered as such a
   search is at any time, whatever is pending ("The embedding identity" above says what a hold answers), and the
