@@ -21,9 +21,10 @@ import scala.jdk.CollectionConverters.*
 import scala.util.Using
 
 /** One pool per process, wired (restart-robustness spec §5, §7 D7-D9): Chronicle's background admission behind the
-  * publication gate with the renewal permit (deviation A), the server's Worker on the background admission, and the
-  * answers of REST, WS and MCP while the database is unavailable. PostgreSQL only: the pool is its subject, and the HTTP
-  * layer is built on Auth and Application, which are built on Database until slice F5.
+  * publication gate with the renewal permit (deviation A), the server's Worker on the background admission, the
+  * server's maintenance pass behind the publication gate, and the answers of REST, WS and MCP while the database is
+  * unavailable. PostgreSQL only: the pool is its subject, and the HTTP layer is built on Auth and Application, which are
+  * built on Database until slice F5.
   *
   * And the sessions of a start (spec §3 and §9, case 6): the start probe's and the pool's, and no other, counted where
   * the server's own stages reach the database through a relay ([[SessionRelay]]). */
@@ -197,6 +198,42 @@ final class PoolWiringTest extends munit.FunSuite {
           assertEquals(services.database.transaction(c => Sql.one(c,"SELECT state,attempts FROM ch_jobs WHERE id=?",receipt.jobId)(r => (r.getString(1),r.getInt(2)))),Some(("Queued",0)))
         } finally { release.countDown(); executor.shutdown() }
       }).unsafeRunSync()
+    }
+  }
+
+  test("the maintenance pass that the server binds runs behind the publication gate: with every permit of the gate held, a step of it waits out the gate's timeout and is refused as an admission that timed out, while the background admission and the requests serve; with the permits free the step runs") {
+    CurrentIndexDatabase.withDatabase { (fixture,_,_) =>
+      // D7's sizing: maxConnections 12, so a background admission of 4 shared permits and a gate of 3. A transaction
+      // of the gated view waits at the gate for the publication timeout (Database.admitted): 1 s here, by the
+      // configuration. Its production default is held by TransientPublicationTest.
+      val config=fixture.copy(databaseLimits=fixture.databaseLimits.copy(maxConnections=12,statementTimeout=1.second),indexing=fixture.indexing.copy(publicationStatementTimeout=Some(1.second)))
+      assertEquals((Database.publicationPermits(config.databasePool),config.indexing.publicationTimeout(config.databaseLimits)),(3,1.second))
+      Using.resource(Database.service(config,IndexProfileCatalog.current(config))) { db =>
+        // The server's graph on this pool: the pass is the one that the plugin binds, whatever view it gives it.
+        val module=(_root_.chronicle.plugins.ChroniclePlugin: Module).overriddenBy(new ModuleDef { make[Config].fromValue(config); make[Database].fromValue(db) })
+        ChronicleInjector().produceGet[StorageMaintenance](module).use(pass => IO.blocking {
+          val executor=Executors.newCachedThreadPool(); val release=new CountDownLatch(1)
+          try {
+            // Every permit of the gate is held, by transactions of the gated view; with them three of the four
+            // shared permits of the background admission.
+            val holders=latched(executor,release,db.publicationPermits)(f => db.maintenance.transaction(f))
+            val started=System.nanoTime()
+            val refused=pass.tune.attempt.unsafeRunSync()
+            val waited=(System.nanoTime()-started).nanos
+            // The step's first transaction waited at the gate for its whole timeout and was refused there. A pass on
+            // the requests' view, or on the background admission alone, would have run.
+            assertEquals(refused,Left(PostgresFailures.failure(RuntimeFailure("admission-timeout"))))
+            assert(waited>=1.second,s"refused after $waited, before the gate's timeout")
+            // The gate refused it and no admission: the background admission has a shared permit free, and the
+            // requests' admission is untouched; both serve while the gate is full.
+            def one(view: Database): Option[Int] = view.transaction(c => Sql.one(c,"SELECT 1")(_.getInt(1)))
+            assertEquals((one(db.background),one(db)),(Some(1),Some(1)))
+            assert(holders.forall(!_.isDone),"the gate stayed full")
+            release.countDown(); holders.foreach(_.get(10,TimeUnit.SECONDS))
+            pass.tune.unsafeRunSync()
+          } finally { release.countDown(); executor.shutdown() }
+        }).unsafeRunSync()
+      }
     }
   }
 
