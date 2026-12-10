@@ -376,6 +376,14 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
     assertEquals(rows(s"sc.session_id=ANY(?::uuid[]) AND (${PostgresAdapter.vectorText(stored(s),"sc")})::vector <=> '[1,0,0]'::vector < $nearest",literal(List(unread,crowd,gone))),55,"the hidden rows nearer than the nearest admitted piece")
     made
   }
+  /** `work` while each of `sessions` is of the project `project`, by the metadata of each of its revisions; after it
+    * each revision has its own project again. */
+  private def inProject(s: PostgresStore,sessions: List[UUID],project: String)(work: => Unit): Unit = {
+    val own=s.db.transaction(c => Sql.rows(c,"SELECT session_id,revision,metadata->>'project' FROM ch_revision_info WHERE session_id=ANY(?::uuid[])",literal(sessions))(r => (uuid(r,1),r.getInt(2),r.getString(3))))
+    def named(session: UUID,revision: Int,as: String): Unit = s.db.transaction { c => Sql.exec(c,"UPDATE ch_revision_info SET metadata=jsonb_set(metadata,'{project}',to_jsonb(?::text)) WHERE session_id=? AND revision=?",as,session,revision); () }
+    own.foreach((session,revision,_) => named(session,revision,project))
+    try work finally own.foreach((session,revision,was) => named(session,revision,was))
+  }
   /** The sessions and pieces that no page of `reader` may show, by the fixture's list. */
   private def hiddenFrom(f: States,reader: String): Set[UUID] = if(reader=="c") f.admitted++Set(f.unpublished,f.head,f.gone) else f.hidden
 
@@ -629,7 +637,7 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(s.search.search("a",q,Some(east)).hits.headOption.map(_.session.id),late,s"$mode: the next search")
       }
     },
-    "specified: unit WF (the wide filter), N3: under a filter that leaves more pieces than a window, the exact bound being lowered so that the walk is sent after the count, the page is the page of the statement of before on the same state: hits, pieces, scores, order and total, in semantic and in hybrid mode, for a word, a phrase, a stemmed word, a negated term and negated terms alone; for the owner and for a reader of the owner's group; under the product's bound of the word leg and under a bound that the lists of the whole archive pass and the reader's pieces do not, with 64 MB and with 4 MB of working memory; nothing of a page is hidden" -> { (s,f) =>
+    "specified: unit WF (the wide filter), N3: under a filter that leaves more pieces than a window, the exact bound being lowered so that the walk is sent after the count, the page is the page of the statement of before on the same state: hits, pieces, scores, order and total, in semantic and in hybrid mode, for a word, a phrase, a stemmed word, a negated term and negated terms alone; for the owner and for a reader of the owner's group; under the product's bound of the word leg and under a bound that the lists of the whole archive pass and the reader's pieces do not, with 64 MB and with 4 MB of working memory; nothing of a page is hidden, where for the case the sessions of the owner whom neither reader may read and a tombstone of the reader's are of the filter's project, each of their rows nearer the query than every piece of a page" -> { (s,f) =>
       // The exact bound 0: the filter's pieces are walked. Only a filter that leaves more pieces than a window is
       // asked so. Under one that leaves fewer the door asks the walk for every one of them and refuses the search
       // where the walk does not give them all, as it did not on this fixture in the form piece (22 pieces of the
@@ -654,10 +662,20 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       val own=pieces(s,"a",wide,"needle").count(_.holds)
       val lists=count(s,"SELECT count(*) FROM ch_search_words w WHERE w.words @@ websearch_to_tsquery('english','needle')")
       assert(own>window && lists>own && lists<=product.hybridPieces,s"$own of the reader's pieces under the filter hold the word, $lists lists of the archive")
-      for(memory <- List(roomy,tight)) door(s,memory) { d =>
-        compared(d,s"$memory: a","a",product)
-        compared(d,s"$memory: a, a bound of $own","a",product.copy(hybridPieces=own))
-        compared(d,s"$memory: b","b",product)
+      // The states keep every row that is hidden from these readers in another project, where no walk is asked: with
+      // a walk's test of a row that asked no owner's condition this case was green (a deliberate fault of the unit's
+      // author). So for the case the two sessions of the owner whom neither reader may read and the reader's
+      // tombstone are of the filter's project: 55 rows that pass the filter, hold the words and lie nearer the query
+      // than every piece a page may show.
+      val refused=List(f.unread,f.crowd,f.gone)
+      inProject(s,refused,"wide") {
+        assertEquals(count(s,"SELECT count(*) FROM ch_search_chunks sc JOIN ch_revision_info r ON r.session_id=sc.session_id AND r.revision=sc.revision WHERE sc.session_id=ANY(?::uuid[]) AND r.metadata->>'project'='wide'",literal(refused)),55,"the hidden rows under the filter")
+        assertEquals(pieces(s,"a",wide,"needle").count(_.holds),own,"the reader's pieces under the filter are what they were")
+        for(memory <- List(roomy,tight)) door(s,memory) { d =>
+          compared(d,s"$memory: a","a",product)
+          compared(d,s"$memory: a, a bound of $own","a",product.copy(hybridPieces=own))
+          compared(d,s"$memory: b","b",product)
+        }
       }
     }
   )
