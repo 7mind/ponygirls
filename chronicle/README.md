@@ -1688,7 +1688,11 @@ has a part of its own below):
   the contract's case makes by a process of another embedding space, the hash against the formula, the cohort's
   documents beside a rebuild's and the two kinds of job as the unit stores them, that failure, what a renewed run
   takes and reads at target epoch 0 and above, a later revision's publication that fulfils a waiting member, the
-  purge of a source with members of two requests, and the two counts of the apply's bounds.
+  purge of a source with members of two requests, the two counts of the apply's bounds, and, of a session with
+  several members at one target, that an earlier revision's publication retires no member of a later revision, that
+  a job which is no member publishes a root and reserves that root's retirements at its start while a member of its
+  revision or an earlier one waits, whichever member a read answers first, and that the reservation of its switch
+  counts a document for each member, where the documents alone bind.
   The owner-wide write inventory is:
 
 | Operation | Class and deciding write | Production size ceiling | Owner/operator answer if refused |
@@ -2671,7 +2675,7 @@ is several cases.
 | `MongoJobsTest` | 24 |
 | `MongoKeysTest` | 5 |
 | `MongoLedgerTest` | 14 |
-| `MongoMassRetryTest` | 13 |
+| `MongoMassRetryTest` | 17 |
 | `MongoOwnerAttemptTest` | 2 |
 | `MongoOwnerRebuildCleanupTest` | 2 |
 | `MongoPublicationCostsTest` | 4 |
@@ -2689,8 +2693,8 @@ is several cases.
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 77 suites and 916 cases with the parts Accounts, Uploads, Raw and UnchangedEpochCohort on: 38 suites that are
-legs of contracts with 564 cases, and 39 suites of the storage with 352 (five of these, `MongoIndexingReadPolicyTest`,
+The MongoDB lane registers 77 suites and 920 cases with the parts Accounts, Uploads, Raw and UnchangedEpochCohort on: 38 suites that are
+legs of contracts with 564 cases, and 39 suites of the storage with 356 (five of these, `MongoIndexingReadPolicyTest`,
 `MongoOwnerOperationBoundTest`, `MongoOwnerProfilesTest`, `MongoRebuildRetirementTest` and `MongoRunAuthorizationTest`,
 are counted with their contracts above). Counted from the JUnit XML of a
 run that the gate passed. The cases that still wait depend on parts this store lacks:
