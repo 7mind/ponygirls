@@ -49,8 +49,10 @@ final class PostgresStorage(database: JdbcDatabase, policy: ProjectionPolicy, re
     * (`PostgresManifestLedger`). One transaction, on the request admission of the pool: it brings the adapter's
     * tables up to date (`PostgresRetrieval.migrate`, which the start of the index finds done) and reads the last
     * adoption; it creates the preferences' table first, as the start of the account-controlled index does, so that
-    * every transaction takes the preferences' lock before the adapter's. */
+    * every transaction takes the preferences' lock before the adapter's. Check retirement again before
+    * either migration: the initial `migrate` and this lookup are separate startup transactions. */
   def saved: IO[Option[AdoptedManifest]] = database.transaction { c =>
+    Migrations.serverOwned(c)
     IndexingPreferenceSql.initialize(c)
     PostgresRetrieval.migrate(c)
     PostgresStorage.manifests.on(c).current

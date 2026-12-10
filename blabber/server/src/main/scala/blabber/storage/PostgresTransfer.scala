@@ -5,7 +5,7 @@ import cats.effect.IO
 import cats.effect.std.Dispatcher
 import java.sql.{Connection, SQLException}
 import ponygirls.auth.{AccountExportSql, AccountRecord, IndexingService}
-import ponygirls.retrieval.postgres.PostgresManifestLedger
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, RetrievalTables}
 import ponygirls.runtime.{JdbcDatabase, JdbcFailure}
 
 final class PostgresTransfer(database: JdbcDatabase) extends StoreExport with StoreRetirement {
@@ -73,12 +73,10 @@ object PostgresTransfer {
   private val ManifestLedger = new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, blabber.retrieval.SearchIndex.Namespace)
   // Includes worker writes and model readings as well as everything the transfer carries. No queries of the index's
   // content or layout-specific projection during transfer.
-  private val Guarded = Vector("rooms", "participants", "messages", "message_recipients", "declared_ids",
+  private val ServiceTables = Vector("rooms", "participants", "messages", "message_recipients", "declared_ids",
     "ponygirls_account_users", "ponygirls_account_sessions", "ponygirls_account_tokens", "ponygirls_imperative_users",
-    "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences", "pony_retrieval_profiles", "pony_retrieval_sources",
-    "pony_retrieval_audience", "pony_retrieval_attributes", "pony_retrieval_head_chunks", "pony_retrieval_jobs", "pony_retrieval_accepted",
-    "pony_retrieval_generations", "pony_retrieval_chunks", "pony_retrieval_parked_chunks", "pony_retrieval_manifests",
-    "pony_retrieval_model_minutes", "pony_retrieval_model_hours", "pony_retrieval_model_adoptions", "pony_retrieval_lex_rules")
+    "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences")
+  private val Guarded = ServiceTables ++ RetrievalTables.names.toVector.sorted
 
   private def exists(c: Connection, name: String): Boolean = Sql.rows(c, "SELECT to_regclass(?) IS NOT NULL", name)(_.getBoolean(1)).head
   private def retirement(c: Connection): Option[Retirement] = Option.when(exists(c, RetirementTable)) {
@@ -99,8 +97,8 @@ object PostgresTransfer {
 
   private def standing(c: Connection): SourceStanding = {
     def notCurrent: Nothing = throw TransferRefused.SourceLayout
-    val tables = Sql.rows(c, "SELECT count(to_regclass(name)) FROM unnest(?::text[]) AS names(name)", Sql.TextArray(Guarded))(_.getInt(1)).head
-    if (!exists(c, Ledger) || tables != Guarded.size || !AccountExportSql.current(c)) notCurrent
+    val tables = Sql.rows(c, "SELECT count(to_regclass(name)) FROM unnest(?::text[]) AS names(name)", Sql.TextArray(ServiceTables))(_.getInt(1)).head
+    if (!exists(c, Ledger) || tables != ServiceTables.size || !AccountExportSql.current(c) || RetrievalTables.visible(c) != RetrievalTables.names) notCurrent
     val retired = retirement(c)
     val expected = PostgresBlabberStorage.migrations.map(m => (m.version, m.name, m.checksum)).toVector ++
       retired.map(mark => (RetirementVersion, "retired", mark.source.digest))

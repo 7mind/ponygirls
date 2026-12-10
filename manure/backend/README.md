@@ -116,6 +116,11 @@ For the operator's backup and cut-over procedure, see [Store cut-over](../README
 | Catalogue aids, grant lookup rows, search state | Artifact and grant records (not PostgreSQL projection rows) | Lookup rows derived during import; search sources/snapshots rebuilt on first `serve`. Search can take longer to start; embedding jobs run again and can use the configured provider |
 | Model measurements, payload tables, schema ledgers | Not transferred | PostgreSQL retains its model minutes, settled hours and adoption measurements; target adapters have no measurements store. Payload bytes remain on disk; target uses its own layout |
 
+The lexical rule (`pony_retrieval_lex_rules`) is installed by the target's rebuilt search index on first `serve`,
+not copied from PostgreSQL. `pony_retrieval_enabled_accounts`, `pony_retrieval_memberships`,
+`pony_retrieval_source_admission` and `pony_retrieval_extra_attributes` contain no Manure data: it uses the
+indexing preferences and explicit audiences, with only one value per projected attribute key.
+
 The PostgreSQL source must be dedicated to the current Manure layout. Manure's own tables use their explicit
 schemas. The account, retrieval, model and runtime ledger tables follow the service role's PostgreSQL
 `search_path`: typically `manure` on a provisioned deployment, or `public` when the role has no schema of its own.

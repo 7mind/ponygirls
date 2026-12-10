@@ -8,6 +8,7 @@ import java.util.HexFormat
 import manure.*
 import manure.storage.*
 import ponygirls.auth.{AccountExportSql,IndexingService}
+import ponygirls.retrieval.postgres.RetrievalTables
 import ponygirls.runtime.{JdbcDatabase,JdbcFailure}
 
 private[manure] final class PostgresTransfer(database: JdbcDatabase,config: Config) extends StoreRetirement:
@@ -75,9 +76,7 @@ private[manure] object PostgresTransfer:
     "payload_pieces","payload_orphan_scan").map("manure." + _)
   private val Accounts = Set("account_schema","account_users","account_sessions","account_tokens","imperative_schema",
     "imperative_users","imperative_enrollments","indexing_preferences").map("ponygirls_" + _)
-  private val Retrieval = Set("profiles","sources","audience","attributes","head_chunks","jobs","accepted","generations","chunks",
-    "parked_chunks","manifests","model_minutes","model_hours","model_adoptions","migrations").map("pony_retrieval_" + _)
-  private val Shared = Accounts ++ Retrieval + Ledger
+  private val Shared = Accounts ++ RetrievalTables.names + Ledger
 
   def schemaLock(c: Connection): Unit = Jdbc.exec(c,"SELECT pg_advisory_xact_lock(71393722)")
   private def uploadBudget(c: Connection,a: Artifact,chunkBytes: Int): UploadBudget =

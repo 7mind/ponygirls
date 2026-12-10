@@ -1658,6 +1658,13 @@ back"); it carries nothing.
 | **Rebuilt, not copied** | What a commit derives: each item's weight row, the identities the items name. PostgreSQL's derived tables (`item_links`, `item_search`, `item_tag_values`) have no counterpart on ClickHouse, whose search reads the documents. The retrieval index: the first start on ClickHouse projects every current item (`initializeProjection`), and the worker embeds again; until an item is published, semantic search counts it as `pending` |
 | **Not carried** | Index jobs, leases and attempt counters, publications and vectors, and the record of the embedding manifests the index was built with (the first start on ClickHouse makes its first adoption: "The embedding identity"); the rate-limit windows and sign-in gates (they live in the process); the notes of the old contract cut-over (`haystack_contract_cutovers`); the indexing preferences of other services in the same table |
 
+On either target (ClickHouse or MongoDB), the first successful `serve` installs the lexical rule
+(`pony_retrieval_lex_rules`) when it rebuilds the index. `pony_retrieval_enabled_accounts`,
+`pony_retrieval_memberships`, `pony_retrieval_source_admission` and `pony_retrieval_extra_attributes` contain no
+Haystack data: it uses the authenticated audience and indexing preferences, with one value per projected attribute key.
+The command checks the retrieval table inventory when the source has an index; a source laid out only by `migrate`
+need not have any retrieval tables yet.
+
 **Before.**
 
 1. Run this version's `haystack-server migrate CONFIG.json` on the PostgreSQL store (with `storage` absent or

@@ -122,7 +122,8 @@ private[postgres] object PostgresExport {
 
   /** `work` over an export of the database, inside one transaction of it: the transaction's first statement makes it
     * one that only reads at one snapshot; the layout is then checked (the migrations of this binary, all of them and
-    * no other but the row that retires the store, and the account tables at the account library's versions:
+    * no other but the row that retires the store, the account tables at the account library's versions, and
+    * the full set of retrieval tables if the index has been opened:
     * `SourceNotCurrent` otherwise, and nothing is changed), and the store's identity and activity project are read.
     * A retired store is exported as any other; the view says for what it was retired. The effects of `work` run to their end before the transaction does. */
   def open[A](database: JdbcDatabase, bounds: PieceBounds, outcome: String => Either[Fault, CommitSuccess])(work: ExportView => IO[A]): IO[A] =
@@ -143,6 +144,7 @@ private[postgres] object PostgresExport {
           if (!AccountExportSql.current(c)) {
             if (retirement.isEmpty) notCurrent() else if (Migrations.accountsLater(c)) throw TransferRefused(TransferRefusal.RetiredByLater) else retiredEarlier()
           }
+          Migrations.requireRetrievalLayout(c)
           val activity = Sql.rows(c, "SELECT activity_project_id FROM store_metadata WHERE id=1")(_.getString(1)).headOption.getOrElse(notCurrent())
           // The store itself: the cluster, the database in it, and the instant its first migration was applied.
           new PostgresExport(c, bounds, origin(c).getOrElse(notCurrent()), activity, retirement, outcome)

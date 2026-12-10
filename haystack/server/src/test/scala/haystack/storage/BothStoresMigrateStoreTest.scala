@@ -13,6 +13,7 @@ import java.net.http.{HttpClient, HttpRequest, HttpResponse}
 import java.nio.file.{Files, Path}
 import java.time.Duration as JavaDuration
 import ponygirls.clickhouse.{ClickHouseEngine, Engines, Fault, FaultProxy, OwnedServer, TestDatabase, UnitLimits}
+import ponygirls.retrieval.postgres.RetrievalTables
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase}
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -233,8 +234,18 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
     assertEquals(command(at, "migrate-store", onClickHouse), (1, List(failure("target", "target-complete", "StoreMigrationRefused", "the target holds a completed migration: nothing was done")), ""))
     // No server starts on PostgreSQL any more, whatever its file selects it by: the line says where the store went and when.
     val refused = retired(at, name(at.clickhouse))
+    def retrievalState = at.database.transaction { c =>
+      RetrievalTables.names.toVector.sorted.map { table =>
+        table -> Sql.rows(c, s"""SELECT count(*),
+          md5(coalesce(string_agg(t.xmin::text || ':' || to_jsonb(t)::text, ',' ORDER BY to_jsonb(t)::text, t.xmin::text), ''))
+          FROM $table t""")(r => r.getLong(1) -> r.getString(2)).head
+      }
+    }.unsafeRunSync()
+    val retrievalBefore = retrievalState
     assertEquals(command(at, "migrate", onPostgres), (1, List(refused), ""))
+    assertEquals(retrievalState, retrievalBefore)
     assertEquals(command(at, "serve", onPostgres), (1, List(refused), ""))
+    assertEquals(retrievalState, retrievalBefore)
     // check-config reaches no store: it judges the file, which is a valid one.
     assertEquals(command(at, "check-config", onPostgres), (0, Nil, ""))
     assertEquals(physical(at), after)

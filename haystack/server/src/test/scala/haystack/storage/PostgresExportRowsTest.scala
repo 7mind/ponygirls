@@ -75,6 +75,18 @@ final class PostgresExportRowsTest extends ContractSuite {
     } yield () })
   }
 
+  test("a partially installed retrieval layout is not a transfer source") {
+    run(PostgresStorageAdapter.store.use { case store: PostgresStorageAdapter.Store => for {
+      storage <- IO(store.source(policy, profile, indexing))
+      _ <- storage.migrate(Activity) *> storage.initializeProjection
+      _ <- store.sql(Sql.update(_, "ALTER TABLE pony_retrieval_extra_attributes RENAME TO missing_extra_attributes"))
+      _ <- exported(storage).map(assertEquals(_, Left(TransferRefusal.SourceNotCurrent)))
+      refused <- storage.retire(Retirement.of("http://clickhouse.example:8123/haystack", "content")).attempt
+      _ = assertEquals(refused, Left(TransferRefused(TransferRefusal.SourceNotCurrent)))
+      _ <- storage.standing.map(state => assertEquals(state.retirement, None))
+    } yield () })
+  }
+
   /** A JDBC driver ahead of PostgreSQL's that keeps the text of every statement a connection prepares. */
   private final class Recorder extends Driver {
     private val postgres = new org.postgresql.Driver
@@ -117,12 +129,12 @@ final class PostgresExportRowsTest extends ContractSuite {
       own = (statements: Vector[String]) => statements.dropWhile(!_.startsWith("SET TRANSACTION"))
       _ = assertEquals(own(small).head, "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
       _ = assertEquals(own(small).count(_.startsWith("SET TRANSACTION")), 1)
-      // Opening, eleven statements: the snapshot, the layout (two statements of Haystack's tables, six of the account
+      // Opening, twelve statements: the snapshot, the layout (two statements of Haystack's tables, six of the account
       // tables': their three schemas, two versions, and the catalog's read of the columns added to the account tables
-      // without a new version), the project, the store's name. Then two statements for each piece of revisions (the
+      // without a new version; one read of the retrieval table inventory), the project, the store's name. Then two statements for each piece of revisions (the
       // revisions with their items; the items' keys of the range), one for each piece of recorded writes and one for
       // each piece of account rows (a kind without a row is one piece; nine preferences are three).
-      opening = 11
+      opening = 12
       _ = assertEquals((few, own(small).size), ((1, 1, 6), opening + 2 * 1 + 1 + 6))
       _ = assertEquals((many, own(large).size), ((30, 30, 8), opening + 2 * 30 + 30 + 8))
       // The same texts, whatever the store holds. A kind's first piece has no position and the later ones have one;

@@ -343,7 +343,15 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
   private def stopAt(step: StoreMigration.Step): StoreMigration.Step => IO[Unit] = reached => IO.raiseWhen(reached == step)(new IllegalStateException("the run of the case dies here"))
 
   test("a migration of the corpus in small pieces: the target holds what the source holds, a server starts on it, and every answer of its ports is the source's, a retried write among them [" + label + "]") {
-    pair { (_, source, written, second, target) => for {
+    pair { (first, source, written, second, target) => for {
+      _ <- first match {
+        case pg: PostgresStorageAdapter.Store => pg.sql { c =>
+          for (table <- Vector("enabled_accounts", "memberships", "source_admission", "extra_attributes")) {
+            assertEquals(postgres.Sql.rows(c, s"SELECT count(*) FROM pony_retrieval_$table")(_.getLong(1)).head, 0L, table)
+          }
+        }
+        case _ => IO.unit
+      }
       lines <- IO(new ConcurrentLinkedQueue[String])
       summary <- migration(source, target, small, lines).run
       _ = assertEquals(summary.content.count(StoreMigration.Revisions), written.items.count(_.answer.isRight).toLong)
@@ -363,11 +371,11 @@ abstract class StoreTransferContract(from: StorageAdapter, to: StorageAdapter) e
       // or under the name of a refused write's principal, whatever its capitals were; a name nothing holds is free.
       _ = assertEquals(found.takeRight(3).map(_._2), Vector[Any](Left("UsernameUnavailable"), Left("UsernameUnavailable"), Right("active")))
       // The index is rebuilt by the start: every current item is projected, and a lexical query finds what the source's finds.
-      words <- Vector("restored", "zed", "tilde", "alpha", "percent").traverse(word => (retrieved(source, word), retrieved(server, word)).tupled)
+      words <- Vector("restored", "zed", "tilde", "alpha", "percent", "restoring").traverse(word => (retrieved(source, word), retrieved(server, word)).tupled)
       _ = words.foreach((first, second) => assertEquals(second, first))
       // The preferences came along: the account that chose not to be indexed (the corpus's `alice`) vetoes the
       // items she wrote on the target as on the source, and the others' are found.
-      _ = assertEquals(words.map(_._2.nonEmpty), Vector(true, true, true, false, false), words)
+      _ = assertEquals(words.map(_._2.nonEmpty), Vector(true, true, true, false, false, true), words)
       // A second run finds a completed target and does nothing.
       again <- migration(source, target, small, lines).run.attempt
       _ = assertEquals(refusal(again), Some("TargetComplete"))

@@ -5,6 +5,7 @@ import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import manure.*
 import manure.storage.*
+import ponygirls.retrieval.postgres.RetrievalTables
 import ponygirls.runtime.{JdbcDatabase,JdbcFailure}
 
 final class PostgresStoreRetirementSuite extends munit.FunSuite:
@@ -18,7 +19,7 @@ final class PostgresStoreRetirementSuite extends munit.FunSuite:
             _ <- IO {
               assertEquals(layout.unexpected,Set.empty[String])
               assert(layout.tables.contains(s"$schema.ponygirls_runtime_migrations"))
-              assert(layout.tables.contains(s"$schema.pony_retrieval_migrations"))
+              assert(RetrievalTables.names.map(table => s"$schema.$table").subsetOf(layout.tables))
             }
             _ <- transfer.freeze { (origin,_,view,_) =>
               TransferDigest.read(view,_ => ()).map(d => ImportSource(origin,TransferDigest.id(d),TransferRoot.token(),"0" * 64))

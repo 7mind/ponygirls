@@ -11,7 +11,7 @@ import java.nio.file.{Files, Path}
 import java.util.concurrent.CountDownLatch
 import ponygirls.auth.{AccountRecord, Secrets}
 import ponygirls.retrieval.ManifestSource
-import ponygirls.retrieval.postgres.PostgresManifestLedger
+import ponygirls.retrieval.postgres.{PostgresManifestLedger, RetrievalTables}
 import ponygirls.runtime.{JdbcConfig, JdbcDatabase, JdbcFailure}
 import scala.concurrent.duration.*
 import scala.util.Using
@@ -132,6 +132,13 @@ abstract class TransferContract extends munit.FunSuite {
       val source = new PostgresTransfer(db)
       for {
         world <- populate(db, storage)
+        _ <- db.transaction { c =>
+          for (table <- Vector("enabled_accounts", "memberships", "source_admission", "extra_attributes")) {
+            assertEquals(Sql.rows(c, s"SELECT count(*) FROM pony_retrieval_$table")(_.getLong(1)).head, 0L, table)
+          }
+        }
+        lexical <- world.find(Alice, "releases").map(_.hits.map(_.message.body))
+        _ = assertEquals(lexical, Vector("new release"))
         wanted <- storage.chat.pull(Pull, _ => ())
         before <- records(source)
         _ = assertEquals(before._2.collect { case Account(value) => value.kind }.toSet, AccountRecord.Kinds.toSet)
@@ -164,6 +171,10 @@ abstract class TransferContract extends munit.FunSuite {
         still <- to.transfer.exporting(Bounds)(view => IO.pure(view.head))
         _ = assertEquals(still, head)
         _ <- to.storage.migrate
+        targetWorld <- World.create(to.storage.chat, to.storage.background, limits)
+        _ <- targetWorld.time.advance(1.second) *> targetWorld.search.reproject
+        found <- targetWorld.find(Alice, "releases").map(_.hits.map(_.message.body))
+        _ = assertEquals(found, lexical)
         pulled <- to.storage.chat.pull(Pull, _ => ())
         _ = assertEquals(pulled, wanted)
         original <- world.store.read(r => r.participantBySession(MainRoom, "alice", "pi:alice").flatMap(p => r.postByRequest(p.id, Replay)))
@@ -172,8 +183,11 @@ abstract class TransferContract extends munit.FunSuite {
         _ = assertEquals(replayed, original)
         retired <- storage.chat.pull(Pull.copy(after = Int.MaxValue), _ => ()).attempt
         _ = assertEquals(retired, Left(TransferRefused.RetiredWrite))
-        lexicalWrite <- db.transaction(c => Sql.update(c, "UPDATE pony_retrieval_lex_rules SET ready=false")).attempt
-        _ = assertEquals(lexicalWrite.left.toOption.collect { case failure: JdbcFailure => failure.sqlState }.flatten, Some("PGB01"))
+        _ <- RetrievalTables.names.toVector.sorted.traverse_ { table =>
+          db.transaction(c => Sql.update(c, s"DELETE FROM $table WHERE false")).attempt.map { result =>
+            assertEquals(result.left.toOption.collect { case failure: JdbcFailure => failure.sqlState }.flatten, Some("PGB01"), table)
+          }
+        }
         restart <- storage.migrate.attempt
         _ = assert(restart.left.toOption.exists { case ConfigFault(text) => text.contains("retired"); case _ => false })
       } yield ()
