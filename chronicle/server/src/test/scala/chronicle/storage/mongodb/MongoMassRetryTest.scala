@@ -10,20 +10,23 @@ import java.util.UUID
 import org.bson.BsonDocument
 import ponygirls.auth.IndexingService
 import ponygirls.auth.mongodb.MongoAccounts
-import ponygirls.mongodb.{Doc, Query, Stored}
+import ponygirls.mongodb.{Doc, Query, ReadUnit, Stored}
 
 /** The owner's mass retry on the MongoDB storage (`OwnerRetry.massPlan`, `OwnerRetry.mass`, the cohort's documents of
   * `Rebuilds`), beside the contract cases that this storage's legs run (`OwnerMutationsMongoTest`,
-  * `ClaimRuleMongoTest`, `MongoRebuildRetirementTest`): what those cannot show here. The contract's case of the
-  * order of the apply's refusals needs a second embedding space, which this storage does not have, and the cases of
-  * what a worker does of a renewed job have a leg in memory and on PostgreSQL alone. So this suite holds, on this
-  * storage: the order of the refusals as far as one space shows it; the hash as the contract states its formula;
-  * the form of the cohort's documents beside a rebuild's; the state of the failure for a request id under which a
-  * cohort's request stands, and where it is raised; that a renewed run takes no other run's work and reads no
-  * publication, at target epoch 0 and above, and that no other run is treated so; that a later revision's ordinary
-  * publication fulfils a waiting member's retirement; the purge of a source with members of two requests; what the
-  * apply counts of its unit before its first write; and that the reservation of a renewed session's switch counts
-  * every member that waits for it. */
+  * `ClaimRuleMongoTest`, `MongoRebuildRetirementTest`): what those cannot show here. The contract's cases of the
+  * order of the apply's refusals and of what a mass retry leaves need a process of a second embedding space, which
+  * this storage's contract store does not have, and the cases of what a worker does of a renewed job have a leg in
+  * memory and on PostgreSQL alone. So this suite holds, on this storage: the order of the refusals, with the owner's
+  * target planted at a profile that the deployment does not execute; that a mass retry writes nothing but its
+  * selection, with a failed job of another profile planted among what it leaves; the hash as the contract states its
+  * formula; the form of the cohort's documents beside a rebuild's, and the two kinds of job as the unit stores them;
+  * the state of the failure for a request id under which a cohort's request stands, and where it is raised; that a
+  * renewed run takes no other run's work and reads no publication, at target epoch 0 and above, and that no other
+  * run is treated so; that a later revision's ordinary publication fulfils a waiting member's retirement; the purge
+  * of a source with members of two requests; what the apply counts of its unit before its first write; and that the
+  * reservation of a renewed session's switch counts every member that waits for it, and no source of a job that is
+  * re-queued. */
 final class MongoMassRetryTest extends MongoCheckpointCases {
   private val unmatched = UnmatchedDecision.code
   private def take(storage: MongoStorage, owner: String = "a"): Claim =
@@ -65,6 +68,16 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
   private def targetEpoch(storage: MongoStorage, owner: String, epoch: Long): Unit = storage.writing { unit =>
     Targets.put(unit, owner, Targets.get(unit, owner).getOrElse(fail(s"no target of $owner")).copy(epoch = epoch))
   }
+  /** The owner's target at `of`, a profile, in the epoch that it has. */
+  private def targetProfile(storage: MongoStorage, owner: String, of: String): Unit = storage.writing { unit =>
+    Targets.put(unit, owner, Targets.get(unit, owner).getOrElse(fail(s"no target of $owner")).copy(profile = of))
+  }
+  /** The job as `change` makes it, written as it is. */
+  private def planted(storage: MongoStorage, job: UUID)(change: (ReadUnit, StoredJob) => StoredJob): StoredJob = storage.writing { unit =>
+    val next = change(unit, JobDocs.get(unit, job).getOrElse(fail(s"no job $job")))
+    JobDocs.put(unit, next)
+    next
+  }
   /** The owner's indexing preference as a choice of the owner's left it: on or off, in the indexing epoch `epoch`. */
   private def indexing(storage: MongoStorage, owner: String, allowed: Boolean, epoch: Long): Unit = storage.writing { unit =>
     val preferences = MongoAccounts.preferenceDocuments(IndexingService.Chronicle, config.indexingPolicy)
@@ -73,7 +86,7 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
   }
   private def cohorts(fixture: MongoFixture): (Vector[BsonDocument], Vector[BsonDocument]) = (rows(fixture, Rebuilds.requests), rows(fixture, Rebuilds.members))
 
-  test("MR.R12 (A4.4), the refusals of a mass retry's apply below the credential in the port's order, as far as a store with one embedding space shows it: a disabled owner with a request that is not valid is refused unauthorized; an enabled owner with a request that is not valid and its indexing off is refused invalid; a valid request with the indexing off is refused forbidden; and only then a plan that is no longer the selection, conflict; the plan is refused for the first and the third; no refusal writes a job or begins a cohort") { MongoFixture { fixture =>
+  test("MR.R12 (A4.4), the refusals of a mass retry's apply below the credential in the port's order, every cause at once: an owner that is not enabled is refused unauthorized, whatever else holds; then an owner whose target profile the deployment does not execute, unavailable; then a request without the confirmation, with a text that is no hash or with a target that is no text, invalid; then an owner whose indexing is off, forbidden; and only then a plan that is no longer the selection, conflict; the plan is refused for the first, the second and the fourth; no refusal writes a job or begins a cohort") { MongoFixture { fixture =>
     val storage = started(fixture)
     val job = failing(storage, storage.ingest("a", Fixtures.snapshot()).jobId, unmatched)
     val made = plan(storage)
@@ -82,11 +95,18 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     def nothingWritten(clue: String): Unit = assertEquals((stored(storage, job.id), cohorts(fixture), code(status(storage, "a", request))), (job, (Vector.empty, Vector.empty), "not-found"), clue)
     val (ownerDisabled, indexingOff) = (DomainError("unauthorized", "owner disabled"), DomainError("forbidden", "indexing is disabled for this account"))
     val notConfirmed = DomainError("invalid", "valid retry hash and explicit confirmation required")
-    // Every cause that this storage can hold at once: the owner disabled, its indexing off, and a request that is not valid.
+    val notExecuted = DomainError("unavailable", "retained target profile is not executable by this deployment")
+    // Every cause at once: the owner disabled, its target at a profile that this deployment does not execute, its
+    // indexing off, and a request that is not valid. The target is planted: on the other stores a start under
+    // another configuration retargets the owner and leaves it so for a process of the earlier one, and this
+    // storage's start retargets nobody.
     indexing(storage, "a", allowed = false, 1L)
+    targetProfile(storage, "a", "a-profile-of-another-deployment")
     storage.writing(Users.enable(_, "a", false))
     assertEquals((applied("", "no hash", false), refusal(plan(storage))), (ownerDisabled, ownerDisabled))
     storage.writing(Users.enable(_, "a", true))
+    assertEquals((applied("", "no hash", false), refusal(plan(storage))), (notExecuted, notExecuted))
+    targetProfile(storage, "a", made.targetProfile)
     assertEquals(List(applied("", made.selectionHash, true), applied("nul\u0000", made.selectionHash, true)), List.fill(2)(DomainError("invalid", "invalid retry identifier")))
     assertEquals(List(applied(made.targetProfile, "no hash", true), applied(made.targetProfile, made.selectionHash, false)), List.fill(2)(notConfirmed))
     assertEquals((applied(made.targetProfile, made.selectionHash, true), refusal(plan(storage))), (indexingOff, indexingOff))
@@ -97,6 +117,42 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     nothingWritten("after the stale plan")
     val current = plan(storage)
     assertEquals(apply(storage, "a", request, current.targetProfile, current.selectionHash, true), MassRetryResult(request, current.targetProfile, current.counts))
+    assertEquals(status(storage, "a", request), oneMember(request, "pending"))
+  }}
+
+  test("K9, MR.R1, with one embedding space: a mass retry writes the owner's failed jobs of a current revision at its target and nothing else: a job that is queued, one that runs and one that is complete, a failed job of a revision below its source's head, a failed job of another profile than the owner's target, the failed job of an owner that reads the owner's sessions through a group and of an owner apart are as they were, each with its run, and a purged source stays purged; the plan counts the populations so, and the reader's plan is of its own jobs alone") { MongoFixture { fixture =>
+    val storage = started(fixture)
+    def job(owner: String): UUID = storage.ingest(owner, Fixtures.snapshot()).jobId
+    MongoAccountHooks.sharing(storage, "a", "b", enabled = true)
+    val selected = planted(storage, failing(storage, job("a"), unmatched).id)((_, row) => row.copy(total = Some(2)))
+    val theirs = planted(storage, failing(storage, job("b"), unmatched).id)((_, row) => row.copy(total = Some(4)))
+    val apart = failing(storage, job("c"), unmatched)
+    val queued = job("a")
+    val running = planted(storage, job("a"))((unit, row) => row.copy(state = JobState.Running, attempts = 1, until = Some(unit.now.plusSeconds(lease.toLong))))
+    val complete = planted(storage, job("a"))((_, row) => row.copy(state = JobState.Complete, attempts = 1, until = None))
+    // A failed job of a revision that is no longer its source's head, and the head's job.
+    val moved = session
+    val below = failing(storage, storage.ingest("a", moved).jobId, unmatched)
+    val head = storage.ingest("a", moved.copy(requestId = UUID.randomUUID(), expectedRevision = 1)).jobId
+    // A failed job of the head of a source of a's under another profile than a's target, which is what a switch of
+    // the owner's profile leaves of a failed job. Planted: the contract's case makes it by a process of another
+    // embedding space.
+    val obsolete = planted(storage, failing(storage, job("a"), unmatched).id)((_, row) => row.copy(profile = "the-profile-before-a-switch"))
+    val gone = storage.ingest("a", Fixtures.snapshot())
+    failing(storage, gone.jobId, unmatched)
+    MongoAccountHooks.purge(storage, gone.sessionId)
+    val untouched = List(obsolete.id, theirs.id, apart.id, queued, running.id, complete.id, below.id, head)
+    def kept = (untouched.map(stored(storage, _)), storage.reading(JobDocs.get(_, gone.jobId)), storage.reading(Sources.get(_, gone.sessionId)).map(_.tombstone))
+    val before = kept
+    assertEquals((before._1.map(_.state), before._3), (List(JobState.Failed, JobState.Failed, JobState.Failed, JobState.Queued, JobState.Running, JobState.Complete, JobState.Failed, JobState.Queued), Some(true)))
+    val made = plan(storage)
+    assertEquals(made.counts, MassRetryCounts(0L, 1L, 2L, 0L, RetryFailedCounts(1L, 1L, 1L, 0L, 2L, 1L, 1L)))
+    assertEquals(plan(storage, "b").counts, MassRetryCounts(0L, 1L, 4L, 0L, RetryFailedCounts(1L, 0L, 0L, 0L, 0L, 0L, 0L)), "a reader of the owner's sessions has a plan of its own jobs alone")
+    val request = UUID.randomUUID()
+    assertEquals(apply(storage, "a", request, made.targetProfile, made.selectionHash, true), MassRetryResult(request, made.targetProfile, made.counts))
+    val renewed = stored(storage, selected.id)
+    assertEquals((renewed.state, renewed.fence, renewed.run == selected.run, renewed.error), (JobState.Queued, selected.fence + 1, false, None))
+    assertEquals(kept, before, "every job outside the selection is as it was, and the purged source stays purged")
     assertEquals(status(storage, "a", request), oneMember(request, "pending"))
   }}
 
@@ -131,7 +187,7 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
       "the formula has each epoch in its own place and the jobs in one order")
   }}
 
-  test("MR.R3: the cohort of a mass retry is kept in the documents of a rebuild's cohort: its request and each of its members have the fields of a rebuild's, of the same types; the request holds the renewed jobs as its heads and the plan's hash, a member its job with the run that the apply gave it, at the owner's target profile and epoch as they stood, neither completed nor retired; a mass retry that renews no job writes neither") { MongoFixture { fixture =>
+  test("MR.R2, MR.R3: the cohort of a mass retry is kept in the documents of a rebuild's cohort: its request and each of its members have the fields of a rebuild's, of the same types; the request holds the renewed jobs as its heads and the plan's hash, a member its job with the run that the apply gave it, at the owner's target profile and epoch as they stood, neither completed nor retired; a mass retry that renews no job writes neither; and the two jobs are stored as the bulk retry stores a job that it queues, the re-queued one with its run, its failure and the stage of it, the renewed one in another run and without them") { MongoFixture { fixture =>
     val storage = started(fixture)
     val List(renewed, requeued) = List.fill(2)(storage.ingest("a", Fixtures.snapshot())): @unchecked
     // A rebuild first: its request, a member for each of the two heads, and the owner's target at epoch 1.
@@ -144,12 +200,21 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     failing(storage, storage.ingest("b", Fixtures.snapshot()).jobId, "model-http")
     assertEquals(massRetry(storage, "b").counts.renewed, 0L)
     assertEquals(cohorts(fixture), (rebuildRequests, rebuildMembers))
-    // The mass retry of the owner a: one job renewed, one re-queued.
-    failing(storage, renewed.jobId, unmatched)
-    failing(storage, requeued.jobId, "model-http")
+    // The mass retry of the owner a: one job renewed, one re-queued, each failed at its annotation stage after two
+    // of its five windows and three transient failures.
+    def failedAtWork(job: UUID, code: String): StoredJob = planted(storage, failing(storage, job, code).id)((_, row) => row.copy(completed = 2, total = Some(5), consecutive = 3))
+    val (wasRenewed, wasRequeued) = (failedAtWork(renewed.jobId, unmatched), failedAtWork(requeued.jobId, "model-http"))
     val made = plan(storage)
     val request = UUID.randomUUID()
-    assertEquals(apply(storage, "a", request, made.targetProfile, made.selectionHash, true).counts, MassRetryCounts(1L, 1L, 0L, 1L, RetryFailedCounts(2L, 0L, 0L, 0L, 0L, 0L, 0L)))
+    assertEquals(apply(storage, "a", request, made.targetProfile, made.selectionHash, true).counts, MassRetryCounts(1L, 1L, 5L, 0L, RetryFailedCounts(2L, 0L, 0L, 0L, 0L, 0L, 0L)))
+    // The two jobs as the unit stored them: queued with no attempt charged, under the next fence and the next retry
+    // epoch, their counts cleared, as bulk work that waits from the unit's one time.
+    val (nowRenewed, nowRequeued) = (stored(storage, renewed.jobId), stored(storage, requeued.jobId))
+    def queuedAgain(was: StoredJob): StoredJob = was.copy(state = JobState.Queued, attempts = 0, until = None, consecutive = 0, fence = was.fence + 1, retryEpoch = was.retryEpoch + 1,
+      completed = 0, total = None, waitingSince = nowRequeued.waitingSince, bulk = Some(true))
+    assertEquals((wasRequeued.error, wasRequeued.failureStage, wasRenewed.failureStage), (Some("model-http"), Some(IndexingStage.Annotation), Some(IndexingStage.Annotation)))
+    assertEquals((nowRequeued, nowRenewed), (queuedAgain(wasRequeued), queuedAgain(wasRenewed).copy(run = nowRenewed.run, error = None, failureStage = None)))
+    assert(nowRenewed.run != wasRenewed.run && nowRequeued.waitingSince.exists(at => wasRequeued.waitingSince.forall(!at.isBefore(_))), "another run, and the unit's time")
     val (requests, members) = cohorts(fixture)
     val key = Rebuilds.requestKey("a", request)
     val (ofRequest, ofMember) = (requests.filterNot(rebuildRequests.contains), members.filterNot(rebuildMembers.contains))
@@ -290,7 +355,7 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     assertEquals((List(replacement, newest).map(pin(storage, "a", receipt.sessionId, _)), status(storage, "a", applied.requestId)), (List(reads, reads), oneMember(applied.requestId, "superseded")))
   }}
 
-  test("the purge of a source that has a member of a rebuild and a member of a mass retry at one target epoch: the maintenance erases both members, each in a step of its own, and each request keeps its count, the rebuild's completed member as complete and the mass retry's waiting one as superseded") { MongoFixture { fixture =>
+  test("the purge of a source that has a member of a rebuild and a member of a mass retry at one target epoch: the maintenance erases both members, and each request keeps its count, the rebuild's completed member as complete and the mass retry's waiting one as superseded") { MongoFixture { fixture =>
     val storage = started(fixture)
     val request = session
     val receipt = storage.ingest("a", request)
@@ -347,7 +412,7 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     assertEquals(stored(seed, alone.id).state, JobState.Queued)
   }}
 
-  test("the reservation of a renewed session's switch counts every member that waits for it, where the apply admits it and where the publication starts: under bounds of 22 documents and 44 index entries a unit and three tags a switch, a session with four earlier publications is renewed a second time while its first member waits, and the second member's publication fulfils both retirements and retires the four; a third member is beyond the bounds: that mass retry is refused unit-too-large and writes nothing, and where a writer under larger bounds applied it, the publication of its job is refused before it stages anything") { MongoFixture { fixture =>
+  test("the reservation of a renewed session's switch counts every member that waits for it, where the apply admits it and where the publication starts: under bounds of 22 documents and 44 index entries a unit and three tags a switch, a session with four earlier publications is renewed a second time while its first member waits, and the second member's publication fulfils both retirements and retires the four; a third member is beyond the bounds: that mass retry is refused unit-too-large and writes nothing, and where a writer under larger bounds applied it, the publication of its job is refused before it stages anything; a job that a mass retry re-queues is no member, so its source's publications are not asked") { MongoFixture { fixture =>
     val seed = started(fixture)
     val (bounds, tags) = (UnitBounds(22, 44), 3)
     val limited = fixture.storage(fixture.store(), config, Limits.production.copy(unit = bounds, publications = PublicationLimits.production.copy(tags = tags)), UnitSeam.none)
@@ -361,19 +426,21 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     val older = 4
     assertEquals((fits(older, 1), fits(older, 2), fits(older, 3)), (true, true, false), "the case's sizes: two members fit the bounds with four publications, and three do not")
     val tooLarge = (StorageFailureClass.UnitTooLarge, Some(UnitBounds.State))
-    /** A session of the owner with `older` publications, each by a run of its own, and their pins; its job then
-      * failed as the kind that a mass retry renews. */
-    def renewable(owner: String): (IngestRequest, IngestReceipt, List[ContentView]) = {
+    /** A session of the owner with `publications` publications, each by a run of its own, and their pins; its job
+      * then failed with `failure`. */
+    def publishedThenFailed(owner: String, publications: Int, failure: String): (IngestRequest, IngestReceipt, List[ContentView]) = {
       val request = session
       val receipt = seed.ingest(owner, request)
-      val pins = (0 until older).toList.map { number =>
+      val pins = (0 until publications).toList.map { number =>
         if (number != 0) seed.mutations.mutate(owner)(_.retryJob(receipt.jobId))
         publish(seed, take(seed, owner))
         view(seed, owner, receipt.sessionId)
       }
-      failing(seed, receipt.jobId, unmatched)
+      failing(seed, receipt.jobId, failure)
       (request, receipt, pins)
     }
+    /** Such a session with `older` publications, whose job failed as the kind that a mass retry renews. */
+    def renewable(owner: String): (IngestRequest, IngestReceipt, List[ContentView]) = publishedThenFailed(owner, older, unmatched)
     /** The session's next revision, whose job fails as the first did. */
     def failingAgain(owner: String, request: IngestRequest, head: Int): UUID = {
       val job = seed.ingest(owner, request.copy(requestId = UUID.randomUUID(), expectedRevision = head)).jobId
@@ -420,5 +487,13 @@ final class MongoMassRetryTest extends MongoCheckpointCases {
     publish(seed, claim)
     assertEquals((statuses("a", List(firstA.requestId, secondA.requestId, request)), pinsA.map(pin(seed, "a", receiptA.sessionId, _))),
       (List(oneMember(firstA.requestId, "superseded"), oneMember(secondA.requestId, "superseded"), oneMember(request, "complete")), List.fill(older)(retired)))
+
+    // The owner c: a job that the mass retry re-queues, of a session with one publication more than a renewed job's
+    // publication could retire under these bounds. It is no member and retires nothing: the mass retry is applied.
+    assert(!fits(older + 1, 1))
+    val (_, receiptC, pinsC) = publishedThenFailed("c", older + 1, "model-http")
+    val ofC = massRetry(limited, "c")
+    assertEquals((ofC.counts.requeued, ofC.counts.renewed, stored(seed, receiptC.jobId).state, code(status(seed, "c", ofC.requestId)), pinsC.map(pin(seed, "c", receiptC.sessionId, _))),
+      (1L, 0L, JobState.Queued, "not-found", List.fill(older + 1)(reads)))
   }}
 }
