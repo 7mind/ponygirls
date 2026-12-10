@@ -48,6 +48,7 @@ chronicle.JsonUtf8SizeTest
 chronicle.McpTestWireTest
 chronicle.MemoryEmbeddingStandingTest
 chronicle.MemorySearchRulesTest
+chronicle.MemorySearchUnitsTest
 chronicle.MessageContextDummyTest
 chronicle.MessageContextFailureTest
 chronicle.ModelAdmissionTest

@@ -37,6 +37,8 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
 private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,vectorForm: MemoryVectorForm) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
   private val lock=new ReentrantLock()
   private val units=new MemoryUnit.Scope
+  private lazy val searchState=new MemorySearchUnits.State
+  private[memory] def searchUnits(profile: IndexProfile): MemorySearchUnits = new MemorySearchUnits(this,profile,clock,searchState)
   private def withLock[A](work: => A): A = {
     lock.lock()
     try work finally lock.unlock()
@@ -45,7 +47,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     accounts.refuseArchiveCallDuringWrite()
     work
   }
-  private def committed[A](work: => A): A = locked {
+  private[memory] def committed[A](work: => A): A = locked {
     units.requireCommitted()
     work
   }
@@ -108,7 +110,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     val next=if(selected.size>limit) hits.lastOption.map(hit => messageSearchCursors.encode(reader,id,view,literal,hit.position)) else None
     SessionMessageSearchResult(view,hits,next)
   }
-  protected final case class Head(id: UUID,owner: String,var request: IngestRequest,var revision: Int,var indexed: Option[Int])
+  protected[chronicle] final case class Head(id: UUID,owner: String,var request: IngestRequest,var revision: Int,var indexed: Option[Int])
   /** A job as the queue keeps it. `until`: the end of its lease while Running, of its hold while Queued (None: no hold);
     * `error`: the code of its last recorded failure; `consecutive`: its failures in a row without progress; `range`: the
     * resume hint its next claim hands out (ClaimAttempt). */
@@ -168,10 +170,18 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     * configured default at epoch 0). A job's own indexing epoch is its claim's. */
   protected val waiting=mutable.Map.empty[UUID,(Option[Instant],Option[Boolean])]
   protected val indexingChoices=mutable.Map.empty[String,IndexingPreference]
-  private def preference(owner: String): IndexingPreference = indexingChoices.getOrElse(owner,IndexingPreference.inherited)
+  private[chronicle] def preference(owner: String): IndexingPreference = indexingChoices.getOrElse(owner,IndexingPreference.inherited)
   protected def eligibility(owner: String): (Boolean,Long) = {
     val current=preference(owner)
     (current.enabled(indexingPolicy),current.epoch)
+  }
+  private[memory] def searchIndexingEpoch: Long = { requireStarted(); indexingEpoch }
+  private[memory] def searchManifestPolicy: ponygirls.retrieval.MemoryRetrieval.ManifestPolicy = {
+    import ponygirls.retrieval.MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
+    requireStarted()
+    ManifestPolicy(OwnerPolicy(indexingPolicy.defaultEnabled,0L),indexingChoices.iterator.map { (owner,preference) =>
+      owner -> OwnerPolicy(preference.enabled(indexingPolicy),preference.epoch)
+    }.toMap)
   }
   /** The account unit holds the archive lock and saves the choices and epochs together. */
   private def indexingPreferences: IndexingPreferences = new IndexingPreferences {
@@ -482,7 +492,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   protected def keepAdditionalSharing(): () => Unit = () => ()
   /** What the archive keeps of its owners' mutations: the receipts, the groups with their members, the invitations
     * (MemoryOwnerRows). A membership added or removed advances the security epoch. */
-  protected val owned=new MemoryOwnerRows(clock,() => secured())
+  protected[chronicle] val owned=new MemoryOwnerRows(clock,() => secured())
   /** The archive's units over its state and under its lock: the account units, with the rows of the shared account
     * library (the sessions, the tokens, the fingerprints and the imperative accounts), and over the same units the
     * owner's mutations (MemoryAccountUnits). */
@@ -701,7 +711,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** Whether `reader` may read the source (PostgresArchive.visible): its owner, a reader the hook `share` gave the
     * owner's sessions to, and a member of a group that the owner is a member of. */
   private def readable(h: Head,reader: String): Boolean = !removed(h.id) && enabled(h.owner) && enabled(reader) && (h.owner==reader || additionalSharing(h.owner,reader) || owned.together(h.owner,reader))
-  protected def head(reader: String,id: UUID): Head = sources.values.find(h => h.id==id && readable(h,reader)).getOrElse(throw DomainError("not-found","session not found"))
+  protected[chronicle] def head(reader: String,id: UUID): Head = sources.values.find(h => h.id==id && readable(h,reader)).getOrElse(throw DomainError("not-found","session not found"))
   /** The source's published generation as a reader finds it: none while its owner's indexing is off (SessionReads,
     * ''Views''). The publication itself stays, for when the indexing is on again. */
   private def indexedView(h: Head): Option[(ContentView,IngestRequest,String)] = published.get(h.id).filter(_ => eligibility(h.owner)._1)
