@@ -55,6 +55,20 @@ private[clickhouse] final class ClickHouseBackend(val db: TestDatabase, val engi
   def replaceRuleDigest(namespace: String,from: String,to: String): Boolean = engine.write { view =>
     view.get("retrieval.lex-rule",Names.base64(namespace)).filter(_.body==from).exists { row => view.put(row.copy(body=to)); true }
   }.unsafeRunSync()
+  override def omitPublishedVector(namespace: String, source: String, ordinal: Int): Unit = {
+    val ns = Names.base64(namespace)
+    val id = Names.base64(source)
+    val publication = read(view => PublicationRow.of(view.get(Names.Publication, s"$ns/$id").get))
+    val tables = synchronized(created.filter(_.name.startsWith("retrieval_vectors_")))
+    val target = for {
+      table <- tables.toVector
+      stage <- publication.vectors
+      row <- db.rows(s"SELECT ordinal FROM ${table.name} WHERE namespace = '$ns' AND source = '$id' AND stage = '$stage' AND ordinal = $ordinal")
+    } yield (table, stage)
+    munit.Assertions.assertEquals(target.size, 1, "exactly one vector row must exist before the test fault")
+    val (table, stage) = target.head
+    db.command(s"ALTER TABLE ${table.name} DELETE WHERE namespace = '$ns' AND source = '$id' AND stage = '$stage' AND ordinal = $ordinal SETTINGS mutations_sync = 1")
+  }
   /** The head of the log and, at that state, every live row of the index's kinds under the namespace's keys: a unit
     * that wrote anything took a slot, and one that wrote a row of the namespace changed a row here. */
   def held(namespace: String): AnyRef = read(view => (view.head, ClickHouseRetrieval.Kinds.map(kind => ClickHouseBackend.all(view, kind, Names.base64(namespace) + "/"))))

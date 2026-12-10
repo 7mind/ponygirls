@@ -107,8 +107,10 @@ final case class PreferenceRows(kind: String, prefix: String, key: String => Str
   * `candidatesPerLeg`: the candidate window of a leg of a semantic or hybrid query. `preferences`: the accounts'
   * indexing preferences; None for an index that is not account-controlled.
   */
-final class ClickHouseRetrieval(val namespace: String, val profile: Option[RetrievalProfile], private[clickhouse] val candidatesPerLeg: Int,
-  private[clickhouse] val preferences: Option[PreferenceRows]) {
+final class ClickHouseRetrieval private[clickhouse](val namespace: String, val profile: Option[RetrievalProfile], private[clickhouse] val candidatesPerLeg: Int,
+  private[clickhouse] val preferences: Option[PreferenceRows], private[clickhouse] val rankReadLimits: RankReadLimits) {
+  def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceRows]) =
+    this(namespace, profile, candidatesPerLeg, preferences, RankReadLimits.production)
   RetrievalChecks(candidatesPerLeg > 0, "config", "candidate window must be positive")
   RetrievalChecks.text(namespace, 128)
   profile.foreach(_.validate())

@@ -51,6 +51,7 @@ private[clickhouse] object ChunkWire {
     def texts(): Vector[String] = { val n = count(); require(n <= in.remaining()); Vector.fill(n)(text()) }
     def wholes(): Vector[Long] = { val n = count(); require(n <= in.remaining() / java.lang.Long.BYTES); Vector.fill(n)(in.getLong()) }
     def ordinal(): Int = in.getInt()
+    def whole(): Long = in.getLong()
     def distance(): Double = in.getDouble()
     def nearest(): Boolean = in.get() != 0
     def end(): Unit = require(!in.hasRemaining, "unexpected trailing chunk bytes")

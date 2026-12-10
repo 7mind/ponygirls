@@ -1,11 +1,14 @@
 package ponygirls.retrieval.clickhouse
 
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets.UTF_8
 import ponygirls.clickhouse.{Parameter, RequestLimits, SnapshotTable}
 import ponygirls.retrieval.*
 
 private[clickhouse] enum IdScope(val column: String, val values: Vector[String]) {
   case Keys(ids: Vector[String]) extends IdScope("substring(key, {skip:UInt64})", ids)
   case Generations(ids: Vector[String]) extends IdScope("JSONExtractString(body, 'generation')", ids)
+  case AdmittedGenerations(ids: Vector[String]) extends IdScope("JSONExtractString(body, 'generation')", ids)
 }
 
 private[clickhouse] final case class Scope(admission: SourceAdmission, filters: AttributeFilter.Program, includeArchived: Boolean, now: String, among: Option[IdScope]) {
@@ -31,15 +34,17 @@ private[clickhouse] object Scope {
 
 /** Query operands only travel as parameters. Base64url avoids ClickHouse's array/string escapes and makes the
   * transport size predictable, including for NULs and UTF-8 endpoints. */
-private[clickhouse] final class ScopeParameters(prefix: String) {
+private[clickhouse] final class ScopeParameters(prefix: String, most: Long) {
+  def this(prefix: String) = this(prefix, RequestLimits.server.lineBytes.toLong)
   private val parameters = List.newBuilder[(String, Parameter)]
   private var literalCount = 0
   private var literalBytes = 0L
 
-  def literal(value: String): String = {
-    val encoded = Names.base64(value)
+  def literal(value: String): String = binary(value.getBytes(java.nio.charset.StandardCharsets.UTF_8))
+  def binary(value: Array[Byte]): String = {
+    val encoded = java.util.Base64.getUrlEncoder.withoutPadding().encodeToString(value)
     literalBytes += encoded.length
-    RetrievalChecks(literalBytes <= RequestLimits.server.lineBytes, "unavailable", ScopeParameters.RequestBound)
+    ScopeParameters.checkBytes(literalBytes, most)
     val parts = if (encoded.isEmpty) "''" else encoded.grouped(RequestLimits.server.valueBytes).map { part =>
       val name = s"${prefix}_$literalCount"
       literalCount += 1
@@ -48,10 +53,12 @@ private[clickhouse] final class ScopeParameters(prefix: String) {
     }.mkString(", ")
     s"base64URLDecode(concat($parts, ''))"
   }
+  def bytes: Long = literalBytes
   def result(): List[(String, Parameter)] = parameters.result()
 }
 private[clickhouse] object ScopeParameters {
   val RequestBound = "scoped retrieval exceeds the ClickHouse request bound"
+  def checkBytes(bytes: Long, most: Long): Unit = RetrievalChecks(bytes <= most, "unavailable", RequestBound)
   /** These preflights fail before sending; neither a server failure nor a decoder failure is a fallback. */
   def exceedsRequestBound(error: IllegalArgumentException): Boolean = Option(error.getMessage).exists(message =>
     message.startsWith("requirement failed: ") && Seq("(http_max_field_value_size)", "(http_max_fields)", "(http_max_uri_size)", "(max_query_size)",
@@ -61,7 +68,17 @@ private[clickhouse] object ScopeParameters {
   }
 }
 
-private[clickhouse] final case class ScopeSql(predicate: String, tables: List[SnapshotTable], parameters: List[(String, Parameter)])
+private[clickhouse] final case class ScopeSql(predicate: String, tables: List[SnapshotTable], parameters: List[(String, Parameter)], operandBytes: Long) {
+  /** The part of the target that varies across clause scopes. Scope supplies only ASCII base64url, numbers,
+    * or their array syntax, so none of these values needs ClickHouse String escaping before URL encoding. */
+  def parameterBytes: Long = parameters.iterator.map { (name, value) =>
+    val text = value match {
+      case Parameter.Text(v) => v
+      case Parameter.Whole(n) => n.toString
+    }
+    s"&param_$name=".length.toLong + URLEncoder.encode(text, UTF_8).length
+  }.sum
+}
 private[clickhouse] object ScopeSql {
   def plainArray(values: Iterable[String]): Parameter = {
     require(values.forall(_.matches(Names.Plain)), "a scope value of an array parameter needs escaping")
@@ -70,7 +87,14 @@ private[clickhouse] object ScopeSql {
 
   /** Reach the reader's groups by its key prefix, then semijoin the enabled account relation against the member
     * accounts of those groups. None of the owner ids are returned to, or supplied by, the caller. */
-  def apply(scope: Scope, prefix: String): ScopeSql = {
+  def apply(scope: Scope, prefix: String): ScopeSql = scope.among match {
+    // These identities came from a lookup with this whole scope in the current unit, not from caller input.
+    case Some(ids: IdScope.AdmittedGenerations) =>
+      if (ids.values.isEmpty) ScopeSql("0", Nil, Nil, 0L)
+      else ScopeSql(s"${ids.column} IN {among:Array(String)}", Nil, List("among" -> plainArray(ids.values)), 0L)
+    case _ => scoped(scope, prefix)
+  }
+  private def scoped(scope: Scope, prefix: String): ScopeSql = {
     val parameters = List("archived" -> Parameter.Whole(if (scope.includeArchived) 1L else 0L), "now" -> Parameter.Text(scope.now))
     val (admission, tables, accounts) = scope.admission match {
       case labels: Principals =>
@@ -93,7 +117,7 @@ private[clickhouse] object ScopeSql {
     val operands = new ScopeParameters("scope_operand")
     val filters = program(scope.filters, operands)
     val base = s"bitAnd(n1, ${SourceRow.Eligible}) = ${SourceRow.Eligible} AND ({archived:UInt8} = 1 OR bitAnd(n1, ${SourceRow.Archived}) = 0) AND (s2 = '' OR s2 > {now:String})"
-    ScopeSql(s"$base AND $admission AND ($among) AND ($filters)", tables, parameters ++ accounts ++ ids ++ operands.result())
+    ScopeSql(s"$base AND $admission AND ($among) AND ($filters)", tables, parameters ++ accounts ++ ids ++ operands.result(), operands.bytes)
   }
 
   private def program(filter: AttributeFilter.Program, parameters: ScopeParameters): String = {
