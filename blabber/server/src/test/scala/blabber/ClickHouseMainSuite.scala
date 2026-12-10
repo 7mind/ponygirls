@@ -478,7 +478,7 @@ final class ClickHouseMainSuite extends munit.FunSuite {
     // writes, under a later number, on a database of its own.
     val later = new TestDatabase(OwnedServer.required)
     try {
-      val complete = "version" -> """{"layout":4,"bucket":1024,"bodyBytes":8192}"""
+      val complete = "version" -> """{"layout":5,"bucket":1024,"bodyBytes":8192}"""
       val laterPath = configuration(Files.createDirectory(dir.resolve("later")), section(later), freePort())
       ClickHouseEngine.resource(EngineConfig.production(later.endpoint)).use { engine =>
         engine.createTables(Nil) *> engine.write(_.put(Row(Layout, complete._1, complete._2, Columns.empty)))
