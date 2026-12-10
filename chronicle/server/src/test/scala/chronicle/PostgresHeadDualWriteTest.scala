@@ -72,15 +72,8 @@ final class PostgresHeadDualWriteTest extends HeadDualWriteContract {
         method.getName match {
           case "prepareStatement" => sent+=args(0).asInstanceOf[String]
           case "commit" =>
-            if(sent.exists(_.startsWith("INSERT INTO pony_retrieval_mf_heads"))) {
-              if(java.lang.Boolean.getBoolean("chronicle.measureHeadDualWrites")) {
-                val index=sent.dropWhile(!_.contains("pony_retrieval_mf_lives"))
-                val pairs=index.find(_.startsWith("INSERT INTO pony_retrieval_mf_pairs")).get.count(_=='(')-1
-                val creation=index.exists(_.startsWith("INSERT INTO pony_retrieval_mf_lives"))
-                println(s"Head dual write: $pairs pairs, new=$creation, ${index.size+1} prepared statements (including the owner preference guard)")
-              }
-              hook.run()
-            }
+            // The adapter's statement that writes a head, wherever it stands in its text (it is inside a WITH chain).
+            if(sent.exists(_.contains("INSERT INTO pony_retrieval_mf_heads"))) hook.run()
             sent.clear()
           case "rollback" if args.isEmpty => sent.clear()
           case _ => ()
