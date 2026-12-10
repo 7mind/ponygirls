@@ -349,9 +349,18 @@ final class StartLockOrderTest extends munit.FunSuite {
   private val marks="SET superseded=true"
   /** The tables that a start locks which a marking's transaction names, in the order in which it first names them. */
   private val marked=List("ch_revision_info","ch_generations","ch_sources")
+  /** The reading that every case of SupersededRevisionsTest ends with, here over the whole archive: which rows are
+    * marked, each by its session and its revision, and the invariant of a mark as docs/operations.md gives it to
+    * the operator: the marked rows whose session has no published generation, or one of a revision that is not
+    * greater than the row's. The count of the marked rows alone passes for a mark of any row. */
+  private def supersededRows(db: Database): List[(UUID,Int)] =
+    db.transaction(c => Sql.rows(c,"SELECT session_id,revision FROM ch_revision_info WHERE superseded ORDER BY session_id,revision")(r => (uuid(r,1),r.getInt(2))))
+  private def brokenMarks(db: Database): Long = db.transaction(c => Sql.one(c,
+    "SELECT count(*) FROM ch_revision_info r JOIN ch_sources s ON s.id=r.session_id LEFT JOIN ch_generations g ON g.id=s.published WHERE r.superseded AND (g.id IS NULL OR r.revision>=g.revision)")(_.getLong(1)).get)
   /** What a pass finds to do in each of its steps: a superseded range and a replaced generation that their workers
-    * did not retire, a purged session, and an abandoned staged generation. */
-  private def worked(f: Archive): Unit = {
+    * did not retire, a purged session, and an abandoned staged generation. Returns the session of the superseded
+    * range: the one session with a row below its published revision, its first revision's. */
+  private def worked(f: Archive): UUID = {
     val session=f.first("a",twoPassages(200,100)); drain(f.switching)
     f.revise("a",session,twoPassages(260,100)); drain(f.switching)
     val replaced=f.first("a",steady(6)); drain(f.rootSwitching)
@@ -359,6 +368,7 @@ final class StartLockOrderTest extends munit.FunSuite {
     val gone=f.first("b",steady(6)); drain(f.worker); f.store.purge(gone)
     val (_,_,staged)=stopped(f,"c")
     f.db.transaction(PassageStorage.abandon(_,staged))
+    session
   }
   /** The steps of a pass in their order, each with the orders in which its transactions first named the tables that a
     * start locks at `f906b4eb2`, by the same course and the same recording there (the unit's build log names its
@@ -375,7 +385,7 @@ final class StartLockOrderTest extends munit.FunSuite {
   for(form <- List(SpaceForm.Piece,SpaceForm.Text))
   test(s"A10: a maintenance pass, on a space of the form ${form.toString.toLowerCase}: every transaction of its six steps that the release before the forms had asks for the tables that a start locks in the order of that release; the erasure adds transactions of its own to deletePurged and to retire and to no other step: its read of the queue names none of those tables, and a unit names the registry of the spaces alone, after it has asked for its owner's lock; the marking of superseded revisions adds transactions of its own to tune and to no other step, each of which names ch_revision_info, ch_generations and ch_sources in that order and no other of those tables") { reading(form) { (store,db,transactions) =>
     val f=new Archive(store)
-    worked(f)
+    val revised=worked(f)
     def superseded: Long = db.transaction(c => Sql.one(c,"SELECT count(*) FROM ch_revision_info WHERE superseded")(_.getLong(1)).get)
     assertEquals(superseded,0L)
     transactions.taken()
@@ -409,6 +419,8 @@ final class StartLockOrderTest extends munit.FunSuite {
     assertEquals(units.map((name,count) => name -> (count>0)),steps.map((name,_,_) => name -> (form==SpaceForm.Text && (name=="deletePurged" || name=="retire"))))
     // What tune's markings marked: the first revision's row of the session that `worked` revised and published again.
     assertEquals(superseded,1L)
+    // Which row that is, and that no mark of the archive breaks the invariant.
+    assertEquals((supersededRows(db),brokenMarks(db)),(List(revised -> 1),0L))
   }}
 
   test("FR.R6: the marking of superseded revisions by the worker's retirement, on a space of the form piece, is a transaction of its own that names ch_revision_info, ch_generations and ch_sources in the order in which a start locks them, and no other table that a start locks; it marks the row below the published revision") { recorded { (f,transactions) =>
@@ -424,5 +436,7 @@ final class StartLockOrderTest extends munit.FunSuite {
       assertEquals(sent.filterNot(_.contains(marks)).filter(_.contains("ch_")),Nil)
     }
     assertEquals(f.db.transaction(c => Sql.rows(c,"SELECT revision FROM ch_revision_info WHERE session_id=? AND superseded ORDER BY revision",session)(_.getInt(1))),List(1))
+    // The marked rows of the whole archive, and that none of them breaks the invariant.
+    assertEquals((supersededRows(f.db),brokenMarks(f.db)),(List(session -> 1),0L))
   }}
 }
