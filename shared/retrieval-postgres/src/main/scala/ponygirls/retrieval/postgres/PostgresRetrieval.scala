@@ -900,6 +900,8 @@ private class ReadView(index: PostgresRetrieval,c: Connection,joint: Option[Post
   private def manifestRead: ManifestRead = index.manifestRead(c)
   override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = call(manifestRead.records(after,limit))
   override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = call(manifestRead.pieces(id,pin,first,count))
+  override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+    call(super.publishedVectors(id,pin,first,count,deadline)(proof))
   override def incarnation(id: String): Incarnation = call(staged.incarnation(id))
   override def manifestHead(id: String): Option[ManifestHead] = call(staged.manifestHead(id))
   override def stageStatus(token: StageToken): StageStatus = call(staged.status(token))
@@ -923,6 +925,14 @@ private[postgres] final class UnitView(index: PostgresRetrieval,c: Connection,jo
   def stagePart(token: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = call(staged.append(token,part)(authority))
   def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = call(staged.seal(token,expected,checked)(authority))
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = call(staged.install(token)(authority))
+  override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken =
+    call(super.beginRestore(spec)(authority,proof))
+  override def restorePart(token: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress =
+    call(super.restorePart(token,part)(authority,proof))
+  override def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
+    call(super.sealRestore(token,expected,checked)(authority,proof))
+  override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
+    call(super.restore(token)(authority,proof))
   def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = call(staged.describe(id,Right(expected),description))
   def beginDescription(spec: DescriptionSpec): DescriptionToken = call(staged.beginDescription(spec))
   def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = call(staged.appendDescription(token,first,pairs))

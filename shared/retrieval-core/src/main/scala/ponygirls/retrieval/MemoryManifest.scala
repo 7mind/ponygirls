@@ -27,17 +27,41 @@ private[retrieval] object MemoryManifest {
 
   // Digests and carry use vector, the stored components. scoringVector is those stored components as this index's
   // arithmetic reads a single-precision number back (MemoryRetrieval.readBack): a score comes from what is stored (T3).
-  final case class Piece(chunk: InputChunk,doc: LexDoc,vector: Option[List[Double]],scoringVector: Option[List[Double]])
+  enum Ordinal {
+    case Dense
+    case Legacy(value: Option[Int])
+  }
+  final case class Piece(chunk: InputChunk,doc: LexDoc,vector: Option[List[Double]],scoringVector: Option[List[Double]],ordinal: Ordinal)
+  final case class Located(piece: Piece,slot: Int,legacyOrdinal: Option[Int]) {
+    def digest: String = HeldProgress.pieceDigest(slot,RestorePiece(piece.chunk,legacyOrdinal,piece.vector))
+  }
   final case class Origin(stage: StageToken,first: Int)
   final case class Part(pieces: Vector[Option[Piece]],references: Int)
-  final case class Range(first: Int,count: Int,origin: Origin,offset: Int,digest: StageProgress)
-  final case class Append(part: StagePart,progress: StageProgress)
+  final case class Range(first: Int,count: Int,origin: Origin,offset: Int,legacyBase: Option[Int],digest: StageProgress) {
+    def locate(piece: Piece,relative: Int): Located = {
+      val slot=first+relative
+      val legacy=piece.ordinal match {
+        case Ordinal.Dense => Some(legacyBase.fold(slot)(_+relative))
+        case Ordinal.Legacy(value) => value
+      }
+      Located(piece,slot,legacy)
+    }
+  }
+  final case class Append(part: RestorePart,progress: StageProgress)
   final case class Verification(progress: StageProgress,ids: Set[String],previous: Int,sealedVersion: Boolean)
   final case class Stage(token: StageToken,spec: StageSpec,policy: Map[String,Long],progress: StageProgress,
     ranges: TreeMap[Int,Range],appends: Map[Int,Append],verified: Option[Verification],retired: Boolean,
-    parent: Option[StageToken],pins: Int)
+    parent: Option[StageToken],pins: Int,restore: Option[RestoreSpec]) {
+    def vectors: Option[ManifestMode.Vectors] = restore match {
+      case Some(binding) => Some(binding.held.vectors)
+      case None => spec.mode match {
+        case v: ManifestMode.Vectors => Some(v)
+        case ManifestMode.WordsOnly => None
+      }
+    }
+  }
   final case class VersionIdentity(mode: ManifestMode,rule: RuleId,count: Int,digest: String,
-    owners: Set[String],admissionOwner: Option[String])
+    owners: Set[String],admissionOwner: Option[String],held: Option[HeldPublication])
   final case class Version(identity: VersionIdentity,latest: StageToken,installed: Boolean)
   final case class SourceLife(fence: Incarnation,versions: Map[String,Version],descriptionRequests: Set[String])
   final case class DescriptionDraft(spec: DescriptionSpec,revision: String,policy: Map[String,Long],attributes: Vector[ProjectionAttribute],
@@ -68,15 +92,17 @@ private[retrieval] object MemoryManifest {
       if(r.offset<0 || r.count<=0 || r.offset.toLong+r.count>p.size) incomplete
       p
     }
-    def pieces(installed: Installed): Iterator[Piece] = resolved(installed,0,installed.record.chunkCount)
-    private def resolved(installed: Installed,first: Int,count: Int): Iterator[Piece] = {
+    def pieces(installed: Installed): Iterator[Located] = resolved(installed,0,installed.record.chunkCount)
+    private def resolved(installed: Installed,first: Int,count: Int): Iterator[Located] = {
       val s=stages.getOrElse(installed.stage,incomplete)
       var covered=first
       val ranges=slices(s,first,count)
       ranges.flatMap { (range,lo,n) =>
         if(n<=0 || range.first.toLong+lo!=covered || covered.toLong+n>first.toLong+count) incomplete
         covered+=n
-        actual(range).iterator.slice(range.offset+lo,range.offset+lo+n).map(_.getOrElse(incomplete))
+        actual(range).iterator.slice(range.offset+lo,range.offset+lo+n).zipWithIndex.map { (piece,i) =>
+          range.locate(piece.getOrElse(incomplete),lo+i)
+        }
       } ++ Iterator.single(()).flatMap { _ => if(covered!=first+count) incomplete else Iterator.empty }
     }
     def records(after: Option[String],limit: Int): List[ManifestRecord] = {
@@ -89,13 +115,35 @@ private[retrieval] object MemoryManifest {
       check(first>=0 && count>0,"invalid","invalid manifest readback range"); capacity(count)
       val current=heads.get(id).filter(_.record.head.pin==pin).getOrElse(throw RetrievalError("conflict","manifest pin is not current"))
       check(first.toLong+count<=current.record.chunkCount,"invalid","manifest readback outside version")
-      val measured=resolved(current,first,count).zipWithIndex.map { (piece,i) =>
-        if(piece.doc!=LexicalRule.analyze(piece.chunk.segments)) throw RetrievalError.unavailable(UnavailableReason.Incomplete)
-        ManifestPiece(first+i,piece.chunk.id,StageProgress.pieceDigest(piece.chunk,piece.vector),piece.vector.nonEmpty)
+      val measured=resolved(current,first,count).map { found =>
+        val piece=found.piece
+        if(piece.doc!=LexicalRule.analyze(piece.chunk.segments)) incomplete
+        ManifestPiece(found.slot,piece.chunk.id,found.digest,piece.vector.nonEmpty)
       }.toVector
-      if(measured.size!=count || (current.record.mode!=ManifestMode.WordsOnly && measured.exists(!_.hasVector)))
+      if(measured.size!=count || (stages.getOrElse(current.stage,incomplete).vectors.nonEmpty && measured.exists(!_.hasVector)))
         throw RetrievalError.unavailable(UnavailableReason.Incomplete)
       measured
+    }
+    def published(namespace: String,id: String,pin: ManifestPin,first: Int,count: Int,time: ReadDeadline.Running,proof: HeldProof): PublishedVectors = {
+      key(id); checkPin(pin)
+      check(first>=0 && (count>0 || (first==0 && count==0)),"invalid","invalid held vector range"); capacity(count)
+      val current=heads.get(id).filter(h => h.record.head.pin==pin && h.record.incarnation==fence(id))
+        .getOrElse(throw RetrievalError("conflict","held publication pin is not current"))
+      val r=current.record
+      check(r.owners.nonEmpty,"conflict","named publication has no held attribution")
+      val stage=stages.getOrElse(current.stage,incomplete)
+      val vectors=stage.vectors.getOrElse(throw RetrievalError("conflict","named publication does not hold vectors"))
+      if(!stage.verified.exists(v => v.sealedVersion && v.progress==StageProgress(r.chunkCount,r.digest))) incomplete
+      check(first.toLong+count<=r.chunkCount && (count>0 || r.chunkCount==0),"invalid","held vector range outside publication")
+      val held=HeldPublication(namespace,id,r.incarnation,pin,r.owners,r.admissionOwner,stage.spec.rule,vectors,r.chunkCount,r.digest)
+      HeldAccess.Export(held).requireProof(proof)
+      time.check()
+      val page=resolved(current,first,count).map { found =>
+        time.check()
+        val components=found.piece.vector.filter(validStored(_,vectors)).getOrElse(incomplete)
+        PublishedVector(found.slot,found.piece.chunk.id,found.legacyOrdinal,components)
+      }.toVector
+      PublishedVectors(held,page)
     }
   }
   val empty: State = State(Map.empty,TreeMap.empty(using sourceOrder),Map.empty,Map.empty,Map.empty,Map.empty,Map.empty,
@@ -103,12 +151,20 @@ private[retrieval] object MemoryManifest {
 
   private def slices(stage: Stage,first: Int,count: Int): Iterator[(Range,Int,Int)] = {
     val end=first+count
+    if(count==0) return Iterator.empty
     val containing=stage.ranges.maxBefore(first+1).map(_._1).getOrElse(first)
     stage.ranges.valuesIteratorFrom(containing).takeWhile(_.first<end).map { r =>
       val lo=math.max(first,r.first)
       (r,lo-r.first,math.min(r.first+r.count,end)-lo)
     }
   }
+  private def sameBits(a: Double,b: Double): Boolean =
+    java.lang.Double.doubleToRawLongBits(a)==java.lang.Double.doubleToRawLongBits(b)
+  private def widenHalf(x: Double): Double = java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x.toFloat)).toDouble
+  private def validStored(v: List[Double],binding: ManifestMode.Vectors): Boolean =
+    v.size==binding.profile.space.dimensions && v.forall(x => x.isFinite && x.toFloat.isFinite && sameBits(x,
+      if(binding.form==ManifestVectorForm.Float16) widenHalf(x) else x.toFloat.toDouble)) && v.exists(_.toFloat!=0f)
+
   def description(value: ManifestDescription): ManifestDescription = {
     value.audience.foreach(RetrievalChecks.encodable)
     value.expiresAt.foreach(EpochSeconds.check)
@@ -121,18 +177,18 @@ private[retrieval] object MemoryManifest {
     private def subject(token: StageToken): Subject = Subject(token.source,token.incarnation)
     private def epochs(owners: Set[String]): Map[String,Long] = policy.fold(Map.empty[String,Long])(p => owners.iterator.map(owner => owner -> p.epoch(owner)).toMap)
     private def allows(owners: Set[String]): Boolean = policy.forall(p => owners.nonEmpty && owners.forall(p.allows))
-    private def executable(spec: StageSpec): Unit = {
+    private def executable(spec: StageSpec,restoring: Boolean): Unit = {
       check(spec.rule==LexicalRule.id,"config","manifest lexical rule mismatch: rebuild required")
       spec.mode match {
-        case ManifestMode.Vectors(p,_) => check(profile.contains(p),"config","manifest vector profile is not executable")
-        case ManifestMode.WordsOnly => ()
+        case ManifestMode.Vectors(p,_) if !restoring => check(profile.contains(p),"config","manifest vector profile is not executable")
+        case _ => ()
       }
     }
     private def live(id: String,incarnation: Incarnation): Unit =
       check(incarnation.live && state.fence(id)==incarnation,"stale-claim","manifest incarnation is not live")
-    private def guard(spec: StageSpec,observed: => Option[ManifestAuthority]): Unit = {
+    private def guard(spec: StageSpec,observed: => Option[ManifestAuthority],restoring: Boolean): Unit = {
       live(spec.source,spec.incarnation)
-      executable(spec)
+      executable(spec,restoring)
       check(observed.contains(spec.authority),"stale-claim","manifest authority is not current")
     }
     private def stage(token: StageToken): Stage = {
@@ -140,12 +196,15 @@ private[retrieval] object MemoryManifest {
       live(token.source,token.incarnation)
       state.stages.getOrElse(token,throw RetrievalError("stale-claim","manifest stage no longer exists"))
     }
-    private def guarded(token: StageToken,authority: => Option[ManifestAuthority]): Stage = {
-      val held=stage(token)
+    private def entrance(held: Stage,restoring: Boolean): Unit =
+      check(held.restore.nonEmpty==restoring,"conflict","wrong entrance for manifest attempt")
+    private def authorize(binding: RestoreSpec,proof: HeldProof): Unit = HeldAccess.Import(binding).requireProof(proof)
+    private def guarded(held: Stage,authority: => Option[ManifestAuthority],proof: Option[HeldProof]): Unit = {
       check(!held.retired,"stale-claim","manifest stage is retired")
-      guard(held.spec,authority)
+      entrance(held,proof.nonEmpty)
+      guard(held.spec,authority,proof.nonEmpty)
       check(epochs(held.spec.owners)==held.policy,"stale-claim","manifest owner policy changed")
-      held
+      proof.foreach(authorize(held.restore.get,_))
     }
     def create(id: String,expected: Incarnation,authorized: => Boolean): Incarnation = {
       key(id)
@@ -157,23 +216,43 @@ private[retrieval] object MemoryManifest {
       if(current!=opened) state=state.copy(lives=state.lives.updated(id,SourceLife(opened,Map.empty,Set.empty)))
       opened
     }
-    def begin(spec: StageSpec,authority: => Option[ManifestAuthority]): StageToken = {
+    def begin(spec: StageSpec,authority: => Option[ManifestAuthority]): StageToken = beginAttempt(spec,authority,None)
+    def beginRestore(binding: RestoreSpec,authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken = {
+      val held=binding.held
+      val target=binding.target
+      opaque(held.namespace); key(held.source); checkPin(held.pin); opaque(binding.checkpoint); digest(held.contentDigest)
+      check(held.incarnation.live && held.incarnation.epoch>=0 && held.owners.nonEmpty,"invalid","held publication needs live incarnation and attributed owners")
+      check(target.owners==held.owners && target.admissionOwner==held.admissionOwner,"conflict","restore target has different attribution")
+      check(target.rule==held.rule,"config","restore lexical rule differs from held publication")
+      check(target.chunkCount==held.chunkCount && target.contentDigest==held.contentDigest,"incomplete-generation","restore binding has different content")
+      val p=held.vectors.profile
+      p.validate()
+      List(p.space.model,p.space.revision,p.space.queryPrefix,p.space.documentPrefix).foreach(RetrievalChecks.encodable)
+      target.mode match {
+        case v: ManifestMode.Vectors => check(held.vectors==v,"config","restore cannot relabel a held vector profile or form")
+        case ManifestMode.WordsOnly => ()
+      }
+      RestoreToken(beginAttempt(target,authority,Some(binding -> proof)))
+    }
+    private def beginAttempt(spec: StageSpec,authority: => Option[ManifestAuthority],restore: Option[(RestoreSpec,HeldProof)]): StageToken = {
       key(spec.source); opaque(spec.version); opaque(spec.authority.build); spec.authority.claim.foreach(opaque)
       spec.owners.foreach(key); spec.admissionOwner.foreach(key)
       spec.expected.foreach(checkHead); spec.parent.foreach(checkPin); digest(spec.contentDigest)
       spec.replaces.foreach(checkToken(namespace,_))
       check(spec.chunkCount>=0 && spec.chunkCount<=RetrievalUnit.MaxSourceChunks,"invalid","invalid manifest chunk count")
-      guard(spec,authority)
+      guard(spec,authority,restore.nonEmpty)
+      val binding=restore.map(_._1)
       checkDescriptionToken(spec.description)
       val source=state.lives(spec.source)
       val named=Subject(spec.source,spec.incarnation)
-      val identity=VersionIdentity(spec.mode,spec.rule,spec.chunkCount,spec.contentDigest,spec.owners,spec.admissionOwner)
+      val identity=VersionIdentity(spec.mode,spec.rule,spec.chunkCount,spec.contentDigest,spec.owners,spec.admissionOwner,binding.map(_.held))
       val registered=source.versions.get(spec.version)
       val previous=registered.flatMap(v => state.stages.get(v.latest))
       registered.foreach(v => check(v.identity==identity,"conflict","manifest version has different immutable content or binding"))
-      previous.filter(_.spec==spec) match {
+      previous.filter(a => a.spec==spec && a.restore==binding) match {
         case Some(existing) =>
           check(!existing.retired && epochs(spec.owners)==existing.policy,"stale-claim","manifest stage is no longer current")
+          restore.foreach((binding,proof) => authorize(binding,proof))
           existing.token
         case None =>
           check(!registered.exists(_.installed),"conflict","manifest version was already installed")
@@ -189,11 +268,16 @@ private[retrieval] object MemoryManifest {
               .getOrElse(throw RetrievalError("conflict","manifest parent is not current"))
             val old=state.stages(installed.stage)
             check(old.spec.owners==spec.owners && old.spec.admissionOwner==spec.admissionOwner,"conflict","manifest parent has different owners")
-            check(old.spec.mode==spec.mode && old.spec.rule==spec.rule,"config","manifest parent has incompatible binding")
+            val sameMode=binding match {
+              case Some(r) => old.vectors.contains(r.held.vectors)
+              case None => old.spec.mode==spec.mode && (spec.mode!=ManifestMode.WordsOnly || old.vectors.isEmpty)
+            }
+            check(sameMode && old.spec.rule==spec.rule,"config","manifest parent has incompatible binding")
             old
           }
+          restore.foreach((binding,proof) => authorize(binding,proof))
           val token=StageToken(namespace,spec.source,spec.incarnation,spec.version,newId())
-          val opened=Stage(token,spec,root.policy,StageProgress.Empty,TreeMap.empty,Map.empty,None,false,parent.map(_.token),0)
+          val opened=Stage(token,spec,root.policy,StageProgress.Empty,TreeMap.empty,Map.empty,None,false,parent.map(_.token),0,binding)
           previous.foreach(retire)
           parent.foreach(old => update(old.copy(pins=old.pins+1)))
           state=state.copy(lives=state.lives.updated(spec.source,source.copy(versions=source.versions.updated(spec.version,Version(identity,token,false)))),
@@ -204,26 +288,44 @@ private[retrieval] object MemoryManifest {
       }
     }
     private def update(stage: Stage): Unit = state=state.copy(stages=state.stages.updated(stage.token,stage))
-    private def accountFor(progress: StageProgress,pieces: Iterator[Piece]): StageProgress =
-      pieces.foldLeft(progress)((p,c) => StageProgress.append(p,c.chunk,c.vector))
+    private def accountFor(progress: StageProgress,pieces: Iterator[Located]): StageProgress =
+      pieces.foldLeft(progress)((p,c) => StageProgress.combine(p,c.digest))
     private def analyzed(chunk: InputChunk): LexDoc = {
       (List(chunk.id,chunk.text,chunk.provenance.field)++chunk.provenance.pointer++chunk.segments).foreach(RetrievalChecks.encodable)
       check(chunk.id.nonEmpty,"invalid","empty manifest piece identity")
       LexicalRule.analyze(chunk.segments)
     }
-    private def sameOffer(a: StagePart,b: StagePart): Boolean = (a,b) match {
-      case (StagePart.Chunks(n,ac,av),StagePart.Chunks(m,bc,bv)) =>
-        n==m && ac==bc && av.map(_.map(_.map(java.lang.Double.doubleToRawLongBits)))==bv.map(_.map(_.map(java.lang.Double.doubleToRawLongBits)))
+    private def sameOffer(a: RestorePart,b: RestorePart): Boolean = (a,b) match {
+      case (RestorePart.Chunks(n,as),RestorePart.Chunks(m,bs)) =>
+        def bits(p: RestorePiece) = p.components.map(_.map(java.lang.Double.doubleToRawLongBits))
+        n==m && as.size==bs.size && as.zip(bs).forall { (x,y) =>
+          x.chunk==y.chunk && x.legacyOrdinal==y.legacyOrdinal && bits(x)==bits(y)
+        }
       case _ => a==b
     }
     def append(token: StageToken,part: StagePart,authority: => Option[ManifestAuthority]): StageProgress = {
-      val held=guarded(token,authority)
-      check(!state.heads.get(token.source).exists(_.stage==token),"stale-claim","manifest stage has already installed")
-      val (first,count)=part match {
+      val held=stage(token)
+      guarded(held,authority,None)
+      val offered=part match {
         case StagePart.Chunks(first,chunks,vectors) =>
           check(chunks.size==vectors.size,"invalid","one vector option required per piece")
-          (first,chunks.size)
-        case StagePart.Carried(first,count,parentFirst) =>
+          capacity(chunks.size)
+          RestorePart.Chunks(first,chunks.zip(vectors).map((chunk,vector) => RestorePiece(chunk,None,vector)))
+        case StagePart.Carried(first,count,parentFirst) => RestorePart.Carried(first,count,parentFirst)
+      }
+      appendPart(held,offered)
+    }
+    def appendRestore(token: RestoreToken,part: RestorePart,authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress = {
+      val held=stage(token.stage)
+      guarded(held,authority,Some(proof))
+      appendPart(held,part)
+    }
+    private def appendPart(held: Stage,part: RestorePart): StageProgress = {
+      val token=held.token
+      check(!state.heads.get(token.source).exists(_.stage==token),"stale-claim","manifest stage has already installed")
+      val (first,count)=part match {
+        case RestorePart.Chunks(first,pieces) => (first,pieces.size)
+        case RestorePart.Carried(first,count,parentFirst) =>
           check(parentFirst>=0,"invalid","invalid parent range")
           (first,count)
       }
@@ -237,46 +339,50 @@ private[retrieval] object MemoryManifest {
           check(held.verified.isEmpty,"conflict","manifest appends are frozen")
           check(first==held.progress.next,"conflict","manifest part is not the next dense append")
           val origins=part match {
-            case StagePart.Chunks(_,chunks,vectors) =>
-              val value=chunks.zip(vectors).map { (chunk,vector) =>
-                val (kept,scoring)=vector.map { v => held.spec.mode match {
-                  case ManifestMode.Vectors(p,form) =>
-                    Vectors.validate(v,p.space.dimensions)
-                    val kept=form match {
-                      case ManifestVectorForm.Float32 => v.map(_.toFloat.toDouble)
-                      case ManifestVectorForm.Float16 =>
-                        check(v.forall(x => java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x.toFloat)).toDouble==x),
-                          "invalid","manifest half components must be supplied as exact widened values")
-                        v
-                    }
-                    (kept,MemoryRetrieval.readBack(kept))
-                  case ManifestMode.WordsOnly => throw RetrievalError("invalid","words-only parts cannot contain vectors")
-                } }.unzip
-                Piece(chunk,analyzed(chunk),kept,scoring)
+            case RestorePart.Chunks(_,pieces) =>
+              val value=pieces.map { offered =>
+                check(offered.legacyOrdinal.forall(n => n>=0),"invalid","negative legacy tie ordinal")
+                val (kept,scoring)=offered.components.map { v =>
+                  val vectors=held.vectors.getOrElse(throw RetrievalError("invalid","words-only parts cannot contain vectors"))
+                  Vectors.validate(v,vectors.profile.space.dimensions)
+                  val kept=if(held.restore.isEmpty && vectors.form==ManifestVectorForm.Float32) v.map(_.toFloat.toDouble) else v
+                  check(validStored(kept,vectors),"invalid","manifest components must be in the exact stored form")
+                  (kept,MemoryRetrieval.readBack(kept))
+                }.unzip
+                val ordinal=if(held.restore.nonEmpty) Ordinal.Legacy(offered.legacyOrdinal) else Ordinal.Dense
+                Piece(offered.chunk,analyzed(offered.chunk),kept,scoring,ordinal)
               }
               val origin=Origin(token,first)
               state=state.copy(parts=state.parts.updated(origin,Part(value.map(Some(_)),0)))
-              Iterator.single((origin,0,count))
-            case StagePart.Carried(_,_,parentFirst) =>
+              Iterator.single((origin,0,count,None))
+            case RestorePart.Carried(_,_,parentFirst) =>
               val parent=held.parent.map(state.stages).getOrElse(throw RetrievalError("conflict","manifest stage has no parent pin"))
               check(parentFirst.toLong+count<=parent.spec.chunkCount,"invalid","carried range outside parent")
-              slices(parent,parentFirst,count).map((range,lo,n) => (range.origin,range.offset+lo,n))
+              slices(parent,parentFirst,count).map { (range,lo,n) =>
+                val legacyBase=range.legacyBase.orElse(Option.when(held.restore.nonEmpty)(range.first)).map(_+lo)
+                (range.origin,range.offset+lo,n,legacyBase)
+              }
           }
-          val (progress,ranges)=origins.foldLeft((held.progress,held.ranges)) { case ((progress,ranges),(origin,offset,n)) =>
-            val bytes=state.parts(origin)
-            val pieces=bytes.pieces.slice(offset,offset+n).flatten
+          val (progress,ranges)=origins.foldLeft((held.progress,held.ranges)) { case ((progress,ranges),(origin,offset,n,legacyBase)) =>
+            val bytes=state.parts.getOrElse(origin,throw RetrievalError("incomplete-generation","missing carried origin"))
+            val range=Range(progress.next,n,origin,offset,legacyBase,StageProgress.Empty)
+            val pieces=bytes.pieces.slice(offset,offset+n).flatten.zipWithIndex.map((p,i) => range.locate(p,i))
             val digest=accountFor(StageProgress.Empty,pieces.iterator)
-            val range=Range(progress.next,n,origin,offset,digest)
             state=state.copy(parts=state.parts.updated(origin,bytes.copy(references=bytes.references+1)))
-            (accountFor(progress,pieces.iterator),ranges.updated(range.first,range))
+            (accountFor(progress,pieces.iterator),ranges.updated(range.first,range.copy(digest=digest)))
           }
           check(progress.next==first+count,"incomplete-generation","carried range was not covered")
           update(held.copy(progress=progress,ranges=ranges,appends=held.appends.updated(first,Append(part,progress))))
           progress
       }
     }
-    def seal(token: StageToken,expected: StageProgress,checked: Int,authority: => Option[ManifestAuthority]): SealProgress = {
-      val held=guarded(token,authority)
+    def seal(token: StageToken,expected: StageProgress,checked: Int,authority: => Option[ManifestAuthority]): SealProgress =
+      sealAttempt(token,expected,checked,authority,None)
+    def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int,authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
+      sealAttempt(token.stage,expected,checked,authority,Some(proof))
+    private def sealAttempt(token: StageToken,expected: StageProgress,checked: Int,authority: => Option[ManifestAuthority],proof: Option[HeldProof]): SealProgress = {
+      val held=stage(token)
+      guarded(held,authority,proof)
       check(checked>=0,"invalid","negative manifest seal cursor")
       check(expected==held.progress && expected.next==held.spec.chunkCount,"incomplete-generation","manifest coverage or digest differs")
       val cursor=held.verified.getOrElse(Verification(StageProgress.Empty,Set.empty,-1,false))
@@ -287,19 +393,15 @@ private[retrieval] object MemoryManifest {
           check(checked==expected.next,"incomplete-generation","missing manifest range")
           (cursor.progress,cursor.ids)
         } { range =>
-          val pieces=state.parts.get(range.origin).toVector.flatMap(_.pieces.slice(range.offset,range.offset+range.count)).flatten
+          val pieces=state.parts.get(range.origin).toVector.flatMap(_.pieces.slice(range.offset,range.offset+range.count)).flatten.zipWithIndex.map((p,i) => range.locate(p,i))
           check(accountFor(StageProgress.Empty,pieces.iterator)==range.digest && pieces.size==range.count,
             "incomplete-generation","manifest range digest differs")
-          pieces.foldLeft((cursor.progress,cursor.ids)) { case ((p,ids),piece) =>
+          pieces.foldLeft((cursor.progress,cursor.ids)) { case ((p,ids),found) =>
+            val piece=found.piece
             check(!ids(piece.chunk.id) && piece.doc==analyzed(piece.chunk),"incomplete-generation","duplicate piece or mismatched lexical analysis")
-            held.spec.mode match {
-              case ManifestMode.Vectors(profile,form) =>
-                check(piece.vector.exists(v => v.size==profile.space.dimensions && v.forall(x => x.isFinite && x.toFloat.isFinite) && v.exists(_.toFloat!=0f) &&
-                  (form==ManifestVectorForm.Float32 || v.forall(x => java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x.toFloat)).toDouble==x))),
-                  "incomplete-generation","missing or invalid stored vector")
-              case ManifestMode.WordsOnly => check(piece.vector.isEmpty,"incomplete-generation","unexpected stored vector")
-            }
-            (StageProgress.append(p,piece.chunk,piece.vector),ids+piece.chunk.id)
+            check(held.vectors.fold(piece.vector.isEmpty)(binding => piece.vector.exists(validStored(_,binding))),
+              "incomplete-generation","missing or invalid stored vector")
+            (StageProgress.combine(p,found.digest),ids+piece.chunk.id)
           }
         }
         val complete=progress.next==expected.next
@@ -312,14 +414,19 @@ private[retrieval] object MemoryManifest {
         SealProgress(progress.next,complete)
       }
     }
-    def install(token: StageToken,authority: => Option[ManifestAuthority]): ManifestPin = {
+    def install(token: StageToken,authority: => Option[ManifestAuthority]): ManifestPin = installAttempt(token,authority,None)
+    def restore(token: RestoreToken,authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
+      installAttempt(token.stage,authority,Some(proof))
+    private def installAttempt(token: StageToken,authority: => Option[ManifestAuthority],proof: Option[HeldProof]): ManifestPin = {
       val original=stage(token)
       check(!original.retired,"stale-claim","manifest installation was superseded or abandoned")
-      executable(original.spec)
+      entrance(original,proof.nonEmpty)
+      executable(original.spec,proof.nonEmpty)
       state.heads.get(token.source).filter(_.stage==token) match {
         case Some(current) => current.record.head.pin
         case None =>
-          val held=guarded(token,authority)
+          val held=original
+          guarded(held,authority,proof)
           val spec=held.spec
           check(state.head(spec.source)==spec.expected,"conflict","expected manifest head or metadata changed")
           check(held.verified.exists(_.sealedVersion),"incomplete-generation","manifest stage is not sealed")
@@ -327,7 +434,7 @@ private[retrieval] object MemoryManifest {
           val metadata=root.spec.header.copy(attributes=root.attributes)
           check(metadata.eligible && metadata.expiresAt.forall(_.value>EpochSeconds.fromInstant(clock()).value),
             "stale-claim","manifest installation is not eligible or has expired")
-          if(spec.mode!=ManifestMode.WordsOnly)
+          if(proof.isEmpty && spec.mode!=ManifestMode.WordsOnly)
             check(allows(spec.owners) && epochs(spec.owners)==held.policy,"stale-claim","manifest indexing consent is not current")
           val pin=ManifestPin(spec.version,token.id)
           val head=ManifestHead(pin,root.revision)

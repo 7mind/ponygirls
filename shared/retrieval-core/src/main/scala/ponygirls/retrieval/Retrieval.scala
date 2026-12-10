@@ -19,6 +19,7 @@ enum UnavailableReason(val id: String, val text: String) {
   case RankingNotImplemented extends UnavailableReason("ranking-not-implemented","retrieval ranking capability not implemented by this adapter")
   case CarriedRangesNotImplemented extends UnavailableReason("carried-ranges-not-implemented","retrieval carried ranges not implemented by this adapter")
   case ManifestNotImplemented extends UnavailableReason("manifest-not-implemented","retrieval manifest capability not implemented by this adapter")
+  case RestoreNotImplemented extends UnavailableReason("restore-not-implemented","held publication maintenance is not implemented by this adapter")
   case ScopeNotImplemented extends UnavailableReason("scope-not-implemented","retrieval scope capability not implemented by this adapter")
 }
 /** Safe codes/messages only: never include provider bodies, credentials or indexed content. */

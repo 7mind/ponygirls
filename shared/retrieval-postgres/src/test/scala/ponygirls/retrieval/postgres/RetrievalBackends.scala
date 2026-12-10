@@ -12,7 +12,7 @@ import scala.util.Using
 
 /** PostgreSQL through `PostgresRetrieval`: the owned test database, a connection and a transaction for each unit of work. */
 private[postgres] object PostgresBackend extends Backend {
-  def manifestCapabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions=true,carriedRanges=true)
+  def manifestCapabilities: ManifestCapabilities = ManifestCapabilities(stagedVersions=true,carriedRanges=true,e13=false)
   override def manifestFixture(profile: RetrievalProfile,window: Int,initial: ManifestCallerRows): ManifestFixture =
     new ManifestPgFixture(profile,window,initial)
   val service=IndexingService.Manure
