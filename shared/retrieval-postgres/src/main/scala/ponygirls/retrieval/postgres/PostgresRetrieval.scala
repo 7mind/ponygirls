@@ -989,7 +989,8 @@ CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT 
   val v6: String = Using.resource(scala.io.Source.fromResource("ponygirls/retrieval/postgres/lexical-v6.sql"))(_.mkString)
   val v7: String = Using.resource(scala.io.Source.fromResource("ponygirls/retrieval/postgres/scope-v7.sql"))(_.mkString)
   val v8 = ManifestSchema.ddl
-  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8)
+  val v9 = ManifestSchema.carriedDdl
+  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8,9 -> v9)
   /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
     * transaction ends, one ledger of checksummed migrations. */
   def migrate(c: Connection): Unit = {

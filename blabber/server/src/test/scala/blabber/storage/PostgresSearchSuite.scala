@@ -263,7 +263,7 @@ final class PostgresSearchSuite extends ChatSuite {
   test("the library's schema is installed by the fixture's role without superuser rights; the vector extension was created by the provisioning") {
     run(embeddedDatabase(database => database.transaction { c =>
       assertEquals(rows(c, "SELECT rolsuper::text FROM pg_roles WHERE rolname=current_user")(_.getString(1)), Vector("false"))
-      assertEquals(rows(c, "SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations")(_.getString(1)), Vector("1,2,3,4,5,6,7,8"))
+      assertEquals(rows(c, "SELECT string_agg(version::text, ',' ORDER BY version) FROM pony_retrieval_migrations")(_.getString(1)), Vector("1,2,3,4,5,6,7,8,9"))
       assertEquals(rows(c, "SELECT (extowner<>(SELECT oid FROM pg_roles WHERE rolname=current_user))::text FROM pg_extension WHERE extname='vector'")(_.getString(1)), Vector("true"))
       // Blabber's own ledger and the library's, in one database.
       assertEquals(rows(c, "SELECT count(*)::text FROM ponygirls_runtime_migrations WHERE namespace='blabber'")(_.getString(1)), Vector("1"))

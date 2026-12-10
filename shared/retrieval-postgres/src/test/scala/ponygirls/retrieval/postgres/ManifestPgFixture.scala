@@ -68,7 +68,7 @@ private[postgres] final class ManifestPgFixture(profile: RetrievalProfile,window
       key(token.namespace),key(token.source),token.incarnation.epoch,RetrievalChecks.hash(token.request),first)(_ => true).contains(true)
   }
   def hasPart(token: StageToken,first: Int): Boolean = tx { c =>
-    one(c,"SELECT 1 FROM pony_retrieval_mf_ranges WHERE namespace=? AND token=? AND first=?",key(token.namespace),token.id,first)(_ => true).contains(true)
+    one(c,"SELECT 1 FROM pony_retrieval_mf_parts WHERE namespace=? AND part=?",key(token.namespace),ManifestEncoding.partId(token.id,first))(_ => true).contains(true)
   }
   def omitPiece(source: String,ordinal: Int,wholePart: Boolean): Unit = tx { c =>
     val address=one(c,"""SELECT r.token,r.first,r.part,r.part_first+?-r.first FROM pony_retrieval_mf_heads h JOIN pony_retrieval_mf_ranges r
