@@ -182,6 +182,26 @@ private[mongodb] object Rebuilds {
   def requestKey(owner: String, request: UUID): String = Keys.of(Keys.text(owner), Keys.id(request))
   def memberKey(request: String, source: UUID): String = Keys.of(Keys.text(request), Keys.id(source))
   def uuid(collection: Collection, row: Stored, field: String): UUID = ContentRows.uuid(collection, field, row.text(field))
+  /** The state of the storage's failure of an owner's mass retry that renews a job under a request id under which
+    * a cohort's request of the owner stands (`OwnerRetry.mass`). */
+  val RequestHeld = "cohort-request-held"
+
+  /** The cohort of an owner's mass retry: the request's document and a member for each job that the mass retry
+    * renewed, `jobs`, each as the apply writes it, in its new run. They are the documents of a rebuild's cohort
+    * ([[MongoOwnerReindex.rebuild]] writes its own), which [[MongoOwnerReindex.status]], [[published]] and
+    * [[eraseSource]] read: the request with the plan's hash, the renewed jobs as its heads and no invalidated claim;
+    * a member neither completed nor retired, at `target`, the owner's target as it stands, which a mass retry does
+    * not move. So a source that was renewed before under the same target has another member at this epoch. */
+  def renewed(view: WriteUnit, owner: String, request: UUID, target: OwnerTarget, hash: String, jobs: Vector[StoredJob]): Unit = {
+    val key = requestKey(owner, request)
+    jobs.foreach { job =>
+      members.in(view).insert(Doc("_id" -> Doc.text(memberKey(key, job.source)), "source" -> Doc.text(job.source.toString), "requestKey" -> Doc.text(key), "job" -> Doc.text(job.id.toString),
+        "revision" -> Doc.int(job.revision), "run" -> Doc.text(job.run.toString), "epoch" -> Doc.long(target.epoch), "profile" -> Doc.text(target.profile),
+        "completed" -> Doc.flag(false), "retired" -> Doc.flag(false)))
+    }
+    requests.in(view).insert(Doc("_id" -> Doc.text(key), "owner" -> Doc.text(owner), "request" -> Doc.text(request.toString), "profile" -> Doc.text(target.profile),
+      "hash" -> Doc.text(hash), "created" -> Doc.instant(view.now), "heads" -> Doc.long(jobs.size.toLong), "invalidated" -> Doc.long(0L), "purgedComplete" -> Doc.long(0L), "purgedSuperseded" -> Doc.long(0L)))
+  }
   /** Every member of the claim's source at the claim's target, its profile and its epoch. A rebuild gives a source
     * one member, at the epoch that it moves its owner's target to. An owner's mass retry gives the source of each job
     * that it renews one more at the owner's unchanged epoch, which can be 0: a source can have several at one epoch,
@@ -233,6 +253,24 @@ private[mongodb] object Rebuilds {
       // A rebuild gives each of its sources one member at its new epoch: that one is what the source's switch writes.
       largest.headOption.foreach(row =>
         Publication.admitRetirement(Stored(GenerationDocs.collection.name, row).long(RetirementCount), members = 1L, limits, bounds))
+    }
+
+  /** A mass retry that cannot retire the pins of one of the sources whose job it renews must not queue any job, as
+    * a rebuild must not ([[admitRetirements]]). The publication of a renewed job is a root that retires its source's
+    * earlier publications and writes, with the job's own member, every member of the source at `target` that still
+    * waits for its retirement: the renewed job is of its source's head, so each of them waits at its revision or an
+    * earlier one. The reservation of each source's switch is admitted here by its own two numbers, since a source
+    * with the most earlier publications need not be the one with the most waiting members: two statements for
+    * every [[SourcesPerStatement]] sources. */
+  def admitRenewals(view: ReadUnit, sources: Vector[UUID], target: OwnerTarget, limits: PublicationLimits, bounds: UnitBounds): Unit =
+    sources.iterator.map(_.toString).grouped(SourcesPerStatement).foreach { batch =>
+      val older = GenerationDocs.collection.in(view).aggregate(Seq(
+        Aggregates.`match`(Filters.and(Filters.in(Source, batch*), unretired)),
+        Aggregates.group(s"$$$Source", Accumulators.sum(RetirementCount, Doc.long(1L)))), None)
+        .map(Stored(GenerationDocs.collection.name, _)).map(row => row.id -> row.long(RetirementCount)).toMap
+      val waiting = members.in(view).all(Query(Filters.and(Filters.in(Source, batch*), Filters.eq("epoch", Doc.long(target.epoch)))).projected(ContentRows.only(Source, "profile", "retired")))
+        .map(Stored(members.name, _)).filter(row => row.text("profile") == target.profile && !row.flag("retired")).groupMapReduce(_.text(Source))(_ => 1L)(_ + _)
+      batch.foreach(source => Publication.admitRetirement(older.getOrElse(source, 0L), members = 1L + waiting.getOrElse(source, 0L), limits, bounds))
     }
 
   /** What [[published]] will write for the cohorts at the switch of the claim's publication, as far as it is known
