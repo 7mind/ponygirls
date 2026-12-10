@@ -55,23 +55,44 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
   }
   def checkpoint: Long = view.get(Checkpoint, ns).fold(0L)(_.columns.n1)
 
-  protected def preference(owners: Set[String]): (Map[String, Long], Boolean) = bounded { index.preferences match {
-    case None => (Map.empty, true)
-    case Some(wiring) =>
-      val byKey = owners.iterator.map(owner => wiring.key(owner) -> owner).toMap
-      require(byKey.size == owners.size && byKey.keys.forall(_.matches(Names.Plain)), "invalid preference key wiring")
-      val seen = byKey.keysIterator.grouped(IdBatch).flatMap { keys =>
-        val wanted = keys.map(wiring.prefix + _)
-        val args = new ScopeParameters("manifest_prefs")
-        val refs = wanted.map(args.literal).mkString("[", ",", "]")
-        val sql = s"SELECT key, toInt64(${wiring.epoch}) AS policy_epoch, toInt64(coalesce(${wiring.enabled}, ${if (wiring.defaultEnabled) 1 else 0})) AS allowed FROM policy WHERE has($refs, key)"
-        view.select(SnapshotQuery(sql, List(SnapshotTable("policy", wiring.kind, wiring.prefix)), args.result()))(r =>
-          byKey(r.text("key").substring(wiring.prefix.length)) -> (r.whole("policy_epoch"), r.whole("allowed") == 1L))
-      }.toMap
-      val state = owners.iterator.map(o => o -> seen.getOrElse(o, (0L, wiring.defaultEnabled))).toVector
-      (state.map((o, p) => o -> p._1).toMap, owners.nonEmpty && state.forall(_._2._2))
-  }
-
+  protected def preference(owners: Set[String], epochBudget: Option[Long]): (Map[String, Long], Boolean) = bounded {
+    index.preferences match {
+      case None => (Map.empty, true)
+      case Some(wiring) =>
+        def entryBytes(owner: String, epoch: Long): Long =
+          escaped(Json.obj(owner -> epoch.asJson).noSpaces).toLong - 4L // outer quotes and object braces
+        epochBudget.foreach { budget =>
+          val least = owners.iterator.map(owner => entryBytes(owner, 0L)).sum + math.max(0, owners.size - 1)
+          requireRoom(least <= budget)
+        }
+        val byKey = owners.iterator.map(owner => wiring.key(owner) -> owner).toMap
+        require(byKey.size == owners.size && byKey.keys.forall(_.matches(Names.Plain)), "invalid preference key wiring")
+        val epochs = Map.newBuilder[String, Long]
+        var all = owners.nonEmpty
+        var left = epochBudget
+        var separator = 0L
+        byKey.keysIterator.grouped(IdBatch).foreach { keys =>
+          val wanted = keys.map(wiring.prefix + _)
+          val args = new ScopeParameters("manifest_prefs")
+          val refs = wanted.map(args.literal).mkString("[", ",", "]")
+          val sql = s"SELECT key, toInt64(${wiring.epoch}) AS policy_epoch, toInt64(coalesce(${wiring.enabled}, ${if (wiring.defaultEnabled) 1 else 0})) AS allowed FROM policy WHERE has($refs, key)"
+          val seen = view.select(SnapshotQuery(sql, List(SnapshotTable("policy", wiring.kind, wiring.prefix)), args.result()))(r =>
+            r.text("key").substring(wiring.prefix.length) -> (r.whole("policy_epoch"), r.whole("allowed") == 1L)).toMap
+          keys.foreach { key =>
+            val owner = byKey(key)
+            val (epoch, allowed) = seen.getOrElse(key, (0L, wiring.defaultEnabled))
+            left = left.map { budget =>
+              val remaining = budget - separator - entryBytes(owner, epoch)
+              requireRoom(remaining >= 0L)
+              remaining
+            }
+            separator = 1L
+            epochs += owner -> epoch
+            all = all && allowed
+          }
+        }
+        (epochs.result(), all)
+    }
   }
 
   protected final case class Piece(chunk: InputChunk, vector: Option[List[Double]])
@@ -142,10 +163,9 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
       record(held, keep)
     }.toList
   }
-  protected def installedPieces(held: Row, first: Int, count: Int): Vector[Piece] = {
+  private def checkInstalledPieces(held: Row, first: Int, count: Int)(accept: (Int, Piece) => Boolean): Boolean = {
     val t = get[StageToken](held, "token")
     val mode = get[ManifestMode](held, "mode")
-    val found = Vector.newBuilder[Piece]
     var next = first
     while (next < first + count) {
       val prefix = idPrefix(t)
@@ -154,10 +174,10 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
       val start = range.columns.n1.toInt
       val n = math.min(first + count - next, range.columns.n2.toInt - (next - start))
       if (start > next || n <= 0) incomplete()
-      found ++= pieces(range, next, n, mode, () => incomplete())
+      if (!pieces(range, next, n, mode, () => incomplete()).iterator.zipWithIndex.forall((piece, i) => accept(next + i, piece))) return false
       next += n
     }
-    found.result()
+    true
   }
   def sample(source: String, named: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = {
     pin(named)
@@ -165,9 +185,12 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
     val held = installed(source).filter(get[ManifestHead](_, "head").pin == named)
       .getOrElse(throw RetrievalError("conflict", "manifest pin is not current"))
     check(first.toLong + count <= get[Int](held, "count"), "invalid", "manifest sample is outside the current version")
-    installedPieces(held, first, count).zipWithIndex.map { (piece, i) =>
-      ManifestPiece(first + i, piece.chunk.id, StageProgress.pieceDigest(piece.chunk, piece.vector), piece.vector.nonEmpty)
+    val measured = Vector.newBuilder[ManifestPiece]
+    checkInstalledPieces(held, first, count) { (ordinal, piece) =>
+      measured += ManifestPiece(ordinal, piece.chunk.id, StageProgress.pieceDigest(piece.chunk, piece.vector), piece.vector.nonEmpty)
+      true
     }
+    measured.result()
   }
   def matches(held: Row, hit: RetrievalHit): Boolean = {
     val head = get[ManifestHead](held, "head")
@@ -183,21 +206,32 @@ private[clickhouse] class ManifestState(index: ClickHouseRetrieval, view: ReadVi
         get[Option[String]](held, "admissionOwner") == p.admissionOwner && get[Int](held, "count") == p.chunks.size &&
         (mode match { case ManifestMode.Vectors(profile, _) => index.profile.contains(profile); case _ => true }) &&
         metadata(held) == d.copy(attributes = Vector.empty) && pairPages(held.columns.s1, get[Int](held, "pairCount")) == d.attributes &&
-        p.chunks.iterator.grouped(ReadPage).zipWithIndex.forall { (page, i) =>
-          installedPieces(held, i * ReadPage, page.size).iterator.map(_.chunk).sameElements(page.iterator)
+        {
+          val offered = p.chunks.iterator
+          checkInstalledPieces(held, 0, p.chunks.size)((_, piece) => offered.next() == piece.chunk)
         }
     }
   }
 }
 
-private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view: WriteView, reserve: () => Unit)
+private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view: WriteView, reserve: ManifestSwitch => Unit)
     extends ManifestState(index, view) {
   import ManifestRows.*
   import ManifestWire.*
   import ManifestWire.given
 
   private def put(rows: Row*): Unit = rows.map(room).foreach(view.put)
+  private def switch(plan: ManifestSwitch, until: Option[Long]): Unit = {
+    reserve(plan)
+    until.foreach(view.relyOnLease)
+    plan.puts.foreach(view.put)
+    plan.deletes.foreach(view.delete)
+  }
   private def change(row: Row, fields: (String, Json)*): Row = row.copy(body = Bodies.parse(row).deepMerge(Json.obj(fields*)).noSpaces)
+  private def capturePolicy(header: Row, owners: Set[String]): (Row, Map[String, Long]) = {
+    val epochs = preference(owners, Some(ControlBytes - charge(room(header))))._1
+    (room(change(header, "policy" -> epochs.asJson)), epochs)
+  }
   private def retired(row: Row): Row = row.copy(columns = row.columns.copy(n1 = 1L))
   private def life(source: String, fence: Incarnation): Row = Row(Life, key(source), "", Columns.empty.copy(n1 = fence.epoch, n2 = if (fence.live) 1L else 0L))
   private def root(t: DescriptionToken): Row = {
@@ -221,7 +255,7 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     val spec = get[StageSpec](held, "spec")
     executable(spec)
     stale(observed.contains(spec.authority))
-    val (epochs, allowed) = preference(spec.owners)
+    val (epochs, allowed) = preference(spec.owners, None)
     stale(epochs == get[Map[String, Long]](held, "policy"))
     (held, spec, allowed)
   }
@@ -252,23 +286,23 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     val latest = named.map(get[StageToken](_, "latest"))
     named.foreach(r => cas(get[Json](r, "binding") == binding(s)))
     val previous = latest.flatMap(t => view.get(Stage, stageKey(t)))
-    val epochs = preference(s.owners)._1
     previous.filter(r => get[StageSpec](r, "spec") == s) match {
       case Some(r) =>
-        stale(!isRetired(r) && get[Map[String, Long]](r, "policy") == epochs)
+        stale(!isRetired(r) && get[Map[String, Long]](r, "policy") == preference(s.owners, None)._1)
         get[StageToken](r, "token")
       case None =>
         cas(!named.exists(get[Boolean](_, "installed")) && latest == s.replaces && current(s.source) == s.expected)
         val d = root(s.description)
         cas(s.description.source == s.source && s.description.incarnation == s.incarnation &&
           get[DescriptionSpec](d, "spec").target == DescriptionTarget.Install(s.version, s.expected, s.owners) && get[Option[StageToken]](d, "assigned").isEmpty)
-        stale(get[Map[String, Long]](d, "policy") == epochs)
         val t = StageToken(index.namespace, s.source, s.incarnation, s.version, id())
         // Preflight every replacement row before retiring the old attempt.
-        val opened = room(row(Stage, stageKey(t), "token" -> t.asJson, "spec" -> s.asJson, "policy" -> epochs.asJson,
+        val header = room(row(Stage, stageKey(t), "token" -> t.asJson, "spec" -> s.asJson, "policy" -> Json.obj(),
           "appended" -> StageProgress.Empty.asJson, "checked" -> Json.Null, "previous" -> (-1).asJson, "sealed" -> false.asJson))
         val v = room(row(Version, vk, "binding" -> binding(s), "latest" -> t.asJson, "installed" -> false.asJson))
         val attached = room(change(d, "assigned" -> Option(t).asJson))
+        val (opened, epochs) = capturePolicy(header, s.owners)
+        stale(get[Map[String, Long]](d, "policy") == epochs)
         previous.foreach(retireStage)
         put(opened, v, attached)
         t
@@ -395,8 +429,8 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
       case Some(held) => stale(!isRetired(held)); cas(get[DescriptionSpec](held, "spec") == s)
       case None =>
         cas(current(s.source) == expected)
-        put(row(Description, rk, "spec" -> s.asJson, "revision" -> id().asJson, "policy" -> preference(owners)._1.asJson,
-          "last" -> Json.Null, "assigned" -> Json.Null))
+        val fixed = row(Description, rk, "spec" -> s.asJson, "revision" -> id().asJson, "policy" -> Json.obj(), "assigned" -> Json.Null)
+        put(capturePolicy(fixed, owners)._1)
     }
     t
   }
@@ -413,9 +447,13 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
       case Some(old) => cas(get[Vector[ProjectionAttribute]](old, "pairs") == ordered)
       case None =>
         cas(first.toLong == r.columns.n2)
-        check(get[Option[ProjectionAttribute]](r, "last").forall(ProjectionAttribute.ordering.lt(_, ordered.head)), "invalid", "manifest pair order or duplicate")
-        val next = change(r, "last" -> ordered.last.asJson)
-        put(page, next.copy(columns = next.columns.copy(n2 = end)))
+        if (first != 0) {
+          val previous = view.range(KeyRange(PairPage, r.key + "/", Some(page.key), 1, reverse = true)).headOption
+            .filter(p => p.columns.n1 + p.columns.n2 == first.toLong).getOrElse(throw Bodies.unreadable(PairPage))
+          val last = get[Vector[ProjectionAttribute]](previous, "pairs").last
+          check(ProjectionAttribute.ordering.lt(last, ordered.head), "invalid", "manifest pair order or duplicate")
+        }
+        put(page, r.copy(columns = r.columns.copy(n2 = end)))
     }
     end
   }
@@ -450,14 +488,10 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
       val expires = spec.header.expiresAt.map(x => (x.value * 1000).setScale(0, BigDecimal.RoundingMode.CEILING))
       val next = room(headRow(t, s, ManifestHead(pin, get[String](d, "revision")), d.key, spec.header, spec.pairCount))
       val version = view.get(Version, versionKey(s)).getOrElse(throw Bodies.unreadable(Version))
-      reserve()
-      expires.filter(_ <= LastLeaseMillis).foreach(x => view.relyOnLease(x.toLong))
-      previous.foreach { r =>
-        val old = get[StageToken](r, "token")
-        view.get(Stage, stageKey(old)).foreach(retireStage)
-        retireDescription(r.columns.s1)
-      }
-      put(next, change(version, "installed" -> true.asJson))
+      val oldStage = previous.flatMap(r => view.get(Stage, stageKey(get[StageToken](r, "token"))))
+      val oldRoots = previous.toVector.map(_.columns.s1)
+      val writes = retirement(oldStage, oldRoots) ++ Vector(next, change(version, "installed" -> true.asJson))
+      switch(ManifestSwitch(writes, Vector.empty), expires.filter(_ <= LastLeaseMillis).map(_.toLong))
     }
     pin
   }
@@ -478,12 +512,11 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     if (previous.columns.s1 == held.key) current else {
       cas(current == expected)
       complete(t)
-      stale(preference(get[Set[String]](previous, "owners"))._1 == get[Map[String, Long]](held, "policy"))
+      stale(preference(get[Set[String]](previous, "owners"), None)._1 == get[Map[String, Long]](held, "policy"))
       val head = expected.copy(metadataRevision = get[String](held, "revision"))
       val next = room(metadataRow(previous, head, held.key, s.header, s.pairCount))
-      reserve()
-      retireDescription(previous.columns.s1)
-      put(next)
+      val writes = retirement(None, Vector(previous.columns.s1)) :+ next
+      switch(ManifestSwitch(writes, Vector.empty), None)
       head
     }
   }
@@ -511,22 +544,23 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
   }
 
   private def checkpointRow: Row = view.get(Checkpoint, ns).getOrElse(Row(Checkpoint, ns, "0", Columns.empty))
-  private def enqueue(work: String, target: String): Unit = {
+  private def queued(work: Vector[(String, String)]): Vector[Row] = if (work.isEmpty) Vector.empty else {
     val now = checkpointRow
     val seq = now.columns.n2
-    put(Row(Queue, ns + number(seq), "", Columns.empty.copy(s1 = work, s2 = target)), now.copy(columns = now.columns.copy(n2 = Math.addExact(seq, 1L))))
+    work.zipWithIndex.map { case ((kind, target), i) =>
+      Row(Queue, ns + number(Math.addExact(seq, i.toLong)), "", Columns.empty.copy(s1 = kind, s2 = target))
+    } :+ now.copy(columns = now.columns.copy(n2 = Math.addExact(seq, work.size.toLong)))
   }
-  private def retireStage(r: Row): Unit = if (!isRetired(r)) {
-    val s = get[StageSpec](r, "spec")
-    put(retired(r))
-    retireDescription(descriptionKey(s.description))
-    enqueue(Stage, r.key)
-  }
-  private def retireDescription(key: String): Unit = view.get(Description, key).filterNot(isRetired).foreach { _ =>
+  private def retirement(stage: Option[Row], roots: Vector[String]): Vector[Row] = {
+    val old = stage.filterNot(isRetired)
+    val keys = (old.toVector.map(r => descriptionKey(get[StageSpec](r, "spec").description)) ++ roots).distinct
+    val descriptions = keys.flatMap(key => view.get(Description, key)).filterNot(isRetired)
+    val queue = queued(descriptions.map(r => Description -> r.key) ++ old.toVector.map(r => Stage -> r.key))
     // Keep an inexpensive receipt so the same request cannot be reused after its pages are unlinked.
-    put(retired(Row(Description, key, "", Columns.empty)))
-    enqueue(Description, key)
+    old.toVector.map(retired) ++ descriptions.map(r => retired(Row(Description, r.key, "", Columns.empty))) ++ queue
   }
+  private def retireStage(r: Row): Unit = put(retirement(Some(r), Vector.empty)*)
+  private def retireDescription(key: String): Unit = put(retirement(None, Vector(key))*)
   def abandonStage(t: StageToken): Unit = {
     token(t)
     if (fence(t.source) == t.incarnation) view.get(Stage, stageKey(t)).filter(get[StageToken](_, "token") == t).foreach { r =>
@@ -553,10 +587,8 @@ private[clickhouse] final class ManifestWrites(index: ClickHouseRetrieval, view:
     val held = fence(source)
     stale(held == expected || held == next)
     if (held == expected) {
-      reserve()
-      put(life(source, next))
-      view.delete(Head, key(source))
-      enqueue(Detach, subject(source, expected))
+      val plan = ManifestSwitch(life(source, next) +: queued(Vector(Detach -> subject(source, expected))), Vector(Head -> key(source)))
+      switch(plan, None)
     }
   }
   private def one(kind: String, prefix: String, after: Option[String]): Option[Row] =

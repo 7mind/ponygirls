@@ -17,7 +17,8 @@ index.migrate(engine): IO[Unit]                      // the namespace's rows at 
 index.migrate(view: WriteView, beyond): Option[String] // one unit of the same, inside a unit of the caller
 index.on(view: WriteView): RetrievalUnit             // inside the caller's unit of work
 index.reads(view: ReadView): RetrievalReads          // inside a unit of the caller that only reads
-index.units(engine): RetrievalStore                  // unit, read, claim, failureCode: for code with units of its own (the worker)
+index.units(engine): RetrievalStore                  // Direct; unit, read, claim, failureCode for the worker
+index.units(engine, config.units): RetrievalStore    // Manifest; the limits of this very engine
 PreferenceRows(kind, prefix, key: String => String, enabled: String, epoch: String, defaultEnabled)
 ```
 
@@ -115,20 +116,31 @@ exactly widened half also round-trip. No second vector is kept. Readers reinterp
 Float64 before the existing ClickHouse cosine arithmetic. Physical stage ordinals are part-relative; the range
 projection translates them before any word/vector cut or membership grouping. It follows no parent links.
 `visible` checks the current head, admission, live preference and (for hits) the sealed exact-ID entry; no
-piece scan. Values/facets and point scope inspect only current metadata. Completed rank compares the stored
+piece scan. Values/facets and point scope inspect only current metadata. Direct paths that make no store
+request keep their answers even after another handle binds the namespace: account-controlled semantic
+visibility without a profile is false, and uncontrolled owner backfill does nothing. A subsequent call that
+does inspect the source or publication still refuses the incompatible binding. Completed rank compares the stored
 join to the count on installed heads, independently of ranges and vectors; maintenance readback recomputes
-digests from the actual pieces. The logical publication exists even for an incompatible or WordsOnly install,
+digests from the actual pieces, consuming one bounded range before opening the next. `outstanding` also
+compares one bounded range at a time. Range snapshots are declared over the namespace, so backlog and
+historical row versions can dominate the cost even when only a few roots are admitted. Root filters exclude
+old ranges and pair pages from the answer, not necessarily from ClickHouse's snapshot reconstruction.
+The logical publication exists even for an incompatible or WordsOnly install,
 but only compatible vector installs participate in ordinary semantic/Hybrid search; its pending is always zero.
 
-Wrap a caller-owned writing unit as `engine.write(view => ClickHouseRetrieval.joint(view) { joint => … })`.
+Wrap a caller-owned writing unit as `engine.write(view => ClickHouseRetrieval.joint(view, config.units) { joint => … })`.
 Use `joint.view(index)` for every participating namespace and the **same** `view` for service, authority and
 preference rows. Authority probes must read that view and not mutate it; use monotonic per-owner preference
 epochs; register the service claim's commit-time lease with `view.relyOnLease` where applicable. All guards
 and pointers are decided in one engine slot: a newer preference, authority or caller commit invalidates the
 slot. Do not mix earlier writers that bypass these guards. Make the joint exit the writing unit's exit: no user
 code or catch between them. The scope restores its starting overlay and raises any caught port refusal;
-the caller's final authority update likewise must fail the unit on refusal. `units(engine).unit` supplies a
-scope automatically for a Manifest handle. Bare `on(view)` can prepare or read, but a new install, prepared
+the caller's final authority update likewise must fail the unit on refusal. `units(engine, config.units).unit`
+supplies a scope automatically for a Manifest handle. In both paths the explicit limits **must** be the
+`EngineConfig.units` used to construct that engine. Understating them can refuse a switch that would fit,
+with `unavailable/capacity-exceeded` before the switch writes. Overstating them cannot authorize an oversized
+commit: the engine refuses `unit-too-large` and commits nothing, including caller writes. The carried-ranges
+unit will replace the explicit parameter with a read-only engine accessor. Bare `on(view)` can prepare or read, but a new install, prepared
 refresh or purge outside a scope refuses `config`; a read-only replay of a still-current receipt is not a switch.
 On `outcome-unknown`, ask for the same incarnation, token/checkpoint or receipt, never issue a fresh switch to
 replace an unknown result. Do not retry using a different authority/policy fence without re-preparing.
@@ -145,12 +157,12 @@ carry must register secondary range edges to existing origin names and preserve 
 
 | Operation | Adapter limit/accounting (production engine may impose smaller configured bounds) |
 |---|---|
-| Header, pair page, inline describe | 128 KiB per control row, charged as JSON-escaped key/body/typed strings and arrays plus 512 bytes framing. Up to 256 canonical pairs per append or inline description. A prepared description has no inline pairs in its header. |
+| Header, pair page, inline describe | 128 KiB per control row, charged as JSON-escaped key/body/typed strings and arrays plus 512 bytes framing. Up to 256 canonical pairs per append or inline description. A prepared description has no inline pairs in its header. Append reads the previous pair page to check ordering; neither install nor refresh reads a pair page. Header and page charges are independent. Header preparation admits fixed fields first and meters owner epochs in bounded batches. |
 | Whole append | Up to 1,024 pieces of at most 100,000 logical pieces/version. Up to 16 MiB combined staged JSON, with 512 bytes plus encoded namespace/source per staged row for framing; at most 1,024 chunk + 1,024 vector rows, two bounded control rows. The staged JSON is the INSERT **body**, not the 1 MiB request target; no oversized SQL literal or parameter is used. |
 | Seal | One range/page each step (or the empty version), at most 1,024 payload points per column family; exact ID queries of at most 16 keys apiece, at most 1,025 control rows, at most 128.125 MiB by the independent row ceilings. Last checked summary and complete metadata coverage decide seal; no total payload read. |
 | Exact keys and readback | Keys for stored version/request/piece identity admit 16 KiB raw UTF-8 before base64url, a transport cap, not an `invalid` source-id rule. Source/account limits are the port's 8,192 raw UTF-8 bytes. Maintenance: 1,024 logical pieces/sample or 1,024 head records, 8 MiB combined charged head and metadata rows for a records page. |
 | Collection | One discovery, one range, one pair page or at most 256 exact-ID keys per step; at most 258 control rows plus the engine header. `reclaimedParts` counts unlinked origins, never claimed physical deletions. A lookup can scan historical rows beneath its prefix. |
-| Switch | At most 16 new CAS operations total across the scope, reserved before the body, up to 8 rows at 128 KiB each per CAS (129 rows including the engine header, 16 MiB plus header). Fixed head, stage, receipt, metadata and retirement roots, plus actual owner checks in groups of at most 16, never a payload/attribute scan. Engine admission of the combined scope **and** caller changes is authoritative (`unit-too-large` aborts all). |
+| Switch | At most 16 new CAS operations across the scope and 8 rows per CAS. At entry admit the smaller of 128 adapter rows and configured rows minus one; admit the smaller of that row budget times 128 KiB and configured block bytes minus the 512-byte engine header. At production limits that is 129 rows including the header and 16 MiB plus header. Before each mutation meter the complete switch plan against the remaining row/block budget and the configured per-row JSON cap (at most 128 KiB). Costs are fixed head, stage, receipt, metadata and retirement roots, plus actual owner checks in groups of at most 16. The engine is authoritative for combined adapter and caller changes. |
 
 The adapter's caps refuse `unavailable/capacity-exceeded` rather than truncate, including a single indivisible
 piece, control row or request operand too large to represent. Part/page boundaries can be shortened before

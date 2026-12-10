@@ -690,7 +690,7 @@ private[clickhouse] object RetrievalViews {
 
 /** The whole index over a view of the engine that may write. */
 private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view: WriteView,
-  reserve: () => Unit = () => throw RetrievalError("config", "manifest switch requires a joint scope")) extends RetrievalViews(index, view) with RetrievalUnit {
+  reserve: ManifestSwitch => Unit = _ => throw RetrievalError("config", "manifest switch requires a joint scope")) extends RetrievalViews(index, view) with RetrievalUnit {
   private lazy val staged = new ManifestWrites(index, view, reserve)
   def createIncarnation(id: String, expected: Incarnation)(authorized: => Boolean): Incarnation = {
     manifestLayout(); staged.create(id, expected, authorized, () => bindRule(view))

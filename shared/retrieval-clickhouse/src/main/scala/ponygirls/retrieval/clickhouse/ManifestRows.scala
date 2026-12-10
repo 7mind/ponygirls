@@ -35,6 +35,15 @@ private[clickhouse] object ManifestWire {
   val Switches = 16
   val SwitchRows = 8
 
+  // The engine meters the block separately from each row's JSON wire length.
+  val BlockRowOverhead = 512L
+  private val BlockArrayItemOverhead = 16L
+  def blockCharge(row: ponygirls.clickhouse.Row): Long = {
+    val c = row.columns
+    BlockRowOverhead + bytes(row.kind) + bytes(row.key) + bytes(row.body) + bytes(c.s1) + bytes(c.s2) +
+      (c.a1.iterator ++ c.a2.iterator).map(s => bytes(s).toLong + BlockArrayItemOverhead).sum
+  }
+
   def capacity(): Nothing = throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
   def bounded[A](work: => A): A = try work catch {
     case error: IllegalArgumentException if ScopeParameters.exceedsRequestBound(error) => capacity()

@@ -3,7 +3,7 @@ package ponygirls.retrieval.clickhouse
 import cats.effect.IO
 import java.time.Instant
 import java.util.concurrent.atomic.{AtomicLong, AtomicReference}
-import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, WriteView}
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, ReadView, StagedTable, UnitLimits, WriteView}
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalLayout, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
@@ -245,6 +245,11 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
     * a unit exists, which is more than the port's "outcome unknown" demands of a caller. `failureCode` names all of
     * them. */
   def units(engine: ClickHouseEngine): RetrievalStore = units(engine, IO.unit)
+  /** Manifest units require the same `EngineConfig.units` that built `engine`. */
+  def units(engine: ClickHouseEngine, limits: UnitLimits): RetrievalStore = {
+    RetrievalChecks(manifest, "config", "explicit switch budgets are for the Manifest layout")
+    store(engine, Some(limits), IO.unit, () => ())
+  }
   /** [[units]] with an effect between the two units of a claim that found a job due: it runs after the look has
     * ended and before the unit that writes is asked for, and not at all where the look found none. A service's store
     * has none; the suites put another writer there. */
@@ -252,16 +257,21 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
   /** The same, with what a suite does inside the look of a claim as well: `opened` runs in the look's unit, after its
     * opening read and before it asks the queue. */
   private[clickhouse] def units(engine: ClickHouseEngine, found: IO[Unit], opened: () => Unit): RetrievalStore = {
+    RetrievalChecks(!manifest, "config", "Manifest units require the engine's unit limits")
+    store(engine, None, found, opened)
+  }
+  private def store(engine: ClickHouseEngine, limits: Option[UnitLimits], found: IO[Unit], opened: () => Unit): RetrievalStore = {
     val index = this
     new RetrievalStore {
       def namespace: String = index.namespace
       def controlsIndexing: Boolean = index.controlsIndexing
-      def unit[A](work: RetrievalUnit => A): IO[A] = if (index.manifest) engine.write { view =>
-        ClickHouseRetrieval.joint(view)(joint => work(joint.view(index)))
-      }.adaptError(ClickHouseRetrieval.refused) else engine.write { view =>
-        val unit = new RetrievalWrites(index, view)
-        (work(unit), unit)
-      }.map { (result, unit) => index.keep(unit.learned); result }.adaptError(ClickHouseRetrieval.refused)
+      def unit[A](work: RetrievalUnit => A): IO[A] = (limits match {
+        case Some(budget) => engine.write(view => ClickHouseRetrieval.joint(view, budget)(joint => work(joint.view(index))))
+        case None => engine.write { view =>
+          val unit = new RetrievalWrites(index, view)
+          (work(unit), unit)
+        }.map { (result, unit) => index.keep(unit.learned); result }
+      }).adaptError(ClickHouseRetrieval.refused)
       def read[A](work: RetrievalReads => A): IO[A] = engine.read(view => work(index.reads(view))).adaptError(ClickHouseRetrieval.refused)
       def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] = engine.read { view =>
         opened()
@@ -281,7 +291,7 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
   }
 }
 object ClickHouseRetrieval {
-  def joint[A](view: WriteView)(work: ManifestJoint => A): A = view.attempt(new ManifestJoint(view).run(work))
+  def joint[A](view: WriteView, limits: UnitLimits)(work: ManifestJoint => A): A = view.attempt(new ManifestJoint(view, limits).run(work))
 
   private val MicrosPerMilli = 1000L
   /** The production candidate window. */

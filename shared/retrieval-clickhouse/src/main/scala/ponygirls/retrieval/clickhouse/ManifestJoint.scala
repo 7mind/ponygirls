@@ -1,27 +1,42 @@
 package ponygirls.retrieval.clickhouse
 
 import java.time.Instant
-import ponygirls.clickhouse.{UnitLimits, WriteView}
+import ponygirls.clickhouse.{Columns, Row, UnitLimits, WriteView}
 import ponygirls.retrieval.*
 
+private[clickhouse] final case class ManifestSwitch(puts: Vector[Row], deletes: Vector[(String, String)]) {
+  def charged: Vector[Row] = puts ++ deletes.map((kind, key) => Row(kind, key, "", Columns.empty))
+}
+
+private[clickhouse] final case class ManifestSwitchBudget(switches: Int, rows: Int, bytes: Long, rowJson: Long)
+private[clickhouse] object ManifestSwitchBudget {
+  def forUnit(limits: UnitLimits): ManifestSwitchBudget = {
+    limits.validate()
+    val rows = math.min(ManifestWire.Switches * ManifestWire.SwitchRows, limits.rows - 1)
+    val bytes = math.min(rows * ManifestWire.ControlBytes, math.max(0L, limits.bytes - ManifestWire.BlockRowOverhead))
+    ManifestSwitchBudget(ManifestWire.Switches, rows, bytes, math.min(ManifestWire.ControlBytes, limits.rowJson.toLong))
+  }
+}
+
 /** Scope over a caller-owned ClickHouse writing unit. Exit this scope at the exit of that unit. */
-final class ManifestJoint private[clickhouse](writing: WriteView) {
-  // Reserve the entire adapter envelope before the body's first write. The engine admits the caller's
-  // changes together with these rows, including any tighter engine configuration.
-  ManifestWire.requireRoom(ManifestWire.Switches.toLong * ManifestWire.SwitchRows + 1L <= UnitLimits.MaxRows &&
-    ManifestWire.Switches.toLong * ManifestWire.SwitchRows * ManifestWire.ControlBytes < UnitLimits.MaxBytes)
+final class ManifestJoint private[clickhouse](writing: WriteView, limits: UnitLimits) {
+  // Admit the largest adapter envelope that fits this unit before accepting any switches. Charge
+  // each plan before its first mutation; the engine admits the caller's effects beside ours.
+  private var left = ManifestSwitchBudget.forUnit(limits)
   private var refusal = Option.empty[RetrievalError]
-  private var left = ManifestWire.Switches
   private var open = true
   private def checkOpen(): Unit = require(open, "manifest joint scope has ended")
-  private def reserve(): Unit = {
+  private def reserve(plan: ManifestSwitch): Unit = {
     checkOpen()
-    ManifestWire.requireRoom(left > 0)
-    left -= 1
+    val rows = plan.charged
+    val bytes = rows.iterator.map(ManifestWire.blockCharge).sum
+    ManifestWire.requireRoom(left.switches > 0 && rows.size <= ManifestWire.SwitchRows && rows.size <= left.rows && bytes <= left.bytes &&
+      rows.forall(row => ManifestWire.charge(row) <= left.rowJson))
+    left = left.copy(switches = left.switches - 1, rows = left.rows - rows.size, bytes = left.bytes - bytes)
   }
   def view(index: ClickHouseRetrieval): RetrievalUnit = {
     checkOpen()
-    new ManifestJointView(new RetrievalWrites(index, writing, () => reserve()), () => checkOpen(), e => if (refusal.isEmpty) refusal = Some(e))
+    new ManifestJointView(new RetrievalWrites(index, writing, reserve), () => checkOpen(), e => if (refusal.isEmpty) refusal = Some(e))
   }
   private[clickhouse] def run[A](body: ManifestJoint => A): A = try {
     val value = body(this)
