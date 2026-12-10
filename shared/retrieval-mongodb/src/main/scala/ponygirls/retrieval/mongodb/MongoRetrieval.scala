@@ -3,7 +3,7 @@ package ponygirls.retrieval.mongodb
 import cats.effect.IO
 import java.time.Instant
 import org.bson.BsonDocument
-import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, Query, ReadUnit, WriteUnit}
+import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, Query, ReadUnit, Reads, WriteUnit}
 import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.retrieval.lexical.LexicalRule
 import ponygirls.runtime.RuntimeFailure
@@ -271,17 +271,22 @@ object MongoRetrieval {
     Doc("_id" -> Doc.text(s"rule/$ns"), "name" -> Doc.text(rule.name), "revision" -> Doc.int(rule.revision), "spec_sha256" -> Doc.text(rule.specSha256))
   }
   /** Whether the namespace already has a compatible rule. Only a genuinely empty namespace can be unbound. */
-  private[mongodb] def checkRule(unit: ReadUnit, namespace: String, ns: String, within: () => Option[FiniteDuration] = () => None): Boolean = {
+  private[mongodb] def checkRule(unit: ReadUnit, namespace: String, ns: String, within: () => Option[FiniteDuration] = () => None): Boolean =
+    checkRuleWith(unit, namespace, ns) { (rows, filter, projection) =>
+      rows.first(Query(filter).copy(projection = projection, within = within()))
+    }
+
+  private[mongodb] def checkRuleWith(unit: ReadUnit, namespace: String, ns: String)(first: (Reads, BsonDocument, Option[BsonDocument]) => Option[BsonDocument]): Boolean = {
     val layouts = unit.in(Layouts)
-    RetrievalChecks(layouts.first(Query.id(LayoutId).copy(within = within())).exists(doc => Doc.int(Layout) == doc.get(LayoutField)), "config", OtherLayout)
+    RetrievalChecks(first(layouts, Doc("_id" -> Doc.text(LayoutId)), None).exists(doc => Doc.int(Layout) == doc.get(LayoutField)), "config", OtherLayout)
     val expected = ruleDocument(ns)
     val message = s"the MongoDB retrieval namespace '$namespace' has a missing or incompatible lexical rule; rebuild the retrieval index"
-    layouts.first(Query.id(expected.getString("_id").getValue).copy(within = within())) match {
+    first(layouts, Doc("_id" -> expected.get("_id")), None) match {
       case Some(found) =>
         RetrievalChecks(expected == found, "config", message)
         true
       case None =>
-        RetrievalChecks(unit.in(Sources).first(Query(Doc("ns" -> Doc.text(ns))).projected(Doc("_id" -> Doc.int(1))).copy(within = within())).isEmpty, "config", message)
+        RetrievalChecks(first(unit.in(Sources), Doc("ns" -> Doc.text(ns)), Some(Doc("_id" -> Doc.int(1)))).isEmpty, "config", message)
         false
     }
   }

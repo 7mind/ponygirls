@@ -1,6 +1,6 @@
 package ponygirls.retrieval.mongodb
 
-import org.bson.{BsonDocument, BsonValue}
+import org.bson.{BsonDocument, BsonMaximumSizeExceededException, BsonValue}
 import ponygirls.mongodb.{Doc, Query, ReadUnit, Reads, Stored}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.AttributeFilter.{Equal, Leaf, Range, Step}
@@ -9,7 +9,11 @@ import scala.concurrent.duration.FiniteDuration
 
 /** A pipeline over current source metadata. Exceptionally wide predicates are evaluated during a bounded
   * scan instead of embedding an oversized BSON command. Admission joins always run in MongoDB. */
-private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: String, scope: RetrievalScope, unit: ReadUnit, within: () => Option[FiniteDuration]) {
+private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: String, scope: RetrievalScope,
+  commandBytes: Option[Int], within: () => Option[FiniteDuration], readerEnabled: String => Boolean) {
+  def this(queries: RetrievalQueries, ns: String, scope: RetrievalScope, commandBytes: Option[Int], unit: ReadUnit, within: () => Option[FiniteDuration]) =
+    this(queries, ns, scope, commandBytes, within, key => unit.in(MongoRetrieval.AdmissionAccounts).first(Query.id(key).copy(within = within())).nonEmpty)
+
   import RetrievalScopePlan.*
 
   private val (principals, reader) = scope.admission match {
@@ -22,43 +26,33 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
       (Set.empty[String], Some(Keys.source(ns, account)))
   }
   private val now = Moment.code(scope.now)
-  private val program = AttributeFilter.compile(scope.filters)
+  private val prepared = new PreparedFilters(scope.filters)
+  private val program = prepared.program
   private val basic = Vector(queries.namespace, Doc("eligible" -> Doc.flag(true)), Doc("head.id" -> Exists), queries.unexpired(now)) ++
-    Option.when(!scope.includeArchived)(Doc("archived" -> Doc.flag(false))) ++ scope.among.map(ids => queries.keyed(ids.values.map(Keys.source(ns, _))))
-
+    Option.when(!scope.includeArchived)(Doc("archived" -> Doc.flag(false)))
+  private val joined = reader.toVector.flatMap(admission)
+  private def audience(operand: String => String): Option[BsonDocument] = Option.when(principals.nonEmpty)(
+    Doc("audience" -> Doc("$in" -> Doc.texts(principals.iterator.map(operand).toVector))))
   private val embeddedPrincipals = fits(principals.iterator)
-  private val audience = Option.when(principals.nonEmpty && embeddedPrincipals)(Doc("audience" -> Doc("$in" -> Doc.texts(principals))))
-  private val embeddedProgram = program.steps.size <= ProgramStages && program.roots.size <= ProgramStages && fits(program.steps.iterator.flatMap {
-    case Step.Atom(Equal(_, value)) => Iterator.single(value.value)
-    case Step.Atom(Range(_, from, to)) => (from.iterator ++ to.iterator).map(_.value)
-    case _ => Iterator.empty
-  })
+  private val embeddedProgram = prepared.embedded
   val local: Boolean = !embeddedProgram || !embeddedPrincipals
-  private val stages = if (!embeddedProgram) Vector.empty else if (scope.filters.forall(_.isInstanceOf[Equal])) Vector.empty else {
-    def ref(n: Int): BsonValue = {
-      val result = Doc.text(s"$$scope${math.abs(n)}")
-      if (n < 0) call("$not", result) else result
-    }
-    val steps = program.steps.zipWithIndex.map { (step, index) =>
-      val predicate = step match {
-        case Step.Atom(leaf) => atom(leaf)
-        case Step.Both(left, right) => call("$and", ref(left), ref(right))
-        case Step.Either(left, right) => call("$or", ref(left), ref(right))
-      }
-      Doc("$set" -> Doc(s"scope${index + 1}" -> predicate))
-    }
-    steps :+ matching(Doc("$expr" -> call("$and", program.roots.map(ref)*)))
-  }
-  private val equalities = if (embeddedProgram && scope.filters.forall(_.isInstanceOf[Equal])) scope.filters.distinct.collect { case Equal(key, value) =>
-    Doc("attributes" -> Doc("$elemMatch" -> Doc("k" -> Doc.text(key.value), "v" -> Doc.text(value.value))))
-  } else Vector.empty
 
-  private lazy val enabled = reader.forall { key =>
-    unit.in(MongoRetrieval.AdmissionAccounts).first(Query.id(key).copy(within = within())).nonEmpty
+  commandBytes.foreach { limit =>
+    // Embedded operands and their bounded structure fit the production envelope by construction.
+    if (local || limit != SearchLimits.MaxScopeCommandBytes) {
+      val predicate = matching(queries.all(basic ++ audience(Blank) ++ prepared.equalities(Blank)))
+      preflight(limit, Vector(predicate) ++ joined ++ prepared.stages(Blank), principals.iterator ++ prepared.filterOperands)
+    }
   }
+
+  private val among = scope.among.map(ids => queries.keyed(ids.values.map(Keys.source(ns, _))))
+  private val embedded = basic ++ among ++ (if (embeddedPrincipals) audience(identity) else None) ++
+    (if (embeddedProgram) prepared.equalities(identity) else Vector.empty)
+  private val embeddedStages = if (embeddedProgram) prepared.stages(identity) else Vector.empty
+  private lazy val enabled = reader.forall(readerEnabled)
   def pipeline(clauses: Seq[BsonDocument]): Vector[BsonDocument] =
     if (!enabled) Vector(matching(queries.keyed(Vector.empty)))
-    else Vector(matching(queries.all(basic ++ audience ++ equalities ++ clauses))) ++ reader.toVector.flatMap(admission) ++ stages
+    else Vector(matching(queries.all(embedded ++ clauses))) ++ joined ++ embeddedStages
 
   val localFields: Vector[String] = Vector.empty ++ Option.when(!embeddedPrincipals)("audience") ++ Option.when(!embeddedProgram)("attributes")
   def accepts(stored: Stored): Boolean =
@@ -131,10 +125,63 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
 
 private[mongodb] object RetrievalScopePlan {
   private val ProgramStages = 256
+  private val CommandMetadataBytes = 1024L
   private val LiteralBytes = 2L * 1024 * 1024
   private val LocalOperandBytes = 8L * 1024 * 1024
   private val LiteralOverhead = 32
   private val Exists = Doc("$exists" -> Doc.flag(true))
+  private val Blank: String => String = _ => ""
+
+  /** A membership clause's additional filter packet carries neither the shared predicate nor its principals. */
+  def checkClause(filters: Vector[AttributeFilter], limit: Int): Unit = {
+    val prepared = new PreparedFilters(filters)
+    if (!prepared.embedded || limit != SearchLimits.MaxScopeCommandBytes) {
+      val equalities = prepared.equalities(Blank)
+      val predicate = if (equalities.isEmpty) Vector.empty else Vector(matching(Doc("$and" -> Doc.array(equalities))))
+      preflight(limit, predicate ++ prepared.stages(Blank), prepared.filterOperands)
+    }
+  }
+
+  private def preflight(limit: Int, stages: Vector[BsonDocument], operands: Iterator[String]): Unit = {
+    val command = Doc("aggregate" -> Doc.text(MongoRetrieval.Sources), "pipeline" -> Doc.array(stages),
+      "cursor" -> Doc(), "maxTimeMS" -> Doc.long(0L))
+    def exceeded(): Nothing = throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+    val framing = try Encoded.bytes(command) catch { case _: BsonMaximumSizeExceededException => exceeded() }
+    var bytes = framing.toLong + CommandMetadataBytes
+    def fitsCommand(text: String): Boolean = {
+      bytes += Encoded.utf8(text)
+      bytes <= limit
+    }
+    if (bytes > limit || !operands.forall(fitsCommand)) exceeded()
+  }
+
+  private final class PreparedFilters(filters: Vector[AttributeFilter]) {
+    val program = AttributeFilter.compile(filters)
+    private val direct = filters.forall(_.isInstanceOf[Equal])
+    private val equalFilters = if (direct) filters.distinct.collect { case equal: Equal => equal } else Vector.empty
+    private def programOperands: Iterator[String] = program.steps.iterator.collect { case Step.Atom(leaf) => leaf }.flatMap(operands)
+    def filterOperands: Iterator[String] = if (direct) equalFilters.iterator.flatMap(operands) else programOperands
+    def equalities(operand: String => String): Vector[BsonDocument] = equalFilters.map { case Equal(key, value) =>
+      Doc("attributes" -> Doc("$elemMatch" -> Doc("k" -> Doc.text(key.value), "v" -> Doc.text(operand(value.value)))))
+    }
+    def stages(operand: String => String): Vector[BsonDocument] = if (direct) Vector.empty else {
+      def ref(n: Int): BsonValue = {
+        val result = Doc.text(s"$$scope${math.abs(n)}")
+        if (n < 0) call("$not", result) else result
+      }
+      val steps = program.steps.zipWithIndex.map { (step, index) =>
+        val predicate = step match {
+          case Step.Atom(leaf) => atomWith(leaf, operand)
+          case Step.Both(left, right) => call("$and", ref(left), ref(right))
+          case Step.Either(left, right) => call("$or", ref(left), ref(right))
+        }
+        Doc("$set" -> Doc(s"scope${index + 1}" -> predicate))
+      }
+      steps :+ matching(Doc("$expr" -> call("$and", program.roots.map(ref)*)))
+    }
+    val embedded: Boolean = program.steps.size <= ProgramStages && program.roots.size <= ProgramStages && fits(programOperands)
+  }
+
   private def fits(literals: Iterator[String]): Boolean = {
     var bytes = 0L
     literals.forall { text =>
@@ -147,7 +194,7 @@ private[mongodb] object RetrievalScopePlan {
   def matching(filter: BsonDocument): BsonDocument = Doc("$match" -> filter)
   def keep(fields: String*): BsonDocument = Doc("$project" -> Doc(fields.map(_ -> Doc.int(1))*))
 
-  private def attributeKey(leaf: Leaf): AttributeKey = leaf match {
+  def attributeKey(leaf: Leaf): AttributeKey = leaf match {
     case Equal(key, _) => key
     case Range(key, _, _) => key
   }
@@ -155,20 +202,22 @@ private[mongodb] object RetrievalScopePlan {
     case Equal(_, value) => Iterator.single(value.value)
     case Range(_, from, to) => (from.iterator ++ to.iterator).map(_.value)
   }
-  private def leafHolds(leaf: Leaf, attributes: Map[AttributeKey, Vector[AttributeValue]]): Boolean = leaf match {
+  def leafHolds(leaf: Leaf, attributes: Map[AttributeKey, Vector[AttributeValue]]): Boolean = leaf match {
     case Equal(key, value) => attributes.get(key).exists(_.contains(value))
     case Range(key, from, to) => attributes.get(key).exists(_.exists(value =>
       from.forall(AttributeValue.byteOrder.lteq(_, value)) && to.forall(AttributeValue.byteOrder.lteq(value, _))))
   }
 
-  private def atom(leaf: Leaf): BsonValue = {
+  private def atom(leaf: Leaf): BsonValue = atomWith(leaf, identity)
+  private def atomWith(leaf: Leaf, operand: String => String): BsonValue = {
     def has(key: AttributeKey, tests: Vector[BsonValue]): BsonValue =
       call("$anyElementTrue", Doc("$map" -> Doc("input" -> Doc.text("$attributes"), "in" ->
         call("$and", (call("$eq", Doc.text("$$this.k"), literal(key.value)) +: tests)*))))
     val value = Doc.text("$$this.v")
     leaf match {
-      case Equal(key, expected) => has(key, Vector(call("$eq", value, literal(expected.value))))
-      case Range(key, from, to) => has(key, from.map(x => call("$gte", value, literal(x.value))).toVector ++ to.map(x => call("$lte", value, literal(x.value))))
+      case Equal(key, expected) => has(key, Vector(call("$eq", value, literal(operand(expected.value)))))
+      case Range(key, from, to) => has(key, from.map(x => call("$gte", value, literal(operand(x.value)))).toVector ++
+        to.map(x => call("$lte", value, literal(operand(x.value)))))
     }
   }
 

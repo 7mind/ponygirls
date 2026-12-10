@@ -98,7 +98,7 @@ private[mongodb] final class RetrievalValues(index: MongoRetrieval, unit: ReadUn
   }
 
   private final class Selection(scope: RetrievalScope, corpus: ValueCorpus, deadline: Deadline) {
-    private val plan = new RetrievalScopePlan(queries, index.ns, scope, unit, () => deadline.within())
+    private val plan = new RetrievalScopePlan(queries, index.ns, scope, Some(index.searchLimits.scopeCommandBytes), unit, () => deadline.within())
     deadline.read(MongoRetrieval.checkRule(unit, index.namespace, index.ns, () => deadline.within()))
     private val publications = corpus == ValueCorpus.Publications
     private val preferences = if (publications) index.preferences else None

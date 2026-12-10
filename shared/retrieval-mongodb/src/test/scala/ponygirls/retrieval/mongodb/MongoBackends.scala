@@ -72,6 +72,17 @@ private[mongodb] final class MongoBackend(val db: TestDatabase, val store: Mongo
       layouts.updateAll(Doc("_id" -> Doc.text(id),"spec_sha256" -> Doc.text(from)),Doc("$set" -> Doc("spec_sha256" -> Doc.text(to))))==1L
     }
   }
+  override def omitPublishedVector(namespace: String, source: String, ordinal: Int): Unit = store.write { unit =>
+    val sourceKey = Keys.source(Keys.base64(namespace), source)
+    val held = Stored(Sources, unit.in(Sources).get(sourceKey).get)
+    val pub = PubDoc.of(held.nested("pub"))
+    val key = Keys.vectorPage(pub.job, Keys.firstOf(ordinal))
+    val vectors = unit.in(Vectors)
+    unit.admit(1L, 1L)
+    val filter = Doc("_id" -> Doc.text(key), "held.n" -> Doc.int(ordinal))
+    val change = Doc("$pull" -> Doc("held" -> Doc("n" -> Doc.int(ordinal))))
+    munit.Assertions.assertEquals(vectors.updateAll(filter, change), 1L)
+  }
   /** One unit that sets the lease of every claimed job of the namespace a second into the past of the store's clock.
     * A claimed job stays in its queue, so no document's `queue` changes. */
   def endLeases(namespace: String): Unit = store.write { unit =>

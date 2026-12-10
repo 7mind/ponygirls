@@ -45,8 +45,9 @@ private[mongodb] final case class Due(key: String, source: SourceDoc, job: JobDo
 /** The calls of the index that write nothing, over a unit of the store that reads: one state for all of them, the
   * unit's own, at the unit's one instant. */
 private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) extends RetrievalReads {
-  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
-  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+  def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = new RetrievalRanking(index, unit, this).rank(request, vector)
+  def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A =
+    new RetrievalRanking(index, unit, this).members(request, initial)(append)
 
   import MongoRetrieval.{Chunks, Sources, Vectors}
   protected val queries: RetrievalQueries = index.queries
@@ -66,7 +67,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   protected def source(key: String): Option[SourceDoc] = sources.get(key).map(found => SourceDoc.of(Stored(Sources, found)))
   /** `keys` in runs that one statement names: at most [[RetrievalViews.KeysPerStatement]] of them and
     * [[RetrievalViews.KeyBytesPerStatement]] of their letters, a key longer than that alone. */
-  protected def runs(keys: Iterable[String]): Vector[Vector[String]] = {
+  private[mongodb] def runs(keys: Iterable[String]): Vector[Vector[String]] = {
     val out = Vector.newBuilder[Vector[String]]
     var run = Vector.newBuilder[String]
     var (count, letters) = (0, 0L)
@@ -344,7 +345,8 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     }
   }
 
-  private def scopeOf(scope: RetrievalScope): RetrievalScopePlan = new RetrievalScopePlan(queries, index.ns, scope, unit, () => None)
+  private def scopeOf(scope: RetrievalScope, commandBytes: Option[Int]): RetrievalScopePlan =
+    new RetrievalScopePlan(queries, index.ns, scope, commandBytes, unit, () => None)
 
   /** Seek pages of identities, not payload. The continuation is independent of whether the local predicates match. */
   private def keysIn(scope: RetrievalScopePlan, clauses: Seq[BsonDocument], budget: SearchBudget): Iterator[Vector[String]] = {
@@ -391,7 +393,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
-    val scope = scopeOf(query.scope)
+    val scope = scopeOf(query.scope, None)
     def checkText(): Unit = RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
     val budget = new SearchBudget(index.searchLimits)
     if (!semantic) {
@@ -558,8 +560,8 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   def visible(query: RetrievalQuery, id: String): Boolean = visibleSource(query, id, None)
   def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = visibleSource(query, hit.id, Some(hit))
   private def visibleSource(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = {
+    val scope = scopeOf(query.scope, Some(index.searchLimits.scopeCommandBytes))
     checkRule()
-    val scope = scopeOf(query.scope)
     def scoped(found: SourceDoc => Boolean): Boolean = {
       sourceId(id)
       val key = keyOf(id)
