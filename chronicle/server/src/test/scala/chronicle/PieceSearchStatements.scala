@@ -18,7 +18,13 @@ package chronicle
   * [[archiveRanks]], [[archiveRows]]). And since unit C of the one retrieval
   * (docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 5 and 10.2) the eleven statements of Search's semantic
   * and hybrid searches, places 8 to 18, are the statements of the retrieval of pieces ([[PieceRetrieval]]) and no
-  * build's before it: the thirteen of that build that stood there are in the unit's record with each difference. */
+  * build's before it: the thirteen of that build that stood there are in the unit's record with each difference.
+  * And since unit AL of the campaign of the embedding models (the admitted list) three of those, the walks of the
+  * vector index without a filter and a scope, places 8, 14 and 16, have the admitted sessions as a list of ids
+  * ([[admittedIds]]) where they had the relation with the generations' columns ([[admitted]]), and the one with a
+  * word leg, place 14, has before `reached` the relation `lineages` that `reached` joins there
+  * ([[wordLegListed]]): each is its text of before once the relation is put back in the place of the list, with
+  * `lineages` taken out and `reached` joining `admitted`, and nothing else of it differs. */
 private[chronicle] object PieceSearchStatements {
   /** GenerationRows.publishedInfo of a search row `ch` of the source `s`. */
   private val publishedInfo = "SELECT own.metadata FROM ch_revision_info own WHERE s.published=ch.generation AND own.session_id=s.id AND own.revision=ch.revision UNION ALL SELECT held.metadata FROM ch_generations p JOIN ch_revision_info held ON held.session_id=s.id AND held.revision=p.revision WHERE p.id=s.published AND s.published<>ch.generation AND (s.published=ch.generation OR (SELECT true FROM ch_lineage_segments held_m WHERE held_m.lineage=p.lineage AND held_m.origin=ch.generation AND held_m.since<=p.lineage_version AND (held_m.until IS NULL OR held_m.until>p.lineage_version) AND held_m.kind='piece' AND ch.ordinal>=held_m.lo AND ch.ordinal<held_m.hi LIMIT 1))"
@@ -50,6 +56,12 @@ private[chronicle] object PieceSearchStatements {
   private val admitted = s"""${admittedOf} WHERE ${indexVisible})"""
   private val admittedFiltered = s"""${admittedOf} JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${indexVisible}${filtered})"""
   private val admittedScoped = s"""${admittedOf} WHERE ${indexVisible} AND s.id=ANY(?::uuid[]))"""
+  /** PostgresArchive.indexedOwners: the owners whose sessions the index shows a reader, with [[indexVisible]]'s
+    * conditions on an owner asked of the user's own row. */
+  private val indexedOwners = "SELECT ou.id FROM ch_users ou WHERE ou.enabled AND EXISTS(SELECT 1 FROM ch_users ru WHERE ru.id=? AND ru.enabled) AND (ou.id=? OR EXISTS(SELECT 1 FROM ch_members a JOIN ch_members b ON a.group_id=b.group_id WHERE a.user_id=? AND b.user_id=ou.id)) AND (cardinality((ARRAY[encode(sha256(convert_to((ou.id),'UTF8')),'hex')]))>0 AND NOT EXISTS( SELECT 1 FROM unnest((ARRAY[encode(sha256(convert_to((ou.id),'UTF8')),'hex')])) AS indexing_owner(owner_key) LEFT JOIN ponygirls_indexing_preferences AS indexing_pref ON indexing_pref.service='chronicle' AND indexing_pref.owner_key=indexing_owner.owner_key WHERE indexing_owner.owner_key IS NULL OR NOT COALESCE(indexing_pref.admin_override,indexing_pref.user_choice,true)))"
+  /** PostgresSearch.admittedIds: the relation without a filter and a scope as a list of ids, in the statements that
+    * ask of it only whether a session is one of it. */
+  private val admittedIds = s"""admitted AS MATERIALIZED(SELECT s.id,s.published FROM ch_sources s WHERE s.published IS NOT NULL AND s.owner=ANY(ARRAY(${indexedOwners})) AND NOT s.tombstone)"""
   /** The admitted sessions' pieces of a compatible profile: the count's rows and the exact leg's. */
   private val admittedPieces = s"""admitted c CROSS JOIN LATERAL(SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,ch.embedding FROM ch_search_chunks ch WHERE ch.session_id=c.id AND (c.published=ch.generation OR ${held("c","ch")}) AND ${compatible} AND vector_dims(ch.embedding)=3 OFFSET 0) ch"""
   /** The vector leg's three ways (VectorWay): through the index, exactly over the admitted sessions, exactly in a scope. */
@@ -61,8 +73,14 @@ private[chronicle] object PieceSearchStatements {
   private def annListed(leg: String): String = s"""ann AS MATERIALIZED(SELECT near.id,near.generation,near.session_id,near.revision,list.ordinal,list.words AS document,near.embedding FROM (SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.embedding FROM ${leg}) near JOIN ch_search_words list ON list.id=near.id)"""
   /** The text's query, once. */
   private val asked = "asked AS MATERIALIZED(SELECT t.query,t.together,t.query::text=t.together::text AS plain,numnode(t.query)>0 AS worded FROM (SELECT w.query,CASE WHEN w.query::text ~ '<(-|[0-9]+)>' AND querytree(w.query)<>'T' THEN regexp_replace(querytree(w.query),'<(-|[0-9]+)>','&','g')::tsquery ELSE w.query END AS together FROM (SELECT websearch_to_tsquery('english',?) AS query) w) t)"
-  /** The word leg, from the choice of its form to its candidates. */
-  private val wordLeg = s"""form AS MATERIALIZED(SELECT 2*(SELECT count(*) FROM admitted)>=(SELECT count(*) FROM ch_sources p WHERE p.published IS NOT NULL) OR querytree((SELECT a.query FROM asked a))='T' OR pg_size_bytes(current_setting('work_mem'))<pg_size_bytes(?) AS by_words),reached AS MATERIALIZED(SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,c.published=ch.generation AS own,CASE WHEN c.published<>ch.generation THEN c.lineage END AS lineage,CASE WHEN c.published<>ch.generation THEN c.lineage_version END AS lineage_version FROM (SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal FROM ch_search_words ch WHERE uuid_send(ch.session_id)=ANY(ARRAY(SELECT uuid_send(x.id) FROM admitted x)) AND ch.profile=ANY(ARRAY(SELECT known.profile FROM ch_index_profiles known WHERE ${compatibleOf("known")})) AND ch.words @@ (SELECT together FROM asked) AND CASE WHEN (SELECT plain FROM asked) THEN true ELSE ch.words @@ (SELECT query FROM asked) END OFFSET 0) ch FULL JOIN admitted c ON c.id=ch.session_id WHERE CASE WHEN ch.id IS NULL THEN false ELSE c.id IS NOT NULL END),matched AS MATERIALIZED(SELECT m.* FROM (SELECT w.id,w.generation,w.session_id,w.revision,w.ordinal,w.words FROM ch_search_words w WHERE (SELECT a.worded FROM asked a) AND (SELECT count(*) FROM ann)>=1000 AND (SELECT g.by_words FROM form g) AND ${compatibleOf("w")} AND w.words @@ (SELECT a.query FROM asked a) AND CASE WHEN w.session_id IN (SELECT a.id FROM admitted a) THEN ${publishedPiece("w")} END UNION ALL SELECT r.id,r.generation,r.session_id,r.revision,r.ordinal,list.words FROM reached r JOIN ch_search_words list ON list.id=r.id WHERE (SELECT a.worded FROM asked a) AND (SELECT count(*) FROM ann)>=1000 AND NOT (SELECT g.by_words FROM form g) AND (r.own OR (NULL::uuid=r.generation OR ${held("r","r")}))) m LIMIT ?),worded AS MATERIALIZED(SELECT count(*)<=? AS own FROM matched),lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT m.* FROM matched m WHERE (SELECT own FROM worded) ORDER BY ts_rank_cd(m.words,(SELECT a.query FROM asked a)) DESC,m.session_id,m.ordinal,m.id LIMIT 1000) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=3)"""
+  /** The word leg, from the choice of its form to its candidates. `before`: what stands before `reached`; `joined`:
+    * the relation of the sessions with their generations' lineage that `reached` joins. */
+  private def wordLegOf(before: String,joined: String): String = s"""form AS MATERIALIZED(SELECT 2*(SELECT count(*) FROM admitted)>=(SELECT count(*) FROM ch_sources p WHERE p.published IS NOT NULL) OR querytree((SELECT a.query FROM asked a))='T' OR pg_size_bytes(current_setting('work_mem'))<pg_size_bytes(?) AS by_words),${before}reached AS MATERIALIZED(SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal,c.published=ch.generation AS own,CASE WHEN c.published<>ch.generation THEN c.lineage END AS lineage,CASE WHEN c.published<>ch.generation THEN c.lineage_version END AS lineage_version FROM (SELECT ch.id,ch.generation,ch.session_id,ch.revision,ch.ordinal FROM ch_search_words ch WHERE uuid_send(ch.session_id)=ANY(ARRAY(SELECT uuid_send(x.id) FROM admitted x)) AND ch.profile=ANY(ARRAY(SELECT known.profile FROM ch_index_profiles known WHERE ${compatibleOf("known")})) AND ch.words @@ (SELECT together FROM asked) AND CASE WHEN (SELECT plain FROM asked) THEN true ELSE ch.words @@ (SELECT query FROM asked) END OFFSET 0) ch FULL JOIN ${joined} c ON c.id=ch.session_id WHERE CASE WHEN ch.id IS NULL THEN false ELSE c.id IS NOT NULL END),matched AS MATERIALIZED(SELECT m.* FROM (SELECT w.id,w.generation,w.session_id,w.revision,w.ordinal,w.words FROM ch_search_words w WHERE (SELECT a.worded FROM asked a) AND (SELECT count(*) FROM ann)>=1000 AND (SELECT g.by_words FROM form g) AND ${compatibleOf("w")} AND w.words @@ (SELECT a.query FROM asked a) AND CASE WHEN w.session_id IN (SELECT a.id FROM admitted a) THEN ${publishedPiece("w")} END UNION ALL SELECT r.id,r.generation,r.session_id,r.revision,r.ordinal,list.words FROM reached r JOIN ch_search_words list ON list.id=r.id WHERE (SELECT a.worded FROM asked a) AND (SELECT count(*) FROM ann)>=1000 AND NOT (SELECT g.by_words FROM form g) AND (r.own OR (NULL::uuid=r.generation OR ${held("r","r")}))) m LIMIT ?),worded AS MATERIALIZED(SELECT count(*)<=? AS own FROM matched),lexical AS MATERIALIZED(SELECT best.id,best.generation,best.session_id,best.revision,best.ordinal,best.words AS document,vectors.embedding FROM (SELECT m.* FROM matched m WHERE (SELECT own FROM worded) ORDER BY ts_rank_cd(m.words,(SELECT a.query FROM asked a)) DESC,m.session_id,m.ordinal,m.id LIMIT 1000) best JOIN ch_search_chunks vectors ON vectors.id=best.id AND vector_dims(vectors.embedding)=3)"""
+  /** The word leg over the relation, which has the lineage of each session. */
+  private val wordLeg = wordLegOf("","admitted")
+  /** The word leg over the list of ids (PieceRetrieval.wordLeg, `listed`): `reached` joins `lineages`, the list's
+    * sessions with their generations' lineage, which stands before it. */
+  private val wordLegListed = wordLegOf("lineages AS MATERIALIZED(SELECT a.id,a.published,g.lineage,g.lineage_version FROM admitted a JOIN ch_generations g ON g.id=a.published),","lineages")
   /** The candidates of a statement without a word leg and of one with it. */
   private val candidatesPlain = "candidates AS(SELECT u.*,NULL::tsquery AS query FROM (SELECT * FROM ann) u)"
   private val candidatesWorded = "candidates AS(SELECT u.*,(SELECT a.query FROM asked a) AS query FROM (SELECT * FROM ann UNION SELECT * FROM lexical) u)"
@@ -120,7 +138,7 @@ private[chronicle] object PieceSearchStatements {
     "SET LOCAL hnsw.max_scan_tuples = 200000",
     "SET LOCAL hnsw.scan_mem_multiplier = 4",
     "SET LOCAL hnsw.max_scan_tuples = 1",
-    s"""WITH ${admitted},${annPlain(walk)},${candidatesPlain}${byMeaning}""",
+    s"""WITH ${admittedIds},${annPlain(walk)},${candidatesPlain}${byMeaning}""",
     counted(admitted),
     s"""WITH ${admitted},${annPlain(exact)},${candidatesPlain}${byMeaning}""",
     // Semantic under a filter: the count, then the exact pass, and no pass through the index.
@@ -129,10 +147,10 @@ private[chronicle] object PieceSearchStatements {
     // Semantic under a scope: its leg is the leg of the release before the unit.
     s"""WITH ${annPlain(scoped)},${candidatesPlain}${byMeaning}""",
     // Hybrid with a text. A ranking that withholds the forms through the index of a list's place sends these too.
-    s"""WITH ${admitted},${asked},${annListed(walk)},${wordLeg},${candidatesWorded}${byBoth}""",
+    s"""WITH ${admittedIds},${asked},${annListed(walk)},${wordLegListed},${candidatesWorded}${byBoth}""",
     s"""WITH ${admitted},${asked},${annListed(exact)},${wordLeg},${candidatesWorded}${byBoth}""",
     // Hybrid without a text.
-    s"""WITH ${admitted},${annListed(walk)},${candidatesPlain}${byBoth}""",
+    s"""WITH ${admittedIds},${annListed(walk)},${candidatesPlain}${byBoth}""",
     s"""WITH ${admitted},${annListed(exact)},${candidatesPlain}${byBoth}""",
     // Hybrid under a scope.
     s"""WITH ${admittedScoped},${asked},${annListed(scoped)},${wordLeg},${candidatesWorded}${byBoth}""",

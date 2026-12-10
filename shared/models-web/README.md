@@ -40,8 +40,9 @@ The design, with the reasons and the readings it rests on, is
   `activity` and the text "Models", in a group of its own between the account entries and "Sign out".
 - **What the module takes from the host** is the outlet, `data-app` and `window.fetch` (taken when the module is
   evaluated, so a host that observes its fetch counts these requests). It asks `/api/models/v1` at the origin's root,
-  with the session's cookie and `Accept: application/json`, and sends nothing else. The index's unit word and the
-  sentences that differ by service come from `APP_TEXT` in `models-client.js`, by `data-app`.
+  with the session's cookie and `Accept: application/json`, and sends nothing else. The index's unit word, the words
+  of its third figure and the sentences that differ by service come from `APP_TEXT` in `models-client.js`, by
+  `data-app`.
 - **Signed out** there is no outlet: nothing is rendered or asked; the view opens when the outlet appears. On 401 or
   403 the view shows "Your session is no longer authorized. Sign in again.", ends the automatic refresh of that
   resource and dispatches `account:invalidate` on `document`.
@@ -90,15 +91,9 @@ browser suite; confirm for the service the sentences of the hold and of a model 
   outlet and, after it, today's live table under the heading "Right now". Chronicle's unit word is "pieces": the
   figures of its index count the pieces of the published generations of the sessions that its index shows some
   reader (the owner's decision; the mockups' "passages" is that dashboard's word for a session's problem passages,
-  which is another thing). Two sentences are Chronicle's alone: "The figures cover the whole service, not only your
-  conversations.", and the one under the notice of a model change, which says what its server does
-  (`chronicle/server`, `IndexProfiles.semantic`): a reader's semantic or hybrid search for a text (Chronicle's search
-  in such a mode, and its archive search with a text operand in such a mode; without a text operand an archive search
-  asks for no meaning and is not refused) is refused, with the change's refusal, while a session that the reader can
-  read is of the class the view shows as "waiting"; that refusal waits for no session of the class it shows as
-  "failed", which no search finds by its meaning and which the word search finds. The sentence does not say what a
-  hybrid search finds by words (Chronicle's search finds no such session so, its archive search does), nor name the
-  server's other refusal, for a session whose owner's target is no registered profile.
+  which is another thing). Chronicle's alone are the sentence "The figures cover the whole service, not only your
+  conversations.", the words of the index's third figure with the line under the figures, and the sentence under the
+  notice of a model change: "Chronicle's index: its words and what they count" below.
 - **Haystack.** `index.html`, the Vite configuration, `nix/pkg/haystack/web.nix` and the browser tests' source; the
   server's fixed entries. The router reads `#models` as the Browse list today: it must let the prefix through as it
   lets `#account`. The outlet beside the account outlet; `models:route` handled as `account:route`; the menu entry.
@@ -110,6 +105,78 @@ browser suite; confirm for the service the sentences of the hold and of a model 
   router replaces an unknown fragment with `#/rooms`: `#models…` must be let through as `#account` is. The outlet
   beside the account's; the menu entry. On a room page the body does not scroll: the unit gives the models outlet
   what the account page has there.
+
+### Chronicle's index: its words and what they count
+
+Haystack, Manure and Blabber show the answer's `index.failed` as "failed", red above 0. Chronicle shows it as
+**"found by words only"**, amber above 0 and idle at 0, in the figure and in the bar's text alternative, and while it
+is above 0 one muted line stands under the figures (the owner's decision of 2026-12-09; `APP_TEXT.chronicle`:
+`apart`, `apartStatus`, `apartHint`):
+
+> **Found by words only:** these conversations' published pieces are not embedded with this model, and the refusal
+> after a model change does not wait for them, for example because their indexing failed, or because they changed or
+> were retried and are queued or running again. Search here does not find them by meaning until they are published
+> with this model. For your own failed jobs, see Activity.
+
+At 0 nothing is rendered for the line. The line names the model, at its two places, by the words that the first
+figure has for it, which `indexPart` chooses once for both: "this model", and during a hold, where the page names two
+models, "the model the index was built with". The figure was drawn in Manure artifact
+981e8706030f4165d8c4f95cc84f3a67 with a line that listed the counted kinds and said that nobody is refused because
+of them. The line here lists no kinds as all of them: it says what holds of every conversation that the figure
+counts, and gives the usual cases as examples, because the count holds more than such a list (below).
+
+What the words say is read from Chronicle's server (`chronicle/server`, `IndexProfiles`: `archive` counts the
+classes, `Archive.index` gives them to the answer, `semantic` refuses). The index counts the sessions that are not
+purged, of an enabled owner whose indexing is on, and published under a registered profile. Of those that are
+published under another embedding space than the deployment's:
+
+- **"waiting"** (`index.pending`) is the server's class *pending*, a session of which all of this holds: its owner
+  targets the deployment's profile; its head has a job under that profile, and that job is queued or running; what
+  is published is its head revision; and no retry took that job since a start or a rebuild last queued it. It waits
+  to be embedded again as it stands. A reader's semantic or hybrid search for a text (Chronicle's search in such a
+  mode, and its archive search with a text operand in such a mode; without a text operand an archive search asks for
+  no meaning and is not refused) is refused, with the change's refusal, while a session that the reader can read is
+  of this class. That is the first sentence under the notice of a model change.
+- **"found by words only"** (`index.failed`) is every other one, the server's class *waiting*: a session of which
+  one of those conditions does not hold. The owner's target is asked first.
+  - *An owner who targets another profile, or none.* A session of such an owner is counted here whatever job its
+    head has under the deployment's profile: a job there that failed or completed at an earlier time says nothing
+    of work now. A start retargets only the owners whose target is a registered profile of the deployment's
+    annotation identity on another embedding space (`EmbeddingSpaceChange.selection`); an owner of another
+    annotation identity, and one whose target is no registered profile, keeps its target. The deployment embeds no
+    session of an owner while that owner targets another profile: it runs the jobs of its own profile, for the
+    owners who target it. That ends, for example, with the owner's rebuild, or, where both profiles are of one
+    embedding space, with a profile switch, after which a new revision of the session is indexed under the new
+    target.
+  - *An owner who targets the deployment's profile: the usual cases.* The job of the head failed; or that job is
+    queued or running, and the head is ahead of what is published (the session got a newer revision) or a retry
+    took the job.
+  - *Others that the condition counts, these among them.* A head that has no job under the deployment's profile: a
+    start queues one only for a head that has a job under its owner's earlier target (`EmbeddingSpaceChange.heads`;
+    `rowHeads` leaves out a head whose job there is Complete while the head is not published under the
+    destination's annotation identity), and a profile switch moves the target and writes no job
+    (`OwnerProfileSwitch.apply`); a rebuild, and a later revision of the session, give the head a job. And a head
+    whose job under the deployment's profile is Complete while what is published is of another space: that job
+    completed with a publication under the deployment's profile (`PostgresArchive.switch` writes both in one
+    transaction), and the session was published under another space after it. That job is queued again by a
+    single retry of it, which takes a job in any state (`Jobs.retry`), and by a rebuild, and a later revision of
+    the session has a job of its own. That job is no failed job, and Retry failed, which takes failed jobs alone,
+    does not queue it.
+
+  The line states what holds of every session of this class and gives the usual cases as examples: it does not
+  define the class, and it lists no kinds as all of them. What is published of such a session is of another
+  embedding space, so no search finds it by its meaning; and the change's refusal waits for none of them, since it
+  is of pending sessions alone. The second sentence under the notice says the same: "A piece counted as found by
+  words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded
+  again." The line does not say that nobody is refused for them: a session whose owner's target is no registered
+  profile is counted here where it is published under another space, and the server refuses its readers as it did
+  before a change (`unavailable`). Its last sentence points to Activity, which shows a signed-in user that user's
+  own jobs. The figure's words hold of Chronicle's search in its lexical mode and of its archive search in the
+  Lexical and the Hybrid mode: neither the line nor the sentence says that the search's hybrid mode finds no such
+  session, by its words either.
+
+`chronicle/docs/operations.md`, "The Models view", says for an operator which of these sessions a job embeds and
+what the others need, and what a process that still runs under an earlier manifest counts.
 
 ## States
 
@@ -126,6 +193,7 @@ each row (`dev/scenarios.js`); the seven pages of the confirmed mockups are scen
 | `embedding.rebuilding` | In "Index" the notice "The embedding model changed: every <unit> is being embedded again" with what changed, the count, the share and the one bar. A rate and a time left come from the 1-hour history (asked beside the selected range when that is another): the growth of what is embedded between its first and last reading. Fewer than two readings, or no growth: the counts alone |
 | `adopted` of another id | A neutral notice "Another process of this service took another model into use". No "In use since" (also with `adopted: null`) |
 | `index: null` | "The index has not been read yet.", no counts, no bar |
+| `index.failed`, the third figure | "N failed", red above 0, in Haystack, Manure and Blabber. In Chronicle "N found by words only", amber above 0, and while it is above 0 the line "Found by words only: …" under the figures ("Chronicle's index: its words and what they count" above); at 0 no line |
 | `earlier` | The table; "No earlier model: …" when empty; "–" titled "not recorded" for an entry without a count; "The 20 most recent are shown; the index has had more." with `earlierTruncated` |
 | `annotation` present | A second card. With it the control "Model" is shown (see below) |
 | History not answered yet | The controls, and "Reading the history…" in place of tiles and charts |
@@ -291,7 +359,7 @@ The mockups are not kept in the repository. `dev/mock/export.mjs`, run once with
 shows: its texts with their kinds in document order, and of every chart its text alternative, grid, labels, marks and
 shapes). `tests/browser.mjs` renders each page from the first and compares with the second (`dev/mock/compare.mjs`).
 
-- **Must be equal**: every item of the seven lists, 805 in all, in order; of the 20 drawn charts every x and every
+- **Must be equal**: every item of the seven lists, 808 in all, in order; of the 20 drawn charts every x and every
   bar's width to one decimal, and the y of the 15 whose value scale is the mockups'. Of the layout: the cards' widths (1152,
   or 568 and 568), the chart cards (568 × 331), one line of legend, the rows of facts, the controls' heights; and the
   vertical distance between each two consecutive blocks of the view (the page head, a notice above the parts, each
@@ -299,7 +367,7 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
   63 distances, read from the mockups' pages by the measure that reads the module's (`measureDistances` in
   `dev/mock/extract.js`). Every scenario keeps the mockups' three distances at every width: 12 px between two blocks
   of a part, 32 px above a part's head, 24 px (routed) or 48 px (embedded) under the page head.
-- **Different on purpose**, named in `export.mjs` with the items each changes (51 in all):
+- **Different on purpose**, named in `export.mjs` with the items each changes (59 in all):
   - "per completed call on average" for "per call on average" (5 pages): the tile beside it counts every call that
     ended, while texts and tokens are of completed calls. On page 7 the note then has three lines and the row of
     tiles is a line higher than drawn (136 px for 118);
@@ -317,11 +385,15 @@ shapes). `tests/browser.mjs` renders each page from the first and compares with 
     model change, its progress and rate, the index's line and bar, and the name, the unit and the text alternative of
     the chart of what waits;
   - the sentence under Chronicle's notice of a model change (1): "A semantic or hybrid search for a text is refused
-    while a session that you can read is waiting to be embedded again; word search is not affected. A session counted
-    as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded
-    again." for the mockups' "Semantic and hybrid search return when everything you can see is embedded again. Word
-    search is not affected.", which was drawn before it was decided that the change's refusal waits for no session
-    that is embedded again only after a person acts.
+    while a session that you can read is waiting to be embedded again; word search is not affected. A piece counted
+    as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it
+    is embedded again." for the mockups' "Semantic and hybrid search return when everything you can see is embedded
+    again. Word search is not affected.", which was drawn before it was decided for which sessions the change's
+    refusal waits: for those that wait to be embedded again as they stand, and for no other;
+  - Chronicle's third figure on its three pages (8): "3 found by words only" with the amber dot for the mockups' "3
+    failed" in red (3), the same words in the text alternative of the index's bar on the two pages that have that
+    bar (2), and the line under the figures, which the mockups' pages do not have (3). The figure is of a later
+    drawing, and the line is worded as "Chronicle's index: its words and what they count" above says.
 - Not measured by the comparison, and different: the columns of an open "Data" are as wide as their content, where
   the mockups' one open table (Manure's Latency) has five equal columns. With equal columns the tables of other pages
   cut their headers and, with eight columns, their times.

@@ -7,7 +7,8 @@ import java.sql.Connection
   * authority check reads `waiting_since` or `bulk`. */
 object ClaimOrderSeed {
   /** D-i: a job is bulk work when it is a member of its owner's current rebuild cohort (the member's run and the owner
-    * target's epoch still the job's), when it was retried (single retries before 033 are filed bulk once), or when its
+    * target's epoch still the job's), when a retry took it since a start that retargets or a rebuild last wrote its
+    * row (its retry number is above 0; single retries before 033 are filed bulk once), or when its
     * source has an earlier publication (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R15):
     * the source's published generation is of a registered profile of the policy and the descriptor of the job's
     * profile on another embedding space, so the job embeds a published session again. Without the third case a
