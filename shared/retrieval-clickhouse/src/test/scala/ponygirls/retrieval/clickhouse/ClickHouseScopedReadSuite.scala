@@ -1,7 +1,8 @@
 package ponygirls.retrieval.clickhouse
 
 import cats.effect.IO
-import ponygirls.clickhouse.{ClickHouseEngine, Engines, RecordingWire, ServerSuite}
+import java.util.concurrent.atomic.AtomicLong
+import ponygirls.clickhouse.{ClickHouseEngine, ClickHouseFailure, Engines, Parameter, RecordingWire, ServerSuite, SnapshotQuery, SnapshotTable, Wire, WireAnswer, WireRequest}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.{ControlledFixtures, IndexUnderTest}
 import scala.concurrent.duration.*
@@ -67,6 +68,42 @@ final class ClickHouseScopedReadSuite extends ServerSuite {
       assertEquals(held.search(q), single)
       assertEquals(intercept[RetrievalError](held.search(q.copy(filters = equalities :+ equalities.head))).code, "invalid")
     } })
+  }
+
+  store.test("an admitted read keeps a server refusal only if it arrives before the caller deadline") { db =>
+    val within = 5.seconds
+    val now = new AtomicLong
+    val inner = db.wire()
+    val wire = new Wire {
+      def send(request: WireRequest): WireAnswer = {
+        val answer = inner.send(request)
+        request.query.collectFirst { case ("param_reply_at", nanos) => nanos.toLong }.foreach(now.set)
+        answer
+      }
+    }
+    val empty = new ClickHouseRetrieval("deadline-refusal", None, 1, None)
+    run(Engines.over(db, Engines.Units, wire).evalTap(_.createTables(empty.tables)).use { engine =>
+      def refusedAt(elapsed: FiniteDuration) = engine.read { view =>
+        now.set(0L)
+        val read = new ValueRead(view, ValuesBudget.Admitted(within, _ => ()), () => now.get())
+        val query = SnapshotQuery("SELECT throwIf(count() < {reply_at:UInt64}, 'refused read') AS rejected FROM heads",
+          List(SnapshotTable("heads", Names.Source, "not-used")), List("reply_at" -> Parameter.Whole(elapsed.toNanos)))
+        read.select(query)(_.whole("rejected"))
+      }.attempt
+      for {
+        early <- refusedAt(within - 1.nano)
+        late <- refusedAt(within)
+      } yield {
+        val throwIfCode = 395
+        assertEquals(early, Left(ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, Some(throwIfCode))))
+        late match {
+          case Left(error: RetrievalError) =>
+            assertEquals(error.code, "unavailable")
+            assertEquals(error.reason, Some(UnavailableReason.DeadlineExceeded))
+          case other => fail(s"expected deadline-exceeded, got $other")
+        }
+      }
+    })
   }
 
   store.test("admitted reads send the remaining deadline to the layout reads of marked and empty namespaces") { db =>

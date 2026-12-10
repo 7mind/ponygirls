@@ -117,10 +117,16 @@ per-row JSON size. Membership updates do not touch sources or indexing state.
   ClickHouse groups raw values, applies seek and order, and bounds the delivered page (300 rows combined for facets,
   and the adapter's 8 MiB wire envelope). Unrestricted reads need one selection. Admitted reads select and measure
   escaped UTF-8 bytes in the engine, charge once, then rerun the identical selection at the same unit snapshot,
-  including its reader relation scans. A changed page, including reentrant metadata changes during a charge callback,
-  is refused before serialization. The deadline covers the layout reads, both selections and the callback, while
-  stricter engine bounds still apply. The engine's request
-  envelope also bounds transported operands, not the number of sources an account may read.
+  including its reader relation scans. Only writes in that unit to data or admission facts the selection reads
+  can change the page between the two selections. A changed page is refused as `invalid` before serialization.
+  The deadline covers the layout reads, scoped id lookups, both selections and the callback. Each read asks the
+  server for the remaining time, rounded up to a millisecond, without loosening stricter engine bounds. The
+  engine's subsequent floor check uses its own bounds (20 s of server execution and a 25 s client wait in
+  production), not the remaining page time; the check alone can add up to that client wait after the caller's
+  deadline. The adapter checks the caller's time after each read and after the callback. A failure arriving after
+  the caller's time is over is `unavailable/deadline-exceeded`, even if the engine refused first; an earlier
+  failure keeps its class. The engine's request envelope also bounds transported operands, not the number of
+  sources an account may read.
 
 ## The queue of the jobs that can be claimed
 

@@ -481,6 +481,70 @@ private[retrieval] trait ScopeContract extends BackendSuite {
       .foreach(fields => refused("invalid")(index.read(_.facets(base.copy(fields=fields)))))
   }
 
+  private val chargeOriginal=raw("original")
+  private val chargeReplacement=raw("replaced") // Same byte cost, but not the page that was selected.
+  private val chargeOtherField=raw("retained")
+
+  private def chargeWrites[A](name: String,expected: List[A],replaced: List[A],bytes: Long)
+    (select: (RetrievalReads,RetrievalScope,ValuesBudget) => List[A]): Unit = {
+    def projection(id: String): SourceProjection = projected(id,chargeOriginal.value)
+      .copy(attributes=Vector(ProjectionAttribute(field,chargeOriginal),ProjectionAttribute(state,chargeOtherField)))
+    def scope(id: String): RetrievalScope = query(RetrievalMode.Lexical).copy(among=Some(SourceIds.of(Set(id)))).scope
+    def replace(u: RetrievalUnit,head: SourceProjection): Unit =
+      describe(u,head.copy(attributes=Vector(ProjectionAttribute(field,chargeReplacement),ProjectionAttribute(state,chargeOtherField))))
+
+    test(s"T2 $name: a charge can write unrelated data in the same unit") {
+      val index=fixture(None).index
+      val other=projection("other")
+      index.unit(_.putAll(Seq(projection("selected"),other)))
+      var charged=Vector.empty[Long]
+      val delivered=index.unit { u =>
+        select(u,scope("selected"),ValuesBudget.Admitted(5.seconds,cost => {
+          replace(u,other)
+          charged :+= cost
+        }))
+      }
+      assertEquals(delivered,expected)
+      assertEquals(charged,Vector(bytes))
+      assertEquals(index.read(select(_,scope(other.id),ValuesBudget.Unrestricted)),replaced)
+    }
+
+    test(s"T2 $name: a charge replacing selected rows yields the original page or invalid") {
+      val index=fixture(None).index
+      val head=projection("selected")
+      index.put(head)
+      val selected=scope(head.id)
+      var charged=Vector.empty[Long]
+      var delivered=Option.empty[List[A]]
+      val refused=try {
+        index.unit { u =>
+          delivered=Some(select(u,selected,ValuesBudget.Admitted(5.seconds,cost => {
+            replace(u,head)
+            charged :+= cost
+          })))
+        }
+        false
+      } catch {
+        case error: RetrievalError =>
+          assertEquals(error.code,"invalid",error.getMessage)
+          true
+      }
+      assertEquals(charged,Vector(bytes))
+      assertEquals(delivered,Option.unless(refused)(expected))
+      assertEquals(index.read(select(_,selected,ValuesBudget.Unrestricted)),if(refused) expected else replaced)
+    }
+  }
+
+  chargeWrites("values",List(ValueCount(chargeOriginal,1L)),List(ValueCount(chargeReplacement,1L)),ValueCount.bytes(chargeOriginal,1L)) {
+    (reads,scope,budget) => reads.values(ValuesQuery(scope,ValueCorpus.Heads,field,ValueOrder.ByValue,None,None,1,budget))
+  }
+  private val chargeRetainedFacet=FacetValueCount(0,1,chargeOtherField,1L)
+  chargeWrites("facets",List(chargeRetainedFacet,FacetValueCount(1,1,chargeOriginal,1L)),
+    List(chargeRetainedFacet,FacetValueCount(1,1,chargeReplacement,1L)),
+    FacetValueCount.bytes(0,1,chargeOtherField,1L)+FacetValueCount.bytes(1,1,chargeOriginal,1L)) {
+    (reads,scope,budget) => reads.facets(FacetsQuery(scope,ValueCorpus.Heads,Vector(FacetField(1,field,1),FacetField(0,state,1)),budget))
+  }
+
   test("T2 values: an incompatible installed zero-chunk publication counts, unlike unpublished or nonconsenting heads") {
     val f=fixture(); val policy=IndexingPolicy(true,allowOptIn=true,allowOptOut=true)
     val index=f.open(f.profile,f.candidatesPerLeg,Some(policy))

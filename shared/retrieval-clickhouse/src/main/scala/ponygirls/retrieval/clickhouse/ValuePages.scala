@@ -1,10 +1,10 @@
 package ponygirls.retrieval.clickhouse
 
-import ponygirls.clickhouse.{ClickHouseFailure, Parameter, ReadView, Record, SnapshotQuery}
+import ponygirls.clickhouse.{Parameter, ReadView, Record, SnapshotQuery}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
-import ponygirls.storage.{StorageFailure, StorageFailureClass}
 import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 private[clickhouse] final case class ValueSelection(sql: String, parameters: List[(String, Parameter)], facets: Boolean)
 private[clickhouse] object ValueSelection {
@@ -85,7 +85,6 @@ private[clickhouse] object ValueSelection {
         RetrievalChecks(row.whole("fits") == 1L, "unavailable", PageBound)
         (row.text("stamp"), row.whole("bytes"))
       })
-      read.checkTime()
       charge(measured)
       fingerprint
     }
@@ -96,8 +95,9 @@ private[clickhouse] object ValueSelection {
       |  arrayMap(v -> base64URLEncode(v), delivered.3) AS raw_values, delivered.4 AS counts)""".stripMargin,
       parameters = query.parameters ++ expected.map(value => "expected" -> Parameter.Text(value)))
     one(read.select(fetch) { row =>
+      // After a successful measure, no longer fitting is also a changed page.
+      RetrievalChecks(row.whole("unchanged") == 1L, "invalid", "scoped retrieval values changed during charge")
       RetrievalChecks(row.whole("fits") == 1L, "unavailable", PageBound)
-      RetrievalChecks(row.whole("unchanged") == 1L, "unavailable", "scoped retrieval values changed during charge")
       val (kinds, ordinals, values, counts) = (row.wholes("kinds"), row.wholes("ordinals"), row.texts("raw_values"), row.wholes("counts"))
       if (kinds.size != values.size || ordinals.size != values.size || counts.size != values.size) throw new IllegalStateException("retrieval invariant: inconsistent value page")
       values.indices.map(i => FacetValueCount(Math.toIntExact(kinds(i)), Math.toIntExact(ordinals(i)), AttributeValue(Names.text(values(i))), counts(i))).toVector
@@ -109,9 +109,16 @@ private[clickhouse] object ValueSelection {
   }
 }
 
-/** A whole-call budget. The engine's own stricter bounds still hold. */
-private[clickhouse] final class ValueRead(view: ReadView, budget: ValuesBudget) {
-  private val started = System.nanoTime()
+/** A whole-call budget. Each admitted layout read, scoped id lookup and selection asks the server for the
+  * remaining time rounded up to a millisecond, subject to the engine's stricter bounds. The engine's floor
+  * check after a read uses its own bounds (20 s of server execution and a 25 s client wait in production),
+  * so that check alone can add up to one client wait after the caller's deadline. Check the caller's time after
+  * each read and after the charge callback. A failure that arrives after the caller's time is over is
+  * `unavailable/deadline-exceeded`, even if the engine refused first; an earlier failure keeps its class. */
+private[clickhouse] final class ValueRead(view: ReadView, budget: ValuesBudget, nanoTime: () => Long) {
+  def this(view: ReadView, budget: ValuesBudget) = this(view, budget, () => System.nanoTime())
+
+  private val started = nanoTime()
   private val admitted = budget match {
     case ValuesBudget.Unrestricted => None
     case ValuesBudget.Admitted(within, charge) =>
@@ -119,20 +126,16 @@ private[clickhouse] final class ValueRead(view: ReadView, budget: ValuesBudget) 
       Some((within, charge))
   }
   def timed: Boolean = admitted.nonEmpty
-  def charge: Option[Long => Unit] = admitted.map(_._2)
+  def charge: Option[Long => Unit] = admitted.map { (_, charge) => bytes => bounded(charge(bytes)) }
   private def remaining: Option[FiniteDuration] = admitted.map { (within, _) =>
-    (within.toNanos - (System.nanoTime() - started)).nanos
+    (within.toNanos - (nanoTime() - started)).nanos
   }
   private def deadline: RetrievalError = RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
-  def checkTime(): Unit = if (remaining.exists(_ <= Duration.Zero)) throw deadline
+  private def checkTime(): Unit = if (remaining.exists(_ <= Duration.Zero)) throw deadline
 
   private def bounded[A](work: => A): A = {
     checkTime()
-    val result = try work catch {
-      case StorageFailure(StorageFailureClass.UnitTooLong, _) if remaining.exists(_ <= Duration.Zero) => throw deadline
-      case ClickHouseFailure(ClickHouseFailure.Kind.Unavailable, code)
-          if (code.isEmpty || code.contains(ValueRead.StatementTimeout)) && remaining.exists(_ <= Duration.Zero) => throw deadline
-    }
+    val result = try work catch { case NonFatal(error) => checkTime(); throw error }
     checkTime()
     result
   }
@@ -159,8 +162,4 @@ private[clickhouse] final class ValueRead(view: ReadView, budget: ValuesBudget) 
         }
     }
   }
-}
-private[clickhouse] object ValueRead {
-  // The server's TIMEOUT_EXCEEDED code, also used by the engine's statement deadline.
-  private val StatementTimeout = 159
 }
