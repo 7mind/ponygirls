@@ -134,7 +134,10 @@ object EmbeddingSpaceChange {
     *    published: Failed, with that job's error, failure stage and attempts. Complete, the head not so published:
     *    none ([[carried]], [[rowState]], [[rowHeads]]). A row of that source, revision and profile that exists is
     *    written instead of inserted, as an owner's rebuild writes such a row: the fence one higher, another run, no
-    *    lease, no transient count, its progress cleared.
+    *    lease, no transient count, its progress cleared, and its retry number 0. The job is this start's from here
+    *    on: a retry that took the row in an earlier life of the profile (a return to an earlier space) does not
+    *    count for the session's class (IndexProfiles, ''pending''), and the ledger of the row's annotation attempts
+    *    and its partial answers, which are kept by job, run and retry number, hold nothing under the new run.
     *  - `continued`: the run of each job of `made` that stands in the place of an unfinished or a failed one
     *    continues the run that job had before the statement.
     *  - the statement itself inserts the record of the retargeting, with the transaction's time and the counts. */
@@ -168,7 +171,7 @@ object EmbeddingSpaceChange {
           CASE WHEN h.state IN('Queued','Running') THEN coalesce(h.bulk,false) ELSE true END
         $rowHeads
         ON CONFLICT(session_id,revision,profile) DO UPDATE SET state=excluded.state,attempts=excluded.attempts,fence=ch_jobs.fence+1,run_id=gen_random_uuid(),
-          lease_until=NULL,transient_failures=0,transient_range=NULL,error=excluded.error,failure_stage=excluded.failure_stage,completed_windows=0,total_windows=NULL,
+          annotation_retry_epoch=0,lease_until=NULL,transient_failures=0,transient_range=NULL,error=excluded.error,failure_stage=excluded.failure_stage,completed_windows=0,total_windows=NULL,
           waiting_since=excluded.waiting_since,bulk=excluded.bulk
         RETURNING id,run_id,session_id,revision,state),
       continued AS (

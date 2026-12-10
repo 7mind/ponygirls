@@ -155,20 +155,32 @@ trait SearchIndex {
   def tags(reader: String,q: TagSearchQuery,readBudget: ReadBudget): List[Facet]
   final def tags(reader: String,q: TagSearchQuery): List[Facet] = tags(reader,q,ReadBudget.unrestricted)
   /** How far the reader's sessions are embedded again after a change of the embedding model
-    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R19, U7.R23). Of the sessions the reader
-    * may read whose owner's indexing is on, each one that is published under a registered profile is in one count:
+    * (docs/drafts/20261205-0900-chronicle-embedding-space-change-spec.md, U7.R19, U7.R23; the classes as the owner
+    * narrowed them on 2026-12-09: a session refuses its readers only while it waits to be embedded again as it
+    * stands). Of the sessions the reader may read whose owner's indexing is on, each one that is published under a
+    * registered profile is in one count:
     *
     *  - `embedded`: its published generation is of a profile of the embedding space this deployment searches;
-    *  - `pending`: it is of a profile of another embedding space, the session's owner targets this deployment's
-    *    profile, and the job of the session's head revision under that profile is Queued or Running (held, deferred
-    *    and waiting behind another job included): the change is working on it;
-    *  - `waiting`: it is of a profile of another embedding space and the session is not pending: its job failed, or
-    *    its head has none under this deployment's profile, or its owner targets another profile. It is embedded
-    *    again only after a person acts.
+    *  - `pending`: its published generation is of a profile of another embedding space and of the session's head
+    *    revision, the session's owner targets this deployment's profile, and the job of the head revision under that
+    *    profile is Queued or Running (held and deferred ones included) and no retry took it since a start or a
+    *    rebuild last queued it: the session waits to be embedded again as it stands;
+    *  - `waiting`: it is of a profile of another embedding space and the session is not pending. Where its head is
+    *    newer than its published revision, or a retry took the job of its head (the owner's retry of one job,
+    *    whatever that job's state was, or of every failed one), the job of its head embeds the session again while
+    *    that job is Queued or Running under this deployment's profile and the owner targets that profile. No Queued
+    *    or Running job of their head under this deployment's profile embeds the other waiting sessions: for example
+    *    one whose head's job failed (a retried job that failed again among them), one whose head has no job under
+    *    this deployment's profile, and one whose owner targets another profile.
     *
     * A session that is not published, and one published under a profile that is not registered, is in none. A
     * semantic or hybrid [[search]] is refused while `pending` is above 0. Fails `unauthorized` for a reader that is
-    * not an enabled user, and for nothing else that a search is refused for. Nothing is charged. */
+    * not an enabled user, and for nothing else that a search is refused for. Nothing is charged.
+    *
+    * The in-memory index and PostgreSQL answer it. The storages on ClickHouse and on MongoDB do not (each raises
+    * `NotBuilt`), and have none of the three classes: a semantic or hybrid [[search]] of theirs is refused
+    * `unavailable` while a publication of the reader's corpus is of a profile that the answering process does not
+    * execute on the configured embedding space, whatever the job of its session does. */
   def embeddingProgress(reader: String): EmbeddingProgress
 }
 /** [[SearchIndex.embeddingProgress]]. */

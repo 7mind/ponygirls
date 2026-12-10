@@ -13,9 +13,11 @@ final case class MemoryPublished(view: ContentView,profile: String,retired: Bool
 /** A session a reader may read, as the in-memory indexes read it in one reading of the archive: its head revision as
   * it was stored, every stored revision, whether its owner's indexing is on, the owner's target profile, what is
   * published of it as a reader of indexed content finds it (`indexed`: nothing while the owner's indexing is off), the
-  * job of its head revision under the owner's target profile, shown as the status read shows a job, and the session's
-  * view as a read charges it (`viewBytes`: [[SessionReads]]). Each as the archive's session reads answer of it. */
-final case class MemoryHead(id: UUID,owner: String,revision: Int,request: IngestRequest,revisions: Map[Int,IngestRequest],indexing: Boolean,target: String,indexed: Option[MemoryPublished],job: Option[JobInfo],viewBytes: Long)
+  * job of its head revision under the owner's target profile, shown as the status read shows a job, whether a retry
+  * took that job since a start or a rebuild last queued it (`retried`: `ch_jobs.annotation_retry_epoch` above 0), and
+  * the session's view as a read charges it (`viewBytes`: [[SessionReads]]). Each as the archive's session reads answer
+  * of it. */
+final case class MemoryHead(id: UUID,owner: String,revision: Int,request: IngestRequest,revisions: Map[Int,IngestRequest],indexing: Boolean,target: String,indexed: Option[MemoryPublished],job: Option[JobInfo],retried: Boolean,viewBytes: Long)
 /** One reading of the archive for one read of an index: whether the reader is an enabled user, the reader's target
   * profile and whether its indexing is on, and the sessions the reader may read. */
 final case class MemoryReading(enabled: Boolean,target: String,indexing: Boolean,heads: List[MemoryHead])
@@ -90,12 +92,16 @@ trait MemorySearch extends SearchIndex with ArchiveIndex { this: AccessEpochs =>
   private def deployment: IndexProfile = searchCatalog.preferred
   private def compatible(profile: String): Boolean = registeredSpace(profile).contains(deployment.embedding.id)
   /** IndexProfiles.visible: whether a session that the index shows the reader has an owner whose target, or a
-    * publication whose profile, is not registered; and the three counts of [[embeddingProgress]]. */
+    * publication whose profile, is not registered; and the three counts of [[embeddingProgress]]. A session that is
+    * published under another embedding space is pending while its owner targets the deployment's profile, the job of
+    * its head under that profile is Queued or Running, and it waits to be embedded again as it stands
+    * (IndexProfiles.asItStands): its published revision is its head, and no retry took that job. */
   private def visible(state: MemoryReading): (Boolean,EmbeddingProgress) = {
     val shown=state.heads.filter(_.indexing)
     val unknown=shown.exists(head => registeredSpace(head.target).isEmpty || head.indexed.exists(published => registeredSpace(published.profile).isEmpty))
     val (embedded,others)=shown.filter(_.indexed.exists(published => registeredSpace(published.profile).nonEmpty)).partition(_.indexed.exists(published => compatible(published.profile)))
-    val (pending,waiting)=others.partition(head => head.target==deployment.profile && head.job.exists(job => job.state==JobState.Queued || job.state==JobState.Running))
+    val (pending,waiting)=others.partition(head => head.target==deployment.profile && head.job.exists(job => job.state==JobState.Queued || job.state==JobState.Running) &&
+      head.indexed.exists(_.view.revision==head.revision) && !head.retried)
     (unknown,EmbeddingProgress(embedded.size,pending.size,waiting.size))
   }
   /** What a semantic leg needs of the reader and of what the index shows it (IndexProfiles.semantic). */

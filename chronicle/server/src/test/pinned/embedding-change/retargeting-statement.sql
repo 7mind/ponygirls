@@ -32,7 +32,7 @@ WITH x_moved(owner,earlier) AS MATERIALIZED (SELECT * FROM unnest(?::text[],?::t
           CASE WHEN h.state IN('Queued','Running') THEN coalesce(h.bulk,false) ELSE true END
         FROM heads h CROSS JOIN n WHERE NOT (h.state='Complete' AND NOT h.head_published)
         ON CONFLICT(session_id,revision,profile) DO UPDATE SET state=excluded.state,attempts=excluded.attempts,fence=ch_jobs.fence+1,run_id=gen_random_uuid(),
-          lease_until=NULL,transient_failures=0,transient_range=NULL,error=excluded.error,failure_stage=excluded.failure_stage,completed_windows=0,total_windows=NULL,
+          annotation_retry_epoch=0,lease_until=NULL,transient_failures=0,transient_range=NULL,error=excluded.error,failure_stage=excluded.failure_stage,completed_windows=0,total_windows=NULL,
           waiting_since=excluded.waiting_since,bulk=excluded.bulk
         RETURNING id,run_id,session_id,revision,state),
       continued AS (

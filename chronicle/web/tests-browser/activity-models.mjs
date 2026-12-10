@@ -25,7 +25,12 @@ const WEB_ROOT = fileURLToPath(new URL('..', import.meta.url));
 const MODELS_API = '/api/models/v1', OUTLET = '[data-models-outlet]';
 const STEADY = 'chronicle-models', CHANGE = 'chronicle-models-change';
 const SUB = 'The models this service calls, what its index holds of the embedding model and how the calls went. The figures cover the whole service, not only your conversations.';
-const CHANGE_SENTENCE = 'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A session counted as failed is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.';
+const CHANGE_SENTENCE = 'A semantic or hybrid search for a text is refused while a session that you can read is waiting to be embedded again; word search is not affected. A piece counted as found by words only is not waited for: no search finds it by its meaning, and word search finds it, until it is embedded again.';
+// The line under the index's figures while the third of them, the pieces found by words only, is above 0. It names the
+// model at two places, by the words of the first figure: "this model", and during a hold "the model the index was built with".
+const wordsOnlyLine = model => `Found by words only: these conversations' published pieces are not embedded with ${model}, and the refusal after a model change does not wait for them, `
+  + `for example because their indexing failed, or because they changed or were retried and are queued or running again. Search here does not find them by meaning until they are published with ${model}. For your own failed jobs, see Activity.`;
+const WORDS_ONLY_LINE = wordsOnlyLine('this model');
 // The shared tokens of the distances the section keeps (tokens.css): the gap of a stack, and a page head's margin under it.
 const STACK_GAP = 24, PAGE_HEAD_MARGIN = 24;
 // Page time in which a drawn view must show: the view draws its plots in an animation frame, which a paused clock holds.
@@ -45,6 +50,16 @@ const tabLabels = page => sections(page).locator('a.tab').evaluateAll(tabs => ta
 const currentTab = page => sections(page).locator('a[aria-current="page"]').evaluateAll(tabs => tabs.map(item => item.firstChild.textContent));
 const modelName = (page, role) => outlet(page).locator(`[data-role="${role}"] .model-name`);
 const indexLine = page => outlet(page).locator('.models-index .index-figures > span').allInnerTexts();
+const indexHint = page => outlet(page).locator('.models-index .index-figures + .index-hint').allInnerTexts();
+// Of each figure of the index, the colour that its dot is drawn with: the computed background colour of the `::before`
+// of the element that carries the status classes (shared/ui-web/components.css, `.status::before`), beside what the
+// tokens `--warn-fg` and `--neutral-fg` compute to as a background colour at that element. A token is read from a probe
+// that is in the page for the reading alone, its property set through the CSSOM: no colour is written into a case,
+// whichever theme the page has, and a class name is not taken for a colour.
+const indexDots = page => outlet(page).locator('.models-index .index-figures > span').evaluateAll(figures => figures.map(figure => {
+  const computed = token => { const probe = document.createElement('span'); probe.style.backgroundColor = `var(${token})`; figure.append(probe); const colour = getComputedStyle(probe).backgroundColor; probe.remove(); return colour; };
+  return { dot: getComputedStyle(figure, '::before').backgroundColor, warn: computed('--warn-fg'), neutral: computed('--neutral-fg') };
+}));
 const usageTable = scope => scope.getByRole('table', { name: 'Completed model call usage', exact: true });
 /** The view has drawn: its plots are drawn in an animation frame of the page's clock, which the scene holds. */
 async function drawn(page) {
@@ -77,7 +92,13 @@ try {
       assert.equal(await modelName(page, 'annotation').innerText(), 'DeepSeek-V4.1-Flash-1017');
       assert.deepEqual(await models.getByRole('heading', { level: 1 }).allInnerTexts(), ['Models']);
       assert.equal(await outlet(page).locator(':scope > .page-head .page-sub').innerText(), SUB);
-      assert.deepEqual(await indexLine(page), ['5,812,440 pieces embedded with this model', '0 waiting', '3 failed', 'of 5,812,443 pieces']);
+      assert.deepEqual(await indexLine(page), ['5,812,440 pieces embedded with this model', '0 waiting', '3 found by words only', 'of 5,812,443 pieces']);
+      assert.deepEqual(await indexHint(page), [WORDS_ONLY_LINE]);
+      // The third figure's dot is amber in either theme: it has the colour of the token `--warn-fg`, not that of the plain status (`--neutral-fg`), and is not the empty dot of the second figure, which is idle here.
+      const [, idle, apart] = await indexDots(page);
+      assert.equal(apart.dot, apart.warn, `${scheme}: the dot of "found by words only" is drawn with --warn-fg`);
+      assert.notEqual(apart.dot, apart.neutral, `${scheme}: and not with --neutral-fg, the plain status's`);
+      assert.notEqual(apart.dot, idle.dot, `${scheme}: nor as the dot of an idle figure`);
       assert.deepEqual(await outlet(page).getByRole('group', { name: 'Model', exact: true }).getByRole('button').allInnerTexts(), ['Embedding', 'Annotation']);
       await drawn(page);
       assert.equal(await outlet(page).locator('.models-tiles > .tile').count(), 6);
@@ -141,7 +162,12 @@ try {
     // The rate is read from the hour's history, which the view asks beside the day's.
     await notice.locator('.models-progress-line > .muted').getByText('1,880 pieces per minute over the last hour · about 36 h left at this rate', { exact: true }).waitFor();
     assert.equal(await notice.locator('.models-notice-body > p').last().innerText(), CHANGE_SENTENCE);
-    assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with this model', '4,010,583 waiting', '3 failed', 'of 5,812,443 pieces']);
+    assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with this model', '4,010,583 waiting', '3 found by words only', 'of 5,812,443 pieces']);
+    assert.deepEqual(await indexHint(page), [WORDS_ONLY_LINE]);
+    // Both counts are above 0 here: the second figure's dot has the colour of the plain status (`--neutral-fg`), the third's is amber (`--warn-fg`), and the two differ.
+    const [, waiting, apart] = await indexDots(page);
+    assert.deepEqual([waiting.dot, apart.dot], [waiting.neutral, apart.warn]);
+    assert.notEqual(apart.dot, waiting.dot, 'the dot of "found by words only" is not drawn as the dot of "waiting"');
     assert.deepEqual([...fixture.modelsRequests].sort(), ['history/1h', 'history/24h', 'summary', 'summary']);
     await usageTable(region(page, 'Models')).waitFor();
     await context.close();
@@ -168,7 +194,8 @@ try {
     assert.equal(await change.locator('.models-notice-body > p').last().innerText(), CHANGE_SENTENCE);
     const card = outlet(page).locator('[data-role="embedding"]');
     assert.deepEqual([await card.getAttribute('data-state'), await card.locator('.card-head .chip').innerText(), await card.locator('.model-name').innerText()], ['other', 'Service reports another model', 'EmbeddingGemma 2']);
-    assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with the model the index was built with', '4,010,583 waiting', '3 failed', 'of 5,812,443 pieces']);
+    assert.deepEqual(await indexLine(page), ['1,801,857 pieces embedded with the model the index was built with', '4,010,583 waiting', '3 found by words only', 'of 5,812,443 pieces']);
+    assert.deepEqual(await indexHint(page), [wordsOnlyLine('the model the index was built with')]);
     await drawn(page);
     assert.equal(await outlet(page).locator('.models-tiles > .tile').count(), 6);
     await usageTable(region(page, 'Models')).waitFor();
