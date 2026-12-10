@@ -857,7 +857,12 @@ abstract class SearchIndexContract(adapter: StoreAdapter) extends munit.FunSuite
     assertEquals((named.code,named.detail),("invalid","producer session id names more than 1000 sessions; read one by sessionId"))
     def head(owner: String,producer: String): UUID = { val base=Fixtures.snapshot(); s.archive.ingest(owner,base.copy(source=base.source.copy(producerSessionId=producer))).sessionId }
     val (one,_)=published(s,"a",List("needle one"),List(east),source=_.copy(producerSessionId="p-many"))
-    (2 to 1000).foreach(_ => head("a","p-many"))
+    // The 999 further sessions of the fixture are ingested by a few threads: the subject is the bound of a scope, not
+    // the order of ingests, and an ingest also writes the session's head into the index, which costs several times
+    // what the revision alone costs on PostgreSQL.
+    val ingesting=java.util.concurrent.Executors.newFixedThreadPool(8)
+    try ingesting.invokeAll(java.util.Collections.nCopies[java.util.concurrent.Callable[UUID]](999,() => head("a","p-many"))).forEach(_.get())
+    finally ingesting.shutdownNow()
     head("b","p-many")
     val other=head("a","p-other")
     /** Every read under `within` and `filter` is refused `invalid` in the words `text`, and charges nothing. */
