@@ -279,7 +279,9 @@ object ClickHouseRetrieval {
   val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg
   /** Every kind the index writes in a service's `control` table: a store that holds no row of them holds nothing of
     * an index, whatever its staged tables hold (a staged row is read only through such a row). */
-  val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Accepted, Names.Publication, Names.Due, Names.Layout, Names.Rule)
+  val Kinds: Vector[String] = Vector(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due, Names.Layout, Names.Rule,
+    Names.AdmissionEnabled, Names.AdmissionMembership)
+  private[clickhouse] val DataKinds: Vector[String] = Kinds.filterNot(kind => kind == Names.Rule || kind == Names.Layout)
   /** The first staged layout carrying the library postings. The namespace binds this number beside the rule
     * digest (`retrieval.lex-rule`); `retrieval.layout` records the completed queue layout at `migrate`.
     * Neither the first projection nor migration may bind existing data without its lexical marker. */

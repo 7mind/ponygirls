@@ -6,7 +6,7 @@ import java.security.MessageDigest
 import java.util.Base64
 import ponygirls.clickhouse.{Columns, Row, StageNames, StagedColumn, StagedTable, StagedValue}
 import ponygirls.retrieval.lexical.*
-import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, RetrievalChecks}
+import ponygirls.retrieval.{AttributeKey, ChunkProvenance, EpochSeconds, InputChunk, ProjectionAttribute, RetrievalChecks}
 
 /** The name space of the index in the service's one `control` table and in its database.
   *
@@ -26,6 +26,8 @@ import ponygirls.retrieval.{ChunkProvenance, EpochSeconds, InputChunk, Retrieval
 private[clickhouse] object Names {
   val Rule = "retrieval.lex-rule"
   val Source = "retrieval.source"
+  val AdmissionEnabled = "retrieval.admission-enabled"
+  val AdmissionMembership = "retrieval.admission-membership"
   val Job = "retrieval.job"
   val Accepted = "retrieval.accepted"
   val Publication = "retrieval.publication"
@@ -80,7 +82,7 @@ private[clickhouse] final case class Staged(stage: String, count: Int)
   * hit by words; empty after `remove`. `input`: the chunks of the head, in the parked table while `parked`. `indexed`:
   * the chunks an index without account control reads by words, those of an earlier head while `parked`. `expires`:
   * [[Moment.code]] of the expiry, empty for none. `terms`: the audience and the attributes ([[SourceRow.principal]],
-  * [[SourceRow.attribute]]). `owners`: the keys of the head's owners in the accounts' preference rows, sorted. */
+  * [[SourceRow.attribute]]) and the distinct admission owner binding. `owners`: the keys of the head's owners in the accounts' preference rows, sorted. */
 private[clickhouse] final case class SourceRow(version: String, digest: String, target: String, epoch: Long, generation: String, eligible: Boolean, archived: Boolean,
   expires: String, owners: Vector[String], parked: Boolean, terms: Vector[String], input: Option[Staged], indexed: Option[Staged]) {
   def row(key: String): Row = Row(Names.Source, key, Json.obj(
@@ -95,12 +97,21 @@ private[clickhouse] object SourceRow {
   val Archived = 2L
   val ParkedHead = 4L
   private val PrincipalTerm = "p"
-  private val AttributeTerm = "f"
+  val AttributeTerm = "f"
+  val FoldedTerm = "l"
+  val AdmissionTerm = "o"
   /** A label of an audience, or a principal of a query, as a term of `a1`. */
   def principal(label: String): String = PrincipalTerm + Names.digest(label)
-  /** An attribute, or a filter of a query, as a term of `a1`: a key holds no `=`. */
-  def attribute(key: String, value: String): String = AttributeTerm + Names.digest(key + "=" + value)
-  def isAttribute(term: String): Boolean = term.startsWith(AttributeTerm)
+  /** Each raw pair has one exact term. Folded terms are in the same order, but need not be distinct. */
+  def attributePrefix(key: AttributeKey): String = AttributeTerm + key.value + "="
+  def foldedPrefix(key: AttributeKey): String = FoldedTerm + key.value + "="
+  def attribute(key: AttributeKey, value: String): String = attributePrefix(key) + value
+  def isAttribute(term: String): Boolean = term.startsWith(AttributeTerm) || term.startsWith(FoldedTerm)
+  def scopeTerms(audience: Set[String], pairs: Vector[ProjectionAttribute]): Vector[String] =
+    audience.iterator.map(principal).toVector.distinct.sorted ++ pairs.flatMap { pair =>
+      Vector(attribute(pair.key, pair.value.value), foldedPrefix(pair.key) + LexicalRule.fold(pair.value.value))
+    }
+  def admissionTerm(encoded: String): String = AdmissionTerm + encoded
 
   def of(row: Row): SourceRow = {
     val body = Bodies.parse(row)

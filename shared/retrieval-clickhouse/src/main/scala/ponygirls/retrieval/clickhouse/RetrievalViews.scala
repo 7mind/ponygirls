@@ -6,7 +6,7 @@ import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.UUID
-import ponygirls.clickhouse.{KeyRange, ReadView, StagedRow, StagedTable, StagedValue, WriteView}
+import ponygirls.clickhouse.{Columns, KeyRange, ReadView, Record, RequestLimits, Row, SnapshotQuery, SnapshotTable, StagedRow, StagedTable, StagedValue, WriteView}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.{LexicalRule, Predicate}
 import scala.concurrent.duration.FiniteDuration
@@ -54,22 +54,33 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
 
   // Check once per operation, not per view: even another view's marker at this snapshot can be an
   // uncommitted write which the caller of WriteView.attempt is about to drop.
-  protected def checkRule(): Boolean = view.get(Names.Rule, index.namespaceKey) match {
+  protected def checkRule(): Boolean = checkRule(view.get(Names.Rule, index.namespaceKey))
+  private def checkCompatibility(compatible: Boolean): Unit = RetrievalChecks(compatible, "config",
+    s"incompatible lexical rule or chunk layout in ${index.namespace}: rebuild the retrieval namespace")
+  private def checkUnmarked(hasLayout: Boolean, hasData: => Boolean): Unit = {
+    RetrievalChecks(!hasLayout, "config", ClickHouseRetrieval.OtherLayout)
+    RetrievalChecks(!hasData, "config", s"missing lexical rule in ${index.namespace}: rebuild the retrieval namespace")
+  }
+  protected def checkRule(binding: Option[Row]): Boolean = binding match {
     case Some(row) =>
-      RetrievalChecks(row.body == LexicalRule.id.specSha256 && row.columns.n1 == ClickHouseRetrieval.Layout, "config",
-        s"incompatible lexical rule or chunk layout in ${index.namespace}: rebuild the retrieval namespace")
+      checkCompatibility(row.body == LexicalRule.id.specSha256 && row.columns.n1 == ClickHouseRetrieval.Layout)
       true
     case None =>
-      RetrievalChecks(view.get(Names.Layout, index.namespaceKey).isEmpty, "config", ClickHouseRetrieval.OtherLayout)
-      val data = List(Names.Source, Names.Job, Names.Publication, Names.Accepted, Names.Due)
-      RetrievalChecks(!data.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty),
-        "config", s"missing lexical rule in ${index.namespace}: rebuild the retrieval namespace")
+      checkUnmarked(view.get(Names.Layout, index.namespaceKey).nonEmpty,
+        ClickHouseRetrieval.DataKinds.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty))
       false
   }
-  protected def bindRule(write: WriteView): Unit = if (!checkRule()) {
-    write.put(ponygirls.clickhouse.Row(Names.Rule, index.namespaceKey, LexicalRule.id.specSha256,
-      ponygirls.clickhouse.Columns.empty.copy(n1 = ClickHouseRetrieval.Layout)))
+  private def checkPageRule(read: ValueRead): Unit = if (!read.timed) checkRule() else {
+    def found(query: SnapshotQuery): Boolean = statements.answer(read.select(query)(_.whole("found") == 1L))
+    read.select(statements.ruleBinding)(_.whole("compatible") == 1L) match {
+      case Vector(compatible) => checkCompatibility(compatible)
+      case Vector() => checkUnmarked(found(statements.hasLayout), found(statements.hasUnmarkedData))
+      case _ => throw new IllegalStateException("retrieval invariant: more than one lexical binding")
+    }
   }
+  protected def bindRule(write: WriteView): Unit = if (!checkRule()) writeRule(write)
+  protected def writeRule(write: WriteView): Unit = write.put(Row(Names.Rule, index.namespaceKey, LexicalRule.id.specSha256,
+    Columns.empty.copy(n1 = ClickHouseRetrieval.Layout)))
 
   protected def encodable(value: String): Unit = RetrievalChecks(UTF_8.newEncoder().canEncode(value), "invalid", "invalid Unicode retrieval value")
   /** A source id that a caller names: within its bound ([[RetrievalChecks.sourceId]]) and encodable, else `invalid`,
@@ -294,11 +305,8 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   protected def projecting(source: SourceProjection, held: String => Option[SourceRow]): Projecting = {
     RetrievalChecks.sourceId(source.id)
     RetrievalChecks(source.id.nonEmpty && source.version.nonEmpty && source.chunks.size <= RetrievalUnit.MaxSourceChunks && source.chunks.map(_.id).distinct.size == source.chunks.size, "invalid", "invalid source projection")
-    if (source.attributes.map(_.key).distinct.size != source.attributes.size) {
-      RetrievalChecks(source.attributes.distinct.size == source.attributes.size, "invalid", "duplicate projection attribute pair")
-      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-    }
-    if (source.admissionOwner.nonEmpty) throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+    val pairs = ProjectionAttribute.canonical(source.attributes)
+    source.admissionOwner.foreach(SourceAdmission.checkKey)
     val expires = source.expiresAt.fold("")(Moment.code)
     val owners = if (controls) source.owners else Set.empty[String]
     (List(source.id, source.version) ++ owners).foreach(encodable)
@@ -312,25 +320,34 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       RetrievalChecks(!controls || row.version != source.version || row.owners.isEmpty || row.owners == keys, "conflict", "source version reused with different indexing owners")
     }
     val changed = old.forall(row => row.version != source.version || row.target != target || row.generation.isEmpty)
-    (source.attributes.map(_.value.value) ++ source.audience).foreach(encodable)
+    source.audience.foreach(encodable)
     if (changed) source.chunks.foreach(chunk => (List(chunk.id, chunk.text, chunk.provenance.field) ++ chunk.provenance.pointer ++ chunk.segments).foreach(encodable))
-    val terms = (source.audience.toVector.map(SourceRow.principal) ++ source.attributes.map(attribute => SourceRow.attribute(attribute.key.value, attribute.value.value))).distinct.sorted
+    val terms = SourceRow.scopeTerms(source.audience, pairs) ++ source.admissionOwner.map(account => SourceRow.admissionTerm(Names.base64(account)))
     val projected = old.getOrElse(SourceRow(source.version, digest, target, 0L, "", eligible = true, archived = false, "", Vector.empty, parked = false, Vector.empty, None, None))
       .copy(eligible = source.eligible, archived = source.archived, expires = expires, owners = keys, terms = terms)
     Projecting(source, key, keys, target, digest, old, changed, projected)
   }
 
-  def values(query: ValuesQuery): List[ValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-  def facets(query: FacetsQuery): List[FacetValueCount] = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def values(query: ValuesQuery): List[ValueCount] = {
+    val read = new ValueRead(view, query.budget)
+    valuePage(Scope.checked(query.scope), query.scope.among, query.corpus, ValueSelection.values(query), read).map(row => ValueCount(row.value, row.count)).toList
+  }
+  def facets(query: FacetsQuery): List[FacetValueCount] = {
+    val read = new ValueRead(view, query.budget)
+    valuePage(Scope.checked(query.scope), query.scope.among, query.corpus, ValueSelection.facets(query), read).toList
+  }
+  private def valuePage(checked: Scope, among: Option[SourceIds], corpus: ValueCorpus, selection: ValueSelection, read: ValueRead): Vector[FacetValueCount] = {
+    checkPageRule(read)
+    val scope = withIds(checked, among, statement => read.selectWithin(statement)(_.text("generation")))
+    val statement = statements.valuePage(scope, corpus, selection)
+    ValueSelection.answer(statement, selection.facets, read)
+  }
 
   /** The sources' rows by ranges of keys ([[held]]) and `put`'s own checks over them ([[projecting]]); then, for the
     * sources that have a row, their publications by ranges of keys. The owners' preferences are read only where a
     * head that is kept is parked, in one statement for all of them. */
   def outstanding(sources: Seq[SourceProjection]): Outstanding = {
     RetrievalChecks(sources.map(_.id).distinct.size == sources.size, "invalid", "a source is asked for once")
-    if (sources.exists(source => source.admissionOwner.nonEmpty ||
-      (source.attributes.distinct.size == source.attributes.size && source.attributes.distinctBy(_.key).size != source.attributes.size)))
-      throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
     // A text that can name no source (beyond the bound of an id, or not encodable) has no key: `put` would refuse it,
     // so it is outstanding, and nothing is read for it.
     checkRule()
@@ -366,27 +383,62 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
     }
   }
 
-  /** The checks of a query's principals, time and filters that precede every read, and its scope as the statements
-    * take it. */
-  private def scopeOf(query: RetrievalQuery): Scope = {
-    val (principals,filters)=query.legacyScope
-    Principals.check(principals)
-    val now = Moment.code(query.now)
-    principals.values.foreach(encodable)
-    filters.foreach { case AttributeFilter.Equal(_, value) => encodable(value.value) }
-    Scope(principals.values.toVector.map(SourceRow.principal).sorted, filters.map { case AttributeFilter.Equal(key, value) => SourceRow.attribute(key.value, value.value) }.distinct.sorted,
-      query.includeArchived, now)
+  /** Direct ids fit one parameter in the common case. Otherwise resolve exact ids in transport batches and
+    * apply all resulting head identities together, before the one ranking or grouping. No batch selects candidates. */
+  private def withIds(scope: Scope, among: Option[SourceIds], readNames: SnapshotQuery => Vector[String]): Scope = {
+    val restricted = among.map { ids =>
+      val encoded = ids.values.toVector.map(Names.base64).sorted
+      def weight(id: String): Long = id.length + RetrievalViews.IdArrayItemBytes
+      val most = RequestLimits.server.valueBytes - RetrievalViews.IdArrayBoundaryBytes
+      if (encoded.iterator.map(weight).sum <= most) IdScope.Keys(encoded)
+      else {
+        val found = Vector.newBuilder[String]
+        def resolve(batch: Vector[String]): Unit = ScopeParameters.bounded {
+          try { found ++= readNames(statements.headNames(scope, batch)); () }
+          catch {
+            case error: IllegalArgumentException if batch.size > 1 && ScopeParameters.exceedsRequestBound(error) =>
+              val (first, rest) = batch.splitAt(batch.size / 2)
+              resolve(first)
+              resolve(rest)
+          }
+        }
+        var batch = Vector.empty[String]
+        var bytes = 0L
+        encoded.foreach { id =>
+          val cost = weight(id)
+          if (batch.size == SnapshotTable.MaxPrefixes || bytes + cost > most) {
+            resolve(batch)
+            batch = Vector.empty
+            bytes = 0L
+          }
+          batch :+= id
+          bytes += cost
+        }
+        if (batch.nonEmpty) resolve(batch)
+        IdScope.Generations(found.result().sorted)
+      }
+    }
+    scope.copy(among = restricted)
   }
-  private def inScope(scope: Scope, held: SourceRow): Boolean =
-    held.eligible && (scope.includeArchived || !held.archived) && (held.expires.isEmpty || held.expires > scope.now) &&
-      held.terms.exists(scope.principals.contains) && scope.filters.forall(held.terms.contains)
+
+  private def headNames(statement: SnapshotQuery): Vector[String] = view.select(statement)(_.text("generation"))
+
+  private def candidatePage(under: Vector[String])(prepare: Vector[String] => (SnapshotQuery, Record => FoundPage)): FoundPage = ScopeParameters.bounded {
+    def run(beginnings: Vector[String]): FoundPage = {
+      val (statement, decode) = prepare(beginnings)
+      statements.answer(view.select(statement)(decode))
+    }
+    try run(under)
+    catch {
+      case error: IllegalArgumentException if under.nonEmpty && ScopeParameters.exceedsRequestBound(error) => run(Vector.empty)
+    }
+  }
 
   def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
-    Principals.check(query.principalsForLegacyScope)
-    RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1 && query.filters.size <= RetrievalUnit.MaxFilters, "invalid", "invalid retrieval query")
+    RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
-    val scope = scopeOf(query)
+    val checked = Scope.checked(query.scope)
     // As the in-memory index: NUL is no part of a text a query holds, and is met after the checks of the mode.
     def checkText(): Unit = RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
     if (!semantic) {
@@ -397,8 +449,9 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       if (plan.predicate == Predicate.NoChunks) RetrievalPage(Nil, 0L, CountScope.ExactMatches, None, 0L)
       else {
         // The sources' rows are read under the query's id prefixes where it gives some that fit the statement.
-        val (statement, decode) = statements.lexical(scope, plan, query.offset, query.limit, statements.beginnings(query.under, kinds = 1))
-        val page = statements.answer(view.select(statement)(decode))
+        val scope = withIds(checked, query.among, headNames)
+        val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = 1)
+        val page = candidatePage(under)(statements.lexical(scope, plan, query.offset, query.limit, _))
         RetrievalPage(page.hits.map { (found, score) =>
           val head = Bodies.parse(Names.Source, found.named)
           RetrievalHit(Names.text(found.source), Bodies.string(head, "version"), Bodies.string(head, "generation"), None, None, found.chunk, score)
@@ -411,8 +464,10 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       checkRule()
       val hybrid = query.mode == RetrievalMode.Hybrid
       // The sources' rows and the publications, two kinds, are read under the query's id prefixes.
-      val (statement, decode) = statements.ranked(scope, wanted.toList, Option.when(hybrid)(LexicalRule.compileWeb(query.text)), query.offset, query.limit, statements.beginnings(query.under, kinds = 2))
-      val page = statements.answer(view.select(statement)(decode))
+      val scope = withIds(checked, query.among, headNames)
+      val under = statements.beginnings(query.under.filter(_ => query.among.isEmpty), kinds = 2)
+      val plan = Option.when(hybrid)(LexicalRule.compileWeb(query.text))
+      val page = candidatePage(under)(statements.ranked(scope, wanted.toList, plan, query.offset, query.limit, _))
       RetrievalPage(page.hits.map { (found, score) =>
         val named = PublicationRow.named(found.named)
         RetrievalHit(Names.text(found.source), named.version, named.id, Some(configured.id), Some(named.space), found.chunk, score)
@@ -423,18 +478,26 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   def visible(query: RetrievalQuery, id: String): Boolean = visibleSource(query, id, None)
   def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = visibleSource(query, hit.id, Some(hit))
   private def visibleSource(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = {
-    val scope = scopeOf(query)
-    def scoped(found: (String, SourceRow) => Boolean): Boolean = {
+    val scope = Scope.checked(query.scope)
+    def scoped(found: (String, () => SourceRow) => Boolean): Boolean = {
       sourceId(id)
       checkRule()
       val key = keyOf(id)
-      source(key).filter(inScope(scope, _)).exists(found(key, _))
+      if (query.among.exists(ids => !ids.values(id))) false
+      else if (scope.simple) source(key).filter(scope.local).exists(held => found(key, () => held))
+      else {
+        val admitted = ScopeParameters.bounded(statements.answer(view.select(statements.visible(scope, key))(_.whole("visible") == 1L)))
+        admitted && found(key, () => source(key).getOrElse(throw new IllegalStateException("retrieval invariant: scoped source not found")))
+      }
     }
     def pinned(): Unit = hit.foreach(named => encodable(named.version))
     if (!controls) scoped((_, _) => true)
     else if (query.mode == RetrievalMode.Lexical) {
       pinned()
-      scoped((_, held) => allowed(held.owners) && hit.forall(named => held.version == named.version && held.generation == named.generation))
+      scoped { (_, load) =>
+        val held = load()
+        allowed(held.owners) && hit.forall(named => held.version == named.version && held.generation == named.generation)
+      }
     } else index.profile.exists { configured =>
       pinned()
       scoped((key, _) => publication(key).exists { published =>
@@ -446,6 +509,9 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
 private[clickhouse] object RetrievalViews {
   /** Rows of one read of a range of `control`. */
   val RowsPerRead = 1000
+  /** Two percent-encoded quotes and a percent-encoded separator in an array parameter. */
+  val IdArrayItemBytes = 9L
+  val IdArrayBoundaryBytes = 6L
   /** Owners whose preferences one statement is asked for: their keys travel in the request line, 64 characters each. */
   val OwnersPerStatement = 1000
   /** Rows of one read of a stage, and of one `INSERT` under one: chunks of any size up to the engine's answer bound. */
@@ -458,10 +524,47 @@ private[clickhouse] object RetrievalViews {
 
 /** The whole index over a view of the engine that may write. */
 private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view: WriteView) extends RetrievalViews(index, view) with RetrievalUnit {
-  def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit =
-    throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
-  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = throw RetrievalError.unavailable(UnavailableReason.ScopeNotImplemented)
+  def describe(id: String, expectedVersion: String, attributes: Vector[ProjectionAttribute], audience: Set[String], eligible: Boolean, archived: Boolean, expiresAt: Option[EpochSeconds]): Unit = {
+    sourceId(id)
+    RetrievalChecks(id.nonEmpty && expectedVersion.nonEmpty, "invalid", "invalid source description")
+    encodable(expectedVersion)
+    val pairs = ProjectionAttribute.canonical(attributes)
+    audience.foreach(encodable)
+    val expires = expiresAt.fold("")(Moment.code)
+    checkRule()
+    val key = keyOf(id)
+    source(key).filter(_.generation.nonEmpty).foreach { held =>
+      RetrievalChecks(held.version == expectedVersion, "conflict", "source head version changed")
+      val terms = SourceRow.scopeTerms(audience, pairs) ++ held.terms.filter(_.startsWith(SourceRow.AdmissionTerm))
+      val described = held.copy(eligible = eligible, archived = archived, expires = expires, terms = terms)
+      if (described != held) view.put(described.row(key))
+      if (eligible != held.eligible || expires != held.expires)
+        job(key).filter(_.unfinished).foreach(settle(key, _, Some(described)))
+    }
+  }
+  def setAdmissionEnabled(account: String, enabled: Boolean): Unit = {
+    SourceAdmission.checkKey(account)
+    val encoded = Names.base64(account)
+    setAdmissionFact(Names.AdmissionEnabled, statements.key(encoded), Columns.empty.copy(s1 = encoded), enabled)
+  }
+  def setAdmissionMembership(account: String, group: String, member: Boolean): Unit = {
+    SourceAdmission.checkKey(account)
+    SourceAdmission.checkKey(group)
+    val (encoded, in) = (Names.base64(account), Names.base64(group))
+    setAdmissionFact(Names.AdmissionMembership, statements.key(encoded + "/" + in), Columns.empty.copy(s1 = encoded, s2 = in), member)
+  }
+  private def setAdmissionFact(kind: String, key: String, columns: Columns, present: Boolean): Unit = {
+    val binding = Names.Rule -> index.namespaceKey
+    val fact = kind -> key
+    val (bound, held) = view.getAll(List(binding, fact), Nil).rows match {
+      case Vector(marker, known) => (checkRule(marker), known.nonEmpty)
+      case _ => throw new IllegalStateException("retrieval invariant: admission fact read answered with other keys")
+    }
+    if (present && !held) {
+      if (!bound) writeRule(view)
+      view.put(Row(kind, key, "", columns))
+    } else if (!present && held) view.delete(kind, key)
+  }
   private def newId(): String = UUID.randomUUID().toString
 
   /** Stages `rows` under a stage of their own and records it for the row that will name it. */
