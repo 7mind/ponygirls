@@ -8,7 +8,7 @@ import ponygirls.clickhouse.Endpoint
 import ponygirls.mongodb.{MongoEndpoint, MongoLogin}
 import ponygirls.retrieval.{EmbeddingManifest, EmbeddingSpace, EmbeddingTransport, HttpEmbeddingService}
 import ponygirls.runtime.{DatabaseWait, JdbcConfig, JdbcLimits, JdbcPoolSizing}
-import ponygirls.storage.Store
+import ponygirls.storage.{Files as PayloadFiles,Store}
 import scala.concurrent.duration.*
 
 final case class ApiOrigin(value: String, scheme: String, host: String, port: Int):
@@ -126,19 +126,47 @@ enum StoreConfig:
         waitBound(wait)
       case Postgresql | Memory => ()
 
+/** Fixed configuration diagnostics: only names of known members and adapters, never values from the input. */
+private[manure] enum FilesConfigurationFailure(val detail: String) extends RuntimeException(detail):
+  case DirectoryOnly(member: DirectorySetting) extends FilesConfigurationFailure(s"files: store does not accept ${member.key}")
+  case PostgresNotBuilt extends FilesConfigurationFailure("files: store payloads in PostgreSQL are not built yet")
+  case MongoNotBuilt extends FilesConfigurationFailure("files: store payloads in MongoDB are not built yet")
+  case ClickHouseNotBuilt extends FilesConfigurationFailure("files: store payloads in ClickHouse are not built yet")
+
+private[manure] enum DirectorySetting(val key: String):
+  case DataDir extends DirectorySetting("data_dir")
+  case RootBinding extends DirectorySetting("root_binding")
+  case RootAuthority extends DirectorySetting("root_authority")
+  case MigrationReceipt extends DirectorySetting("migration_receipt_dir")
+  case MigrationBytes extends DirectorySetting("migration_manifest_max_bytes")
+  case MigrationEntries extends DirectorySetting("migration_manifest_max_entries")
+  case NativeMode extends DirectorySetting("native_mode")
+  case PosixLibrary extends DirectorySetting("posix_library")
+
 final case class Config(
-  listenAddress: String, port: Int, dataDir: Path, apiOrigin: ApiOrigin, contentMode: String,
+  listenAddress: String, port: Int, payloadDirectory: Option[Path], apiOrigin: ApiOrigin, contentMode: String,
   contentSuffix: String, loopbackDev: Boolean, allowInsecureHttp: Boolean,
   allowedApiOrigins: Vector[ApiOrigin], trustedProxies: Vector[Network], users: Vector[UserConfig],
   limits: Limits, database: JdbcConfig, databaseStartWait: FiniteDuration, databasePool: JdbcPoolSizing, nativeMode: String, posixLibrary: Option[String],
   dashboardDir: Option[Path], unlockShellDir: Option[Path], maxConnections: Int,
   requestTimeout: FiniteDuration, sweepInterval: FiniteDuration, rateMapMaxEntries: Int,
   rateLimitPerMinute: Int, unlockRatePerMinute: Int, loginRatePerMinutePerIp: Int, embedding: Option[EmbeddingSettings], migrationReceiptDir: Option[Path], migrationManifestMaxBytes: Int, migrationManifestMaxEntries: Int, rootAuthority: Option[KubernetesRootConfig], viewerDir: Option[Path], rootBinding: RootBindingMode,
-  accounts: Option[AccountsConfig], indexingPolicy: IndexingPolicy, store: StoreConfig = StoreConfig.Postgresql
+  accounts: Option[AccountsConfig], indexingPolicy: IndexingPolicy, store: StoreConfig, files: PayloadFiles.AxisChoiceDef
 ):
+  /** The root used by filesystem operations only. Store-backed deployments have no payload path. */
+  def dataDir: Path = payloadDirectory.getOrElse(throw DomainError("payload-directory-required"))
   def origins: Vector[ApiOrigin] = apiOrigin +: allowedApiOrigins
   def validate(): Unit =
-    Require(listenAddress.nonEmpty && port >= 0 && port <= 65535 && dataDir.isAbsolute &&
+    if files == PayloadFiles.InStore then
+      import DirectorySetting.*
+      Vector(DataDir -> payloadDirectory.nonEmpty, RootBinding -> (rootBinding != RootBindingMode.Strict),
+        RootAuthority -> rootAuthority.nonEmpty, MigrationReceipt -> migrationReceiptDir.nonEmpty,
+        MigrationBytes -> (migrationManifestMaxBytes != Config.defaultMigrationBytes),
+        MigrationEntries -> (migrationManifestMaxEntries != Config.defaultMigrationEntries),
+        NativeMode -> (nativeMode != Config.defaultNativeMode), PosixLibrary -> posixLibrary.nonEmpty)
+        .collectFirst { case (member,true) => member }.foreach(member => throw FilesConfigurationFailure.DirectoryOnly(member))
+    Require(listenAddress.nonEmpty && port >= 0 && port <= 65535 &&
+      (files == PayloadFiles.InStore || payloadDirectory.exists(_.isAbsolute)) &&
       Set("path","subdomain")(contentMode) && Set("linked","shared")(nativeMode) &&
       (nativeMode != "shared" || posixLibrary.exists(p => Path.of(p).isAbsolute)) &&
       maxConnections > 0 && requestTimeout > Duration.Zero && sweepInterval > Duration.Zero &&
@@ -177,6 +205,10 @@ final case class Config(
       origin.scheme + "://" + id + "." + suffix + portText
 
 object Config:
+  private val defaultFiles = PayloadFiles.Filesystem
+  private val defaultNativeMode = "linked"
+  private val defaultMigrationBytes = 67108864
+  private val defaultMigrationEntries = 1000000
   private def field[A: io.circe.Decoder](c: HCursor,key: String): A = c.get[A](key).getOrElse(throw DomainError("bad-envelope"))
   private def default[A: io.circe.Decoder](c: HCursor,key: String,value: A): A =
     if c.downField(key).focus.isEmpty then value else field[A](c,key)
@@ -246,8 +278,12 @@ object Config:
   def load(path: Path): Config =
     val source = ponygirls.runtime.BoundedSecretFile.read(path.toAbsolutePath,1048576)
     val c = CurrentWire.parse(source).hcursor
-    val known = Set("listen_address","port","data_dir","api_origin","content_mode","content_suffix","loopback_dev","allow_insecure_http","allowed_api_origins","trusted_proxies","users","storage","database","clickhouse","mongodb","native_mode","posix_library","dashboard_dir","unlock_shell_dir","viewer_dir","storage_quota_bytes","chunk_bytes","max_file_bytes","max_artifact_bytes","max_files_per_artifact","max_request_body_bytes","max_list_limit","max_connections","request_timeout_s","max_sessions_per_user","max_sessions_global","max_grants_per_artifact","rate_map_max_entries","rate_limit_per_min","unlock_rate_per_min","login_rate_per_min_per_ip","sweep_interval_s","incomplete_session_ttl_s","grant_ttl_s","one_time_grant_ttl_s","embedding","migration_receipt_dir","migration_manifest_max_bytes","migration_manifest_max_entries","root_authority","root_binding","accounts","indexing")
+    val known = Set("listen_address","port","data_dir","api_origin","content_mode","content_suffix","loopback_dev","allow_insecure_http","allowed_api_origins","trusted_proxies","users","storage","files","database","clickhouse","mongodb","native_mode","posix_library","dashboard_dir","unlock_shell_dir","viewer_dir","storage_quota_bytes","chunk_bytes","max_file_bytes","max_artifact_bytes","max_files_per_artifact","max_request_body_bytes","max_list_limit","max_connections","request_timeout_s","max_sessions_per_user","max_sessions_global","max_grants_per_artifact","rate_map_max_entries","rate_limit_per_min","unlock_rate_per_min","login_rate_per_min_per_ip","sweep_interval_s","incomplete_session_ttl_s","grant_ttl_s","one_time_grant_ttl_s","embedding","migration_receipt_dir","migration_manifest_max_bytes","migration_manifest_max_entries","root_authority","root_binding","accounts","indexing")
     Require(c.keys.exists(_.forall(known)), "bad-envelope")
+    val files = PayloadFiles.choice(default(c,"files",PayloadFiles.word(defaultFiles))).getOrElse(throw DomainError("bad-envelope"))
+    if files == PayloadFiles.InStore then
+      DirectorySetting.values.find(member => c.downField(member.key).focus.nonEmpty)
+        .foreach(member => throw FilesConfigurationFailure.DirectoryOnly(member))
     val users = field[Vector[Json]](c,"users").map { j =>
       val u = j.hcursor
       Require(u.keys.exists(_.forall(Set("id","type","tokens","displayName","enabled","login","passwordHashFile","admin"))), "bad-envelope")
@@ -294,13 +330,14 @@ object Config:
     }
     val apiOrigin = ApiOrigin.parse(field(c,"api_origin"))
     val indexingPolicy = IndexingPolicy.decode(c).getOrElse(throw DomainError("bad-envelope"))
-    val config = Config(default(c,"listen_address","127.0.0.1"),default(c,"port",47329),Path.of(field[String](c,"data_dir")),
+    val payloadDirectory = Option.when(files == PayloadFiles.Filesystem)(Path.of(field[String](c,"data_dir")))
+    val config = Config(default(c,"listen_address","127.0.0.1"),default(c,"port",47329),payloadDirectory,
       apiOrigin,default(c,"content_mode","subdomain"),default(c,"content_suffix",""),default(c,"loopback_dev",false),
       default(c,"allow_insecure_http",false),default(c,"allowed_api_origins",Vector.empty[String]).map(ApiOrigin.parse),
       default(c,"trusted_proxies",Vector("127.0.0.1/32","::1/128")).map(Network.apply),users,l,database,startWait,pool,
-      default(c,"native_mode","linked"),c.get[Option[String]]("posix_library").getOrElse(throw DomainError("bad-envelope")),
+      default(c,"native_mode",defaultNativeMode),c.get[Option[String]]("posix_library").getOrElse(throw DomainError("bad-envelope")),
       shell(c,"dashboard_dir"),shell(c,"unlock_shell_dir"),default(c,"max_connections",128),default[Long](c,"request_timeout_s",30L).seconds,
       default[Long](c,"sweep_interval_s",300L).seconds,default(c,"rate_map_max_entries",4096),default(c,"rate_limit_per_min",600),
-      default(c,"unlock_rate_per_min",10),default(c,"login_rate_per_min_per_ip",10),embedding,c.get[Option[String]]("migration_receipt_dir").getOrElse(throw DomainError("bad-envelope")).map(Path.of(_)),default(c,"migration_manifest_max_bytes",67108864),default(c,"migration_manifest_max_entries",1000000),c.get[Option[Json]]("root_authority").getOrElse(throw DomainError("bad-envelope")).map(KubernetesRootConfig.parse),shell(c,"viewer_dir"),c.downField("root_binding").focus.map(RootBindingMode.parse).getOrElse(RootBindingMode.Strict),
-      accounts(c,apiOrigin),indexingPolicy,store)
+      default(c,"unlock_rate_per_min",10),default(c,"login_rate_per_min_per_ip",10),embedding,c.get[Option[String]]("migration_receipt_dir").getOrElse(throw DomainError("bad-envelope")).map(Path.of(_)),default(c,"migration_manifest_max_bytes",defaultMigrationBytes),default(c,"migration_manifest_max_entries",defaultMigrationEntries),c.get[Option[Json]]("root_authority").getOrElse(throw DomainError("bad-envelope")).map(KubernetesRootConfig.parse),shell(c,"viewer_dir"),c.downField("root_binding").focus.map(RootBindingMode.parse).getOrElse(RootBindingMode.Strict),
+      accounts(c,apiOrigin),indexingPolicy,store,files)
     config.validate(); config

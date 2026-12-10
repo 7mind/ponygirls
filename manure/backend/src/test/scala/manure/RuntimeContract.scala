@@ -36,7 +36,7 @@ abstract class RuntimeContract(leg: StoreLeg) extends FunSuite:
       bound <- deployment.store.observe
       _ <- IO(assert(bound.binding.nonEmpty))
       replacement <- IO.blocking(Files.createDirectory(config.dataDir.getParent.resolve("replacement")))
-      refusal <- deployment.store.migrate(config.copy(dataDir=replacement),None).attempt
+      refusal <- deployment.store.migrate(config.copy(payloadDirectory=Some(replacement)),None).attempt
       _ <- IO(assertEquals(refusal.left.toOption.collect { case e: DomainError => e.code },Some("migration-required")))
       _ <- deployment.store.migrate(config,None)
       after <- deployment.store.observe
@@ -130,7 +130,7 @@ abstract class RuntimeContract(leg: StoreLeg) extends FunSuite:
       _ <- deployment.start(config).use(_ => IO.unit)
       bound <- deployment.store.observe.map(_.binding)
       replacement <- IO.blocking(Files.createDirectory(config.dataDir.getParent.resolve("replacement")))
-      result <- refused(deployment,config.copy(dataDir=replacement))
+      result <- refused(deployment,config.copy(payloadDirectory=Some(replacement)))
       _ <- IO(assertEquals(result,Some("migration-required")))
       _ <- deployment.store.observe.map(state => assertEquals(state.binding,bound))
     yield () }
