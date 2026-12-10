@@ -195,6 +195,8 @@ object SnapshotQuery {
   * the floor").
   */
 trait ReadView {
+  /** The engine's answer-body budget for data, in bytes. An adapter may admit a smaller reply. */
+  def maxAnswerBytes: Long
   /** The slot of the newest header when the unit opened, 0 for an empty log. */
   def head: Long
   /** The server's clock at the opening read, in milliseconds since the epoch: the one clock for leases. */
@@ -876,6 +878,7 @@ private[clickhouse] object Statements {
 
 /** The reads of a unit at its snapshot. The first failure is kept: a unit whose read failed must not commit. */
 private[clickhouse] final class Reads(client: ClickHouseClient, at: Snapshot, limits: ReadLimits, units: UnitLimits = UnitLimits.production) {
+  def maxAnswerBytes: Long = client.answers
   private var first: Option[RuntimeException] = None
   def failure: Option[RuntimeException] = first
   /** A statement beside which the unit's own rows travel. A row of them beyond the bound of a row is the unit's
@@ -1112,6 +1115,7 @@ private[clickhouse] final class UnitView(reads: Reads, at: Snapshot, val staging
 
   def head: Long = at.head
   def stamp: Long = at.stamp
+  def maxAnswerBytes: Long = reads.maxAnswerBytes
   def get(kind: String, key: String): Option[Row] = {
     live()
     Rows.requireName(kind)

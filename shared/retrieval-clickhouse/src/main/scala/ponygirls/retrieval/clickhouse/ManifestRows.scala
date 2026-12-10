@@ -23,6 +23,20 @@ private[clickhouse] object ManifestWire {
   import java.nio.charset.StandardCharsets.UTF_8
 
   val PartPieces = 1024
+  val PublishedVectorPieces = 1024
+  val PublishedVectorBytes = 8L * 1024 * 1024
+  val HeldReplyFraming = 256L
+  // RowBinary has a four-byte slot and at most five length bytes each for id and vector.
+  val HeldPieceFraming = 14L
+  def heldPieceCharge(dimensions: Int, idBytes: Int): Long =
+    (4L * (HeldPieceFraming + idBytes + dimensions.toLong * java.lang.Long.BYTES) + 2L) / 3L + 3L
+  val DenseOrdinal = -1L
+  val UnknownOrdinal = Int.MaxValue.toLong + 1L
+
+  def ordinalCode(ordinal: HeldOrdinal): Long = ordinal match {
+    case HeldOrdinal.Dense => DenseOrdinal
+    case HeldOrdinal.Legacy(value) => value.fold(UnknownOrdinal)(_.toLong)
+  }
   val CarryPieces = 4096
   val CarryLeaves = 16
   val PairPagePairs = 256
@@ -111,6 +125,20 @@ private[clickhouse] object ManifestWire {
     case Some(p) => c.get[String]("form").flatMap(f => ManifestVectorForm.values.find(_.toString == f)
       .map(ManifestMode.Vectors(p, _)).toRight(io.circe.DecodingFailure("unknown component form", c.history)))
   }}
+  given Encoder[HeldPublication] = Encoder.forProduct10("namespace", "source", "incarnation", "pin", "owners", "admissionOwner", "rule", "vectors", "count", "digest")(v =>
+    (v.namespace, v.source, v.incarnation, v.pin, v.owners.toVector.sorted, v.admissionOwner, v.rule, (v.vectors: ManifestMode), v.chunkCount, v.contentDigest))
+  given Decoder[HeldPublication] = Decoder.instance { c =>
+    for {
+      namespace <- c.get[String]("namespace"); source <- c.get[String]("source"); incarnation <- c.get[Incarnation]("incarnation")
+      pin <- c.get[ManifestPin]("pin"); owners <- c.get[Set[String]]("owners"); owner <- c.get[Option[String]]("admissionOwner")
+      rule <- c.get[RuleId]("rule"); mode <- c.get[ManifestMode]("vectors")
+      vectors <- mode match {
+        case v: ManifestMode.Vectors => Right(v)
+        case _ => Left(io.circe.DecodingFailure("held publication has no vector binding", c.history))
+      }
+      count <- c.get[Int]("count"); digest <- c.get[String]("digest")
+    } yield HeldPublication(namespace, source, incarnation, pin, owners, owner, rule, vectors, count, digest)
+  }
   given Encoder[ManifestDescription] = Encoder.forProduct5("attributes", "audience", "eligible", "archived", "expiresAt")(v => (v.attributes, v.audience, v.eligible, v.archived, v.expiresAt))
   given Decoder[ManifestDescription] = Decoder.forProduct5("attributes", "audience", "eligible", "archived", "expiresAt")(ManifestDescription.apply)
   private given Encoder[DescriptionTarget] = Encoder.instance {

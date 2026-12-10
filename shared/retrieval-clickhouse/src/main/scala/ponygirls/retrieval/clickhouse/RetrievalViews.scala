@@ -62,6 +62,16 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
   override def stageStatus(token: StageToken): StageStatus = { manifestLayout(); manifestState.status(token) }
   override def collectionCheckpoint: Long = { manifestLayout(); manifestState.checkpoint }
   override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = { manifestLayout(); manifestState.records(after, limit) }
+  override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors = {
+    RetrievalChecks(index.manifest, "config", "operation requires the Manifest layout")
+    val read = new RankRead(view, deadline, index.rankReadLimits)
+    read.bounded {
+      val budget = (view.maxAnswerBytes.min(ManifestWire.PublishedVectorBytes) - ManifestWire.HeldReplyFraming).min(read.frameBytes)
+      ManifestWire.requireRoom(budget >= 0L)
+      checkSelectionRule(read.select[Boolean], statements.ruleBinding)
+      manifestState.published(id, pin, first, count, read, proof, budget)
+    }
+  }
   override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = {
     manifestLayout(); manifestState.sample(id, pin, first, count)
   }
@@ -702,10 +712,22 @@ private[clickhouse] final class RetrievalWrites(index: ClickHouseRetrieval, view
     manifestLayout(); staged.append(token, part, authority)
   }
   def sealStage(token: StageToken, expected: StageProgress, checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = {
-    manifestLayout(); staged.seal(token, expected, checked, authority)
+    manifestLayout(); staged.seal(token, expected, checked, authority, None)
   }
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = {
-    manifestLayout(); staged.install(token, authority)
+    manifestLayout(); staged.install(token, authority, None)
+  }
+  override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority], proof: HeldProof): RestoreToken = {
+    manifestLayout(); ManifestWire.bounded(staged.beginRestore(spec, authority, proof))
+  }
+  override def restorePart(token: RestoreToken, part: RestorePart)(authority: => Option[ManifestAuthority], proof: HeldProof): StageProgress = {
+    manifestLayout(); ManifestWire.bounded(staged.appendRestore(token, part, authority, proof))
+  }
+  override def sealRestore(token: RestoreToken, expected: StageProgress, checked: Int)(authority: => Option[ManifestAuthority], proof: HeldProof): SealProgress = {
+    manifestLayout(); ManifestWire.bounded(staged.seal(token.stage, expected, checked, authority, Some(proof)))
+  }
+  override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority], proof: HeldProof): ManifestPin = {
+    manifestLayout(); ManifestWire.bounded(staged.install(token.stage, authority, Some(proof)))
   }
   def describeManifest(id: String, expected: ManifestHead, description: ManifestDescription): Unit = {
     manifestLayout(); staged.describe(id, expected.pin.version, Some(expected), description)

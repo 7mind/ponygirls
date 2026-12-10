@@ -1,7 +1,7 @@
 package ponygirls.retrieval.clickhouse
 
 import java.time.Instant
-import ponygirls.clickhouse.{Columns, Row, UnitLimits, WriteView}
+import ponygirls.clickhouse.{Columns, Row, StageTooOld, UnitLimits, WriteView}
 import ponygirls.retrieval.*
 
 private[clickhouse] final case class ManifestSwitch(puts: Vector[Row], deletes: Vector[(String, String)]) {
@@ -23,7 +23,7 @@ final class ManifestJoint private[clickhouse](writing: WriteView) {
   // Admit the largest adapter envelope that fits this unit before accepting any switches. Charge
   // each plan before its first mutation; the engine admits the caller's effects beside ours.
   private var left = ManifestSwitchBudget.forUnit(writing.unitLimits)
-  private var refusal = Option.empty[RetrievalError]
+  private var refusal = Option.empty[RuntimeException]
   private var open = true
   private def checkOpen(): Unit = require(open, "manifest joint scope has ended")
   private def reserve(plan: ManifestSwitch): Unit = {
@@ -45,10 +45,11 @@ final class ManifestJoint private[clickhouse](writing: WriteView) {
   } finally open = false
 }
 
-private[clickhouse] final class ManifestJointView(view: RetrievalUnit, checkOpen: () => Unit, refused: RetrievalError => Unit) extends RetrievalUnit {
+private[clickhouse] final class ManifestJointView(view: RetrievalUnit, checkOpen: () => Unit, refused: RuntimeException => Unit) extends RetrievalUnit {
   private def call[A](work: => A): A = {
     checkOpen()
-    try work catch { case error: RetrievalError => refused(error); throw error }
+    // StageTooOld leaves the raw engine unit usable; a caught refusal must still abort this joint switch.
+    try work catch { case error: (RetrievalError | StageTooOld) => refused(error); throw error }
   }
   override def layout: RetrievalLayout = view.layout
   override def incarnation(id: String): Incarnation = call(view.incarnation(id))
@@ -73,6 +74,16 @@ private[clickhouse] final class ManifestJointView(view: RetrievalUnit, checkOpen
   def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress =
     call(view.sealStage(token,expected,checked)(authority))
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = call(view.installStage(token)(authority))
+  override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority], proof: HeldProof): RestoreToken =
+    call(view.beginRestore(spec)(authority, proof))
+  override def restorePart(token: RestoreToken, part: RestorePart)(authority: => Option[ManifestAuthority], proof: HeldProof): StageProgress =
+    call(view.restorePart(token, part)(authority, proof))
+  override def sealRestore(token: RestoreToken, expected: StageProgress, checked: Int)(authority: => Option[ManifestAuthority], proof: HeldProof): SealProgress =
+    call(view.sealRestore(token, expected, checked)(authority, proof))
+  override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority], proof: HeldProof): ManifestPin =
+    call(view.restore(token)(authority, proof))
+  override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
+    call(view.publishedVectors(id, pin, first, count, deadline)(proof))
   def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = call(view.describeManifest(id,expected,description))
   def beginDescription(spec: DescriptionSpec): DescriptionToken = call(view.beginDescription(spec))
   def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = call(view.appendDescription(token,first,pairs))

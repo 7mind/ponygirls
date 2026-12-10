@@ -108,7 +108,8 @@ can still inspect a fact but does not treat it as populated data.
 | `description`, `pair-page` | Bounded header, owner epochs, preparation/attachment checkpoint and raw canonical pair pages with folded scope terms; retired request markers survive page collection |
 | `queue`, `checkpoint` | Bounded detach discovery and unlink work, including replay of the last advancing collection request |
 
-Manifest adds `retrieval_manifest_chunks_v3` and (with a profile) `retrieval_manifest_vectors_<dimensions>`.
+Manifest adds `retrieval_manifest_chunks_v3`, `retrieval_manifest_held_vectors` (E13 below) and (with a profile)
+`retrieval_manifest_vectors_<dimensions>`.
 A fresh piece writes one chunk row with the original T1 columns and, when present, one vector row. The vector
 column carries unsigned binary32 bit patterns in the engine's `Array(UInt64)` column; the bits of a supplied
 exactly widened half also round-trip. No second vector is kept. Readers reinterpret the bits and widen to
@@ -213,6 +214,97 @@ one-minute load 76.60; no model, service-row, physical collection or production-
 | Total | 102 / 49,743,015 / 232.363 | 160 / 1,134,897,202 / 261.779 |
 
 Both seals verify each logical piece and write exact ID witnesses; carrying saves payload writes, not verification.
+
+### Held publication maintenance (E13)
+
+Restore can import an exact held publication even when the target has no executable profile, its current
+profile has different dimensions, or the owners have opted out. It writes the ordinary chunk origins and
+flat range rows. Restored vector origins use `retrieval_manifest_held_vectors`, a dimension-independent
+`Array(UInt64)` staged table registered by the same range column as ordinary vectors. Manifest startup
+creates this table, and its collector includes it. A range flag chooses the table; a missing flag means
+an ordinary dimension-specific origin. No new control kind, layout number, or rewrite of T4 or carried
+rows; Direct's inventory is unchanged. Upgrade Manifest readers and writers before enabling restore. An optional range array keeps explicit tie keys, including absent
+keys (last); a missing array means dense logical slots. Carry preserves these fields on each clipped slice.
+Equal ordinal keys compare chunk IDs in JVM String order: SQL uses UTF-16BE bytes so even supplementary
+characters tie-break identically in a cut, evidence ordering and in-memory fusion.
+
+The restore version binds the exact held identity; the attempt also binds the export checkpoint and the
+full target stage spec. The five maintenance entrances use the same snapshot and joint refusal rules as
+T4. A trusted `HeldProof` must authorize the actual `HeldAccess.Import` in that guard for every begin,
+append, seal and new switch, including preparation replay. The adapter verifies its own incarnation,
+authority, policy epochs, lexical/layout binding, vector descriptor and form, then verifies stored dense
+coverage, exact unique IDs, analysis, vectors and the held digest at seal. It admits binary32 as exact
+widenings (also for half-origin data), without renormalizing; signed zero and explicit ordinals are in the
+content identity. The switch rechecks the exact head/metadata CAS, live authority and epochs, lease,
+eligibility and expiry, complete metadata header and verified seal. It reads no payload or pairs. A still-current
+receipt, including after a description refresh, does not recheck authority or proof or write anything.
+
+Restore does not make old bytes servable. Search and rank select vectors only from live-consented,
+compatible current vector heads in scope, before cuts and counts. `WordsOnly` does not select vectors even
+when it holds them. Lexical search and Hybrid `Every` can use words of an incompatible head if admitted;
+metadata and membership use their requested T2/T3 corpus. Both `Heads` and `Publications` metadata exclude
+opted-out restored heads; the existing `Heads` behavior for ordinary installations is unchanged.
+The existing trusted manifest metadata/digest reads never export components. `publishedVectors` verifies
+the named current incarnation, header and seal, then calls `HeldProof` with the actual `HeldAccess.Export`
+before reading components; it does not check consent or the executable profile. Its verification includes
+complete slot coverage, exact original component form and the persisted ordinal binding. Missing required
+payload is `unavailable/incomplete`, not a short page.
+
+| E13 step | Bound and complete write set |
+|---|---|
+| `beginRestore` | Three rows (attempt, version registration, metadata attachment), plus at most one parent pin and five replacement retirement/queue rows. Header/row charge as above. |
+| `restorePart` | Fresh: up to 1,024 pieces and 16 MiB combined staged JSON, one chunk row and at most one vector row per piece. Two control rows (range, checkpoint). Carried: 4,096 pieces in at most 16 ranges, one registration/slice plus the checkpoint, no staged payload. |
+| `sealRestore` | One range/page, at most 1,024 exact ID rows plus the verified checkpoint and up to three parent-release rows. |
+| `restore` | The ordinary fixed eight-row switch envelope across the same joint-scope budget; no additional payload/metadata rows. |
+| `publishedVectors` | 1,024 logical pieces (or a verified empty vector head at `(0,0)`), at most 8 MiB or the reading engine's smaller `ReadView.maxAnswerBytes`, including framing. Admits the complete projected page before exchanging components; its control lookups use bounded reply frames too. No writes. |
+
+Export reserves 256 bytes for reply framing. A piece with `d` components and a `k`-byte UTF-8 ID is
+charged `floor((4 × (14 + k + 8d) + 2) / 3) + 3` bytes for packed binary, base64url and JSON array
+syntax. Even at 1,024 pieces, 4,000 components and 16 KiB IDs that is 66,083,072 bytes with framing,
+below `EngineConfig.ProductionAnswerBytes` (67,108,864); the adapter's independent 8 MiB cap is tighter.
+If the component count alone cannot fit the lesser ceiling, the call refuses before opening a payload
+range. If the upper bound from maximal IDs cannot prove the page fits, bounded scalar queries measure
+the actual packed slices first. Each payload query checks the remaining budget again before serialization;
+exactly one frame must cover every requested slice. Connection and other engine failures are unchanged.
+Timed export gives each layout, header, range, size and payload statement the remaining time, capped by
+what the engine supports. It checks immediately after each read (including the engine's own floor check),
+around the caller's proof, and during decoding.
+
+Ordinary seal, ordinary carried append and `manifestPieces` use the engine's existing JSONEachRow
+staged reads. Restore seal and carried restore instead read the actual chunk and vector columns in
+separate packed frames per origin slice. Each frame measures the serialized RowBinary tuple widths
+(including the slots), charges base64url and JSON array syntax, and reserves 256 bytes for framing within
+the view's `maxAnswerBytes`. On overflow only the measured charge travels; the operation refuses
+`unavailable/capacity-exceeded`, not a transport failure. A piece whose packed form alone exceeds that
+answer bound cannot be restored on that engine. Split larger parts or carried slices on a smaller engine.
+On the production engine (64 MiB per answer, 16 MiB per staged part), no admitted part reaches the answer
+bound. The joint scope also remembers a
+stage-recording `StageTooOld` refusal: if caught inside the scope, the same failure escapes at scope exit
+and the companion switch is rolled back.
+
+All restore preparation control writes are admitted together against configured row count, block bytes and
+individual row JSON, plus the engine header, before the first put or staged INSERT. The staged JSON is an
+INSERT body; point, batch and slice operands use the engine's existing request envelope. A page outside
+any adapter ceiling refuses `unavailable/capacity-exceeded`; callers may split it. Metadata preparation is
+the independent T4 operation above. As elsewhere the engine admits the complete committing block including
+caller effects.
+
+**Measured on the ClickHouse lane's owned-server fixture, 10 December 2026.** Run
+`nix develop .#chronicle --command bash shared/retrieval-clickhouse/scripts/measure-held-publication.sh`.
+The target had no serving profile. The fixed 80,096-piece shape has the same 1,300/220/80-byte segments as
+above, 768 Float32 components (including signed zero) and explicit legacy ordinals. The measurement uses
+768-piece pages; readback compares every slot, ID, ordinal and component bit. One run, one-minute load
+40.01 at start and 58.01 at finish. Bytes are acknowledged HTTP INSERT bodies, not disk or read traffic;
+input construction, digest preparation and server startup are excluded.
+
+| Phase | Units | Payload bytes | Control bytes | Seconds |
+|---|---:|---:|---:|---:|
+| Incarnation and metadata | 2 | 0 | 2,283 | 0.734 |
+| Begin and append | 106 | 1,088,630,622 | 886,145 | 84.733 |
+| Seal | 105 | 0 | 44,833,083 | 189.486 |
+| Switch | 1 | 0 | 4,006 | 0.212 |
+| **Total restore** | **214** | **1,088,630,622** | **45,725,517** | **275.165** |
+| Readback | 105 | 0 | 0 | 33.905 |
 
 ## Scope and admission
 

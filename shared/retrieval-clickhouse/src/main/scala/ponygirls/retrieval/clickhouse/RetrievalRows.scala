@@ -52,6 +52,10 @@ private[clickhouse] object Names {
   def manifestVectors(dimensions: Int): StagedTable = StagedTable(s"retrieval_manifest_vectors_$dimensions",
     List(StagedColumn.Wholes("embedding")), List(StageNames.s2(ManifestRows.Range)))
 
+  // The target may not have any executable profile, or know the source dimensions at startup.
+  val HeldVectors: StagedTable = StagedTable("retrieval_manifest_held_vectors",
+    List(StagedColumn.Wholes("embedding")), List(StageNames.s2(ManifestRows.Range)))
+
   def base64(text: String): String = Base64.getUrlEncoder.withoutPadding.encodeToString(text.getBytes(UTF_8))
   def text(base64: String): String = new String(Base64.getUrlDecoder.decode(base64), UTF_8)
   /** A bounded name of any text, made of `A-Z a-z 0-9 _ -`: the base64url form of the SHA-256 of its UTF-8 bytes. */

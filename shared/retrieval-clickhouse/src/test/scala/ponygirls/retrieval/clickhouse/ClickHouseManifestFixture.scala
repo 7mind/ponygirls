@@ -32,19 +32,27 @@ private[clickhouse] final class ClickHouseManifestFixture(db: TestDatabase, engi
       "detached" -> value.detached.asJson).copy(columns = columns))
     view.put(Row(kind, preferencePrefix + pref.key(owner), "", columns))
   }
-  def unit[A](work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = engine.write { view =>
+  def unit[A](work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = unitOn(right)(work)
+  override def withTargetProfile[A](serving: RetrievalProfile)(work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = {
+    val target = new ClickHouseRetrieval(right.namespace, Some(serving), window, Some(pref), RetrievalLayout.Manifest)
+    val missing = target.tables.filterNot(right.tables.contains)
+    if (missing.nonEmpty) engine.createTables(missing).unsafeRunSync()
+    unitOn(target)(work)
+  }
+  private def unitOn[A](target: ClickHouseRetrieval)(work: (RetrievalUnit, RetrievalUnit, ManifestCaller) => A): A = engine.write { view =>
     ClickHouseRetrieval.joint(view) { joint =>
       val caller = new ManifestCaller {
         def get: ManifestCallerRows = getCaller(view)
         def set(value: ManifestCallerRows): Unit = ClickHouseManifestFixture.this.set(view, value)
       }
-      work(joint.view(left), joint.view(right), caller)
+      work(joint.view(left), joint.view(target), caller)
     }
   }.unsafeRunSync()
 
   def maxSealSteps(logicalPieces: Int): Int = logicalPieces + 1
   def maxCollectionSteps: Int = 128
   def descriptionPagePairs: Int = ManifestWire.PairPagePairs
+  override def publishedVectorPagePieces: Int = ManifestWire.PublishedVectorPieces
   private def subject(source: String, life: Incarnation): String = s"${left.statements.key(Names.base64(source))}/${ManifestWire.number(life.epoch)}/"
   def hasDescriptionPage(token: DescriptionToken, first: Int): Boolean = engine.read(_.get(ManifestRows.PairPage,
     subject(token.source, token.incarnation) + ManifestWire.indexed(token.request) + "/" + ManifestWire.digit(first)).nonEmpty).unsafeRunSync()

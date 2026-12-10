@@ -124,7 +124,7 @@ final class ClickHouseRetrieval private[clickhouse](val namespace: String, val p
   private[clickhouse] def rankingLimit(mode: RetrievalMode): Int = if (mode == RetrievalMode.Hybrid) candidatesPerLeg * 2 else candidatesPerLeg
 
   /** The staged tables of the index: the chunks, the parked chunks and, with a profile, the vectors of its dimension. */
-  val tables: List[StagedTable] = (if (manifest) List(Names.ManifestChunks) else List(Names.Chunks, Names.Parked)) ++ vectors
+  val tables: List[StagedTable] = (if (manifest) List(Names.ManifestChunks, Names.HeldVectors) else List(Names.Chunks, Names.Parked)) ++ vectors
 
   private val queueFloor = new AtomicReference(Bound(0L, 0L))
   private val layoutAt = new AtomicLong(Long.MaxValue)

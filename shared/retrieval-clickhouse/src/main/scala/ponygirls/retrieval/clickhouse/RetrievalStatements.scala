@@ -8,8 +8,8 @@ import scala.concurrent.duration.FiniteDuration
 
 /** A found chunk as a statement returns it: the source (base64url form of its id), the chunk, its score, and the body
   * of the row a hit takes its names from (the source's for a query by words, the publication's otherwise). */
-private[clickhouse] final case class Found(source: String, ordinal: Int, named: String, chunk: InputChunk, distance: Double, nearest: Boolean, credit: Option[Long]) {
-  def candidate: Fusion.Candidate = Fusion.Candidate(source, ordinal, credit.getOrElse(0L), distance)
+private[clickhouse] final case class Found(source: String, ordinal: Int, tieOrdinal: Long, named: String, chunk: InputChunk, distance: Double, nearest: Boolean, credit: Option[Long]) {
+  def candidate(position: Int): Fusion.Candidate = Fusion.Candidate(source, position, credit.getOrElse(0L), distance)
 }
 private[clickhouse] final case class FoundPage(total: Long, pending: Long, hits: List[(Found, Double)])
 
@@ -161,15 +161,18 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
   def valuePage(scope: Scope, corpus: ValueCorpus, selection: ValueSelection): SnapshotQuery = {
     val in = ScopeSql(scope, prefix)
     val publications = corpus == ValueCorpus.Publications
-    val readers = if (publications) {
-      if (manifest) s" AND ${allowedOr("a2", "1")}"
-      else s" AND key IN (SELECT key FROM publications WHERE ${allowedOr("a2", "1")})"
-    } else ""
+    val readers = if (manifest) {
+      val allowed = allowedOr("a2", "1")
+      if (publications) s" AND $allowed"
+      else if (controlled) s" AND (NOT JSONExtractBool(body, 'restored') OR $allowed)"
+      else ""
+    } else if (publications) s" AND key IN (SELECT key FROM publications WHERE ${allowedOr("a2", "1")})" else ""
+    val usesPreference = publications || (manifest && controlled)
     val from = ManifestSql.heads("sources", manifest)
     val heads = s"${ValueSelection.Heads} AS (SELECT a1 FROM $from WHERE ${in.predicate}$readers)"
-    val steps = (if (publications) marked else Nil) :+ heads
+    val steps = (if (usesPreference) marked else Nil) :+ heads
     val tables = SnapshotTable("sources", sourceKind, prefix) :: in.tables ++ Option.when(manifest)(ManifestSql.metadata(prefix)).toList ++
-      Option.when(publications && !manifest)(SnapshotTable("publications", Names.Publication, prefix)).toList ++ (if (publications) preferenceTable.toList else Nil)
+      Option.when(publications && !manifest)(SnapshotTable("publications", Names.Publication, prefix)).toList ++ (if (usesPreference) preferenceTable.toList else Nil)
     val text = s"SELECT * FROM (WITH ${steps.mkString(", ")} SELECT * FROM (${selection.sql}))"
     SnapshotQuery(text, tables, common ++ in.parameters ++ selection.parameters)
   }
@@ -227,12 +230,14 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     // Two passes at the same snapshot. The first projects only persisted byte counts and the dynamic names;
     // the second cannot contribute even one tuple to serialization unless the entire set fits. The two String
     // length prefixes need at most five bytes each, the ordinal, distance and nearby flag thirteen together.
-    val binary = "(packed_width + length(source) + name_width + 2 * 5 + 13)"
+    val tie = if (manifest) ", tie_ordinal" else ""
+    val tieWidth = if (manifest) s" + ${java.lang.Long.BYTES}" else ""
+    val binary = s"(packed_width + length(source) + name_width + 2 * 5 + 13$tieWidth)"
     val charge = s"(intDiv(4 * $binary + 2, 3) + 3)" // unpadded base64, quotes and separator
     val guard = s"(SELECT (count(), sum($charge)) FROM (SELECT source, name_width, packed_width FROM ($from) LIMIT ${RetrievalStatements.SearchRows + 1})) AS measured"
     val text = s"""SELECT * FROM (WITH ${(steps :+ guard).mkString(",\n")}
       |SELECT $pending AS pending, measured.1 AS n, measured.2 AS bytes,
-      |  (SELECT arrayMap(t -> base64URLEncode(formatRow('RowBinary', t)), groupArray(tuple($Fields, named, d, nearby))) FROM ($from)
+      |  (SELECT arrayMap(t -> base64URLEncode(formatRow('RowBinary', t)), groupArray(tuple($Fields, named, d, nearby$tie))) FROM ($from)
       |   WHERE measured.1 <= ${RetrievalStatements.SearchRows} AND measured.2 <= ${RetrievalStatements.SearchBytes}) AS candidates)
       |SETTINGS join_use_nulls = 0""".stripMargin
     (SnapshotQuery(text, tables ++ preferenceTable.toList, params), record => {
@@ -243,16 +248,21 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
         val in = new ChunkWire.Reader(ChunkWire.bytes(payload))
         val (source, ordinal, id, body, prov, segments) = (in.text(), in.ordinal(), in.text(), in.text(), in.text(), in.texts())
         val (rule, terms, data, named, distance, near) = (in.text(), in.texts(), in.wholes(), in.text(), in.distance(), in.nearest())
+        val tieOrdinal = if (manifest) in.whole() else ordinal.toLong
         in.end()
         val credit = plan.flatMap(LexicalRule.evaluate(_, ChunkRows.document(rule, terms, data)))
-        Found(source, ordinal, named, ChunkRows.chunk(id, body, prov, segments), distance, near, credit)
+        Found(source, ordinal, tieOrdinal, named, ChunkRows.chunk(id, body, prov, segments), distance, near, credit)
       }
       val union = if (mode == RetrievalMode.Lexical) rows.filter(_.credit.nonEmpty) else {
-        val words = rows.filter(_.credit.exists(_ > 0L)).sortBy(r => (-r.credit.get, r.source, r.ordinal)).take(window)
+        val words = rows.filter(_.credit.exists(_ > 0L)).sortBy(r => (-r.credit.get, r.source, r.tieOrdinal, r.chunk.id)).take(window)
         (rows.filter(_.nearest) ++ words).distinctBy(r => (r.source, r.ordinal))
       }
-      val byKey = union.iterator.map(r => (r.source, r.ordinal) -> r).toMap
-      val ranked = Fusion.rank(union.toList.map(_.candidate), mode)
+      // Fusion uses an integer tie position, not the dense slot. String ordering here compares the same
+      // UTF-16 code units as the SQL cut's big-endian tie key.
+      val candidates = if (manifest) union.sortBy(r => (r.source, r.tieOrdinal, r.chunk.id)).zipWithIndex.map((r, n) => r.candidate(n) -> r)
+        else union.map(r => r.candidate(r.ordinal) -> r)
+      val byKey = candidates.iterator.map((candidate, found) => candidate.key -> found).toMap
+      val ranked = Fusion.rank(candidates.toList.map(_._1), mode)
       FoundPage(ranked.size.toLong, record.whole("pending"), ranked.drop(offset).take(limit).map(r => byKey(r.candidate.key) -> r.score))
     })
   }
@@ -319,23 +329,25 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
     val keepAnalysis = plan.isDefined
     val fields = if (keepAnalysis) "chunk_id, body, provenance, segments, rule, terms, posting_data, read_sizes, term_keys"
       else "chunk_id, body, provenance, segments, read_sizes"
-    val body = ManifestSql.payload(Names.ManifestChunks.name, roots, vector = false, fields)
+    val body = ManifestSql.payload(Names.ManifestChunks.name, roots, vector = false, fields, ties = true)
     val projected = if (keepAnalysis) Fields else "source, ordinal, chunk_id, body, provenance, segments, '' AS rule, emptyArrayString() AS terms, emptyArrayUInt64() AS posting_data"
     val (holds, parameters) = plan.fold(("0", List.empty[(String, Parameter)]))(filter(_, positiveOnly = !lexical))
     val named = "transform(source, scoped.1, scoped.3, '')"
     val width = s"read_sizes[${if (keepAnalysis) 2 else 1}] AS packed_width"
-    val sql = s"SELECT $projected, $width, length($named) AS name_width, $named AS named"
+    val sql = s"SELECT $projected, $width, length($named) AS name_width, $named AS named, tie_ordinal"
     val base = heads ++ ranges ++ in.tables ++ Option.when(pairs)(ManifestSql.metadata(prefix)).toList
     if (lexical) candidates(marked :+ scoped, s"$sql, toFloat64(0) AS d, toUInt8(0) AS nearby FROM ($body) WHERE $holds",
       "toUInt64(0)", base, common ++ in.parameters ++ parameters, plan, mode, offset, limit)
     else {
-      val vectors = ManifestSql.payload(this.vectors.get.name, roots, vector = true, "embedding")
+      val vectors = ManifestSql.vectorPayload(this.vectors.get.name, roots)
       val distances = s"SELECT source, ordinal, cosineDistance(${ManifestSql.components("embedding")}, wanted) AS d FROM ($vectors)"
       val steps = marked ++ List("arrayMap(x -> toFloat64(x), {wanted:Array(Float32)}) AS wanted", scoped,
-        s"""(SELECT groupArray((source, first)) FROM (SELECT source, min(d) AS best, argMin(ordinal, (d, ordinal)) AS first FROM ($distances)
+        s"""(SELECT groupArray((source, first)) FROM (
+           | SELECT source, min(v.d) AS best, argMin(ordinal, (v.d, c.tie_ordinal, ${ManifestSql.chunkIdTie("c.chunk_id")})) AS first
+           | FROM ($distances) AS v ALL INNER JOIN ($body) AS c USING (source, ordinal)
            | GROUP BY source ORDER BY best ASC, source ASC LIMIT {window:UInt64})) AS nearest""".stripMargin)
       val chunks = s"$sql, has(nearest, (source, ordinal)) AS nearby FROM ($body) WHERE nearby OR $holds"
-      val read = s"SELECT $Fields, packed_width, name_width, named, d, nearby FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
+      val read = s"SELECT $Fields, packed_width, name_width, named, d, nearby, tie_ordinal FROM ($chunks) AS c INNER JOIN ($distances) AS v USING (source, ordinal)"
       val params = common ++ in.parameters ++ parameters ++ List("profile" -> Parameter.Text(profile.get),
         "wanted" -> Parameter.Text(vector.map(java.lang.Float.toString).mkString("[", ",", "]")), "window" -> Parameter.Whole(window.toLong))
       candidates(steps, read, "toUInt64(0)", base, params, plan, mode, offset, limit)
