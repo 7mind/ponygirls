@@ -18,6 +18,8 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
   import ClickHousePayloads.*
   import ClickHousePayloadIndex as Inventory
 
+  private val fileLimit = limits.maxFileBytes.min(SupportedFileBytes)
+
   private final case class File(version: String,id: String,size: Long,cut: Long)
   private val pins = scala.collection.mutable.Map.empty[String,Int]
   private def pin(version: String): Unit = pins.synchronized(pins.update(version,pins.getOrElse(version,0) + 1))
@@ -59,6 +61,7 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
       Require(view.getAll(batch,Nil).rows.flatten.forall(_.columns.n1 == Directory),"invalid-path")
     }
   def stage(a: Artifact): Unit = session.modify { view =>
+    Require(a.manifest.forall(e => e.directory || e.size <= fileLimit),"invalid-manifest")
     val key = id(a)
     val root = view.get(Root,key)
     val existing = version(root,false)
@@ -93,7 +96,7 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
 
   def write(a: Artifact,path: String,offset: Long,bytes: Array[Byte]): Unit =
     Manifest.path(path)
-    require(offset >= 0 && bytes.length <= limits.chunkBytes && offset <= limits.maxFileBytes - bytes.length,"invalid write range")
+    require(offset >= 0 && bytes.length <= limits.chunkBytes && offset <= fileLimit - bytes.length,"invalid write range")
     session.modify { view =>
       val key = id(a)
       val root = view.get(Root,key)
@@ -443,6 +446,8 @@ private[manure] object ClickHousePayloads:
   private val Decode = Base64.getUrlDecoder
   private val PieceShift = 20
   private val PieceBytes = 1 << PieceShift
+  // At the minimum 256 KiB chunk size, a 64 MiB file has at most one full page of receipts per scan.
+  val SupportedFileBytes: Long = 64L * PieceBytes
   private val PieceCount = 1L << (java.lang.Long.SIZE - 1 - PieceShift)
   private val PieceDigits = (PieceCount - 1).toString.length
   private val ReadPieces = 8

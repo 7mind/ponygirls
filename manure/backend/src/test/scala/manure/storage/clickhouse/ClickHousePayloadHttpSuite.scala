@@ -98,3 +98,46 @@ final class ClickHousePayloadHttpSuite extends PayloadHttpContract(ClickHousePay
       }
     }.unsafeRunSync()
   }
+
+  test("an upload exactly at the scaled file limit can be put, finished, fetched and deleted") {
+    import org.http4s.{Header,Method,Request,Status,Uri}
+    import org.typelevel.ci.CIString
+    import cats.syntax.all.*
+    ClickHousePayloadHttpLeg.deployment.use { (base,token) =>
+      val chunk = base.limits.chunkBytes
+      val bound = 2 * chunk + 1
+      val config = base.copy(limits=base.limits.copy(maxFileBytes=bound))
+      val identity = new Auth(config.users).authenticate(token).get
+      val path = "at-limit.bin"
+      val bytes = Array.tabulate(bound)(i => ((i >>> 4) ^ (i >>> 18) ^ i).toByte)
+      val sha = SecretCodec.sha256(bytes)
+      val input = InitUpload("file limit",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry(path,false,bound,sha)),
+        None,Vector.empty,None,None)
+      def header(name: String,value: String): Header.Raw = Header.Raw(CIString(name),value)
+      def request(method: Method,target: String): Request[IO] =
+        Request[IO](method,Uri.unsafeFromString(target)).putHeaders(header("Host",PayloadHttpContract.authority))
+      Main.resources(config).use { running => for
+        made <- running.artifacts.init(identity,input)
+        id = made.artifact.id
+        _ <- (0 until bound by chunk).toVector.traverse_ { at =>
+          val part = bytes.slice(at,at + chunk)
+          val put = request(Method.PUT,s"/api/current/artifacts/$id/chunks?path=$path&offset=$at")
+            .withBodyStream(fs2.Stream.chunk(fs2.Chunk.array(part)).covary[IO]).putHeaders(header("Authorization","Bearer " + token),
+              header("Content-Type","application/octet-stream"),header("Content-Length",part.length.toString),
+              header("X-Chunk-SHA256",SecretCodec.sha256(part)))
+          running.http.app.run(put).flatMap(response => response.as[String].map(body => assertEquals(response.status,Status.Ok,clue(body))))
+        }
+        finished <- running.artifacts.finish(identity,id)
+        fetch = request(Method.GET,s"/api/current/artifacts/$id/files/$path/content")
+        response <- running.http.app.run(fetch)
+        hash <- response.body.compile.to(Array).map(SecretCodec.sha256)
+        _ <- running.artifacts.delete(identity,id)
+        gone <- running.http.app.run(fetch)
+        _ <- IO {
+          assertEquals(finished.state,UploadState.Ready)
+          assertEquals((response.status,hash,gone.status),(Status.Ok,sha,Status.NotFound))
+          assert(!running.payloads.structureComplete(finished,true))
+        }
+      yield () }
+    }.unsafeRunSync()
+  }

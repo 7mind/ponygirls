@@ -228,3 +228,22 @@ final class ClickHousePayloadsSuite extends PayloadsContract(ClickHousePayloadLe
     p.cleanupOrphans(retained.map(_.id).toSet)
     retained.foreach(a => assert(p.structureComplete(a,false),clue(a.id)))
   }}
+
+  test("the production ClickHouse payload limit is 64 MiB per file") {
+    assertEquals(ClickHousePayloads.SupportedFileBytes,67108864L)
+  }
+
+  test("stage accepts the configured file limit and refuses one byte more without installing a root") { run { (_,session,_) =>
+    val bound = MiB.toLong + 1
+    val p = new ClickHousePayloads(session,limits.copy(maxFileBytes=bound))
+    val fits = specimen(Vector(ManifestEntry(path,false,bound,"0" * 64)))
+    val over = specimen(Vector(ManifestEntry(path,false,bound + 1,"0" * 64)))
+    p.stage(fits)
+    val before = head(session)
+    assertEquals(intercept[DomainError](p.stage(over)).code,"invalid-manifest")
+    assertEquals(head(session),before)
+    val present = session.run(session.engine.read { view =>
+      view.getAll(Vector(ClickHousePayloads.Root -> fits.id,ClickHousePayloads.Root -> over.id),Nil).rows
+    })
+    assertEquals(present.map(_.isDefined),Vector(true,false))
+  }}
