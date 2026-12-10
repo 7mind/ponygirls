@@ -60,11 +60,13 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   import ManifestEncoding.*
   import ManifestWrite.*
 
-  private def mutation[A](run: => A): A = {
+  private def mutation[A](run: => A): A = withMarker(_ => run)
+
+  private def withMarker[A](run: Boolean => A): A = {
     check(c.getTransactionIsolation==Connection.TRANSACTION_READ_COMMITTED,"config","manifest writes require read committed")
-    index.checkManifest(c,true)
+    val bound=index.manifestMarker(c,true)
     val point=c.setSavepoint()
-    try { val result=run; c.releaseSavepoint(point); result }
+    try { val result=run(bound); c.releaseSavepoint(point); result }
     catch {
       case NonFatal(error) =>
         try { c.rollback(point); c.releaseSavepoint(point) } catch { case NonFatal(cleanup) => error.addSuppressed(cleanup) }
@@ -93,7 +95,8 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   private def currentLife(id: String): Incarnation = one(c,
     "SELECT epoch,live FROM pony_retrieval_mf_lives WHERE namespace=? AND source_id=?",ns,id)(r => Incarnation(r.getLong(1),r.getBoolean(2))).getOrElse(Incarnation.Initial)
   private def live(id: String,expected: Incarnation): Unit = if(currentLife(id)!=expected) stale
-  private def readHead(r: ResultSet): Head = Head(ManifestHead(ManifestPin(unkey(r.getString("version")),r.getString("token")),r.getString("root")),
+  private def readPin(version: String,token: String,root: String): ManifestHead = ManifestHead(ManifestPin(unkey(version),token),root)
+  private def readHead(r: ResultSet): Head = Head(readPin(r.getString("version"),r.getString("token"),r.getString("root")),
     r.getLong("epoch"),r.getString("owners"),r.getInt("chunk_count"),r.getString("digest"),Option(r.getBytes("admission_owner")).map(x => new String(x,java.nio.charset.StandardCharsets.UTF_8)))
   private val headSql = """SELECT h.*,array_to_string(h.owner_keys,',') AS owners
     FROM pony_retrieval_mf_heads h WHERE namespace=? AND source_id=?"""
@@ -123,15 +126,23 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     check(t.namespace==index.namespace,"invalid","stage names another namespace")
     validFence(t.incarnation,true); opaque(t.id); opaque(t.version); source(t.source)
   }
-  private def loadDraft(id: String,t: DescriptionToken): Draft = {
+  private val draftScope="d.namespace=? AND d.source_id=? AND d.epoch=? AND d.request_key=? AND NOT d.retired"
+  private val draftColumns="d.root,d.spec,d.policy_epoch,d.next,d.assigned"
+  private val draftLive="""JOIN pony_retrieval_mf_lives l ON l.namespace=d.namespace AND l.source_id=d.source_id AND l.epoch=d.epoch AND l.live"""
+  private def readDraft(t: DescriptionToken,r: ResultSet): Draft = {
+    val spec=readDescription(r.getBytes("spec")); if(spec.request!=t.request) conflict
+    Draft(r.getString("root"),spec,r.getLong("policy_epoch"),r.getInt("next"),Option(r.getString("assigned")))
+  }
+  /** Keep stale-before-conflict for a token naming a different subject or a different incarnation. */
+  private def draftJoin(id: String,t: DescriptionToken,known: Incarnation): String = {
     val subjectId=descriptionToken(t)
-    live(subjectId,t.incarnation)
-    check(subjectId==id,"conflict","description names another source")
-    one(c,"""SELECT root,spec,policy_epoch,next,assigned FROM pony_retrieval_mf_descriptions
-      WHERE namespace=? AND source_id=? AND epoch=? AND request_key=? AND NOT retired""",ns,id,t.incarnation.epoch,RetrievalChecks.hash(t.request)) { r =>
-      val spec=readDescription(r.getBytes("spec")); if(spec.request!=t.request) conflict
-      Draft(r.getString("root"),spec,r.getLong("policy_epoch"),r.getInt("next"),Option(r.getString("assigned")))
-    }.getOrElse(stale)
+    if(subjectId!=id) { live(subjectId,t.incarnation); conflict }
+    if(t.incarnation==known) "" else draftLive
+  }
+  private def loadDraft(id: String,t: DescriptionToken,known: Incarnation): Draft = {
+    val join=draftJoin(id,t,known)
+    one(c,s"""SELECT $draftColumns FROM pony_retrieval_mf_descriptions d $join WHERE $draftScope""",
+      ns,id,t.incarnation.epoch,RetrievalChecks.hash(t.request))(readDraft(t,_)).getOrElse(stale)
   }
   private def stageRow(r: ResultSet): Stage = {
     val spec=readStage(r.getBytes("spec"))
@@ -140,18 +151,31 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     r.getInt("previous"),r.getBoolean("sealed"),r.getBoolean("retired"),Option(r.getString("parent_pin")),
       Option(r.getBytes("restore_binding")).map(readRestore(_,spec)))
   }
-  private def loadStage(id: String,t: StageToken): Stage = {
-    live(id,t.incarnation)
-    one(c,"SELECT * FROM pony_retrieval_mf_stages WHERE namespace=? AND token=? AND source_id=? AND epoch=? AND NOT retired",
+  private val stageLive="""JOIN pony_retrieval_mf_lives l
+    ON l.namespace=s.namespace AND l.source_id=s.source_id AND l.epoch=s.epoch AND l.live"""
+  private val stageScope="s.namespace=? AND s.token=? AND s.source_id=? AND s.epoch=? AND NOT s.retired"
+  private def loadStage(id: String,t: StageToken): Stage =
+    one(c,s"SELECT s.* FROM pony_retrieval_mf_stages s $stageLive WHERE $stageScope",
       ns,lookupId(t.id),id,t.incarnation.epoch)(stageRow).filter(_.spec.version==t.version).getOrElse(stale)
+
+  private final case class CurrentHead(token: String,version: String,root: String,epoch: Long) {
+    def pin: ManifestHead = readPin(version,token,root)
   }
+  private def readCurrent(r: ResultSet): Option[CurrentHead] = Option(r.getString("head_token")).map { token =>
+    CurrentHead(token,r.getString("head_version"),r.getString("head_root"),r.getLong("head_epoch"))
+  }
+  private val currentColumns="h.token AS head_token,h.version AS head_version,h.root AS head_root,h.epoch AS head_epoch"
+  private def loadStageAndHead(id: String,t: StageToken): (Stage,Option[CurrentHead]) =
+    one(c,s"""SELECT s.*,$currentColumns FROM pony_retrieval_mf_stages s $stageLive
+      LEFT JOIN pony_retrieval_mf_heads h ON h.namespace=s.namespace AND h.source_id=s.source_id WHERE $stageScope""",
+      ns,lookupId(t.id),id,t.incarnation.epoch)(r => (stageRow(r),readCurrent(r))).filter(_._1.spec.version==t.version).getOrElse(stale)
+
   private def entrance(s: Stage,restoring: Boolean): Unit =
     check(s.restore.nonEmpty==restoring,"conflict","wrong entrance for manifest attempt")
-  private def guarded(id: String,t: StageToken,authority: => Option[ManifestAuthority],proof: Option[HeldProof]): Stage = {
-    val s=loadStage(id,t); entrance(s,proof.nonEmpty); executable(s.spec,proof.nonEmpty)
+  private def checkAuthority(s: Stage,authority: => Option[ManifestAuthority],proof: Option[HeldProof]): Unit = {
+    entrance(s,proof.nonEmpty); executable(s.spec,proof.nonEmpty)
     if(!authority.contains(s.spec.authority) || policy(ownerKeys(s.spec.owners))._1!=s.epoch) stale
     proof.foreach(p => HeldAccess.Import(s.restore.get).requireProof(p))
-    s
   }
   def status(t: StageToken): StageStatus = {
     val id=stageToken(t)
@@ -165,15 +189,17 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     }.getOrElse(stale)
   }
 
-  def create(raw: String,expected: Incarnation)(authorized: => Boolean): Incarnation = mutation {
+  def create(raw: String,expected: Incarnation)(authorized: => Boolean): Incarnation = withMarker { bound =>
     validFence(expected,false)
     val id=subject(raw)
     if(!authorized) stale
     val at=currentLife(id); val opened=expected.copy(live=true)
     if(at!=opened) {
       if(at!=expected) conflict
-      if(one(c,"SELECT 1 FROM pony_retrieval_lex_rules WHERE namespace=?",ns)(_ => true).isEmpty) guard(ns,BindingGuardSeed)
-      index.bindRule(c)
+      if(!bound) {
+        if(one(c,"SELECT 1 FROM pony_retrieval_lex_rules WHERE namespace=?",ns)(_ => true).isEmpty) guard(ns,BindingGuardSeed)
+        index.bindRule(c)
+      }
       exec(c,"""INSERT INTO pony_retrieval_mf_lives VALUES(?,?,?,true)
         ON CONFLICT(namespace,source_id) DO UPDATE SET live=true""",ns,id,expected.epoch)
     }
@@ -209,20 +235,23 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     val versionKey=RetrievalChecks.hash(s.version)
     val id=subject(s.source); live(id,s.incarnation); executable(s,restore.nonEmpty)
     if(!authority.contains(s.authority)) stale
-    val version=one(c,"SELECT binding,latest,installed FROM pony_retrieval_mf_versions WHERE namespace=? AND source_id=? AND epoch=? AND version_key=?",
-      ns,id,s.incarnation.epoch,versionKey)(r => (r.getBytes(1),r.getString(2),r.getBoolean(3)))
-    version.foreach(v => if(!java.util.Arrays.equals(v._1,immutable)) conflict)
-    val previous=version.flatMap { v => one(c,"SELECT * FROM pony_retrieval_mf_stages WHERE namespace=? AND token=?",ns,v._2)(stageRow) }
+    val version=one(c,"""SELECT v.binding,v.latest,v.installed,p.* FROM pony_retrieval_mf_versions v
+      LEFT JOIN pony_retrieval_mf_stages p ON p.namespace=v.namespace AND p.token=v.latest AND v.binding=?
+      WHERE v.namespace=? AND v.source_id=? AND v.epoch=? AND v.version_key=?""",immutable,ns,id,s.incarnation.epoch,versionKey) { r =>
+      if(!java.util.Arrays.equals(r.getBytes("binding"),immutable)) conflict
+      (r.getString("latest"),r.getBoolean("installed"),Option.when(r.getString("token")!=null)(stageRow(r)))
+    }
+    val previous=version.flatMap(_._3)
     val (epoch,_)=policy(ownerKeys(s.owners))
     if(previous.exists(p => p.spec==s && p.restore==importing)) {
       if(previous.exists(p => p.retired || p.epoch!=epoch)) stale
       restore.foreach((r,proof) => HeldAccess.Import(r).requireProof(proof))
-      StageToken(index.namespace,s.source,s.incarnation,s.version,version.get._2)
+      StageToken(index.namespace,s.source,s.incarnation,s.version,version.get._1)
     } else {
-      val latest=version.map(v => StageToken(index.namespace,s.source,s.incarnation,s.version,v._2))
+      val latest=version.map(v => StageToken(index.namespace,s.source,s.incarnation,s.version,v._1))
       val head=current(id)
-      if(version.exists(_._3) || latest!=s.replaces || head.map(_.pin)!=s.expected) conflict
-      val draft=loadDraft(id,s.description)
+      if(version.exists(_._2) || latest!=s.replaces || head.map(_.pin)!=s.expected) conflict
+      val draft=loadDraft(id,s.description,s.incarnation)
       if(draft.spec.incarnation!=s.incarnation || draft.spec.target!=DescriptionTarget.Install(s.version,s.expected,s.owners) || draft.assigned.nonEmpty) conflict
       if(draft.epoch!=epoch) stale
       val parent=s.parent.map { pin =>
@@ -235,13 +264,23 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       }
       restore.foreach((r,proof) => HeldAccess.Import(r).requireProof(proof))
       val token=UUID.randomUUID().toString
-      latest.foreach(t => retireStage(id,s.incarnation.epoch,t.id))
-      exec(c,"""INSERT INTO pony_retrieval_mf_stages(namespace,token,source_id,epoch,spec,policy_epoch,description,digest,checked_digest,parent_pin,restore_binding)
-        VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''::bytea))""",ns,token,id,s.incarnation.epoch,data,epoch,draft.root,
-        StageProgress.Empty.digest,StageProgress.Empty.digest,parent.getOrElse(""),restoreBytes)
-      exec(c,"""INSERT INTO pony_retrieval_mf_versions(namespace,source_id,epoch,version_key,binding,latest) VALUES(?,?,?,?,?,?)
-        ON CONFLICT(namespace,source_id,epoch,version_key) DO UPDATE SET latest=excluded.latest""",ns,id,s.incarnation.epoch,versionKey,immutable,token)
-      exec(c,"UPDATE pony_retrieval_mf_descriptions SET assigned=? WHERE namespace=? AND root=?",token,ns,draft.root)
+      latest.foreach(t => { retireStage(id,s.incarnation.epoch,t.id); () })
+      val open="""INSERT INTO pony_retrieval_mf_stages(namespace,token,source_id,epoch,spec,policy_epoch,description,digest,checked_digest,parent_pin,restore_binding)
+        VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''::bytea))"""
+      val stageArgs=List[Value](ns,token,id,s.incarnation.epoch,data,epoch,draft.root,StageProgress.Empty.digest,
+        StageProgress.Empty.digest,parent.getOrElse(""),restoreBytes)
+      // A real parent FK takes a row lock before we register the version or assign the root.
+      val opened=if(parent.nonEmpty) {
+        exec(c,open,stageArgs*)
+        "SELECT ?::text AS namespace,?::text AS token,?::text AS source_id,?::bigint AS epoch,?::text AS description" ->
+          List[Value](ns,token,id,s.incarnation.epoch,draft.root)
+      } else s"$open RETURNING namespace,token,source_id,epoch,description" -> stageArgs
+      exec(c,s"""WITH opened AS (${opened._1}), registered AS (
+        INSERT INTO pony_retrieval_mf_versions(namespace,source_id,epoch,version_key,binding,latest)
+        SELECT namespace,source_id,epoch,?,?,token FROM opened
+        ON CONFLICT(namespace,source_id,epoch,version_key) DO UPDATE SET latest=excluded.latest RETURNING namespace,latest)
+        UPDATE pony_retrieval_mf_descriptions d SET assigned=o.token FROM opened o JOIN registered v ON v.namespace=o.namespace AND v.latest=o.token
+        WHERE d.namespace=o.namespace AND d.root=o.description""",(opened._2++List[Value](versionKey,immutable))*)
       StageToken(index.namespace,s.source,s.incarnation,s.version,token)
     }
   }
@@ -255,14 +294,19 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   private def pieceRows[A](part: Slice,columns: String)(read: ResultSet => A): List[A] = rows(c,
     s"""SELECT p.slot,$columns FROM pony_retrieval_mf_pieces p WHERE namespace=? AND part=? AND slot>=? AND slot<? ORDER BY slot""",
     ns,part.part,part.offset,part.offset+part.count)(read)
-  private def insertRows(table: String,columns: String,pattern: String,entries: Vector[List[Value]]): Unit = if(entries.nonEmpty) {
+  private def insertPlan(table: String,columns: String,pattern: String,entries: Vector[List[Value]]): RetrievalPlan = {
     val tuples=Vector.fill(entries.size)(pattern).mkString(",")
-    exec(c,s"INSERT INTO $table($columns) VALUES $tuples",entries.flatten*)
+    RetrievalPlan(s"INSERT INTO $table($columns) VALUES $tuples",entries.iterator.flatten.toList)
+  }
+  private def insertRows(table: String,columns: String,pattern: String,entries: Vector[List[Value]]): Unit = if(entries.nonEmpty) {
+    val plan=insertPlan(table,columns,pattern,entries)
+    exec(c,plan.sql,plan.args*)
     ()
   }
   def append(t: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = mutation {
-    stageToken(t); val id=subject(t.source); val stage=guarded(id,t,authority,None)
-    if(current(id).exists(_.pin.pin.id==t.id)) stale
+    stageToken(t); val id=subject(t.source); val (stage,head)=loadStageAndHead(id,t)
+    checkAuthority(stage,authority,None)
+    if(head.exists(_.pin.pin.id==t.id)) stale
     part match {
       case StagePart.Chunks(first,chunks,vectors) =>
         check(chunks.size==vectors.size,"invalid","manifest chunks and vectors differ in count")
@@ -271,8 +315,9 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     }
   }
   def appendRestore(t: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress = mutation {
-    val token=t.stage; stageToken(token); val id=subject(token.source); val stage=guarded(id,token,authority,Some(proof))
-    if(current(id).exists(_.pin.pin.id==token.id)) stale
+    val token=t.stage; stageToken(token); val id=subject(token.source); val (stage,head)=loadStageAndHead(id,token)
+    checkAuthority(stage,authority,Some(proof))
+    if(head.exists(_.pin.pin.id==token.id)) stale
     part match {
       case RestorePart.Chunks(first,pieces) => appendChunks(token,stage,first,pieces)
       case RestorePart.Carried(first,count,parentFirst) => appendCarried(token,stage,first,count,parentFirst)
@@ -327,9 +372,15 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
         capacity(entries.iterator.map(e => RowFramingBytes+e.iterator.map(rowBytes).sum).sum<=PageBytes)
         def digest(from: StageProgress): StageProgress = kept.foldLeft(from)(HeldProgress.append)
         val appended=digest(stage.appended)
-        exec(c,"INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?)",ns,partId,pieces.size,digest(StageProgress.Empty).digest)
-        insertRows("pony_retrieval_mf_pieces","namespace,part,slot,chunk_id,body,provenance,embedding,offered,legacy_tie,tie_ordinal,"+LexicalColumns.names.tail.mkString(","),
-          "(?,?,?,?,?,?,NULLIF(?::text,'')::vector,?,?,NULLIF(?,'')::int,?,?,?,?,?,?,?,?)",entries)
+        val pattern="(?::int,?::text,?::bytea,?::bytea,NULLIF(?::text,'')::vector,?::bytea,?::boolean,NULLIF(?,'')::int,?::bytea,?::bytea[],?::bigint[],?::bytea[],?::int[],?::bigint[],?::int[],?::bigint[])"
+        val tuples=Vector.fill(entries.size)(pattern).mkString(",")
+        val columns="slot,chunk_id,body,provenance,embedding,offered,legacy_tie,tie_ordinal,"+LexicalColumns.names.tail.mkString(",")
+        // Insert the new origin before its pieces; finish their FK checks before inserting the range.
+        exec(c,s"""WITH origin AS (INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?) RETURNING namespace,part)
+          INSERT INTO pony_retrieval_mf_pieces(namespace,part,$columns)
+          SELECT origin.namespace,origin.part,v.* FROM origin CROSS JOIN (VALUES $tuples)
+            v($columns) ORDER BY v.slot""",
+          (List[Value](ns,partId,pieces.size,digest(StageProgress.Empty).digest)++entries.iterator.flatMap(_.drop(2)))*)
         exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest) VALUES(?,?,?,?,?,0,?)""",
           ns,t.id,first,pieces.size,partId,appended.digest)
         advance(t.id,appended)
@@ -392,56 +443,88 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     }
   }
 
+  /** Gate the piece lookup on the range bounds in SQL, so a damaged header cannot enlarge the verification page. */
+  private def sealPage(token: String,first: Int,end: Int,mode: ManifestMode): Option[(Slice,List[(Int,String,String)])] = {
+    var summary=Option.empty[Slice]
+    val measured=rows(c,s"""WITH address AS MATERIALIZED ($sliceSql WHERE r.namespace=? AND r.token=? AND r.first=?)
+      SELECT a.first,a.count,a.part,a.part_first,a.end_digest,a.part_digest,a.part_count,a.carry_digest,p.slot,$ReadPiece,$ReadAnalysis FROM address a LEFT JOIN LATERAL (
+        SELECT p.* FROM pony_retrieval_mf_pieces p WHERE p.namespace=a.namespace AND p.part=a.part
+          AND p.slot>=a.part_first AND p.slot<least(a.part_first::bigint+a.count,?::bigint)::int
+          AND a.count>0 AND a.part_first>=0 AND a.part_first::bigint+a.count<=a.part_count AND a.part_count<=?
+          AND a.first::bigint+a.count<=? AND (a.carry_digest IS NOT NULL OR (a.part_first=0 AND a.count=a.part_count))) p ON true
+      ORDER BY p.slot""",ns,token,first,PageRows,PageRows,end) { r =>
+      if(summary.isEmpty) {
+        val range=readSlice(r)
+        if(!range.bounded || first.toLong+range.count>end ||
+          (range.carryDigest.isEmpty && (range.offset!=0 || range.count!=range.partCount))) unsealed()
+        summary=Some(range)
+      }
+      val slot=r.getInt("slot")
+      Option.unless(r.wasNull()) {
+        val input=chunk(r); val v=readVector(r)
+        if(!analysisMatches(r,input) || !validStored(mode,v)) unsealed()
+        (slot,input.id,HeldProgress.pieceDigest(RestorePiece(input,ordinal(r),v)))
+      }
+    }
+    summary.map(_ -> measured.flatten)
+  }
+
   def seal(t: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress =
     sealAttempt(t,expected,checked,None)(authority)
   def sealRestore(t: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
     sealAttempt(t.stage,expected,checked,Some(proof))(authority)
   private def sealAttempt(t: StageToken,expected: StageProgress,checked: Int,proof: Option[HeldProof])(authority: => Option[ManifestAuthority]): SealProgress = mutation {
-    stageToken(t); val id=subject(t.source); val held=guarded(id,t,authority,proof)
+    stageToken(t); val id=subject(t.source); val held=loadStage(id,t)
+    checkAuthority(held,authority,proof)
     check(checked>=0,"invalid","invalid manifest seal cursor")
     if(expected!=held.appended || expected.next!=held.spec.chunkCount) unsealed()
     if(checked==held.previous || (held.sealedVersion && checked==held.verified.next)) SealProgress(held.verified.next,held.sealedVersion)
     else {
       if(checked!=held.verified.next) conflict
-      val progress=slice(t.id,checked) match {
-        case None => if(checked!=expected.next) unsealed() else held.verified
-        case Some(range) =>
-          if(!range.bounded || checked.toLong+range.count>expected.next ||
-            (range.carryDigest.isEmpty && (range.offset!=0 || range.count!=range.partCount))) unsealed()
-          val measured=pieceRows(range,s"$ReadPiece,$ReadAnalysis") { r =>
-            val input=chunk(r); val v=readVector(r)
-            if(!analysisMatches(r,input) || !validStored(held.mode,v)) unsealed()
-            (r.getInt("slot"),input.id,HeldProgress.pieceDigest(RestorePiece(input,ordinal(r),v)))
-          }
+      val page=sealPage(t.id,checked,expected.next,held.mode)
+      val (progress,ids)=page match {
+        case None =>
+          if(checked!=expected.next) unsealed()
+          (held.verified,None)
+        case Some((range,measured)) =>
           if(measured.size!=range.count || measured.iterator.zipWithIndex.exists((p,i) => p._1!=range.offset+i) ||
             !range.carryDigest.orElse(range.partDigest).contains(measured.foldLeft(StageProgress.Empty)((p,row) => StageProgress.combine(p,row._3)).digest)) unsealed()
-          try insertRows("pony_retrieval_mf_verified","namespace,token,ordinal,chunk_id","(?,?,?,?)",
+          val plan=insertPlan("pony_retrieval_mf_verified","namespace,token,ordinal,chunk_id","(?,?,?,?)",
             measured.map((slot,piece,_) => List[Value](ns,t.id,checked+(slot-range.offset),key(piece))).toVector)
-          catch { case e: SQLException if e.getSQLState=="23505" => unsealed() }
           val combined=measured.foldLeft(held.verified)((p,row) => StageProgress.combine(p,row._3))
-          if(combined.digest!=range.endDigest) unsealed()
-          combined
+          // On a bad chain still check the exact IDs before refusing, as for a final page.
+          if(combined.digest!=range.endDigest) { verifyIds(plan); unsealed() }
+          (combined,Some(plan))
       }
       val complete=progress.next==expected.next
       if(complete) {
+        ids.foreach(verifyIds)
         if(progress!=expected || progress.digest!=held.spec.contentDigest) unsealed()
-        requireComplete(loadDraft(id,held.spec.description))
+        requireComplete(loadDraft(id,held.spec.description,t.incarnation))
+        exec(c,"""UPDATE pony_retrieval_mf_stages SET checked=?,checked_digest=?,previous=?,sealed=true,parent_pin=NULL
+          WHERE namespace=? AND token=?""",progress.next,progress.digest,checked,ns,t.id)
+        held.parentPin.foreach(releaseParent(id,t.incarnation.epoch,_))
+      } else {
+        val plan=ids.getOrElse(throw new IllegalStateException("missing IDs on a nonfinal seal page"))
+        verifyIds(RetrievalPlan(s"""WITH verified AS (${plan.sql} RETURNING 1)
+          UPDATE pony_retrieval_mf_stages SET checked=?,checked_digest=?,previous=?,sealed=false
+          WHERE namespace=? AND token=? AND (SELECT count(*) FROM verified)=?""",
+          plan.args++List[Value](progress.next,progress.digest,checked,ns,t.id,progress.next-checked)))
       }
-      exec(c,"""UPDATE pony_retrieval_mf_stages SET checked=?,checked_digest=?,previous=?,sealed=?,
-        parent_pin=CASE WHEN ? THEN NULL ELSE parent_pin END WHERE namespace=? AND token=?""",
-        progress.next,progress.digest,checked,complete,complete,ns,t.id)
-      if(complete) held.parentPin.foreach(releaseParent(id,t.incarnation.epoch,_))
       SealProgress(progress.next,complete)
     }
+  }
+  private def verifyIds(plan: RetrievalPlan): Unit = {
+    try { exec(c,plan.sql,plan.args*); () }
+    catch { case e: SQLException if e.getSQLState=="23505" => unsealed() }
   }
 
   def install(t: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = installAttempt(t,None)(authority)
   def restore(t: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
     installAttempt(t.stage,Some(proof))(authority)
   private def installAttempt(t: StageToken,proof: Option[HeldProof])(authority: => Option[ManifestAuthority]): ManifestPin = mutation {
-    chargeSwitch(); stageToken(t); val id=subject(t.source); val held=loadStage(id,t)
+    chargeSwitch(); stageToken(t); val id=subject(t.source); val (held,before)=loadStageAndHead(id,t)
     entrance(held,proof.nonEmpty); executable(held.spec,proof.nonEmpty)
-    val before=current(id)
     val pin=ManifestPin(t.version,t.id)
     if(!before.exists(_.pin.pin==pin)) {
       val spec=held.spec
@@ -451,24 +534,31 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       proof.foreach(p => HeldAccess.Import(held.restore.get).requireProof(p))
       if(before.map(_.pin)!=spec.expected) conflict
       if(!held.sealedVersion) unsealed()
-      val metadata=loadDraft(id,spec.description); requireComplete(metadata)
+      val metadata=loadDraft(id,spec.description,t.incarnation); requireComplete(metadata)
       val h=metadata.spec.header
-      val eligible=one(c,"SELECT ? AND (NULLIF(?,'')::numeric IS NULL OR NULLIF(?,'')::numeric>extract(epoch FROM clock_timestamp()))",
-        h.eligible,expiry(h.expiresAt),expiry(h.expiresAt))(_.getBoolean(1)).get
+      val eligible=h.expiresAt match {
+        case None => h.eligible
+        case Some(at) => one(c,"SELECT ? AND ?::numeric>extract(epoch FROM clock_timestamp())",
+          h.eligible,expiry(Some(at)))(_.getBoolean(1)).get
+      }
       if(!eligible) stale
       val (profile,space)=spec.mode match {
         case ManifestMode.WordsOnly => ("","")
         case ManifestMode.Vectors(p,_) => (p.id,p.space.id)
       }
-      exec(c,"""INSERT INTO pony_retrieval_mf_heads VALUES(?,?,?,?,?,?,?,string_to_array(?,','),
+      exec(c,"""WITH switched AS (INSERT INTO pony_retrieval_mf_heads VALUES(?,?,?,?,?,?,?,string_to_array(?,','),
         CASE WHEN ? THEN ?::bytea ELSE NULL END,?,?,?,?) ON CONFLICT(namespace,source_id) DO UPDATE SET
         epoch=excluded.epoch,token=excluded.token,version=excluded.version,root=excluded.root,owner_keys=excluded.owner_keys,
-        admission_owner=excluded.admission_owner,profile=excluded.profile,space=excluded.space,chunk_count=excluded.chunk_count,digest=excluded.digest""",
+        admission_owner=excluded.admission_owner,profile=excluded.profile,space=excluded.space,chunk_count=excluded.chunk_count,digest=excluded.digest
+        RETURNING namespace,source_id,epoch)
+        UPDATE pony_retrieval_mf_versions v SET installed=true FROM switched h
+        WHERE v.namespace=h.namespace AND v.source_id=h.source_id AND v.epoch=h.epoch AND v.version_key=?""",
         ns,id,bytes(t.source),t.incarnation.epoch,t.id,key(t.version),held.root,owners,spec.admissionOwner.nonEmpty,
-        bytes(spec.admissionOwner.getOrElse("")),profile,space,spec.chunkCount,spec.contentDigest)
-      exec(c,"UPDATE pony_retrieval_mf_versions SET installed=true WHERE namespace=? AND source_id=? AND epoch=? AND version_key=?",
-        ns,id,t.incarnation.epoch,RetrievalChecks.hash(t.version))
-      before.foreach { old => retireStage(id,old.epoch,old.pin.pin.id); retireDescription(id,old.epoch,old.pin.metadataRevision) }
+        bytes(spec.admissionOwner.getOrElse("")),profile,space,spec.chunkCount,spec.contentDigest,RetrievalChecks.hash(t.version))
+      before.foreach { old =>
+        val retiredRoot=retireStage(id,old.epoch,old.token)
+        if(!retiredRoot.contains(old.root)) retireDescription(id,old.epoch,old.root)
+      }
     }
     pin
   }
@@ -491,18 +581,21 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       case DescriptionTarget.Install(v,h,owners) => opaque(v); h.foreach(validateHead); validateOwners(owners); h
     }
     val data=header(description(s))
-    val id=subject(s.source); live(id,s.incarnation)
+    val id=subject(s.source)
     val requestKey=RetrievalChecks.hash(s.request)
-    val saved=one(c,"SELECT spec,retired FROM pony_retrieval_mf_descriptions WHERE namespace=? AND source_id=? AND epoch=? AND request_key=?",
-      ns,id,s.incarnation.epoch,requestKey)(r => (r.getBytes(1),r.getBoolean(2)))
+    val (saved,head)=one(c,s"""SELECT d.request_key AS saved_request,d.spec,d.retired,$currentColumns,array_to_string(h.owner_keys,',') AS owners FROM pony_retrieval_mf_lives l
+      LEFT JOIN pony_retrieval_mf_descriptions d ON d.namespace=l.namespace AND d.source_id=l.source_id AND d.epoch=l.epoch AND d.request_key=?
+      LEFT JOIN pony_retrieval_mf_heads h
+        ON h.namespace=l.namespace AND h.source_id=l.source_id AND d.root IS NULL
+      WHERE l.namespace=? AND l.source_id=? AND l.epoch=? AND l.live""",
+      requestKey,ns,id,s.incarnation.epoch)(r => (Option.when(r.getString("saved_request")!=null)(r.getBytes("spec") -> r.getBoolean("retired")),readCurrent(r).map(_ -> r.getString("owners")))).getOrElse(stale)
     saved match {
       case Some((_,true)) => stale
       case Some((prior,false)) => if(readDescription(prior)!=s) conflict
       case None =>
-        val currentHead=current(id)
-        if(currentHead.map(_.pin)!=expected) conflict
+        if(head.map(_._1.pin)!=expected) conflict
         val owners=s.target match {
-          case DescriptionTarget.Refresh(_) => currentHead.get.ownerKeys
+          case DescriptionTarget.Refresh(_) => head.get._2
           case DescriptionTarget.Install(_,_,owners) => ownerKeys(owners)
         }
         putDescription(id,s.incarnation.epoch,UUID.randomUUID().toString,s.pairCount,s.header,Some(requestKey -> data),policy(owners)._1)
@@ -513,20 +606,32 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     "SELECT key,value FROM pony_retrieval_mf_pairs WHERE namespace=? AND root=? AND ordinal>=? AND ordinal<? ORDER BY ordinal",
     ns,root,first,end)(pair).toVector
   private def putPairs(root: String,first: Int,values: Vector[ProjectionAttribute]): Unit = {
-    exec(c,"INSERT INTO pony_retrieval_mf_pair_pages VALUES(?,?,?,?)",ns,root,first,values.size)
-    insertRows("pony_retrieval_mf_pairs","namespace,root,ordinal,key,value","(?,?,?,?,?)",
-      values.zipWithIndex.map((p,i) => List[Value](ns,root,first+i,p.key.value,bytes(p.value.value))))
-    exec(c,"UPDATE pony_retrieval_mf_descriptions SET next=? WHERE namespace=? AND root=?",first+values.size,ns,root)
+    val entries=values.zipWithIndex.flatMap((p,i) => Vector[Value](i,p.key.value,bytes(p.value.value)))
+    val tuples=Vector.fill(values.size)("(?::int,?::text,?::bytea)").mkString(",")
+    exec(c,s"""WITH page AS (INSERT INTO pony_retrieval_mf_pair_pages VALUES(?,?,?,?) RETURNING *), written AS (
+      INSERT INTO pony_retrieval_mf_pairs(namespace,root,ordinal,key,value)
+      SELECT page.namespace,page.root,page.first+v.relative_slot,v.key,v.value FROM page CROSS JOIN (VALUES $tuples) v(relative_slot,key,value)
+      ORDER BY v.relative_slot RETURNING 1)
+      UPDATE pony_retrieval_mf_descriptions d SET next=page.first+page.count FROM page
+      WHERE d.namespace=page.namespace AND d.root=page.root AND (SELECT count(*) FROM written)=page.count""",
+      (Vector[Value](ns,root,first,values.size)++entries)*)
     ()
   }
   def appendDescription(t: DescriptionToken,first: Int,values: Vector[ProjectionAttribute]): Int = mutation {
-    descriptionToken(t); val id=subject(t.source); live(id,t.incarnation); val held=loadDraft(id,t)
+    descriptionToken(t); val id=subject(t.source)
+    val (held,pageSize)=one(c,s"""SELECT $draftColumns,p.count AS page_size FROM pony_retrieval_mf_descriptions d $draftLive
+      LEFT JOIN pony_retrieval_mf_pair_pages p ON p.namespace=d.namespace AND p.root=d.root AND p.first=?
+      WHERE $draftScope""",first,ns,id,t.incarnation.epoch,RetrievalChecks.hash(t.request)) { r =>
+      val size=r.getInt("page_size")
+      val page=Option.unless(r.wasNull())(size)
+      (readDraft(t,r),page)
+    }.getOrElse(stale)
     check(first>=0 && values.nonEmpty && first.toLong+values.size<=held.spec.pairCount,"invalid","invalid manifest metadata page")
     capacity(values.size<=PageRows)
     val canonical=ProjectionAttribute.canonical(values)
     capacity(canonical.iterator.map(pairRowBytes).sum<=PageBytes)
     val end=first+canonical.size
-    one(c,"SELECT count FROM pony_retrieval_mf_pair_pages WHERE namespace=? AND root=? AND first=?",ns,held.root,first)(_.getInt(1)) match {
+    pageSize match {
       case Some(size) => if(size!=values.size || pairs(held.root,first,end)!=canonical) conflict
       case None =>
         if(first!=held.next) conflict
@@ -540,7 +645,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   }
   private def requireComplete(draft: Draft): Unit = if(draft.next!=draft.spec.pairCount) unsealed()
   def applyDescription(t: DescriptionToken): ManifestHead = mutation {
-    chargeSwitch(); descriptionToken(t); val id=subject(t.source); live(id,t.incarnation); val held=loadDraft(id,t)
+    chargeSwitch(); descriptionToken(t); val id=subject(t.source); live(id,t.incarnation); val held=loadDraft(id,t,t.incarnation)
     val expected=held.spec.target match {
       case DescriptionTarget.Refresh(head) => head
       case _: DescriptionTarget.Install => throw RetrievalError("invalid","installation metadata is consumed by installStage")
@@ -588,26 +693,38 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     ()
   }
   private def retireDescription(id: String,epoch: Long,root: String): Unit = {
-    if(exec(c,"UPDATE pony_retrieval_mf_descriptions SET retired=true WHERE namespace=? AND root=? AND NOT retired",ns,root)==1)
-      enqueue(DescriptionWork,id,epoch,root)
+    exec(c,"""WITH retired AS (UPDATE pony_retrieval_mf_descriptions SET retired=true
+      WHERE namespace=? AND root=? AND NOT retired RETURNING root)
+      INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item) SELECT ?,?,?,?,root FROM retired""",
+      ns,root,ns,DescriptionWork,id,epoch)
+    ()
   }
   private def pinned(token: String): Boolean = one(c,"""SELECT 1 FROM pony_retrieval_mf_stages
     WHERE namespace=? AND parent_pin=? LIMIT 1""",ns,token)(_ => true).contains(true)
   private def releaseParent(id: String,epoch: Long,token: String): Unit = {
-    val retired=one(c,"SELECT retired FROM pony_retrieval_mf_stages WHERE namespace=? AND token=?",ns,token)(_.getBoolean(1))
-      .getOrElse(throw new IllegalStateException("missing pinned manifest parent"))
-    if(retired && !pinned(token)) enqueue(StageWork,id,epoch,token)
+    one(c,"""WITH parent AS MATERIALIZED (SELECT namespace,token,retired FROM pony_retrieval_mf_stages WHERE namespace=? AND token=?),
+      queued AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item)
+        SELECT p.namespace,?,?,?,p.token FROM parent p WHERE p.retired AND NOT EXISTS(
+          SELECT 1 FROM pony_retrieval_mf_stages child WHERE child.namespace=p.namespace AND child.parent_pin=p.token))
+      SELECT 1 FROM parent""",ns,token,StageWork,id,epoch)(_ => ()).getOrElse(throw new IllegalStateException("missing pinned manifest parent"))
   }
-  private def retireStage(id: String,epoch: Long,token: String): Unit = {
-    one(c,"UPDATE pony_retrieval_mf_stages SET retired=true WHERE namespace=? AND token=? AND NOT retired RETURNING description",ns,token)(_.getString(1)).foreach { root =>
-      retireDescription(id,epoch,root)
-      if(!pinned(token)) enqueue(StageWork,id,epoch,token)
-    }
+  private def retireStage(id: String,epoch: Long,token: String): Option[String] = {
+    // The RETURNING chain orders the stage, description, then queue changes. Retirement does not clear parent_pin.
+    one(c,"""WITH retired AS (UPDATE pony_retrieval_mf_stages SET retired=true
+        WHERE namespace=? AND token=? AND NOT retired RETURNING namespace,token,description),
+      description AS (UPDATE pony_retrieval_mf_descriptions d SET retired=true FROM retired s
+        WHERE d.namespace=s.namespace AND d.root=s.description AND NOT d.retired RETURNING d.namespace,d.root),
+      metadata_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item)
+        SELECT namespace,?,?,?,root FROM description RETURNING 1),
+      stage_work AS (INSERT INTO pony_retrieval_mf_queue(namespace,kind,source_id,epoch,item)
+        SELECT s.namespace,?,?,?,s.token FROM retired s CROSS JOIN (SELECT count(*) FROM metadata_work) m(n)
+        WHERE m.n>=0 AND NOT EXISTS(SELECT 1 FROM pony_retrieval_mf_stages child WHERE child.namespace=s.namespace AND child.parent_pin=s.token))
+      SELECT description FROM retired""",ns,token,DescriptionWork,id,epoch,StageWork,id,epoch)(_.getString(1))
   }
   def abandonDescription(t: DescriptionToken): Unit = mutation {
     descriptionToken(t); val id=subject(t.source)
     if(currentLife(id)==t.incarnation) {
-      val held=try Some(loadDraft(id,t)) catch { case e: RetrievalError if e.code=="stale-claim" => None }
+      val held=try Some(loadDraft(id,t,t.incarnation)) catch { case e: RetrievalError if e.code=="stale-claim" => None }
       held.foreach { draft =>
         if(draft.assigned.nonEmpty || current(id).exists(_.pin.metadataRevision==draft.root)) conflict
         retireDescription(id,t.incarnation.epoch,draft.root)
@@ -622,6 +739,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       held.foreach { _ =>
         if(pinned(t.id)) conflict
         retireStage(id,t.incarnation.epoch,t.id)
+        ()
       }
     }
   }
