@@ -141,7 +141,7 @@ private[manure] abstract class StoreTransferContract extends munit.FunSuite:
         _ <- Vector(TransferStep.Validated,TransferStep.Began,TransferStep.Retired,TransferStep.Piece,TransferStep.Verified,TransferStep.TransferredRoot,TransferStep.Completed).traverse_ { step =>
           for
             result <- run(config,to,found => if found == step then IO.raiseError(Interrupted) else IO.unit).attempt
-            _ <- IO(assert(result.left.toOption.contains(Interrupted)))
+            _ <- IO(assert(result.left.toOption.contains(Interrupted),s"interrupting at $step gave $result"))
             selected <- owner(config)
             (sourceBinding,retiredFor) <- sourceOwnership(config)
             state <- targetState(config,to)
