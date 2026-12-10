@@ -431,7 +431,7 @@ abstract class EmbeddingSpaceStartPostgresCases(adapter: StoreAdapter,form: Spac
     assertEquals(changed.continuations.values.map(_._1).toSet,Set(live.jobId))
   }}
 
-  test("CC.N12 (docs/drafts/20261206-0100-chronicle-embedding-change-count-spec.md, CC.R16): the two statements that a start sends for the retargeting, the selection with its lock and the one statement that retargets, are character for character their pinned texts, which were written once from the tree before the count's unit changed EmbeddingSpaceChange") { database { store =>
+  test("CC.N12 (docs/drafts/20261206-0100-chronicle-embedding-change-count-spec.md, CC.R16): the two statements that a start sends for the retargeting, the selection with its lock and the one statement that retargets, are character for character their pinned texts, which were written once from the tree before the count's unit changed EmbeddingSpaceChange; the statement's has since got one assignment, the retry number 0 of a job's row that the start writes again (the waiting rule's ruling 2)") { database { store =>
     val next=EmbeddingSpaceCases.space(store.config,"space-2")
     def pinned(name: String): String = java.nio.file.Files.readString(java.nio.file.Path.of("server/src/test/pinned/embedding-change",name))
     // The fixture's three owners target the profile of another space of the same annotation identity: the start selects

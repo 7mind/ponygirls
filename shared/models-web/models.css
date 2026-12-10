@@ -58,6 +58,11 @@
 .index-figures > .muted { margin-left: auto; }
 /* A count's sentence wraps where the card is narrower than it (the shared status keeps its text on one line). */
 .index-figures > .status { min-width: 0; white-space: normal; }
+/* The line under the counts that says what a dashboard's third count holds (models-client.js, APP_TEXT, `apartHint`),
+   in the page only while that count is above 0: as far under the counts as the bar is without it, and of the measure
+   of a notice's paragraph. */
+.index-hint { max-width: 960px; margin-bottom: var(--space-2); color: var(--text-muted); font-size: var(--text-xs); }
+.index-hint strong { font-weight: var(--weight-semibold); }
 /* A bar is an SVG: its segments are rectangles with width attributes, so no width is set through the CSSOM. */
 .models-bar { display: block; width: 100%; height: 8px; border-radius: var(--radius-full); overflow: hidden; }
 .models-bar .bar-track { fill: var(--bg-sunken); }

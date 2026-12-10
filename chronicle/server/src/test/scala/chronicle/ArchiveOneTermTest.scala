@@ -401,19 +401,28 @@ abstract class ArchiveOneTermCases(form: SpaceForm) extends munit.FunSuite {
     * with `tag:` kept its value. A digest that differs is printed with its expression. That tree's statements are of
     * vectors stored with each piece, so the case's store states the stored form `piece`, in the class of either
     * form: in a space of the form `text`, as a new database's is on this tree, the window of a term is another
-    * statement (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22). */
+    * statement (docs/drafts/20261205-2200-chronicle-distinct-vectors-spec.md, SV.R10, SV.R22).
+    *
+    * And since unit WR (the waiting rule, the owner's decision of 2026-12-09) one statement is not that tree's:
+    * [[IndexProfiles.visible]], the read of what the index shows the reader of a change of the embedding space,
+    * which a search by meaning sends before its pages (IndexProfiles.semantic). Its lateral `underway` has the
+    * fragment ` AND g.revision=s.revision AND j.annotation_retry_epoch=0` (IndexProfiles.asItStands), and it differs
+    * by nothing else. The eleven entries whose expression is searched by meaning, in the default mode or in
+    * `mode:semantic`, were taken again with it; the two of `mode:lexical` and the two without a text send no such
+    * statement and kept their values. With that fragment taken out of that one statement each of the fifteen is
+    * the digest that it was before the unit: every other statement is the one sent before terms. */
   private val oneItemTerms=List(
-    "needle" -> "df57f968f94a846c1a7d9c336db1323e6a9a49fdd32a6986dafed397925c3f6a",
-    "\"copper bridge\"" -> "119a234d2687d0e4234f86cf58c48d2ec188386576cf3f0e7c33a64f636cf30e",
-    "ArchiveIndex" -> "1e2e59ea81abeda2c3cb026571c2f9f00a881f99438387962dc6ef76ab152b4e",
-    "needle AND amber" -> "ea1ed22f38bca9d4e00d174ed921ea55f14d28a8879c654a4c6981ff9b41fc21",
-    "needle OR NOT amber" -> "c8131ef3ad36a51cb113b46115b728f81492a9999300be439e6e085638db5837",
-    "NOT needle" -> "06b6be0fb6a16257595fffeefb16ed6ccdb350a72572263d2b0ec6fba2912f24",
-    "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> "10463ce0956b4e94ecdad381b0cab696ea536e0959d7ade60c49def742ba48e2",
-    "\"->\" OR needle" -> "aa262160382ec8ad1c518aebaaa006df4e0e85f5d5a7212c052a9ceb2823a63f",
-    "which" -> "95a65434d143857d5810f9380573edd520a397105c5ad769534293a1dfa383bd",
-    "mode:semantic needle AND amber" -> "527e392bfda7f09d17dd31fca1b97486d0d007a1a1fc06de982c824c4b59c15d",
-    "mode:semantic NOT needle" -> "5bec6c5864e48408a640bd1ca8b47168cb40124391a3ef476313da48fcebc611",
+    "needle" -> "5c7628e7527d9e657bfdf20d93b458d2445d3f4a483f3a7b700d73e45a163f09",
+    "\"copper bridge\"" -> "4f6d6aa67621a552a1a9aa7b59b8a63c71bb373f297372f97230a9a346bfa84f",
+    "ArchiveIndex" -> "c2e2884da9d6c6e75a0c4137fd3722725c11724eece226ef8936d32059c6394e",
+    "needle AND amber" -> "f1f3e5f576a27146a070d1813c9f49364af1d6efc62747894cf763d7071872fb",
+    "needle OR NOT amber" -> "fb73ada4c45899f8adff4099070e087eda0b5a62876e3a01f2f384c72b77f95f",
+    "NOT needle" -> "cd230b47c25553c84468c89fa0a0fc1ad6ce9550ab601aca89423505195a7d89",
+    "(needle OR \"copper bridge\") AND project:project AND NOT tag:absent" -> "19e5f65a84d17bd1d3bbea4f61dc66c010583a561f59aab791aab8f9f501d9ea",
+    "\"->\" OR needle" -> "c1d7885783f264599d63ed27e74e9ce1fcbfa9b3775a881184d6a69bd9508473",
+    "which" -> "c2a48be0774c60b2e6eae1c0ff10fc31b8546c06274bf55bcc55246d9e2faae7",
+    "mode:semantic needle AND amber" -> "5f3a2c67adfc4cf5af03021a9f0c511fe789a8766624a6e17c6a9b2326fd5aaa",
+    "mode:semantic NOT needle" -> "275c695da6cdf25a107b12d68f7434ce62c561dcf83d721969cf8a8827807584",
     "mode:lexical needle AND amber" -> "3d051be77ca4dfcd8f0dd17c549e0121d2716040e17b90c65f8c438b031d8ccc",
     "mode:lexical (ne OR \"copper bridge\")" -> "1a82fa4b119b3b2027105616da79cdc3d4237fb160bc1df57e084055a4b410c6",
     "project:project" -> "de1f480997a76222a177a250467ac3db08f42dc7b272f60c374cad8a85f59478",
