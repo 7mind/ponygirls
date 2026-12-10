@@ -40,11 +40,14 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
         assert(!sent.exists(_.scanned), s"$what: no statement reads a collection without an index")
         sent
       }
-      val start = authority ++ List(read(staged), insert(staged), head)
+      // A root's start asks, before the job's staged generations, what its switch will write for the cohorts of its
+      // source: the source's members at the claim's target, by the members' index of source and epoch.
+      val start = authority ++ List(read(members), read(staged), insert(staged), head)
       // A version's start asks, after the job's staged generations, whether its claim must publish a root: whether
-      // its run is a cohort member's, by the members' index of job and run.
-      val versionStart = authority ++ List(read(staged), read(members), insert(staged), head)
-      val memberRun = "IXSCAN { job: 1, run: 1 }"
+      // its run is a cohort member's, by the members' index of job and run, and whether a member of its source
+      // waits for its retirement, by the index of source and epoch.
+      val versionStart = authority ++ List(read(staged), read(members), read(members), insert(staged), head)
+      val (memberRun, sourceMembers) = ("IXSCAN { job: 1, run: 1 }", "IXSCAN { source: 1, epoch: 1 }")
       val lastPassages = held ++ List(insert(passages), insert(spans), insert(generations), put(staged), head)
       val finals = held :+ read(passages)
       val made = source(storage)
@@ -53,12 +56,13 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
       cost("publishProblems, a root of 3 passages and 9 pieces",
         start ++ lastPassages ++ finals ++
           held ++ List(read(deltas), insert(pieces), insert(words), insert(vectors), insert(deltas), put(staged), head) ++
-          held ++ List(read(generations), read(deltas), put(generations), put("ch_sources"), put(published), insert(counts), remove(deltas), remove(staged), put("ch_jobs"), head))(
+          held ++ List(read(generations), read(deltas), read(members), put(generations), put("ch_sources"), put(published), insert(counts), remove(deltas), remove(staged), put("ch_jobs"), head))(
         assert(storage.publishProblems(first, rootRows(first, root))))
       cost("publishProblems, a claim whose job is Complete", authority :+ read(staged))(assert(!storage.publishProblems(first, rootRows(first, root))))
       cost("retire, a source whose switches left nothing", List(read(leftovers)))(storage.retire(first))
-      val asked = cost("publicationParent, a source without a later revision's claim", List(read("ch_sources"), read(members), read(generations), read("ch_revisions"), read(generations)))(assert(storage.publicationParent(first).nonEmpty))
-      assertEquals((asked(1).plan, asked(1).keys, asked(1).answered), (Some(memberRun), 0L, 0L), "the claim's run is no member's: asked by the members' index of job and run")
+      val asked = cost("publicationParent, a source without a later revision's claim", List(read("ch_sources"), read(members), read(members), read(generations), read("ch_revisions"), read(generations)))(assert(storage.publicationParent(first).nonEmpty))
+      assertEquals(List(asked(1), asked(2)).map(read => (read.plan, read.keys, read.answered)), List((Some(memberRun), 0L, 0L), (Some(sourceMembers), 0L, 0L)),
+        "the claim's run is no member's and its source has none: asked by the members' index of job and run, then by the one of source and epoch")
       appended(storage, made, 5)
       val next = claimed(storage)
       val grown = root.continued(pieces = 12, label = "next", relabel = true)
@@ -70,7 +74,7 @@ final class MongoPublicationCostsTest extends munit.FunSuite with MongoPublicati
           held ++ parent ++ List(read(vectors), read(pieces)) ++
           finals ++
           held ++ List(read(generations), read(pieces), read(deltas), insert(pieces), insert(words), insert(vectors), insert(deltas), put(staged), head) ++
-          held ++ List(read(generations), read(generations), read(generations), read(deltas), read(counts), read(published), put(generations), put("ch_sources"), put(published), put(counts), put(counts), insert(counts),
+          held ++ List(read(generations), read(generations), read(generations), read(deltas), read(counts), read(published), read(members), put(generations), put("ch_sources"), put(published), put(counts), put(counts), insert(counts),
             remove(deltas), put(leftovers), remove(staged), put("ch_jobs"), head))(
         assert(storage.publishProblems(next, written)))
       cost("retire, the pieces that a version wrote again", List(read(leftovers), read(leftovers), s"$words aggregate", remove(words), remove(vectors), read(vectors), remove(leftovers), head))(storage.retire(next))

@@ -182,12 +182,18 @@ private[mongodb] object Rebuilds {
   def requestKey(owner: String, request: UUID): String = Keys.of(Keys.text(owner), Keys.id(request))
   def memberKey(request: String, source: UUID): String = Keys.of(Keys.text(request), Keys.id(source))
   def uuid(collection: Collection, row: Stored, field: String): UUID = ContentRows.uuid(collection, field, row.text(field))
-  private def member(view: ReadUnit, source: UUID, target: OwnerTarget): Option[Stored] = if (target.epoch == 0L) None
-    else members.in(view).first(Query(Filters.and(Filters.eq("source", source.toString), Filters.eq("epoch", Doc.long(target.epoch)))))
-      .map(Stored(members.name, _)).filter(_.text("profile") == target.profile)
-  private def member(view: ReadUnit, claim: Claim): Option[Stored] = member(view, claim.sessionId, OwnerTarget(claim.profile, claim.targetEpoch))
-  def currentMember(view: ReadUnit, target: OwnerTarget, job: StoredJob): Boolean = target.profile == job.profile &&
-    member(view, job.source, target).exists(row => row.text("job") == job.id.toString && row.text("run") == job.run.toString)
+  /** Every member of the claim's source at the claim's target, its profile and its epoch. A rebuild gives a source
+    * one member, at the epoch that it moves its owner's target to. An owner's mass retry gives the source of each job
+    * that it renews one more at the owner's unchanged epoch, which can be 0: a source can have several at one epoch,
+    * and what a publication completes and retires is decided over all of them. */
+  private def membersAt(view: ReadUnit, claim: Claim): Vector[Stored] =
+    members.in(view).all(Query(Filters.and(Filters.eq("source", claim.sessionId.toString), Filters.eq("epoch", Doc.long(claim.targetEpoch)))))
+      .map(Stored(members.name, _)).filter(_.text("profile") == claim.profile)
+  /** Whether the job in its run is a member at its owner's target: the one member of that job and run stands at
+    * the target's epoch and profile. */
+  def currentMember(view: ReadUnit, target: OwnerTarget, job: StoredJob): Boolean = target.profile == job.profile && members.in(view)
+    .first(Query(Filters.and(Filters.eq("job", job.id.toString), Filters.eq("run", job.run.toString))).projected(ContentRows.only("epoch", "profile")))
+    .map(Stored(members.name, _)).exists(row => row.long("epoch") == target.epoch && row.text("profile") == target.profile)
   private def exact(row: Stored, claim: Claim): Boolean = row.text("job") == claim.jobId.toString && row.text("run") == claim.runId.toString
   private def retiring(row: Stored, claim: Claim): Boolean = !row.flag("retired") && row.int("revision") <= claim.revision
   // Exact run identity is independent of the target epoch, and is asked at every epoch: a rebuild's member stands
@@ -195,7 +201,7 @@ private[mongodb] object Rebuilds {
   // epoch, which is zero for an owner whose target nothing has moved.
   def exact(view: ReadUnit, claim: Claim): Boolean = members.in(view)
     .first(Query(Filters.and(Filters.eq("job", claim.jobId.toString), Filters.eq("run", claim.runId.toString))).projected(ContentRows.only("_id"))).nonEmpty
-  def requiresRoot(view: ReadUnit, claim: Claim): Boolean = exact(view, claim) || member(view, claim).exists(retiring(_, claim))
+  def requiresRoot(view: ReadUnit, claim: Claim): Boolean = exact(view, claim) || membersAt(view, claim).exists(retiring(_, claim))
 
   /** Keep aggregate rebuild history without retaining a purged source's cohort link. */
   def eraseSource(view: WriteUnit, source: UUID, bounds: UnitBounds): Boolean = members.in(view)
@@ -224,32 +230,50 @@ private[mongodb] object Rebuilds {
         Aggregates.`match`(Filters.and(Filters.in(Source, batch*), unretired)),
         Aggregates.group(s"$$$Source", Accumulators.sum(RetirementCount, Doc.long(1L))),
         Aggregates.sort(Doc(RetirementCount -> Doc.int(-1))), Aggregates.limit(1)), None)
+      // A rebuild gives each of its sources one member at its new epoch: that one is what the source's switch writes.
       largest.headOption.foreach(row =>
-        Publication.admitRetirement(Stored(GenerationDocs.collection.name, row).long(RetirementCount), limits, bounds))
+        Publication.admitRetirement(Stored(GenerationDocs.collection.name, row).long(RetirementCount), members = 1L, limits, bounds))
     }
 
-  def retiringPublications(view: ReadUnit, claim: Claim): Long =
-    if (member(view, claim).exists(retiring(_, claim))) GenerationDocs.collection.in(view).count(priorPublications(claim), None) else 0L
+  /** What [[published]] will write for the cohorts at the switch of the claim's publication, as far as it is known
+    * before the publication: `members`, the members of the claim's source that it completes or retires, and
+    * `publications`, the source's earlier publications, which it retires where one of those members waits for
+    * its retirement. */
+  final case class Retirement(members: Long, publications: Long)
+  private def completing(row: Stored, claim: Claim): Boolean = exact(row, claim) && !row.flag("completed")
+  def retirement(view: ReadUnit, claim: Claim): Retirement = {
+    val rows = membersAt(view, claim)
+    Retirement(rows.count(row => completing(row, claim) || retiring(row, claim)).toLong,
+      if (rows.exists(retiring(_, claim))) GenerationDocs.collection.in(view).count(priorPublications(claim), None) else 0L)
+  }
 
-  def published(view: ReadUnit, claim: Claim, root: Boolean): JobWrites = member(view, claim).fold(JobWrites.none) { row =>
-    val complete = exact(row, claim) && !row.flag("completed")
-    val retire = retiring(row, claim)
-    if (!complete && !retire) JobWrites.none
+  /** The cohorts' part of a switch, decided over every member of the claim's source at the claim's target.
+    * Completion is of the one member of the claim's job and run. Retirement is of the source: every member that
+    * still waits for it at the claim's revision or an earlier one is fulfilled by this publication, whichever job
+    * publishes, and where there is one the publication must be a root and the source's earlier publications are
+    * retired, once. Each member that is written is one document of the unit. */
+  def published(view: ReadUnit, claim: Claim, root: Boolean): JobWrites = {
+    val rows = membersAt(view, claim)
+    val completed = rows.filter(completing(_, claim)).map(_.id).toSet
+    val retired = rows.filter(retiring(_, claim)).map(_.id).toSet
+    val written = rows.filter(row => completed(row.id) || retired(row.id))
+    if (written.isEmpty) JobWrites.none
     else {
-      Check(!retire || root, "internal", "an explicit rebuild's publication is not a root of its lineage")
-      val older = if (retire) GenerationDocs.collection.in(view).all(Query(priorPublications(claim))
+      Check(retired.isEmpty || root, "internal", "an explicit rebuild's publication is not a root of its lineage")
+      val older = if (retired.nonEmpty) GenerationDocs.collection.in(view).all(Query(priorPublications(claim))
         .projected(ContentRows.only("_id", "format"))).map { doc =>
           val stored = Stored(GenerationDocs.collection.name, doc)
           ContentRows.uuid(GenerationDocs.collection, "_id", stored.id) -> stored.text("format")
         } else Vector.empty
-      JobWrites(1L + older.size * 2L, members.entries + older.size.toLong * retirementEntries, write => {
+      JobWrites(written.size + older.size * 2L, written.size.toLong * members.entries + older.size.toLong * retirementEntries, write => {
         older.foreach { (id, format) =>
           GenerationDocs.mark(write, id, format, retired = true)
           Leftovers.put(write, Leftover.Rebuilt(claim.sessionId, id))
         }
-        members.in(write).update(Filters.eq("_id", row.id), Doc("$set" -> Doc("completed" -> Doc.flag(complete || row.flag("completed")),
-          "retired" -> Doc.flag(retire || row.flag("retired")))))
-        ()
+        written.foreach { row =>
+          members.in(write).update(Filters.eq("_id", row.id), Doc("$set" -> Doc("completed" -> Doc.flag(completed(row.id) || row.flag("completed")),
+            "retired" -> Doc.flag(retired(row.id) || row.flag("retired")))))
+        }
       })
     }
   }
