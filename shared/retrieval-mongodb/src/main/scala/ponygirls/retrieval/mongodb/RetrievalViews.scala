@@ -345,7 +345,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
     }
   }
 
-  private def scopeOf(scope: RetrievalScope): RetrievalScopePlan = new RetrievalScopePlan(queries, index.ns, scope, unit, () => None)
+  private def scopeOf(scope: RetrievalScope): RetrievalScopePlan = new RetrievalScopePlan(queries, index.ns, scope, index.searchLimits.scopeCommandBytes, unit, () => None)
 
   /** Seek pages of identities, not payload. The continuation is independent of whether the local predicates match. */
   private def keysIn(scope: RetrievalScopePlan, clauses: Seq[BsonDocument], budget: SearchBudget): Iterator[Vector[String]] = {
@@ -388,11 +388,11 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   }
 
   def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
-    checkRule()
     RetrievalChecks(query.text.length <= RetrievalUnit.MaxQueryLength && query.offset >= 0 && query.limit >= 1, "invalid", "invalid retrieval query")
     val semantic = query.mode != RetrievalMode.Lexical
     RetrievalChecks(!semantic || query.offset < index.rankingLimit(query.mode), "invalid", "offset exceeds candidate ranking window")
     val scope = scopeOf(query.scope)
+    checkRule()
     def checkText(): Unit = RetrievalChecks(!query.text.contains('\u0000'), "invalid", "invalid retrieval query")
     val budget = new SearchBudget(index.searchLimits)
     if (!semantic) {
@@ -559,8 +559,8 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   def visible(query: RetrievalQuery, id: String): Boolean = visibleSource(query, id, None)
   def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = visibleSource(query, hit.id, Some(hit))
   private def visibleSource(query: RetrievalQuery, id: String, hit: Option[RetrievalHit]): Boolean = {
-    checkRule()
     val scope = scopeOf(query.scope)
+    checkRule()
     def scoped(found: SourceDoc => Boolean): Boolean = {
       sourceId(id)
       val key = keyOf(id)

@@ -57,6 +57,34 @@ final class MongoRankingSuite extends ServerSuite {
     }
   }
 
+  database.test("T2 and T3 refuse one oversized Boolean scope, not separate representable membership clauses") { db =>
+    val backend = new MongoBackend(db, db.store())
+    val index = new IndexUnderTest(backend.index("scope-command", None, 1, None))
+    val key = ControlledFixtures.field
+    val bytes = 9 * 1024 * 1024
+    val a = AttributeFilter.Equal(key, AttributeValue("a" * bytes))
+    val b = AttributeFilter.Equal(key, AttributeValue("b" * bytes))
+    val tooWide = AttributeFilter.Or(a, b)
+    val lexical = query(RetrievalMode.Lexical).copy(text = "alpha", filters = Vector(tooWide))
+    val values = ValuesQuery(lexical.scope, ValueCorpus.Heads, key, ValueOrder.ByValue, None, None, 1, ValuesBudget.Unrestricted)
+    val facets = FacetsQuery(lexical.scope, ValueCorpus.Heads, Vector(FacetField(0, key, 1)), ValuesBudget.Unrestricted)
+    def refused[A](work: => A): Unit =
+      assertEquals(intercept[RetrievalError](work).reason, Some(UnavailableReason.CapacityExceeded))
+    refused(index.search(lexical))
+    refused(index.read(_.visible(lexical, "source")))
+    refused(index.read(_.values(values)))
+    refused(index.read(_.facets(facets)))
+    refused(index.read(_.rank(ranked(lexical.scope, "alpha"), None)))
+    val request = membership(scope, "alpha")
+    val clause = request.clauses.head
+    refused(index.read(_.members(request.copy(scope = lexical.scope), ())((_, _) => ())))
+    refused(index.read(_.members(request.copy(clauses = Vector(clause.copy(filters = Vector(tooWide)))), ())((_, _) => ())))
+    index.put(source("source", "alpha", Set("reader")))
+    val clauses = Vector(a, b).map(filter => clause.copy(filters = Vector(AttributeFilter.Not(filter))))
+    val chosen = index.read(_.members(request.copy(clauses = clauses), Vector.empty[MemberRef])(_ :+ _))
+    assertEquals(chosen.flatMap(_.matches.map(_.clause)), Vector(0, 1))
+  }
+
   database.test("retained lexical evidence and membership reassemble postings split across chunk page batches") { db =>
     val backend = new MongoBackend(db, db.store())
     val namespace = "split-postings"

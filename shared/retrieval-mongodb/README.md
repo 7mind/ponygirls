@@ -315,7 +315,8 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
   owner's indexed edges. Each edge probes the reader's exact group edge by `_id`; the join keeps at most one
   witness for a source. No owner or group list is expanded in the request or assembled in a result document.
   Scope tests exact expiry and the optional set of source ids. Range tests use one raw value and simple collation;
-  the Boolean program evaluates shared steps once per source. Very wide predicates or preference lists use
+  the Boolean program evaluates shared steps once per source. T2 and T3 preflight one indivisible scope against the
+  same BSON command envelope (see below). Wide representable predicates or preference lists use
   bounded internal reads of source ids and one cursor over projected metadata per batch. Search holds one such
   identity page at a time (up to 128 keys) and measures both that page and its projected metadata against the
   same 64 MiB limit before fetching either response, after reader admission. Only scoped ids enter
@@ -386,7 +387,8 @@ must check the exact identity and admission for consumption as specified in T3. 
 
 | Resource | Bound and split strategy |
 |---|---|
-| BSON commands | Group up to 1,000 encoded `among` keys and at most 4 MiB of key characters per command; the T2 planner keeps at most 2 MiB of scope literals and 256 filter steps/roots in a command. Wider scope predicates are evaluated locally from projected metadata, and lexical plans are never sent as BSON. |
+| Indivisible scope command | `SearchLimits.scopeCommandBytes` (16 MiB in production): BSON size of the normalized standalone scope aggregate, including its scope and admission stages, UTF-8 literal bytes and a 1 KiB reserve for command metadata. The shared T2/T3 preflight excludes divisible `among` keys. Membership checks the shared scope and then each clause's conjunction with it separately, not the sum across clauses. Over the envelope is `unavailable/capacity-exceeded` before any read. |
+| Batched commands | Group up to 1,000 encoded `among` keys and at most 4 MiB of key characters per T3 command. Within the hard scope envelope, the T2 planner uses a smaller inline threshold (2 MiB each for principal and predicate literals, and 256 filter steps/roots); wider representable scopes use its bounded scan path. Exclusions and lexical plans are evaluated locally, and clauses share the source scan. |
 | BSON documents and cursor replies | MongoDB documents are at most 16 MiB. Identity seeks and keyed metadata reads return individual documents, not a joined array of sources. Chunk pages are at most 8 MiB in production (configurable up to 16 MiB); vector pages hold at most 64 vectors (about 1 MiB at 4,000 dimensions). MongoDB and the driver split reply packets into cursor batches. |
 | Total read bytes | `SearchLimits.bytes` (64 MiB in production) charges BSON documents returned by every T3 read, including identities, layout and admission replies, consent summaries, projections, postings, vectors and the fixed-size measure replies. Fixed replies are charged on arrival; a measured payload beyond the remaining budget is not fetched. This is a whole-call budget, not a cap on rows, owners or membership. |
 
@@ -550,7 +552,7 @@ own.
   - `MongoSearchSuite`: shared lexical rules and fusion against the in-memory index, the port's longest text,
     long-term equality and negation, search refusal at its read bounds, and ordering of equal candidates.
   - `MongoRankingSuite`: T3 reference-byte accounting without bodies, explicit-id batches with one global page and
-    fold, and exact matching of postings split across batches.
+    fold, the shared T2/T3 scope envelope, and exact matching of postings split across batches.
   - `MongoPagesSuite`: a head of several pages, a chunk cut over pages, a chunk of 9 MiB under the production bounds,
     split keys and analysis with admission charged, vectors in pages of their ordinals in any order of batches, a page deleted
     with its last name, calls that change nothing, send no write and declare nothing.

@@ -1,17 +1,21 @@
 package ponygirls.retrieval.mongodb
 
 import org.bson.{BsonDocument, BsonNull, BsonValue}
-import ponygirls.mongodb.{Doc, Reads, Stored}
+import ponygirls.mongodb.{Doc, MongoStore, Reads, Stored}
 import ponygirls.retrieval.{RetrievalChecks, RetrievalError, UnavailableReason}
 
-private[mongodb] final case class SearchLimits(candidates: Int, bytes: Long) {
+private[mongodb] final case class SearchLimits(candidates: Int, bytes: Long, scopeCommandBytes: Int) {
   RetrievalChecks(candidates >= 1 && candidates <= SearchLimits.MaxCandidates && bytes >= 1 && bytes <= SearchLimits.MaxBytes,
     "config", "invalid MongoDB retrieval search bounds")
+  RetrievalChecks(scopeCommandBytes >= 1 && scopeCommandBytes <= SearchLimits.MaxScopeCommandBytes,
+    "config", "invalid MongoDB scope command bound")
 }
 private[mongodb] object SearchLimits {
   val MaxCandidates = 32768
   val MaxBytes = 64L * 1024 * 1024
-  val production: SearchLimits = SearchLimits(MaxCandidates, MaxBytes)
+  val MaxScopeCommandBytes: Int = MongoStore.DocumentBytes
+  def apply(candidates: Int, bytes: Long): SearchLimits = SearchLimits(candidates, bytes, MaxScopeCommandBytes)
+  val production: SearchLimits = SearchLimits(MaxCandidates, MaxBytes, MaxScopeCommandBytes)
 }
 
 private[mongodb] final class SearchBudget(limits: SearchLimits) {

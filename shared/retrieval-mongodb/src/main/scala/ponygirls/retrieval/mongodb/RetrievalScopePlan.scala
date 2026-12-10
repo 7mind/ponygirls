@@ -1,6 +1,6 @@
 package ponygirls.retrieval.mongodb
 
-import org.bson.{BsonDocument, BsonValue}
+import org.bson.{BsonDocument, BsonMaximumSizeExceededException, BsonValue}
 import ponygirls.mongodb.{Doc, Query, ReadUnit, Reads, Stored}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.AttributeFilter.{Equal, Leaf, Range, Step}
@@ -10,9 +10,9 @@ import scala.concurrent.duration.FiniteDuration
 /** A pipeline over current source metadata. Exceptionally wide predicates are evaluated during a bounded
   * scan instead of embedding an oversized BSON command. Admission joins always run in MongoDB. */
 private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: String, scope: RetrievalScope,
-  within: () => Option[FiniteDuration], readerEnabled: String => Boolean) {
-  def this(queries: RetrievalQueries, ns: String, scope: RetrievalScope, unit: ReadUnit, within: () => Option[FiniteDuration]) =
-    this(queries, ns, scope, within, key => unit.in(MongoRetrieval.AdmissionAccounts).first(Query.id(key).copy(within = within())).nonEmpty)
+  commandBytes: Int, within: () => Option[FiniteDuration], readerEnabled: String => Boolean) {
+  def this(queries: RetrievalQueries, ns: String, scope: RetrievalScope, commandBytes: Int, unit: ReadUnit, within: () => Option[FiniteDuration]) =
+    this(queries, ns, scope, commandBytes, within, key => unit.in(MongoRetrieval.AdmissionAccounts).first(Query.id(key).copy(within = within())).nonEmpty)
 
   import RetrievalScopePlan.*
 
@@ -28,24 +28,25 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
   private val now = Moment.code(scope.now)
   private val program = AttributeFilter.compile(scope.filters)
   private val basic = Vector(queries.namespace, Doc("eligible" -> Doc.flag(true)), Doc("head.id" -> Exists), queries.unexpired(now)) ++
-    Option.when(!scope.includeArchived)(Doc("archived" -> Doc.flag(false))) ++ scope.among.map(ids => queries.keyed(ids.values.map(Keys.source(ns, _))))
-
-  private val embeddedPrincipals = fits(principals.iterator)
-  private val audience = Option.when(principals.nonEmpty && embeddedPrincipals)(Doc("audience" -> Doc("$in" -> Doc.texts(principals))))
-  private val embeddedProgram = program.steps.size <= ProgramStages && program.roots.size <= ProgramStages && fits(program.steps.iterator.flatMap {
-    case Step.Atom(Equal(_, value)) => Iterator.single(value.value)
-    case Step.Atom(Range(_, from, to)) => (from.iterator ++ to.iterator).map(_.value)
-    case _ => Iterator.empty
-  })
-  val local: Boolean = !embeddedProgram || !embeddedPrincipals
-  private val stages = if (!embeddedProgram) Vector.empty else if (scope.filters.forall(_.isInstanceOf[Equal])) Vector.empty else {
+    Option.when(!scope.includeArchived)(Doc("archived" -> Doc.flag(false)))
+  private val joined = reader.toVector.flatMap(admission)
+  private val direct = scope.filters.forall(_.isInstanceOf[Equal])
+  private val equalFilters = if (direct) scope.filters.distinct.collect { case equal: Equal => equal } else Vector.empty
+  private def programOperands: Iterator[String] = program.steps.iterator.collect { case Step.Atom(leaf) => leaf }.flatMap(operands)
+  private def filterOperands: Iterator[String] = if (direct) equalFilters.iterator.flatMap(operands) else programOperands
+  private def audience(operand: String => String): Option[BsonDocument] = Option.when(principals.nonEmpty)(
+    Doc("audience" -> Doc("$in" -> Doc.texts(principals.iterator.map(operand).toVector))))
+  private def equalities(operand: String => String): Vector[BsonDocument] = equalFilters.map { case Equal(key, value) =>
+    Doc("attributes" -> Doc("$elemMatch" -> Doc("k" -> Doc.text(key.value), "v" -> Doc.text(operand(value.value)))))
+  }
+  private def stages(operand: String => String): Vector[BsonDocument] = if (direct) Vector.empty else {
     def ref(n: Int): BsonValue = {
       val result = Doc.text(s"$$scope${math.abs(n)}")
       if (n < 0) call("$not", result) else result
     }
     val steps = program.steps.zipWithIndex.map { (step, index) =>
       val predicate = step match {
-        case Step.Atom(leaf) => atom(leaf)
+        case Step.Atom(leaf) => atomWith(leaf, operand)
         case Step.Both(left, right) => call("$and", ref(left), ref(right))
         case Step.Either(left, right) => call("$or", ref(left), ref(right))
       }
@@ -53,14 +54,38 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
     }
     steps :+ matching(Doc("$expr" -> call("$and", program.roots.map(ref)*)))
   }
-  private val equalities = if (embeddedProgram && scope.filters.forall(_.isInstanceOf[Equal])) scope.filters.distinct.collect { case Equal(key, value) =>
-    Doc("attributes" -> Doc("$elemMatch" -> Doc("k" -> Doc.text(key.value), "v" -> Doc.text(value.value))))
-  } else Vector.empty
 
+  private val embeddedPrincipals = fits(principals.iterator)
+  private val embeddedProgram = program.steps.size <= ProgramStages && program.roots.size <= ProgramStages && fits(programOperands)
+  val local: Boolean = !embeddedProgram || !embeddedPrincipals
+
+  // Ordinary embedded scopes are below 4 MiB of operands plus bounded structure. For a wide scope (or a
+  // stricter configured bound), measure the complete normalized BSON template without serializing large strings.
+  if (local || commandBytes != SearchLimits.MaxScopeCommandBytes) {
+    val blank: String => String = _ => ""
+    val predicate = matching(queries.all(basic ++ audience(blank) ++ equalities(blank)))
+    val command = Doc("aggregate" -> Doc.text(MongoRetrieval.Sources), "pipeline" -> Doc.array(Vector(predicate) ++ joined ++ stages(blank)),
+      "cursor" -> Doc(), "maxTimeMS" -> Doc.long(0L))
+    val framing = try Encoded.bytes(command) catch {
+      case _: BsonMaximumSizeExceededException => throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+    }
+    var bytes = framing.toLong + CommandMetadataBytes
+    def fitsCommand(text: String): Boolean = {
+      bytes += Encoded.utf8(text)
+      bytes <= commandBytes
+    }
+    if (bytes > commandBytes || !(principals.iterator ++ filterOperands).forall(fitsCommand))
+      throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+  }
+
+  private val among = scope.among.map(ids => queries.keyed(ids.values.map(Keys.source(ns, _))))
+  private val embedded = basic ++ among ++ (if (embeddedPrincipals) audience(identity) else None) ++
+    (if (embeddedProgram) equalities(identity) else Vector.empty)
+  private val embeddedStages = if (embeddedProgram) stages(identity) else Vector.empty
   private lazy val enabled = reader.forall(readerEnabled)
   def pipeline(clauses: Seq[BsonDocument]): Vector[BsonDocument] =
     if (!enabled) Vector(matching(queries.keyed(Vector.empty)))
-    else Vector(matching(queries.all(basic ++ audience ++ equalities ++ clauses))) ++ reader.toVector.flatMap(admission) ++ stages
+    else Vector(matching(queries.all(embedded ++ clauses))) ++ joined ++ embeddedStages
 
   val localFields: Vector[String] = Vector.empty ++ Option.when(!embeddedPrincipals)("audience") ++ Option.when(!embeddedProgram)("attributes")
   def accepts(stored: Stored): Boolean =
@@ -133,6 +158,7 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
 
 private[mongodb] object RetrievalScopePlan {
   private val ProgramStages = 256
+  private val CommandMetadataBytes = 1024L
   private val LiteralBytes = 2L * 1024 * 1024
   private val LocalOperandBytes = 8L * 1024 * 1024
   private val LiteralOverhead = 32
@@ -163,14 +189,16 @@ private[mongodb] object RetrievalScopePlan {
       from.forall(AttributeValue.byteOrder.lteq(_, value)) && to.forall(AttributeValue.byteOrder.lteq(value, _))))
   }
 
-  private def atom(leaf: Leaf): BsonValue = {
+  private def atom(leaf: Leaf): BsonValue = atomWith(leaf, identity)
+  private def atomWith(leaf: Leaf, operand: String => String): BsonValue = {
     def has(key: AttributeKey, tests: Vector[BsonValue]): BsonValue =
       call("$anyElementTrue", Doc("$map" -> Doc("input" -> Doc.text("$attributes"), "in" ->
         call("$and", (call("$eq", Doc.text("$$this.k"), literal(key.value)) +: tests)*))))
     val value = Doc.text("$$this.v")
     leaf match {
-      case Equal(key, expected) => has(key, Vector(call("$eq", value, literal(expected.value))))
-      case Range(key, from, to) => has(key, from.map(x => call("$gte", value, literal(x.value))).toVector ++ to.map(x => call("$lte", value, literal(x.value))))
+      case Equal(key, expected) => has(key, Vector(call("$eq", value, literal(operand(expected.value)))))
+      case Range(key, from, to) => has(key, from.map(x => call("$gte", value, literal(operand(x.value)))).toVector ++
+        to.map(x => call("$lte", value, literal(operand(x.value)))))
     }
   }
 

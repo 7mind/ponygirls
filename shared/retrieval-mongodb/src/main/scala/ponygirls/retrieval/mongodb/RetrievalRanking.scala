@@ -142,6 +142,10 @@ private[mongodb] final class RetrievalRanking(index: MongoRetrieval, unit: ReadU
       val filters = new MemberFilters(request.scope.filters +: request.clauses.map(_.filters))
       val heads = request.corpus == ValueCorpus.Heads
       val scan = new RankingScan(index, unit, views, request.scope.copy(filters = Vector.empty), time)
+      scan.checkScope(request.scope)
+      request.clauses.iterator.filter(_.filters.nonEmpty).foreach { clause =>
+        scan.checkScope(request.scope.copy(filters = request.scope.filters ++ clause.filters))
+      }
       scan.checkRule()
       val selected = if (clauses.isEmpty) Iterator.empty else scan.selected(!heads, None, filters.keys, request.sourceOrder)
       val found = selected.flatMap { (row, source) =>

@@ -17,8 +17,11 @@ private[mongodb] final class RankingScan(index: MongoRetrieval, unit: ReadUnit, 
   private val budget = new SearchBudget(index.searchLimits)
   private val queries = index.queries
   private val sources = unit.in(Sources)
-  private val plan = new RetrievalScopePlan(queries, index.ns, scope.copy(among = None), () => within(), key =>
-    first(unit.in(AdmissionAccounts), Query.id(key).projected(Doc("_id" -> Doc.int(1)))).nonEmpty)
+  private val plan = scopePlan(scope)
+  private def scopePlan(selection: RetrievalScope): RetrievalScopePlan =
+    new RetrievalScopePlan(queries, index.ns, selection.copy(among = None), index.searchLimits.scopeCommandBytes, () => within(), key =>
+      first(unit.in(AdmissionAccounts), Query.id(key).projected(Doc("_id" -> Doc.int(1)))).nonEmpty)
+  def checkScope(selection: RetrievalScope): Unit = time.run { scopePlan(selection); () }
 
   private def within(): Option[FiniteDuration] = time.remainingNanos.map { nanos =>
     // maxTimeMS has millisecond granularity; zero would remove the caller's server bound.
