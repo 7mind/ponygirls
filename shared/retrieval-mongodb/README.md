@@ -347,6 +347,61 @@ MongoDB may visit internally. Server scans still have the runtime's statement an
   The caller's time is checked after every read: a read that arrives late, successful or not, refuses
   `unavailable/deadline-exceeded` and returns no page.
 
+## Ranking and membership
+
+`rank` and `members` use the caller's transaction, including its earlier writes. They check the layout and the
+namespace rule (two point reads, or a third to confirm an unbound namespace is empty). They use the T2 scope planner
+and, for reader scope, one enabled-account point read plus its indexed admission joins. The seek scans at most 128
+source keys per result batch, then projects metadata for those keys in a separate batch. Scope tests use the current
+head, even when the answer names an older publication. Consent uses the selected head's or publication's owners:
+a lookup returns at most one preference summary per source from the same snapshot. No owner list travels in a command.
+Local scope rules and clause predicates are resolved before the source's chunks can enter any cut or count.
+
+- **Lexical rank** scans the scoped heads' chunk identities and lexical postings in manifest order. It retains the
+  best evidence per source and the global prefix needed by the requested page. For `BoundedPieces` it also retains
+  the order restricted to each source's first eight matches, used only above 200,000 exact matches. The exact
+  source total is independent of either cut.
+- **Semantic rank** reads the scoped, compatible publications' vector and chunk pages. It computes cosine from the
+  stored binary32 components in binary64, then makes one global chunk or source window. A completed scan checks
+  the expected ordinals from the installed manifest, independently of the vectors returned. A missing or unreadable
+  required vector refuses `unavailable/incomplete`; there is no retry or refill. `legRows` is measured before exclusions.
+- **Hybrid rank** uses the same vector scan and an independent global word chunk window over the requested reach.
+  The scan reads incompatible publication postings only for an effective plan with `Every`; it never reads a draft
+  as a publication. The bounded word probe stops at its 10,001st exact match, discards the word window then, and
+  still evaluates the plan on vector finalists. Both cuts precede exclusions, and one fusion of the surviving union
+  ranks compatible word-only candidates by their actual distances too. Evidence comes from that union, never a
+  second per-source search.
+- **Membership** reads chunk identities and postings of the chosen corpus, not vectors. One shared filter program
+  evaluates scope and all clause filters on current attributes. The page scan finds the lowest ordinal for each
+  eligible clause and tests head-wide or per-chunk vetoes as appropriate. It orders all matched refs by the requested
+  source key and folds them only after the scan succeeds.
+
+A source-key batch costs two aggregates (measure, fetch) and its metadata batch two more; the terminal empty seek
+costs just a measure. Chunk and vector pages are read in batches of eight pages per collection per source, each with
+one measure and one fetch when nonempty. Split posting slices are assembled across batches. All cuts, ranks and
+returned pages compare by the requested source order (`Encoded` or `Utf8`), ordinal and chunk id after the primary
+score or distance. Internal seeks use the physical `_id` order, never a per-batch ranking cut. No bodies or provenance
+are read. Refs name the selected version and, for installations, its pin. They are not delivery authority; callers
+must check the exact identity and admission for consumption as specified in T3. There is no hydration API.
+
+| Resource | Bound and split strategy |
+|---|---|
+| BSON commands | Group up to 1,000 encoded `among` keys and at most 4 MiB of key characters per command; the T2 planner keeps at most 2 MiB of scope literals and 256 filter steps/roots in a command. Wider scope predicates are evaluated locally from projected metadata, and lexical plans are never sent as BSON. |
+| BSON documents and cursor replies | MongoDB documents are at most 16 MiB. Identity seeks and keyed metadata reads return individual documents, not a joined array of sources. Chunk pages are at most 8 MiB in production (configurable up to 16 MiB); vector pages hold at most 64 vectors (about 1 MiB at 4,000 dimensions). MongoDB and the driver split reply packets into cursor batches. |
+| Total read bytes | `SearchLimits.bytes` (64 MiB in production) charges BSON documents returned by every T3 read, including identities, layout and admission replies, consent summaries, projections, postings, vectors and the fixed-size measure replies. Fixed replies are charged on arrival; a measured payload beyond the remaining budget is not fetched. This is a whole-call budget, not a cap on rows, owners or membership. |
+
+An indivisible row beyond read capacity, or a scan beyond its total read byte budget, refuses
+`unavailable/capacity-exceeded`, with no partial result. Neither the ordinary search candidate cap nor the runtime's
+25,000-document and 100,000-entry writing-unit budgets bound a T3 read. Actual transaction failures keep their store
+classification. No fields or indexes are added to layout 2; ordinary `search` uses its original path and bounds.
+
+For `Within`, each read asks for the smaller of `ReadUnit.statementLimit` and the remaining caller time (whole
+milliseconds), and the runtime also clips this to its remaining unit time. No read is sent with less than one
+millisecond left. MongoDB only enforces `maxTimeMS` at server interrupt points; it excludes wire time and cannot
+shorten the driver's socket wait or preempt local evaluation, sorting or a caller's fold callback. Time is checked
+after each read and during the local scan and fold: a late success or failure is `unavailable/deadline-exceeded`.
+`StoreDefault` uses the ordinary runtime bounds.
+
 ## Account-controlled indexing: the preference documents
 
 An account-controlled index reads, and never writes, documents that `shared/service-auth-mongodb` writes **in units
@@ -365,16 +420,17 @@ of the same store**. Pass `MongoAccounts.preferenceDocuments(service, policy)` t
   and `override` are both null, leaves the choice to the service's default; a missing document's epoch is 0.
 - **A document that is not as stated** (a choice or an override that is neither a boolean nor null, an epoch that is
   no 64-bit integer or is below 0, a field that is missing) fails the call that reads it `stored-row`: a call about
-  one source where the document is an owner's, a statement over many sources whoever's it is. It is never read as a
-  default, and it neither hides a source nor shows one.
+  one source where the document is an owner's, or an ordinary search, claim look or index-state query whoever's
+  it is. Ranking and membership check the preference documents they join. A malformed preference is never read
+  as a default.
 - The fence of a claim is the sum of its source's owners' epochs: a change of a preference, even back, ends the
   claims taken before it.
 - The preferences are read in the unit that asks, at each call, and nothing of them is kept: one committed before the
   unit's state decides, one committed later does not, and what the unit itself wrote before the call is read with it.
-  A call about one source reads its owners' documents by their `_id`s. A statement over many sources (a query, the
-  state of the index, a claim) is preceded by one read of every preference document, by the range of `_id`s that
-  begin with `prefix`; it then carries the accounts that decide against the default as a list. Its cost grows with
-  the accounts that have a document (not measured with many).
+  A call about one source reads its owners' documents by their `_id`s. An ordinary search, claim look or index-state
+  query is preceded by one read of every preference document, by the range of `_id`s that begin with `prefix`;
+  it then carries the accounts that decide against the default as a list. Its cost grows with the accounts that
+  have a document (not measured with many). Ranking and membership use the scoped owner lookup described above.
 
 A preference changes nothing that is stored. A head projected while an owner refuses is parked: its chunks are
 written as any head's, `indexed` stays the head before it, and once every owner allows it is found by its words as it
@@ -493,6 +549,8 @@ own.
 - **What only this store has:**
   - `MongoSearchSuite`: shared lexical rules and fusion against the in-memory index, the port's longest text,
     long-term equality and negation, search refusal at its read bounds, and ordering of equal candidates.
+  - `MongoRankingSuite`: T3 reference-byte accounting without bodies, explicit-id batches with one global page and
+    fold, and exact matching of postings split across batches.
   - `MongoPagesSuite`: a head of several pages, a chunk cut over pages, a chunk of 9 MiB under the production bounds,
     split keys and analysis with admission charged, vectors in pages of their ordinals in any order of batches, a page deleted
     with its last name, calls that change nothing, send no write and declare nothing.

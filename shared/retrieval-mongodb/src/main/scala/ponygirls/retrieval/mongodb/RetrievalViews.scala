@@ -45,8 +45,9 @@ private[mongodb] final case class Due(key: String, source: SourceDoc, job: JobDo
 /** The calls of the index that write nothing, over a unit of the store that reads: one state for all of them, the
   * unit's own, at the unit's one instant. */
 private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) extends RetrievalReads {
-  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
-  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+  def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = new RetrievalRanking(index, unit, this).rank(request, vector)
+  def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A =
+    new RetrievalRanking(index, unit, this).members(request, initial)(append)
 
   import MongoRetrieval.{Chunks, Sources, Vectors}
   protected val queries: RetrievalQueries = index.queries
@@ -66,7 +67,7 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   protected def source(key: String): Option[SourceDoc] = sources.get(key).map(found => SourceDoc.of(Stored(Sources, found)))
   /** `keys` in runs that one statement names: at most [[RetrievalViews.KeysPerStatement]] of them and
     * [[RetrievalViews.KeyBytesPerStatement]] of their letters, a key longer than that alone. */
-  protected def runs(keys: Iterable[String]): Vector[Vector[String]] = {
+  private[mongodb] def runs(keys: Iterable[String]): Vector[Vector[String]] = {
     val out = Vector.newBuilder[Vector[String]]
     var run = Vector.newBuilder[String]
     var (count, letters) = (0, 0L)

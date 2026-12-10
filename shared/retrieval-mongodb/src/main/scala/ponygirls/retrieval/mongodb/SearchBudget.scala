@@ -2,7 +2,7 @@ package ponygirls.retrieval.mongodb
 
 import org.bson.{BsonDocument, BsonNull, BsonValue}
 import ponygirls.mongodb.{Doc, Reads, Stored}
-import ponygirls.retrieval.{RetrievalChecks, RetrievalError}
+import ponygirls.retrieval.{RetrievalChecks, RetrievalError, UnavailableReason}
 
 private[mongodb] final case class SearchLimits(candidates: Int, bytes: Long) {
   RetrievalChecks(candidates >= 1 && candidates <= SearchLimits.MaxCandidates && bytes >= 1 && bytes <= SearchLimits.MaxBytes,
@@ -20,6 +20,26 @@ private[mongodb] final class SearchBudget(limits: SearchLimits) {
   def probe: Int = limits.candidates + 1
   def check(count: Long): Unit = if (count > limits.candidates) exceeded("candidate")
 
+  private def consume(bytes: Long, refuse: => Nothing): Unit = {
+    if (bytes > limits.bytes - read) refuse
+    read += bytes
+  }
+  private def capacity: Nothing = throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
+
+  /** The layout and reader checks return only fixed metadata or one bounded key. */
+  def account(row: BsonDocument): Unit = consume(Encoded.bytes(row), capacity)
+
+  /** T3 uses the same BSON byte measure, including the summary itself; its windows and exact counts are
+    * not limited by the ordinary search's candidate probe. `read` checks the remaining time on each command. */
+  def fetchRank(from: Reads, rows: Seq[BsonDocument])(read: Seq[BsonDocument] => Vector[BsonDocument]): Vector[BsonDocument] = {
+    val totals = Doc("_id" -> BsonNull.VALUE, "bytes" -> Doc("$sum" -> Doc("$bsonSize" -> Doc.text("$$ROOT"))))
+    read(rows :+ Doc("$group" -> totals)).headOption.fold(Vector.empty[BsonDocument]) { raw =>
+      account(raw)
+      consume(Fields.number(Stored(from.name, raw), "bytes").longValue, capacity)
+      read(rows)
+    }
+  }
+
   /** Ask for one fixed-size summary of the projected response before asking for the response itself. Both
     * statements run in the same unit: no bytes of a rejected payload have to fit in the driver's buffer. */
   def admit(from: Reads, rows: Seq[BsonDocument], candidates: Option[BsonValue]): Unit = {
@@ -29,8 +49,7 @@ private[mongodb] final class SearchBudget(limits: SearchLimits) {
       val size = Stored(from.name, raw)
       candidates.foreach(_ => check(Fields.number(size, "candidates").longValue))
       val bytes = Fields.number(size, "bytes").longValue
-      if (bytes > limits.bytes - read) exceeded("read byte")
-      read += bytes
+      consume(bytes, exceeded("read byte"))
     }
   }
   def fetch(from: Reads, rows: Seq[BsonDocument], candidates: Option[BsonValue]): Vector[BsonDocument] = {

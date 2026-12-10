@@ -9,7 +9,11 @@ import scala.concurrent.duration.FiniteDuration
 
 /** A pipeline over current source metadata. Exceptionally wide predicates are evaluated during a bounded
   * scan instead of embedding an oversized BSON command. Admission joins always run in MongoDB. */
-private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: String, scope: RetrievalScope, unit: ReadUnit, within: () => Option[FiniteDuration]) {
+private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: String, scope: RetrievalScope,
+  within: () => Option[FiniteDuration], readerEnabled: String => Boolean) {
+  def this(queries: RetrievalQueries, ns: String, scope: RetrievalScope, unit: ReadUnit, within: () => Option[FiniteDuration]) =
+    this(queries, ns, scope, within, key => unit.in(MongoRetrieval.AdmissionAccounts).first(Query.id(key).copy(within = within())).nonEmpty)
+
   import RetrievalScopePlan.*
 
   private val (principals, reader) = scope.admission match {
@@ -53,9 +57,7 @@ private[mongodb] final class RetrievalScopePlan(queries: RetrievalQueries, ns: S
     Doc("attributes" -> Doc("$elemMatch" -> Doc("k" -> Doc.text(key.value), "v" -> Doc.text(value.value))))
   } else Vector.empty
 
-  private lazy val enabled = reader.forall { key =>
-    unit.in(MongoRetrieval.AdmissionAccounts).first(Query.id(key).copy(within = within())).nonEmpty
-  }
+  private lazy val enabled = reader.forall(readerEnabled)
   def pipeline(clauses: Seq[BsonDocument]): Vector[BsonDocument] =
     if (!enabled) Vector(matching(queries.keyed(Vector.empty)))
     else Vector(matching(queries.all(basic ++ audience ++ equalities ++ clauses))) ++ reader.toVector.flatMap(admission) ++ stages
@@ -147,7 +149,7 @@ private[mongodb] object RetrievalScopePlan {
   def matching(filter: BsonDocument): BsonDocument = Doc("$match" -> filter)
   def keep(fields: String*): BsonDocument = Doc("$project" -> Doc(fields.map(_ -> Doc.int(1))*))
 
-  private def attributeKey(leaf: Leaf): AttributeKey = leaf match {
+  def attributeKey(leaf: Leaf): AttributeKey = leaf match {
     case Equal(key, _) => key
     case Range(key, _, _) => key
   }
@@ -155,7 +157,7 @@ private[mongodb] object RetrievalScopePlan {
     case Equal(_, value) => Iterator.single(value.value)
     case Range(_, from, to) => (from.iterator ++ to.iterator).map(_.value)
   }
-  private def leafHolds(leaf: Leaf, attributes: Map[AttributeKey, Vector[AttributeValue]]): Boolean = leaf match {
+  def leafHolds(leaf: Leaf, attributes: Map[AttributeKey, Vector[AttributeValue]]): Boolean = leaf match {
     case Equal(key, value) => attributes.get(key).exists(_.contains(value))
     case Range(key, from, to) => attributes.get(key).exists(_.exists(value =>
       from.forall(AttributeValue.byteOrder.lteq(_, value)) && to.forall(AttributeValue.byteOrder.lteq(value, _))))
