@@ -34,10 +34,18 @@ enum ManifestMode {
 final case class ManifestDescription(attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds])
 
 /** Bind a stage to an exact namespace, incarnation, expected head and metadata, authority, rule and vector form.
+  * `contentDigest` is the declared StageProgress digest over the entire immutable logical version. To replace a
+  * failed attempt, name its exact token in `replaces`; the same specification recovers the new token on replay.
   * `parent` is optional and is only used by the carried-range extension. */
 final case class StageSpec(source: String,incarnation: Incarnation,version: String,expected: Option[ManifestHead],
   authority: ManifestAuthority,rule: RuleId,mode: ManifestMode,chunkCount: Int,description: ManifestDescription,
-  owners: Set[String],admissionOwner: Option[String],parent: Option[ManifestPin])
+  owners: Set[String],admissionOwner: Option[String],parent: Option[ManifestPin],contentDigest: String,replaces: Option[StageToken])
+
+/** A bounded metadata root for an unchanged head. `header.attributes` must be empty; append canonical pair pages. */
+final case class DescriptionSpec(source: String,incarnation: Incarnation,expected: ManifestHead,request: String,
+  header: ManifestDescription,pairCount: Int)
+/** Request identity and target guard for one independently prepared metadata root. */
+final case class DescriptionToken(namespace: String,source: String,incarnation: Incarnation,request: String)
 
 /** Store-issued stage identity. Use the same specification to recover a begin whose outcome is unknown. */
 final case class StageToken(namespace: String,source: String,incarnation: Incarnation,version: String,id: String)

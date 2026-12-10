@@ -24,7 +24,8 @@ trait IndexingAllowance {
   * indexes of one database do: an index with another profile (a restart with another embedding space or corpus
   * policy), or an account-controlled index over rows written by one that was not. `candidatesPerLeg`: the candidate
   * window of a leg of a semantic or hybrid query. `indexing`: the accounts' preferences; None for an index that is
-  * not account-controlled. `clock`: the store's clock, which measures leases and the expiry of a claimed source.
+  * not account-controlled. Account-controlled Manifest uses a root-bound [[MemoryRetrieval.ManifestPolicy]] instead.
+  * `clock`: the store's clock, which measures leases and expiry.
   * A query's id prefixes (`RetrievalQuery.under`) are ignored: every query reads every source of the namespace.
   *
   * Where it differs from PostgreSQL, and what therefore stays in the PostgreSQL-only suites:
@@ -37,7 +38,7 @@ trait IndexingAllowance {
   *    time: lock waits, a claim that skips a source another transaction holds, and a lease that ends during a
   *    publication do not occur. No unit fails by the store itself: none is too long or too large, none meets another
   *    writer, and no outcome is unknown.
-  *  - Preferences. An account-controlled index asks `indexing` at each use, also within one call: a preference that
+  *  - Direct preferences. An account-controlled Direct index asks `indexing` at each use, also within one call: a preference that
   *    changes while a call runs can decide one part of its answer and not another (the hits and the `pending` of one
   *    `search`), which the port does not allow. `values` and `facets` instead fence observed preferences before delivery.
   *    PostgreSQL reads preferences in the statement that answers.
@@ -46,21 +47,30 @@ trait IndexingAllowance {
   *    generation of a hit, a failure of the database in PostgreSQL. PostgreSQL knows the chunks of a version by a
   *    digest of their UTF-8 bytes, so chunks that differ only in text that is not encodable are the same version to
   *    it and a `conflict` here. The size limits of PostgreSQL's rows, indexes, numbers and times are not modelled. */
-final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalProfile],candidatesPerLeg: Int,indexing: Option[IndexingAllowance],rows: MemoryRetrieval.Rows,clock: () => Instant,val layout: RetrievalLayout) {
+final class MemoryRetrieval private (val namespace: String,val profile: Option[RetrievalProfile],candidatesPerLeg: Int,
+  indexing: Option[IndexingAllowance],rows: MemoryRetrieval.Rows,clock: () => Instant,val layout: RetrievalLayout,
+  manifestPolicy: Option[MemoryRetrieval.Cell[MemoryRetrieval.ManifestPolicy]]) {
+  def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,indexing: Option[IndexingAllowance],rows: MemoryRetrieval.Rows,clock: () => Instant,layout: RetrievalLayout) =
+    this(namespace,profile,candidatesPerLeg,indexing,rows,clock,layout,None)
   def this(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,indexing: Option[IndexingAllowance],rows: MemoryRetrieval.Rows,clock: () => Instant) =
-    this(namespace,profile,candidatesPerLeg,indexing,rows,clock,RetrievalLayout.Direct)
+    this(namespace,profile,candidatesPerLeg,indexing,rows,clock,RetrievalLayout.Direct,None)
   import MemoryRetrieval.*
   RetrievalChecks(candidatesPerLeg>0,"config","candidate window must be positive")
   RetrievalChecks.text(namespace,128)
   profile.foreach(_.validate())
-  val controlsIndexing: Boolean = indexing.nonEmpty
+  RetrievalChecks(layout==RetrievalLayout.Direct || indexing.isEmpty,"config","manifest indexing policy must belong to its memory root")
+  RetrievalChecks(manifestPolicy.forall(_.rows eq rows),"config","manifest policy belongs to a different memory root")
+  val controlsIndexing: Boolean = indexing.nonEmpty || manifestPolicy.nonEmpty
   private def rowsIdentity: Rows = rows
-  private def allowance: Option[IndexingAllowance] = indexing
+  private def allowance(joint: Joint): Option[IndexingAllowance] = manifestPolicy.map { cell => new IndexingAllowance {
+    def allows(owner: String): Boolean = joint.get(cell).forOwner(owner).allowed
+    def epoch(owner: String): Long = joint.get(cell).forOwner(owner).epoch
+  } }.orElse(indexing)
 
   /** Runs `work` as one unit of work: alone, on the rows as the units before it left them; they change only when it
     * returns. A unit inside another unit of the same rows is refused. */
   def unit[A](work: RetrievalUnit => A): A = if(layout==RetrievalLayout.Direct) rows.direct(namespace) { before =>
-    val view=new View(before,indexing,() => (),_ => ())
+    val view=new View(before,indexing,() => ())
     val result=work(view)
     (view.rows,result)
   } else rows.unit(joint => work(joint.view(this)))
@@ -68,7 +78,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     * rows as the units before it left them, and it leaves them as they were. Here it waits for the unit that is running
     * and the next one waits for it; inside another unit of the same rows it is refused. */
   def read[A](work: RetrievalReads => A): A = if(layout==RetrievalLayout.Direct)
-    rows.direct(namespace)(before => (before,work(new View(before,indexing,() => (),_ => ()))))
+    rows.direct(namespace)(before => (before,work(new View(before,indexing,() => ()))))
   else rows.unit(joint => work(joint.inspect(this)))
   /** The state of the index at `now`, for the models' readings ([[IndexState]]), read as one unit of work that only
     * reads. It is no call of the port: the index's probe is each store's own, and the three stores have it under
@@ -94,6 +104,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     *
     * `config` for an index without a profile: it has nothing to embed with, and no state to tell. */
   def indexState(now: Instant): IndexState = {
+    RetrievalChecks(layout==RetrievalLayout.Direct,"config","indexState is a Direct job probe")
     val p=profile.getOrElse(throw RetrievalError("config",IndexState.NoProfile))
     val at=EpochSeconds.fromInstant(now).value
     def assess(before: Namespace): IndexState = {
@@ -111,8 +122,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       }
       IndexState(sources,embedded,sources-embedded-failed,failed)
     }
-    if(layout==RetrievalLayout.Direct) rows.direct(namespace)(before => (before,assess(before)))
-    else rows.unit(joint => assess(joint.snapshot(this)))
+    rows.direct(namespace)(before => (before,assess(before)))
   }
 
   private def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
@@ -129,21 +139,18 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
     }
   }
 
-  private final class View(var rows: Namespace,indexing: Option[IndexingAllowance],binding: () => Unit,refused: RetrievalError => Unit) extends RetrievalUnit {
+  private final class View(var rows: Namespace,indexing: Option[IndexingAllowance],binding: () => Unit) extends RetrievalUnit {
     override def layout: RetrievalLayout = MemoryRetrieval.this.layout
     private def isManifest: Boolean = layout==RetrievalLayout.Manifest
-    private def direct(): Unit = if(isManifest) mutation { throw RetrievalError("config","operation requires Direct retrieval layout") }
+    private def direct(): Unit = RetrievalChecks(!isManifest,"config","operation requires Direct retrieval layout")
     private def manifest: MemoryManifest.State = {
       RetrievalChecks(isManifest,"config","operation requires Manifest retrieval layout")
       rows.manifest.getOrElse(MemoryManifest.empty)
     }
-    private def mutation[A](work: => A): A = try work catch {
-      case error: RetrievalError => refused(error); throw error
-    }
-    private def staged[A](work: MemoryManifest.Write => A): A = mutation {
+    private def staged[A](work: MemoryManifest.Write => A): A = {
       binding()
       val before=manifest
-      val write=new MemoryManifest.Write(before,namespace,profile,indexing,clock,() => newId(),stored)
+      val write=new MemoryManifest.Write(before,namespace,profile,indexing,clock,() => newId())
       val result=work(write)
       if(write.state ne before) rows=rows.copy(manifest=Some(write.state))
       result
@@ -185,6 +192,15 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       staged(_.describe(id,expected,value))
       if(rows ne before) updateHead(id)
     }
+    def beginDescription(spec: DescriptionSpec): DescriptionToken = staged(_.beginDescription(spec))
+    def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = staged(_.appendDescription(token,first,pairs))
+    def applyDescription(token: DescriptionToken): ManifestHead = {
+      val before=rows
+      val head=staged(_.applyDescription(token))
+      if(rows ne before) updateHead(token.source)
+      head
+    }
+    def abandonDescription(token: DescriptionToken): Unit = staged(_.abandonDescription(token))
     def abandonStage(token: StageToken): Unit = staged(_.abandon(token))
     def collectManifest(cursor: Long): ManifestCollection = staged(_.collect(cursor))
     def purgeManifest(id: String,expected: Incarnation): Unit = {
@@ -244,7 +260,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       if(groups!=old) rows=rows.copy(memberships=if(groups.isEmpty) rows.memberships-account else rows.memberships.updated(account,groups))
     }
     def describe(id: String,expectedVersion: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit = {
-      if(isManifest) mutation {
+      if(isManifest) {
         sourceId(id)
         RetrievalChecks(id.nonEmpty && expectedVersion.nonEmpty,"invalid","invalid source description")
         encodable(expectedVersion)
@@ -326,7 +342,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
         } catch { case _: RetrievalError => true }
       }.map(_.id).toSet,Set.empty)
       val projection=sources.filter { source =>
-        val alone=new View(rows,indexing,() => (),_ => ())
+        val alone=new View(rows,indexing,() => ())
         try { alone.put(source); alone.rows!=rows } catch { case _: RetrievalError => true }
       }
       val attribution=if(!controlsIndexing) Nil else sources.filter(source => rows.sources.get(source.id).flatMap(_.published).flatMap(rows.generations.get).exists(_.owners.isEmpty))
@@ -556,6 +572,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
           (p,wanted)
         }
         val consent=new ConsentFence
+        var manifestExpected=0L
         val pieces=rows.sources.iterator.flatMap { (id,source) =>
           time.check()
           if(!inScope(id,source)) Iterator.empty
@@ -573,10 +590,13 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
               val vectors=compatible(record,p)
               val words=mode==Hybrid && request.reach==HybridReach.Every && request.plan.exists(_.effective)
               if((!vectors && !words) || !consent.allows(record.owners)) Iterator.empty
-              else manifestParts(id).zipWithIndex.map { (piece,n) =>
-                time.check()
-                val distance=Option.when(vectors)(Vectors.cosineDistance(requiredVector(piece),wanted))
-                RankPiece(id,key,source.version,Some(record.head.pin.id),n,analyzed(piece),None,distance)
+              else {
+                if(vectors) manifestExpected=Math.addExact(manifestExpected,record.chunkCount.toLong)
+                manifestParts(id).zipWithIndex.map { (piece,n) =>
+                  time.check()
+                  val distance=Option.when(vectors)(Vectors.cosineDistance(requiredVector(piece),wanted))
+                  RankPiece(id,key,source.version,Some(record.head.pin.id),n,analyzed(piece),None,distance)
+                }
               }
             } else installed(source,consent).iterator.flatMap { (generation,publication) =>
               val (p,wanted)=embedding.get
@@ -602,7 +622,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
             case SemanticWindow.Chunks => embedded
             case SemanticWindow.Sources => embedded.groupBy(_.key).valuesIterator.map(_.minBy(nearestOrder)).toVector
           }).sortBy(nearestOrder).take(candidatesPerLeg)
-          request.scan.requireComplete(embedded.size.toLong,nearest.size.toLong,candidatesPerLeg)
+          request.scan.requireComplete(if(isManifest) manifestExpected else embedded.size.toLong,nearest.size.toLong,candidatesPerLeg)
           val words=if(mode==Hybrid) request.plan.toVector.flatMap { plan =>
             val matching=pieces.iterator.flatMap { piece =>
               time.check()
@@ -856,6 +876,15 @@ object MemoryRetrieval {
   private val emptyNamespace=Namespace(Map.empty,Map.empty,Map.empty,Map.empty,Set.empty,Map.empty,None)
   private final case class Root(namespaces: Map[String,Namespace],caller: Map[Cell[?],Any])
 
+  final case class OwnerPolicy(allowed: Boolean,epoch: Long)
+  final case class ManifestPolicy(default: OwnerPolicy,owners: Map[String,OwnerPolicy]) {
+    private[MemoryRetrieval] def forOwner(owner: String): OwnerPolicy = owners.getOrElse(owner,default)
+  }
+  /** Account-controlled Manifest handles must bind their policy to a cell of these same rows. */
+  def manifest(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,rows: Rows,clock: () => Instant,
+    policy: Option[Cell[ManifestPolicy]]): MemoryRetrieval =
+    new MemoryRetrieval(namespace,profile,candidatesPerLeg,None,rows,clock,RetrievalLayout.Manifest,policy)
+
   /** A typed participant in the same immutable root as the namespaces. Use immutable values. */
   final class Cell[A] private[MemoryRetrieval] (private[MemoryRetrieval] val rows: Rows,private[MemoryRetrieval] val initial: A)
 
@@ -887,22 +916,26 @@ object MemoryRetrieval {
       require(cell.rows eq owner,"caller cell uses a different memory root")
       caller=caller.updated(cell,value)
     }
-    def view(index: MemoryRetrieval): RetrievalUnit = view(index,index.allowance)
-    /** Bind reads of an account-controlled view to policy in this unit (e.g. `get(accountCell)`). */
-    def view(index: MemoryRetrieval,allowance: Option[IndexingAllowance]): RetrievalUnit = {
+    private def checked[A](work: => A): A = try work catch {
+      case error: RetrievalError => refused(error); throw error
+    }
+    def view(index: MemoryRetrieval): RetrievalUnit = checked {
       val state=snapshot(index)
-      require(index.controlsIndexing==allowance.nonEmpty,"indexing control cannot change inside a memory unit")
       opened.get(index.namespace) match {
         case Some(existing) =>
           require(existing.index eq index,"a memory namespace has one handle per unit")
           existing.view
         case None =>
-          val view=new index.View(state,allowance,() => { snapshot(index); () },refused)
-          opened=opened.updated(index.namespace,Opened(index,view,() => view.rows))
-          view
+          val view=new index.View(state,index.allowance(this),() => { snapshot(index); () })
+          val guarded=new JointView(view,refused)
+          opened=opened.updated(index.namespace,Opened(index,guarded,() => view.rows))
+          guarded
       }
     }
-    private[MemoryRetrieval] def inspect(index: MemoryRetrieval): RetrievalReads = new index.View(snapshot(index),index.allowance,() => (),_ => ())
+    private[MemoryRetrieval] def inspect(index: MemoryRetrieval): RetrievalReads = checked {
+      val state=snapshot(index)
+      new JointView(new index.View(state,index.allowance(this),() => ()),refused)
+    }
     private[MemoryRetrieval] def finish(): Root = {
       refusal.foreach(throw _)
       val namespaces=opened.foldLeft(before.namespaces) { case (namespaces,(namespace,entry)) =>
@@ -916,6 +949,57 @@ object MemoryRetrieval {
       }
       Root(namespaces,caller)
     }
+  }
+
+  // Ordinary Direct units do not pass through this boundary.
+  private final class JointView(view: RetrievalUnit,refused: RetrievalError => Unit) extends RetrievalUnit {
+    private def call[A](work: => A): A = try work catch { case error: RetrievalError => refused(error); throw error }
+    override def layout: RetrievalLayout = view.layout
+    override def incarnation(id: String): Incarnation = call(view.incarnation(id))
+    override def manifestHead(id: String): Option[ManifestHead] = call(view.manifestHead(id))
+    override def stageStatus(token: StageToken): StageStatus = call(view.stageStatus(token))
+    override def collectionCheckpoint: Long = call(view.collectionCheckpoint)
+    override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = call(view.manifestRecords(after,limit))
+    override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = call(view.manifestPieces(id,pin,first,count))
+    def accepted(claim: WorkClaim,first: Int,count: Int): Option[List[List[Double]]] = call(view.accepted(claim,first,count))
+    def requireCurrent(claim: WorkClaim): Unit = call(view.requireCurrent(claim))
+    def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = call(view.search(query,vector))
+    def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = call(view.rank(request,vector))
+    def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = call(view.members(request,initial)(append))
+    def visible(query: RetrievalQuery,id: String): Boolean = call(view.visible(query,id))
+    def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = call(view.visible(query,hit))
+    def outstanding(sources: Seq[SourceProjection]): Outstanding = call(view.outstanding(sources))
+    def values(query: ValuesQuery): List[ValueCount] = call(view.values(query))
+    def facets(query: FacetsQuery): List[FacetValueCount] = call(view.facets(query))
+    def createIncarnation(id: String,expected: Incarnation)(authorized: => Boolean): Incarnation = call(view.createIncarnation(id,expected)(authorized))
+    def beginStage(spec: StageSpec)(authority: => Option[ManifestAuthority]): StageToken = call(view.beginStage(spec)(authority))
+    def stagePart(token: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = call(view.stagePart(token,part)(authority))
+    def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress =
+      call(view.sealStage(token,expected,checked)(authority))
+    def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = call(view.installStage(token)(authority))
+    def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = call(view.describeManifest(id,expected,description))
+    def beginDescription(spec: DescriptionSpec): DescriptionToken = call(view.beginDescription(spec))
+    def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = call(view.appendDescription(token,first,pairs))
+    def applyDescription(token: DescriptionToken): ManifestHead = call(view.applyDescription(token))
+    def abandonDescription(token: DescriptionToken): Unit = call(view.abandonDescription(token))
+    def abandonStage(token: StageToken): Unit = call(view.abandonStage(token))
+    def collectManifest(cursor: Long): ManifestCollection = call(view.collectManifest(cursor))
+    def purgeManifest(id: String,expected: Incarnation): Unit = call(view.purgeManifest(id,expected))
+    def put(source: SourceProjection): Unit = call(view.put(source))
+    def putAll(sources: Seq[SourceProjection]): Unit = call(view.putAll(sources))
+    def describe(id: String,version: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit =
+      call(view.describe(id,version,attributes,audience,eligible,archived,expiresAt))
+    def setAdmissionEnabled(account: String,enabled: Boolean): Unit = call(view.setAdmissionEnabled(account,enabled))
+    def setAdmissionMembership(account: String,group: String,member: Boolean): Unit = call(view.setAdmissionMembership(account,group,member))
+    def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = call(view.backfillPublishedOwners(id)(ownersForVersion))
+    def remove(id: String): Unit = call(view.remove(id))
+    def purge(id: String): Unit = call(view.purge(id))
+    def purgeAll(ids: Seq[String]): Unit = call(view.purgeAll(ids))
+    def claim(seconds: Int,now: Instant): Option[WorkClaim] = call(view.claim(seconds,now))
+    def renew(claim: WorkClaim,seconds: Int): Unit = call(view.renew(claim,seconds))
+    def accept(claim: WorkClaim,first: Int,vectors: List[List[Double]]): Unit = call(view.accept(claim,first,vectors))
+    def publish(claim: WorkClaim): String = call(view.publish(claim))
+    def fail(claim: WorkClaim,now: Instant): Option[Instant] = call(view.fail(claim,now))
   }
 
   /** What indexes and callers store: one root, changed by one unit of work at a time. */
@@ -952,6 +1036,20 @@ object MemoryRetrieval {
     }
     /** Structural snapshot for the contract's no-write assertions. */
     private[retrieval] def held(namespace: String): AnyRef = synchronized((lexicalRules.get(namespace),root.namespaces.get(namespace)))
+    private[retrieval] def hasManifestPart(token: StageToken,first: Int): Boolean = synchronized {
+      root.namespaces.get(token.namespace).flatMap(_.manifest).exists(_.parts.contains(MemoryManifest.Origin(token,first)))
+    }
+    private[retrieval] def omitManifestPiece(namespace: String,id: String,ordinal: Int,wholePart: Boolean): Unit = synchronized {
+      require(!open,"cannot damage a manifest in a running unit")
+      val ns=root.namespaces(namespace)
+      val state=ns.manifest.get
+      val stage=state.stages(state.heads(id).stage)
+      val range=stage.ranges.maxBefore(ordinal+1).get._2
+      val part=state.parts(range.origin)
+      val offset=range.offset+ordinal-range.first
+      val altered=if(wholePart) state.parts-range.origin else state.parts.updated(range.origin,part.copy(pieces=part.pieces.updated(offset,None)))
+      root=root.copy(namespaces=root.namespaces.updated(namespace,ns.copy(manifest=Some(state.copy(parts=altered)))))
+    }
     /** Fault fixture: lose one physical vector row, without changing the publication's admitted piece count. */
     private[retrieval] def omitPublishedVector(namespace: String,source: String,ordinal: Int): Unit = synchronized {
       require(!open,"cannot damage a publication in a running unit")

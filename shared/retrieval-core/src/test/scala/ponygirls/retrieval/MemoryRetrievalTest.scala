@@ -97,4 +97,56 @@ class MemoryRetrievalTest extends munit.FunSuite {
     assertEquals(late.reason,Some(UnavailableReason.DeadlineExceeded))
   }
 
+  test("T4 the public Manifest path serializes policy and index on the same root") {
+    import MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
+    import java.util.concurrent.{Callable,CountDownLatch,Executors,TimeUnit}
+    import ponygirls.retrieval.lexical.LexicalRule
+    val rows=new MemoryRetrieval.Rows
+    val enabled=ManifestPolicy(OwnerPolicy(true,0L),Map.empty)
+    val disabled=ManifestPolicy(OwnerPolicy(false,1L),Map.empty)
+    val policy=rows.cell(enabled)
+    val memory=MemoryRetrieval.manifest("manifest",None,CandidatePolicy.candidatesPerLeg,rows,() => start,Some(policy))
+    val legacy=new IndexingAllowance {
+      def allows(owner: String): Boolean = true
+      def epoch(owner: String): Long = 0L
+    }
+    assertEquals(intercept[RetrievalError](new MemoryRetrieval("legacy",None,10,Some(legacy),rows,() => start,RetrievalLayout.Manifest)).code,"config")
+    val plan=source("head","alpha")
+    val auth=Some(ManifestAuthority("build",None))
+    val chunk=plan.chunks.head
+    val progress=StageProgress.append(StageProgress.Empty,chunk,None)
+    val token=memory.unit { u =>
+      val incarnation=u.createIncarnation(plan.id,Incarnation.Initial)(true)
+      u.beginStage(StageSpec(plan.id,incarnation,plan.version,None,auth.get,LexicalRule.id,ManifestMode.WordsOnly,1,
+        ManifestDescription(Vector.empty,plan.audience,true,false,None),Set("owner"),None,None,progress.digest,None))(auth)
+    }
+    assertEquals(memory.unit(_.stagePart(token,StagePart.Chunks(0,Vector(chunk),Vector(None)))(auth)),progress)
+    assert(memory.unit(_.sealStage(token,progress,0)(auth)).sealedVersion)
+    memory.unit(_.installStage(token)(auth))
+    assertEquals(intercept[RetrievalError](memory.indexState(start)).code,"config")
+    val writerStarted=new CountDownLatch(1)
+    val executor=Executors.newSingleThreadExecutor()
+    try {
+      val writer=memory.read { read =>
+        assert(read.visible(query("alpha"),plan.id))
+        val queued=executor.submit(new Callable[Boolean] {
+          def call(): Boolean = {
+            writerStarted.countDown()
+            rows.unit { unit =>
+              unit.set(policy,disabled)
+              unit.view(memory).visible(query("alpha"),plan.id)
+            }
+          }
+        })
+        assert(writerStarted.await(5L,TimeUnit.SECONDS))
+        assert(read.visible(query("alpha"),plan.id))
+        queued
+      }
+      assert(!writer.get(5L,TimeUnit.SECONDS))
+      assert(!memory.unit(_.visible(query("alpha"),plan.id)))
+      rows.unit(_.set(policy,ManifestPolicy(OwnerPolicy(true,2L),Map.empty)))
+      assert(memory.read(_.visible(query("alpha"),plan.id)))
+    } finally executor.shutdownNow()
+  }
+
 }

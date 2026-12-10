@@ -42,20 +42,28 @@ private[retrieval] object ManifestCapabilities {
   val Neither: ManifestCapabilities = ManifestCapabilities(false,false)
 }
 private[retrieval] final case class ManifestCallerRows(authority: Option[ManifestAuthority],allowed: Boolean,policyEpoch: Long,
-  rows: Map[Incarnation,String])
+  rows: Map[Incarnation,String],detached: Set[Incarnation])
 private[retrieval] trait ManifestCaller {
   def get: ManifestCallerRows
   def set(value: ManifestCallerRows): Unit
 }
 private[retrieval] trait ManifestFixture {
   def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A
+  def maxSealSteps(logicalPieces: Int): Int
+  def maxCollectionSteps: Int
+  def hasPart(token: StageToken,first: Int): Boolean
+  def omitPiece(source: String,ordinal: Int,wholePart: Boolean): Unit
+  def purge(source: String,expected: Incarnation,both: Boolean): Unit
+  def collectServiceRow(): Boolean
+  def heldServiceRow(incarnation: Incarnation): Option[String]
+  def visibleServiceRow(incarnation: Incarnation): Option[String]
 }
 
 /** What the contract suites ask of an implementation beyond the port: indexes over one set of durable rows, the account
   * preferences an account-controlled index reads, and the end of leases. */
 private[retrieval] trait Backend {
   def manifestCapabilities: ManifestCapabilities
-  def manifestFixture(profile: RetrievalProfile,initial: ManifestCallerRows): ManifestFixture =
+  def manifestFixture(profile: RetrievalProfile,window: Int,initial: ManifestCallerRows): ManifestFixture =
     throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
   /** An index of `namespace` over the backend's rows, with its ranking window; account-controlled under `policy` when given. */
   def index(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): RetrievalStore
@@ -85,24 +93,45 @@ private[retrieval] object MemoryBackend {
 }
 private[retrieval] final class MemoryBackend extends Backend {
   def manifestCapabilities: ManifestCapabilities = MemoryBackend.capabilities
-  override def manifestFixture(profile: RetrievalProfile,initial: ManifestCallerRows): ManifestFixture = new ManifestFixture {
+  override def manifestFixture(profile: RetrievalProfile,window: Int,initial: ManifestCallerRows): ManifestFixture = new ManifestFixture {
+    import MemoryRetrieval.{ManifestPolicy,OwnerPolicy}
     private val cell=rows.cell(initial)
-    private def policy(read: () => ManifestCallerRows): IndexingAllowance = new IndexingAllowance {
-      def allows(owner: String): Boolean = read().allowed
-      def epoch(owner: String): Long = read().policyEpoch
-    }
-    private def index(): MemoryRetrieval = new MemoryRetrieval(s"manifest-${UUID.randomUUID()}",Some(profile),
-      CandidatePolicy.candidatesPerLeg,Some(policy(() => throw new IllegalStateException("fixture policy needs a joint unit"))),
-      rows,() => now(),RetrievalLayout.Manifest)
+    private def preference(value: ManifestCallerRows): ManifestPolicy = ManifestPolicy(OwnerPolicy(value.allowed,value.policyEpoch),Map.empty)
+    private val policy=rows.cell(preference(initial))
+    private def index(): MemoryRetrieval = MemoryRetrieval.manifest(s"manifest-${UUID.randomUUID()}",Some(profile),window,
+      rows,() => now(),Some(policy))
     private val left=index()
     private val right=index()
     def unit[A](work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A = rows.unit { joint =>
       val caller=new ManifestCaller {
         def get: ManifestCallerRows = joint.get(cell)
-        def set(value: ManifestCallerRows): Unit = joint.set(cell,value)
+        def set(value: ManifestCallerRows): Unit = {
+          joint.set(cell,value)
+          joint.set(policy,preference(value))
+        }
       }
-      val live=Some(policy(() => caller.get))
-      work(joint.view(left,live),joint.view(right,live),caller)
+      work(joint.view(left),joint.view(right),caller)
+    }
+    def maxSealSteps(logicalPieces: Int): Int = logicalPieces+1
+    def maxCollectionSteps: Int = 128
+    def hasPart(token: StageToken,first: Int): Boolean = rows.hasManifestPart(token,first)
+    def omitPiece(source: String,ordinal: Int,wholePart: Boolean): Unit = rows.omitManifestPiece(left.namespace,source,ordinal,wholePart)
+    def purge(source: String,expected: Incarnation,both: Boolean): Unit = unit { (l,r,c) =>
+      l.purgeManifest(source,expected)
+      if(both) r.purgeManifest(source,expected)
+      c.set(c.get.copy(detached=c.get.detached+expected))
+    }
+    def collectServiceRow(): Boolean = rows.unit { joint =>
+      val before=joint.get(cell)
+      before.detached.minByOption(_.epoch).exists { retired =>
+        joint.set(cell,before.copy(rows=before.rows-retired,detached=before.detached-retired))
+        true
+      }
+    }
+    def heldServiceRow(incarnation: Incarnation): Option[String] = rows.unit(_.get(cell).rows.get(incarnation))
+    def visibleServiceRow(incarnation: Incarnation): Option[String] = rows.unit { joint =>
+      val state=joint.get(cell)
+      state.rows.get(incarnation).filterNot(_ => state.detached(incarnation))
     }
   }
   private val rows=new MemoryRetrieval.Rows

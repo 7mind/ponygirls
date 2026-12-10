@@ -233,6 +233,14 @@ trait RetrievalUnit extends RetrievalReads {
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin
   /** CAS prepared metadata against both the installation and metadata fences, without copying its payload. */
   def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit
+  /** Prepare a metadata header for a current head, before the joint switch. */
+  def beginDescription(spec: DescriptionSpec): DescriptionToken
+  /** Append one bounded page of ordered raw pairs; return the next expected offset. */
+  def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int
+  /** CAS a fully prepared metadata root without reading its pairs; replay only while that root is current. */
+  def applyDescription(token: DescriptionToken): ManifestHead
+  /** Retire the draft of a metadata refresh without changing the installed head. */
+  def abandonDescription(token: DescriptionToken): Unit
   /** Retire an uninstalled stage; reclamation is separate. */
   def abandonStage(token: StageToken): Unit
   /** Reclaim at most one bounded page or discover one retirement. */
@@ -328,6 +336,10 @@ trait UnbuiltManifest extends RetrievalUnit {
   def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = unbuilt
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = unbuilt
   def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = unbuilt
+  def beginDescription(spec: DescriptionSpec): DescriptionToken = unbuilt
+  def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = unbuilt
+  def applyDescription(token: DescriptionToken): ManifestHead = unbuilt
+  def abandonDescription(token: DescriptionToken): Unit = unbuilt
   def abandonStage(token: StageToken): Unit = unbuilt
   def collectManifest(cursor: Long): ManifestCollection = unbuilt
   def purgeManifest(id: String,expected: Incarnation): Unit = unbuilt

@@ -17,6 +17,7 @@ enum UnavailableReason(val id: String, val text: String) {
   case Incomplete extends UnavailableReason("incomplete","retrieval candidate window is incomplete")
   case CapacityExceeded extends UnavailableReason("capacity-exceeded","retrieval read exceeds store capacity")
   case RankingNotImplemented extends UnavailableReason("ranking-not-implemented","retrieval ranking capability not implemented by this adapter")
+  case CarriedRangesNotImplemented extends UnavailableReason("carried-ranges-not-implemented","retrieval carried ranges not implemented by this adapter")
   case ManifestNotImplemented extends UnavailableReason("manifest-not-implemented","retrieval manifest capability not implemented by this adapter")
   case ScopeNotImplemented extends UnavailableReason("scope-not-implemented","retrieval scope capability not implemented by this adapter")
 }
@@ -213,10 +214,11 @@ object InstantAttribute {
 }
 
 object ProjectionAttribute {
+  val ordering: Ordering[ProjectionAttribute] = Ordering.by[ProjectionAttribute,(String,AttributeValue)](a => (a.key.value,a.value))(using Ordering.Tuple2(using Ordering.String,AttributeValue.byteOrder))
   private[retrieval] def canonical(attributes: Vector[ProjectionAttribute]): Vector[ProjectionAttribute] = {
     RetrievalChecks(attributes.distinct.size==attributes.size,"invalid","duplicate projection attribute pair")
     attributes.foreach(a => RetrievalChecks.encodable(a.value.value))
-    attributes.sortBy(a => (a.key.value,a.value))(using Ordering.Tuple2(using Ordering.String,AttributeValue.byteOrder))
+    attributes.sorted(using ordering)
   }
 }
 /** Exact epoch seconds, including original binary64 expiry represented as a decimal;
