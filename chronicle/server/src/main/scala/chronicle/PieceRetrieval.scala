@@ -169,8 +169,9 @@ private[chronicle] final class PieceRetrieval(config: Config,budget: SemanticLeg
     * either form gives, and they are at most the bound; `form`, `reached` and the relation `admitted` are not
     * executed. Where they are more, and for a text without an indexable part, one of the two forms reads as it
     * does without the bounded read, behind the same gate and `NOT few`. No answer depends on which reads: under
-    * a filter that admits many sessions a text that few lists hold pays neither for the relation of those
-    * sessions nor for their entries of the index of a list's place. */
+    * a filter that admits many sessions a text for which `few` holds, one with an indexable part whose words
+    * together at most `ranking.hybridPieces` lists hold, pays neither for the relation of those sessions nor for
+    * their entries of the index of a list's place. */
   private def wordLeg(stored: StoredVector,reach: WordReach,listed: Boolean,session: Option[String => SearchStatement]): (String,List[Sql.Param]) = {
     val asked="(SELECT a.query FROM asked a)"
     val every=reach==WordReach.Every
