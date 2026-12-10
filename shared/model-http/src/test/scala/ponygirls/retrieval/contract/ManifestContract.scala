@@ -144,10 +144,10 @@ private[retrieval] trait ManifestContract extends BackendSuite {
           u.publish(claim)
         }
       }
-      val midpoint=1.0+java.lang.Math.scalb(1.0,-24)
+      // No component here lies halfway between two single-precision numbers: there a store's Direct conversion and a
+      // Manifest version's stored component may differ, and the layouts may order a near-tie differently (T4.md).
       List(
-        "same angle" -> Vector(Some(List(1.0,0.1,0.0)),Some(List(10.0,1.0,0.0))),
-        "midpoint" -> Vector(Some(List(1.0,midpoint,0.0)),Some(List(1.0,1.0,0.0)))
+        "same angle" -> Vector(Some(List(1.0,0.1,0.0)),Some(List(10.0,1.0,0.0)))
       ).foreach { (label,near) =>
         val angle=corpus("1",label,"angle")
         install(f,prepare(f,angle,vectorMode,near))
