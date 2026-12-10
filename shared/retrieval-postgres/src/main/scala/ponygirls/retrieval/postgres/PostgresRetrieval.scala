@@ -250,6 +250,12 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       replaceMetadata(c,encoded,pairs,principals)
     }
   }
+  def admissionAccounts(c: Connection,after: Option[String],limit: Int): AdmissionPage[String] = {
+    transaction(c); AdmissionRead.accounts(c,ns,after,limit)
+  }
+  def admissionMemberships(c: Connection,after: Option[AdmissionEdge],limit: Int): AdmissionPage[AdmissionEdge] = {
+    transaction(c); AdmissionRead.memberships(c,ns,after,limit)
+  }
   def setAdmissionEnabled(c: Connection,account: String,enabled: Boolean): Unit = {
     transaction(c); ScopeSql.setEnabled(c,ns,account,enabled)
   }
@@ -939,6 +945,8 @@ private class ReadView(index: PostgresRetrieval,c: Connection,joint: Option[Post
     case Some(scope) => scope.call(run)
     case None => run
   }
+  override def admissionAccounts(after: Option[String],limit: Int): AdmissionPage[String] = call(index.admissionAccounts(c,after,limit))
+  override def admissionMemberships(after: Option[AdmissionEdge],limit: Int): AdmissionPage[AdmissionEdge] = call(index.admissionMemberships(c,after,limit))
   protected def staged: ManifestWrite = index.manifest(c,joint)
   private def manifestRead: ManifestRead = index.manifestRead(c)
   override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = call(manifestRead.records(after,limit))

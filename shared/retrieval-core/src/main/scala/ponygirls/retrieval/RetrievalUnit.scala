@@ -22,6 +22,12 @@ final case class Outstanding(projection: Set[String],attribution: Set[String])
 trait RetrievalReads {
   /** Stored layout of this view (T4.md). */
   def layout: RetrievalLayout = RetrievalLayout.Direct
+  /** Enabled accounts of this namespace; exclusive seek at the previous page's last row (T2 E4). */
+  def admissionAccounts(after: Option[String],limit: Int): AdmissionPage[String] =
+    throw RetrievalError.unavailable(UnavailableReason.AdmissionReadbackNotImplemented)
+  /** All stored group edges, including edges of disabled accounts (T2 E4). */
+  def admissionMemberships(after: Option[AdmissionEdge],limit: Int): AdmissionPage[AdmissionEdge] =
+    throw RetrievalError.unavailable(UnavailableReason.AdmissionReadbackNotImplemented)
   /** Current creation/purge fence; this and the following probes are maintenance calls, not admission. */
   def incarnation(id: String): Incarnation = throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
   /** Current installation and metadata fence, even if not admitted. */

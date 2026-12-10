@@ -31,6 +31,10 @@ private[postgres] object PostgresBackend extends Backend {
     tx(index.initialize)
     store(index)
   }
+  override def admissionManifest(namespace: String): RetrievalStore = {
+    val index=PostgresRetrieval.manifest(namespace,None,CandidatePolicy.candidatesPerLeg,None)
+    store(index,c => ())
+  }
   override def omitPublishedVector(namespace: String,source: String,ordinal: Int): Unit = tx { c =>
     val changed=Jdbc.exec(c,"""UPDATE pony_retrieval_chunks ch SET embedding='[1]'::vector FROM pony_retrieval_sources s
       WHERE s.namespace=? AND s.id=? AND ch.namespace=s.namespace AND ch.source_id=s.id AND ch.generation=s.published AND ch.ordinal=?""",
@@ -57,6 +61,7 @@ private[postgres] object PostgresBackend extends Backend {
 }
 
 private[postgres] trait OnPostgres extends BackendSuite {
+  override protected def admissionReadback: Boolean = true
   override protected def unbuiltRestoreDoomsJoint: Boolean = true
   override protected def manifestCapabilities: ManifestCapabilities = PostgresBackend.manifestCapabilities
   protected def backend(): Backend = PostgresBackend

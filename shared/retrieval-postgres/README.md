@@ -9,6 +9,23 @@ Authoritative source writes must call `put(c, SourceProjection(...))` in the **s
 
 Raw IDs/versions are reversible encoded keys (base64url, without padding); score and distance ties compare these keys in `C` collation, then the projection ordinal; due jobs use the key order under the database's collation (`C` in the services); raw content/provenance/attribute values use UTF8 bytes, including NUL. The lexical rule treats stored NUL as a separator; NUL in any search text is `invalid` after mode/vector admission. No original text is discarded. Exact `numeric` expiry is compared to caller-bound `query.now` before candidate limits/counts; never timestamptz-rounded. Both are within `EpochSeconds`' bounds (38 digits on each side of the decimal point), checked before any statement: `put`, `search` and both `visible` refuse a value outside as `invalid`, where `numeric` itself would hold far more digits. A source id has at most 8 192 bytes, checked before any statement as well; what PostgreSQL holds of an id within that bound is under "The bound of a source id".
 
+## Admission readback
+
+`admissionAccounts(after, limit)` lists enabled accounts; `admissionMemberships(after, limit)`
+lists all stored `(account, group)` edges, including those of disabled accounts. Both are
+layout-neutral, require no binding, and issue one statement per page in the caller's
+transaction. Pages share a snapshot only if the transaction does (READ COMMITTED uses
+one snapshot per statement); otherwise keep admission writers out during an enumeration.
+
+The order is ascending `(sha256(account), account)` for accounts and
+`(sha256(account), account, group)` for edges (raw `bytea` comparisons for ties).
+Continuation is an exclusive seek even when the previous row was removed. The existing
+`(namespace, sha256(account))` indexes seek to the cursor hash, with incremental sorts
+for the raw keys within a hash bucket; a bucket with many groups can take more work
+than the page size, including on later pages in that bucket. Each statement fetches at
+most `limit + 1` candidate rows. Each returned page holds at most 1,024 rows and 1 MiB
+of raw key bytes; `next` uses the last delivered row if another follows.
+
 ## Staged retrieval versions and carried ranges (v8–v9)
 
 Construct a handle with `PostgresRetrieval.manifest(namespace, profile, candidatesPerLeg, indexing)`.
