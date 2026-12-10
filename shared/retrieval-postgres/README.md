@@ -195,6 +195,80 @@ show a wall-time improvement. Each sample includes its one-minute load at start 
 | 13.763 (64.60 → 58.36) | 15.593 (48.85 → 50.14) |
 | 13.241 (58.36 → 60.00) | 11.111 (50.14 → 49.55) |
 
+### Where a first head install spends its time
+
+Pass `--profile-head` to `ManifestStatementMeasurement` on the same owned fixture. Each trial uses a fresh
+schema and connection, 200 committed warm-up heads, then 1,000 new heads. PostgreSQL 18.7 defaults were
+`fsync`, `synchronous_commit`, and `full_page_writes` on, except for the named session variant. The traced
+trial took **14.188 s**, one-minute load **54.09→63.11**. It times each call and measures from the socket write
+of `Execute` (or simple `Query`) through the driver's socket read of `CommandComplete`. That window includes
+loopback, server work and scheduling. Non-wire is the residual, including Scala digest, encoding and lexical
+work, JDBC binding/decoding and tracing overhead; it is not a CPU profile.
+
+| Call | Wall s | Share | Non-wire s |
+|---|---:|---:|---:|
+| `incarnation` | 0.2597 | 1.83% | 0.0791 |
+| `createIncarnation` | 0.6210 | 4.38% | 0.1669 |
+| `manifestHead` | 0.2619 | 1.85% | 0.0447 |
+| `beginDescription` | 1.1603 | 8.18% | 0.3873 |
+| `appendDescription` | 1.7121 | 12.07% | 0.3291 |
+| `beginStage` | 2.1962 | 15.48% | 0.5617 |
+| `stagePart` | 2.7689 | 19.52% | 1.2252 |
+| `sealStage` | 2.4611 | 17.35% | 1.1985 |
+| `installStage` | 1.3632 | 9.61% | 0.4336 |
+| `commit` | 1.2985 | 9.15% | 0.0228 |
+| `other` | 0.0851 | 0.60% | 0.0851 |
+
+| SQL ID | First 80 characters (whitespace and savepoint IDs normalized) | Executions | Total s | Mean ms |
+|---|---|---:|---:|---:|
+| `79663c1` | `COMMIT` | 1,000 | 1.2757 | 1.2757 |
+| `36653ca` | `WITH opened AS (INSERT INTO pony_retrieval_mf_stages(namespace,token,source_id,e` | 1,000 | 0.8115 | 0.8115 |
+| `10c42d4` | `WITH page AS (INSERT INTO pony_retrieval_mf_pair_pages VALUES($1,$2,$3,$4) RETUR` | 1,000 | 0.6811 | 0.6811 |
+| `9ea3d46` | `SHOW TRANSACTION ISOLATION LEVEL` | 12,000 | 0.6549 | 0.0546 |
+| `e109834` | `WITH origin AS (INSERT INTO pony_retrieval_mf_parts VALUES($1,$2,$3,$4) RETURNIN` | 1,000 | 0.5881 | 0.5881 |
+| `e341fe3` | `SELECT CASE WHEN r.namespace IS NULL THEN NOT (EXISTS(SELECT 1 FROM pony_retriev` | 7,000 | 0.5532 | 0.0790 |
+| `2c06c9b` | `SELECT COALESCE((SELECT sum(indexing_pref.epoch) FROM ponygirls_indexing_prefere` | 5,000 | 0.4752 | 0.0950 |
+| `2fc3396` | `SELECT d.root,d.spec,d.policy_epoch,d.next,d.assigned,p.count AS page_size FROM` | 1,000 | 0.4306 | 0.4306 |
+| `b7b20c0` | `RELEASE SAVEPOINT JDBC_SAVEPOINT_N` | 7,000 | 0.4039 | 0.0577 |
+| `96748a5` | `SELECT s.*,h.token AS head_token,h.version AS head_version,h.root AS head_root,h` | 2,000 | 0.4018 | 0.2009 |
+| `01a6d7f` | `INSERT INTO pony_retrieval_mf_verified(namespace,token,ordinal,chunk_id) VALUES` | 1,000 | 0.3177 | 0.3177 |
+| `dcab422` | `SAVEPOINT JDBC_SAVEPOINT_N` | 7,000 | 0.3126 | 0.0447 |
+| `a805bbb` | `SELECT pg_try_advisory_xact_lock(hashtextextended($1,$2))` | 7,000 | 0.2902 | 0.0415 |
+| `06c2d42` | `WITH address AS MATERIALIZED (SELECT r.*,p.digest AS part_digest,p.count AS part` | 1,000 | 0.2368 | 0.2368 |
+| `ba0390a` | `WITH gate AS MATERIALIZED(SELECT CASE WHEN r.namespace IS NULL THEN NOT (EXISTS(` | 1,000 | 0.2172 | 0.2172 |
+| Other SQL | | 23,000 | 2.0758 | |
+
+Across all 78,000 executions, overlapping intervals (e.g. pipelined `BEGIN`) are only counted once in the
+**9.654 s wire / 4.534 s non-wire** split. Time waiting on SQL dominates (68%). `COMMIT` is the largest
+individual statement, but stage append and seal together account for more wall time than commit and also
+carry the largest non-wire costs. No single cheap guard dominates.
+
+| Untraced variant | Trial 1 s (load start→end) | Trial 2 | Trial 3 | Median s |
+|---|---:|---:|---:|---:|
+| Default | 12.005 (62.46→60.32) | 11.799 (48.98→45.78) | 9.941 (42.86→40.98) | 11.799 |
+| One transaction | 9.329 (59.09→54.93) | 8.792 (50.22→48.06) | 7.066 (40.98→41.30) | 8.792 |
+| `synchronous_commit=off` | 9.123 (54.93→51.67) | 10.373 (48.06→49.83) | 11.038 (45.78→45.82) | 10.373 |
+| `plan_cache_mode=force_generic_plan` | 11.301 (51.67→50.41) | 11.984 (49.83→48.98) | 11.494 (45.68→43.81) | 11.494 |
+
+pgjdbc's threshold was 5. All trials had 29 named server-side statements after warm-up; 27 executed in
+measurement. `pg_prepared_statements` recorded 51,000 generic and zero custom executions (50,001 generic
+in one transaction). Isolation queries, transaction starts and savepoints were not named. Forcing generic
+plans did not change plan selection; the timing difference is not evidence of a planning win. The one-
+transaction and async-commit variants change commit frequency or durability and are not proposed defaults.
+
+`EXPLAIN (ANALYZE, BUFFERS)` used real bindings on a scratch head, rolling back both the explain savepoints
+and the enclosing transaction (load 63.11→63.11). `COMMIT` cannot be explained this way. Fresh EXPLAIN plans
+are diagnostic, not the warmed generic-plan timings: stage begin (`36653ca`, 0.273 ms planning / 0.185 ms
+execution) inserted stage and version, sought the draft by primary key, and spent 0.005 ms on the parent FK
+trigger. Pair page (`10c42d4`, 0.395/0.642 ms) inserted 20 indexed rows, sorted them in memory and updated the
+draft by primary key; 152 shared hits, two dirtied/written, no reported triggers. Buffer counts include index
+maintenance; the plans do not time it separately.
+
+Cheapest behavior-preserving next change: reuse the already computed appended digest for the part summary
+when the starting progress is empty. Currently the first append hashes the same ten pieces twice. A warmed
+standalone pass took 0.0769 s for 1,000 heads (load 41.30→41.30), suggesting about **0.077 ms/head** saved for
+this shape. This is an estimate, not a measured speedup or a product change.
+
 ## Held publication maintenance (E13 / v10)
 
 Migration 10 adds the restore binding to the stage header and the legacy tie flag and nullable ordinal to the
