@@ -4,7 +4,7 @@ import cats.effect.IO
 import java.time.Instant
 import org.bson.BsonDocument
 import ponygirls.mongodb.{Doc, Index, MongoFailure, MongoStore, Query, ReadUnit, Reads, WriteUnit}
-import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
+import ponygirls.retrieval.{CandidatePolicy, IndexProbe, IndexState, RetrievalChecks, RetrievalError, RetrievalLayout, RetrievalMode, RetrievalProfile, RetrievalReads, RetrievalStore, RetrievalUnit, WorkClaim}
 import ponygirls.retrieval.lexical.LexicalRule
 import ponygirls.runtime.RuntimeFailure
 import ponygirls.storage.StorageFailure
@@ -153,7 +153,11 @@ object RetrievalLimits {
   * ([[RetrievalLimits.production]] in a service).
   */
 final class MongoRetrieval private[mongodb] (val namespace: String, val profile: Option[RetrievalProfile], private[mongodb] val candidatesPerLeg: Int,
-  private[mongodb] val preferences: Option[PreferenceDocuments], private[mongodb] val limits: RetrievalLimits, private[mongodb] val searchLimits: SearchLimits) {
+  private[mongodb] val preferences: Option[PreferenceDocuments], private[mongodb] val limits: RetrievalLimits, private[mongodb] val searchLimits: SearchLimits, val layout: RetrievalLayout) {
+  private[mongodb] def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceDocuments], limits: RetrievalLimits, searchLimits: SearchLimits) =
+    this(namespace, profile, candidatesPerLeg, preferences, limits, searchLimits, RetrievalLayout.Direct)
+  def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceDocuments], limits: RetrievalLimits, layout: RetrievalLayout) =
+    this(namespace, profile, candidatesPerLeg, preferences, limits, SearchLimits.production, layout)
   def this(namespace: String, profile: Option[RetrievalProfile], candidatesPerLeg: Int, preferences: Option[PreferenceDocuments], limits: RetrievalLimits) =
     this(namespace, profile, candidatesPerLeg, preferences, limits, SearchLimits.production)
   RetrievalChecks(candidatesPerLeg > 0, "config", "candidate window must be positive")
@@ -168,15 +172,22 @@ final class MongoRetrieval private[mongodb] (val namespace: String, val profile:
   /** The index inside the caller's unit of work: every call reads and writes through `unit` and takes part in it.
     * Nothing here opens or ends a unit. Every call declares what it writes to `unit`: any number of views of one
     * unit, of this index and of others, share the unit's one count. */
-  def on(unit: WriteUnit): RetrievalUnit = new RetrievalWrites(this, unit)
+  def on(unit: WriteUnit): RetrievalUnit = layout match {
+    case RetrievalLayout.Direct => new RetrievalWrites(this, unit)
+    case RetrievalLayout.Manifest => new StagedWrites(this, unit, None)
+  }
   /** As [[on]], for a unit of the caller that only reads: the view has no call that writes. */
-  def reads(unit: ReadUnit): RetrievalReads = new RetrievalViews(this, unit)
+  def reads(unit: ReadUnit): RetrievalReads = readView(unit)
+  private def readView(unit: ReadUnit): RetrievalViews = layout match {
+    case RetrievalLayout.Direct => new RetrievalViews(this, unit)
+    case RetrievalLayout.Manifest => new StagedView(this, unit)
+  }
 
   /** The state of the index at `now`, for the models' readings: `MemoryRetrieval.indexState` states the four
     * numbers, and this is the same call on MongoDB, in the caller's unit. It is no call of the port. One statement
     * at the unit's state (after the read of the accounts' preferences, in an account-controlled index), which the
     * server ends at the store's bound of a statement; nothing is written. `config` for an index without a profile. */
-  def indexState(unit: ReadUnit, now: Instant): IndexState = new RetrievalViews(this, unit).indexState(now, None)
+  def indexState(unit: ReadUnit, now: Instant): IndexState = readView(unit).indexState(now, None)
   /** The index's probe for a writer loop of the models' readings: each `state` is [[indexState]] at the instant
     * `clock` gives, in one unit of `store` that only reads, which waits for no unit that writes. `deadline` is the
     * statement's own bound on the server: the server ends a statement that has run that long, and the probe fails
@@ -189,7 +200,7 @@ final class MongoRetrieval private[mongodb] (val namespace: String, val profile:
       "the probe of an index needs a deadline of whole milliseconds, at least one and at most the store's bound of a statement")
     val index = this
     new IndexProbe {
-      def state: IO[Option[IndexState]] = clock.flatMap(now => IO.blocking(store.read(unit => Some(new RetrievalViews(index, unit).indexState(now, Some(deadline))))))
+      def state: IO[Option[IndexState]] = clock.flatMap(now => IO.blocking(store.read(unit => Some(index.readView(unit).indexState(now, Some(deadline))))))
     }
   }
 
@@ -218,10 +229,13 @@ final class MongoRetrieval private[mongodb] (val namespace: String, val profile:
     new RetrievalStore {
       def namespace: String = index.namespace
       def controlsIndexing: Boolean = index.controlsIndexing
-      def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(store.write(unit => work(index.on(unit))))
+      def unit[A](work: RetrievalUnit => A): IO[A] = IO.blocking(store.write { unit =>
+        if (index.layout == RetrievalLayout.Manifest) MongoRetrieval.joint(unit, Vector(index))(views => work(views.head))
+        else work(index.on(unit))
+      })
       def read[A](work: RetrievalReads => A): IO[A] = IO.blocking(store.read(unit => work(index.reads(unit))))
       def claim(leaseSeconds: Int, now: Instant): IO[Option[WorkClaim]] =
-        IO.blocking(store.read(unit => new RetrievalViews(index, unit).due(leaseSeconds, now).nonEmpty)).flatMap(due => if (due) found *> unit(_.claim(leaseSeconds, now)) else IO.pure(None))
+        IO.blocking(store.read(unit => index.readView(unit).due(leaseSeconds, now).nonEmpty)).flatMap(due => if (due) found *> unit(_.claim(leaseSeconds, now)) else IO.pure(None))
       def failureCode(error: Throwable): Option[String] = error match {
         case failure: StorageFailure => Some(failure.failureClass.code)
         case failure: MongoFailure => Some(failure.code)
@@ -232,6 +246,21 @@ final class MongoRetrieval private[mongodb] (val namespace: String, val profile:
   }
 }
 object MongoRetrieval {
+  /** One switch per listed namespace. Run this as the entire body of `store.write`, with all
+    * authority and caller effects inside it, including any final lease check. A refusal caught
+    * by the body is raised again on scope exit and so aborts the caller's whole transaction. */
+  def joint[A](unit: WriteUnit, indexes: Vector[MongoRetrieval])(work: Vector[RetrievalUnit] => A): A =
+    joint(unit, indexes, indexes.iterator.map(_.namespace -> 1).toMap)(work)
+
+  /** A scope with a caller-planned number of switches per namespace. Replays consume no reservation. */
+  def joint[A](unit: WriteUnit, indexes: Vector[MongoRetrieval], switches: Map[String, Int])(work: Vector[RetrievalUnit] => A): A = {
+    RetrievalChecks(indexes.nonEmpty && indexes.forall(_.layout == RetrievalLayout.Manifest) &&
+      indexes.distinctBy(_.namespace).size == indexes.size, "config", "a joint manifest scope requires distinct Manifest namespaces")
+    RetrievalChecks(switches.keySet == indexes.iterator.map(_.namespace).toSet && switches.values.forall(_ >= 0), "config", "invalid manifest switch reservation")
+    val scope = new StagedWrites.Scope(unit, indexes, switches)
+    scope.result(work(indexes.map(new StagedWrites(_, unit, Some(scope)))))
+  }
+
   private val MicrosPerMilli = 1000L
   /** The production candidate window. */
   val CandidatesPerLeg: Int = CandidatePolicy.candidatesPerLeg
@@ -251,19 +280,20 @@ object MongoRetrieval {
   val Manifests = "retrieval_manifests"
   /** The database layout and the rule identities of its namespaces. */
   val Layouts = "retrieval_layout"
+  val Staged = "retrieval_staged"
   val AdmissionAccounts = "retrieval_admission_accounts"
   val AdmissionEdges = "retrieval_admission_edges"
   /** Every collection of the library with its indexes, as [[prepare]] makes them. A store that holds no document of
     * them holds nothing of an index. */
   val Collections: List[(String, List[Index])] = List(
     Sources -> List(Index("audience", Doc("ns" -> Doc.int(1), "audience" -> Doc.int(1)), unique = false), Index("queue", Doc("ns" -> Doc.int(1), "queue" -> Doc.int(1), "_id" -> Doc.int(1)), unique = false)),
-    Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil, AdmissionAccounts -> Nil,
+    Chunks -> Nil, Vectors -> Nil, Manifests -> Nil, Layouts -> Nil, Staged -> Nil, AdmissionAccounts -> Nil,
     AdmissionEdges -> List(Index("account", Doc("account" -> Doc.int(1)), unique = false)))
 
   /** The layout of the library's documents, independent of the namespace's lexical identity. */
   val Layout: Int = 2
-  private val LayoutId = "layout"
-  private val LayoutField = "n"
+  private[mongodb] val LayoutId = "layout"
+  private[mongodb] val LayoutField = "n"
   val OtherLayout = s"the MongoDB retrieval layout is not version $Layout; rebuild the retrieval index in a fresh layout"
 
   private[mongodb] def ruleDocument(ns: String): BsonDocument = {
