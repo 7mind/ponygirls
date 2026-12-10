@@ -53,6 +53,8 @@ private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) ext
   override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = requiresManifest()
   override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = requiresManifest()
 
+  override def publishedVectors(id: String, pin: ManifestPin, first: Int, count: Int, deadline: ReadDeadline)(proof: HeldProof): PublishedVectors = requiresManifest()
+
   private[mongodb] def rankingInput(scope: RetrievalScope, time: ReadDeadline.Running): RankingInput = new RankingScan(index, unit, this, scope, time)
   def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = new RetrievalRanking(index, this).rank(request, vector)
   def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A =

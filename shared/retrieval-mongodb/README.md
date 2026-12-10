@@ -532,7 +532,7 @@ flat reference is drained. Neither reads nor switches follow ancestry. At versio
 a one-hit lexical search of the two-range head sent the same 25 aggregates and no `find` or `getMore`: four for
 layout binding, three for the head scan (including its empty tail), ten for ranges, origin headers and projected
 pieces, eight for delivery through the child's head and checked id. Each nonempty read measures BSON before
-fetching. Restore and stored-vector export are not provided.
+fetching.
 
 ### Carried versus whole at 80,096 pieces
 
@@ -556,6 +556,68 @@ not at seal; these timings are one run, not a latency bound. Reproduce from the 
 ```bash
 nix develop .#chronicle --command bash -c 'python3 nix/tests/with-owned-mongodb.py bash scripts/backend-sbt.sh \
   "retrievalMongodb/Test/runMain ponygirls.retrieval.mongodb.MongoCarriedShapeMeasurement"'
+```
+
+### Held publication maintenance (E13)
+
+Restore uses the same descriptions, stages, flat origins, and collection. Restore attempts add a held binding
+in their immutable header and an export checkpoint in the attempt; pieces add a tie ordinal only when explicit
+(BSON null means unknown, absent means dense). Existing staged and carried rows are readable in place; there
+are no new collections, indexes or layout versions. Keep older binaries out of a namespace with restore data.
+
+A proof sees the exact source identity and target mapping reconstructed in the caller's unit. Begin, append,
+seal and a fresh switch verify it before any writes, with the live target authority and owner epochs. A
+still-current receipt does not ask either probe. The adapter verifies attribution, descriptor/form, exact
+components, lexical analysis, dense coverage, exact distinct ids and the ordered digest including legacy
+ordinals. The service is responsible for authenticating the source identity and lineage. Neither opt-in nor the
+current handle's vector profile is required for the switch. It reads no piece or metadata-pair payload.
+
+The install's declared mode, not the held binding, selects vectors. All serving scans apply current scope and
+live consent before counts and cuts; held roots also require consent for `Heads` values and facets. Returning
+to the same profile with consent serves the stored components without a job or a rewrite. `WordsOnly` does not
+select vectors even when a proof allowed it to retain them. Legacy ties use the explicit ordinal (unknown last,
+then id); references and dense defaults still use the logical slot. Trusted T4 inventory remains metadata and
+piece digests, not a component export. `publishedVectors` verifies the live incarnation, current pin and sealed
+header in its snapshot, then requires a proof before delivering any stored component, regardless of serving
+consent or profile. A missing range, piece or vector refuses the whole page.
+
+| E13 unit | Documents and `_id` entries | Bounds |
+|---|---:|---|
+| Begin restore | 4 new root/guard writes, up to 9 with old attempt/metadata retirement and a parent pin | 256 KiB BSON per header |
+| Append fresh part | N + 4 | N ≤ 1,024; 8 MiB per piece, 16 MiB total piece BSON, 8 MiB prospective checked ids |
+| Append carried part | ≤ 66 | N ≤ 1,024 and ≤ 32 ranges; 16 MiB projected piece BSON, 8 MiB prospective checked ids; no payload writes |
+| Seal a page | N + 2, up to N + 4 with parent release | Same independent range/pair bounds as T4 |
+| Restore switch | 7 reserved per namespace/source slot | Same 1.75 MiB reservation as T4; replay reserves nothing |
+| Export a page | none | ≤ 1,024 pieces (zero only for a zero-piece vector publication); at most 16 MiB measured projected BSON including readback headers and measurement replies, or the configured read bound if smaller |
+
+Byte meters and whole-unit write declarations use the existing T4 accounting. Exceeding the adapter bounds
+refuses `unavailable/capacity-exceeded`; exceeding the runtime's combined write count refuses `unit-too-large`.
+Export obeys the T3 whole-call deadline at each bounded read, while checking the proof, and during delivery.
+
+#### Restore and export at 80,096 pieces
+
+One run on the lane's owned one-member MongoDB 8.3.17 (1 GiB cache, host one-minute load 108.88 at start
+and 107.46 at end). It restored 80,096 pieces with 1,300-byte synthetic bodies, explicit ordinals, and 768
+binary32 components (including signed zero) each, with consent off and no serving profile. All exported
+slots, ids, ordinals and component bits were checked.
+
+| Phase | Units | Bytes | Seconds |
+|---|---:|---:|---:|
+| Prepare headers | 2 | 3,763 | 0.117 |
+| Append | 79 | 403,044,938 | 45.144 |
+| Seal | 79 | 11,030,256 | 33.172 |
+| Switch | 1 | 2,802 | 0.029 |
+| **Total restore** | **161** | **414,081,759** | **78.462** |
+| Export | 79 | 246,054,912 component bytes | 4.360 |
+
+Write bytes are actual uncompressed adapter BSON, including the incarnation guard but not disk, oplog,
+wire or index bytes. Export bytes are the binary32 component payload, not the full BSON reply or widened
+client representation. Times sum unit wall times, excluding fixture setup, caller digest preparation,
+readback assertions and teardown. Reproduce with the same owned-server wrapper as the lane:
+
+```bash
+nix develop .#chronicle --command bash -c 'python3 nix/tests/with-owned-mongodb.py bash scripts/backend-sbt.sh \
+  "retrievalMongodb/Test/runMain ponygirls.retrieval.mongodb.MongoRestoreShapeMeasurement"'
 ```
 
 ## Account-controlled indexing: the preference documents
@@ -703,6 +765,8 @@ own.
   a source's document, every named page of chunks exists, and each document's `queue` is what its job and scope
   imply.
 - **What only this store has:**
+  - `MongoHeldPublicationSuite`: proof order and replay, combined scope, fresh and carried page bounds, read-byte
+    admission, interleaved writes, consent and mode gates, and bit-exact round trips through shifted slots.
   - `MongoCarriedRangesSuite`: fixed-cost search after collecting predecessors, sibling parent pins and independent origin
     retention through purge and recreation, binding refusals without mutation, exact frozen replay, piece and leaf bounds,
     and seal refusal on changed carried content.

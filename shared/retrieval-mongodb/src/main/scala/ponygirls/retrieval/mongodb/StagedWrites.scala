@@ -117,20 +117,23 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   }
   private def guard(source: String, incarnation: Incarnation): Write = guard(source, incarnation, incarnation)
   private def isCurrent(s: Stored, token: StageToken): Boolean = installed(token.source).exists(rootId(_) == s.nested("token").text("id"))
-  private def executable(ruleId: ponygirls.retrieval.lexical.RuleId, binding: ManifestMode): Unit = {
+  private def executable(ruleId: ponygirls.retrieval.lexical.RuleId, binding: ManifestMode, restoring: Boolean): Unit = {
     RetrievalChecks(ruleId == LexicalRule.id, "config", "manifest lexical rule mismatch: rebuild required")
     binding match {
-      case ManifestMode.Vectors(profile, _) => RetrievalChecks(index.profile.contains(profile), "config", "manifest vector profile is not executable")
-      case ManifestMode.WordsOnly => ()
+      case ManifestMode.Vectors(profile, _) if !restoring => RetrievalChecks(index.profile.contains(profile), "config", "manifest vector profile is not executable")
+      case _ => ()
     }
   }
-  private def guarded(value: StageToken, observed: => Option[ManifestAuthority]): Stored = {
-    val s = stage(value)
+  private def entrance(identity: Stored, restoring: Boolean): Unit =
+    conflict(identity.document.containsKey("held") == restoring, "wrong entrance for manifest attempt")
+  private def authorize(spec: RestoreSpec, proof: HeldProof): Unit = HeldAccess.Import(spec).requireProof(proof)
+  private def guarded(value: StageToken, s: Stored, observed: => Option[ManifestAuthority], proof: Option[HeldProof]): Unit = {
     val identity = s.nested("identity")
-    executable(rule(identity.nested("rule")), mode(identity, "mode"))
+    entrance(identity, proof.nonEmpty)
+    executable(rule(identity.nested("rule")), mode(identity, "mode"), proof.nonEmpty)
     stillLive(observed.contains(authority(s.nested("attempt").nested("authority"))), "manifest authority is not current")
-    stillLive(policy(identity.texts("owners").toSet)._1.toString == s.text("policy"), "manifest owner policy changed")
-    s
+    stillLive(policyOf(identity.texts("owners").toSet) == s.text("policy"), "manifest owner policy changed")
+    proof.foreach(authorize(restoreSpec(value, s).getOrElse(bad("held")), _))
   }
   private def policyOf(owners: Set[String]): String = policy(owners)._1.toString
 
@@ -150,16 +153,39 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   }
 
   def beginStage(spec: StageSpec)(observed: => Option[ManifestAuthority]): StageToken = access {
+    beginAttempt(spec, observed, None)
+  }
+  override def beginRestore(spec: RestoreSpec)(observed: => Option[ManifestAuthority], proof: HeldProof): RestoreToken = access {
+    val held = spec.held
+    val target = spec.target
+    opaque(held.namespace); SourceAdmission.checkKey(held.source); valid(held.pin); opaque(spec.checkpoint); validDigest(held.contentDigest)
+    invalid(held.incarnation.live && held.incarnation.epoch >= 0L && held.owners.nonEmpty, "held publication needs live incarnation and attributed owners")
+    conflict(target.owners == held.owners && target.admissionOwner == held.admissionOwner, "restore target has different attribution")
+    RetrievalChecks(target.rule == held.rule, "config", "restore lexical rule differs from held publication")
+    complete(target.chunkCount == held.chunkCount && target.contentDigest == held.contentDigest, "restore binding has different content")
+    val p = held.vectors.profile
+    p.validate()
+    List(p.space.model, p.space.revision, p.space.queryPrefix, p.space.documentPrefix).foreach(RetrievalChecks.encodable)
+    target.mode match {
+      case v: ManifestMode.Vectors => RetrievalChecks(v == held.vectors, "config", "restore cannot relabel a held vector profile or form")
+      case ManifestMode.WordsOnly => ()
+    }
+    RestoreToken(beginAttempt(target, observed, Some(spec -> proof)))
+  }
+  private def validDigest(digest: String): Unit =
+    invalid(digest.length == 64 && digest.forall(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')), "invalid manifest digest")
+  private def beginAttempt(spec: StageSpec, observed: => Option[ManifestAuthority], restore: Option[(RestoreSpec, HeldProof)]): StageToken = {
     SourceAdmission.checkKey(spec.source); opaque(spec.version); opaque(spec.authority.build); spec.authority.claim.foreach(opaque)
     spec.owners.foreach(SourceAdmission.checkKey); spec.admissionOwner.foreach(SourceAdmission.checkKey)
     spec.expected.foreach(valid); spec.parent.foreach(valid); spec.replaces.foreach(token); token(spec.description)
     invalid(spec.chunkCount >= 0 && spec.chunkCount <= RetrievalUnit.MaxSourceChunks, "invalid manifest chunk count")
-    invalid(spec.contentDigest.length == 64 && spec.contentDigest.forall(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')), "invalid manifest digest")
+    validDigest(spec.contentDigest)
     live(spec.source, spec.incarnation)
-    executable(spec.rule, spec.mode)
+    executable(spec.rule, spec.mode, restore.nonEmpty)
     stillLive(observed.contains(spec.authority), "manifest authority is not current")
-    val identity = immutable(spec)
-    val attemptDoc = attempt(spec)
+    val publication = restore.map(_._1.held)
+    val identity = immutable(spec, publication)
+    val attemptDoc = attempt(spec, restore.map(_._1.checkpoint))
     val key = keys.version(spec.source, spec.incarnation, spec.version)
     identityKey(key)
     val registered = get(key)
@@ -169,6 +195,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     held.filter(_.nested("attempt").document == attemptDoc) match {
       case Some(s) =>
         stillLive(!s.flag("retired") && policyOf(spec.owners) == s.text("policy"), "manifest attempt is retired or policy changed")
+        restore.foreach(authorize)
         stageToken(s.nested("token"))
       case None =>
         conflict(!registered.exists(_.flag("installed")) && previous == spec.replaces, "manifest attempt expectation changed")
@@ -185,10 +212,14 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
           val old = head.nested("identity")
           conflict(old.texts("owners").toSet == spec.owners && old.textOption("admissionOwner") == spec.admissionOwner,
             "manifest parent has different owners")
-          RetrievalChecks(mode(old, "mode") == spec.mode && rule(old.nested("rule")) == spec.rule,
-            "config", "manifest parent has incompatible binding")
+          val sameMode = publication match {
+            case Some(p) => vectors(old).contains(p.vectors)
+            case None => mode(old, "mode") == spec.mode && (spec.mode != ManifestMode.WordsOnly || vectors(old).isEmpty)
+          }
+          RetrievalChecks(sameMode && rule(old.nested("rule")) == spec.rule, "config", "manifest parent has incompatible binding")
           stage(parentToken(spec.source, spec.incarnation, named))
         }
+        restore.foreach(authorize)
         val created = StageToken(index.namespace, spec.source, spec.incarnation, spec.version, uuid())
         val stageDoc = row(keys.stage(created), "token" -> stageToken(created), "identity" -> identity, "attempt" -> attemptDoc,
           "policy" -> Doc.text(meta.text("policy")), "progress" -> progress(StageProgress.Empty), "verified" -> BsonNull.VALUE,
@@ -201,13 +232,17 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     }
   }
 
-  private def vectorFor(binding: ManifestMode, offered: List[Double]): Array[Float] = binding match {
+  private def vectorFor(binding: ManifestMode, offered: List[Double], exact: Boolean): Array[Float] = binding match {
     case ManifestMode.WordsOnly => throw RetrievalError("invalid", "words-only parts cannot contain vectors")
     case ManifestMode.Vectors(profile, form) =>
       Vectors.validate(offered, profile.space.dimensions)
       val kept = offered.iterator.map(_.toFloat).toArray
       invalid(kept.forall(_.isFinite) && kept.exists(_ != 0f), "invalid stored manifest vector")
-      if (form == ManifestVectorForm.Float16) invalid(offered.forall(x => half(x.toFloat).toDouble == x), "half components must be supplied as exact widened values")
+      if (exact || form == ManifestVectorForm.Float16)
+        invalid(offered.forall { x =>
+          val stored = if (form == ManifestVectorForm.Float16) half(x.toFloat) else x.toFloat
+          bits(x) == bits(stored.toDouble)
+        }, "manifest components must be supplied in exact stored form")
       kept
   }
   private def half(x: Float): Float = java.lang.Float.float16ToFloat(java.lang.Float.floatToFloat16(x))
@@ -221,9 +256,11 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       Vector.fill(v.length)(b.getLong())
     }
   }
-  private def encodedPiece(origin: String, slot: Int, c: InputChunk, offer: Option[List[Double]], binding: ManifestMode): (BsonDocument, Option[List[Double]]) = {
+  private def encodedPiece(origin: String, slot: Int, piece: RestorePiece, binding: ManifestMode, exact: Boolean): (BsonDocument, Option[List[Double]]) = {
+    val c = piece.chunk
+    val offer = piece.components
     valid(c)
-    val vector = offer.map(vectorFor(binding, _))
+    val vector = offer.map(vectorFor(binding, _, exact))
     val lossless = offer.zip(vector).flatMap { (raw, stored) =>
       Option.when(!raw.iterator.map(bits).sameElements(stored.iterator.map(f => bits(f.toDouble)))) {
         val buffer = ByteBuffer.allocate(stored.length * java.lang.Long.BYTES)
@@ -239,14 +276,36 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     }
     val fields = payload(c) ++ Vector("slot" -> Doc.int(slot), "analysis" -> Doc.bytes(analyzed),
       "vector" -> Doc.optional(vector)(Doc.vector), "offer" -> Doc.optional(lossless)(Doc.bytes))
-    row(keys.piece(origin, slot), fields*) -> vector.map(_.iterator.map(_.toDouble).toList)
+    val doc = row(keys.piece(origin, slot), fields*)
+    piece.ordinal match {
+      case HeldOrdinal.Dense => ()
+      case HeldOrdinal.Legacy(value) =>
+        invalid(value.forall(_ >= 0), "negative legacy tie ordinal")
+        doc.append("legacyOrdinal", Doc.optional(value)(Doc.int))
+    }
+    doc -> vector.map(_.iterator.map(_.toDouble).toList)
   }
   def stagePart(value: StageToken, part: StagePart)(observed: => Option[ManifestAuthority]): StageProgress = access {
-    val s = guarded(value, observed)
+    val s = stage(value)
+    guarded(value, s, observed, None)
     stillLive(!isCurrent(s, value), "manifest stage has already installed")
     part match {
-      case StagePart.Chunks(first, chunks, vectors) => appendChunks(value, s, first, chunks, vectors)
-      case StagePart.Carried(first, count, parentFirst) => appendCarry(value, s, first, count, parentFirst)
+      case StagePart.Chunks(first, chunks, offered) =>
+        invalid(chunks.size == offered.size, "invalid manifest part bounds")
+        appendBounds(s, first, chunks.size)
+        if (chunks.size > PageRows) capacity()
+        appendChunks(value, s, first, chunks.zip(offered).map((chunk, components) => RestorePiece(chunk, HeldOrdinal.Dense, components)), exact = false)
+      case StagePart.Carried(first, count, parentFirst) => appendCarry(value, s, first, count, parentFirst, restoring = false)
+    }
+  }
+  override def restorePart(token: RestoreToken, part: RestorePart)(observed: => Option[ManifestAuthority], proof: HeldProof): StageProgress = access {
+    val value = token.stage
+    val s = stage(value)
+    guarded(value, s, observed, Some(proof))
+    stillLive(!isCurrent(s, value), "manifest stage has already installed")
+    part match {
+      case RestorePart.Chunks(first, pieces) => appendChunks(value, s, first, pieces, exact = true)
+      case RestorePart.Carried(first, count, parentFirst) => appendCarry(value, s, first, count, parentFirst, restoring = true)
     }
   }
   private def appendBounds(s: Stored, first: Int, count: Int): Unit =
@@ -260,35 +319,34 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   private def rangeRow(root: String, first: Int, count: Int, origin: String, offset: Int, after: StageProgress, summary: StageProgress): BsonDocument =
     row(keys.range(root, first), "first" -> Doc.int(first), "count" -> Doc.int(count), "origin" -> Doc.text(origin),
       "offset" -> Doc.int(offset), "progress" -> progress(after), "summary" -> progress(summary))
-  private def appendChunks(value: StageToken, s: Stored, first: Int, chunks: Vector[InputChunk], vectors: Vector[Option[List[Double]]]): StageProgress = {
-    val n = chunks.size
+  private def appendChunks(value: StageToken, s: Stored, first: Int, supplied: Vector[RestorePiece], exact: Boolean): StageProgress = {
+    val n = supplied.size
     appendBounds(s, first, n)
-    invalid(n == vectors.size, "invalid manifest part bounds")
     if (n > PageRows) capacity()
     get(keys.range(value.id, first)) match {
       case Some(held) =>
         conflict(!held.document.containsKey("carry") && n == held.int("count"), "manifest part replay differs")
         val found = all(StagedKeys.scan(keys.pieces(held.text("origin"))).limited(n))
         complete(found.size == n, "manifest origin payload is missing")
-        conflict(found.iterator.zip(chunks.iterator.zip(vectors.iterator)).forall { case (p, (c, v)) =>
-          chunk(p) == c && offered(p) == v.map(_.iterator.map(bits).toVector)
+        conflict(found.iterator.zip(supplied.iterator).forall { (p, offeredPiece) =>
+          chunk(p) == offeredPiece.chunk && ordinal(p) == offeredPiece.ordinal && offered(p) == offeredPiece.components.map(_.iterator.map(bits).toVector)
         }, "manifest part replay differs")
         progress(held.nested("progress"))
       case None =>
         val before = prefixEnd(s, first)
         val origin = uuid()
-        val binding = mode(s.nested("identity"), "mode")
+        val binding = vectors(s.nested("identity")).getOrElse(ManifestMode.WordsOnly)
         var payloadBytes = 0L
         var after = before
         var summary = StageProgress.Empty
         var seenBytes = 0L
-        val pieces = chunks.iterator.zip(vectors.iterator).zipWithIndex.map { case ((c, v), slot) =>
-          val (doc, stored) = encodedPiece(origin, slot, c, v, binding)
+        val pieces = supplied.iterator.zipWithIndex.map { (piece, slot) =>
+          val (doc, stored) = encodedPiece(origin, slot, piece, binding, exact)
           payloadBytes += sized(doc, PageBytes)
           if (payloadBytes > PartBytes) capacity()
-          seenBytes += sized(row(keys.seen(value.id, c.id), "origin" -> Doc.text(origin), "slot" -> Doc.int(slot)), PageBytes)
+          seenBytes += sized(row(keys.seen(value.id, piece.chunk.id), "origin" -> Doc.text(origin), "slot" -> Doc.int(slot)), PageBytes)
           if (seenBytes > PageBytes) capacity()
-          val digest = StageProgress.pieceDigest(c, stored)
+          val digest = HeldProgress.pieceDigest(piece.copy(components = stored))
           after = StageProgress.combine(after, digest)
           summary = StageProgress.combine(summary, digest)
           doc
@@ -324,11 +382,11 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   private def pieceSlice(origin: String, start: Int, count: Int): Query =
     Query(interval(keys.piece(origin, start), keys.piece(origin, start + count))).sorted(StagedKeys.ascending).limited(count)
 
-  private def appendCarry(value: StageToken, s: Stored, logicalFirst: Int, count: Int, parentFirst: Int): StageProgress = {
+  private def appendCarry(value: StageToken, s: Stored, logicalFirst: Int, count: Int, parentFirst: Int, restoring: Boolean): StageProgress = {
     import StagedWrites.{CarryLeaves, CarryRows}
     appendBounds(s, logicalFirst, count)
     invalid(parentFirst >= 0, "invalid manifest parent range")
-    if (count > CarryRows) capacity()
+    if (count > (if (restoring) PageRows else CarryRows)) capacity()
     get(keys.range(value.id, logicalFirst)) match {
       case Some(held) =>
         val replay = Option.when(held.document.containsKey("carry"))(Fields.nested(held, "carry")).flatten.filter(r => r.int("count") == count && r.int("parentFirst") == parentFirst)
@@ -347,7 +405,10 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
         val leaves = all(Query(interval(start, keys.range(root, end.toInt))).sorted(StagedKeys.ascending).limited(CarryLeaves + 1))
         if (leaves.size > CarryLeaves) capacity()
         val origins = scala.collection.mutable.LinkedHashMap.empty[String, (Stored, Int)]
-        val projection = Doc(("slot" +: "vector" +: ChunkFields).map(_ -> Doc.int(1))*)
+        val projection = Doc((Vector("slot", "vector", "legacyOrdinal") ++ ChunkFields).map(_ -> Doc.int(1))*)
+        val binding = vectors(s.nested("identity")).getOrElse(ManifestMode.WordsOnly)
+        var payloadBytes = 0L
+        var seenBytes = 0L
         var next = parentFirst
         val ranges = leaves.map { leaf =>
           val n = leaf.int("count")
@@ -370,7 +431,15 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
           rows.foreach(pieceSlice(origin, slot, stopSlot - slot).projected(projection)) { raw =>
             val p = Stored(Staged, raw)
             complete(p.int("slot") == slot && p.id == keys.piece(origin, slot), "manifest origin slot differs")
-            val digest = StageProgress.pieceDigest(chunk(p), actualVector(p).map(_.iterator.map(_.toDouble).toList))
+            val c = chunk(p)
+            val components = actualVector(p)
+            if (restoring) {
+              payloadBytes += sized(raw, PageBytes)
+              seenBytes += sized(seenRow(value, c.id, origin, slot), PageBytes)
+              if (payloadBytes > PartBytes || seenBytes > PageBytes) capacity()
+              verifyVector(components, binding)
+            }
+            val digest = HeldProgress.pieceDigest(RestorePiece(c, ordinal(p), components.map(_.iterator.map(_.toDouble).toList)))
             after = StageProgress.combine(after, digest)
             summary = StageProgress.combine(summary, digest)
             slot += 1
@@ -393,6 +462,14 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     }
   }
 
+  private def seenRow(value: StageToken, id: String, origin: String, slot: Int): BsonDocument =
+    row(keys.seen(value.id, id), "origin" -> Doc.text(origin), "slot" -> Doc.int(slot))
+  private def verifyVector(vector: Option[Array[Float]], binding: ManifestMode): Unit = binding match {
+    case ManifestMode.WordsOnly => complete(vector.isEmpty, "unexpected manifest vector")
+    case ManifestMode.Vectors(profile, form) =>
+      complete(vector.exists(v => v.length == profile.space.dimensions && v.forall(_.isFinite) && v.exists(_ != 0f) &&
+        (form == ManifestVectorForm.Float32 || v.forall(x => half(x) == x))), "missing or invalid manifest vector")
+  }
   private def analyzed(p: Stored): LexDoc = LexicalPages.analysis(Iterator.single(p.bytes("analysis")))
   private def verifyPart(value: StageToken, binding: ManifestMode, before: StageProgress): (StageProgress, Vector[BsonDocument]) = {
     val range = get(keys.range(value.id, before.next)).getOrElse(throw RetrievalError("incomplete-generation", "manifest range is missing"))
@@ -410,16 +487,11 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       complete(p.int("slot") == lo + offset && p.id == keys.piece(range.text("origin"), lo + offset) &&
         analyzed(p) == LexicalRule.analyze(c.segments), "mismatched manifest slot or lexical analysis")
       val vector = actualVector(p)
-      binding match {
-        case ManifestMode.WordsOnly => complete(vector.isEmpty, "unexpected manifest vector")
-        case ManifestMode.Vectors(profile, form) =>
-          complete(vector.exists(v => v.length == profile.space.dimensions && v.forall(_.isFinite) && v.exists(_ != 0f) &&
-            (form == ManifestVectorForm.Float32 || v.forall(x => half(x) == x))), "missing or invalid manifest vector")
-      }
-      val pieceDigest = StageProgress.pieceDigest(c, vector.map(_.iterator.map(_.toDouble).toList))
+      verifyVector(vector, binding)
+      val pieceDigest = HeldProgress.pieceDigest(RestorePiece(c, ordinal(p), vector.map(_.iterator.map(_.toDouble).toList)))
       summary = StageProgress.combine(summary, pieceDigest)
       after = StageProgress.combine(after, pieceDigest)
-      row(keys.seen(value.id, c.id), "origin" -> Doc.text(range.text("origin")), "slot" -> Doc.int(p.int("slot")))
+      seenRow(value, c.id, range.text("origin"), p.int("slot"))
     }
     val idKeys = seen.map(_.getString("_id").getValue)
     complete(idKeys.distinct.size == n && runs(idKeys).forall(batch => first(Query(queries.keyed(batch))).isEmpty), "duplicate manifest chunk id")
@@ -428,7 +500,14 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   }
 
   def sealStage(value: StageToken, expected: StageProgress, checked: Int)(observed: => Option[ManifestAuthority]): SealProgress = access {
-    val s = guarded(value, observed)
+    sealAttempt(value, expected, checked, observed, None)
+  }
+  override def sealRestore(token: RestoreToken, expected: StageProgress, checked: Int)(observed: => Option[ManifestAuthority], proof: HeldProof): SealProgress = access {
+    sealAttempt(token.stage, expected, checked, observed, Some(proof))
+  }
+  private def sealAttempt(value: StageToken, expected: StageProgress, checked: Int, observed: => Option[ManifestAuthority], proof: Option[HeldProof]): SealProgress = {
+    val s = stage(value)
+    guarded(value, s, observed, proof)
     val identity = s.nested("identity")
     invalid(checked >= 0, "negative manifest seal cursor")
     complete(expected == progress(s.nested("progress")) && expected.next == identity.int("count"), "manifest coverage or digest differs")
@@ -442,7 +521,7 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
       valid(header(meta.nested("header")))
       val before = verified.fold(StageProgress.Empty)(v => progress(v.nested("progress")))
       var pairs = verified.fold(0)(_.int("pairs"))
-      val (after, seen) = if (before.next < expected.next) verifyPart(value, mode(identity, "mode"), before)
+      val (after, seen) = if (before.next < expected.next) verifyPart(value, vectors(identity).getOrElse(ManifestMode.WordsOnly), before)
       else {
         if (pairs < meta.int("count")) {
           val page = get(keys.page(meta.text("root"), pairs)).getOrElse(throw RetrievalError("incomplete-generation", "manifest pair page is missing"))
@@ -569,21 +648,28 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
     }
   }
   def installStage(value: StageToken)(observed: => Option[ManifestAuthority]): ManifestPin = access {
+    installAttempt(value, observed, None)
+  }
+  override def restore(token: RestoreToken)(observed: => Option[ManifestAuthority], proof: HeldProof): ManifestPin = access {
+    installAttempt(token.stage, observed, Some(proof))
+  }
+  private def installAttempt(value: StageToken, observed: => Option[ManifestAuthority], proof: Option[HeldProof]): ManifestPin = {
     val original = stage(value)
     val identity = original.nested("identity")
     val binding = mode(identity, "mode")
-    executable(rule(identity.nested("rule")), binding)
+    entrance(identity, proof.nonEmpty)
+    executable(rule(identity.nested("rule")), binding, proof.nonEmpty)
     val previous = installed(value.source)
     if (previous.exists(rootId(_) == value.id)) rootHead(previous.get).pin
     else {
-      val s = guarded(value, observed)
-      val attempt = s.nested("attempt")
+      guarded(value, original, observed, proof)
+      val attempt = original.nested("attempt")
       conflict(previous.map(rootHead) == Fields.nested(attempt, "expected").map(head), "expected manifest head or metadata changed")
-      complete(Fields.nested(s, "verified").exists(_.flag("sealed")), "manifest stage is not sealed")
+      complete(Fields.nested(original, "verified").exists(_.flag("sealed")), "manifest stage is not sealed")
       val root = completeDescription(descriptionToken(attempt.nested("description")))
       val description = header(root.nested("header"))
       stillLive(description.eligible && description.expiresAt.forall(_.value > EpochSeconds.fromInstant(unit.now).value), "manifest installation is not eligible or has expired")
-      if (binding != ManifestMode.WordsOnly) stillLive(policy(identity.texts("owners").toSet)._2, "manifest indexing consent is not current")
+      if (proof.isEmpty && binding != ManifestMode.WordsOnly) stillLive(policy(identity.texts("owners").toSet)._2, "manifest indexing consent is not current")
       val pin = ManifestPin(value.version, value.id)
       val key = keys.version(value)
       val registered = get(key).getOrElse(bad("identity"))
@@ -794,14 +880,6 @@ private[mongodb] final class StagedWrites(index: MongoRetrieval, unit: WriteUnit
   override def outstanding(sources: Seq[SourceProjection]): Outstanding = run(super.outstanding(sources))
   override def manifestRecords(after: Option[String], limit: Int): List[ManifestRecord] = run(super.manifestRecords(after, limit))
   override def manifestPieces(id: String, pin: ManifestPin, first: Int, count: Int): Vector[ManifestPiece] = run(super.manifestPieces(id, pin, first, count))
-  override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken =
-    run(super.beginRestore(spec)(authority,proof))
-  override def restorePart(token: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress =
-    run(super.restorePart(token,part)(authority,proof))
-  override def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
-    run(super.sealRestore(token,expected,checked)(authority,proof))
-  override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
-    run(super.restore(token)(authority,proof))
   override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
     run(super.publishedVectors(id,pin,first,count,deadline)(proof))
 

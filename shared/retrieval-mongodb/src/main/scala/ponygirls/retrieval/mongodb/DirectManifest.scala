@@ -9,6 +9,10 @@ private[mongodb] trait DirectManifest extends RetrievalUnit {
   def stagePart(token: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = wrongLayout
   def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = wrongLayout
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = wrongLayout
+  override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken = wrongLayout
+  override def restorePart(token: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress = wrongLayout
+  override def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress = wrongLayout
+  override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin = wrongLayout
   def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = wrongLayout
   def beginDescription(spec: DescriptionSpec): DescriptionToken = wrongLayout
   def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = wrongLayout
