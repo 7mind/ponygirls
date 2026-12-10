@@ -384,11 +384,8 @@ opts in. It requires the caller's existing REPEATABLE READ or SERIALIZABLE trans
 writes); READ COMMITTED refuses `config`, not a fallback. Explicit `among`, lexical rank and BestEffort keep
 the single-statement exact path, also under READ COMMITTED. No new transaction, connection or write is needed.
 
-`ManifestVectorIndex.createSql(dimensions)` defines the separate, dimension-partial HNSW index on Manifest's
-`pony_retrieval_mf_pieces`, using `l2_normalize(embedding)::halfvec(dimensions)` with `halfvec_cosine_ops` and
-`vector_dims(embedding)=dimensions`. Opt-in assumes this index is valid and the deployment's plans use it;
-only fixtures install it here. It is shared by Manifest namespaces of that dimension, not by Direct namespaces. Its origin scan joins ranges against current T2-scoped, consenting,
-profile-and-space-compatible installs before limiting **logical slots**. Retained install-token/ordinal pairs
+Its HNSW origin scan joins ranges against current T2-scoped, consenting, profile-and-space-compatible
+installs before limiting **logical slots**. Retained install-token/ordinal pairs
 are batched with the existing input bindings, checked for unique slots within the selected installs' declared
 ranges, and ranked by the same binary64 stored-vector distances as exact rank. An unreadable selected vector
 is incomplete. The vector leg does not check payload outside that window; installation seal and
@@ -396,8 +393,10 @@ maintenance readback verify the full stored version. Exact rank still checks all
 
 Every opted-in request counts the admitted installs' declared logical slots up to `max(20,001, legSize + 1)`
 before scanning vectors, with or without attribute filters. The count sums install metadata; it neither
-expands slots nor reads their payload. At 20,000 or below it scans exactly without sending an ANN statement;
-above 20,000 it runs ANN and retries once only if short.
+expands slots nor reads their payload. At 20,000 or below it scans exactly without checking the index.
+Above 20,000 one catalog statement in the caller's snapshot checks the required dimension's index before
+ANN. Anything but `Ready` refuses `config` and names the index; it does not scan in its place. With a
+ready index it runs ANN and retries once only if short.
 First-pass budgets are 200,000 scan tuples and 4 × `work_mem`; the retry uses 1,000,000 and 64 ×, with the same
 `ef_search=1000` and strict iterative order. Its statement timeout is at most 5 s, the caller's remaining time
 and the connection's stricter timeout. Settings are restored on success; a failed retry rolls back its own
@@ -407,28 +406,114 @@ leaves earlier caller writes intact. Failure to restore abandons the caller tran
 `min(legSize, admitted logical pieces)` **before** exclusions, fusion, grouping and paging, not ANN recall.
 Neither exclusions nor words refill the vector leg.
 
+### Operating the Manifest vector index
+
+Build after loading the data, before enabling any approximate caller. The adapter does not execute this DDL
+in migrations, initialization or reads. One index serves **all Manifest namespaces of that dimension** in the
+database (in the shared Manifest schema); Direct does not use it. Use the same search path as the application,
+resolving `pony_retrieval_mf_pieces` and pgvector. `ManifestVectorIndex.name(dimensions)` gives the index name;
+`buildSql(dimensions)`, `dropSql(connection, dimensions)` and `analyzeSql` give the commands. The index is the one
+of that name **in the schema of the pieces relation** as the search path resolves it; an index of the same name in
+another schema of the path is not it (PostgreSQL creates an index in its table's schema). For 768 dimensions:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS pony_retrieval_mf_hnsw_768
+  ON pony_retrieval_mf_pieces USING hnsw
+  ((l2_normalize(embedding)::halfvec(768)) halfvec_cosine_ops)
+  WHERE vector_dims(embedding) = 768;
+ANALYZE pony_retrieval_mf_pieces;
+```
+
+Run concurrent DDL outside transaction blocks. A concurrent build permits ordinary writes but can wait on
+open transactions, and its graph build needs memory and I/O. Size `maintenance_work_mem` for the index
+build, allowing for the host's other work. `ManifestVectorIndex.state(connection, dimensions)` reports
+`Absent` if the pieces relation has no relation of that name in its schema (or the pieces relation does not
+resolve), `Foreign` if that name is another relation's or has another definition, `Invalid` if the right index is
+not valid, ready and live, `Pending` if it is the right, valid index that PostgreSQL's planner leaves out for
+the calling transaction, and `Ready` otherwise. `Pending` means `pg_index.indcheckxmin` is set and the catalog
+row's `xmin` does not precede the transaction's snapshot xmin; a plain `CREATE INDEX` or `REINDEX` over broken
+HOT chains sets the flag, a concurrent build does not. The index is `Ready` for any transaction whose snapshot
+permits, so a read refused as `Pending` is retried after older transactions end; nothing is rebuilt. Known
+limit: the check compares the catalog row's raw `xmin`, where the planner treats a frozen row as older than every
+snapshot; for a flagged index whose catalog row is more than about two billion transactions old it can answer
+`Pending` where the planner would use the index. An index built by the concurrent statement above never carries
+the flag. The check
+reads the catalog in the caller's snapshot. A canceled build can leave an invalid index; `IF NOT EXISTS` does
+not repair it. After checking that it is `Invalid` and no build is still running, drop it, build again, analyze
+and check for `Ready` from a fresh session. `dropSql(connection, dimensions)` names the index schema-qualified
+from the resolved pieces relation (`<schema>` below), never by a bare name:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS <schema>.pony_retrieval_mf_hnsw_768;
+```
+
+Do not drop a `Foreign` object using that command; resolve the name/definition conflict first. Disable opt-in
+and drain active approximate reads before changing an index in service. Check the actual cursor plan before
+enabling ANN: readiness checks the catalog definition, not the planner's choice. For scans, set the **database
+role's** `work_mem` to match deployment. The first-pass memory budget is 16 MB at 4 MB `work_mem` and 256 MB
+at the team deployment's 64 MB; raising the tuple limit alone does not raise the memory limit.
+
+On the owned 200,704-piece clustered fixture (768 dimensions, PostgreSQL 18.7 / pgvector 0.8.7), the concurrent
+build took 24.632 s at `maintenance_work_mem=2GB` and `max_parallel_maintenance_workers=4` (1-minute host load
+32.13 → 31.64). `ANALYZE` on the pieces relation took 0.930 s (31.64 → 31.64). These are fixture observations,
+not production build estimates.
+
+### Measuring Manifest rank
+
 `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestVectorIndexMeasurement load [corpus]`
 bulk-loads a synthetic 768-dimension rank fixture and builds the Manifest index on a fresh owned cluster.
 Use `CHRONICLE_TEST_JDBC` in the pinned Chronicle shell. `Random` (default) and `Clustered` have 200,704
 pieces; `ClusteredMillion` has 999,992; `Threshold` has 20,188. Clustered pieces alternate among four centres
 per session drawn from 2,048 deterministic centres, with independent hashed-coordinate noise at 15% amplitude.
 
-- `diagnose <existing-run-dir> <corpus> [session slot]` queries the unmodified fixture (default: session 1,
+Set `work_mem` on the fixture role in the owned database (for example `ALTER ROLE postgres IN DATABASE bench
+SET work_mem = '64MB'`); each measurement checks `SHOW work_mem` in a fresh session against its explicit argument.
+
+- `diagnose <existing-run-dir> <work_mem> <corpus> [session slot]` queries the unmodified fixture (default: session 1,
   slot 1).
   It measures bare HNSW on physical origins, replays the adapter cursor with the settings observed at its
   `DECLARE`, and compares the resulting logical picks with the reranked and grouped witnesses. Each ANN cut
   has an exhaustive control using exactly the same halfvec cosine expression, as well as a control using the
   adapter's ungrouped stored-vector cut. The filtered scope admits the first 103 sessions; the bare scan does
   not know that filter. Plans are written to the run directory.
-- `diagnose-planted <existing-run-dir> <corpus>` reuses the loaded graph, updating 110 stored vectors in a
+- `diagnose-planted <existing-run-dir> <work_mem> <corpus>` reuses the loaded graph, updating 110 stored vectors in a
   transaction that rolls back after the measurement. The query points along the first coordinate. Ten
   neighbours have cosines 0.99–0.90, 100 more grade from 0.89 to 0.75, and the exhaustive control verifies
   that the background is at or below 0.5. Some installs change pins and rotate the origin range, so their
   planted piece's logical ordinal differs from its stored slot. At most two plants share a source, matching
   the witness cap. Run unmodified diagnostics first, on the unchanged graph.
-- `measure <existing-run-dir> [corpus]` retains the warm exact and opted-in timing breakdown for broad and
-  selective reads. `measure-retry <existing-run-dir>` times a real wider pass by forcing only the first
-  ANN SQL cut short in the random fixture.
+- `measure <existing-run-dir> <work_mem> <corpus>` retains the warm exact and opted-in timing breakdown for
+  broad and selective reads, and records the first-pass row counts. A short pass probes the bounds independently
+  outside timing. `measure-retry <existing-run-dir> <work_mem>` times a real wider pass by forcing only the
+  first ANN SQL cut short in the random fixture.
+
+**Warm timings on one 200,704-piece clustered graph.** For each scope and role setting, two warm-ups and
+five timed reads per handle. The clustered query is session 1/slot 1. Times below are medians in milliseconds;
+load is the range of sampled 1-minute host load during the set. The opted-in total includes the count and
+index check when applicable; `Scan` is the first ANN pass or, below the cutoff, the counted exact pass.
+The large scopes planned HNSW in both cursor and analyzed plans. A full window is not a recall claim.
+
+`work_mem=4MB` (first-pass cap 16 MB):
+
+| Scope (admitted pieces) | Exact | Opted-in | Count | Scan | Finish | First ANN stop | Host load |
+|---|---:|---:|---:|---:|---:|---|---:|
+| Broad (200,704) | 24,588.4 | 320.2 | 16.8 | 141.5 | 156.3 | Full (5/5) | 31.72–35.34 |
+| Narrow (1,176) | 138.9 | 145.6 | 3.5 | 138.4 | — | Not sent | 30.75–31.86 |
+| Filtered below (19,992) | 2,239.5 | 2,255.2 | 12.3 | 2,238.3 | — | Not sent | 29.36–30.75 |
+| Filtered above (20,188) | 2,313.5 | 410.3 | 16.8 | 238.7 | 149.4 | Full (5/5) | 25.93–29.76 |
+
+`work_mem=64MB` (first-pass cap 256 MB):
+
+| Scope (admitted pieces) | Exact | Opted-in | Count | Scan | Finish | First ANN stop | Host load |
+|---|---:|---:|---:|---:|---:|---|---:|
+| Broad (200,704) | 22,429.6 | 311.6 | 16.5 | 136.3 | 149.6 | Full (5/5) | 23.09–35.47 |
+| Narrow (1,176) | 154.6 | 160.4 | 3.6 | 150.1 | — | Not sent | 44.81 |
+| Filtered below (19,992) | 2,250.0 | 2,378.5 | 12.1 | 2,356.5 | — | Not sent | 44.69–50.77 |
+| Filtered above (20,188) | 2,342.0 | 476.3 | 18.4 | 277.9 | 160.8 | Full (5/5) | 49.53–54.69 |
+
+No first pass stopped short at either memory setting: all ANN passes returned 1,000 slots with no wider pass;
+the narrow and below-threshold scopes did not send ANN. The shared host's load varied between these sets, so
+latency differences do not isolate the effect of `work_mem`.
 
 **Where the neighbours went.** PostgreSQL 18.7 / pgvector 0.8.7, one build of each graph. The bare
 statement and the actual adapter cursor both planned `pony_retrieval_mf_hnsw_768`. The ANN `DECLARE`s
@@ -461,7 +546,7 @@ rank ten. The closest pieces were not near-ties with the returned pieces. The lo
 not the lateral admission join or conversion to halfvec: the exhaustive halfvec cut contained all ten
 of the exact stored-vector neighbours for both million-piece queries.
 
-Single broad-query samples in milliseconds (1-minute host load at start/end in parentheses). The adapter
+Earlier single broad-query samples at `work_mem=4MB`, in milliseconds (1-minute host load at start/end in parentheses). The adapter
 samples include the settings probe; the exact column is the ungrouped stored-vector cut.
 
 | Fixture/query | Bare HNSW | Opted-in adapter | Exact cut |
