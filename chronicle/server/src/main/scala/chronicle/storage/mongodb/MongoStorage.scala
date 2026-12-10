@@ -24,8 +24,7 @@ final class NotBuilt(what: String, unit: Option[String]) extends UnsupportedOper
   * [[MongoOwnerMutations]], and run authorization judges
   * the credential and reads the security epoch in one snapshot. [[MongoUploads]] and [[MongoRawStore]] serve the
   * file ports. What answers [[NotBuilt]]: the members of [[UnbuiltPorts]]
-  * (`UnbuiltPorts.scala`), the plan and the apply of the owner's mass retry ([[MongoOwnerMutations]]), and
-  * `IndexCheckpoints.windowDecision` where a second embedding space of the claim's
+  * (`UnbuiltPorts.scala`), and `IndexCheckpoints.windowDecision` where a second embedding space of the claim's
   * annotation identity is registered ([[CheckpointPorts]]). No configuration selects this storage.
   *
   * '''One state.''' Every operation of a port is made of units of `store`. A unit that only reads reads one state,

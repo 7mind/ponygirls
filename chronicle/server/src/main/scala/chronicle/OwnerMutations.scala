@@ -78,30 +78,31 @@ import java.util.UUID
   * of the store''' are as [[AccountUnits]] states them: a unit of this port is a unit of those.
   *
   * '''The stores.''' The two members of the owner's mass retry, its plan ([[massRetryPlan]]) and its apply
-  * ([[OwnerUnit.massRetry]]), are built on PostgreSQL ([[PostgresOwnerMutations]]) and in the in-memory archive of
-  * the contract suites, with their contract cases on both. The two other stores have the port and answer their
-  * `NotBuilt` for these two members:
-  *  - Chronicle's storage on MongoDB (`storage.mongodb.MongoOwnerMutations`) has the retry of failed jobs with its
-  *    plan and the rebuild with its plan and its status, and not the mass retry. A mass retry makes the jobs that it
-  *    renews members of a cohort at the owner's unchanged target epoch, and that storage's worker sees a cohort's
-  *    member only above target epoch 0: `storage.mongodb.Rebuilds.member` and `Rebuilds.exact` answer "no member"
-  *    for a target epoch 0 without reading, because there a rebuild alone makes members, and a rebuild moves the
-  *    epoch. A renewed job of an owner still at target epoch 0 would be an ordinary job to that worker: it could
-  *    take another run's work, would not have to publish a root, would never complete its member and would retire
-  *    nothing. For the same reason `Rebuilds.member` reads one member of a source at an epoch, where a mass retry
-  *    can give a source a second one. Building the mass retry there changes those reads, which the worker and the
-  *    publication of that storage use; whether it is built now is put to the owner (question Q567 of 2026-12-10).
-  *  - Chronicle's storage on ClickHouse (`storage.clickhouse.ClickHouseOwnerMutations`) has neither of the two
-  *    operations that the mass retry is made of: the plan and the apply of the retry of failed jobs and of the
-  *    rebuild answer `NotBuilt` there (slice A5 of that storage's design), and so do the two members of the mass
-  *    retry.
-  * Of the contract cases of the mass retry, those of the contract suites that have a leg on one of the two other
-  * stores, and that reach one of the two members, name what they need of a store (`StorePart.UnchangedEpochCohort`
-  * of the contract suites): they are cases of the stores that have it, the in-memory archive and PostgreSQL, and
-  * are not defined on the two other stores, as every case is that needs a part which its store does not have. The
-  * part gates no other case of the mass retry: not those of the contract suites that have a leg in memory and on
-  * PostgreSQL alone, and not the case of an apply that `Auth` refuses by its credential before the operation is
-  * dispatched, which reaches neither member and is a case of the store on MongoDB too. */
+  * ([[OwnerUnit.massRetry]]), are built on PostgreSQL ([[PostgresOwnerMutations]]), in the in-memory archive of
+  * the contract suites and on Chronicle's storage on MongoDB (`storage.mongodb.MongoOwnerMutations`), with their
+  * contract cases on the three.
+  *  - The storage on MongoDB keeps the cohort of a mass retry in the documents of a rebuild's cohort, a request
+  *    and a member for each renewed job at the owner's target profile and epoch as they stand
+  *    (`storage.mongodb.Rebuilds.renewed`). Its worker and its publication ask for a cohort's member at every
+  *    target epoch, 0 too, where an owner stands whose target nothing has moved, and they read every member of a
+  *    session at the claim's target, where a session has at most one of a rebuild and one more for each mass
+  *    retry that renewed a job of it (`Rebuilds.exact`, `Rebuilds.requiresRoot`, `Rebuilds.published`). That
+  *    storage bounds the apply as it bounds the owner's other operations ([[OwnerUnit.massRetry]]). What a store
+  *    does where a second embedding space is registered is not built there (`StorePart.SecondSpace` of the
+  *    contract suites), so the three cases of the mass retry that need it are no cases of that storage, the case
+  *    of the whole order of the apply's refusals among them.
+  *  - Chronicle's storage on ClickHouse (`storage.clickhouse.ClickHouseOwnerMutations`) has the port and answers
+  *    its `NotBuilt` for the two members. It has neither of the two operations that the mass retry is made of: the
+  *    plan and the apply of the retry of failed jobs and of the rebuild answer `NotBuilt` there (slice A5 of that
+  *    storage's design), and so do the two members of the mass retry.
+  * Of the contract cases of the mass retry, those of the contract suites that have a leg on MongoDB or on
+  * ClickHouse, and that reach one of the two members, name what they need of a store
+  * (`StorePart.UnchangedEpochCohort` of the contract suites): they are cases of the stores that have it, the
+  * in-memory archive, PostgreSQL and MongoDB, and are not defined on ClickHouse, as every case is that needs a part
+  * which its store does not have. The part gates no other case of the mass retry: not those of the contract suites
+  * that have a leg in memory and on PostgreSQL alone, not those of the contract of the bounds of an owner's
+  * operations, whose one leg is MongoDB's, and not the case of an apply that `Auth` refuses by its credential
+  * before the operation is dispatched, which reaches neither member. */
 trait OwnerMutations {
   /** One unit of work of `owner` that may write. It has taken the owner's mutation mutex when `work` begins. */
   def mutate[A](owner: String)(work: OwnerUnit => A): A
@@ -256,7 +257,10 @@ trait OwnerUnit extends AccountUnit {
     * plan would have. Refused, in this order: `unauthorized` for an owner that is not enabled; `unavailable` for an
     * owner whose target profile this deployment does not execute; `invalid` without `confirm` or with a text that
     * is no hash; `forbidden` while the owner's indexing is off; and `conflict` when the selection is another, which
-    * is the refusal to [[attempt]]. */
+    * is the refusal to [[attempt]]. A store may bound this operation by what one unit of its work holds (for MongoDB,
+    * documents and index entries), and by what the unit of a renewed job's first publication will hold, which
+    * retires the earlier publications of the job's source and writes every member of the source that waits for
+    * it; beyond either bound it is refused `unit-too-large` and nothing is written. */
   def massRetry(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): MassRetryResult
   /** The owner's rebuild of its sources at `targetProfile`, when `selectionHash` is the hash of
     * [[OwnerMutations.reindexPlan]]'s selection now: the owner's target moves to the profile at its next epoch,

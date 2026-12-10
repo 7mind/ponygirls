@@ -410,16 +410,12 @@ enum StorePart {
     * rebuild's cohort and moves neither the owner's target profile nor its epoch. A case that reaches one of the
     * two members names it, in the contracts that register their cases by parts; a case whose apply of a mass retry
     * is refused by its credential before the operation is dispatched reaches neither, and does not name it. The
-    * in-memory and the PostgreSQL store have it. The two other stores answer `NotBuilt` for the two members:
-    *  - the store on MongoDB has the retry of failed jobs and the rebuild, and not this. Its worker sees a
-    *    cohort's member only above target epoch 0: `storage.mongodb.Rebuilds.member` and `Rebuilds.exact`
-    *    (MongoOwnerReindex.scala) answer "no member" for a target epoch 0 without reading, because there a rebuild
-    *    alone makes members, and a rebuild moves the epoch. A renewed job of an owner still at target epoch 0 would
-    *    be an ordinary job to that worker: it could take another run's work, would not have to publish a root,
-    *    would never complete its member and would retire nothing. For the same reason `Rebuilds.member` reads one
-    *    member of a source at an epoch, where a mass retry can give a source a second one;
-    *  - the store on ClickHouse has neither of the two operations that the mass retry is made of: the plan and the
-    *    apply of the retry of failed jobs and of the rebuild answer `NotBuilt` there (its slice A5). */
+    * in-memory store, the PostgreSQL store and the store on MongoDB have it: the last finds a cohort's member at
+    * every target epoch, 0 too, and reads every member of a session at a claim's target (`storage.mongodb.Rebuilds`,
+    * MongoOwnerReindex.scala), and a case that needs a second embedding space as well ([[SecondSpace]]) is no case
+    * of it. The store on ClickHouse answers `NotBuilt` for the two members: it has neither of the two operations
+    * that the mass retry is made of, and the plan and the apply of the retry of failed jobs and of the rebuild
+    * answer `NotBuilt` there (its slice A5). */
   case UnchangedEpochCohort
 }
 /** What Chronicle's contract suites ask of a storage backend, one object per backend: an abstract suite takes the adapter
