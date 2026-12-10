@@ -3,7 +3,7 @@ package haystack.query
 import munit.FunSuite
 import java.time.Instant
 import ponygirls.losslessjson.LosslessJson as J
-import ponygirls.retrieval.{FacetsQuery, FacetValueCount, Outstanding, RetrievalError, RetrievalHit, RetrievalMode, RetrievalPage, RetrievalQuery, RetrievalReads, SourceProjection, UnavailableReason, ValueCount, ValuesQuery, WorkClaim}
+import ponygirls.retrieval.{FacetsQuery, FacetValueCount, MemberRef, MembersRequest, Outstanding, Ranked, RankRequest, RetrievalError, RetrievalHit, RetrievalMode, RetrievalPage, RetrievalQuery, RetrievalReads, SourceProjection, UnavailableReason, ValueCount, ValuesQuery, WorkClaim}
 import haystack.domain.*
 
 /** Blackbox-Atomic: the invariants of a find's input, which no store is asked to answer when they are broken, and the
@@ -56,6 +56,8 @@ class FindKernelTest extends FunSuite {
       private def called: Nothing = throw new AssertionError("the index was called")
       def accepted(claim: WorkClaim, firstOrdinal: Int, count: Int): Option[List[List[Double]]] = called
       def requireCurrent(claim: WorkClaim): Unit = called
+      def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = throw new AssertionError("unexpected rank")
+      def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = throw new AssertionError("unexpected membership")
       def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = called
       def visible(query: RetrievalQuery, id: String): Boolean = called
       def visible(query: RetrievalQuery, hit: RetrievalHit): Boolean = called

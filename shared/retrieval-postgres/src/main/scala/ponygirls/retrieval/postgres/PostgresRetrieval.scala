@@ -754,6 +754,9 @@ object PostgresRetrieval {
   * reads the state at its own start; the calls of a claim lock the rows they read until the transaction ends, so they
   * wait for a transaction that writes those rows, and it for them. */
 private class ReadView(index: PostgresRetrieval,c: Connection) extends RetrievalReads {
+  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+
   def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = index.accepted(c,claim,firstOrdinal,count)
   def requireCurrent(claim: WorkClaim): Unit = index.requireCurrent(c,claim)
   def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = index.search(c,query,vector)

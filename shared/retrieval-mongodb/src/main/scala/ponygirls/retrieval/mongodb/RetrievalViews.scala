@@ -45,6 +45,9 @@ private[mongodb] final case class Due(key: String, source: SourceDoc, job: JobDo
 /** The calls of the index that write nothing, over a unit of the store that reads: one state for all of them, the
   * unit's own, at the unit's one instant. */
 private[mongodb] class RetrievalViews(index: MongoRetrieval, unit: ReadUnit) extends RetrievalReads {
+  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
+
   import MongoRetrieval.{Chunks, Sources, Vectors}
   protected val queries: RetrievalQueries = index.queries
   protected val controls: Boolean = index.controlsIndexing

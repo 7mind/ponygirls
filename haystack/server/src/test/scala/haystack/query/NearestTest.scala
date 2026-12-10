@@ -16,6 +16,8 @@ class NearestTest extends FunSuite {
   /** An index whose semantic ranking is `ranked`, counted as `total`; it records the queries it is sent. */
   private final class Scripted(ranked: Vector[RetrievalHit], total: Long, pendings: Vector[Long]) extends RetrievalReads {
     var asked = Vector.empty[(RetrievalQuery, Option[List[Double]])]
+    def rank(request: RankRequest, vector: Option[List[Double]]): Ranked = throw new AssertionError("unexpected rank")
+    def members[A](request: MembersRequest, initial: A)(append: (A, MemberRef) => A): A = throw new AssertionError("unexpected membership")
     def search(query: RetrievalQuery, vector: Option[List[Double]]): RetrievalPage = {
       val pending = pendings(math.min(asked.length, pendings.length - 1))
       asked :+= query -> vector

@@ -127,7 +127,7 @@ private[retrieval] final class IndexUnderTest(val store: RetrievalStore) {
   def visible(query: RetrievalQuery,id: String): Boolean = read(_.visible(query,id))
 }
 /** A call of the index that a unit of work makes. */
-private[retrieval] enum IndexCall { case Put, Describe, AdmissionEnabled, AdmissionMembership, Values, Facets, BackfillPublishedOwners, Remove, Purge, Claim, Renew, Accepted, Accept, Publish, Fail, RequireCurrent, Search, Visible, Outstanding }
+private[retrieval] enum IndexCall { case Put, Describe, AdmissionEnabled, AdmissionMembership, Values, Facets, BackfillPublishedOwners, Remove, Purge, Claim, Renew, Accepted, Accept, Publish, Fail, RequireCurrent, Search, Rank, Members, Visible, Outstanding }
 /** Where a failure of the store falls. */
 private[retrieval] enum FailurePoint {
   /** The store runs `work` to its end and then refuses the unit: nothing of it exists. */
@@ -159,6 +159,8 @@ private[retrieval] final class FailingStore(inner: RetrievalStore) extends Retri
     def accepted(claim: WorkClaim,firstOrdinal: Int,count: Int): Option[List[List[Double]]] = { made(IndexCall.Accepted); view.accepted(claim,firstOrdinal,count) }
     def requireCurrent(claim: WorkClaim): Unit = { made(IndexCall.RequireCurrent); view.requireCurrent(claim) }
     def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = { made(IndexCall.Search); view.search(query,vector) }
+    def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = { made(IndexCall.Rank); view.rank(request,vector) }
+    def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = { made(IndexCall.Members); view.members(request,initial)(append) }
     def visible(query: RetrievalQuery,id: String): Boolean = { made(IndexCall.Visible); view.visible(query,id) }
     def visible(query: RetrievalQuery,hit: RetrievalHit): Boolean = { made(IndexCall.Visible); view.visible(query,hit) }
     def values(query: ValuesQuery): List[ValueCount] = { made(IndexCall.Values); view.values(query) }

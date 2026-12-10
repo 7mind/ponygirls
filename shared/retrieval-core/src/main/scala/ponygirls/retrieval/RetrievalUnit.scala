@@ -67,6 +67,10 @@ trait RetrievalReads {
     * PostgreSQL). At most [[IdPrefixes.Max]] prefixes, each of at most as many bytes as a source id has
     * ([[RetrievalChecks.MaxSourceIdBytes]]): more, or a longer one, is no [[IdPrefixes]]. */
   def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage
+  /** T3: retain the selected page and evidence from one ranking execution, without reading bodies. */
+  def rank(request: RankRequest,vector: Option[List[Double]]): Ranked
+  /** T3: fold the complete scoped membership in this unit; append only accumulates read results. */
+  def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A
   /** Delivery eligibility, not textual membership: the source must be in scope now, but need not have a chunk or
     * match the query's words. In an account-controlled index, lexical also requires that each owner of the head
     * allows indexing; semantic or hybrid requires a publication under the profile whose owners each allow it.
