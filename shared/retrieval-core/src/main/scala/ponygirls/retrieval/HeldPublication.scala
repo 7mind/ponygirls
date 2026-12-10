@@ -33,27 +33,43 @@ enum HeldAccess {
   }
 }
 
+/** Dense is T4's positional default. Legacy is an explicit old tie key, possibly absent; carrying it never
+  * changes its value or its digest, even when it happened to equal the old slot. */
+enum HeldOrdinal {
+  case Dense
+  case Legacy(value: Option[Int])
+
+  def at(slot: Int): Option[Int] = this match {
+    case Dense => Some(slot)
+    case Legacy(value) => value
+  }
+}
+
 /** One bounded restore leaf: exact already-stored components, with tie ordinals independent of dense slots. */
-final case class RestorePiece(chunk: InputChunk,legacyOrdinal: Option[Int],components: Option[List[Double]])
+final case class RestorePiece(chunk: InputChunk,ordinal: HeldOrdinal,components: Option[List[Double]])
 enum RestorePart {
   case Chunks(first: Int,pieces: Vector[RestorePiece])
-  /** Same pinned-parent slice as T4, preserving the parent's tie ordinals even when clipped or shifted. */
+  /** Same pinned-parent slice as T4, preserving explicit legacy ordinals even when clipped or shifted. */
   case Carried(first: Int,count: Int,parentFirst: Int)
 }
 
 /** Exact-vector page, including a verified header for a zero-piece vector publication. */
 final case class PublishedVectors(held: HeldPublication,pieces: Vector[PublishedVector])
-final case class PublishedVector(slot: Int,chunkId: String,legacyOrdinal: Option[Int],components: List[Double])
+final case class PublishedVector(slot: Int,chunkId: String,ordinal: HeldOrdinal,components: List[Double]) {
+  def legacyOrdinal: Option[Int] = ordinal.at(slot)
+}
 
 object HeldProgress {
-  /** Digest the already-stored logical piece, including absence of a legacy tie ordinal. T4's dense default
-    * has the original T4 digest. The slot is implicit in the ordered chain, not in the physical address. */
+  /** Digest the already-stored logical piece, including absence of an explicit legacy tie ordinal.
+    * Dense has the original T4 digest. Neither the slot nor the origin address is in a piece digest. */
   def append(previous: StageProgress,piece: RestorePiece): StageProgress =
-    StageProgress.combine(previous,pieceDigest(previous.next,piece))
+    StageProgress.combine(previous,pieceDigest(piece))
 
-  private[retrieval] def pieceDigest(slot: Int,piece: RestorePiece): String = {
+  private[retrieval] def pieceDigest(piece: RestorePiece): String = {
     val digest=StageProgress.pieceDigest(piece.chunk,piece.components)
-    if(piece.legacyOrdinal.contains(slot)) digest
-    else RetrievalChecks.hash("retrieval-held-ordinal-v1:"+piece.legacyOrdinal.fold("absent")(_.toString)+":"+digest)
+    piece.ordinal match {
+      case HeldOrdinal.Dense => digest
+      case HeldOrdinal.Legacy(value) => RetrievalChecks.hash("retrieval-held-ordinal-v1:"+value.fold("absent")(_.toString)+":"+digest)
+    }
   }
 }

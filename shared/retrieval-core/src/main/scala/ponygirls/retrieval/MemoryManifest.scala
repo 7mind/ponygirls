@@ -27,25 +27,15 @@ private[retrieval] object MemoryManifest {
 
   // Digests and carry use vector, the stored components. scoringVector is those stored components as this index's
   // arithmetic reads a single-precision number back (MemoryRetrieval.readBack): a score comes from what is stored (T3).
-  enum Ordinal {
-    case Dense
-    case Legacy(value: Option[Int])
-  }
-  final case class Piece(chunk: InputChunk,doc: LexDoc,vector: Option[List[Double]],scoringVector: Option[List[Double]],ordinal: Ordinal)
-  final case class Located(piece: Piece,slot: Int,legacyOrdinal: Option[Int]) {
-    def digest: String = HeldProgress.pieceDigest(slot,RestorePiece(piece.chunk,legacyOrdinal,piece.vector))
+  final case class Piece(chunk: InputChunk,doc: LexDoc,vector: Option[List[Double]],scoringVector: Option[List[Double]],ordinal: HeldOrdinal)
+  final case class Located(piece: Piece,slot: Int) {
+    def legacyOrdinal: Option[Int] = piece.ordinal.at(slot)
+    def digest: String = HeldProgress.pieceDigest(RestorePiece(piece.chunk,piece.ordinal,piece.vector))
   }
   final case class Origin(stage: StageToken,first: Int)
   final case class Part(pieces: Vector[Option[Piece]],references: Int)
-  final case class Range(first: Int,count: Int,origin: Origin,offset: Int,legacyBase: Option[Int],digest: StageProgress) {
-    def locate(piece: Piece,relative: Int): Located = {
-      val slot=first+relative
-      val legacy=piece.ordinal match {
-        case Ordinal.Dense => Some(legacyBase.fold(slot)(_+relative))
-        case Ordinal.Legacy(value) => value
-      }
-      Located(piece,slot,legacy)
-    }
+  final case class Range(first: Int,count: Int,origin: Origin,offset: Int,digest: StageProgress) {
+    def locate(piece: Piece,relative: Int): Located = Located(piece,first+relative)
   }
   final case class Append(part: RestorePart,progress: StageProgress)
   final case class Verification(progress: StageProgress,ids: Set[String],previous: Int,sealedVersion: Boolean)
@@ -141,7 +131,7 @@ private[retrieval] object MemoryManifest {
       val page=resolved(current,first,count).map { found =>
         time.check()
         val components=found.piece.vector.filter(validStored(_,vectors)).getOrElse(incomplete)
-        PublishedVector(found.slot,found.piece.chunk.id,found.legacyOrdinal,components)
+        PublishedVector(found.slot,found.piece.chunk.id,found.piece.ordinal,components)
       }.toVector
       PublishedVectors(held,page)
     }
@@ -299,7 +289,7 @@ private[retrieval] object MemoryManifest {
       case (RestorePart.Chunks(n,as),RestorePart.Chunks(m,bs)) =>
         def bits(p: RestorePiece) = p.components.map(_.map(java.lang.Double.doubleToRawLongBits))
         n==m && as.size==bs.size && as.zip(bs).forall { (x,y) =>
-          x.chunk==y.chunk && x.legacyOrdinal==y.legacyOrdinal && bits(x)==bits(y)
+          x.chunk==y.chunk && x.ordinal==y.ordinal && bits(x)==bits(y)
         }
       case _ => a==b
     }
@@ -310,7 +300,7 @@ private[retrieval] object MemoryManifest {
         case StagePart.Chunks(first,chunks,vectors) =>
           check(chunks.size==vectors.size,"invalid","one vector option required per piece")
           capacity(chunks.size)
-          RestorePart.Chunks(first,chunks.zip(vectors).map((chunk,vector) => RestorePiece(chunk,None,vector)))
+          RestorePart.Chunks(first,chunks.zip(vectors).map((chunk,vector) => RestorePiece(chunk,HeldOrdinal.Dense,vector)))
         case StagePart.Carried(first,count,parentFirst) => RestorePart.Carried(first,count,parentFirst)
       }
       appendPart(held,offered)
@@ -341,7 +331,10 @@ private[retrieval] object MemoryManifest {
           val origins=part match {
             case RestorePart.Chunks(_,pieces) =>
               val value=pieces.map { offered =>
-                check(offered.legacyOrdinal.forall(n => n>=0),"invalid","negative legacy tie ordinal")
+                offered.ordinal match {
+                  case HeldOrdinal.Legacy(Some(n)) => check(n>=0,"invalid","negative legacy tie ordinal")
+                  case _ => ()
+                }
                 val (kept,scoring)=offered.components.map { v =>
                   val vectors=held.vectors.getOrElse(throw RetrievalError("invalid","words-only parts cannot contain vectors"))
                   Vectors.validate(v,vectors.profile.space.dimensions)
@@ -349,23 +342,19 @@ private[retrieval] object MemoryManifest {
                   check(validStored(kept,vectors),"invalid","manifest components must be in the exact stored form")
                   (kept,MemoryRetrieval.readBack(kept))
                 }.unzip
-                val ordinal=if(held.restore.nonEmpty) Ordinal.Legacy(offered.legacyOrdinal) else Ordinal.Dense
-                Piece(offered.chunk,analyzed(offered.chunk),kept,scoring,ordinal)
+                Piece(offered.chunk,analyzed(offered.chunk),kept,scoring,offered.ordinal)
               }
               val origin=Origin(token,first)
               state=state.copy(parts=state.parts.updated(origin,Part(value.map(Some(_)),0)))
-              Iterator.single((origin,0,count,None))
+              Iterator.single((origin,0,count))
             case RestorePart.Carried(_,_,parentFirst) =>
               val parent=held.parent.map(state.stages).getOrElse(throw RetrievalError("conflict","manifest stage has no parent pin"))
               check(parentFirst.toLong+count<=parent.spec.chunkCount,"invalid","carried range outside parent")
-              slices(parent,parentFirst,count).map { (range,lo,n) =>
-                val legacyBase=range.legacyBase.orElse(Option.when(held.restore.nonEmpty)(range.first)).map(_+lo)
-                (range.origin,range.offset+lo,n,legacyBase)
-              }
+              slices(parent,parentFirst,count).map((range,lo,n) => (range.origin,range.offset+lo,n))
           }
-          val (progress,ranges)=origins.foldLeft((held.progress,held.ranges)) { case ((progress,ranges),(origin,offset,n,legacyBase)) =>
+          val (progress,ranges)=origins.foldLeft((held.progress,held.ranges)) { case ((progress,ranges),(origin,offset,n)) =>
             val bytes=state.parts.getOrElse(origin,throw RetrievalError("incomplete-generation","missing carried origin"))
-            val range=Range(progress.next,n,origin,offset,legacyBase,StageProgress.Empty)
+            val range=Range(progress.next,n,origin,offset,StageProgress.Empty)
             val pieces=bytes.pieces.slice(offset,offset+n).flatten.zipWithIndex.map((p,i) => range.locate(p,i))
             val digest=accountFor(StageProgress.Empty,pieces.iterator)
             state=state.copy(parts=state.parts.updated(origin,bytes.copy(references=bytes.references+1)))

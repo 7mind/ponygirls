@@ -170,6 +170,7 @@ private[mongodb] object MongoBackend {
 /** The cases of a contract suite on MongoDB: one database of the owned server and one store for the suite, a
   * namespace of its own for each fixture. Without the owned server's environment every case fails. */
 private[mongodb] trait OnMongo extends BackendSuite {
+  override protected def unbuiltRestoreDoomsJoint: Boolean = true
   override protected def manifestCapabilities: ManifestCapabilities = MongoBackend.capabilities
   private var opened = Option.empty[MongoBackend]
   /** The suite's backend, opened by its first case. */

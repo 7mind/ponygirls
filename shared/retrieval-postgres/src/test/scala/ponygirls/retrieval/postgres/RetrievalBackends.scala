@@ -57,6 +57,7 @@ private[postgres] object PostgresBackend extends Backend {
 }
 
 private[postgres] trait OnPostgres extends BackendSuite {
+  override protected def unbuiltRestoreDoomsJoint: Boolean = true
   override protected def manifestCapabilities: ManifestCapabilities = PostgresBackend.manifestCapabilities
   protected def backend(): Backend = PostgresBackend
 }
