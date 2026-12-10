@@ -125,11 +125,13 @@ class SessionProjectionTest extends munit.FunSuite {
     val generated=headPredicate(ArchivePredicate.Tag("GENERATED"))
     val metadata=headPredicate(ArchivePredicate.Tag("ΟΣ"))
     List(off.heads,off.pieces.get.source).foreach { source =>
+      assertEquals(attrs(source.attributes,"h.tag").toSet,Set("ος","i\u0307","same"))
       assert(!matches(generated,source.attributes))
       assert(matches(metadata,source.attributes))
       assert(source.eligible)
     }
     List(on.heads,on.pieces.get.source).foreach { source =>
+      assertEquals(attrs(source.attributes,"h.tag").toSet,Set("ος","i\u0307","same","tag","generated"))
       assert(matches(generated,source.attributes))
       assert(matches(metadata,source.attributes))
       assertEquals(source.attributes,source.attributes.distinct)
