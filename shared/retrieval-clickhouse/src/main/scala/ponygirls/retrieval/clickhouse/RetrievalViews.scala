@@ -62,8 +62,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       }
       val plan = request.plan.filter(_ => request.mode != RetrievalMode.Semantic)
       val exclusions = request.excluded.filter(_.plan.effective).distinctBy(_.plan.predicate)
-      ScopeSql(checked, statements.prefix) // scope preflight before any read
-      checkSelectionRule(read.select[Boolean])
+      checkSelectionRule(read.select[Boolean], statements.scopedRuleBinding(ScopeSql(checked, statements.prefix)))
       val scope = selectionIds(checked, request.scope.among, read)
       val sql = new RankSql(index, scope, lexical, request.sourceOrder)
       val refs = List.newBuilder[RankedRef]
@@ -139,14 +138,16 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       val heads = request.corpus == ValueCorpus.Heads
       val checked = Scope.checked(request.scope)
       val feeds = read.bounded {
-        ScopeSql(checked, statements.prefix)
+        val base = ScopeSql(checked, statements.prefix)
         val clauses = request.clauses.zipWithIndex.collect { case (clause, ordinal) if clause.plan.plan.effective =>
           val scope = checked.copy(filters = AttributeFilter.compile(request.scope.filters ++ clause.filters))
-          ScopeSql(scope, statements.prefix)
-          (scope, clause, ordinal)
+          (scope, ScopeSql(scope, statements.prefix), clause, ordinal)
         }
-        checkSelectionRule(read.select[Boolean])
-        clauses.map { (scope, clause, ordinal) =>
+        // Admission and table prefixes are common to all clauses. Only the bound fields change the layout
+        // request's size, so the largest clause admits all their scopes with one request preflight.
+        val largest = (base +: clauses.map(_._2)).maxBy(_.parameterBytes)
+        checkSelectionRule(read.select[Boolean], statements.scopedRuleBinding(largest))
+        clauses.map { (scope, _, clause, ordinal) =>
           val sql = new RankSql(index, selectionIds(scope, request.scope.among, read), heads, request.sourceOrder)
           MemberFeed(sql, clause, ordinal, heads, request.sourceOrder, read)
         }
@@ -191,10 +192,10 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
         ClickHouseRetrieval.DataKinds.exists(kind => view.range(KeyRange(kind, statements.prefix, None, 1, reverse = false)).nonEmpty))
       false
   }
-  private def checkPageRule(read: ValueRead): Unit = if (!read.timed) checkRule() else checkSelectionRule(read.select[Boolean])
-  private def checkSelectionRule(select: SnapshotQuery => (Record => Boolean) => Vector[Boolean]): Unit = {
+  private def checkPageRule(read: ValueRead): Unit = if (!read.timed) checkRule() else checkSelectionRule(read.select[Boolean], statements.ruleBinding)
+  private def checkSelectionRule(select: SnapshotQuery => (Record => Boolean) => Vector[Boolean], binding: SnapshotQuery): Unit = {
     def found(query: SnapshotQuery): Boolean = statements.answer(select(query)(_.whole("found") == 1L))
-    select(statements.ruleBinding)(_.whole("compatible") == 1L) match {
+    select(binding)(_.whole("compatible") == 1L) match {
       case Vector(compatible) => checkCompatibility(compatible)
       case Vector() => checkUnmarked(found(statements.hasLayout), found(statements.hasUnmarkedData))
       case _ => throw new IllegalStateException("retrieval invariant: more than one lexical binding")
@@ -516,7 +517,7 @@ private[clickhouse] class RetrievalViews(index: ClickHouseRetrieval, view: ReadV
       else {
         val found = Vector.newBuilder[String]
         def resolve(batch: Vector[String]): Unit = ScopeParameters.bounded {
-          try { found ++= readNames(statements.headNames(scope, batch)); () }
+          try { found ++= readNames(statements.headNames(scope, batch, targeted = !admitted)); () }
           catch {
             case error: IllegalArgumentException if batch.size > 1 && ScopeParameters.exceedsRequestBound(error) =>
               val (first, rest) = batch.splitAt(batch.size / 2)

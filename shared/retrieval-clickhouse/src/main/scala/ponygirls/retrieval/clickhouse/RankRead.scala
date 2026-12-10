@@ -18,6 +18,7 @@ private[clickhouse] object RankReadLimits {
 private[clickhouse] final class RankRead(view: ReadView, deadline: ReadDeadline, limits: RankReadLimits) {
   val frameBytes: Long = limits.frameBytes
   private val time = deadline.start()
+  private var statementLimit = Option.empty[FiniteDuration]
   def run[A](body: => A): A = time.run(body)
   def bounded[A](body: => A): A = run(RankRead.capacity(body))
   def check(): Unit = time.check()
@@ -27,12 +28,24 @@ private[clickhouse] final class RankRead(view: ReadView, deadline: ReadDeadline,
       case None => view.select(query)(decode)
       case Some(nanos) =>
         time.check()
-        val wait = ((nanos.min(1.hour.toNanos) - 1L) / 1.milli.toNanos + 1L).millis
-        try view.select(query.copy(within = Some(wait)))(decode)
-        catch {
-          case error: IllegalArgumentException if Option(error.getMessage).exists(_.startsWith("requirement failed: a statement's own bound is at most the engine's bound")) =>
-            time.check()
-            view.select(query)(decode)
+        def waitFor(remaining: Long): FiniteDuration = ((remaining.min(1.hour.toNanos) - 1L) / 1.milli.toNanos + 1L).millis
+        def send(wait: FiniteDuration): Vector[A] =
+          view.select(query.copy(within = Option.when(wait > Duration.Zero)(wait)))(decode)
+        val wanted = waitFor(nanos)
+        statementLimit match {
+          case Some(bound) => send(wanted.min(bound))
+          case None =>
+            try send(wanted)
+            catch {
+              case error: IllegalArgumentException => RankRead.statementBound(error) match {
+                case None => throw error
+                case Some(bound) =>
+                  // An unsent preflight names the strongest explicit timeout this engine can enforce.
+                  statementLimit = Some(bound)
+                  time.check()
+                  send(waitFor(time.remainingNanos.get).min(bound))
+              }
+            }
         }
     }
   }
@@ -47,6 +60,12 @@ private[clickhouse] final class RankRead(view: ReadView, deadline: ReadDeadline,
   }
 }
 private[clickhouse] object RankRead {
+  private val StatementBound = "requirement failed: a statement's own bound is at most the engine's bound for a statement, ([0-9]+) (s|ms)".r
+  def statementBound(error: IllegalArgumentException): Option[FiniteDuration] = error.getMessage match {
+    case StatementBound(amount, "s") => Some(amount.toLong.seconds)
+    case StatementBound(amount, "ms") => Some(amount.toLong.millis)
+    case _ => None
+  }
   final case class Frame(total: Long, leg: Long, expected: Long, stored: Long, next: Long, payload: Vector[String], more: Boolean)
   def requestBound(error: Throwable): Boolean = error match {
     case error: IllegalArgumentException => ScopeParameters.exceedsRequestBound(error)
@@ -126,16 +145,16 @@ private[clickhouse] final class MemberScan(sql: RankSql, program: RankWords.Prog
   order: SourceOrder, read: RankRead) extends Iterator[(String, MemberRef)] {
   private var page = Iterator.empty[(String, MemberRef)]
   private var more = true
-  private var after = ""
-  private var afterOrdinal = -1
+  // The scan's source/piece order is deterministic in this view. A fixed-width position, not a
+  // source key of up to 8,192 bytes, leaves every continuation the same request space as the first.
+  private var resume = 0L
   def hasNext: Boolean = {
     if (!page.hasNext && more) {
-      val frame = read.frameWithin(sql.members(program, after, afterOrdinal, read.frameBytes, select))
+      val frame = read.frameWithin(sql.members(program, resume, read.frameBytes, select))
       more = frame.more
+      resume = frame.next
       page = frame.payload.iterator.map { payload =>
         val ref = RankRead.memberRef(payload, clause)
-        after = if (order == SourceOrder.Encoded) Names.base64(ref.source) else ref.source
-        afterOrdinal = ref.matches.head.ordinal
         order.key(ref.source) -> ref
       }
     }

@@ -73,7 +73,11 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
        |    FROM ($from) WHERE seq > {resume:UInt64})))""".stripMargin
   }
 
-  private def frame(resume: Long, bytes: Long): List[(String, Parameter)] = List("resume" -> Parameter.Whole(resume), "frame" -> Parameter.Whole(bytes))
+  private def frame(resume: Long, bytes: Long): List[(String, Parameter)] = {
+    val digits = resume.toString
+    val padded = "0" * (Long.MaxValue.toString.length - digits.length) + digits
+    List("resume" -> Parameter.Text(padded), "frame" -> Parameter.Whole(bytes))
+  }
   private def selectRefs(steps: List[String], request: RankRequest, resume: Long, bytes: Long,
     leg: String, expected: String, stored: String, parameters: List[(String, Parameter)]): SnapshotQuery = {
     val semantic = request.mode == RetrievalMode.Semantic
@@ -165,25 +169,24 @@ private[clickhouse] final class RankSql(index: ClickHouseRetrieval, scope: Scope
       byBytes(rows, "seq", "union_count", "leg_count", "0", "0"), v.parameters ++ frame(resume, bytes))
   }
 
-  def members(program: RankWords.Program, after: String, afterOrdinal: Int, bytes: Long, selection: MemberSelection): SnapshotQuery = {
+  def members(program: RankWords.Program, resume: Long, bytes: Long, selection: MemberSelection): SnapshotQuery = {
     val predicate = selection match {
       case MemberSelection.Members if !heads => "matched AND NOT veto"
       case MemberSelection.Members | MemberSelection.Matches => "matched"
       case MemberSelection.Vetoes => "veto"
     }
-    val afterKey = "base64URLDecode({member_after:String})"
     val noVeto = if (heads && selection == MemberSelection.Members) " AND countIf(veto) = 0" else ""
     val allPieces = !heads && selection != MemberSelection.Members
     val members = if (allPieces)
       s"""SELECT source, source_key, version, pin, (ordinal, chunk_id) AS best FROM (${analyzed(program)})
-         | WHERE (source_key, toInt64(ordinal)) > ($afterKey, {member_ordinal:Int64}) AND $predicate""".stripMargin
+         | WHERE $predicate""".stripMargin
     else s"""SELECT source, source_key, version, pin, argMinIf((ordinal, chunk_id), (ordinal, chunk_id), $predicate) AS best
-       | FROM (${analyzed(program)}) WHERE source_key > $afterKey
+       | FROM (${analyzed(program)})
        | GROUP BY source, source_key, version, pin HAVING countIf($predicate) > 0$noVeto""".stripMargin
     val steps = List(chosen(false), program.sql, s"members AS ($members)")
     val rows = "SELECT *, row_number() OVER (ORDER BY source_key, best.1, best.2) AS seq FROM members"
     query(steps, byBytes(rows, "source, version, pin, best.1, best.2", "0", "0", "0", "0"),
-      program.parameters ++ frame(0, bytes) ++ List("member_after" -> Parameter.Text(Names.base64(after)), "member_ordinal" -> Parameter.Whole(afterOrdinal.toLong)))
+      program.parameters ++ frame(resume, bytes))
   }
 }
 

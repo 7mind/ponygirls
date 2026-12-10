@@ -105,16 +105,28 @@ private[clickhouse] final class RetrievalStatements(namespace: String, profile: 
       SnapshotTable("sources", Names.Source, key) :: in.tables, common ++ in.parameters ++ List("point" -> Parameter.Text(key)))
   }
   /** Only scoped head names may leave the server: denied and nonexistent ids contribute nothing to the reply. */
-  def headNames(scope: Scope, ids: Vector[String]): SnapshotQuery = {
+  def headNames(scope: Scope, ids: Vector[String], targeted: Boolean): SnapshotQuery = {
     val in = ScopeSql(scope.copy(among = Some(IdScope.Keys(ids))), prefix)
+    // T3 binds each exact id once. Repeating it as a scan hint can exhaust the target even for a single id.
+    val sources = if (targeted) SnapshotTable.under("sources", Names.Source, ids.map(key).toList) else SnapshotTable("sources", Names.Source, prefix)
     SnapshotQuery(s"SELECT JSONExtractString(body, 'generation') AS generation FROM sources WHERE ${in.predicate} AND generation != ''",
-      SnapshotTable.under("sources", Names.Source, ids.map(key).toList) :: in.tables, common ++ in.parameters)
+      sources :: in.tables, common ++ in.parameters)
   }
 
   /** For pages with their own deadline, every layout read is a statement that takes that bound. */
   def ruleBinding: SnapshotQuery = SnapshotQuery(
     s"SELECT toUInt8(body = {rule_digest:String} AND n1 = ${ClickHouseRetrieval.Layout}) AS compatible FROM rule_binding WHERE key = {namespace:String}",
     List(SnapshotTable("rule_binding", Names.Rule, namespace)), List("namespace" -> Parameter.Text(namespace), "rule_digest" -> Parameter.Text(LexicalRule.id.specSha256)))
+  /** Carry the largest indivisible scope on the first layout read. The engine admits the complete request
+    * (including its fields and overlays) before sending it. LIMIT 0 declares the scope's tables without scanning
+    * their rows. The lexical binding is the only result, independent of the contents of the scope. */
+  def scopedRuleBinding(in: ScopeSql): SnapshotQuery = {
+    val binding = ruleBinding
+    val scopeTables = SnapshotTable("scope_heads", Names.Source, prefix) :: in.tables
+    val empty = scopeTables.map(t => s"NOT exists(SELECT 1 FROM ${t.name} LIMIT 0)").mkString(" AND ")
+    binding.copy(text = s"SELECT compatible FROM (${binding.text}) WHERE $empty", tables = binding.tables ++ scopeTables,
+      parameters = binding.parameters ++ in.parameters)
+  }
   def hasLayout: SnapshotQuery = SnapshotQuery("SELECT toUInt8(count() != 0) AS found FROM layout_marker WHERE key = {namespace:String}",
     List(SnapshotTable("layout_marker", Names.Layout, namespace)), List("namespace" -> Parameter.Text(namespace)))
   def hasUnmarkedData: SnapshotQuery = {

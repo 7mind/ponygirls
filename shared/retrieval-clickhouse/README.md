@@ -162,14 +162,18 @@ existing rows and postings; they add no row kinds and do not change ordinary `se
   order, with matches in clause order. It retains a frame per active feed, not the membership of the namespace.
 
 Every call checks the lexical binding (one statement with a binding, up to three in an unbound namespace).
-An explicit id set takes additional scoped lookups in batches and contributes only compact admitted head
-identities to selection. One statement per answer frame selects from the full admitted universe, with no
-per-batch candidate cut. Additional rank frames seek by the prior evidence position in the same deterministic
-selection. Membership uses one statement per frame per effective clause, seeking by source key. If exclusions
+The first read carries the largest indivisible scope's parameters and table declarations, so the engine's
+preflight includes names and framing and refuses an untransportable scope before sending that read.
+An explicit id set takes additional scoped lookups in batches: an id travels once, as an exact operand,
+not again as a scan prefix. Only compact admitted head identities contribute to the global selection.
+One statement per answer frame selects from the full admitted universe, with no per-batch candidate cut. Additional rank frames seek by the prior evidence position in the same deterministic
+selection. Membership uses one statement per frame per effective clause. Every feed continues at a fixed-width
+numeric position in its ordered results, so a maximal source id cannot grow a subsequent request. If exclusions
 cannot travel with the main request, statements split the exclusions by the request preflight. For rank, those
 statements report dense veto positions in the identical pre-veto union, then one mask removes them in fusion.
 For membership, ordered veto feeds merge against head matches or against installed matching pieces before
-retaining the first surviving ordinal. Each adapter statement is followed by the engine's floor check.
+retaining the first surviving ordinal. The engine follows successful snapshot statements with its floor check;
+some failures, such as a timeout or snapshot refusal, need no second statement.
 
 | Resource | Bound | How it splits or refuses |
 |---|---|---|
@@ -179,9 +183,10 @@ retaining the first surviving ordinal. Each adapter statement is followed by the
 | Answer frame | Adapter budget 8 MiB (engine's production limit is 64 MiB), including 256 bytes for framing | ClickHouse measures the actual base64url RowBinary bytes plus three JSON array bytes per item. It emits the longest consecutive prefix that fits, then seeks for the next frame. One ref or witness that cannot fit a frame is `unavailable/capacity-exceeded`. There is no logical row limit on complete membership or `WholeWindow`. |
 
 A caller's deadline is monotonic across all layout checks, scopes, cuts, frames and membership callbacks.
-Statements ask the server for the remaining time rounded up to milliseconds, subject to the engine's tighter bound.
-The server stops only at its execution interrupt points. HTTP request/answer waits and the separate floor
-check retain the engine's own bounds (20 s server execution and 25 s client wait in production); the adapter
+Statements ask the server for the remaining time rounded up to milliseconds. When unsent preflight reports a
+smaller admissible explicit timeout, the adapter uses that tighter timeout, including the HTTP answer margin.
+Only an engine with no usable explicit timeout keeps its default in that case. The server stops only at its execution
+interrupt points. HTTP request/answer waits and the separate floor check retain the engine's own bounds (20 s server execution and 25 s client wait in production); the adapter
 cannot interrupt them or a running callback. It checks the caller's clock after every read and callback,
 and `unavailable/deadline-exceeded` takes precedence over any failure arriving after expiry.
 

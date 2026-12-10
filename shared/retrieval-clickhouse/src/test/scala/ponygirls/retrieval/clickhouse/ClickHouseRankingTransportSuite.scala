@@ -2,8 +2,9 @@ package ponygirls.retrieval.clickhouse
 
 import java.time.Instant
 import java.util.UUID
+import scala.concurrent.duration.*
 import scala.util.Random
-import ponygirls.clickhouse.{RequestLimits, ServerSuite}
+import ponygirls.clickhouse.{RecordingWire, RequestLimits, RetrievalTimedEngine, ServerSuite, StatementLimits}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.contract.ControlledFixtures
 import ponygirls.retrieval.lexical.{LexicalRule, WordCandidates}
@@ -31,7 +32,70 @@ final class ClickHouseRankingTransportSuite extends ServerSuite with SentStateme
     })
   }
 
-  private def wireRequests(store: RetrievalStore, wire: ponygirls.clickhouse.RecordingWire)(f: RetrievalReads => Unit): cats.effect.IO[Unit] =
+  private def wideScope(valueBytes: Int): RetrievalScope = lexical.scope.copy(filters = Vector(
+    AttributeFilter.Not(AttributeFilter.Equal(AttributeKey.parse("k"), AttributeValue("x" * valueBytes)))))
+  private def maximalId(suffix: Char): String = "s" * (RetrievalChecks.MaxSourceIdBytes - 1) + suffix
+
+  store.test("rank and members admit maximal explicit ids beside one wide scope") { db =>
+    val index = new ClickHouseRetrieval(UUID.randomUUID().toString, None, 2, None)
+    val a = maximalId('a')
+    val b = maximalId('b')
+    val scope = wideScope(771750).copy(among = Some(SourceIds.of(Set(a, b))))
+    run(recorded(db, index).use { (store, _) => for {
+      _ <- store.unit(_.putAll(List(a, b, maximalId('c')).map(source(_, "alpha", Set("reader")))))
+      _ <- store.read { u =>
+        val rank = u.rank(lexical.copy(scope = scope), None)
+        assertEquals(rank.refs.map(_.source), List(a, b))
+        assertEquals(rank.total, 2L)
+        assertEquals(u.members(membership.copy(scope = scope), Vector.empty[String])((acc, ref) => acc :+ ref.source), Vector(a, b))
+      }
+    } yield () })
+  }
+
+  store.test("membership can continue a near-limit request without rebinding a maximal source key") { db =>
+    val index = new ClickHouseRetrieval(UUID.randomUUID().toString, None, 2, None, RankReadLimits.production.copy(answerBytes = 16 * 1024))
+    val ids = Vector(maximalId('a'), maximalId('b'), maximalId('c'))
+    val scope = wideScope(782000)
+    run(recorded(db, index).use { (store, wire) => for {
+      _ <- store.unit(_.putAll(ids.map(source(_, "alpha", Set("reader")))))
+      seen <- requests(wire)(store.read { u =>
+        assertEquals(u.members(membership.copy(scope = scope), Vector.empty[String])((acc, ref) => acc :+ ref.source), ids)
+      })
+    } yield assertEquals(seen.count(_.query.exists(_._1 == "param_frame")), ids.size) })
+  }
+
+  store.test("scope preflight includes wire field names before the lexical binding read") { db =>
+    val index = new ClickHouseRetrieval(UUID.randomUUID().toString, None, 1, None)
+    val scope = wideScope(786420)
+    run(recorded(db, index).use { (store, wire) => wireRequests(store, wire) { u =>
+      assertEquals(intercept[RetrievalError](u.rank(lexical.copy(scope = scope), None)).reason, Some(UnavailableReason.CapacityExceeded))
+      assertEquals(intercept[RetrievalError](u.members(membership.copy(scope = scope), ())((_, _) => ())).reason, Some(UnavailableReason.CapacityExceeded))
+    }})
+  }
+
+  store.test("rank and members use the engine's tightest admissible explicit timeout") { db =>
+    val index = new ClickHouseRetrieval(UUID.randomUUID().toString, None, 2, None)
+    val wire = new RecordingWire(db.wire())
+    val limits = StatementLimits(20, 3.seconds)
+    val deadline = ReadDeadline.Within(5.seconds)
+    run(RetrievalTimedEngine.over(db, wire, limits).use { engine =>
+      val store = index.units(engine)
+      for {
+        _ <- engine.createTables(index.tables)
+        _ <- store.unit(_.put(source("one", "alpha", Set("reader"))))
+        sent <- requests(wire)(store.read { u =>
+          assertEquals(u.rank(lexical.copy(deadline = deadline), None).total, 1L)
+          assertEquals(u.members(membership.copy(deadline = deadline), 0)((n, _) => n + 1), 1)
+        })
+      } yield {
+        val scoped = sent.filter(_.query.exists(_._1 == "param_snapshot_kind_0"))
+        assertEquals(scoped.size, 4)
+        assertEquals(scoped.map(request => request.query.toMap.apply("max_execution_time")), List.fill(4)("2.000"))
+      }
+    })
+  }
+
+  private def wireRequests(store: RetrievalStore, wire: RecordingWire)(f: RetrievalReads => Unit): cats.effect.IO[Unit] =
     requests(wire)(store.read(f)).map(sent => assertEquals(sent.map(named), List("opening read")))
 
   store.test("references and membership keep one order across measured answer frames") { db =>

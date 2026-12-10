@@ -1,5 +1,7 @@
 package ponygirls.retrieval.clickhouse
 
+import java.net.URLEncoder
+import java.nio.charset.StandardCharsets.UTF_8
 import ponygirls.clickhouse.{Parameter, RequestLimits, SnapshotTable}
 import ponygirls.retrieval.*
 
@@ -66,7 +68,17 @@ private[clickhouse] object ScopeParameters {
   }
 }
 
-private[clickhouse] final case class ScopeSql(predicate: String, tables: List[SnapshotTable], parameters: List[(String, Parameter)], operandBytes: Long)
+private[clickhouse] final case class ScopeSql(predicate: String, tables: List[SnapshotTable], parameters: List[(String, Parameter)], operandBytes: Long) {
+  /** The part of the target that varies across clause scopes. Scope supplies only ASCII base64url, numbers,
+    * or their array syntax, so none of these values needs ClickHouse String escaping before URL encoding. */
+  def parameterBytes: Long = parameters.iterator.map { (name, value) =>
+    val text = value match {
+      case Parameter.Text(v) => v
+      case Parameter.Whole(n) => n.toString
+    }
+    s"&param_$name=".length.toLong + URLEncoder.encode(text, UTF_8).length
+  }.sum
+}
 private[clickhouse] object ScopeSql {
   def plainArray(values: Iterable[String]): Parameter = {
     require(values.forall(_.matches(Names.Plain)), "a scope value of an array parameter needs escaping")
