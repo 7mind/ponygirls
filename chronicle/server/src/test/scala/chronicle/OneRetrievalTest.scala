@@ -862,18 +862,25 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertNothingHidden(result,hiddenSessions,hiddenRows,clue)
       }
     }},
-    "specified: ruling 4 (c): what a hybrid search sends when its first pass comes back short: the walk, the count, and then the admitted sessions' pieces exactly or the walk once more under the wider budget, each once, with one and the same word leg in both passes; and it answers what the search under the product's budget answers" -> { (s,f) => door(s) { d =>
+    "specified: ruling 4 (c): what a hybrid search sends when its first pass comes back short: the walk, the count, and then the admitted sessions' pieces exactly or the walk once more under the wider budget, each once, with one and the same word leg in both passes but for where reached takes a session's lineage from, lineages in the walk and admitted in the exact pass; and it answers what the search under the product's budget answers" -> { (s,f) => door(s) { d =>
       val (hiddenSessions,hiddenRows)=archiveHidden(s,f)
       val q=asked("trio",SearchMode.Hybrid)
       // SemanticLegBudgetTest's device: a first pass of one tuple ends after its first batch, every row of which is
       // hidden here (3,020 hidden rows lie nearest the query).
       val starved=SemanticLegBudget(1,5000,1000000,64,5000)
-      /** The relations of the word leg in a statement's text: from the text's query to the candidates. */
+      // The walk without a filter and a scope holds the admitted sessions as a list of ids, and its `reached`
+      // joins the relation `lineages` for the lineage that the exact pass's `admitted` carries itself
+      // (PieceRetrieval.wordLeg; ruling 3 of unit AL of the campaign of the embedding models).
+      val lineages="lineages AS MATERIALIZED(SELECT a.id,a.published,g.lineage,g.lineage_version FROM admitted a JOIN ch_generations g ON g.id=a.published),"
+      val (joinsLineages,joinsAdmitted)=(" FULL JOIN lineages c ON "," FULL JOIN admitted c ON ")
+      def times(text: String,part: String): Int = text.split(java.util.regex.Pattern.quote(part),-1).length-1
+      /** The relations of the word leg in a statement's text: from the text's query to the candidates, with the
+        * lineage's relation written back: `lineages` dropped, and `reached` joining `admitted`. */
       def wordLeg(statement: String): String = {
         val (from,to)=(statement.indexOf("asked AS MATERIALIZED("),statement.indexOf(",candidates AS("))
         assert(from>0 && to>from,statement)
         val leg=statement.substring(from,to)
-        leg.substring(0,leg.indexOf(",ann AS MATERIALIZED("))+leg.substring(leg.indexOf(",form AS MATERIALIZED("))
+        (leg.substring(0,leg.indexOf(",ann AS MATERIALIZED("))+leg.substring(leg.indexOf(",form AS MATERIALIZED("))).replace(lineages,"").replace(joinsLineages,joinsAdmitted)
       }
       val product=d.product.search("a",q,Some(east))
       assertEquals(shown(product),before(s,"a",q))
@@ -884,6 +891,9 @@ abstract class OneRetrievalCases(form: SpaceForm) extends munit.FunSuite {
         assertEquals(sequence(s,index,LexicalRanking.production,budget,"a",q,None,sent),expected,clue)
         val passes=sent.filter(_.contains("ann AS MATERIALIZED("))
         assertEquals((passes.size,passes.map(wordLeg).distinct.size,passes.forall(wordLeg(_).contains("lexical AS MATERIALIZED("))),(2,1,true),clue)
+        // What the helper writes back, and so the one place where the legs of a walk and of an exact pass differ:
+        // a walk has `lineages`, once, and its `reached` joins it; the exact pass has neither.
+        assertEquals(passes.map(pass => (times(pass,lineages),times(pass,joinsLineages),times(pass,joinsAdmitted))),expected.filter(Set("Index","Sessions")).map(way => if(way=="Index") (1,1,0) else (0,0,1)),clue)
         if(expected.last=="Index") assertEquals(shown(result),shown(product),clue)
         else assertPage(shown(result),model(pieces(s,"a",none,q.query),q,SearchPolicy.hybridPieces),clue)
         assertEquals(result.hits.map(_.session.id).toSet,product.hits.map(_.session.id).toSet,clue)
