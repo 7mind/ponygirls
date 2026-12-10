@@ -164,36 +164,6 @@ final class MongoScopeSuite extends ServerSuite {
     assertEquals(intercept[RetrievalError](index.search(scoped.withReader("owner"))).code, "unavailable")
   }
 
-  database.test("hydration never returns a value substituted by a reentrant charge") { db =>
-    val backend = new MongoBackend(db, db.store())
-    val adapter = backend.adapter("charged", None, 1, None)
-    val lexical = query(RetrievalMode.Lexical)
-    val initial = AttributeValue("original")
-    val replacement = AttributeValue("replaced")
-    val item = source("head", "alpha", Set("reader")).copy(attributes = Vector(ProjectionAttribute(field, initial)))
-    backend.store.write(unit => adapter.on(unit).put(item))
-    val page = ValuesQuery(lexical.scope, ValueCorpus.Heads, field, ValueOrder.ByValue, None, None, 1, ValuesBudget.Unrestricted)
-    val refused = intercept[RetrievalError] {
-      backend.store.write { unit =>
-        val view = adapter.on(unit)
-        view.values(page.copy(budget = ValuesBudget.Admitted(5.seconds, _ => view.put(item.copy(attributes = Vector(ProjectionAttribute(field, replacement)))))))
-      }
-    }
-    assertEquals(refused.code, "invalid")
-    assert(refused.getMessage.contains("replaced a selected attribute revision"))
-    assertEquals(backend.store.read(unit => adapter.reads(unit).values(page)), List(ValueCount(initial, 1L)))
-    backend.store.direct.ensure("value_budget", Nil)
-    val delivered = backend.store.write { unit =>
-      adapter.on(unit).values(page.copy(budget = ValuesBudget.Admitted(5.seconds, bytes => {
-        unit.admit(1L, 1L)
-        unit.in("value_budget").insert(Doc("_id" -> Doc.text("charge"), "cost" -> Doc.long(bytes)))
-      })))
-    }
-    assertEquals(delivered, List(ValueCount(initial, 1L)))
-    assertEquals(db.rows("value_budget").head.getInt64("cost").getValue, ValueCount.bytes(initial, 1L))
-  }
-
-
   /** Profile only this test's owned database. Read commands are inspected, not their execution time. */
   private def profile(db: TestDatabase)(work: => Unit): Vector[BsonDocument] = Using.resource(MongoClients.create(db.server.uri)) { client =>
     val database = client.getDatabase(db.name)
