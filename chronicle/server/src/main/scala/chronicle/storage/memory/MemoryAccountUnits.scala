@@ -114,7 +114,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def login(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.login) }
     def credential(user: String): Option[String] = { live(); users.get(user).filter(_.enabled).map(_.credential) }
   }
-  private class Writing extends Reading with AccountUnit {
+  private class Writing(preferenceWritten: () => Unit) extends Reading with AccountUnit {
     /** Whether an activation of this unit was refused: such a refusal ends the unit, whatever its work then does. */
     var refused=false
     /** The first failure that is remembered of those by which a step of this unit ended and which no step took as
@@ -122,7 +122,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
       * the unit has failed by it. None in a unit that attempts no step. */
     def unnamed: Option[Throwable] = None
     // A serving unit installs nothing: its library's store tells of the sessions it removes alone.
-    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),() => archive.indexingPreferences,() => live())
+    private val store: AccountStore = new UnitStore(rows.store(identity,ChronicleAccounts.rules,effects(() => ())),() => archive.indexingPreferences,() => live(),preferenceWritten)
     override def accounts: AccountStore = { live(); store }
     // One unit at a time: a shared row, a taken row and the mutex have nothing to take.
     def shared(user: String): Boolean = enabled(user)
@@ -141,7 +141,7 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
   /** The unit of one owner's mutations ([[OwnerUnit]]): the account unit with the owner's part, over the archive's
     * rows of receipts, groups and invitations and its operations on the owner's jobs and sources. Every member asks
     * first whether the unit has ended, as the account unit's do. */
-  private final class Owning(owner: String) extends Writing with OwnerUnit {
+  private final class Owning(owner: String) extends Writing(() => ()) with OwnerUnit {
     private def owned: MemoryOwnerRows = { live(); archive.owned }
     def receipted(request: UUID,digest: String,token: Option[UUID])(execute: => Result): Receipted = owned.receipt(owner,request) match {
       case Some(stored) => OwnerMutations.bound(stored.digest,digest); Receipted(stored.answered,true,stored.token)
@@ -212,14 +212,20 @@ final class MemoryAccountUnits(archive: MemoryAccountUnits.Archive,clock: Clock)
     def purge(source: UUID): Boolean = { live(); archive.purge(owner,source) }
   }
   /** The account library saves its rows inside the same archive unit. */
-  private def unit[U <: Writing,A](view: U)(work: U => A): A =
-    try archive.atomic(rows.unit {
+  private def keeping[A](work: => A): A = archive.atomic(rows.unit(work))
+  private def complete[U <: Writing,A](view: U)(work: U => A): A =
+    try {
       val answer=work(view)
       view.unnamed.foreach(failure => throw failure)
       if(view.refused) throw StorageFailure(StorageFailureClass.Fault,None,new IllegalStateException(unkept))
       answer
-    }) finally view.end()
-  def write[A](work: AccountUnit => A): A = writing(unit(new Writing)(work))
+    } finally view.end()
+  private def unit[U <: Writing,A](view: U)(work: U => A): A = keeping(complete(view)(work))
+  def write[A](work: AccountUnit => A): A = writing(unit(new Writing(() => ()))(work))
+  /** Open the joined scope inside both undo scopes, and check/close the account view before the joined scope exits. */
+  private[memory] def joined[S,A](scope: (S => A) => A)(refresh: S => Unit)(work: (AccountUnit,S) => A): A = writing {
+    keeping(scope(state => complete(new Writing(() => refresh(state)))(view => work(view,state))))
+  }
   def read[A](work: AccountReading => A): A = reading { val view=new Reading; try work(view) finally view.end() }
 
   // OwnerMutations: a unit of an owner's mutations, and the units that only read beside them.
@@ -325,7 +331,7 @@ object MemoryAccountUnits {
     * passes on to the store over the rows, but for the owners' indexing preferences, which this archive keeps itself
     * and not in the library's rows. The sessions it gives ask the same. The imperative core it gives is the library's
     * own object and asks nothing itself: it reaches the unit through the sessions it is given. */
-  private final class UnitStore(store: AccountStore,chronicleIndexing: () => IndexingPreferences,asked: () => Unit) extends AccountStore {
+  private final class UnitStore(store: AccountStore,chronicleIndexing: () => IndexingPreferences,asked: () => Unit,preferenceWritten: () => Unit) extends AccountStore {
     def directory(settings: Option[ImperativeSettings],declared: DeclaredDirectory): Vector[AccountUser] = { asked(); store.directory(settings,declared) }
     def activeImperativeUsers(): Int = { asked(); store.activeImperativeUsers() }
     def browser(users: Vector[AccountUser],secret: String): Option[AccountCredential] = { asked(); store.browser(users,secret) }
@@ -351,8 +357,8 @@ object MemoryAccountUnits {
       new IndexingPreferences {
         def lock(owner: String): Unit = { asked(); preferences.lock(owner) }
         def get(owner: String): IndexingPreference = { asked(); preferences.get(owner) }
-        def setChoice(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); preferences.setChoice(owner,choice) }
-        def setOverride(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); preferences.setOverride(owner,choice) }
+        def setChoice(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); val value=preferences.setChoice(owner,choice); preferenceWritten(); value }
+        def setOverride(owner: String,choice: IndexingChoice): IndexingPreference = { asked(); val value=preferences.setOverride(owner,choice); preferenceWritten(); value }
       }
     }
     override def install(imperativeAccountsOn: Boolean,declared: DeclaredDirectory,users: Vector[AccountUser],managed: Option[Vector[ManagedToken]]): Unit = { asked(); store.install(imperativeAccountsOn,declared,users,managed) }
