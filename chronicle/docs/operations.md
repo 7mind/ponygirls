@@ -3605,11 +3605,24 @@ run" or "a run" without one of the two names is of an earlier run.
     that named the same sessions took 0.06 to 0.15 s at the median: one statement, an exact ranking, and no count.
     This is the release before the one retrieval of pieces, and its figures are that release's. `search_sessions`
     under a filter without a scope now counts the pieces of the sessions that pass the filter first: to 125,001
-    where the filter admits at most 1,000 sessions, and to 20,001 where it admits more, so that the count of a wide
-    filter, which every such request sends, stops where it stopped before (to tell the two the statement counts
-    the admitted sessions, and so makes their whole relation, as the statement after it does; what that adds to a
-    count was not measured). Where the pieces are at most 125,000, or at
-    most 20,000 under a filter of more sessions, it sends no pass through the index and ranks them exactly, reading
+    where the pieces that those sessions' publications recorded under the served embedding space sum to at most
+    125,000, and to 20,001 where they sum to more, so that the count of a wide filter, which every such request
+    sends, stops where it stopped before (to tell the two the statement adds the recorded numbers session by
+    session and stops with the session that takes the sum past 125,000, so it reads the admitted sessions only
+    that far; measured on the team's deployment on 2026-12-10, with one reader and a diagnostic statement that
+    puts this sum around the count of before, not a load test: under the largest project there (7,100 sessions) a
+    count that took 23 to 27 ms takes 113 to 121 ms, under the second largest (1,300 sessions) 58 to 66 ms where
+    it took 20 ms, and 5 ms more under a project of 660 sessions). A publication records the number of its
+    generation's pieces with its last batch of passages (`ch_generation_lineage.pieces`, migration 028); a
+    generation that a release before that migration published has no number and counts as none in the sum, and
+    so does a session that is published under another embedding space, whatever number it has. A filter over
+    publications without a number is therefore taken for a small one however many pieces it leaves, and its
+    count runs to 125,001: under every filter, on an archive that holds such publications alone. Under the two
+    largest projects a count to 125,001 took 0.25 to 0.47 s on 2026-12-09, where the count to 20,001 took 0.03
+    to 0.05 s. The sum chooses where the count stops and nothing else: pieces are ranked exactly only where the
+    count itself found them within its bound.
+    Where the pieces are at most 125,000, or at most 20,000 where the recorded numbers say more, it sends no pass
+    through the index and ranks them exactly, reading
     the search rows of those sessions alone; where they are more, it goes through the index, and a leg that comes
     back short there is run again under the wider budget and then counted once more and ranked exactly as above
     (the specification of the one retrieval, section 4.8, "The sequence, and what completes a leg"). At the rate
@@ -3708,8 +3721,8 @@ run" or "a run" without one of the two names is of an earlier run.
     timed rehearsal measured" above). No remedy for the first is built. The second, the cost of the count and of the
     exact pass, is remedied: since the one retrieval of pieces for `search_sessions`, whose count and exact pass read
     the search rows of the sessions that pass the filter alone, and for which the walk through the index before the
-    count is gone where the filter leaves at most 125,000 pieces (at most 20,000 where it admits more than 1,000
-    sessions); and after it for an operand of the archive search,
+    count is gone where the filter leaves at most 125,000 pieces (at most 20,000 where the admitted sessions'
+    recorded pieces sum to more than 125,000); and after it for an operand of the archive search,
     whose count and exact pass ask for the search rows of the sessions that pass the expression's required fields,
     session by session ("Where that time goes" above). An operand is still walked through the index before it is
     counted.

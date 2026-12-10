@@ -439,7 +439,8 @@ def asked(log, where, request):
 def due(door, crowded, filtered):
     """What `legs` is to give for a request, by SemanticLeg under SemanticLegBudget.production: each sequence of
     statements that the rule allows, and the sentence of them. `door`: whose statements answer it, 'retrieval' or
-    'operand'. A request under a filter that admits at most gateSessions sessions and leaves at most
+    'operand'. A request under a filter whose sessions' recorded pieces sum to at most gatePieces (the copies of
+    this fixture record none, and a session without a number adds none) and which leaves at most
     exactScanChunks pieces, through the retrieval, which counts before it ranks (SemanticLeg.counted): the count,
     then the leg exactly, and no pass through the index. That is so of the project of 10 sessions and of the one of
     300 sessions and 30,000 pieces: the second is above gatedScanChunks, the 20,000 pieces up to which alone a

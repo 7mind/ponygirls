@@ -289,7 +289,8 @@ fewer than 1,000 chunks, as the demonstration's are, and for a frequent word
 matches). Two things the product does
 beyond it are not followed. First, under a structured filter the product counts
 the principal's admitted pieces before any leg and, where they are at most
-125,000 (20,000 where the filter admits more than 1,000 sessions), ranks them
+125,000 (20,000 where the admitted sessions' recorded pieces sum to more than
+125,000), ranks them
 exactly through their sessions: the pass through the index
 that the tool captures is then a statement the product did not send, and
 `productionStatementSha256` is its digest all the same. Second, the product
