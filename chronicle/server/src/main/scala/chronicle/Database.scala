@@ -1021,10 +1021,13 @@ final class PostgresArchive(private[chronicle] val db: Database, config: Config,
     * it and whatever became of the claim's own job, in statements of at most PostgresMaintenance.rowsPerStatement
     * rows, each a transaction of its own behind the publication gate, until one marks fewer. Never in the switch's
     * transaction, which names `ch_revision_info` nowhere. It is the last step so that the retirement before it does
-    * not depend on it. A marking that fails fails the call, as every step of it does, and nothing of the failed
-    * statement stays: the worker logs the failure and goes on (`retirement left to maintenance`), its job is
-    * Complete since the switch whatever the retirement does, and the row stays unmarked until the maintenance pass
-    * marks it. A step before it that fails leaves the marking to the pass as well. */
+    * not depend on it. A marking that fails fails the call, as every step of it does: the worker logs the failure
+    * and goes on (`retirement left to maintenance`), and its job is Complete since the switch whatever the
+    * retirement does. Of a statement that the database refused, or that failed before its commit was sent, nothing
+    * stays, and the row stays unmarked until the maintenance pass marks it. A statement can also be reported
+    * failed after its commit was sent (the answer lost, or the connection failing as it is given back;
+    * ponygirls.runtime.JdbcTransactionEngine): its rows may then be marked, all of them and rightly, and the pass
+    * finds them marked. A step before it that fails leaves the marking to the pass as well. */
   def retire(claim: Claim): Unit = {
     def warn(kept: Option[PassageStorage.Kept]): Unit = kept.foreach(PassageStorage.warn(logger,_,Some(claim.jobId)))
     db.transaction(c => PassageStorage.retiringLineages(c,Some(claim.sessionId))).foreach(PassageStorage.retireLineage(db.maintenance,_))

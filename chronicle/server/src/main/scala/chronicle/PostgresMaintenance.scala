@@ -109,10 +109,17 @@ final class PostgresMaintenance(db: Database,logger: logstage.IzLogger,partsPerS
     * `marksPerStatement` times `markStatementsPerPass` rows. A unit that finds nothing to mark changes no row.
     * What the pass marked is logged in one line.
     *
-    * A unit that fails has changed nothing. It ends the marking of this pass, and nothing else of the pass: no
-    * further unit is made, the line of what the earlier units marked is logged, then one line at WARN that names
-    * the marking and has the failure as the line of a failed pass has it ([[StorageFailure.reported]]), and the
-    * effect ends normally, so `tune` does and the pass goes on to its later steps; the next pass marks again. The
+    * A unit that fails ends the marking of this pass, and nothing else of the pass: no further unit is made, the
+    * line of what the earlier units marked is logged, then one line at WARN that names the marking and has the
+    * failure as the line of a failed pass has it ([[StorageFailure.reported]]), and the effect ends normally, so
+    * `tune` does and the pass goes on to its later steps; the next pass marks again. What the failed unit left
+    * depends on where it failed. A unit whose statement the database refused, or that failed before its commit
+    * was sent, has changed nothing: its transaction is rolled back. A unit can also be reported failed after its
+    * commit was sent, when the answer to the commit is lost or the connection fails as it is given back
+    * (ponygirls.runtime.JdbcTransactionEngine commits inside what it reports as a failure and releases the
+    * connection after it): the unit's rows may then be marked, all of them, since the unit is one transaction, and
+    * rightly, since a mark is right whenever its statement makes it ([[SupersededRevisions]]). They are not in the
+    * logged count, which is of the units that answered. The next pass goes on from what it finds. The
     * marks are an optimisation (a late or missing one costs time and never an answer, [[SupersededRevisions]]),
     * and the steps after `tune` are those whose delay can refuse a search by meaning ([[StorageMaintenance]],
     * ''Search''): a marking that failed in every pass must not keep them from running. What is caught is what the

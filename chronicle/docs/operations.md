@@ -1522,10 +1522,16 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
   session of one revision or of five, and 2 to 3 ms for one of 2,008 (5 to 6 ms before the vacuum). The index keeps the
   size of its first build, 10.0 MB, with a fifth of its entries left after that vacuum; built anew over the marked
   archive it was 2.2 MB.
-- **When a marking fails.** *In a pass* the failed statement has changed nothing, and it ends the marking of that pass
-  and nothing else of it: the pass logs what its earlier statements marked, then one line at WARN, and goes on to its
-  later steps, the removal of abandoned staged generations and the retirements; the next pass, a minute later, marks
-  again. The code's text of the line is `marking of superseded revisions failed, left to the next pass: <failure>`, with
+- **When a marking fails.** *In a pass* a statement that fails ends the marking of that pass and nothing else of it:
+  the pass logs what its earlier statements marked, then one line at WARN, and goes on to its later steps, the removal
+  of abandoned staged generations and the retirements; the next pass, a minute later, marks again. What the failed
+  statement left depends on how it failed. A statement that the database refused, or that failed before its commit was
+  sent, has changed nothing. A statement can also be reported failed after its commit was sent, when the answer to the
+  commit is lost or the connection fails as it is given back to the server's pool: its rows, at most 10,000, may then be
+  marked, all of them or none, and rightly, since a marking only ever marks rows below their session's published
+  revision. Such rows are not in the count of the pass's line `superseded revisions marked rows=<n>`, which is of the
+  statements that answered. Either way the next pass goes on from what it finds: it marks the rows that are not marked.
+  The code's text of the WARN line is `marking of superseded revisions failed, left to the next pass: <failure>`, with
   the failure as the line of a failed pass has it. In the unit's case, whose store refuses the statement as PostgreSQL
   refuses one that waited too long for a lock, the line is
 
@@ -1535,14 +1541,16 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
 
   as the case's log has it, which keeps a line as the code makes it; the server's log prints each value after the name
   of the expression that it is of, as in its other lines. Nothing but time is lost meanwhile: no answer reads a mark,
-  the rows stay unmarked, and the pass is not logged as failed. The marks are an optimisation, and the steps after
-  `tune` are those whose delay can refuse a search by meaning, so a marking is not allowed to keep them from running.
-  Such a line in pass after pass says that the passes' marking does not get through; the workers go on marking their own
-  sessions, and the cause is to be found before a release reads the marks. A pass whose merge of the fragment index's
-  pending list fails is another matter: it fails at that step as before (`epoch maintenance pass failed, next pass in 60
-  seconds: …`), and it marks nothing either. *In a worker's retirement* the worker logs `retirement left to maintenance
-  jobId=<id> exceptionClass=<class> sqlState=<state>` and goes on; its job is `Complete` since the switch, and the row
-  waits for the pass.
+  the rows stay unmarked or are marked rightly, and the pass is not logged as failed. The marks are an optimisation,
+  and the steps after `tune` are those whose delay can refuse a search by meaning, so a marking is not allowed to keep
+  them from running. Such a line in pass after pass says that the passes' marking does not get through; the workers go
+  on marking their own sessions, and the cause is to be found before a release reads the marks. A pass whose merge of
+  the fragment index's pending list fails is another matter: it fails at that step as before (`epoch maintenance pass
+  failed, next pass in 60 seconds: …`), and it marks nothing either. *In a worker's retirement* the worker logs
+  `retirement left to maintenance jobId=<id> exceptionClass=<class> sqlState=<state>` and goes on; its job is `Complete`
+  since the switch, and a row that the failed statement left unmarked waits for the pass. What the statement left is as
+  in a pass: nothing where the database refused it, and possibly its rows marked, rightly, where it failed after its
+  commit was sent.
 - **The statistics of the index's expression.** The expression keeps the default statistics target: migration 045 and
   the operator's commands set none, and a start settles nothing about it. The planner was not seen to read the
   statistics of this index's expression, which is the expression of a partial index. Measured: with the statistics
