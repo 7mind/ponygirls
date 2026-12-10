@@ -1,6 +1,7 @@
 package chronicle.storage.clickhouse
 
 import cats.effect.IO
+import chronicle.{StorageFailure, StorageFailureClass}
 import java.util.UUID
 import ponygirls.clickhouse.{Columns, Parameter, ReadView, Record, Row, SnapshotQuery, SnapshotTable, WriteView}
 
@@ -30,8 +31,11 @@ private[clickhouse] object PurgedSources {
 /** Erasure deletes control rows, not their versions or the staged bytes. Each step is its own unit; the rows
   * that name a job, generation or retirement stay as cursors until its children are gone. The first unfinished
   * source is rediscovered on every step, so an interruption or an unknown outcome needs no in-memory state. */
-private[clickhouse] final class PurgedSources(bound: Int, run: (WriteView => Boolean) => Boolean) {
+private[clickhouse] final class PurgedSources(limits: StorageLimits, run: (WriteView => Boolean) => Boolean) {
   import ChronicleKinds.*
+
+  private val bound = math.min(limits.maintenanceRows, limits.unitRows - 1)
+  private val deleteBytes = limits.unitBytes - Measure.HeaderBytes
 
   def complete(): IO[Unit] = IO.blocking(run(step)).iterateWhile(identity).void
 
@@ -48,7 +52,7 @@ private[clickhouse] final class PurgedSources(bound: Int, run: (WriteView => Boo
         (if (entry.what == RetireRow.Staged) eraseGeneration(view, entry.lineage, entry.id) else eraseLineage(view, entry.lineage)) ||
           delete(view, Retire, row.key)
       }
-    if (!erased) view.delete(PurgeQ.name, marker.key)
+    if (!erased) delete(view, PurgeQ, marker.key)
     true
   }
 
@@ -57,8 +61,8 @@ private[clickhouse] final class PurgedSources(bound: Int, run: (WriteView => Boo
     val firstRevision = RevRow.key(source, 1)
     view.get(Rev.name, firstRevision).map(RevRow.value).exists { revision =>
       val producer = ProducerRow.digest(revision.request.source.producerSessionId)
-      view.delete(Producer.name, Producer.key(owner, producer, source))
-      delete(view, Rev, firstRevision)
+      // Keep the first revision until its producer index entry is gone: it supplies that entry's key.
+      remove(view, Producer, Producer.key(owner, producer, source), 1) || delete(view, Rev, firstRevision)
     } || remove(view, Pub, Pub.key(owner, source), 1) || remove(view, PubTag, PubTag.key(owner, source), 1) ||
       List(Rev, Seg, JobKey, CkHash).exists(kind => remove(view, kind, kind.prefix(source), if (kind == JobKey || kind == CkHash) 1 else bound))
   }
@@ -81,7 +85,19 @@ private[clickhouse] final class PurgedSources(bound: Int, run: (WriteView => Boo
   private def eraseLineage(view: WriteView, lineage: UUID): Boolean =
     List(LSeg, LVer, LTag).exists(kind => remove(view, kind, kind.prefix(lineage), bound))
 
-  private def delete(view: WriteView, kind: Kind, key: String): Boolean = { view.delete(kind.name, key); true }
+  private def delete(view: WriteView, kind: Kind, key: String): Boolean = emit(view, kind, Vector(key))
+
+  private def emit(view: WriteView, kind: Kind, keys: Vector[String]): Boolean = {
+    var room = deleteBytes
+    val fitting = keys.takeWhile { key =>
+      room -= Measure.deletion(kind.name, key)
+      room >= 0
+    }
+    if (keys.nonEmpty && fitting.isEmpty) throw StorageFailure(StorageFailureClass.UnitTooLarge, Some("purge-delete"),
+      new IllegalArgumentException(s"the engine's block cannot hold a commit header and one ${kind.name} deletion"))
+    fitting.foreach(key => view.delete(kind.name, key))
+    fitting.nonEmpty
+  }
 
   private def first[A](view: ReadView, kind: Kind, prefix: String, projected: String)(decode: Record => A): Option[A] =
     view.select(SnapshotQuery(s"SELECT $projected FROM erasing ORDER BY key ASC LIMIT 1",
@@ -90,8 +106,7 @@ private[clickhouse] final class PurgedSources(bound: Int, run: (WriteView => Boo
   // Select just keys: a revision or a staging cursor's body is not needed to delete its row.
   private def remove(view: WriteView, kind: Kind, prefix: String, limit: Int): Boolean = {
     val rows = view.select(SnapshotQuery("SELECT key FROM erasing ORDER BY key ASC LIMIT {limit:UInt64}",
-      List(SnapshotTable("erasing", kind.name, prefix)), List("limit" -> Parameter.Whole(limit.toLong))))(_.text("key"))
-    rows.foreach(key => view.delete(kind.name, key))
-    rows.nonEmpty
+      List(SnapshotTable("erasing", kind.name, prefix)), List("limit" -> Parameter.Whole(math.min(bound, limit).toLong))))(_.text("key"))
+    emit(view, kind, rows)
   }
 }

@@ -21,6 +21,14 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
   private val provider = ProviderFailure("model-timeout", IndexingStage.Embedding, ProviderFailureClass.Charged, None)
   private val jobList = ActivityJobsQuery(None, ActivityJobScope.All, "", ActivityJobSort.JobId, SortDirection.Asc, None, 10)
   private val collectorList = ActivityQuery("", ActivityCollectorSort.CollectorId, SortDirection.Asc, None, 10)
+  private final case class Signature(name: String, parameters: List[Class[?]])
+  private def sig(name: String, parameters: Class[?]*): Signature = Signature(name, parameters.toList)
+  private val stringType = classOf[String]
+  private val uuidType = classOf[UUID]
+  private val intType = classOf[Int]
+  private val optionType = classOf[Option[?]]
+  private val claimType = classOf[Claim]
+  private val checkpointKeyType = classOf[CheckpointKey]
   private def user(id: String): UserInfo = UserInfo(id, id, List(Scope.Read))
   private def purge(storage: ClickHouseStorage, id: UUID): Boolean = storage.mutations.mutate(owner)(_.purge(id))
   private def fails(code: String)(work: => Any): Unit = assertEquals(refused(work)._1, code)
@@ -103,21 +111,21 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assertEquals(storage.security(), security + 1)
     val purged = state(fixture)
     assert(purged.contains(ChronicleKinds.Job.name -> ChronicleKinds.Job.key(running.jobId)), "no erasure has run")
-    val inventory: List[(Class[?], List[(String, () => Any)])] = List(
+    val inventory: List[(Class[?], List[(Signature, () => Any)])] = List(
       classOf[SessionReads] -> List(
-        "session" -> (() => fails("not-found")(storage.session(reader, id))),
-        "readSession" -> (() => fails("not-found")(storage.readSession(reader, id, Some(published), budget))),
-        "messages" -> (() => fails("not-found")(storage.messages(reader, id, 0, 10, None, budget))),
-        "pageChunks" -> (() => fails("not-found")(storage.pageChunks(reader, id, 0, 10, Some(published), budget))),
-        "locateMessage" -> (() => fails("not-found")(storage.locateMessage(reader, id, published, "m0"))),
-        "statuses" -> (() => List(owner, reader).foreach(who => assertEquals(storage.statuses(who, 0, 1, budget), StatusResult(Nil, 0))))),
+        sig("session", stringType, uuidType) -> (() => fails("not-found")(storage.session(reader, id))),
+        sig("readSession", stringType, uuidType, optionType, classOf[ReadBudget]) -> (() => fails("not-found")(storage.readSession(reader, id, Some(published), budget))),
+        sig("messages", stringType, uuidType, intType, intType, optionType, classOf[ReadBudget]) -> (() => fails("not-found")(storage.messages(reader, id, 0, 10, None, budget))),
+        sig("pageChunks", stringType, uuidType, intType, intType, optionType, classOf[ReadBudget]) -> (() => fails("not-found")(storage.pageChunks(reader, id, 0, 10, Some(published), budget))),
+        sig("locateMessage", stringType, uuidType, classOf[ContentView], stringType) -> (() => fails("not-found")(storage.locateMessage(reader, id, published, "m0"))),
+        sig("statuses", stringType, intType, intType, classOf[ReadBudget]) -> (() => List(owner, reader).foreach(who => assertEquals(storage.statuses(who, 0, 1, budget), StatusResult(Nil, 0))))),
       classOf[PassageReader] -> List(
-        "passages" -> (() => fails("not-found")(storage.passages(reader, id, 0, 10, Some(published)))),
-        "passageSpans" -> (() => fails("not-found")(storage.passageSpans(reader, id, passage, 0, 10, Some(published))))),
-      classOf[MessageSearchReader] -> List("searchSessionMessages" -> (() => fails("not-found")(storage.searchSessionMessages(reader, id, published, "copper", cursor, 10, budget)))),
-      classOf[ContextReader] -> List("readMessageContext" -> (() => fails("not-found")(storage.readMessageContext(reader, id, published, anchor, 0, 0, budget)))),
+        sig("passages", stringType, uuidType, intType, intType, optionType) -> (() => fails("not-found")(storage.passages(reader, id, 0, 10, Some(published)))),
+        sig("passageSpans", stringType, uuidType, uuidType, intType, intType, optionType) -> (() => fails("not-found")(storage.passageSpans(reader, id, passage, 0, 10, Some(published))))),
+      classOf[MessageSearchReader] -> List(sig("searchSessionMessages", stringType, uuidType, classOf[ContentView], stringType, optionType, intType, classOf[ReadBudget]) -> (() => fails("not-found")(storage.searchSessionMessages(reader, id, published, "copper", cursor, 10, budget)))),
+      classOf[ContextReader] -> List(sig("readMessageContext", stringType, uuidType, classOf[ContentView], classOf[Span], intType, intType, classOf[ReadBudget]) -> (() => fails("not-found")(storage.readMessageContext(reader, id, published, anchor, 0, 0, budget)))),
       classOf[SearchIndex] -> List(
-        "search" -> (() => for {
+        sig("search", stringType, classOf[SearchQuery], classOf[SessionScope], optionType, classOf[ReadBudget]) -> (() => for {
           who <- List(owner, reader)
           mode <- List(SearchMode.Lexical, SearchMode.Semantic, SearchMode.Hybrid)
           scope <- List(SessionScope.none, SessionScope(List(id), Nil), SessionScope(Nil, List(request.source.producerSessionId)))
@@ -125,61 +133,80 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
           val result = storage.search(who, fresh.copy(mode = mode), scope, Option.when(mode != SearchMode.Lexical)(vector), budget)
           assertEquals((result.hits, result.total), (Nil, 0))
         }),
-        "facets" -> (() => assertEquals(storage.facets(reader, noFilter).projects, Nil)),
-        "tags" -> (() => assertEquals(storage.tags(reader, tagQuery, budget), Nil))),
-      classOf[ExpressionHintStore] -> List("read" -> (() => {
+        sig("facets", stringType, classOf[SearchFilter], classOf[SessionScope], classOf[ReadBudget]) -> (() => assertEquals(storage.facets(reader, noFilter, SessionScope.none, budget).projects, Nil)),
+        sig("tags", stringType, classOf[TagSearchQuery], classOf[ReadBudget]) -> (() => assertEquals(storage.tags(reader, tagQuery, budget), Nil))),
+      classOf[ExpressionHintStore] -> List(sig("read", stringType, classOf[ExpressionHintTarget], optionType, stringType, intType) -> (() => {
         List(owner, reader).foreach(who => assertEquals(hints.read(who, ExpressionHintTarget.Archive(), Some(HintField.Tag), "", 10).values, Nil))
         assertEquals(hints.read(owner, ExpressionHintTarget.ActivityJobs(ActivityJobScope.All, None), Some(HintField.Project), "", 10).values, Nil)
       })),
       classOf[ActivityIndex] -> List(
-        "summary" -> (() => assertEquals(activity.summary(user(owner), collectorList).collectors, Nil)),
-        "jobs" -> (() => assertEquals(activity.jobs(owner, jobList).total, 0L)),
-        "claimOrderSummary" -> (() => assertEquals(activity.claimOrderSummary(user(owner)).queue.fresh.claimable, 0L)),
-        "claimOrderJobs" -> (() => assertEquals(activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(jobList, None)).jobs, Nil))),
+        sig("summary", classOf[UserInfo], classOf[ActivityQuery]) -> (() => assertEquals(activity.summary(user(owner), collectorList).collectors, Nil)),
+        sig("jobs", stringType, classOf[ActivityJobsQuery]) -> (() => assertEquals(activity.jobs(owner, jobList).total, 0L)),
+        sig("claimOrderSummary", classOf[UserInfo]) -> (() => assertEquals(activity.claimOrderSummary(user(owner)).queue.fresh.claimable, 0L)),
+        sig("claimOrderJobs", stringType, classOf[ActivityClaimOrderJobsQuery]) -> (() => assertEquals(activity.claimOrderJobs(owner, ActivityClaimOrderJobsQuery(jobList, None)).jobs, Nil))),
       classOf[JobClaims] -> List(
-        "claim" -> (() => assertEquals(take(storage), None)),
-        "claimInLane" -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1)), ClaimOutcome.Idle))),
+        sig("claim", classOf[Set[?]], classOf[ClaimScope], intType, classOf[LargeJobs]) -> (() => assertEquals(storage.claim(storage.knownProfiles, ClaimScope.Owner(owner), 300, LargeJobs.Skipped), None)),
+        sig("claimInLane", classOf[Set[?]], classOf[ClaimScope], intType, classOf[ClaimLane]) -> (() => assertEquals(storage.claimInLane(storage.knownProfiles, ClaimScope.AllOwners, 300, ClaimLane.of(0, 1)), ClaimOutcome.Idle))),
       classOf[ArchiveLifecycle] -> List(
-        "start" -> (() => storage.start(declared(), _ => ())),
-        "reseedClaimOrder" -> (() => assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0)))),
-      classOf[ClaimedMessages] -> List("reader" -> (() => fails("stale-claim")(running.messages.decoded))),
+        sig("start", classOf[ArchiveDeclaration], classOf[Function1[?, ?]]) -> (() => storage.start(declared(), _ => ())),
+        sig("reseedClaimOrder") -> (() => assertEquals(storage.reseedClaimOrder(), ClaimOrderReseed(0, 0)))),
+      classOf[ClaimedMessages] -> List(sig("reader", classOf[MessageFetch]) -> (() => fails("stale-claim")(running.messages.decoded))),
       classOf[OwnerUnit] -> List(
-        "retryJob" -> (() => fails("not-found")(storage.mutations.mutate(owner)(_.retryJob(running.jobId)))),
-        "purge" -> (() => assert(purge(storage, id)))),
+        sig("retryJob", uuidType) -> (() => fails("not-found")(storage.mutations.mutate(owner)(_.retryJob(running.jobId)))),
+        sig("purge", uuidType) -> (() => assert(purge(storage, id)))),
       classOf[SessionArchive] -> List(
-        "ingest" -> (() => fails("gone")(storage.ingest(owner, again(request, 2)))),
-        "session" -> (() => fails("not-found")(storage.session(owner, id))),
-        "defer" -> (() => assert(!storage.defer(running, 1))),
-        "renew" -> (() => assert(!storage.renew(running, 300))),
-        "authorizeModelDispatch" -> (() => fails("stale-claim")(storage.authorizeModelDispatch(running))),
-        "progress" -> (() => assert(!storage.progress(running, 0, 1))),
-        "publishProblems" -> (() => assert(!storage.publishProblems(running, rows))),
-        "publicationParent" -> (() => assertEquals(storage.publicationParent(running), None)),
-        "retire" -> (() => storage.retire(running)),
-        "fail" -> (() => { storage.fail(running, "model-timeout"); storage.fail(running, "model-timeout", annotation) }),
-        "holdTransient" -> (() => assertEquals(storage.holdTransient(running, None, 10.seconds.fromNow), TransientOutcome.Ended)),
-        "holdProvider" -> (() => assertEquals(storage.holdProvider(running, provider, 10.seconds.fromNow), ProviderOutcome.Ended))),
+        sig("ingest", stringType, classOf[IngestRequest]) -> (() => fails("gone")(storage.ingest(owner, again(request, 2)))),
+        sig("session", stringType, uuidType) -> (() => fails("not-found")(storage.session(owner, id))),
+        sig("defer", claimType, intType) -> (() => assert(!storage.defer(running, 1))),
+        sig("renew", claimType, intType) -> (() => assert(!storage.renew(running, 300))),
+        sig("authorizeModelDispatch", claimType) -> (() => fails("stale-claim")(storage.authorizeModelDispatch(running))),
+        sig("progress", claimType, intType, intType) -> (() => assert(!storage.progress(running, 0, 1))),
+        sig("publishProblems", claimType, classOf[ProblemRows]) -> (() => assert(!storage.publishProblems(running, rows))),
+        sig("publicationParent", claimType) -> (() => assertEquals(storage.publicationParent(running), None)),
+        sig("retire", claimType) -> (() => storage.retire(running)),
+        sig("fail", claimType, stringType) -> (() => storage.fail(running, "model-timeout")),
+        sig("fail", claimType, stringType, classOf[IndexingStage]) -> (() => storage.fail(running, "model-timeout", annotation)),
+        sig("holdTransient", claimType, optionType, classOf[Deadline]) -> (() => assertEquals(storage.holdTransient(running, None, 10.seconds.fromNow), TransientOutcome.Ended)),
+        sig("holdProvider", claimType, classOf[ProviderFailure], classOf[Deadline]) -> (() => assertEquals(storage.holdProvider(running, provider, 10.seconds.fromNow), ProviderOutcome.Ended))),
       classOf[IndexCheckpoints] -> List(
-        "reserveAnnotation" -> (() => { fails("stale-claim")(storage.reserveAnnotation(running, key)); fails("stale-claim")(storage.reserveAnnotation(running, key, true)) }),
-        "rejectAnnotation" -> (() => { fails("stale-claim")(storage.rejectAnnotation(running, key, 1, "shape")); fails("stale-claim")(storage.rejectAnnotation(running, key, 1, "shape", true)) }),
-        "loadPartial" -> (() => fails("stale-claim")(storage.loadPartial(running, key))),
-        "discardPartial" -> (() => fails("stale-claim")(storage.discardPartial(running, key))),
-        "continueAnnotation" -> (() => fails("stale-claim")(storage.continueAnnotation(running, key, 1, partial))),
-        "acceptAnnotation" -> (() => fails("stale-claim")(storage.acceptAnnotation(running, key, 1, 0, stage))),
-        "checkpoint" -> (() => { fails("stale-claim")(storage.checkpoint(running, key)); fails("stale-claim")(storage.checkpoint(running, key, stage)) }),
-        "windowWork" -> (() => fails("stale-claim")(storage.windowWork(running, key))),
-        "windowDecision" -> (() => fails("stale-claim")(storage.windowDecision(running, key, published = true))),
-        "publishedContent" -> (() => fails("stale-claim")(storage.publishedContent(running))),
-        "discardCheckpoints" -> (() => fails("stale-claim")(storage.discardCheckpoints(running, annotation, 0)))))
-    val nonSourceOrDeferred = Map[Class[?], Set[String]](
-      classOf[SessionArchive] -> Set("knownProfiles"), classOf[SearchIndex] -> Set("embeddingProgress"),
-      classOf[ClaimedMessages] -> Set("count"), // A count on a previously obtained handle, not a store read.
-      classOf[ArchiveLifecycle] -> Set("activeImperativeAccounts", "imperativeAccountsSealedByAnotherKey"),
-      classOf[OwnerUnit] -> Set("receipted", "attempt", "memberships", "created", "held", "owns", "members", "invitations", "invited", "invitation",
-        "accepted", "removed", "deleted", "retryFailed", "reindex", "profileSwitch"))
+        sig("reserveAnnotation", claimType, checkpointKeyType) -> (() => fails("stale-claim")(storage.reserveAnnotation(running, key))),
+        sig("reserveAnnotation", claimType, checkpointKeyType, classOf[Boolean]) -> (() => fails("stale-claim")(storage.reserveAnnotation(running, key, true))),
+        sig("rejectAnnotation", claimType, checkpointKeyType, intType, stringType) -> (() => fails("stale-claim")(storage.rejectAnnotation(running, key, 1, "shape"))),
+        sig("rejectAnnotation", claimType, checkpointKeyType, intType, stringType, classOf[Boolean]) -> (() => fails("stale-claim")(storage.rejectAnnotation(running, key, 1, "shape", true))),
+        sig("loadPartial", claimType, checkpointKeyType) -> (() => fails("stale-claim")(storage.loadPartial(running, key))),
+        sig("discardPartial", claimType, checkpointKeyType) -> (() => fails("stale-claim")(storage.discardPartial(running, key))),
+        sig("continueAnnotation", claimType, checkpointKeyType, intType, classOf[AnnotationPartial]) -> (() => fails("stale-claim")(storage.continueAnnotation(running, key, 1, partial))),
+        sig("acceptAnnotation", claimType, checkpointKeyType, intType, intType, classOf[Json]) -> (() => fails("stale-claim")(storage.acceptAnnotation(running, key, 1, 0, stage))),
+        sig("checkpoint", claimType, checkpointKeyType) -> (() => fails("stale-claim")(storage.checkpoint(running, key))),
+        sig("checkpoint", claimType, checkpointKeyType, classOf[Json]) -> (() => fails("stale-claim")(storage.checkpoint(running, key, stage))),
+        sig("windowWork", claimType, checkpointKeyType) -> (() => fails("stale-claim")(storage.windowWork(running, key))),
+        sig("windowDecision", claimType, checkpointKeyType, classOf[Boolean]) -> (() => fails("stale-claim")(storage.windowDecision(running, key, published = true))),
+        sig("publishedContent", claimType) -> (() => fails("stale-claim")(storage.publishedContent(running))),
+        sig("discardCheckpoints", claimType, classOf[IndexingStage], intType) -> (() => fails("stale-claim")(storage.discardCheckpoints(running, annotation, 0)))))
+    val excluded = Map[Class[?], Set[Signature]](
+      // Convenience overloads delegate to the inventoried members above.
+      classOf[SessionReads] -> Set(sig("readSession", stringType, uuidType, optionType), sig("messages", stringType, uuidType, intType, intType, optionType),
+        sig("pageChunks", stringType, uuidType, intType, intType, optionType), sig("statuses", stringType, intType, intType)),
+      classOf[MessageSearchReader] -> Set(sig("searchSessionMessages", stringType, uuidType, classOf[ContentView], stringType, optionType, intType)),
+      classOf[ContextReader] -> Set(sig("readMessageContext", stringType, uuidType, classOf[ContentView], classOf[Span], intType, intType)),
+      classOf[SearchIndex] -> Set(sig("search", stringType, classOf[SearchQuery], optionType, classOf[ReadBudget]), sig("search", stringType, classOf[SearchQuery], optionType),
+        sig("facets", stringType, classOf[SearchFilter], classOf[ReadBudget]), sig("facets", stringType, classOf[SearchFilter]), sig("tags", stringType, classOf[TagSearchQuery]),
+        sig("embeddingProgress", stringType)), // Deferred on this store.
+      classOf[JobClaims] -> Set(sig("claim", classOf[Set[?]], classOf[ClaimScope], intType)),
+      // Not source reads/writes, or deferred owner-wide operations.
+      classOf[SessionArchive] -> Set(sig("knownProfiles")),
+      classOf[ClaimedMessages] -> Set(sig("count")), // A count on a previously obtained handle, not a store read.
+      classOf[ArchiveLifecycle] -> Set(sig("activeImperativeAccounts"), sig("imperativeAccountsSealedByAnotherKey", stringType)),
+      classOf[OwnerUnit] -> Set(sig("receipted", uuidType, stringType, optionType, classOf[Function0[?]]), sig("attempt", classOf[Function0[?]], classOf[PartialFunction[?, ?]]),
+        sig("memberships", stringType), sig("created", uuidType, stringType), sig("held", uuidType), sig("owns", uuidType), sig("members", uuidType), sig("invitations", uuidType),
+        sig("invited", uuidType, uuidType, stringType), sig("invitation", uuidType), sig("accepted", uuidType, uuidType), sig("removed", uuidType, stringType), sig("deleted", uuidType),
+        sig("retryFailed", uuidType, stringType, stringType, classOf[Boolean]), sig("reindex", uuidType, stringType, stringType, classOf[Boolean]), sig("profileSwitch", classOf[OwnerProfileSwitch.Apply])))
     inventory.foreach { (port, members) =>
-      val sourceMembers = port.getDeclaredMethods.iterator.filter(method => Modifier.isAbstract(method.getModifiers)).map(_.getName).toSet -- nonSourceOrDeferred.getOrElse(port, Set.empty)
-      assertEquals(members.map(_._1).toSet, sourceMembers, port.getSimpleName)
+      val declared = port.getDeclaredMethods.iterator.filter(method => Modifier.isPublic(method.getModifiers) && !Modifier.isStatic(method.getModifiers) && !method.isSynthetic)
+        .map(method => Signature(method.getName, method.getParameterTypes.toList)).toSet
+      val exemptions = excluded.getOrElse(port, Set.empty)
+      assert(exemptions.subsetOf(declared), s"${port.getSimpleName}: stale exclusions ${exemptions -- declared}")
+      assertEquals(members.map(_._1).toSet, declared -- exemptions, port.getSimpleName)
       members.foreach { (member, read) =>
         try { read(); () } catch { case error: Throwable => throw new AssertionError(s"${port.getSimpleName}.$member", error) }
       }
@@ -209,6 +236,30 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assertEquals(reseed(), beforeSeed)
     assertEquals(take(storage).map(_.jobId), Some(live.jobId))
   }}
+
+  List(false, true).foreach { waiting =>
+    test(s"${if (waiting) "waiting lane" else "source order"} probes past purged due jobs before its limit") { ClickHouseFixture { fixture =>
+      val storage = started(fixture)
+      val ordered = Vector.fill(ClaimRule.maxProbes + 1)(storage.ingest(owner, Fixtures.snapshot())).sortBy(_.sessionId)(using ClaimRule.sourceOrder)
+      val (purged, live) = (ordered.init, ordered.last)
+      // An equal, due waiting time makes the waiting lane break ties by the same source order. No timing assumption.
+      storage.writing { view =>
+        ordered.foreach { receipt =>
+          val key = ChronicleKinds.Job.key(receipt.jobId)
+          val job = JobRows.value(ChronicleKinds.Job, view.get(ChronicleKinds.Job.name, key).get.body)
+          JobRows.put(view, job.copy(waitingSince = Some(view.stamp)))
+        }
+      }
+      purged.foreach(receipt => assert(purge(storage, receipt.sessionId)))
+      val before = state(fixture)
+      assert(purged.forall(receipt => before.contains(ChronicleKinds.JobQ.name -> ChronicleKinds.JobQ.key(receipt.jobId))))
+      val taken = if (!waiting) take(storage) else storage.claimInLane(storage.knownProfiles, ClaimScope.Owner(owner), 300, ClaimLane.of(2, 1)) match {
+        case ClaimOutcome.Claimed(claim) => Some(claim)
+        case _ => None
+      }
+      assertEquals(taken.map(_.jobId), Some(live.jobId))
+    }}
+  }
 
   test("the purge winning before ingest's record leaves the staged revision unnamed") { ClickHouseFixture { fixture =>
     val storage = started(fixture)
@@ -313,4 +364,46 @@ final class ClickHousePurgeTest extends munit.FunSuite with SessionReadsFixtures
     assertEquals(resume.ingest(owner, request), first)
     assertEquals(take(resume).map(_.jobId), Some(live.jobId))
   }}
+
+  List(false, true).foreach { bytesBound =>
+    test(s"erasure resumes after a revision batch bounded by the engine's ${if (bytesBound) "bytes" else "rows"}") { ClickHouseFixture { fixture =>
+      val unitRows = if (bytesBound) 128 else 64
+      val rev = ChronicleKinds.Rev
+      val revisionDeleteBytes = 512L + rev.name.length + RevRow.key(new UUID(0L, 0L), 1).length
+      // Forty deletes alone fit but adding the header would overflow the byte-bound case by one byte.
+      val unitBytes = if (bytesBound) 512L + 40 * revisionDeleteBytes - 1 else ponygirls.clickhouse.UnitLimits.MaxBytes
+      def narrow() = fixture.configured(engine => engine.copy(units = engine.units.copy(rows = unitRows, bytes = unitBytes)))
+      val (engine, limits) = narrow()
+      val stopped = new IllegalStateException("stop after a partial revision batch")
+      val gate = new UnitGate
+      val storage = fixture.storage(engine, config, limits, gate)
+      storage.start(declared(), _ => ())
+      val request = Fixtures.snapshot()
+      val first = storage.ingest(owner, request)
+      (1 to 65).foreach(head => storage.ingest(owner, again(request, head)))
+      assert(purge(storage, first.sessionId))
+      def revisions: Int = state(fixture).keysIterator.count((kind, key) => kind == rev.name && key.startsWith(rev.prefix(first.sessionId)))
+      val before = revisions
+      val mark = slots(fixture)
+      if (bytesBound) assert(512L + (before - 1) * revisionDeleteBytes > unitBytes)
+      else assert(before - 1 > unitRows - 1, "even after erasing revision one, more revisions remain than fit in a block")
+      gate.inside = name => if (name == Units.DeletePurged && revisions < before - 1) throw stopped
+      assertEquals(intercept[IllegalStateException](storage.maintenance.deletePurged.unsafeRunSync()), stopped)
+      assert(revisions > 0, "the first bounded revision batch left work")
+      val (resuming, sameLimits) = narrow()
+      val next = fixture.storage(resuming, config, sameLimits)
+      next.maintenance.deletePurged.unsafeRunSync()
+      assertEquals(revisions, 0)
+      val current = state(fixture)
+      assert(!current.contains(ChronicleKinds.PurgeQ.name -> ChronicleKinds.PurgeQ.key(first.sessionId)))
+      assert(!current.keysIterator.exists((kind, key) => kind == ChronicleKinds.JobSrc.name && key.startsWith(ChronicleKinds.JobSrc.prefix(first.sessionId))))
+      assertEquals(next.statuses(owner, 0, 10, budget), StatusResult(Nil, 0))
+      assertEquals(next.ingest(owner, request), first)
+      val done = slots(fixture)
+      val blocks = fixture.db.rows(s"SELECT count() AS changes, sum(512 + length(kind) + length(key)) AS bytes FROM control WHERE seq > $mark AND kind != 'commit' GROUP BY seq")
+      assert(blocks.forall(row => row.whole("changes") + 1 <= unitRows && row.whole("bytes") + 512 <= unitBytes))
+      next.maintenance.deletePurged.unsafeRunSync()
+      assertEquals(slots(fixture), done)
+    }}
+  }
 }

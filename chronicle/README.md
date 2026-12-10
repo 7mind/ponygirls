@@ -1022,7 +1022,7 @@ rows. The storage keeps no row that a read of its engine could not return (`Stor
 **The limits are the engine's, and a wiring states them.** `ClickHouseStorage` takes its limits without a default,
 and there is no constant of production's: a wiring makes them by `StorageLimits.of(engineConfig)`, from the one
 `EngineConfig` it opens the engine with (the design's slice A7; the suites' fixture does so). That takes the
-engine's answer bound (`maxAnswerBytes`) and the most the engine lets a statement's own time bound be (how long its
+engine's answer bound (`maxAnswerBytes`), the block row and byte limits, and the most the engine lets a statement's own time bound be (how long its
 server lets a statement run, or its client's wait less a second, whichever is less: 20 s in production), and adds
 the ports' two bounds, the 5 seconds of an admitted read's statement and the server's bound of a staged row. Limits
 whose admitted statement is bounded beyond the engine's are refused where they are stated, an
@@ -1118,8 +1118,9 @@ ingest or worker write opened after purge finds the live head gone; one already 
 head-slot fence if purge commits first. Inside one engine the commit units are serialized and decide again from their
 own heads. Staged rows from a losing ingest, publication or checkpoint have no committed name.
 
-`deletePurged` consumes the persistent queue. Each unit deletes at most `maintenanceRows` keys of one range (500 in
-production), or a fixed step of at most two keys. It leaves each job, generation and retirement cursor until its
+`deletePurged` consumes the persistent queue. A range step deletes at most `maintenanceRows` keys (500 in
+production), further capped by the engine's row and measured-byte limits, with one row and 512 bytes reserved for
+the commit header. A cursor step deletes one key. It leaves each job, generation and retirement cursor until its
 dependent keys are gone. The next pass resumes at what remains; other retirement and sweep work leaves purged
 sources to this queue. Future uploads and raw-file work can add a bounded file step to `PurgedSources.eraseSource`
 before the entry is retired without changing the purge's admission gate.
@@ -1291,14 +1292,14 @@ leg may have cases of its own. A number written as a sum is of a contract that h
 | `ClickHouseOwnerMutationsTest` | 4 |
 | `ClickHousePublicationCostsTest` | 5 |
 | `ClickHousePublicationTest` | 25 |
-| `ClickHousePurgeTest` | 7 |
+| `ClickHousePurgeTest` | 11 |
 | `ClickHouseSearchCostsTest` | 2 |
 | `ClickHouseSearchTest` | 9 |
 | `ClickHouseSessionReadsTest` | 13 |
 | `ClickHouseStartTest` | 12 |
 | `ReadBudgetClickHouseTest` | 3 |
 
-The ClickHouse lane: 53 suites, 522 cases: 34 legs of 32 contracts with 350 cases, and 19 suites of the storage alone with 172.
+The ClickHouse lane: 53 suites, 526 cases: 34 legs of 32 contracts with 350 cases, and 19 suites of the storage alone with 176.
 The ClickHouse storage has the parts Content, Context, Find, Jobs, Publications, Search. Registrations that wait, by part (one that waits for two counts for each): Accounts 106, Archive 2, PartRetirement 8, SecondSpace 2, StoredForm 8, Uploads 4.
 Contract suites without a leg on ClickHouse: `ArchiveIndexContract`, `ContextWorkerRecoveryContract`, `CredentialsContract`, `EmbeddingPartRetirementContract`, `EmbeddingSpaceJobContract`, `EmbeddingSpaceSearchContract`, `EmbeddingSpaceStartContract`, `IndexingReadPolicyContract`, `OwnerMutationsContract`, `OwnerProfileContract`, `PassagePersistenceContract`, `PassageWorkerContract`, `PublishedDecisionContract`, `RawStoreContract`, `RebuildRetirementContract`, `SearchMaintenanceContract`, `UploadStoreContract`.
 
@@ -1396,7 +1397,8 @@ with an ingest that lost to another writer is held at the port (`ClickHouseInges
 What only this store has, by suite:
 
 - `ClickHousePurgeTest`: standalone purge admission inventory; owner and receipt rules, both ingest replays,
-  status and reseed SQL with uncollected purges, stale writes and held answers, and interrupted bounded cleanup.
+  status and reseed SQL with uncollected purges, both claim orders with a full probe window of purged jobs, and stale
+  writes and held answers. The cleanup cases stop and resume on engines with actual row and byte ceilings.
 - `ClickHouseKindsTest`: the declaration and the codecs, without a server.
 - `ClickHouseStartTest`: the layout written and refused, the layout before this one among them, refused starts, the
   readings on a store no start prepared, two engines.

@@ -23,8 +23,8 @@ import scala.concurrent.duration.*
   * builds it. No configuration can select this store, so no deployment reaches one. */
 final class NotBuilt(what: String, slice: String) extends UnsupportedOperationException(s"$what is not built on ClickHouse yet (slice $slice of the design)")
 
-/** What the storage has to know of the engine it is on and of the ports' bounds, beside the engine itself. The two
-  * values of the engine are the engine's own, or the storage keeps what its engine cannot read and bounds what its
+/** What the storage has to know of the engine it is on and of the ports' bounds, beside the engine itself. The
+  * limits must match the engine's, or the storage keeps what its engine cannot read and bounds what its
   * engine refuses: a wiring states them from the configuration it opens the engine with ([[StorageLimits.of]]), and
   * no storage has limits that nobody stated (the engine does not tell an adapter its configuration).
   *
@@ -42,6 +42,8 @@ final class NotBuilt(what: String, slice: String) extends UnsupportedOperationEx
   * @param stagedRowBytes the most bytes of one staged row as it travels, a JSON object: the server takes none beyond
   *                       536 870 912 (`input_format_json_max_object_size`, which a staged `INSERT` leaves at the
   *                       server's value); the bound here leaves 4 KiB for the row's own columns and names
+  * @param unitRows the engine's maximum total rows in a block, including its commit header
+  * @param unitBytes the engine's maximum measured bytes in a block, including its commit header
   * @param maintenanceRows the most rows of recorded parts that one unit of a retirement, of the sweep of staged
   *                        generations or of the removal of discarded pieces changes ([[Retiring]]): 500 in
   *                        production; a case gives a small number
@@ -49,9 +51,10 @@ final class NotBuilt(what: String, slice: String) extends UnsupportedOperationEx
   *                        ([[Publication.openSegments]]): 16 384 in production. A switch that would meet more is
   *                        refused `unit-too-large` (state `lineage-segments`) and nothing of it exists: each such
   *                        segment is a row or three of the switch's block */
-final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long, maintenanceRows: Int = StorageLimits.MaintenanceRows,
+final case class StorageLimits(answerBytes: Long, statement: FiniteDuration, admittedStatement: FiniteDuration, stagedRowBytes: Long, unitRows: Int, unitBytes: Long,
+  maintenanceRows: Int = StorageLimits.MaintenanceRows,
   lineageSegments: Int = StorageLimits.LineageSegments) {
-  require(answerBytes >= 4096 && stagedRowBytes >= 4096 && maintenanceRows >= 1 && lineageSegments >= 1, "invalid storage limits")
+  require(answerBytes >= 4096 && stagedRowBytes >= 4096 && unitRows >= 2 && unitBytes >= 1 && maintenanceRows >= 1 && lineageSegments >= 1, "invalid storage limits")
   require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of an admitted read's statement is whole milliseconds")
   require(admittedStatement <= statement,
     s"a statement of an admitted read would be bounded at ${admittedStatement.toMillis} ms, and the engine lets a statement's own bound be ${statement.toMillis} ms at the most")
@@ -78,10 +81,10 @@ object StorageLimits {
     * end of the statement to arrive. The engine decides so where a unit runs a statement (`SnapshotQuery.within`); its
     * rule is private to it and stated again here, and `ClickHouseSessionReadsTest` holds the two equal. */
   def statementBound(statements: StatementLimits): FiniteDuration = statements.serverSeconds.seconds.min(statements.deadline - StatementLimits.AnswerMargin).max(Duration.Zero)
-  /** The limits of a storage on an engine opened with the configuration `engine`: the engine's answer bound and its
-    * bound of a statement, with the ports' two bounds. Refused, with an `IllegalArgumentException`, for an engine that
+  /** The limits of a storage on an engine opened with `engine`: its answer, statement and commit block bounds,
+    * with the ports' own bounds. Refused, with an `IllegalArgumentException`, for an engine that
     * lets no statement run as long as an admitted read's ([[AdmittedStatement]]). */
-  def of(engine: EngineConfig): StorageLimits = StorageLimits(engine.maxAnswerBytes, statementBound(engine.statements), AdmittedStatement, StagedRowBytes)
+  def of(engine: EngineConfig): StorageLimits = StorageLimits(engine.maxAnswerBytes, statementBound(engine.statements), AdmittedStatement, StagedRowBytes, engine.units.rows, engine.units.bytes)
 }
 
 /** How the engine's failures reach a caller of Chronicle's ports, which decides on the class of a
@@ -337,7 +340,7 @@ final class ClickHouseStorage(engine: ClickHouseEngine, config: Config, catalog:
   protected def storageLimits: StorageLimits = limits
   private[clickhouse] def refusing(part: StagedPart): Unit = seam.part(part)
   private[clickhouse] val retiring: Retiring = new Retiring(this, limits.maintenanceRows, limits.rowBytes)
-  private val purged = new PurgedSources(limits.maintenanceRows, step => {
+  private val purged = new PurgedSources(limits, step => {
     // Erasure is the one consumer of the hidden rows, not a read of the live projection.
     val more = run(engine.write(seam.unit(Units.DeletePurged, step)))
     seam.left(Units.DeletePurged)
