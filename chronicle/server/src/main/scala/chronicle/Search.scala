@@ -629,7 +629,15 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     scope.fold(("",List.empty[Sql.Param]))(ids => (s" AND CASE WHEN $column IN (SELECT named.id FROM unnest(?::uuid[]) named(id)) THEN true END",List(ids)))
   /** The reader's corpus as the relation `corpus`, a term of a WITH list: one row a session the reader may read whose
     * owner's indexing is on, that has a published generation, passes the filter and is in the scope, with the
-    * generation's id, lineage and lineage version and the metadata of the generation's revision. */
+    * generation's id, lineage and lineage version and the metadata of the generation's revision. Under a filter it
+    * reads the revision's row that is not marked superseded, asks the owners once and asks a project by the first
+    * key of the index of those rows (`unmarked`; [[filter]], `keyed`), as [[admitted]]'s relation does under a
+    * filter (unit FR of the campaign of the embedding models, the filter's relation). It has a row for exactly the
+    * sessions that the text of before that unit had under the same filter: the row of a published generation's
+    * revision is never marked ([[SupersededRevisions]], the invariant), the owners' array admits the sources that
+    * the visibility admits (PostgresArchive.indexedOwners), and a project's two conditions are true of the same
+    * rows ([[filter]]). Without a filter its text is the one of before that unit: it names no flag and asks the
+    * visibility of each source. */
   private def corpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
     val (in,ids)=within("s.id",scope)
     if(restricts(f)) {
@@ -643,15 +651,23 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * the scope. Without a filter it joins no revision's row: the sources, their published generations, the
     * visibility and the scope. With one it is [[corpus]]'s text less the column of the metadata. Under a scope
     * also what today's scoped leg tests of a piece's session: the visibility and the filter as [[statement]] reads
-    * them of each row. Without a filter and without a scope also a list of ids, whose sessions are the relation's in
-    * every state in which each `published` that is set names a row of ch_generations ([[PostgresSearch.admittedIds]],
-    * which says what holds in the other state). With a filter and without a scope also the relation's select for one
-    * session ([[Admission.session]]): the relation's joins and its filter for the session whose id it is given,
-    * with what the visibility asks of an owner asked of the owners' array, which does not depend on the session
-    * and is selected once for each place of a statement that holds the select, not once for each session it is
-    * asked for (PostgresArchive.indexedOwners: a source passes exactly when its owner is one of them and it is
-    * no tombstone). It has a row for a session exactly where the relation has one. Arguments: the reader, three
-    * times, then the filter's, as the relation has them. */
+    * them of each row, which reads no mark. Without a filter and without a scope also a list of ids, whose sessions
+    * are the relation's in every state in which each `published` that is set names a row of ch_generations
+    * ([[PostgresSearch.admittedIds]], which says what holds in the other state). With a filter and without a scope
+    * also the relation's select for one session ([[Admission.session]]): the session whose id it is given with its
+    * published generation and that generation's revision's row, and the filter of them, with what the visibility
+    * asks of an owner asked of the owners' array, which does not depend on the session and is selected once for
+    * each place of a statement that holds the select, not once for each session it is asked for
+    * (PostgresArchive.indexedOwners: a source passes exactly when its owner is one of them and it is no
+    * tombstone). Two things of the relation it does not have
+    * (unit FR of the campaign of the embedding models, the filter's relation): it does not ask whether the
+    * revision's row is marked superseded, and it asks a project of the row's whole project, where the relation
+    * asks the first [[Database.projectKeyCharacters]] characters. It reads one session's row by its key, for
+    * which the index of the rows that are not marked is no better path, and its text is the one of before that
+    * unit. It has a row for a session exactly where the relation has one: the row of a published generation's
+    * revision is never marked ([[SupersededRevisions]], the invariant), and for a filter's project the two
+    * conditions are true of the same rows ([[filter]]). Arguments: the reader, three times, then the filter's,
+    * as the relation has them. */
   private[chronicle] def admitted(reader: String,f: SearchFilter,scope: Option[String]): Admission = {
     val filtered=restricts(f)
     val (in,ids)=within("s.id",scope)

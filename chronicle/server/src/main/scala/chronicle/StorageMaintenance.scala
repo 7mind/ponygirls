@@ -101,10 +101,11 @@ trait StorageMaintenance {
     * literal search otherwise scans (a search that the store bounds in time can be refused `deadline` for that cost
     * as for any other). And it marks the rows of the revisions that a later publication of their session has
     * superseded and that no worker marked right after its switch ([[SupersededRevisions]]; migration 045), a
-    * bounded number of them a call: a mark takes its row out of the index of the rows that are not marked, and no
-    * port reads it. A failure of that marking does not fail the step, the store's own failure included: it is
-    * logged and the step ends normally, because a mark that is late changes no answer, and the steps after this one
-    * (below) are those that ''Search'' depends on. A failure of the merge fails the step as any other. */
+    * bounded number of them a call: a mark takes its row out of the index of the rows that are not marked, through
+    * which a search under a filter reaches the revisions' rows, and no member of a port reads it. A failure of that
+    * marking does not fail the step, the store's own failure included: it is logged and the step ends normally,
+    * because a mark that is late changes no answer, and the steps after this one (below) are those that
+    * ''Search'' depends on. A failure of the merge fails the step as any other. */
   def tune: IO[Unit]
   /** Staged generations that no run will continue ([[SessionArchive]], ''A claim that is no longer current publishes
     * nothing''): one whose job ended (Complete, Failed) or was queued again as another run, and one that a

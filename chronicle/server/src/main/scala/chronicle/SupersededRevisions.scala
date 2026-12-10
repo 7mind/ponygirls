@@ -33,10 +33,14 @@ import java.util.UUID
   * earlier release published, and what a worker that stopped between its switch and its retirement left. Both by
   * [[mark]]; migration 045 itself marks nothing. Nothing unmarks a row.
   *
-  * '''No statement that answers a request reads a mark in this release.''' The marking alone does: [[mark]] looks
-  * for the rows that are not marked, and may read them through their index. The statements of a search under a
-  * filter that are to read the rows that are not marked alone come with the unit's second group; from then on a row
-  * that is marked wrongly hides its session from every such search. */
+  * '''Which statements read a mark.''' Under a filter, two relations of the agents' search ([[PostgresSearch]],
+  * `unmarked`): the relation of the sessions that a search by meaning admits, and the relation `corpus` of the
+  * lexical statement for many matches, of the facets and of the tag catalog. Each joins the row of a session's
+  * published revision where it is not marked, and can so reach the rows through their index. That row is never
+  * marked, by the invariant, so no answer depends on a mark; a published revision's row that were marked wrongly
+  * would take its session out of both relations under every filter, and out of nothing without a filter, where
+  * no statement reads a mark. And the marking: [[mark]] looks for the rows that are not marked, and may read them
+  * through their index. */
 private[chronicle] object SupersededRevisions {
   /** One marking statement: at most `rows` rows that are not marked and lie below the revision of their session's
     * published generation are marked; of `session` alone, or of every session. Returns how many it marked: fewer than

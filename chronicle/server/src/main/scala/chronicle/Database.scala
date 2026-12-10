@@ -122,10 +122,11 @@ object Database {
     * [[projectKeyCharacters]] characters of the project of a row's metadata, its session and its revision. A row
     * is marked (`superseded`) only while a later revision of its session is the published one; the index holds the
     * others, whatever their project: the row of each published revision, the rows of heads ahead of their
-    * publication, the rows of sessions without one, and what has not been marked yet. No
-    * statement of this release that answers a request reads the flag or the index; the marking does, which looks
-    * for the rows that are not marked ([[SupersededRevisions.mark]]). Both are made ahead of the statements of a
-    * search under a filter that will. No statement of a release before the migration names the flag, so none
+    * publication, the rows of sessions without one, and what has not been marked yet. Under a filter the relation
+    * of the admitted sessions and the corpus of the agents' search read the revisions' rows that are not marked
+    * ([[PostgresSearch]], `unmarked`), so the planner can reach them through this index: a project by its first
+    * key, another filter's rows by its predicate. The marking looks for the rows that are not marked
+    * ([[SupersededRevisions.mark]]). No statement of a release before the migration names the flag, so none
     * implies the index's predicate and none can use the index: the operator can build it beside a serving release. */
   val projectIndex = "ch_revision_info_project"
   /** How many characters of a row's project the first key of [[projectIndex]] holds, `left(metadata->>'project',257)`:
