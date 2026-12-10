@@ -202,7 +202,13 @@ trait OwnerUnit extends AccountUnit {
   def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult
   /** The owner's rebuild of its sources at `targetProfile`, when `selectionHash` is the hash of
     * [[OwnerMutations.reindexPlan]]'s selection now: the owner's target moves to the profile at its next epoch,
-    * every unfinished job of the owner ends, and a job of each head is queued as the request's cohort. Judged in
+    * every unfinished job of the owner ends, and a job of each head is queued as the request's cohort. On
+    * PostgreSQL and in the in-memory archive a job's row that exists already is written again under another run
+    * with its retry number 0, so that a retry that took the job before does not count for its session's class
+    * ([[SearchIndex.embeddingProgress]], `pending`); the storages on ClickHouse and on MongoDB answer no such
+    * progress, so no reader there is classed by that number. The rebuild of the storage on MongoDB writes such a
+    * job again under another run too and keeps its retry number (MongoOwnerReindex.rebuild): no reader can tell
+    * today, for that reason and because no configuration selects that storage. Judged in
     * this order: refused `invalid` without `confirm` or with a text that is no hash; `unauthorized` for an owner
     * that is not enabled; a request id that began a rebuild answers that rebuild's outcome again and changes
     * nothing, whatever the owner's indexing is by then, and is refused `conflict` when that rebuild was of another

@@ -170,7 +170,7 @@ export function installModelsUI(environment) {
       if (item.kind === 'change') for (const paragraph of item.after) body.push(h('p', {}, ...inline(paragraph, ages, true)));
       return fill(notice(item.variant, item.role, item.icon, ...body), { 'data-notice': item.kind }, []);
     }
-    const STATUS_CLASS = { ok: 'status status-ok', neutral: 'status', idle: 'status status-idle', danger: 'status status-danger' };
+    const STATUS_CLASS = { ok: 'status status-ok', neutral: 'status', idle: 'status status-idle', warn: 'status status-warn', danger: 'status status-danger' };
     function indexNodes(index, ages) {
       const body = [];
       if (index.notice !== null) body.push(describedNotice(index.notice, ages));
@@ -179,6 +179,7 @@ export function installModelsUI(environment) {
         body.push(h('p', { class: 'index-figures' }, ...index.figures.map(figure => (figure.status === 'total' ? h('span', { class: 'muted' }, figure.text)
           : h('span', { class: STATUS_CLASS[figure.status] }, h('span', {}, h('strong', {}, figure.count), figure.text))))));
       }
+      if (index.hint !== null) body.push(h('p', { class: 'index-hint' }, ...inline(index.hint, ages, false)));
       if (index.bar !== null) body.push(bar(index.bar));
       return h('section', { class: 'card models-index', 'aria-label': 'What the index holds' }, h('div', { class: 'card-body' }, ...body));
     }

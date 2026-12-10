@@ -429,5 +429,22 @@ abstract class EmbeddingSpaceStartContract(adapter: StoreAdapter) extends munit.
     assertEquals(classes(restarted),filed)
     assertEquals(restarted.spaceChanges.size,1,"the second start retargeted nobody")
   }}
+
+  test("WR ruling 2, a return to the earlier space over a job that a retry took in that profile's earlier life: the job of a session that was never published, which its owner had retried, is ended by the change and written again by the return, the same row under another run; a renewal of the claim order then files it as fresh work, as it filed the job that the return ended, since no retry took the row after the start wrote it; once its owner retries it, a renewal files it as bulk work") { store { s =>
+    val first=s.config; val second=space(first,"space-2")
+    val waiting=queued(s,"a")
+    s.retry(waiting.jobId)
+    assertEquals((s.lifecycle.reseedClaimOrder(),s.queueRow(waiting.jobId).bulk),(ClaimOrderReseed(1,1),Some(true)),"a retried job is bulk work at a renewal")
+    val ran=s.run(waiting.jobId)
+    val middle=s.under(second)
+    val later=headJob(middle,waiting.sessionId,second.profile).getOrElse(fail("no job of the session under the later profile"))
+    assertEquals((middle.lifecycle.reseedClaimOrder(),middle.queueRow(later).bulk),(ClaimOrderReseed(1,0),Some(false)),"the later profile's job is a new row, which no retry took")
+    val back=s.under(first)
+    assertEquals((headJob(back,waiting.sessionId,first.profile),back.job(waiting.jobId).state,back.job(later).state),(Some(waiting.jobId),JobState.Queued,JobState.Failed))
+    assert(back.run(waiting.jobId)!=ran,"another run")
+    assertEquals((back.lifecycle.reseedClaimOrder(),back.queueRow(waiting.jobId).bulk),(ClaimOrderReseed(1,0),Some(false)),"the row that the return wrote again")
+    back.retry(waiting.jobId)
+    assertEquals((back.lifecycle.reseedClaimOrder(),back.queueRow(waiting.jobId).bulk),(ClaimOrderReseed(1,1),Some(true)),"retried after the return")
+  }}
 }
 final class EmbeddingSpaceStartDummyTest extends EmbeddingSpaceStartContract(MemoryAdapter)

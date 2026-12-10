@@ -595,8 +595,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       val publication=for { (view,_,profile) <- indexedView(h); generation <- view.generationId; kept <- generations.get(generation); request <- stored.get(view.revision) }
         yield MemoryPublished(view,profile,retired(generation),kept.format.contains(PassageFormat.ContextAwareProblems),refusal(selectView(reader,h.id,Some(view))),request,
           kept.chunks.filter(indexed => publications.searchable(indexed.chunk.id)).toVector,publications.generatedTags(generation))
-      val job=jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==selected.profile).map(shown)
-      MemoryHead(h.id,h.owner,h.revision,h.request,stored,eligibility(h.owner)._1,selected.profile,publication,job,viewBytes(h))
+      val job=jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==selected.profile)
+      MemoryHead(h.id,h.owner,h.revision,h.request,stored,eligibility(h.owner)._1,selected.profile,publication,job.map(shown),job.exists(j => annotationEpochs.getOrElse(j.claim.jobId,0L)>0),viewBytes(h))
     }
     val known=enabled(reader)
     MemoryReading(known,if(known) target(reader).profile else "",known && eligibility(reader)._1,heads)
@@ -1104,8 +1104,10 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         val applied=now
         val members=heads.map { h =>
           val current=jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==targetProfile) match {
+            // Written again under another run, its retry number 0 (ReindexCohort.apply).
             case Some(j) =>
-              j.state=JobState.Queued; j.attempts=0; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=epoch,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=None; j.consecutive=0; j.range=None; failedStages.remove(j.claim.jobId); j.claim
+              j.state=JobState.Queued; j.attempts=0; j.claim=j.claim.copy(fence=j.claim.fence+1,targetEpoch=epoch,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=None; j.consecutive=0; j.range=None; failedStages.remove(j.claim.jobId)
+              annotationEpochs.remove(j.claim.jobId); j.claim
             case None =>
               val indexed=h.request.copy(messages=Nil,files=Nil); val messages=ClaimedMessages.decoded(h.request.messages)
               val claim=Claim(UUID.randomUUID(),h.id,h.revision,0,targetProfile,indexed,owner,epoch,UUID.randomUUID(),RevisionBinding.captured(revisionIdentities((h.id,h.revision)),h.id,h.revision,indexed,messages),messages)
@@ -1152,8 +1154,9 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   // reconciled by the shared account library's installation over its in-memory rows (MemoryAccountUnits.install).
   private def unfinished(j: Job): Boolean = j.state==JobState.Queued || j.state==JobState.Running
   /** ClaimOrderSeed.bulkSql (D-i): a member of its owner's current rebuild cohort, with the member's run and the owner's
-    * target epoch, a job that was retried, or a job whose source has an earlier publication: its published generation
-    * is of a registered profile of the policy and the descriptor of the job's profile on another embedding space. */
+    * target epoch, a job that a retry took since a start or a rebuild last wrote it, or a job whose source has an
+    * earlier publication: its published generation is of a registered profile of the policy and the descriptor of the
+    * job's profile on another embedding space. */
   private def bulkWork(j: Job): Boolean =
     rebuilds.exists { case ((owner,_),rebuild) => owner==j.claim.owner && rebuild.epoch==target(owner).epoch && rebuild.members.exists(member => member.jobId==j.claim.jobId && member.runId==j.claim.runId) } ||
       annotationEpochs.getOrElse(j.claim.jobId,0L)>0 ||
@@ -1208,9 +1211,11 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
         val (state,attempts,error,stage)=if(carried) (JobState.Failed,earlier.attempts,earlier.error,earlier.stage) else (JobState.Queued,0,None,None)
         val order=if(earlier.state==JobState.Queued || earlier.state==JobState.Running) (earlier.since,earlier.bulk) else (Some(at),Some(true))
         val job=jobs.values.find(j => j.claim.sessionId==h.id && j.claim.revision==h.revision && j.claim.profile==deployment) match {
-          // Written again, as an owner's rebuild writes such a row: a new fence, another run, its progress cleared.
+          // Written again, as an owner's rebuild writes such a row: a new fence, another run, its progress cleared, its
+          // retry number 0.
           case Some(j) =>
-            j.state=state; j.attempts=attempts; j.claim=j.claim.copy(fence=j.claim.fence+1,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=error; j.consecutive=0; j.range=None; j
+            j.state=state; j.attempts=attempts; j.claim=j.claim.copy(fence=j.claim.fence+1,runId=UUID.randomUUID()); j.until=None; j.completed=0; j.total=None; j.error=error; j.consecutive=0; j.range=None
+            annotationEpochs.remove(j.claim.jobId); j
           case None =>
             val indexed=h.request.copy(messages=Nil,files=Nil); val messages=ClaimedMessages.decoded(h.request.messages)
             val claim=Claim(UUID.randomUUID(),h.id,h.revision,0L,deployment,indexed,h.owner,targets(h.owner).epoch,UUID.randomUUID(),RevisionBinding.captured(revisionIdentities((h.id,h.revision)),h.id,h.revision,indexed,messages),messages)

@@ -15,7 +15,7 @@ import ponygirls.storage.Store
   * `models`: the dashboard's Models view as the store has it, held from the start to the listener's end. */
 final class RuntimeServices(val http: Http,val worker: Worker,val logger: logstage.IzLogger,val lifecycle: ArchiveLifecycle,val declaration: ArchiveDeclaration,val models: ModelsMount)
 object Main extends IOApp {
-  private def productionActivation: Activation = Store.activation(Store.Postgres)
+  private val nonPersistentStore = "the selected store keeps nothing between processes"
 
   def run(args: List[String]): IO[ExitCode] = unobserved.around(args match {
     case List("password-hash") => stage("password-hash",IO.blocking {
@@ -27,23 +27,23 @@ object Main extends IOApp {
     case List("migrate",path) =>
       stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
         val print: String => Unit = line => System.err.println("chronicle " + line)
-        command(file,print).use(archive => start(archive.lifecycle,archive.declaration,print))
+        command(file,"migrate",print).use(archive => start(archive.lifecycle,archive.declaration,print))
       }.as(ExitCode.Success)
     case List("reseed-claim-order",path) =>
       stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
         // The reseed is no start: it settles nothing with the ledger, and tells nothing of it.
-        command(file,_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
+        command(file,"reseed-claim-order",_ => ()).use(archive => reseed(archive.lifecycle,StoreUnits.Repeats.production).flatMap(seeded => IO.println(seeded.line)))
       }.as(ExitCode.Success)
     case "count-embedding-change"::path::candidates =>
       // The count is no start: it runs no migration, takes no start lock, settles nothing with the ledger and writes
       // nothing. Its candidates are judged before its configuration or the database is read.
       stage("count-embedding-change",IO(CommandArchive.candidates(candidates))) *>
       stage("config",IO.blocking(ConfigFile.read(path))).flatMap { file =>
-        command(file,_ => ()).use(archive => stage("count-embedding-change",archive.count(candidates,line => System.out.println(line))))
+        command(file,"count-embedding-change",_ => ()).use(archive => stage("count-embedding-change",archive.count(candidates,line => System.out.println(line))))
       }.map(complete => if(complete) ExitCode.Success else ExitCode.Error)
     case List(mode,path) if mode=="serve" || mode=="serve-standby" =>
       stage("config",IO.blocking { val file=ConfigFile.read(path); listener(file.listenHost,file.listenPort); file }).flatMap { file =>
-        served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production,productionActivation)
+        served(file,mode=="serve",EmbeddingIdentity.Watch.production,StoreModules.production)
       }
     case _ => IO.println("usage: chronicle-server serve CONFIG.json | serve-standby CONFIG.json (writable API, no background workers) | migrate CONFIG.json | reseed-claim-order CONFIG.json (server stopped) | count-embedding-change CONFIG.json [CANDIDATE ...] (writes nothing; not beside a start) | password-hash (stdin)").as(ExitCode.Error)
   })(failure)
@@ -84,10 +84,13 @@ object Main extends IOApp {
   /** The stage `reseed-claim-order`: one unit, made again as a start's is when the store refused it for another writer. */
   private[chronicle] def reseed(lifecycle: ArchiveLifecycle,repeats: StoreUnits.Repeats): IO[ClaimOrderReseed] =
     stage("reseed-claim-order",StoreUnits.unrefused(repeats)(IO.blocking(lifecycle.reseedClaimOrder())))
-  private def command(file: ConfigFile,told: String => Unit): Resource[IO,CommandArchive] =
-    StoreModules.process(file,StoreModules.production,productionActivation).flatMap { store =>
-      identified(file,store,EmbeddingIdentity.Watch.production,_ => IO.unit).flatMap { found =>
-        store.command(found.config,found.resolution,told)
+  private def command(file: ConfigFile,name: String,told: String => Unit): Resource[IO,CommandArchive] =
+    StoreModules.process(file,StoreModules.production,Store.activation(file.storage)).flatMap { store =>
+      store.command match {
+        case None => Resource.eval(stage(name,IO.raiseError(DomainError("config",nonPersistentStore))))
+        case Some(open) => identified(file,store,EmbeddingIdentity.Watch.production,_ => IO.unit).flatMap { found =>
+          open(found.config,found.resolution,told)
+        }
       }
     }
   /** The listen address; the config stage validates it before anything starts. */
@@ -125,8 +128,9 @@ object Main extends IOApp {
     * that fails prints only its failure. The transitions of the binding (the service reports another manifest, cannot
     * be asked, reports the bound manifest again) are logged from the end of the start on, one line each as they
     * happen; those before it are logged then ([[transitionQueue]]). */
-  private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module,activation: Activation): IO[ExitCode] =
+  private[chronicle] def served(file: ConfigFile,workersEnabled: Boolean,watch: EmbeddingIdentity.Watch,graph: Module): IO[ExitCode] =
     transitionQueue.flatMap { events =>
+      val activation=Store.activation(file.storage)
       val started=new java.util.concurrent.ConcurrentLinkedQueue[String]()
       val line: String => Unit = text => { started.add(text); () }
       StoreModules.process(file,graph,activation).flatMap(store => identified(file,store,watch,events.offer)).use { found => found.bound(line).use { identity =>
