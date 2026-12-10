@@ -1,0 +1,148 @@
+package ponygirls.retrieval.postgres
+
+import java.sql.Connection
+import java.util.UUID
+import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql}
+import ponygirls.retrieval.*
+import ponygirls.retrieval.contract.ControlledFixtures.{field,profile,provenance,query,vector}
+import ponygirls.retrieval.lexical.LexicalRule
+
+class ManifestRankAdmissionTest extends munit.FunSuite {
+  import Jdbc.*
+  import ManifestRankAdmissionFixture.*
+  import RetrievalMode.*
+
+  private val mode=ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+  private val broadReader="broad-reader"
+  private val narrowReader="narrow-reader"
+  private val broadGroup="broad-group"
+  private val narrowGroup="narrow-group"
+  private val active=header.copy(attributes=attributes("active"))
+  private val blocked=header.copy(attributes=attributes("blocked"))
+  private val orthogonal=List(0d,1d,0d)
+  private val opposite=List(-1d,0d,0d)
+
+  private def fixture(window: Int)(run: (Connection,PostgresRetrieval) => Unit): Unit = PostgresBackend.tx { c =>
+    val schema="rank_admission_"+UUID.randomUUID().toString.replace("-","")
+    exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
+    exec(c,s"CREATE SCHEMA $schema")
+    exec(c,s"SET LOCAL search_path TO $schema,public")
+    val adapter=index("manifest-rank-admission",profile,window)
+    adapter.initialize(c)
+    run(c,adapter)
+    exec(c,s"DROP SCHEMA $schema CASCADE")
+    ()
+  }
+  private def row(id: String,text: String,v: List[Double]) = (InputChunk(id,text,provenance),Some(v))
+  private def allow(u: RetrievalUnit,account: String,group: String): Unit = {
+    u.setAdmissionEnabled(account,true)
+    u.setAdmissionMembership(account,group,true)
+  }
+  private def amongst(r: RankRequest,ids: String*): RankRequest = r.copy(scope=r.scope.copy(among=Some(SourceIds.of(ids.toSet))))
+  private def result(refs: List[RankedRef],total: Long,limit: Long,legRows: Long): Ranked =
+    Ranked(refs,total,CountScope.CandidateWindow,Some(limit),Some(legRows))
+
+  test("Manifest rank retains current pins, logical tie keys and both legs across clipped carried and whole installs") {
+    fixture(3) { (c,adapter) =>
+      val carried="a-carried"; val whole="b-whole"; val wordHead="c-words"
+      val hidden="0-blocked"; val optedOut="0-opted-out"
+      val carryOwner="carried-owner"; val optedOwner="opted-out-owner"
+      val carryFirst=row("z-tie","oak",vector)
+      val carrySecond=row("a-tie","copper mute",vector)
+      val decoy=row("clipped","copper copper copper copper",vector)
+      val parentRows=Vector(decoy,row("clipped-second","quiet",vector),carryFirst,carrySecond,
+        row("clipped-tail","copper copper copper copper",vector))
+      val (parent,pin,wholePin,wordPin)=unit(c,adapter) { u =>
+        List(broadReader,carryOwner,"whole-owner","words-owner","blocked-owner",optedOwner).foreach(allow(u,_,broadGroup))
+        List(narrowReader,carryOwner).foreach(allow(u,_,narrowGroup))
+        val parent=install(u,carried,"parent",carryOwner,blocked,mode,parentRows,
+          Vector(pieces(0,parentRows.take(3)),pieces(3,parentRows.drop(3))),None)
+        val lead=Vector(row("lead","quiet",orthogonal))
+        val tail=Vector(row("tail","quiet",opposite))
+        val pin=install(u,carried,"carried",carryOwner,active,mode,lead++parentRows.slice(2,4)++tail,
+          Vector(pieces(0,lead),StagePart.Carried(1,2,2),pieces(3,tail)),Some(parent))
+        val wholeRows=Vector(row("word-only","copper copper copper",orthogonal),row("tie","quartz",vector))
+        val wholePin=install(u,whole,"whole","whole-owner",active,mode,wholeRows,Vector(pieces(0,wholeRows)),None)
+        val wordRows=Vector(InputChunk("word-head","copper copper",provenance) -> None)
+        val wordPin=install(u,wordHead,"words","words-owner",header.copy(attributes=attributes("words")),ManifestMode.WordsOnly,
+          wordRows,Vector(pieces(0,wordRows)),None)
+        for((id,owner,desc) <- List((hidden,"blocked-owner",blocked),(optedOut,optedOwner,active)))
+          install(u,id,"whole",owner,desc,mode,Vector(decoy),Vector(pieces(0,Vector(decoy))),None)
+        (parent,pin,wholePin,wordPin)
+      }
+      val reads=adapter.reads(c)
+      def eqValue(s: String) = AttributeFilter.Equal(field,AttributeValue(s))
+      val filter=AttributeFilter.And(AttributeFilter.Or(eqValue("active"),eqValue("words")),AttributeFilter.Not(eqValue("blocked")))
+      val unfiltered=request(broadReader)
+      val broad=unfiltered.copy(scope=unfiltered.scope.copy(filters=Vector(filter)))
+      def rank(r: RankRequest): Ranked = reads.rank(r,Some(vector))
+      def semantic(id: String,pin: ManifestPin,ordinal: Int,chunk: String,place: Int): RankedRef =
+        RankedRef(id,pin.version,Some(pin.id),ordinal,chunk,false,0L,Some(0d),1d,place)
+      val a=semantic(carried,pin,1,"z-tie",1)
+      val a2=semantic(carried,pin,2,"a-tie",2)
+      val b=semantic(whole,wholePin,1,"tie",1)
+      assertEquals(rank(broad).refs.head.source,optedOut)
+      IndexingPreferenceSql.store(c,service,policy).setChoice(optedOwner,IndexingChoice.Disable)
+      assertEquals(rank(broad),result(List(a,a2,b),2,3,3))
+      assertEquals(rank(broad.copy(page=RankPage.Page(1,1))),result(List(b),2,3,3))
+      val narrow=request(narrowReader)
+      assertEquals(rank(narrow.copy(scope=narrow.scope.copy(filters=Vector(filter)))),result(List(a,a2),1,3,3))
+      val nextWhole=b.copy(ordinal=0,chunkId="word-only",distance=Some(1d),score=0d,placeInSource=2)
+      assertEquals(rank(amongst(broad,whole,optedOut,hidden)),result(List(b,nextWhole),1,3,2))
+      assertEquals(rank(amongst(broad)),result(Nil,0,3,0))
+      val sources=broad.copy(window=SemanticWindow.Sources,scan=RankRequest.SemanticScan.BestEffort)
+      assertEquals(rank(sources),result(List(a,b),2,3,2))
+
+      val veto=Vector(LexicalRule.compileTerm(Vector("mute")))
+      assertEquals(rank(broad.copy(excluded=veto)),result(List(a,b),2,3,3))
+      val words=Some(LexicalRule.compileWeb("copper"))
+      val hybrid=broad.copy(mode=Hybrid,reach=HybridReach.Every,plan=words,excluded=veto)
+      val wordOnly=b.copy(ordinal=0,chunkId="word-only",matched=true,credit=3L,distance=Some(1d),score=1d/61+1d/63)
+      val near=b.copy(score=1d/62,placeInSource=2)
+      val first=a.copy(score=1d/61)
+      val wordHeadRef=RankedRef(wordHead,wordPin.version,Some(wordPin.id),0,"word-head",true,2L,None,1d/62,1)
+      assertEquals(rank(hybrid),result(List(wordOnly,near,first,wordHeadRef),3,6,3))
+      assertEquals(rank(hybrid.copy(reach=HybridReach.Embedded)),result(List(wordOnly,near,first),2,6,3))
+      val lexical=broad.copy(mode=Lexical,plan=words,page=RankPage.Page(0,10))
+      val lexicalRefs=List(wordOnly,wordHeadRef,a2.copy(matched=true,credit=1L,placeInSource=1))
+        .map(r => r.copy(publication=None,distance=None,score=r.credit.toDouble))
+      assertEquals(reads.rank(lexical,None),Ranked(lexicalRefs,3,CountScope.ExactMatches,None,None))
+
+      val search=query(Semantic).withReader(broadReader).copy(filters=Vector(filter))
+      val hits=reads.search(search,Some(vector)).hits
+      assertEquals(hits.map(h => (h.id,h.version,h.generation,h.chunk.id)),List((carried,pin.version,pin.id,"z-tie"),
+        (whole,wholePin.version,wholePin.id,"tie")))
+      assert(hits.forall(reads.visible(search,_)))
+      assert(!reads.visible(search,hits.head.copy(version=parent.version,generation=parent.id)))
+      assertEquals(reads.manifestPieces(carried,pin,1,2).map(p => (p.ordinal,p.chunkId)),Vector(1 -> "z-tie",2 -> "a-tie"))
+      assertEquals(intercept[RetrievalError](reads.manifestPieces(carried,parent,1,2)).code,"conflict")
+    }
+  }
+
+  for((fault,damage) <- List("stored vector" -> "UPDATE pony_retrieval_mf_pieces SET embedding=NULL",
+    "physical piece" -> "DELETE FROM pony_retrieval_mf_pieces")) {
+    test(s"Completed Manifest rank refuses a missing $fault outside the chunk cut, not an empty scope") {
+      fixture(1) { (c,adapter) =>
+        val subject="source"
+        val empty="empty"
+        val before=Vector(row("near","alpha",vector),row("far","beta",opposite))
+        val pin=unit(c,adapter) { u =>
+          allow(u,broadReader,broadGroup)
+          install(u,empty,"zero",broadReader,active,mode,Vector.empty,Vector.empty,None)
+          val parent=install(u,subject,"whole",broadReader,active,mode,before,Vector(pieces(0,before)),None)
+          install(u,subject,"carried",broadReader,active,mode,before,Vector(StagePart.Carried(0,2,0)),Some(parent))
+        }
+        val r=request(broadReader)
+        val reads=adapter.reads(c)
+        def rank(r: RankRequest): Ranked = reads.rank(r,Some(vector))
+        val expected=result(List(RankedRef(subject,pin.version,Some(pin.id),0,"near",false,0L,Some(0d),1d,1)),1,1,1)
+        assertEquals(rank(r),expected)
+        assertEquals(exec(c,s"$damage WHERE namespace=? AND chunk_id=?",key(adapter.namespace),key("far")),1)
+        assertEquals(rank(amongst(r,empty)),result(Nil,0,1,0))
+        assertEquals(rank(amongst(r)),result(Nil,0,1,0))
+        assertEquals(rank(r.copy(scan=RankRequest.SemanticScan.BestEffort)),expected)
+        assertEquals(intercept[RetrievalError](rank(r)).reason,Some(UnavailableReason.Incomplete))
+      }
+    }
+  }
+}

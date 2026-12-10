@@ -11,7 +11,8 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
   private val byOrdinal="ordinal,chunk_key"
   private val byDistance=s"distance,$tie"
   private val byCredit=s"credit DESC,$tie"
-  private val pieceColumns="source_id,source_key,version,publication,ordinal,chunk_id,chunk_key"
+  private val pieceKeys=List("source_id","source_key","version","publication","ordinal","chunk_id","chunk_key")
+  private val pieceColumns=pieceKeys.mkString(",")
   private val ClauseFramingBytes=64L
   private def rawKey(col: String): String = s"decode(translate($col,'-_','+/')||repeat('=',(4-length($col)%4)%4),'base64')"
   private def sourceKey(order: SourceOrder): String = order match {
@@ -31,9 +32,11 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       FROM scoped s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published AND g.source_id=s.id
       WHERE ${allowed("g.owner_keys")}"""
 
+  private def pieceIdentity(version: String,pin: String,ordinal: String): String =
+    s"s.id AS source_id,s.source_key,$version AS version,$pin AS publication,$ordinal AS ordinal,ch.chunk_id,${rawKey("ch.chunk_id")} AS chunk_key"
   private final case class Pieces(table: String, sources: String, version: String, pin: String, joinOn: String) {
     def from: String = s"$table ch JOIN $sources s ON ch.namespace=s.namespace AND ch.source_id=s.id AND $joinOn"
-    def identity: String = s"s.id AS source_id,s.source_key,$version AS version,$pin AS publication,ch.ordinal,ch.chunk_id,${rawKey("ch.chunk_id")} AS chunk_key"
+    def identity: String = pieceIdentity(version,pin,"ch.ordinal")
   }
   private val chunks=if(manifest) "pony_retrieval_mf_read_chunks" else "pony_retrieval_chunks"
   private val headPieces=Pieces(if(manifest) chunks else "pony_retrieval_head_chunks","heads","s.version","NULL::text",
@@ -41,6 +44,15 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
   private val parkedPieces=Pieces("pony_retrieval_parked_chunks","heads","s.version","NULL::text","s.head_parked")
   private val installedPieces=Pieces(chunks,"publications","s.installed_version","s.publication","ch.generation=s.publication")
   private val allHeads=List(headPieces)++Option.when(!manifest && controlsIndexing)(parkedPieces)
+
+  // An admitted row already names the current install of its source. Range roots are keyed by
+  // (namespace, install token); the origin address is only for reading payload, not for rank identity.
+  private val manifestRankFrom="""publications s
+    JOIN pony_retrieval_mf_ranges r ON r.namespace=s.namespace AND r.token=s.publication
+    JOIN pony_retrieval_mf_pieces ch ON ch.namespace=r.namespace AND ch.part=r.part
+      AND ch.slot>=r.part_first AND ch.slot<r.part_first+r.count"""
+  private val manifestRankIdentity=pieceIdentity("s.installed_version","s.publication","r.first+(ch.slot-r.part_first)")
+  private val manifestPick=s"namespace,part,slot,compatible,$pieceColumns"
 
   private def union(branches: List[RetrievalPlan]): RetrievalPlan = RetrievalPlan(branches.map(_.sql).mkString(" UNION ALL "),branches.flatMap(_.args))
   private def exclusion(terms: Vector[TermPlan]): RetrievalPlan = {
@@ -69,15 +81,15 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       else RetrievalPlan(individual.map(_.sql).mkString(" OR "),individual.flatMap(_.args))
     }
   }
-  private def matched(pieces: Pieces, word: LexicalProgram, columns: String, admissible: String, positive: Boolean): RetrievalPlan =
-    RetrievalPlan(s"""SELECT $columns,word.credit FROM ${pieces.from}
+  private def matched(from: String, word: LexicalProgram, columns: String, admissible: String, positive: Boolean): RetrievalPlan =
+    RetrievalPlan(s"""SELECT $columns,word.credit FROM $from
       CROSS JOIN LATERAL(SELECT ${word.evaluation.sql} AS credit OFFSET 0) word
       WHERE $admissible AND ${word.narrow.sql} AND word.credit ${if(positive) ">0" else "IS NOT NULL"}""",word.evaluation.args++word.narrow.args)
 
   private def lexical(request: RankRequest,sources: RetrievalPlan): RetrievalPlan = {
     val plan=request.plan.get
     val word=new LexicalProgram(plan)
-    val matching=union(allHeads.map(p => matched(p,word,p.identity,"true",false)))
+    val matching=union(allHeads.map(p => matched(p.from,word,p.identity,"true",false)))
     val bounded=if(request.policy==WordCandidates.BoundedPieces && plan.effective) {
       s""",eligible AS (SELECT * FROM (
         SELECT matched.*,row_number() OVER(PARTITION BY source_key ORDER BY $byOrdinal) AS first_match FROM matched
@@ -95,7 +107,9 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     val pub=publications(s"($compatible)")
     // pgvector's float accumulators can overflow or underflow on legal stored float32 values.
     // Accumulate products in float8 (also for the norm); the full finite float32 range fits at this dimension bound.
-    val distance=s"""CASE WHEN ch.profile=s.installed_profile AND vector_dims(ch.embedding)=${profile.space.dimensions} THEN
+    // Manifest piece rows take their binding from the admitted install, not from their carried origin.
+    val binding=if(manifest) "" else "ch.profile=s.installed_profile AND "
+    val distance=s"""CASE WHEN ${binding}vector_dims(ch.embedding)=${profile.space.dimensions} THEN
       (SELECT 1::float8-greatest(-1::float8,least(1::float8,dot/denom)) FROM (
         SELECT sum(a::float8*b::float8) AS dot,sqrt(sum(a::float8*a::float8)*sum(b::float8*b::float8)) AS denom
         FROM unnest(ch.embedding::real[],(SELECT coords FROM wanted)) ab(a,b)
@@ -110,29 +124,43 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
         "NOT EXISTS(SELECT 1 FROM vector_universe WHERE distance IS NULL)" + (if(manifest)
           " AND (SELECT count(*) FROM vector_universe)=(SELECT coalesce(sum(chunk_count),0) FROM publications WHERE compatible)" else "")
     }
-    val vectors=s"""publications AS MATERIALIZED($pub),wanted AS MATERIALIZED(SELECT (?::vector)::real[] AS coords),
-      vector_universe AS MATERIALIZED(SELECT ch.id,${installedPieces.identity},$distance AS distance FROM ${installedPieces.from} WHERE s.compatible),
-      nearest AS MATERIALIZED(SELECT id FROM ($vectorPool) pool ORDER BY $byDistance LIMIT $legSize)"""
+    val rankFrom=if(manifest) manifestRankFrom else installedPieces.from
+    val rankColumns=if(manifest) s"s.namespace,ch.part,ch.slot,s.compatible,$manifestRankIdentity" else s"ch.id,${installedPieces.identity}"
+    val pick=if(manifest) manifestPick else "id"
     val plan=Option.when(hybrid)(request.plan).flatten
     val program=plan.map(new LexicalProgram(_))
     val words=program.filter(_ => plan.exists(_.effective)).map { word =>
       val bounded=request.policy==WordCandidates.BoundedPieces
       val reach=if(request.reach==HybridReach.Embedded) "s.compatible" else "true"
-      val found=matched(installedPieces,word,s"ch.id,${installedPieces.identity}",reach,!bounded)
+      val found=matched(rankFrom,word,rankColumns,reach,!bounded)
       val probe=if(bounded) s" LIMIT ${WordCandidates.HybridLimit+1}" else ""
       val guard=if(bounded) s"WHERE (SELECT count(*) FROM word_matches)<=${WordCandidates.HybridLimit}" else ""
       RetrievalPlan(s""",word_matches AS ${if(bounded) "MATERIALIZED" else "NOT MATERIALIZED"} (${found.sql}$probe),
-        words AS (SELECT id FROM word_matches $guard ORDER BY $byCredit LIMIT $legSize)""",found.args)
+        words AS (SELECT $pick FROM word_matches $guard ORDER BY $byCredit LIMIT $legSize)""",found.args)
     }
-    val unionIds="SELECT id FROM nearest"+words.fold("")(_ => " UNION SELECT id FROM words")
+    val nearest=if(manifest && words.isEmpty) s"$pick,distance" else pick
+    val vectors=s"""publications AS MATERIALIZED($pub),wanted AS MATERIALIZED(SELECT (?::vector)::real[] AS coords),
+      vector_universe AS MATERIALIZED(SELECT $rankColumns,$distance AS distance FROM $rankFrom WHERE s.compatible),
+      nearest AS MATERIALIZED(SELECT $nearest FROM ($vectorPool) pool ORDER BY $byDistance LIMIT $legSize)"""
+    val unionPicks=s"SELECT $pick FROM nearest"+words.fold("")(_ => s" UNION SELECT $pick FROM words")
     val evaluation=program.fold(RetrievalPlan("NULL::bigint",Nil))(_.evaluation)
     val veto=exclusion(request.excluded)
-    val candidates=s"""candidates AS MATERIALIZED(
-      SELECT ${installedPieces.identity},s.compatible,v.distance,${evaluation.sql} AS word_credit
-      FROM ($unionIds) ids JOIN $chunks ch ON ch.namespace=? AND ch.id=ids.id
+    val picked=if(manifest) {
+      // Both cuts carry logical refs and physical addresses from the same publications snapshot.
+      // Only lexical evaluation or a veto needs to fetch an already-selected payload again.
+      val source=if(words.isEmpty) "nearest" else s"($unionPicks)"
+      val payload=if(program.isEmpty && veto.sql=="false") "" else
+        " JOIN pony_retrieval_mf_pieces ch ON ch.namespace=ids.namespace AND ch.part=ids.part AND ch.slot=ids.slot"
+      val (distances,selectedDistance)=if(words.isEmpty) ("","ids.distance") else
+        (""" LEFT JOIN vector_universe v ON v.namespace=ids.namespace AND v.source_id=ids.source_id
+           AND v.publication=ids.publication AND v.ordinal=ids.ordinal""","v.distance")
+      val selected=pieceKeys.map("ids."+_).mkString(",")
+      RetrievalPlan(s"SELECT $selected,ids.compatible,$selectedDistance,${evaluation.sql} AS word_credit FROM $source ids$payload$distances",evaluation.args)
+    } else RetrievalPlan(s"""SELECT ${installedPieces.identity},s.compatible,v.distance,${evaluation.sql} AS word_credit
+      FROM ($unionPicks) ids JOIN $chunks ch ON ch.namespace=? AND ch.id=ids.id
       JOIN publications s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.publication=ch.generation
-      LEFT JOIN vector_universe v ON v.id=ch.id
-      WHERE NOT (${veto.sql})),
+      LEFT JOIN vector_universe v ON v.id=ch.id""",evaluation.args:+ns)
+    val candidates=s"""candidates AS MATERIALIZED(${picked.sql} WHERE NOT (${veto.sql})),
       credited AS (SELECT *,coalesce(word_credit,0) AS credit,word_credit IS NOT NULL AS matched FROM candidates)"""
     val k=CandidatePolicy.reciprocalRankConstant
     val score=if(hybrid) s"""numbered AS (
@@ -144,7 +172,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     val wordDistances=if(hybrid) " AND NOT EXISTS(SELECT 1 FROM candidates WHERE compatible AND distance IS NULL)" else ""
     val stats=s"vector_stats AS MATERIALIZED(SELECT $complete$wordDistances AS complete,(SELECT count(*) FROM nearest) AS leg_rows)"
     page(request,RetrievalPlan(s"WITH scoped AS MATERIALIZED(${sources.sql}),$vectors${words.fold("")(_.sql)},$candidates,$score,$stats",
-      sources.args++List[Value](profile.id,profile.space.id,wanted)++words.toList.flatMap(_.args)++evaluation.args++List(ns)++veto.args),
+      sources.args++List[Value](profile.id,profile.space.id,wanted)++words.toList.flatMap(_.args)++picked.args++veto.args),
       if(hybrid) "score DESC" else "distance","score DESC")
   }
 
@@ -227,7 +255,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       val excluded=exclusion(clause.excluded)
       val branches=tables.map { t =>
         val admitted=s"s.permits[${i+2}]"
-        val branch=matched(t,word,t.identity,admitted,false)
+        val branch=matched(t.from,word,t.identity,admitted,false)
         if(excluded.args.isEmpty) branch
         else {
           // A hit on any piece of the selected head vetoes the whole head for this clause.
