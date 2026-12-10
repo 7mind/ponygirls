@@ -19,7 +19,8 @@ final class PostgresStoreRetirementSuite extends munit.FunSuite:
             _ <- IO {
               assertEquals(layout.unexpected,Set.empty[String])
               assert(layout.tables.contains(s"$schema.ponygirls_runtime_migrations"))
-              assert(RetrievalTables.names.map(table => s"$schema.$table").subsetOf(layout.tables))
+              assert(RetrievalTables.tables.map(table => s"$schema.$table").subsetOf(layout.tables))
+              assertEquals(layout.views,RetrievalTables.views.map(view => s"$schema.$view"))
             }
             _ <- transfer.freeze { (origin,_,view,_) =>
               TransferDigest.read(view,_ => ()).map(d => ImportSource(origin,TransferDigest.id(d),TransferRoot.token(),"0" * 64))
@@ -32,6 +33,13 @@ final class PostgresStoreRetirementSuite extends munit.FunSuite:
             _ <- all.toVector.sorted.traverse_ { table =>
               db.transaction(c => Jdbc.exec(c,s"DELETE FROM $table WHERE false")).attempt.map { result =>
                 assert(result.left.toOption.exists { case e: JdbcFailure => e.sqlState.contains("PGM01"); case _ => false }, table)
+              }
+            }
+            updatable <- db.transaction(c => Jdbc.rows(c,"SELECT table_name FROM information_schema.views WHERE table_schema=? AND is_updatable='YES'",schema)(_.getString(1)).toSet)
+            _ <- RetrievalTables.views.toVector.sorted.traverse_ { view =>
+              db.transaction(c => Jdbc.exec(c,s"DELETE FROM $schema.$view WHERE false")).attempt.map { result =>
+                val state = if updatable(view) then "PGM01" else "55000"
+                assertEquals(result.left.toOption.collect { case failure: JdbcFailure => failure.sqlState }.flatten,Some(state),view)
               }
             }
           yield ()
@@ -51,6 +59,9 @@ final class PostgresStoreRetirementSuite extends munit.FunSuite:
               case other => fail(s"expected source-not-current, got $other")
           } *> db.transaction(PostgresTransfer.requireActive)
         for
+          _ <- db.transaction(c => Jdbc.exec(c,"ALTER VIEW public.pony_retrieval_mf_read_sources RENAME TO missing_retrieval_view"))
+          _ <- refused
+          _ <- db.transaction(c => Jdbc.exec(c,"ALTER VIEW public.missing_retrieval_view RENAME TO pony_retrieval_mf_read_sources"))
           _ <- db.transaction(c => Jdbc.exec(c,"CREATE TABLE manure.old_layout(id integer)"))
           _ <- refused
           _ <- db.transaction(c => Jdbc.exec(c,"DROP TABLE manure.old_layout; CREATE TABLE manure.pony_retrieval_manifests(id integer)"))

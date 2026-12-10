@@ -1662,8 +1662,10 @@ On either target (ClickHouse or MongoDB), the first successful `serve` installs 
 (`pony_retrieval_lex_rules`) when it rebuilds the index. `pony_retrieval_enabled_accounts`,
 `pony_retrieval_memberships`, `pony_retrieval_source_admission` and `pony_retrieval_extra_attributes` contain no
 Haystack data: it uses the authenticated audience and indexing preferences, with one value per projected attribute key.
-The command checks the retrieval table inventory when the source has an index; a source laid out only by `migrate`
-need not have any retrieval tables yet.
+Haystack does not write staged-version rows. The command checks the retrieval tables and views when the source has
+an index; a source laid out only by `migrate` need not have either yet. The join views reject writes, but updatable
+views are not write guards: as with their base tables, retirement relies on the startup check and stopping writers
+before cut-over.
 
 **Before.**
 

@@ -244,7 +244,9 @@ recording times of declared IDs are not carried: product code only uses their in
 model adoptions and model telemetry are not carried. The target installs its lexical rule (`pony_retrieval_lex_rules`)
 when it rebuilds search from retained messages on first `serve`. `pony_retrieval_enabled_accounts`,
 `pony_retrieval_memberships`, `pony_retrieval_source_admission` and `pony_retrieval_extra_attributes` contain no
-Blabber data: it uses chat audiences and indexing preferences, with one value per projected attribute key.
+Blabber data: it uses chat audiences and indexing preferences, with one value per projected attribute key. It does
+not write staged-version rows. Preflight requires the adapter's tables and views; at retirement the join views
+remain non-updatable and writes through the updatable views meet the retirement triggers on their base tables.
 
 Only after successful read-back does the command retire PostgreSQL, rechecking the exported content while writes
 are excluded. A pull that committed since the snapshot is included in that final check; if it changed the carried

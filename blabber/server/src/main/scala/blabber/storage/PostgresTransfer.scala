@@ -72,11 +72,12 @@ object PostgresTransfer {
   private val Ledger = "ponygirls_runtime_migrations"
   private val ManifestLedger = new PostgresManifestLedger(PostgresManifestLedger.AdapterTable, blabber.retrieval.SearchIndex.Namespace)
   // Includes worker writes and model readings as well as everything the transfer carries. No queries of the index's
-  // content or layout-specific projection during transfer.
+  // content or layout-specific projection during transfer. Adapter views are checked in standing; writes through
+  // an automatically updatable view run the triggers on its base table.
   private val ServiceTables = Vector("rooms", "participants", "messages", "message_recipients", "declared_ids",
     "ponygirls_account_users", "ponygirls_account_sessions", "ponygirls_account_tokens", "ponygirls_imperative_users",
     "ponygirls_imperative_enrollments", "ponygirls_indexing_preferences")
-  private val Guarded = ServiceTables ++ RetrievalTables.names.toVector.sorted
+  private val Guarded = ServiceTables ++ RetrievalTables.tables.toVector.sorted
 
   private def exists(c: Connection, name: String): Boolean = Sql.rows(c, "SELECT to_regclass(?) IS NOT NULL", name)(_.getBoolean(1)).head
   private def retirement(c: Connection): Option[Retirement] = Option.when(exists(c, RetirementTable)) {

@@ -123,7 +123,7 @@ private[postgres] object PostgresExport {
   /** `work` over an export of the database, inside one transaction of it: the transaction's first statement makes it
     * one that only reads at one snapshot; the layout is then checked (the migrations of this binary, all of them and
     * no other but the row that retires the store, the account tables at the account library's versions, and
-    * the full set of retrieval tables if the index has been opened:
+    * the full set of retrieval tables and views if the index has been opened:
     * `SourceNotCurrent` otherwise, and nothing is changed), and the store's identity and activity project are read.
     * A retired store is exported as any other; the view says for what it was retired. The effects of `work` run to their end before the transaction does. */
   def open[A](database: JdbcDatabase, bounds: PieceBounds, outcome: String => Either[Fault, CommitSuccess])(work: ExportView => IO[A]): IO[A] =

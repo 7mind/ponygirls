@@ -106,10 +106,10 @@ object Migrations {
     Sql.lock(c,"haystack/migrate/",Vector("schema"))
     refuseUnknown(c,recorded(c))
   }
-  /** `migrate` alone does not open the index. Once installed, its tables must all resolve as the adapter sees them. */
+  /** `migrate` alone does not open the index. Once installed, its relations must all resolve as the adapter sees them. */
   private[postgres] def requireRetrievalLayout(c: Connection): Unit = {
-    val tables = RetrievalTables.visible(c)
-    if (tables.nonEmpty && tables != RetrievalTables.names) throw TransferRefused(TransferRefusal.SourceNotCurrent)
+    val relations = RetrievalTables.visible(c)
+    if (relations.nonEmpty && relations != RetrievalTables.names) throw TransferRefused(TransferRefusal.SourceNotCurrent)
   }
   /** Retires the database for `retirement.successor`: the one row, in one transaction under the schema lock a start
     * takes, so that a start has read the ledger before it or is refused by it. A database that holds the same row

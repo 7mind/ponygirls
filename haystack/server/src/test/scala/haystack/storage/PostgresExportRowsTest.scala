@@ -84,6 +84,9 @@ final class PostgresExportRowsTest extends ContractSuite {
       refused <- storage.retire(Retirement.of("http://clickhouse.example:8123/haystack", "content")).attempt
       _ = assertEquals(refused, Left(TransferRefused(TransferRefusal.SourceNotCurrent)))
       _ <- storage.standing.map(state => assertEquals(state.retirement, None))
+      _ <- store.sql(Sql.update(_, "ALTER TABLE missing_extra_attributes RENAME TO pony_retrieval_extra_attributes"))
+      _ <- store.sql(Sql.update(_, "ALTER VIEW pony_retrieval_mf_read_sources RENAME TO missing_retrieval_view"))
+      _ <- exported(storage).map(assertEquals(_, Left(TransferRefusal.SourceNotCurrent)))
     } yield () })
   }
 
