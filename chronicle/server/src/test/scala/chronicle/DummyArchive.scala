@@ -198,4 +198,6 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   override protected def uploadLease(id: UUID,until: Option[Instant]): Unit = {
     until.fold(leases.remove(id))(end => leases.put(id,end)); ()
   }
+  // The contract fixture begins as a deployment already started under its configuration.
+  start(ArchiveDeclaration.of(config,built),_ => ())
 }

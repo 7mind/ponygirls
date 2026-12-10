@@ -21,13 +21,10 @@ final class MemoryAttempt(val resumeRange: Option[Int]) extends ClaimAttempt {
 }
 /** The in-memory archive: one object and one lock for every port of the archive, as the PostgreSQL adapters share one
   * database. `clock` is the store's clock: leases and holds are judged by it alone, as PostgreSQL judges them by the
-  * database's. It stands as the first start of `config` with `built` left it: the users `config` declares, each with
-  * the catalog's preferred profile as its target, and the catalog's profiles registered. It is one process at a time:
-  * the profiles it executes are those of `built` until a start, and from a start on those of that start's declaration
-  * (`catalog`), as a process that starts under another configuration executes that one's. Part
-  * uploads are `uploads`' (MemoryUploads), over the same state and under the same lock: their commit is this
-  * archive's head switch. */
-class MemoryArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,vectorForm: MemoryVectorForm) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
+  * database's. It starts with no users; [[start]] installs the declaration before any request is served. It is one
+  * process at a time: the profiles it executes are those of `built` until a start, and then those of the declaration.
+  * Part uploads use the same state and lock: their commit is this archive's head switch. */
+private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog,clock: java.time.Clock,vectorForm: MemoryVectorForm) extends SessionArchive with OwnerReindex with MemorySessionReads with MemorySearch with AccessEpochs with StorageMaintenance with ArchiveLifecycle {
   /** The profiles that this archive's process executes (above). */
   private var catalog: IndexProfileCatalog = built
   /** The embedding space that the configuration of this archive's process states: its profile's, which
@@ -1083,7 +1080,4 @@ class MemoryArchive(config: Config,built: IndexProfileCatalog,clock: java.time.C
   /** Refused: the library reads no account's second-factor key for a caller, and this archive keeps none. */
   def imperativeAccountsSealedByAnotherKey(keyId: String): Int =
     throw new UnsupportedOperationException("the in-memory archive keeps no key of an imperative account's second factor: the accounts sealed by another key are not counted here")
-  // The first start of `config`, as the class states: the declared users with their fingerprints, the configured
-  // tokens, the targets. Last in the class: every part of the archive's state is made by now.
-  start(ArchiveDeclaration.of(config,catalog),_ => ())
 }
