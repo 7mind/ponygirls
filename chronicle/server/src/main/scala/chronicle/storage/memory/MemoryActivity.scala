@@ -20,9 +20,8 @@ private[memory] final case class ActivityReading(queue: QueueSnapshot,viewer: Qu
   * ActivityMetadataCorpus). The claim-order reads add MemoryActivityQueue's view of the queue to them, as
   * PostgresActivity adds ActivityQueueSql's.
   *
-  * What PostgreSQL has and this index has not: the fence of the indexing revision around a read (IndexedRead; here one
-  * reading is the whole read), and timestamptz, which keeps microseconds where the archive keeps the instants it was
-  * given. */
+  * One archive snapshot replaces PostgreSQL's indexed-read transaction. Collector receipt times have PostgreSQL's
+  * microsecond precision; job lease instants retain the precision the archive was given. */
 private[memory] final class MemoryActivity(archive: MemoryArchive,catalog: IndexProfileCatalog,view: ActivityClaimOrderView,clock: Clock) extends ActivityEvaluation(clock) {
   /** `heads` and `jobs` of ActivityMetadataCorpus with what PostgresActivity.jobPage joins to them: the viewer's live
     * sources, each under the collector of its head revision's namespace, and every job of theirs, of whatever revision and

@@ -229,7 +229,53 @@ abstract class ExpressionHintsContract(adapter: StoreAdapter) extends munit.FunS
   }
 }
 
-final class ExpressionHintsDummyTest extends ExpressionHintsContract(MemoryAdapter)
+final class ExpressionHintsDummyTest extends ExpressionHintsContract(MemoryAdapter) {
+  import HintTestData.{archive,now}
+  private def hintQuery(expr: String): ExpressionHintQuery = ExpressionHintQuery(archive,expr,expr.length,20)
+
+  test("specified: reentrant port calls cannot see an ingest or report that rolls back") {
+    val clock=new ReenteringArchiveClock(now)
+    val store=clock.startedStore()
+    val request=Fixtures.snapshot()
+    val project=hintQuery("project:")
+    val report=ActivityTestData.report("a","collector",0)
+    val failure=new IllegalArgumentException("refuse the ingest after the clock callback")
+    var reentered=List.empty[scala.util.Try[Any]]
+    clock.once {
+      import scala.util.Try
+      reentered=List(Try(store.hints.hints("a",project)),Try(store.collectors.update("a",report.value,report.received)),Try(store.collectors.status("a")))
+      throw failure
+    }
+    assert(intercept[IllegalArgumentException](store.archive.ingest("a",request)) eq failure)
+    assertEquals(store.hints.hints("a",project).hints,Nil)
+    assertEquals(store.collectors.status("a"),Nil)
+    assertEquals(reentered.size,3)
+    reentered.foreach(result => assert(result.failed.toOption.exists(_.isInstanceOf[IllegalStateException]),result.toString))
+  }
+
+  test("specified: Archive tag hints cannot return generated values across an indexing opt-out") {
+    import ponygirls.auth.{IndexingChoice,IndexingPolicy,IndexingService}
+    val clock=new ReenteringArchiveClock(now)
+    val store=clock.startedStore()
+    val request=Fixtures.snapshot()
+    val receipt=store.archive.ingest("a",request)
+    val taken=store.archive.claim(store.catalog.knownProfiles,ClaimScope.Owner("a"),300).get
+    val piece=Fragments.split(request.messages).head.copy(sessionId=receipt.sessionId,tags=List("generated-only"))
+    assert(store.archive.publish(taken,List(IndexedChunk(piece,List(1.0,0.0,0.0)))))
+    val tags=hintQuery("tag:")
+    def labels(query: ExpressionHintQuery): Set[String] = store.hints.hints("a",query).hints.map(_.label).toSet
+    assertEquals(labels(tags),Set("synthetic","generated-only"))
+    clock.once {
+      store.accounts.write { unit =>
+        unit.accounts.indexing(IndexingService.Chronicle,IndexingPolicy.defaults).setChoice("a",IndexingChoice.Disable)
+        ()
+      }
+    }
+    assertEquals(intercept[DomainError](labels(tags)).code,"unavailable")
+    assertEquals(labels(tags),Set("synthetic"))
+    assertEquals(labels(hintQuery("project:")),Set("project"))
+  }
+}
 /** The ClickHouse leg (chronicle.storage.clickhouse.ClickHouseExpressionHints): the cases that need neither a published
   * generation's tags (slice A3) nor sharing or a purge (slice A5). */
 final class ExpressionHintsClickHouseTest extends ExpressionHintsContract(chronicle.storage.clickhouse.ClickHouseAdapter)

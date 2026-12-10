@@ -438,6 +438,33 @@ abstract class ActivityContract(adapter: StoreAdapter) extends munit.FunSuite {
 }
 
 final class ActivityDummyTest extends ActivityContract(MemoryAdapter) {
+  test("specified: receipt pages break ties at PostgreSQL receipt precision") {
+    import ActivityTestData.*
+    val received=List("a" -> 400L,"b" -> 100L,"aa" -> 600L,"c" -> 126500L)
+    val reports=received.map((name,nanos) => report("a",name,0).copy(received=now.plusNanos(nanos)))
+    withIndex(seed.copy(heads=Nil,jobs=Nil,reports=reports)) { index =>
+      val query=collectorQuery(None,1).copy(sort=ActivityCollectorSort.ReceivedAt)
+      val rows=allCollectorQuery(index,query)
+      assertEquals(rows.map(_.collectorId),List("a","b","aa","c"))
+      assertEquals(rows.flatMap(_.status.map(_.receivedAt)),List(now,now,now.plusNanos(1000),now.plusNanos(127000)).map(_.toString))
+    }
+  }
+  test("specified: a reentrant archive clock cannot split claim-order jobs from their collector reports") {
+    import ActivityTestData.*
+    val clock=new ReenteringArchiveClock(now)
+    val store=clock.startedStore()
+    val report=ActivityTestData.report("a","base",0)
+    val base=Fixtures.snapshot()
+    val first=store.archive.ingest("a",base.copy(source=base.source.copy(collectorNamespace="base/child")))
+    val next=Fixtures.snapshot()
+    var second=Option.empty[IngestReceipt]
+    clock.once {
+      second=Some(store.archive.ingest("a",next))
+      store.collectors.update("a",report.value,report.received)
+    }
+    val page=store.activity.claimOrderJobs("a",ActivityClaimOrderJobsQuery(jobsQuery(None,ActivityJobScope.All,None,20),None)).page
+    assertEquals(page.jobs.map(j => j.job.id -> j.collectorId).toMap,Map(first.jobId -> "base",second.get.jobId -> next.source.collectorNamespace))
+  }
   test("specified: claim-order jobs and collector assignment come from the same archive snapshot") {
     import ActivityTestData.*
     val store=new MemoryStore(Fixtures.config())

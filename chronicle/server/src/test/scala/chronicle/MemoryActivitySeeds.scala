@@ -2,7 +2,7 @@ package chronicle
 
 import chronicle.api.*
 import chronicle.storage.memory.MemoryStorage
-import java.time.{Clock,ZoneOffset}
+import java.time.{Clock,Instant,ZoneId,ZoneOffset}
 import java.util.UUID
 
 /** Seed only stored rows; all index reads run through MemoryStorage. */
@@ -66,5 +66,24 @@ private object MemoryActivitySeeds {
       def report(owner: String,collector: String): Unit = put(owner,collector,HintTestData.now)
       def target(owner: String,profile: String): Unit = archive.retainTarget(owner,profile)
     })
+  }
+}
+
+/** A clock that can reenter a port once; recursive calls just return the fixed time. */
+private final class ReenteringArchiveClock(at: Instant) extends Clock {
+  private var callback=Option.empty[() => Unit]
+  def once(run: => Unit): Unit = { callback=Some(() => run) }
+  def getZone: ZoneId = ZoneOffset.UTC
+  override def withZone(zone: ZoneId): Clock = Clock.fixed(at,zone)
+  def instant(): Instant = {
+    val next=callback; callback=None
+    next.foreach(_())
+    at
+  }
+  def startedStore(): MemoryStorage = {
+    val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+    val store=new MemoryStorage(config,catalog,this,UploadPolicy.production,RawStream.Policy.production.epochWindowBytes,new JobBudget(JobLimits.production,this))
+    store.lifecycle.start(ArchiveDeclaration.of(config,catalog),_ => ())
+    store
   }
 }
