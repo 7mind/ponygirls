@@ -1,0 +1,279 @@
+package ponygirls.retrieval.postgres
+
+import java.sql.Connection
+import java.time.Instant
+import java.util.UUID
+import java.util.concurrent.{Callable,CountDownLatch,Executors,TimeUnit}
+import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql}
+import ponygirls.retrieval.*
+import ponygirls.retrieval.contract.ControlledFixtures.{field,profile,provenance,query,vector}
+import ponygirls.retrieval.lexical.LexicalRule
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
+import scala.concurrent.duration.*
+
+class ManifestRestoreTest extends munit.FunSuite {
+  import Jdbc.*
+  import ManifestRankAdmissionFixture.{authority,header,policy,request,service,unit}
+
+  private val owner="reader"
+  private val id="restored"
+  private val owners=Set(owner)
+  private val mode: ManifestMode.Vectors = ManifestMode.Vectors(profile,ManifestVectorForm.Float32)
+  private val body=InputChunk("one","alpha",provenance)
+  private val word=LexicalRule.compileWeb("alpha")
+  private val metadata=header.copy(audience=Set(owner))
+  private val deadline=ReadDeadline.StoreDefault
+  private val approved: HeldProof = _ => true
+  private val syncLimit=10.seconds
+
+  private final class Database(val schema: String) {
+    val exact=PostgresRetrieval.manifest("restore",Some(profile),1,Some(service -> policy))
+    def handle(p: RetrievalProfile,scan: ManifestRankScan): PostgresRetrieval =
+      PostgresRetrieval.manifest(exact.namespace,Some(p),1,Some(service -> policy),scan)
+    def tx[A](run: Connection => A): A = transaction(Connection.TRANSACTION_READ_COMMITTED)(run)
+    def transaction[A](isolation: Int)(run: Connection => A): A = PostgresBackend.tx { c =>
+      c.setTransactionIsolation(isolation)
+      exec(c,s"SET LOCAL search_path TO $schema,public")
+      run(c)
+    }
+    def work[A](run: RetrievalUnit => A): A = tx(c => unit(c,exact)(run))
+    def consent(choice: IndexingChoice): Unit = tx(c => { IndexingPreferenceSql.store(c,service,policy).setChoice(owner,choice); () })
+  }
+  private def fixture(run: Database => Unit): Unit = {
+    val schema="held_"+UUID.randomUUID().toString.replace("-","")
+    PostgresBackend.tx { c =>
+      exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
+      exec(c,s"CREATE SCHEMA $schema")
+    }
+    val db=new Database(schema)
+    try { db.tx(db.exact.initialize); run(db) }
+    finally PostgresBackend.tx(c => exec(c,s"DROP SCHEMA $schema CASCADE"))
+  }
+  private def spec(u: RetrievalUnit,version: String,data: Vector[RestorePiece],binding: ManifestMode.Vectors,target: ManifestMode,
+    parent: Option[ManifestPin]): RestoreSpec = {
+    val life=u.incarnation(id) match {
+      case Incarnation.Initial => u.createIncarnation(id,Incarnation.Initial)(true)
+      case live => live
+    }
+    val before=u.manifestHead(id)
+    val attributes=Vector(ProjectionAttribute(field,AttributeValue("visible")))
+    val root=u.beginDescription(DescriptionSpec(id,life,DescriptionTarget.Install(version,before,owners),version,metadata,attributes.size))
+    u.appendDescription(root,0,attributes)
+    val digest=data.foldLeft(StageProgress.Empty)(HeldProgress.append).digest
+    RestoreSpec(StageSpec(id,life,version,before,authority,LexicalRule.id,target,data.size,root,owners,Some(owner),parent,digest,None),
+      HeldPublication("legacy",id,Incarnation(11,true),ManifestPin("export",s"export-$version"),owners,Some(owner),LexicalRule.id,binding,data.size,digest),
+      s"checkpoint-$version")
+  }
+  private def prepare(u: RetrievalUnit,s: RestoreSpec,data: Vector[RestorePiece]): RestoreToken = {
+    val t=u.beginRestore(s)(Some(authority),approved)
+    val p=u.restorePart(t,RestorePart.Chunks(0,data))(Some(authority),approved)
+    assert(u.sealRestore(t,p,0)(Some(authority),approved).sealedVersion)
+    t
+  }
+  private def ordinary(u: RetrievalUnit,version: String): StageToken = {
+    val data=Vector(RestorePiece(body,HeldOrdinal.Dense,Some(vector)))
+    val s=spec(u,version,data,mode,mode,None)
+    val t=u.beginStage(s.target)(Some(authority))
+    val p=u.stagePart(t,StagePart.Chunks(0,Vector(body),Vector(Some(vector))))(Some(authority))
+    assert(u.sealStage(t,p,0)(Some(authority)).sealedVersion)
+    t
+  }
+  private def chunkBits(page: PublishedVectors): Vector[(Int,HeldOrdinal,List[Long])] = page.pieces.map(p =>
+    (p.slot,p.ordinal,p.components.map(java.lang.Double.doubleToRawLongBits)))
+
+  test("restore proof observes pre-write preparation, seal and switch state, but not a current receipt replay") {
+    fixture { db =>
+      val data=Vector(RestorePiece(body,HeldOrdinal.Legacy(None),Some(vector)))
+      val s=db.work(spec(_,"first",data,mode,mode,None))
+      val ns=key(db.exact.namespace)
+      var phases=Vector.empty[String]
+      def probe(c: Connection,phase: String,stages: Int,pieces: Int,checked: Int,heads: Int): HeldProof = access => {
+        phases :+= phase
+        def count(relation: String) = one(c,s"SELECT count(*)::int FROM pony_retrieval_mf_$relation WHERE namespace=?",ns)(_.getInt(1)).get
+        assertEquals(access,HeldAccess.Import(s))
+        assertEquals((count("stages"),count("pieces"),count("verified"),count("heads")),(stages,pieces,checked,heads))
+        true
+      }
+      val token=db.tx(c => unit(c,db.exact)(_.beginRestore(s)(Some(authority),probe(c,"begin",0,0,0,0))))
+      val p=db.tx(c => unit(c,db.exact)(_.restorePart(token,RestorePart.Chunks(0,data))(Some(authority),probe(c,"append",1,0,0,0))))
+      val seal=db.tx(c => unit(c,db.exact)(_.sealRestore(token,p,0)(Some(authority),probe(c,"seal",1,1,0,0))))
+      assert(seal.sealedVersion)
+      val pin=db.tx(c => unit(c,db.exact)(_.restore(token)(Some(authority),probe(c,"switch",1,1,1,0))))
+      db.work(u => u.describeManifest(id,u.manifestHead(id).get,metadata.copy(archived=true)))
+      assertEquals(db.work(_.restore(token)(fail("receipt evaluated authority"),_ => fail("receipt evaluated proof"))),pin)
+      assertEquals(phases,Vector("begin","append","seal","switch"))
+    }
+  }
+
+  for(rival <- List("ordinary install","purge","opt-out","opt-in")) test(s"restore serializes its proof and switch with $rival") {
+    fixture { db =>
+      if(rival=="opt-in") db.consent(IndexingChoice.Disable)
+      val data=Vector(RestorePiece(body,HeldOrdinal.Dense,Some(vector)))
+      val s=db.work(spec(_,"held",data,mode,mode,None))
+      val token=db.work(prepare(_,s,data))
+      val ordinaryToken=Option.when(rival=="ordinary install")(db.work(ordinary(_,"ordinary")))
+      val atProof=new CountDownLatch(1)
+      val release=new CountDownLatch(1)
+      val writer=Executors.newSingleThreadExecutor()
+      val switching=writer.submit(new Callable[ManifestPin] {
+        def call(): ManifestPin = db.work(_.restore(token)(Some(authority),_ => {
+          atProof.countDown()
+          release.await(syncLimit.length,syncLimit.unit)
+        }))
+      })
+      try {
+        assert(atProof.await(syncLimit.length,syncLimit.unit))
+        assertEquals(db.tx(c => db.exact.on(c).manifestHead(id)),None)
+        val prefs=rival=="opt-in" || rival=="opt-out"
+        if(prefs) {
+          db.tx { c =>
+            // Preference writes block rather than try-lock. PostgreSQL reports the real guard conflict without waiting.
+            exec(c,"SET LOCAL lock_timeout='1ms'")
+            val e=intercept[java.sql.SQLException] {
+              IndexingPreferenceSql.store(c,service,policy).setChoice(owner,if(rival=="opt-in") IndexingChoice.Enable else IndexingChoice.Disable)
+            }
+            assertEquals(e.getSQLState,"55P03")
+            c.rollback()
+          }
+        } else {
+          val e=intercept[StorageFailure] {
+            if(rival=="purge") db.work(_.purgeManifest(id,s.target.incarnation))
+            else db.work(_.installStage(ordinaryToken.get)(Some(authority)))
+          }
+          assertEquals(e.failureClass,StorageFailureClass.ConflictWithWriter)
+        }
+        release.countDown()
+        val pin=switching.get(syncLimit.length,syncLimit.unit)
+        assertEquals(db.work(_.manifestHead(id).map(_.pin)),Some(pin))
+        rival match {
+          case "ordinary install" =>
+            assertEquals(intercept[RetrievalError](db.work(_.installStage(ordinaryToken.get)(Some(authority)))).code,"conflict")
+            assertEquals(db.work(_.manifestHead(id).map(_.pin)),Some(pin))
+          case "purge" =>
+            db.work(_.purgeManifest(id,s.target.incarnation))
+            assertEquals(db.work(_.manifestHead(id)),None)
+            assertEquals(intercept[RetrievalError](db.work(_.restore(token)(Some(authority),approved))).code,"stale-claim")
+            assertEquals(intercept[RetrievalError](db.work(_.publishedVectors(id,pin,0,1,deadline)(approved))).code,"conflict")
+          case choice =>
+            db.consent(if(choice=="opt-in") IndexingChoice.Enable else IndexingChoice.Disable)
+            assertEquals(db.work(_.visible(query(RetrievalMode.Semantic),id)),choice=="opt-in")
+            assertEquals(db.work(_.publishedVectors(id,pin,0,1,deadline)(approved)).pieces.head.components,vector)
+        }
+      } finally { release.countDown(); writer.shutdownNow(); () }
+    }
+  }
+
+  for(form <- ManifestVectorForm.values) test(s"$form and signed zero survive restore and an ordinary carried child") {
+    fixture { db =>
+      val bits=form match {
+        case ManifestVectorForm.Float32 => List(0x3eaaaaab,0x80000000,0x00000001).map(n => java.lang.Float.intBitsToFloat(n).toDouble)
+        case ManifestVectorForm.Float16 => List(0x3555,0x8000,0x0401).map(n => java.lang.Float.float16ToFloat(n.toShort).toDouble)
+      }
+      val data=Vector(RestorePiece(body,HeldOrdinal.Legacy(None),Some(vector)),
+        RestorePiece(InputChunk("two","alpha",provenance),HeldOrdinal.Legacy(Some(1)),Some(bits)))
+      val binding: ManifestMode.Vectors = ManifestMode.Vectors(profile,form)
+      val parent=db.work { u => val s=spec(u,"parent",data,binding,binding,None); u.restore(prepare(u,s,data))(Some(authority),approved) }
+      val read=db.work(_.publishedVectors(id,parent,1,1,deadline)(approved))
+      val wanted=data.last.components.get.map(java.lang.Double.doubleToRawLongBits)
+      assertEquals(chunkBits(read),Vector((1,HeldOrdinal.Legacy(Some(1)),wanted)))
+      val child=db.work { u =>
+        val s=spec(u,"child",data.drop(1),binding,binding,Some(parent))
+        val digest=StageProgress.combine(StageProgress.Empty,u.manifestPieces(id,parent,1,1).head.digest)
+        val t=u.beginStage(s.target.copy(contentDigest=digest.digest))(Some(authority))
+        val p=u.stagePart(t,StagePart.Carried(0,1,1))(Some(authority))
+        assertEquals(p,digest)
+        assert(u.sealStage(t,p,0)(Some(authority)).sealedVersion)
+        u.installStage(t)(Some(authority))
+      }
+      assertEquals(chunkBits(db.work(_.publishedVectors(id,child,0,1,deadline)(approved))),Vector((0,HeldOrdinal.Legacy(Some(1)),wanted)))
+    }
+  }
+
+  test("the opt-in ANN path and exact reads admit only consented reachable vectors of the install's own binding") {
+    fixture { db =>
+      val ann=db.handle(profile,ManifestRankScan.Approximate)
+      val foreign=profile.copy(space=profile.space.copy(revision="incompatible"))
+      val data=Vector(RestorePiece(body,HeldOrdinal.Legacy(None),Some(vector)))
+      val semantic=query(RetrievalMode.Semantic)
+      val q=request(owner)
+      val every=q.copy(mode=RetrievalMode.Hybrid,reach=HybridReach.Every,plan=Some(word))
+      val values=ValuesQuery(semantic.scope,ValueCorpus.Publications,field,ValueOrder.ByValue,None,None,10,ValuesBudget.Unrestricted)
+      val members=MembersRequest(q.scope,ValueCorpus.Publications,Vector(MemberClause(LexicalRule.compileTerm(Vector("alpha")),Vector.empty,Vector.empty)),
+        SourceOrder.Utf8,deadline)
+      val facets=FacetsQuery(semantic.scope,ValueCorpus.Publications,Vector(FacetField(0,field,10)),ValuesBudget.Unrestricted)
+      db.consent(IndexingChoice.Disable)
+      val pin=db.tx { c =>
+        exec(c,ManifestVectorIndex.createSql(profile.space.dimensions))
+        unit(c,db.handle(foreign,ManifestRankScan.Exact)) { u =>
+          u.setAdmissionEnabled(owner,true)
+          val s=spec(u,"held",data,mode,mode,None)
+          u.restore(prepare(u,s,data))(Some(authority),approved)
+        }
+      }
+      def verify(expected: List[String],index: PostgresRetrieval,words: Boolean,publication: Boolean): Unit = db.transaction(Connection.TRANSACTION_REPEATABLE_READ) { c =>
+        var phases=Vector.empty[String]
+        val traced=RankCompletionTrace.connection(c)(sql => if(sql.startsWith("DECLARE ")) phases :+= RankCompletionTrace.phase(sql))
+        val view=index.on(traced)
+        val ranked=view.rank(q,Some(vector))
+        assertEquals(ranked.refs.map(_.chunkId),expected)
+        assertEquals(ranked.legRows,Some(expected.size.toLong))
+        assertEquals(phases,List(if(index eq db.exact) "exact" else "ann").toVector ++
+          (if(index eq db.exact) Vector.empty else if(expected.nonEmpty) Vector("integrity","finish") else Vector("count","integrity","finish")))
+        assertEquals(view.rank(every,Some(vector)).refs.map(_.chunkId),if(words) List(body.id) else Nil)
+        assertEquals(view.visible(semantic,id),expected.nonEmpty)
+        assertEquals(view.visible(query(RetrievalMode.Lexical),id),words)
+        assertEquals(view.search(semantic,Some(vector)).hits.map(_.chunk.id),expected)
+        assertEquals(view.search(query(RetrievalMode.Hybrid),Some(vector)).hits.map(_.chunk.id),expected)
+        assertEquals(view.search(query(RetrievalMode.Lexical),None).hits.nonEmpty,words)
+        assertEquals(view.values(values).nonEmpty,publication)
+        assertEquals(view.facets(facets).nonEmpty,publication)
+        assertEquals(view.members(members,List.empty[MemberRef])((refs,ref) => ref :: refs).nonEmpty,publication)
+        assert(view.values(values.copy(corpus=ValueCorpus.Heads)).nonEmpty)
+        assert(view.facets(facets.copy(corpus=ValueCorpus.Heads)).nonEmpty)
+        assertEquals(view.claim(30,Instant.EPOCH),None)
+      }
+      verify(Nil,db.exact,false,false)
+      verify(Nil,ann,false,false)
+      assertEquals(db.work(_.publishedVectors(id,pin,0,1,deadline)(approved)).pieces.head.components,vector)
+      db.consent(IndexingChoice.Enable)
+      verify(List(body.id),db.exact,true,true)
+      verify(List(body.id),ann,true,true)
+      val hit=db.work(_.search(semantic,Some(vector)).hits.head)
+      assert(db.work(_.visible(semantic,hit)))
+      db.consent(IndexingChoice.Disable)
+      assert(!db.work(_.visible(semantic,hit)))
+      verify(Nil,ann,false,false)
+      db.consent(IndexingChoice.Enable)
+      verify(Nil,db.handle(foreign,ManifestRankScan.Approximate),true,true)
+      val parked=db.work { u =>
+        val s=spec(u,"parked",data,mode,ManifestMode.WordsOnly,None)
+        u.restore(prepare(u,s,data))(Some(authority),approved)
+      }
+      verify(Nil,db.exact,true,true)
+      verify(Nil,ann,true,true)
+      assert(!db.work(_.visible(semantic,hit)))
+      assertEquals(db.work(_.publishedVectors(id,parked,0,1,deadline)(approved)).pieces.head.components,vector)
+    }
+  }
+
+  test("v10 leaves a populated v9 install and migration checksums intact") {
+    fixture { db =>
+      val pin=db.work(u => u.installStage(ordinary(u,"from-v9"))(Some(authority)))
+      val before=db.tx { c =>
+        exec(c,"DROP VIEW pony_retrieval_mf_read_chunks")
+        exec(c,Schema.v8.substring(Schema.v8.indexOf("CREATE VIEW pony_retrieval_mf_read_chunks")))
+        exec(c,"ALTER TABLE pony_retrieval_mf_pieces DROP COLUMN legacy_tie,DROP COLUMN tie_ordinal")
+        exec(c,"ALTER TABLE pony_retrieval_mf_stages DROP COLUMN restore_binding")
+        assertEquals(exec(c,"DELETE FROM pony_retrieval_migrations WHERE version=10"),1)
+        rows(c,"SELECT version,digest FROM pony_retrieval_migrations ORDER BY version")(r => r.getInt(1) -> r.getString(2))
+      }
+      assertEquals(before,Schema.migrations.take(9).map((v,ddl) => v -> RetrievalChecks.hash(ddl)))
+      db.tx(PostgresRetrieval.migrate)
+      assertEquals(db.work(_.manifestHead(id).map(_.pin)),Some(pin))
+      val page=db.work(_.publishedVectors(id,pin,0,1,deadline)(approved))
+      assertEquals(page.held.vectors,mode)
+      assertEquals(page.pieces,Vector(PublishedVector(0,body.id,HeldOrdinal.Dense,vector)))
+      assertEquals(db.tx(c => RetrievalTables.visible(c)),RetrievalTables.names)
+    }
+  }
+}

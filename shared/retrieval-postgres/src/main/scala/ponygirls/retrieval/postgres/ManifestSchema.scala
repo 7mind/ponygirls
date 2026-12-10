@@ -106,4 +106,19 @@ CREATE TABLE pony_retrieval_mf_carried_appends (
   FOREIGN KEY(namespace,token,first) REFERENCES pony_retrieval_mf_ranges(namespace,token,first) ON DELETE CASCADE
 );
 """
+
+  val heldDdl = """
+ALTER TABLE pony_retrieval_mf_stages ADD COLUMN restore_binding bytea;
+ALTER TABLE pony_retrieval_mf_pieces ADD COLUMN legacy_tie boolean NOT NULL DEFAULT false,
+  ADD COLUMN tie_ordinal int, ADD CHECK(tie_ordinal IS NULL OR (legacy_tie AND tie_ordinal>=0));
+CREATE OR REPLACE VIEW pony_retrieval_mf_read_chunks AS
+  SELECT h.namespace,h.source_id,h.token AS generation,h.profile,h.space,
+    r.first+(p.slot-r.part_first) AS ordinal,h.token||':'||(r.first+(p.slot-r.part_first))::text AS id,
+    p.chunk_id,p.body,p.provenance,p.embedding,p.segments,p.terms,p.frequencies,p.lex_keys,
+    p.plain_starts,p.plain_places,p.parts_starts,p.parts_places,p.legacy_tie,p.tie_ordinal
+  FROM pony_retrieval_mf_heads h JOIN pony_retrieval_mf_ranges r ON r.namespace=h.namespace AND r.token=h.token
+    JOIN pony_retrieval_mf_pieces p ON p.namespace=r.namespace AND p.part=r.part
+    AND p.slot>=r.part_first AND p.slot<r.part_first+r.count;
+"""
+
 }

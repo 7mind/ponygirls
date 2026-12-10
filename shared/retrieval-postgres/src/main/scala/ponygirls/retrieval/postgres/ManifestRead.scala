@@ -3,11 +3,16 @@ package ponygirls.retrieval.postgres
 import java.nio.charset.StandardCharsets.UTF_8
 import java.sql.{Connection,ResultSet,SQLException}
 import ponygirls.retrieval.*
+import ponygirls.auth.IndexingPreferenceSql
+import ponygirls.runtime.ServerTimeout
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
+import scala.concurrent.duration.*
+import scala.util.control.NonFatal
 
 private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieval,ns: String,allowed: String => String) {
   import Jdbc.*
   import ManifestEncoding.*
-  import ManifestWrite.{ReadAnalysis,ReadPiece,analysisMatches,validStored}
+  import ManifestWrite.{ReadAnalysis,ReadOrdinal,ReadPiece,SourceGuardSeed,analysisMatches,validStored}
 
   private def read[A](plan: RetrievalPlan,order: String)(next: ResultSet => Option[A]): List[A] = {
     check(!c.getAutoCommit,"config","retrieval requires caller transaction")
@@ -94,7 +99,7 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
     check(first>=0 && count>0 && first.toLong+count<=Int.MaxValue,"invalid","invalid manifest sample range")
     capacity(count<=PageRows)
     var mode=Option.empty[ManifestMode]
-    val selected=read(RetrievalPlan(s"""WITH pinned AS MATERIALIZED(SELECT h.*,t.spec FROM pony_retrieval_mf_heads h
+    val selected=read(RetrievalPlan(s"""WITH pinned AS MATERIALIZED(SELECT h.*,t.spec,t.restore_binding FROM pony_retrieval_mf_heads h
       LEFT JOIN pony_retrieval_mf_stages t ON t.namespace=h.namespace AND t.token=h.token
       WHERE h.namespace=? AND h.source_id=? AND h.token=? AND h.version=?),
     addressed AS MATERIALIZED(SELECT i.n,r.part,p.slot,
@@ -102,22 +107,119 @@ private[postgres] final class ManifestRead(c: Connection,index: PostgresRetrieva
       octet_length(p.offered)+coalesce(pg_column_size(p.embedding),0) AS charged
       FROM pinned h CROSS JOIN generate_series(?,?) i(n) ${addresses("h","i.n")} WHERE i.n<h.chunk_count),
     budget AS MATERIALIZED(SELECT coalesce(sum(charged),0)<=$PageBytes AS fits FROM addressed)
-    SELECT h.token,CASE WHEN a.n=? THEN h.spec END AS spec,h.chunk_count,a.n,b.fits,$ReadPiece,$ReadAnalysis FROM pinned h CROSS JOIN budget b
+    SELECT h.token,CASE WHEN a.n=? THEN h.spec END AS spec,CASE WHEN a.n=? THEN h.restore_binding END AS restore_binding,h.chunk_count,a.n,b.fits,$ReadPiece,$ReadAnalysis FROM pinned h CROSS JOIN budget b
     LEFT JOIN addressed a ON b.fits LEFT JOIN pony_retrieval_mf_pieces p ON p.namespace=h.namespace AND p.part=a.part AND p.slot=a.slot
-    """,List(ns,encoded,lookupId(pin.id),key(pin.version),first,first+count-1,first))," ORDER BY page.n") { r =>
+    """,List(ns,encoded,lookupId(pin.id),key(pin.version),first,first+count-1,first,first))," ORDER BY page.n") { r =>
       Option(r.getString("token")).map { _ =>
         check(first.toLong+count<=r.getInt("chunk_count"),"invalid","manifest sample lies outside the version")
         capacity(r.getBoolean("fits"))
         if(r.getString("chunk_id")==null) incomplete
-        mode=mode.orElse(Option(r.getBytes("spec")).map(readStage(_).mode))
+        mode=mode.orElse(Option(r.getBytes("spec")).map { data =>
+          val stage=readStage(data)
+          storedMode(stage,Option(r.getBytes("restore_binding")).map(readRestore(_,stage)))
+        })
         val input=chunk(r); val v=readVector(r)
         if(!analysisMatches(r,input) || !validStored(mode.getOrElse(incomplete),v)) incomplete
-        ManifestPiece(r.getInt("n"),input.id,StageProgress.pieceDigest(input,v),v.nonEmpty)
+        ManifestPiece(r.getInt("n"),input.id,HeldProgress.pieceDigest(RestorePiece(input,ordinal(r),v)),v.nonEmpty)
       }
     }.toVector
     if(selected.isEmpty) conflict
     if(selected.size!=count) incomplete
     selected
+  }
+  def published(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline,proof: HeldProof): PublishedVectors = {
+    val time=deadline.start()
+    time.run {
+      val encoded=source(id); validatePin(pin)
+      check(first>=0 && (count>0 || (first==0 && count==0)),"invalid","invalid held vector range")
+      capacity(count<=PageRows)
+      check(!c.getAutoCommit,"config","retrieval requires caller transaction")
+      withDeadline(time) { bounded =>
+        // Read committed must keep the header authorized by the proof current through the page query.
+        // Like stage/collect, this only takes the source's guard and refuses rather than waiting on it.
+        bounded(() => {
+          val locked=one(c,"SELECT pg_try_advisory_xact_lock_shared(hashtextextended(?,?))",ns+":"+encoded,SourceGuardSeed)(_.getBoolean(1)).get
+          if(!locked) throw StorageFailure(StorageFailureClass.ConflictWithWriter,None)
+        })
+        val current=bounded(() => index.checkedManifestOne(c,"""SELECT h.*,s.spec,s.restore_binding,s.sealed,s.retired,s.checked,s.checked_digest,
+          array_to_string(h.owner_keys,',') AS owners FROM pony_retrieval_mf_heads h
+          JOIN pony_retrieval_mf_lives l ON l.namespace=h.namespace AND l.source_id=h.source_id AND l.epoch=h.epoch AND l.live
+          LEFT JOIN pony_retrieval_mf_stages s ON s.namespace=h.namespace AND s.token=h.token AND s.source_id=h.source_id AND s.epoch=h.epoch
+          WHERE h.namespace=? AND h.source_id=? AND h.token=? AND h.version=?""",ns,encoded,lookupId(pin.id),key(pin.version)) { r =>
+          if(r.getBytes("spec")==null || !r.getBoolean("sealed") || r.getBoolean("retired")) incomplete
+          val s=readStage(r.getBytes("spec"))
+          val binding=storedMode(s,Option(r.getBytes("restore_binding")).map(readRestore(_,s))) match {
+            case v: ManifestMode.Vectors if s.owners.nonEmpty => v
+            case _ => conflict
+          }
+          val admission=Option(r.getBytes("admission_owner")).map(x => new String(x,UTF_8))
+          val owners=s.owners.iterator.map(IndexingPreferenceSql.ownerKey).toVector.sorted.mkString(",")
+          val (profile,space)=s.mode match {
+            case ManifestMode.Vectors(p,_) => (p.id,p.space.id)
+            case ManifestMode.WordsOnly => ("","")
+          }
+          if(s.source!=id || s.incarnation.epoch!=r.getLong("epoch") || s.version!=pin.version || s.admissionOwner!=admission ||
+            !Option(r.getString("owners")).contains(owners) || s.chunkCount!=r.getInt("chunk_count") || s.contentDigest!=r.getString("digest") ||
+            r.getString("profile")!=profile || r.getString("space")!=space ||
+            r.getInt("checked")!=s.chunkCount || r.getString("checked_digest")!=s.contentDigest) incomplete
+          HeldPublication(index.namespace,id,s.incarnation,pin,s.owners,admission,s.rule,binding,s.chunkCount,s.contentDigest)
+        }.getOrElse(conflict))
+        check(first.toLong+count<=current.chunkCount && (count>0 || current.chunkCount==0),"invalid","held vector range outside publication")
+        time.run(HeldAccess.Export(current).requireProof(proof))
+        val page=if(count==0) Vector.empty else bounded(() => {
+          val rows=read(RetrievalPlan(s"""WITH pinned AS MATERIALIZED(SELECT namespace,token FROM pony_retrieval_mf_heads
+            WHERE namespace=? AND source_id=? AND token=? AND version=? AND epoch=?),
+          addressed AS MATERIALIZED(SELECT i.n,r.part,p.slot,
+            octet_length(p.chunk_id)::bigint+${java.lang.Float.BYTES}*vector_dims(p.embedding)+$VectorFramingBytes+$RowFramingBytes AS charged
+            FROM pinned h CROSS JOIN generate_series(?,?) i(n) ${addresses("h","i.n")}),
+          budget AS MATERIALIZED(SELECT coalesce(sum(charged),0)<=$PageBytes AS fits FROM addressed)
+          SELECT a.n,b.fits,p.chunk_id,$ReadOrdinal,vector_send(p.embedding) AS embedding FROM pinned h CROSS JOIN budget b
+          LEFT JOIN addressed a ON b.fits LEFT JOIN pony_retrieval_mf_pieces p ON p.namespace=h.namespace AND p.part=a.part AND p.slot=a.slot
+          """,List(ns,encoded,pin.id,key(pin.version),current.incarnation.epoch,first,first+count-1))," ORDER BY page.n") { r =>
+            time.check()
+            Option(r.getObject("fits")).map { _ =>
+              capacity(r.getBoolean("fits"))
+              val chunkId=Option(r.getString("chunk_id")).getOrElse(incomplete)
+              val v=readVector(r)
+              if(!validStored(current.vectors,v)) incomplete
+              PublishedVector(r.getInt("n"),unkey(chunkId),ordinal(r),v.get)
+            }
+          }.toVector
+          if(rows.size!=count || rows.iterator.zipWithIndex.exists((p,i) => p.slot!=first+i)) incomplete
+          rows
+        })
+        PublishedVectors(current,page)
+      }
+    }
+  }
+  private def withDeadline[A](time: ReadDeadline.Running)(run: ([B] => (() => B) => B) => A): A = {
+    def checked[B](work: () => B): B = time.run(work())
+    if(time.remainingNanos.isEmpty) run([B] => (work: () => B) => checked(work))
+    else {
+      val point=c.setSavepoint()
+      try {
+        val original=checked(() => one(c,"SELECT current_setting('statement_timeout'),(extract(epoch FROM current_setting('statement_timeout')::interval)*1000)::bigint")(
+          r => r.getString(1) -> r.getLong(2)).get)
+        def bounded[B](work: () => B): B = {
+          time.check()
+          val millis=((time.remainingNanos.get-1)/1.millis.toNanos+1).min(Int.MaxValue.toLong).max(1L)
+          val tightened=original._2==0 || millis<original._2
+          exec(c,ServerTimeout.tightenTransaction(ServerTimeout.Statement),if(tightened) millis else original._2)
+          try checked(work) catch {
+            case e: SQLException if tightened && e.getSQLState=="57014" && e.getMessage.contains("statement timeout") =>
+              throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
+          }
+        }
+        val result=run([B] => (work: () => B) => bounded(work))
+        exec(c,"SELECT set_config('statement_timeout',?,true)",original._1)
+        c.releaseSavepoint(point)
+        result
+      } catch {
+        case NonFatal(error) =>
+          try { c.rollback(point); c.releaseSavepoint(point) } catch { case NonFatal(cleanup) => error.addSuppressed(cleanup) }
+          throw error
+      }
+    }
   }
   // Compare exact raw fields in the store rather than hydrating a potentially larger retained piece.
   private def samePieces(id: String,pin: ManifestPin,chunks: List[InputChunk]): Boolean = {

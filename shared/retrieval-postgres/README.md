@@ -1,7 +1,7 @@
 # Transactional PostgreSQL retrieval
 
 `ponygirls.retrieval.postgres.PostgresRetrieval(namespace,profile: Option[RetrievalProfile])`. The constructors that take a `SemanticScan` name how the semantic leg chooses its candidates: `Adaptive(exactScanChunks)` is the behaviour described under "Worker and queries" (Haystack and Manure name `Adaptive(PostgresCandidatePolicy.exactScanChunks)`); `Exact` always ranks by the exact scan over the chunks in the query's scope, so that no row outside it chooses the path or takes part in an index walk (Blabber, whose hidden rows are other accounts' direct messages). The constructors without it are `Adaptive` with `PostgresCandidatePolicy.exactScanChunks` unless they take `exactScanChunks`.
-Each connection-level operation requires a caller-owned **non-autocommit** `Connection`; none commits or opens a transaction. Initialize with `initialize(c)`. Namespace is bound data, not an SQL identifier. Library migrations and tables are `pony_retrieval_*`; `pony_retrieval_migrations` holds one checksummed row per version (v1 tables, v2 job back-off, v3 indexing-policy attribution, raw parking and claim epoch, v4 the ledger of adopted manifests, v5 the models' readings, v6 the lexical rule and positional postings, v7 scope, v8 staged versions, v9 carried ranges). `PostgresRetrieval.migrate(c)` applies the migrations without an index and without a profile ("The ledger of adopted manifests" below).
+Each connection-level operation requires a caller-owned **non-autocommit** `Connection`; none commits or opens a transaction. Initialize with `initialize(c)`. Namespace is bound data, not an SQL identifier. Library migrations and tables are `pony_retrieval_*`; `pony_retrieval_migrations` holds one checksummed row per version (v1 tables, v2 job back-off, v3 indexing-policy attribution, raw parking and claim epoch, v4 the ledger of adopted manifests, v5 the models' readings, v6 the lexical rule and positional postings, v7 scope, v8 staged versions, v9 carried ranges, v10 held publication maintenance). `PostgresRetrieval.migrate(c)` applies the migrations without an index and without a profile ("The ledger of adopted manifests" below).
 
 It is the PostgreSQL implementation of the backend-neutral port `ponygirls.retrieval.RetrievalUnit` (`shared/retrieval-core`, where the guarantees, limits and refusals are stated): `on(c): RetrievalUnit` is the index inside the caller's transaction, each call the method of the same name on `c`; `reads(c): RetrievalReads` is the same for a transaction of the caller that only reads, a view without the calls that write. A service's PostgreSQL storage adapter calls either form inside its own transaction; nothing outside such adapters and wiring refers to this package. `units(transactions: RetrievalTransactions): RetrievalStore` is the index for code that runs units of work of its own (`shared/model-http`: the indexing worker): each unit is one transaction of `transactions`, whose `transaction[A](Connection => A): IO[A]` commits when the function returns and rolls back when it throws; its `failureCode` is the code of a `JdbcFailure` or a `RuntimeFailure`, and of a `StorageFailure`'s class. A unit that only reads (`read`) is a transaction of `transactions` like any other, under read committed: each statement reads the state at its own start, so the calls of one such unit can see different states; `search` and both `visible` are one statement each, and `accepted` and `requireCurrent` lock the source and the job they read until the transaction ends, so they wait for a transaction that writes those rows, and it for them. This adapter classifies no failure: a failure of `transactions` leaves the outcome of a unit that writes unknown, as the port states for a failure without a class. The in-memory implementation of the port is `ponygirls.retrieval.MemoryRetrieval`; the suites of this module that state the port's behaviour run on both (below).
 
@@ -61,7 +61,7 @@ guards (the same keys as Direct and the account writer). Manifest tries incarnat
 advisory locks without waiting, even across scopes with different source, owner or namespace orders. A busy guard is
 `StorageFailure(conflict-with-writer)`: a competing unit holds the guard, so this scope does not decide against its
 uncommitted state, and nothing of it commits. Direct's marker → source row → owner guards → job order is unchanged and
-never takes a Manifest guard. Readers take no writer guards. The collector serializes on its own checkpoint and works
+never takes a Manifest guard. Serving readers take no writer guards. The collector serializes on its own checkpoint and works
 only on retired/detached data. It shares the source guard for stage retirement and range unlinking with begin,
 append and seal. A retired parent is queued for range collection only after its last temporary pin is gone. Each
 unlink deletes an origin only if no range still names it. Purge detaches by incarnation, and PostgreSQL MVCC
@@ -129,6 +129,61 @@ attempt begin and every append, but not the common incarnation creation.
 
 The carried child wrote 336 payload rows; the whole child wrote 80,096. This is a measurement of the stated
 synthetic shape, not a production latency guarantee.
+
+## Held publication maintenance (E13 / v10)
+
+Migration 10 adds the restore binding to the stage header and the legacy tie flag and nullable ordinal to the
+origin piece. Versions 8 and 9 default to the dense tie key; no payload, ranges or existing heads are rewritten,
+and no new relation is needed. The stage records the original held descriptor, attribution and pin, and the
+export checkpoint; the install's mode and profile/space IDs still decide serving. Restored vectors occupy the
+same pgvector origin rows as ordinary vectors. Readback uses `vector_send`, not decimal conversion, and the
+exact stored float32 bit pattern represents both Float32 and widened Float16. Restore accepts only those exact
+component values; no normalizing or deduplication occurs. Since valid restore offers already equal the stored
+bits, their replay does not store a separate offered vector. Carry references the same origins; explicit ordinals
+(including unknown) stay with the origins while dense defaults resolve to the new logical slots. Logical slots
+still address payload; rank orders ties by the translated tie key, unknown last, then chunk ID.
+
+The reader starts with scope, current install and consent. The exact vector leg joins only compatible installs
+to the flat roots; optional HNSW may physically contain held origins, but admits only ranges of live, consented,
+compatible installs before the logical cut. `WordsOnly` does not select vectors even if a proven held binding
+is available for export. Incompatible, consented heads can still be found by words (`Every`) or counted under
+`Publications`; opt-out hides their content and publication counts, not T4's scope-only `Heads` metadata.
+Opt-in plus a compatible handle serves the original bits without a job, copy or new switch.
+
+`beginRestore`, `restorePart` and `sealRestore` rerun the source proof inside the target source/owner guards
+before writing; the proof must check the exact mapping and authoritative source lineage or sealed export fence.
+A new `restore` also checks the proof, target authority, expected head and metadata, owner epochs, eligibility,
+expiry and sealed coverage, without requiring consent or an executable current embedding profile. Its switch
+is the existing fixed root/receipt operation, with no piece, range or pair reads or writes. A current receipt
+can replay after `describe` without authority or proof; a caught refusal still dooms joint work.
+
+| E13 unit | Bound |
+|---|---|
+| Restore header | Combined target spec and held descriptor/checkpoint: 256 KiB UTF-8 JSON. Same owner and ID bounds as staging. |
+| Restore part | 1,024 pieces, 8 MiB each of raw and prepared charge for a fresh leaf as above. A carried append touches at most 128 ranges and 1,024 logical pieces, charging actual stored raw fields and binary components plus 128 B/piece up to 8 MiB. |
+| `publishedVectors` | 1,024 logical pieces, 8 MiB of encoded chunk IDs, binary vector bytes and 128 B/piece framing. The database preflights this charge before returning components. `(0,0)` is reserved for an empty vector install. |
+
+Over-budget pages refuse `unavailable/capacity-exceeded`. Export takes the same source guard in shared
+non-waiting mode to keep its verified live header valid through the caller's proof and the page read. It checks
+the exact pin, incarnation, stage binding and seal against the head and resolves one complete page through flat
+ranges. Missing required data refuses `unavailable/incomplete`. Caller deadlines cover proof and decoding as
+well as SQL; timed reads tighten the server statement timeout without loosening a stricter one. The trusted proof
+may read guarded state but must not write or perform irreversible effects.
+
+`bash shared/retrieval-postgres/scripts/measure-restore.sh` inside `nix develop .#chronicle` ran the 80,096-piece,
+768-dimension shape with 400 pieces/page on an owned PostgreSQL 18.7 cluster (fsync and synchronous commits on,
+no opt-in ANN index). Load average (1 min) was 64.50 at start, 49.65 at finish. LSN deltas include background WAL;
+piece tuple bytes are `pg_column_size`, not disk footprint. Readback verified every slot, ordinal and component bit.
+
+| Phase | Committed units | WAL bytes | Seconds |
+|---|---:|---:|---:|
+| Prepare (incarnation, metadata, begin, 201 leaves) | 204 | 495,483,296 | 147.296 |
+| Seal | 201 | 56,219,176 | 47.713 |
+| Restore switch | 1 | 2,160 | 0.010 |
+| Complete vector readback | 201 | 34,024 (cluster delta) | 5.274 |
+
+The restore wrote 437,332,512 measured piece-tuple bytes. Export returned 246,375,296 binary vector bytes
+(including pgvector framing; excluding IDs and ordinals).
 
 ## Lexical layout (v6)
 
@@ -250,7 +305,7 @@ Migration v7 installs empty owner bindings, enabled accounts and group membershi
 
 These T3 reads do not change `search`, and require no migration. By default each selects in one non-holdable PostgreSQL cursor opened on the caller's connection. The lexical-rule gate, T2 scope (including earlier writes), live consent of the selected version's owners, cuts, totals and refs all share that cursor's snapshot. A ref names the selected head version or the installed version and install pin, with its ordinal and chunk id; it has no body or provenance. The returned refs retain the selection, not authority to deliver it. After the snapshot is lost, the caller must revalidate exact identity/incarnation and admission and hydrate atomically, or refuse (see `T3.md`); a later READ COMMITTED statement does not share the cursor's view.
 
-- **`rank`:** Lexical applies exact positional predicates to admitted current head pieces, including parked heads that now have consent. `BoundedPieces` checks the 200,000-match threshold in SQL and, above it, scores only the first eight matches per source without changing the exact source total. By default Semantic scans all admitted pieces of compatible installations, accumulating cosine on the stored float32 components in binary64, then takes the exact chunk or source cut (normally 1,000). On the exact path Completed checks for any unreadable required vector in the same piece scan, before exclusions; there is no separate counting statement or retry. Hybrid adds a word chunk cut over the requested installed reach: positive credit for `AllMatches`, or an exact probe up to 10,001 matches including zero credit for `BoundedPieces` (no independent word candidates at 10,001). Compatible word-only picks use their distance from the scan. The union removes explicit chunk exclusions without refilling, then numbers the surviving ranks and computes binary64 reciprocal fusion. SQL returns only the selected source page or whole window, retained evidence (one or two refs per source), and source/leg totals. Every cut uses the requested binary source key, ordinal and chunk id for ties.
+- **`rank`:** Lexical applies exact positional predicates to admitted current head pieces, including parked heads that now have consent. `BoundedPieces` checks the 200,000-match threshold in SQL and, above it, scores only the first eight matches per source without changing the exact source total. By default Semantic scans all admitted pieces of compatible installations, accumulating cosine on the stored float32 components in binary64, then takes the exact chunk or source cut (normally 1,000). On the exact path Completed checks for any unreadable required vector in the same piece scan, before exclusions; there is no separate counting statement or retry. Hybrid adds a word chunk cut over the requested installed reach: positive credit for `AllMatches`, or an exact probe up to 10,001 matches including zero credit for `BoundedPieces` (no independent word candidates at 10,001). Compatible word-only picks use their distance from the scan. The union removes explicit chunk exclusions without refilling, then numbers the surviving ranks and computes binary64 reciprocal fusion. SQL returns only the selected source page or whole window, retained evidence (one or two refs per source), and source/leg totals. Every exact cut uses the requested binary source key, tie ordinal and chunk id for ties; opted-in ANN uses those keys to rank its retained window.
 - **`members`:** evaluates the combined scope/clause filter DAG once per source. Backed by the stored term-key prefilters where selective, it checks exact terms/phrases in individual pieces and takes the lowest ordinal per satisfied clause. A head-wide veto or an installed piece veto applies only to its own clause. There is no vector read, candidate window or compatibility restriction. SQL orders the witnesses by source key and clause; the adapter keeps only one source group across fetches and passes complete groups to the accumulating callback in order.
 
 Exact Manifest vector rank materializes the admitted installations once (current scope, consent, and profile/space compatibility). It joins their exact namespace and install keys to the flat ranges, then reads bounded origin slots by namespace and part. It ranks the translated logical ordinal of the current install, not the origin slot. The vector cut carries its references forward without reopening heads through the general chunk view; word evaluation and explicit exclusions read shortlisted payload by exact physical key. Completed still compares the number of resolved logical rows against the sum of the compatible installations' declared counts, so a missing piece anywhere in the admitted universe is not an empty or short answer. Join choice is left to PostgreSQL: a selective scope can seek ranges and slots without scanning the origin table. Ordinary `search`, lexical-only rank, and maintenance use their existing paths.

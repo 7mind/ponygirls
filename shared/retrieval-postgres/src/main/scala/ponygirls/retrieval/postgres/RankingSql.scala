@@ -7,11 +7,12 @@ import ponygirls.retrieval.lexical.{Clause,Credit,LexPlan,Predicate,TermPlan,Wor
 private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexing: Boolean,allowed: String => String,manifest: Boolean) {
   import Jdbc.*
 
-  private val tie="source_key,ordinal,chunk_key"
   private val byOrdinal="ordinal,chunk_key"
+  private val byTie=if(manifest) "tie_ordinal NULLS LAST,chunk_key" else byOrdinal
+  private val tie=s"source_key,$byTie"
   private val byDistance=s"distance,$tie"
   private val byCredit=s"credit DESC,$tie"
-  private val pieceKeys=List("source_id","source_key","version","publication","ordinal","chunk_id","chunk_key")
+  private val pieceKeys=List("source_id","source_key","version","publication","ordinal","chunk_id","chunk_key")++Option.when(manifest)("tie_ordinal")
   private val pieceColumns=pieceKeys.mkString(",")
   private val ClauseFramingBytes=64L
   private def rawKey(col: String): String = s"decode(translate($col,'-_','+/')||repeat('=',(4-length($col)%4)%4),'base64')"
@@ -32,8 +33,10 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       FROM scoped s JOIN pony_retrieval_generations g ON g.namespace=s.namespace AND g.id=s.published AND g.source_id=s.id
       WHERE ${allowed("g.owner_keys")}"""
 
-  private def pieceIdentity(version: String,pin: String,ordinal: String): String =
-    s"s.id AS source_id,s.source_key,$version AS version,$pin AS publication,$ordinal AS ordinal,ch.chunk_id,${rawKey("ch.chunk_id")} AS chunk_key"
+  private def pieceIdentity(version: String,pin: String,ordinal: String): String = {
+    val key=if(manifest) s",CASE WHEN ch.legacy_tie THEN ch.tie_ordinal ELSE $ordinal END AS tie_ordinal" else ""
+    s"s.id AS source_id,s.source_key,$version AS version,$pin AS publication,$ordinal AS ordinal,ch.chunk_id,${rawKey("ch.chunk_id")} AS chunk_key$key"
+  }
   private final case class Pieces(table: String, sources: String, version: String, pin: String, joinOn: String) {
     def from: String = s"$table ch JOIN $sources s ON ch.namespace=s.namespace AND ch.source_id=s.id AND $joinOn"
     def identity: String = pieceIdentity(version,pin,"ch.ordinal")
@@ -92,7 +95,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
     val matching=union(allHeads.map(p => matched(p.from,word,p.identity,"true",false)))
     val bounded=if(request.policy==WordCandidates.BoundedPieces && plan.effective) {
       s""",eligible AS (SELECT * FROM (
-        SELECT matched.*,row_number() OVER(PARTITION BY source_key ORDER BY $byOrdinal) AS first_match FROM matched
+        SELECT matched.*,row_number() OVER(PARTITION BY source_key ORDER BY $byTie) AS first_match FROM matched
       ) ordinals WHERE first_match<=${WordCandidates.PerSession} OR (SELECT count(*) FROM matched)<=${WordCandidates.LexicalLimit})"""
     } else ",eligible AS (SELECT * FROM matched)"
     val sql=s"""WITH scoped AS MATERIALIZED(${sources.sql}),heads AS MATERIALIZED($heads),matched AS MATERIALIZED(${matching.sql})$bounded,
@@ -177,7 +180,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       ) norm WHERE denom>0) END"""
     val vectorPool=request.window match {
       case SemanticWindow.Chunks => "SELECT * FROM vector_universe WHERE distance IS NOT NULL"
-      case SemanticWindow.Sources => s"SELECT DISTINCT ON(source_key) * FROM vector_universe WHERE distance IS NOT NULL ORDER BY source_key,distance,$byOrdinal"
+      case SemanticWindow.Sources => s"SELECT DISTINCT ON(source_key) * FROM vector_universe WHERE distance IS NOT NULL ORDER BY source_key,distance,$byTie"
     }
     val complete=selection.map(picks =>
       s"(SELECT count(*) FROM nearest)=${picks.size} AND NOT EXISTS(SELECT 1 FROM nearest WHERE distance IS NULL)"
@@ -251,7 +254,7 @@ private[postgres] final class RankingSql(ns: String,legSize: Int,controlsIndexin
       case RankPage.Page(offset,limit) => s" LIMIT $limit OFFSET $offset"
     }
     ranked.copy(sql=ranked.sql+s""",placed AS MATERIALIZED (
-        SELECT *,row_number() OVER(PARTITION BY source_key ORDER BY $witness,$byOrdinal) AS place FROM scored),
+        SELECT *,row_number() OVER(PARTITION BY source_key ORDER BY $witness,$byTie) AS place FROM scored),
       leaders AS MATERIALIZED (SELECT source_key,score,credit FROM placed WHERE place=1),
       picked AS (SELECT source_key,row_number() OVER(ORDER BY $group,source_key) AS page_order
         FROM leaders ORDER BY $group,source_key$cut),

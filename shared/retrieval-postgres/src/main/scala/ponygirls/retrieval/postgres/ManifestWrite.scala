@@ -10,7 +10,8 @@ import scala.util.control.NonFatal
 
 private[postgres] object ManifestWrite {
   val ReadChunk = "p.chunk_id,p.body,p.provenance,p.segments"
-  val ReadPiece = s"$ReadChunk,p.embedding::text AS embedding"
+  val ReadOrdinal = "p.legacy_tie,p.tie_ordinal"
+  val ReadPiece = s"$ReadChunk,$ReadOrdinal,vector_send(p.embedding) AS embedding"
   val ReadAnalysis = """json_build_array(ARRAY(SELECT encode(t,'hex') FROM unnest(p.terms) t),p.frequencies,
     ARRAY(SELECT encode(k,'hex') FROM unnest(p.lex_keys) k),p.plain_starts,p.plain_places,p.parts_starts,p.parts_places)::text AS analysis"""
   def analysisMatches(r: ResultSet,chunk: InputChunk): Boolean = {
@@ -28,7 +29,7 @@ private[postgres] object ManifestWrite {
     case ManifestMode.WordsOnly => vector.isEmpty
     case _ => vector.exists(v => try { ManifestEncoding.vector(mode,v); true } catch { case _: RetrievalError => false })
   }
-  private val SourceGuardSeed = 71393781L
+  val SourceGuardSeed = 71393781L
   private val CollectorGuardSeed = 71393782L
   private val BindingGuardSeed = 71393783L
 
@@ -43,7 +44,9 @@ private[postgres] object ManifestWrite {
   final case class Head(pin: ManifestHead,epoch: Long,ownerKeys: String,count: Int,digest: String,admissionOwner: Option[String])
   private final case class Draft(root: String,spec: DescriptionSpec,epoch: Long,next: Int,assigned: Option[String])
   private final case class Stage(spec: StageSpec,root: String,epoch: Long,appended: StageProgress,
-    verified: StageProgress,previous: Int,sealedVersion: Boolean,retired: Boolean,parentPin: Option[String])
+    verified: StageProgress,previous: Int,sealedVersion: Boolean,retired: Boolean,parentPin: Option[String],restore: Option[RestoreSpec]) {
+    def mode: ManifestMode = ManifestEncoding.storedMode(spec,restore)
+  }
   private final case class Slice(first: Int,count: Int,part: String,offset: Int,endDigest: String,
     partDigest: Option[String],partCount: Int,carryDigest: Option[String]) {
     def bounded: Boolean = count>0 && offset>=0 && offset.toLong+count<=partCount && partCount<=ManifestEncoding.PageRows
@@ -96,11 +99,11 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     FROM pony_retrieval_mf_heads h WHERE namespace=? AND source_id=?"""
   private def current(id: String): Option[Head] = one(c,headSql,ns,id)(readHead)
   def manifestHead(id: String): Option[ManifestHead] = index.checkedManifestOne(c,headSql,ns,source(id))(r => readHead(r).pin)
-  private def executable(s: StageSpec): Unit = {
+  private def executable(s: StageSpec,restoring: Boolean): Unit = {
     check(s.rule==LexicalRule.id,"config","manifest lexical rule is not executable")
     s.mode match {
-      case ManifestMode.Vectors(p,_) => check(index.profile.contains(p),"config","manifest vector profile is not executable")
-      case ManifestMode.WordsOnly => ()
+      case ManifestMode.Vectors(p,_) if !restoring => check(index.profile.contains(p),"config","manifest vector profile is not executable")
+      case _ => ()
     }
   }
   private def ownerKeys(owners: Set[String]): String = owners.iterator.map(IndexingPreferenceSql.ownerKey).toVector.sorted.mkString(",")
@@ -130,17 +133,24 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       Draft(r.getString("root"),spec,r.getLong("policy_epoch"),r.getInt("next"),Option(r.getString("assigned")))
     }.getOrElse(stale)
   }
-  private def stageRow(r: ResultSet): Stage = Stage(readStage(r.getBytes("spec")),r.getString("description"),r.getLong("policy_epoch"),
+  private def stageRow(r: ResultSet): Stage = {
+    val spec=readStage(r.getBytes("spec"))
+    Stage(spec,r.getString("description"),r.getLong("policy_epoch"),
     StageProgress(r.getInt("next"),r.getString("digest")),StageProgress(r.getInt("checked"),r.getString("checked_digest")),
-    r.getInt("previous"),r.getBoolean("sealed"),r.getBoolean("retired"),Option(r.getString("parent_pin")))
+    r.getInt("previous"),r.getBoolean("sealed"),r.getBoolean("retired"),Option(r.getString("parent_pin")),
+      Option(r.getBytes("restore_binding")).map(readRestore(_,spec)))
+  }
   private def loadStage(id: String,t: StageToken): Stage = {
     live(id,t.incarnation)
     one(c,"SELECT * FROM pony_retrieval_mf_stages WHERE namespace=? AND token=? AND source_id=? AND epoch=? AND NOT retired",
       ns,lookupId(t.id),id,t.incarnation.epoch)(stageRow).filter(_.spec.version==t.version).getOrElse(stale)
   }
-  private def guarded(id: String,t: StageToken,authority: => Option[ManifestAuthority]): Stage = {
-    val s=loadStage(id,t); executable(s.spec)
+  private def entrance(s: Stage,restoring: Boolean): Unit =
+    check(s.restore.nonEmpty==restoring,"conflict","wrong entrance for manifest attempt")
+  private def guarded(id: String,t: StageToken,authority: => Option[ManifestAuthority],proof: Option[HeldProof]): Stage = {
+    val s=loadStage(id,t); entrance(s,proof.nonEmpty); executable(s.spec,proof.nonEmpty)
     if(!authority.contains(s.spec.authority) || policy(ownerKeys(s.spec.owners))._1!=s.epoch) stale
+    proof.foreach(p => HeldAccess.Import(s.restore.get).requireProof(p))
     s
   }
   def status(t: StageToken): StageStatus = {
@@ -170,21 +180,43 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     opened
   }
 
-  def begin(s: StageSpec)(authority: => Option[ManifestAuthority]): StageToken = mutation {
+  def begin(s: StageSpec)(authority: => Option[ManifestAuthority]): StageToken = beginAttempt(s,None)(authority)
+  def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken = {
+    val h=spec.held; val target=spec.target
+    opaque(h.namespace); source(h.source); validFence(h.incarnation,true); validatePin(h.pin); opaque(spec.checkpoint)
+    check(h.owners.nonEmpty && h.contentDigest.matches("[0-9a-f]{64}"),"invalid","invalid held attribution or digest")
+    check(target.owners==h.owners && target.admissionOwner==h.admissionOwner,"conflict","restore target has different attribution")
+    check(target.rule==h.rule,"config","restore lexical rule differs from held publication")
+    if(target.chunkCount!=h.chunkCount || target.contentDigest!=h.contentDigest) unsealed()
+    val p=h.vectors.profile
+    p.validate()
+    List(p.space.model,p.space.revision,p.space.queryPrefix,p.space.documentPrefix).foreach(RetrievalChecks.encodable)
+    target.mode match {
+      case v: ManifestMode.Vectors => check(h.vectors==v,"config","restore cannot relabel a held vector profile or form")
+      case ManifestMode.WordsOnly => ()
+    }
+    RestoreToken(beginAttempt(target,Some(spec -> proof))(authority))
+  }
+  private def beginAttempt(s: StageSpec,restore: Option[(RestoreSpec,HeldProof)])(authority: => Option[ManifestAuthority]): StageToken = mutation {
     opaque(s.version); opaque(s.authority.build); s.authority.claim.foreach(opaque); validFence(s.incarnation,true)
     validateOwners(s.owners); s.admissionOwner.foreach(SourceAdmission.checkKey); s.expected.foreach(validateHead); s.parent.foreach(validatePin); s.replaces.foreach(stageToken)
     check(s.chunkCount>=0 && s.chunkCount<=RetrievalUnit.MaxSourceChunks,"invalid","invalid manifest chunk count")
     check(s.contentDigest.matches("[0-9a-f]{64}"),"invalid","invalid manifest digest")
-    val data=header(stage(s)); val immutable=encode(binding(s)); val versionKey=RetrievalChecks.hash(s.version)
-    val id=subject(s.source); live(id,s.incarnation); executable(s)
+    val data=header(stage(s)); val importing=restore.map(_._1)
+    val restoreBytes=importing.map(r => header(restoreBinding(r))).getOrElse(Array.emptyByteArray)
+    capacity(data.length.toLong+restoreBytes.length<=HeaderBytes)
+    val immutable=encode(importing.fold(binding(s))(r => io.circe.Json.arr(binding(s),held(r.held))))
+    val versionKey=RetrievalChecks.hash(s.version)
+    val id=subject(s.source); live(id,s.incarnation); executable(s,restore.nonEmpty)
     if(!authority.contains(s.authority)) stale
     val version=one(c,"SELECT binding,latest,installed FROM pony_retrieval_mf_versions WHERE namespace=? AND source_id=? AND epoch=? AND version_key=?",
       ns,id,s.incarnation.epoch,versionKey)(r => (r.getBytes(1),r.getString(2),r.getBoolean(3)))
     version.foreach(v => if(!java.util.Arrays.equals(v._1,immutable)) conflict)
     val previous=version.flatMap { v => one(c,"SELECT * FROM pony_retrieval_mf_stages WHERE namespace=? AND token=?",ns,v._2)(stageRow) }
     val (epoch,_)=policy(ownerKeys(s.owners))
-    if(previous.exists(_.spec==s)) {
+    if(previous.exists(p => p.spec==s && p.restore==importing)) {
       if(previous.exists(p => p.retired || p.epoch!=epoch)) stale
+      restore.foreach((r,proof) => HeldAccess.Import(r).requireProof(proof))
       StageToken(index.namespace,s.source,s.incarnation,s.version,version.get._2)
     } else {
       val latest=version.map(v => StageToken(index.namespace,s.source,s.incarnation,s.version,v._2))
@@ -195,16 +227,18 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
       if(draft.epoch!=epoch) stale
       val parent=s.parent.map { pin =>
         if(!head.exists(h => h.epoch==s.incarnation.epoch && h.pin.pin==pin)) conflict
-        val parent=loadStage(id,StageToken(index.namespace,s.source,s.incarnation,pin.version,pin.id)).spec
-        check(parent.owners==s.owners && parent.admissionOwner==s.admissionOwner,"conflict","manifest parent has different owners")
-        check(parent.mode==s.mode && parent.rule==s.rule,"config","manifest parent has incompatible binding")
+        val parent=loadStage(id,StageToken(index.namespace,s.source,s.incarnation,pin.version,pin.id))
+        check(parent.spec.owners==s.owners && parent.spec.admissionOwner==s.admissionOwner,"conflict","manifest parent has different owners")
+        val sameMode=importing.fold(parent.spec.mode==s.mode && parent.mode==s.mode)(r => parent.mode==r.held.vectors)
+        check(sameMode && parent.spec.rule==s.rule,"config","manifest parent has incompatible binding")
         pin.id
       }
+      restore.foreach((r,proof) => HeldAccess.Import(r).requireProof(proof))
       val token=UUID.randomUUID().toString
       latest.foreach(t => retireStage(id,s.incarnation.epoch,t.id))
-      exec(c,"""INSERT INTO pony_retrieval_mf_stages(namespace,token,source_id,epoch,spec,policy_epoch,description,digest,checked_digest,parent_pin)
-        VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?,''))""",ns,token,id,s.incarnation.epoch,data,epoch,draft.root,
-        StageProgress.Empty.digest,StageProgress.Empty.digest,parent.getOrElse(""))
+      exec(c,"""INSERT INTO pony_retrieval_mf_stages(namespace,token,source_id,epoch,spec,policy_epoch,description,digest,checked_digest,parent_pin,restore_binding)
+        VALUES(?,?,?,?,?,?,?,?,?,NULLIF(?,''),NULLIF(?,''::bytea))""",ns,token,id,s.incarnation.epoch,data,epoch,draft.root,
+        StageProgress.Empty.digest,StageProgress.Empty.digest,parent.getOrElse(""),restoreBytes)
       exec(c,"""INSERT INTO pony_retrieval_mf_versions(namespace,source_id,epoch,version_key,binding,latest) VALUES(?,?,?,?,?,?)
         ON CONFLICT(namespace,source_id,epoch,version_key) DO UPDATE SET latest=excluded.latest""",ns,id,s.incarnation.epoch,versionKey,immutable,token)
       exec(c,"UPDATE pony_retrieval_mf_descriptions SET assigned=? WHERE namespace=? AND root=?",token,ns,draft.root)
@@ -227,51 +261,77 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     ()
   }
   def append(t: StageToken,part: StagePart)(authority: => Option[ManifestAuthority]): StageProgress = mutation {
-    stageToken(t); val id=subject(t.source); val stage=guarded(id,t,authority)
+    stageToken(t); val id=subject(t.source); val stage=guarded(id,t,authority,None)
     if(current(id).exists(_.pin.pin.id==t.id)) stale
     part match {
-      case StagePart.Chunks(first,chunks,vectors) => appendChunks(t,stage,first,chunks,vectors)
+      case StagePart.Chunks(first,chunks,vectors) =>
+        check(chunks.size==vectors.size,"invalid","manifest chunks and vectors differ in count")
+        appendChunks(t,stage,first,chunks.zip(vectors).map((chunk,v) => RestorePiece(chunk,HeldOrdinal.Dense,v)))
       case StagePart.Carried(first,count,parentFirst) => appendCarried(t,stage,first,count,parentFirst)
     }
   }
-  private def appendChunks(t: StageToken,stage: Stage,first: Int,chunks: Vector[InputChunk],vectors: Vector[Option[List[Double]]]): StageProgress = {
-    check(first>=0 && chunks.nonEmpty && chunks.size==vectors.size && first.toLong+chunks.size<=stage.spec.chunkCount,
-      "invalid","invalid manifest part bounds")
-    capacity(chunks.size<=PageRows)
-    val rawCharge=chunks.zip(vectors).iterator.map { (chunk,v) =>
+  def appendRestore(t: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress = mutation {
+    val token=t.stage; stageToken(token); val id=subject(token.source); val stage=guarded(id,token,authority,Some(proof))
+    if(current(id).exists(_.pin.pin.id==token.id)) stale
+    part match {
+      case RestorePart.Chunks(first,pieces) => appendChunks(token,stage,first,pieces)
+      case RestorePart.Carried(first,count,parentFirst) => appendCarried(token,stage,first,count,parentFirst)
+    }
+  }
+  private def appendChunks(t: StageToken,stage: Stage,first: Int,pieces: Vector[RestorePiece]): StageProgress = {
+    check(first>=0 && pieces.nonEmpty && first.toLong+pieces.size<=stage.spec.chunkCount,"invalid","invalid manifest part bounds")
+    capacity(pieces.size<=PageRows)
+    val rawCharge=pieces.iterator.map { piece =>
+      val chunk=piece.chunk
       opaque(chunk.id); capacity(bytes(chunk.id).length<=ChunkIdBytes)
       val p=chunk.provenance
-      (List(chunk.id,chunk.text,p.field)++p.pointer++chunk.segments).iterator.map(s => bytes(s).length.toLong+4).sum+
-        v.fold(0L)(_.size.toLong*java.lang.Double.BYTES)+RowFramingBytes
+      val fields=List(chunk.id,chunk.text,p.field)++p.pointer++chunk.segments
+      fields.foreach(RetrievalChecks.encodable)
+      fields.iterator.map(s => bytes(s).length.toLong+4).sum+
+        piece.components.fold(0L)(_.size.toLong*java.lang.Double.BYTES)+RowFramingBytes
     }.sum
     capacity(rawCharge<=PageBytes)
     slice(t.id,first) match {
       case Some(old) =>
-        if(old.carryDigest.nonEmpty || old.count!=chunks.size) conflict
-        val before=pieceRows(old,s"$ReadChunk,p.offered,p.embedding IS NOT NULL AS vector_present") { r =>
-          (chunk(r),r.getBytes("offered"),r.getBoolean("vector_present"))
+        if(old.carryDigest.nonEmpty || old.count!=pieces.size) conflict
+        val before=pieceRows(old,s"$ReadPiece,p.offered") { r =>
+          val v=readVector(r)
+          (chunk(r),ordinal(r),if(stage.restore.nonEmpty) offered(v) else r.getBytes("offered"),v.nonEmpty)
         }.toVector
-        if(before.size!=chunks.size || before.zip(chunks.zip(vectors)).exists { case ((held,bits,present),(input,v)) =>
-          held!=input || present!=v.nonEmpty || !java.util.Arrays.equals(bits,offered(v))
+        if(before.size!=pieces.size || before.zip(pieces).exists { case ((held,tie,bits,present),input) =>
+          held!=input.chunk || tie!=input.ordinal || present!=input.components.nonEmpty || !java.util.Arrays.equals(bits,offered(input.components))
         }) conflict
         StageProgress(first+old.count,old.endDigest)
       case None =>
         if(stage.previous>=0 || first!=stage.appended.next) conflict
         val partId=ManifestEncoding.partId(t.id,first)
-        val kept=vectors.map(_.map(v => vector(stage.spec.mode,v)))
-        val entries=chunks.zipWithIndex.map { (input,i) =>
-          val embedding=VectorText(kept(i).fold("")(v => v.map(_.toFloat.toString).mkString("[",",","]")))
-          List[Value](ns,partId,i,key(input.id),bytes(input.text),provenance(input.provenance),embedding,offered(vectors(i)))++LexicalColumns.values(input)
+        val kept=pieces.map { piece =>
+          check(piece.ordinal.at(0).forall(_>=0),"invalid","negative legacy tie ordinal")
+          val stored=piece.components.map { v =>
+            val rounded=vector(stage.mode,v)
+            if(stage.restore.nonEmpty) check(v.iterator.zip(rounded).forall((a,b) =>
+              java.lang.Double.doubleToRawLongBits(a)==java.lang.Double.doubleToRawLongBits(b)),
+              "invalid","manifest components must be in the exact stored form")
+            rounded
+          }
+          piece.copy(components=stored)
+        }
+        val entries=kept.zipWithIndex.map { (piece,i) =>
+          val input=piece.chunk
+          val embedding=VectorText(piece.components.fold("")(v => v.map(_.toFloat.toString).mkString("[",",","]")))
+          val offer=if(stage.restore.nonEmpty) Array.emptyByteArray else offered(pieces(i).components)
+          val legacy=piece.ordinal!=HeldOrdinal.Dense
+          val tie=if(legacy) piece.ordinal.at(i).fold("")(_.toString) else ""
+          List[Value](ns,partId,i,key(input.id),bytes(input.text),provenance(input.provenance),embedding,offer,legacy,tie)++LexicalColumns.values(input)
         }
         capacity(entries.iterator.map(e => RowFramingBytes+e.iterator.map(rowBytes).sum).sum<=PageBytes)
-        val pieces=chunks.zip(kept)
-        def digest(from: StageProgress): StageProgress = pieces.foldLeft(from)((p,cv) => StageProgress.append(p,cv._1,cv._2))
+        def digest(from: StageProgress): StageProgress = kept.foldLeft(from)(HeldProgress.append)
         val appended=digest(stage.appended)
-        exec(c,"INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?)",ns,partId,chunks.size,digest(StageProgress.Empty).digest)
-        insertRows("pony_retrieval_mf_pieces","namespace,part,slot,chunk_id,body,provenance,embedding,offered,"+LexicalColumns.names.tail.mkString(","),
-          "(?,?,?,?,?,?,NULLIF(?::text,'')::vector,?,?,?,?,?,?,?,?,?)",entries)
+        exec(c,"INSERT INTO pony_retrieval_mf_parts VALUES(?,?,?,?)",ns,partId,pieces.size,digest(StageProgress.Empty).digest)
+        insertRows("pony_retrieval_mf_pieces","namespace,part,slot,chunk_id,body,provenance,embedding,offered,legacy_tie,tie_ordinal,"+LexicalColumns.names.tail.mkString(","),
+          "(?,?,?,?,?,?,NULLIF(?::text,'')::vector,?,?,NULLIF(?,'')::int,?,?,?,?,?,?,?,?)",entries)
         exec(c,"""INSERT INTO pony_retrieval_mf_ranges(namespace,token,first,count,part,part_first,end_digest) VALUES(?,?,?,?,?,0,?)""",
-          ns,t.id,first,chunks.size,partId,appended.digest)
+          ns,t.id,first,pieces.size,partId,appended.digest)
         advance(t.id,appended)
         appended
     }
@@ -284,7 +344,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
 
   private def appendCarried(t: StageToken,stage: Stage,first: Int,count: Int,parentFirst: Int): StageProgress = {
     check(first>=0 && count>0 && first.toLong+count<=stage.spec.chunkCount && parentFirst>=0,"invalid","invalid carried range")
-    capacity(count<=CarryRows)
+    capacity(count<=(if(stage.restore.nonEmpty) PageRows else CarryRows))
     one(c,"""SELECT count,parent_first,end_digest FROM pony_retrieval_mf_carried_appends WHERE namespace=? AND token=? AND first=?""",
       ns,t.id,first)(r => (r.getInt(1),r.getInt(2),r.getString(3))) match {
       case Some((n,from,digest)) =>
@@ -303,6 +363,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
           ORDER BY r.first LIMIT ?""",ns,parent,parentEnd,ns,parent,parentFirst,parentFirst,CarryLeaves+1)(readSlice)
         capacity(leaves.size<=CarryLeaves)
         var progress=stage.appended
+        var charged=0L
         val entries=leaves.map { leaf =>
           if(!leaf.bounded) incomplete
           val lo=math.max(leaf.first,parentFirst)
@@ -310,7 +371,14 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
           val logical=first+lo-parentFirst
           if(lo>=hi || logical!=progress.next) incomplete
           val range=leaf.copy(first=logical,count=hi-lo,offset=leaf.offset+lo-leaf.first)
-          val measured=pieceRows(range,ReadPiece)(r => (r.getInt("slot"),StageProgress.pieceDigest(chunk(r),readVector(r))))
+          if(stage.restore.nonEmpty) {
+            charged+=one(c,s"""SELECT coalesce(sum($RowFramingBytes+octet_length(chunk_id)::bigint+octet_length(body)+
+              octet_length(provenance)+octet_length(segments)+coalesce(vector_dims(embedding)*${java.lang.Float.BYTES}+$VectorFramingBytes,0)),0)
+              FROM pony_retrieval_mf_pieces WHERE namespace=? AND part=? AND slot>=? AND slot<?""",
+              ns,range.part,range.offset,range.offset+range.count)(_.getLong(1)).get
+            capacity(charged<=PageBytes)
+          }
+          val measured=pieceRows(range,ReadPiece)(r => (r.getInt("slot"),HeldProgress.pieceDigest(RestorePiece(chunk(r),ordinal(r),readVector(r)))))
           if(measured.size!=range.count || measured.iterator.zipWithIndex.exists((p,i) => p._1!=range.offset+i)) incomplete
           val digest=measured.foldLeft(StageProgress.Empty)((p,row) => StageProgress.combine(p,row._2)).digest
           progress=measured.foldLeft(progress)((p,row) => StageProgress.combine(p,row._2))
@@ -324,8 +392,12 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     }
   }
 
-  def seal(t: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = mutation {
-    stageToken(t); val id=subject(t.source); val held=guarded(id,t,authority)
+  def seal(t: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress =
+    sealAttempt(t,expected,checked,None)(authority)
+  def sealRestore(t: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
+    sealAttempt(t.stage,expected,checked,Some(proof))(authority)
+  private def sealAttempt(t: StageToken,expected: StageProgress,checked: Int,proof: Option[HeldProof])(authority: => Option[ManifestAuthority]): SealProgress = mutation {
+    stageToken(t); val id=subject(t.source); val held=guarded(id,t,authority,proof)
     check(checked>=0,"invalid","invalid manifest seal cursor")
     if(expected!=held.appended || expected.next!=held.spec.chunkCount) unsealed()
     if(checked==held.previous || (held.sealedVersion && checked==held.verified.next)) SealProgress(held.verified.next,held.sealedVersion)
@@ -338,8 +410,8 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
             (range.carryDigest.isEmpty && (range.offset!=0 || range.count!=range.partCount))) unsealed()
           val measured=pieceRows(range,s"$ReadPiece,$ReadAnalysis") { r =>
             val input=chunk(r); val v=readVector(r)
-            if(!analysisMatches(r,input) || !validStored(held.spec.mode,v)) unsealed()
-            (r.getInt("slot"),input.id,StageProgress.pieceDigest(input,v))
+            if(!analysisMatches(r,input) || !validStored(held.mode,v)) unsealed()
+            (r.getInt("slot"),input.id,HeldProgress.pieceDigest(RestorePiece(input,ordinal(r),v)))
           }
           if(measured.size!=range.count || measured.iterator.zipWithIndex.exists((p,i) => p._1!=range.offset+i) ||
             !range.carryDigest.orElse(range.partDigest).contains(measured.foldLeft(StageProgress.Empty)((p,row) => StageProgress.combine(p,row._3)).digest)) unsealed()
@@ -363,15 +435,20 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     }
   }
 
-  def install(t: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = mutation {
-    chargeSwitch(); stageToken(t); val id=subject(t.source); val held=loadStage(id,t); executable(held.spec)
+  def install(t: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = installAttempt(t,None)(authority)
+  def restore(t: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
+    installAttempt(t.stage,Some(proof))(authority)
+  private def installAttempt(t: StageToken,proof: Option[HeldProof])(authority: => Option[ManifestAuthority]): ManifestPin = mutation {
+    chargeSwitch(); stageToken(t); val id=subject(t.source); val held=loadStage(id,t)
+    entrance(held,proof.nonEmpty); executable(held.spec,proof.nonEmpty)
     val before=current(id)
     val pin=ManifestPin(t.version,t.id)
     if(!before.exists(_.pin.pin==pin)) {
       val spec=held.spec
       if(!authority.contains(spec.authority)) stale
       val owners=ownerKeys(spec.owners); val (epoch,allowed)=policy(owners)
-      if(epoch!=held.epoch || (spec.mode!=ManifestMode.WordsOnly && !allowed)) stale
+      if(epoch!=held.epoch || (proof.isEmpty && spec.mode!=ManifestMode.WordsOnly && !allowed)) stale
+      proof.foreach(p => HeldAccess.Import(held.restore.get).requireProof(p))
       if(before.map(_.pin)!=spec.expected) conflict
       if(!held.sealedVersion) unsealed()
       val metadata=loadDraft(id,spec.description); requireComplete(metadata)

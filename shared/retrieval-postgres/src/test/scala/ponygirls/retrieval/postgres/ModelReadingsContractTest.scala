@@ -151,10 +151,10 @@ class PostgresModelReadingsContractTest extends ModelReadingsContractTest {
         }
         assertEquals((s.versions,s.tables.filter(added.contains)),(List(1,2,3,4),Nil))
         s.tx(next)
-        assertEquals((s.versions,s.tables.filter(added.contains)),(List(1,2,3,4,5,6,7,8,9),added))
+        assertEquals((s.versions,s.tables.filter(added.contains)),(List(1,2,3,4,5,6,7,8,9,10),added))
         s.tx(c => readings.on(c).record(first,minute,List(count(3))))
         s.tx(PostgresRetrieval.migrate); s.tx(fresh.initialize)
-        assertEquals(s.versions,List(1,2,3,4,5,6,7,8,9))
+        assertEquals(s.versions,List(1,2,3,4,5,6,7,8,9,10))
         assertEquals(s.tx(c => readings.on(c).read(minute,minute+1,1)),List(point(minute,completed,Count(3))))
         assertEquals(s.tx(c => LegacyLexicalFixture.body(c,index.namespace)),"alpha")
         assertEquals(intercept[RetrievalError](s.tx(index.initialize)).code,"config")

@@ -230,7 +230,7 @@ final class BothStoresMigrateStoreTest extends munit.FunSuite {
       val staged = RetrievalTables.tables.filter(_.startsWith("pony_retrieval_mf_")).toVector.sorted
       Sql.update(c, s"DROP VIEW ${RetrievalTables.views.toVector.sorted.mkString(",")}")
       Sql.update(c, s"DROP TABLE ${staged.mkString(",")}")
-      assertEquals(Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version>=8"), 2)
+      assertEquals(Sql.update(c, "DELETE FROM pony_retrieval_migrations WHERE version>=8"), 3)
     }.unsafeRunSync()
     val notCurrent = failure("source", "source-not-current", "TransferRefused", "the source is not laid out as this binary reads it: run migrate on it with this binary first")
     assertEquals(command(at, "migrate-store", onPostgres), (1, List(notCurrent), ""))
