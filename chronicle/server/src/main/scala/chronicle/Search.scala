@@ -566,12 +566,30 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   def this(db: Database,archive: PostgresArchive,config: Config,budget: SemanticLegBudget) = this(db,archive,config,budget,LexicalRanking.production)
   def this(db: Database,archive: PostgresArchive,config: Config) = this(db,archive,config,SemanticLegBudget.production)
   private val retrieval=new PieceRetrieval(config,budget,ranking)
+  /** Whether a filter restricts: it has one of its five fields. */
+  private def restricts(f: SearchFilter): Boolean = f.project.nonEmpty || f.gitBranch.nonEmpty || f.after.nonEmpty || f.before.nonEmpty || f.tags.nonEmpty
+  /** Under a filter, what the relation `admitted` and the relation `corpus` read, from their FROM to the filter's
+    * conditions (unit FR of the campaign of the embedding models, the filter's relation; migration 045): a session
+    * `s` with its published generation `g` and that generation's revision's row `r` where it is not marked
+    * superseded, of the owners that the index shows the reader, asked once a statement as an array
+    * (PostgresArchive.indexedOwners), and no tombstone. The flag stands in the join's condition so that the planner
+    * can read the rows through the index of the rows that are not marked ([[Database.projectIndex]]), whose
+    * predicate it is. The row of a published generation's revision is never marked ([[SupersededRevisions]], the
+    * invariant), so the join has the rows that it has without the flag. Arguments: the reader, three times, in
+    * PostgresArchive.indexVisible's order. */
+  private val unmarked=s"ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision AND NOT r.superseded WHERE s.owner=ANY(ARRAY(${archive.indexedOwners})) AND NOT s.tombstone"
   /** The filters of a relation with ch_sources `s`, the published revision's metadata `r.metadata` and the published
-    * ch_generations row `published` (none: the tag filter reads the generation of `s.published`). */
-  private def filter(f: SearchFilter,published: Option[String]): (String,List[Sql.Param]) = {
+    * ch_generations row `published` (none: the tag filter reads the generation of `s.published`). `keyed`: the
+    * project's condition is asked of the first [[Database.projectKeyCharacters]] characters of the row's project,
+    * the first key of [[Database.projectIndex]], so that the index can answer it; else of the whole project. The
+    * two are true of the same rows: [[SearchPolicy.validate]] admits a filter's project of at most 256 characters,
+    * and such a text equals the first 257 characters of a row's project exactly where it equals the project
+    * ([[Database.projectKeyCharacters]] says why it is 257). The argument is the filter's project in both. */
+  private def filter(f: SearchFilter,published: Option[String],keyed: Boolean): (String,List[Sql.Param]) = {
     SearchPolicy.validate(f)
     val b = List.newBuilder[String]; val p = List.newBuilder[Sql.Param]
-    List(("project",f.project),("gitBranch",f.gitBranch)).foreach { case (key,v) => v.foreach { s => b += s"r.metadata->>'$key'=?"; p += s } }
+    f.project.foreach { s => b += (if(keyed) s"left(r.metadata->>'project',${Database.projectKeyCharacters})=?" else "r.metadata->>'project'=?"); p += s }
+    f.gitBranch.foreach { s => b += "r.metadata->>'gitBranch'=?"; p += s }
     val started=PostgresSearch.start("r.metadata->>'startedAt'")
     f.after.foreach { s => b += s"$started>=?::timestamptz"; p += s }
     f.before.foreach { s => b += s"$started<=?::timestamptz"; p += s }
@@ -613,8 +631,11 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * owner's indexing is on, that has a published generation, passes the filter and is in the scope, with the
     * generation's id, lineage and lineage version and the metadata of the generation's revision. */
   private def corpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
-    val (fs,p)=filter(f,Some("g")); val (in,ids)=within("s.id",scope)
-    SearchStatement(s"corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$fs$in)",List(reader,reader,reader)++p++ids)
+    val (in,ids)=within("s.id",scope)
+    if(restricts(f)) {
+      val (fs,p)=filter(f,Some("g"),true)
+      SearchStatement(s"corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM $unmarked$fs$in)",List(reader,reader,reader)++p++ids)
+    } else SearchStatement(s"corpus AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version,r.metadata FROM ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision WHERE ${archive.indexVisible}$in)",List(reader,reader,reader)++ids)
   }
   /** The admission of the agents' door for the retrieval of pieces ([[PieceRetrieval]];
     * docs/drafts/20261208-0030-chronicle-one-retrieval-spec.md, 4.2): the relation `admitted`, one row a session
@@ -632,17 +653,19 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
     * no tombstone). It has a row for a session exactly where the relation has one. Arguments: the reader, three
     * times, then the filter's, as the relation has them. */
   private[chronicle] def admitted(reader: String,f: SearchFilter,scope: Option[String]): Admission = {
-    val filtered=f.project.nonEmpty || f.gitBranch.nonEmpty || f.after.nonEmpty || f.before.nonEmpty || f.tags.nonEmpty
+    val filtered=restricts(f)
     val (in,ids)=within("s.id",scope)
     val visible: List[Sql.Param]=List(reader,reader,reader)
-    // Under a filter: a session with its published generation and that generation's revision, and the filter of
-    // them, in the relation and in its select for one session.
+    // Under a filter, the relation's select for one session: a session with its published generation and that
+    // generation's revision, and the filter of them. The relation has them from `unmarked`.
     val revised="ch_sources s JOIN ch_generations g ON g.id=s.published JOIN ch_revision_info r ON r.session_id=s.id AND r.revision=g.revision"
-    val (gs,gp)=filter(f,Some("g"))
-    val relation=if(filtered) SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM $revised WHERE ${archive.indexVisible}$gs$in)",visible++gp++ids)
+    val (gs,gp)=filter(f,Some("g"),false)
+    // The relation's own conditions: the project in the form of the index's first key, with the same arguments.
+    val (ks,kp)=filter(f,Some("g"),true)
+    val relation=if(filtered) SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM $unmarked$ks$in)",visible++kp++ids)
       else SearchStatement(s"admitted AS MATERIALIZED(SELECT s.id,s.published,g.lineage,g.lineage_version FROM ch_sources s JOIN ch_generations g ON g.id=s.published WHERE ${archive.indexVisible}$in)",visible++ids)
     val session=Option.when(filtered && scope.isEmpty)((id: String) => SearchStatement(s"SELECT true FROM $revised WHERE s.id=$id AND s.owner=ANY(ARRAY(${archive.indexedOwners})) AND NOT s.tombstone$gs",visible++gp))
-    val (fs,fp)=filter(f,None)
+    val (fs,fp)=filter(f,None,false)
     Admission(relation,filtered,scope.map(named => ScopedSessions(named,SearchStatement(s"${archive.indexVisible}$fs",visible++fp))),Option.when(!filtered && scope.isEmpty)(PostgresSearch.admittedIds(archive,reader)),session)
   }
   private def facetCorpus(reader: String,f: SearchFilter,scope: Option[String]): SearchStatement = {
@@ -770,7 +793,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String],many: Boolean): SearchStatement = statement(reader,q,vector,stored,pass,scope,if(many) Ranked.Many else Ranked.Every)
   private[chronicle] def statement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector],pass: LegPass,scope: Option[String],ranked: Ranked): SearchStatement = {
     val many=ranked!=Ranked.Every
-    val (fs,fp)=filter(q.filter,None); val (in,ids)=within("ch.session_id",scope)
+    val (fs,fp)=filter(q.filter,None,false); val (in,ids)=within("ch.session_id",scope)
     // Where the text selects the list rows the scope is asked of a hashed set (`among`).
     val (listedIn,listedIds)=among("ch.session_id",scope)
     // OFFSET 0 keeps the live authorization check inside the ordered index scan, before its limit: the row is a piece of
@@ -919,7 +942,7 @@ final class PostgresSearch(db: Database, archive: PostgresArchive,config: Config
   /** `stored`: as [[statement]]'s. Of the form `text` and in a mode that ranks by meaning, the corpus has each
     * piece's stored vector through its reference, and the distance is the space's. */
   private[chronicle] def legacyStatement(reader: String,q: SearchQuery,vector: Option[List[Double]],stored: Option[StoredVector]): SearchStatement = {
-    val (fs,fp)=filter(q.filter,Some("g"))
+    val (fs,fp)=filter(q.filter,Some("g"),false)
     val semantic=q.mode!=SearchMode.Lexical
     // What the corpus reads as a piece's vector, the joins that reach it, the distance to the query's vector, and
     // that vector as the statement's parameter.
