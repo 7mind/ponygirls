@@ -286,14 +286,84 @@ Neither exclusions nor words refill the vector leg.
 
 `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestVectorIndexMeasurement load [corpus]`
 bulk-loads a synthetic 768-dimension rank fixture and builds the Manifest index on a fresh owned cluster.
-`Random` (default) and `Clustered` have 200,704 pieces; `ClusteredMillion` has 999,992. Clustered pieces
-alternate among four centres per session drawn from 2,048 deterministic centres, with independent hashed
-coordinate noise at 15% amplitude. The query uses a piece from the first session. Use
-`measure <existing-run-dir> [corpus]` on the same loaded fixture in the pinned shell to retain plans,
-compare warm exact and opted-in calls (count, scan, final scoring), and observe short passes and top-10/100
-witness overlap (not thresholds). Overlap uses the exact witness-set size as denominator; a result with
-fewer than the requested witnesses is marked truncated. `measure-retry <existing-run-dir>` times a real
-wider pass by forcing only the first ANN SQL cut short in the random fixture.
+Use `CHRONICLE_TEST_JDBC` in the pinned Chronicle shell. `Random` (default) and `Clustered` have 200,704
+pieces; `ClusteredMillion` has 999,992; `Threshold` has 20,188. Clustered pieces alternate among four centres
+per session drawn from 2,048 deterministic centres, with independent hashed-coordinate noise at 15% amplitude.
+
+- `diagnose <existing-run-dir> <corpus> [session slot]` queries the unmodified fixture (default: session 1,
+  slot 1).
+  It measures bare HNSW on physical origins, replays the adapter cursor with the settings observed at its
+  `DECLARE`, and compares the resulting logical picks with the reranked and grouped witnesses. Each ANN cut
+  has an exhaustive control using exactly the same halfvec cosine expression, as well as a control using the
+  adapter's ungrouped stored-vector cut. The filtered scope admits the first 103 sessions; the bare scan does
+  not know that filter. Plans are written to the run directory.
+- `diagnose-planted <existing-run-dir> <corpus>` reuses the loaded graph, updating 110 stored vectors in a
+  transaction that rolls back after the measurement. The query points along the first coordinate. Ten
+  neighbours have cosines 0.99–0.90, 100 more grade from 0.89 to 0.75, and the exhaustive control verifies
+  that the background is at or below 0.5. Some installs change pins and rotate the origin range, so their
+  planted piece's logical ordinal differs from its stored slot. At most two plants share a source, matching
+  the witness cap. Run unmodified diagnostics first, on the unchanged graph.
+- `measure <existing-run-dir> [corpus]` retains the warm exact and opted-in timing breakdown for broad and
+  selective reads. `measure-retry <existing-run-dir>` times a real wider pass by forcing only the first
+  ANN SQL cut short in the random fixture.
+
+**Where the neighbours went.** PostgreSQL 18.7 / pgvector 0.8.7, one build of each graph. The bare
+statement and the actual adapter cursor both planned `pony_retrieval_mf_hnsw_768`. The ANN `DECLARE`s
+used `ef_search=1000`, `strict_order`, `max_scan_tuples=200000`, `scan_mem_multiplier=4`, and `work_mem=4MB`.
+Every first pass filled all 1,000 slots, so the retry budgets did not apply. This is not a short-window
+failure: a full window can already be missing the right neighbourhood.
+
+Each halfvec column below is the number found out of the corresponding exhaustive halfvec top 1,000:
+physical for the bare scan (always unfiltered), admitted logical slots for the adapter and for the final
+witnesses. The last column follows the **stored-vector** top ten of that row's scope through the three
+layers. Exact rescoring kept the same picks and produced the distances attached to the final witnesses;
+grouping can then hide some of those picks because each source emits at most two witnesses.
+
+| Fixture and scope | Bare / 1,000 | Logical / 1,000 | Witness / 1,000 | Stored top ten: bare → logical → witness |
+|---|---:|---:|---:|---|
+| 200,704 random, broad | 309 | 309 | 303 | 7 → 7 → 7 |
+| 200,704 random, filtered | 309 | 708 | 206 | 9 → 9 → 9 |
+| 200,704 clustered, broad | 506 | 506 | 41 | 10 → 10 → 4 |
+| 200,704 clustered, filtered | 506 | 278 | 20 | 10 → 10 → 2 |
+| 999,992 clustered, session 1/slot 1, broad | 934 | 934 | 49 | 10 → 10 → 10 |
+| 999,992 clustered, session 1/slot 1, filtered | 934 | 414 | 26 | 10 → 10 → 2 |
+| 999,992 clustered, session 5/slot 1, broad | 0 | 0 | 0 | 0 → 0 → 0 |
+| 999,992 clustered, session 5/slot 1, filtered | 0 | 9 | 2 | 0 → 0 → 0 |
+
+The original million-piece query (session 1/slot 1) did **not** repeat the previous zero on the new graph.
+A bare-scan sweep of sessions 1–16 and slots 0–3 missed the query piece itself in 10 of 64 queries.
+Session 5/slot 1 was the first miss in that sweep. Its broad scan missed **all** of both exact top 1,000
+sets. Its best retained stored-vector distance was 0.883, against 0 for the query piece and 0.020 for
+rank ten. The closest pieces were not near-ties with the returned pieces. The loss is already in HNSW,
+not the lateral admission join or conversion to halfvec: the exhaustive halfvec cut contained all ten
+of the exact stored-vector neighbours for both million-piece queries.
+
+Single broad-query samples in milliseconds (1-minute host load at start/end in parentheses). The adapter
+samples include the settings probe; the exact column is the ungrouped stored-vector cut.
+
+| Fixture/query | Bare HNSW | Opted-in adapter | Exact cut |
+|---|---:|---:|---:|
+| 200,704 random | 226 (88/88) | 1,105 (88/88) | 44,461 (89/87) |
+| 200,704 clustered | 41 (88/88) | 844 (88/88) | 45,477 (89/87) |
+| 999,992 clustered, session 1/slot 1 | 22 (83/83) | 678 (83/83) | 164,387 (66/86) |
+| 999,992 clustered, session 5/slot 1 | 20 (94/94) | 644 (94/94) | 157,259 (86/97) |
+
+**Clear-margin probe.** Counts are strong / graded / carried (the 62 carried neighbours are a subset of
+the 110). Broad and filtered counts agreed where both were run. When any plants were found, their
+witness distances put them in the exact planted order.
+
+| Pieces (clustered background) | Bare HNSW | Logical picks | Final witnesses |
+|---|---|---|---|
+| 20,188 (broad) | 10/10 · 100/100 · 62/62 | 10/10 · 100/100 · 62/62 | 10/10 · 100/100 · 62/62 |
+| 200,704 (broad and filtered) | 0/10 · 0/100 · 0/62 | 0/10 · 0/100 · 0/62 | 0/10 · 0/100 · 0/62 |
+| 999,992 (broad and filtered) | 10/10 · 100/100 · 62/62 | 10/10 · 100/100 · 62/62 | 10/10 · 100/100 · 62/62 |
+
+At 200,704 even the broad window's best cosine was only 0.072, versus 0.99 for the best plant. Recall
+was not monotone in corpus size. A margin constrains exact order, not whether the graph visits the
+neighbourhood. These observations are not test thresholds or a reason to enable ANN. Before opting in,
+measure recall and latency against exact rank on representative queries, scopes and index builds, and
+choose the acceptable trade-off. The count, exact rescoring and short-window retry do not detect a
+full window of distant neighbours.
 
 `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestRankAdmissionMeasurement load` loads an isolated fixture through the adapter. Use a fresh cluster you own, pointed to by `CHRONICLE_TEST_JDBC`, inside `nix develop .#chronicle`. On each revision, run the same main with `measure <existing-run-dir>` against the unchanged fixture for the broad and selective Reader queries, warm adapter timings and `EXPLAIN (ANALYZE, BUFFERS)` text. The plans and timings are observations, not test thresholds.
 
