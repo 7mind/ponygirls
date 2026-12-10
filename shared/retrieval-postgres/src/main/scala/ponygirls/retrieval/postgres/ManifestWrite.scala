@@ -5,6 +5,7 @@ import java.util.UUID
 import ponygirls.auth.{IndexingPolicy,IndexingPreferenceSql,IndexingService}
 import ponygirls.retrieval.*
 import ponygirls.retrieval.lexical.LexicalRule
+import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.util.control.NonFatal
 
 private[postgres] object ManifestWrite {
@@ -50,13 +51,18 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   import ManifestWrite.*
 
   private def mutation[A](run: => A): A = {
+    check(c.getTransactionIsolation==Connection.TRANSACTION_READ_COMMITTED,"config","manifest writes require read committed")
     index.checkManifest(c,true)
     val point=c.setSavepoint()
     try { val result=run; c.releaseSavepoint(point); result }
     catch {
       case NonFatal(error) =>
-        c.rollback(point); c.releaseSavepoint(point)
+        try { c.rollback(point); c.releaseSavepoint(point) } catch { case NonFatal(cleanup) => error.addSuppressed(cleanup) }
         error match {
+          case e: SQLException if Set("40001","40P01","55P03")(e.getSQLState) => throw StorageFailure(StorageFailureClass.ConflictWithWriter,Some(e))
+          case e: SQLException if e.getSQLState=="25P03" => throw StorageFailure(StorageFailureClass.UnitTooLong,Some(e))
+          case e: SQLException if e.getSQLState=="57014" && e.getMessage.contains("statement timeout") =>
+            throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
           case e: SQLException if e.getSQLState==CapacityState => throw RetrievalError.unavailable(UnavailableReason.CapacityExceeded)
           case e => throw e
         }
@@ -64,7 +70,8 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   }
   private def subject(raw: String): String = {
     val id=source(raw)
-    exec(c,"SELECT pg_advisory_xact_lock(hashtextextended(?,?))",ns+":"+id,SourceGuardSeed)
+    val acquired=one(c,"SELECT pg_try_advisory_xact_lock(hashtextextended(?,?))",ns+":"+id,SourceGuardSeed)(_.getBoolean(1)).get
+    if(!acquired) throw StorageFailure(StorageFailureClass.ConflictWithWriter,None)
     id
   }
   def incarnation(id: String): Incarnation = {
@@ -317,7 +324,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
   private def putDescription(id: String,epoch: Long,root: String,expected: Int,h: ManifestDescription,
     request: Option[(String,Array[Byte])],policyEpoch: Long): Unit = {
     exec(c,"""INSERT INTO pony_retrieval_mf_descriptions(namespace,root,source_id,epoch,request_key,spec,policy_epoch,pair_count,
-      audience,eligible,archived,expires_at) VALUES(?,?,?,?,NULLIF(?,''),?,?,?,string_to_array(?,','),?,?,NULLIF(?,'')::numeric)""",
+      audience,eligible,archived,expires_at) VALUES(?,?,?,?,NULLIF(?,''),?,?,?,array_replace(string_to_array(?,','),'~',''),?,?,NULLIF(?,'')::numeric)""",
       ns,root,id,epoch,request.fold("")(_._1),request.fold(Array.emptyByteArray)(_._2),policyEpoch,expected,
       audience(h.audience),h.eligible,h.archived,expiry(h.expiresAt))
     ()
@@ -403,7 +410,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
     val id=subject(raw)
     current(id).foreach { previous =>
       if(!expected.fold(_==previous.pin.pin.version,_==previous.pin)) conflict
-      val before=one(c,"""SELECT array_to_string(audience,',')= ? AND eligible=? AND archived=? AND
+      val before=one(c,"""SELECT array_to_string(array_replace(audience,'','~'),',')= ? AND eligible=? AND archived=? AND
         expires_at IS NOT DISTINCT FROM NULLIF(?,'')::numeric,next FROM pony_retrieval_mf_descriptions WHERE namespace=? AND root=?""",
         audience(prepared.audience),prepared.eligible,prepared.archived,expiry(prepared.expiresAt),ns,previous.pin.metadataRevision)(
         r => r.getBoolean(1) -> r.getInt(2)).get
@@ -530,6 +537,7 @@ private[postgres] final class ManifestWrite(c: Connection,index: PostgresRetriev
                   exec(c,"DELETE FROM pony_retrieval_mf_pair_pages WHERE namespace=? AND root=? AND first=?",ns,item,first)
                   enqueue(kind,id,epoch,item)
                 case None =>
+                  exec(c,"DELETE FROM pony_retrieval_mf_descriptions WHERE namespace=? AND root=? AND retired AND request_key IS NULL",ns,item)
                   exec(c,"""UPDATE pony_retrieval_mf_descriptions SET drained=true,spec=NULL,audience='{}',expires_at=NULL,assigned=NULL
                     WHERE namespace=? AND root=? AND retired""",ns,item)
               }

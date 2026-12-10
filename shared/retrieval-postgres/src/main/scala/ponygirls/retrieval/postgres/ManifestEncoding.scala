@@ -101,7 +101,7 @@ private[postgres] object ManifestEncoding {
     .fold(_ => throw new IllegalStateException("invalid stored manifest encoding"),identity)
   def encode(j: Json): Array[Byte] = bytes(j.noSpaces)
   def header(j: Json): Array[Byte] = { val data=encode(j); capacity(data.length<=HeaderBytes); data }
-  def audience(value: Set[String]): String = value.iterator.map(key).toList.sorted.mkString(",")
+  def audience(value: Set[String]): String = value.iterator.map(s => if(s.isEmpty) "~" else key(s)).toList.sorted.mkString(",")
   def expiry(value: Option[EpochSeconds]): String = value.fold("")(_.value.bigDecimal.toPlainString)
   def offered(v: Option[List[Double]]): Array[Byte] = {
     val b=ByteBuffer.allocate(v.fold(0)(_.size*java.lang.Double.BYTES))

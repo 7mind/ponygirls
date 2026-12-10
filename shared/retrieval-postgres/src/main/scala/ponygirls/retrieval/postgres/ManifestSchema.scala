@@ -4,7 +4,7 @@ private[postgres] object ManifestSchema {
   val ddl = """
 CREATE TABLE pony_retrieval_mf_lives (
   namespace text NOT NULL, source_id text NOT NULL, epoch bigint NOT NULL, live boolean NOT NULL,
-  PRIMARY KEY(namespace,source_id)
+  PRIMARY KEY(namespace,source_id), FOREIGN KEY(namespace) REFERENCES pony_retrieval_lex_rules(namespace)
 );
 CREATE TABLE pony_retrieval_mf_versions (
   namespace text NOT NULL, source_id text NOT NULL, epoch bigint NOT NULL, version_key text NOT NULL,
@@ -80,11 +80,6 @@ CREATE VIEW pony_retrieval_mf_read_sources AS
   SELECT h.namespace,h.source_id AS id,h.version,h.token AS head_generation,h.token AS published,
     h.owner_keys,h.root,h.chunk_count,h.profile,h.space,false AS head_parked,d.eligible,d.archived,d.expires_at,d.audience
   FROM pony_retrieval_mf_heads h JOIN pony_retrieval_mf_descriptions d ON d.namespace=h.namespace AND d.root=h.root;
-CREATE VIEW pony_retrieval_mf_read_attributes AS
-  SELECT h.namespace,h.source_id,p.key,p.value
-  FROM pony_retrieval_mf_heads h JOIN pony_retrieval_mf_pairs p ON p.namespace=h.namespace AND p.root=h.root;
-CREATE VIEW pony_retrieval_mf_read_audience AS
-  SELECT h.namespace,h.id AS source_id,label.principal FROM pony_retrieval_mf_read_sources h CROSS JOIN LATERAL unnest(h.audience) label(principal);
 CREATE VIEW pony_retrieval_mf_read_source_admission AS
   SELECT namespace,source_id,admission_owner AS account FROM pony_retrieval_mf_heads WHERE admission_owner IS NOT NULL;
 CREATE VIEW pony_retrieval_mf_read_generations AS

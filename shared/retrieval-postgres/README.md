@@ -1,13 +1,88 @@
 # Transactional PostgreSQL retrieval
 
 `ponygirls.retrieval.postgres.PostgresRetrieval(namespace,profile: Option[RetrievalProfile])`. The constructors that take a `SemanticScan` name how the semantic leg chooses its candidates: `Adaptive(exactScanChunks)` is the behaviour described under "Worker and queries" (Haystack and Manure name `Adaptive(PostgresCandidatePolicy.exactScanChunks)`); `Exact` always ranks by the exact scan over the chunks in the query's scope, so that no row outside it chooses the path or takes part in an index walk (Blabber, whose hidden rows are other accounts' direct messages). The constructors without it are `Adaptive` with `PostgresCandidatePolicy.exactScanChunks` unless they take `exactScanChunks`.
-Each connection-level operation requires a caller-owned **non-autocommit** `Connection`; none commits or opens a transaction. Initialize with `initialize(c)`. Namespace is bound data, not an SQL identifier. Library migrations and tables are `pony_retrieval_*`; `pony_retrieval_migrations` holds one checksummed row per version (v1 tables, v2 job back-off, v3 indexing-policy attribution, raw parking and claim epoch, v4 the ledger of adopted manifests, v5 the models' readings, v6 the lexical rule and positional postings). `PostgresRetrieval.migrate(c)` applies the migrations without an index and without a profile ("The ledger of adopted manifests" below).
+Each connection-level operation requires a caller-owned **non-autocommit** `Connection`; none commits or opens a transaction. Initialize with `initialize(c)`. Namespace is bound data, not an SQL identifier. Library migrations and tables are `pony_retrieval_*`; `pony_retrieval_migrations` holds one checksummed row per version (v1 tables, v2 job back-off, v3 indexing-policy attribution, raw parking and claim epoch, v4 the ledger of adopted manifests, v5 the models' readings, v6 the lexical rule and positional postings, v7 scope, v8 staged versions). `PostgresRetrieval.migrate(c)` applies the migrations without an index and without a profile ("The ledger of adopted manifests" below).
 
 It is the PostgreSQL implementation of the backend-neutral port `ponygirls.retrieval.RetrievalUnit` (`shared/retrieval-core`, where the guarantees, limits and refusals are stated): `on(c): RetrievalUnit` is the index inside the caller's transaction, each call the method of the same name on `c`; `reads(c): RetrievalReads` is the same for a transaction of the caller that only reads, a view without the calls that write. A service's PostgreSQL storage adapter calls either form inside its own transaction; nothing outside such adapters and wiring refers to this package. `units(transactions: RetrievalTransactions): RetrievalStore` is the index for code that runs units of work of its own (`shared/model-http`: the indexing worker): each unit is one transaction of `transactions`, whose `transaction[A](Connection => A): IO[A]` commits when the function returns and rolls back when it throws; its `failureCode` is the code of a `JdbcFailure` or a `RuntimeFailure`, and of a `StorageFailure`'s class. A unit that only reads (`read`) is a transaction of `transactions` like any other, under read committed: each statement reads the state at its own start, so the calls of one such unit can see different states; `search` and both `visible` are one statement each, and `accepted` and `requireCurrent` lock the source and the job they read until the transaction ends, so they wait for a transaction that writes those rows, and it for them. This adapter classifies no failure: a failure of `transactions` leaves the outcome of a unit that writes unknown, as the port states for a failure without a class. The in-memory implementation of the port is `ponygirls.retrieval.MemoryRetrieval`; the suites of this module that state the port's behaviour run on both (below).
 
 Authoritative source writes must call `put(c, SourceProjection(...))` in the **same** transaction; delete uses `remove(c,id)`. `remove` hides the source and keeps its source row, attributes, generations, jobs and accepted vectors. `purge(c,id)` deletes every row derived from the source in every `pony_retrieval_*` table that holds rows of a source (source, audience, attributes, head and parked chunks, jobs, their accepted vectors, generations and their chunks) and nothing of another source or namespace; it is idempotent. `purgeAll(c,ids)` is `purge` of each id in order: the statements `purge` runs, for each id, and no other. `purge` locks the source row first, like every writer: a worker transaction holding that lock commits first and its rows are deleted, and every later call of a claim for the source (`accepted`, `accept`, `renew`, `publish`) is refused as `stale-claim` (`fail` returns `None`). A later `put` of the same id is a new source, under any version. ALL eligibility/archive/audience changes must update that projection transactionally. Audience is live library policy, not cached allowed source IDs: a query is matched by the intersection of the stored audience with its `principals`, inside every candidate leg, count, `pending` and `visible`; app authenticates/revokes principals before queries. Chronicle does not use these ACL rows: its live owner/group SQL is retained.
 
 Raw IDs/versions are reversible encoded keys (base64url, without padding); score and distance ties compare these keys in `C` collation, then the projection ordinal; due jobs use the key order under the database's collation (`C` in the services); raw content/provenance/attribute values use UTF8 bytes, including NUL. The lexical rule treats stored NUL as a separator; NUL in any search text is `invalid` after mode/vector admission. No original text is discarded. Exact `numeric` expiry is compared to caller-bound `query.now` before candidate limits/counts; never timestamptz-rounded. Both are within `EpochSeconds`' bounds (38 digits on each side of the decimal point), checked before any statement: `put`, `search` and both `visible` refuse a value outside as `invalid`, where `numeric` itself would hold far more digits. A source id has at most 8 192 bytes, checked before any statement as well; what PostgreSQL holds of an id within that bound is under "The bound of a source id".
+
+## Staged retrieval versions (v8)
+
+Construct a handle with `PostgresRetrieval.manifest(namespace, profile, candidatesPerLeg, indexing)`.
+Migration 8 creates empty `pony_retrieval_mf_*` relations, indexes and views and appends its ledger row.
+The foreign key takes a DDL lock on the lexical marker table; no Direct relation is scanned, backfilled or rewritten.
+Manifest binds layout in the existing lexical marker (a distinct rule-name discriminator), including for an already-open
+Direct handle. Both layouts keep the same statements for admission account and group facts; these facts neither bind nor
+check a layout. Every ordinary Direct read uses the same SQL, marker lookup and relations as before; no Manifest
+lookup, join, count or vector index is added.
+
+A live incarnation and separate anti-replay version identity fence stage attempts. Each whole leaf writes one
+part header, one `(logical first, count, origin part, part first=0)` range and one row per piece: ID, body, raw
+segments, provenance, positional postings, optional stored vector, and original offered vector bits for exact replay.
+Seal independently checks one range (actual content chain, lexical evidence, exact IDs and stored vectors) and adds
+one exact ID/ordinal entry per piece. Metadata and pair order are validated on bounded page append; seal checks the
+completed root's coverage. There is only one scoring vector: Float32 rounds the binary64 offer to nearest binary32,
+ties to even, and Float16 stores exactly widened half components in pgvector. No normalization or score surrogate is
+stored. Search uses pgvector exact scan; rank sums products and norms in float8, as the Direct rank SQL does.
+Direct's existing decimal-to-vector conversion is unchanged, so midpoint near-ties can differ.
+
+`PostgresRetrieval.joint(c, participants)(j => ...)` uses the caller's non-autocommit, **READ COMMITTED** transaction.
+Get each participating `RetrievalUnit` from `j.view(index)`. Run the final guarded service/lease update **inside** the
+scope and throw if it did not match. Make the scope's exit the transaction's exit: don't catch or run other code between
+them. A failed view call dooms the scope; it raises at exit even when the body catches it. The caller rolls back the
+transaction, including all index and service rows. Individual Manifest mutations also undo partial changes to their
+own savepoint. `on(c)` can prepare or read; install, prepared refresh and purge outside a joint scope refuse `config`.
+`units(transactions)` creates a single-index scope. A lost commit response is reconciled with the same incarnation,
+token, cursor or install receipt, not a new switch.
+
+Acquire service authority/source and lease guards in the caller's common order **before** its index calls; the trusted
+probe only rechecks guarded state (including lease time). Within the adapter use the shared marker, then the incarnation
+advisory guard, then the current head/attempt and shared indexing owner guards in key order. Manifest never waits for a
+competing incarnation guard (another-writer refusal), and Direct's marker → source row → owner guards → job order
+never takes a Manifest guard. Readers take no writer guards. Preference-only writers take the owner guard without a
+retrieval lock. The collector serializes on its own checkpoint and works only on retired/detached data; its reachability
+check cannot race a new pin in the whole-only implementation. PostgreSQL MVCC preserves already-open snapshots.
+Fence out old executables and revoke credentials that bypass the authority protocol before enabling Manifest.
+
+Reads scope the current head/root first (including empty heads); then use its flat ranges and range-local origin offsets
+for pieces, with no ancestry. Only compatible, consented vector installs serve ordinary vector search, with `pending=0`.
+Publication membership and metadata include WordsOnly/incompatible installs under live consent. `Completed` rank
+counts compatible pieces independently of the payload join. `visible(hit)` checks the actual named pin, binding and
+content with an exact ID lookup and a logical predecessor seek. Maintenance head seek uses raw unsigned UTF-8 bytes,
+and maintenance sampling independently rehashes actual pieces. Values/facets and point source visibility do not expand
+pieces. Revalidate a selection if its snapshot is lost.
+
+| Unit | Adapter admission and work bound |
+|---|---|
+| Header | 256 KiB UTF-8 JSON per stage or description spec; 256 owners per stage (guard count); chunk IDs up to 1,024 raw bytes for the exact ID index. Versions/requests have no source-ID limit; their full values are charged to the header. |
+| Append | One leaf: at most 1,024 pieces and 8 MiB each of raw and prepared charge. Prepared charge is JDBC value bytes (UTF-8/text, binary arrays, vector text and offered binary64 bits) plus 128 B/piece and framing. One part/range and a stage update besides the piece rows. |
+| Seal | One such leaf, at most 1,024 exact ID inserts and one checkpoint update. The complete root/count check reads no pairs. |
+| Description page | At most 1,024 pairs and 8 MiB key/value UTF-8 plus 128 B/pair; one page/address and one progress update. Order check also reads the previous last pair, at most one page's byte bound. Inline describe instead costs its submitted metadata. |
+| Joint switch | Reserve up to 8 operations per each of up to 8 declared namespaces at scope entry; at most 8 root/receipt/retirement/queue row changes per operation (512 for the whole reservation), indexed root/guard lookups, and at most 256 owner checks/locks per operation. The scope admits its whole reservation before executing the body and refuses an excess operation before its first write. Caller rows are not metered by the index. |
+| Collector | One discovery/header step or one leaf/page: at most 1,024 payload or pair rows, 1,024 verified IDs, and a fixed number of range/header/queue/checkpoint rows. Each leaf/page's stored data was admitted at 8 MiB. Purge enqueues old-incarnation discovery, not a list of stages. Physical deletion waits for collection and MVCC vacuum; there is no wall-clock reclamation SLA. |
+| Maintenance reads | At most 1,024 heads per seek (including each selected head's full metadata), or 1,024 logical pieces per sample with 8 MiB of raw fields, offer and stored-vector charge before result delivery. Positional evidence is regenerated and checked, with size bounded by the staged leaf limits. |
+
+An over-budget legal header/leaf/page/scope, or PostgreSQL's physical B-tree tuple/datum capacity, refuses
+`unavailable/capacity-exceeded`, not a truncated answer. The incarnation/source indexes still have PostgreSQL's
+2,704 B B-tree entry limit on the pinned build; valid 8,192 B source keys need not fit after compression. The port's
+logical count cap remains 100,000 (`invalid` above it). PostgreSQL imposes no combined byte or change-count quota
+of its own; its role timeouts still apply (`nix/tests/shared-postgres.nix`: statement 1,000 ms, lock 250 ms, idle in
+transaction 1,000 ms). These budgets are logical input charges, not WAL/latency/TOAST measurements.
+
+For T4D's largest observed shape (80,096 pieces), take its synthetic 1,300/220/80-byte, three-segment profile
+with empty body and 768 components. With repeated `alpha` terms, 64-byte IDs, short provenance and `0.125`
+components, the charge above is below 18 KiB/piece (6 KiB offered bits, about 4.5 KiB vector text, 1.6 KiB raw
+segments, about 4.2 KiB positions plus framing). At 400 pieces/leaf this is below 7.04 MiB/leaf versus 8 MiB,
+201 appends and 201 seals, plus creation, metadata/stage begin and install (406 units, plus one per metadata
+page). This is arithmetic on a representative synthetic shape, not an observed production limit: less repetitive
+postings, wider vectors/segments or metadata require charging the actual part and reducing its size as needed.
+
+Carried ranges are not implemented yet: nonempty parent and carried append refuse without a write. The next unit
+adds a temporary parent pin and offset translation at append, origin reachability under GC, and sealed/reclaimed
+ranges that can name someone else's part; existing whole identity slices need no rewrite.
 
 ## Lexical layout (v6)
 

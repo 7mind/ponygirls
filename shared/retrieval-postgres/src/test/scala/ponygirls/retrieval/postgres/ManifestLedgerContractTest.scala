@@ -95,7 +95,7 @@ class PostgresManifestLedgerContractTest extends ManifestLedgerContractTest {
     5 -> "32ec4ad332a8649bf9ffeb5d538033d486bceb6d88d639cdf190c11d6601c052",
     6 -> "fc729f4f5f85a9e2bade9f080b073bf4f602f22b0c243bbe5d9304b44a0a0463",
     7 -> "c094cd9783b752b99f01fe13b5662252fb7e9abf47d7e6740d536d6986c1a02a",
-    8 -> "b502604e1c913441c7433db2f3c4b4d2e6ef87b1217daefc6a49e0602d55fc6e")
+    8 -> "4903ae1eeff9b07fb99c6cd56a0d91fac3f137daa404cfca79c2dedca089d12f")
 
   test("ML: the text of each migration has the SHA-256 that databases recorded when they applied it, and the migrations are these eight in their order") {
     assertEquals(Schema.migrations.map((version,ddl) => version -> RetrievalChecks.hash(ddl)),applied)

@@ -547,6 +547,8 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val advancedAdmission=if(scoped.isEmpty) "" else " AND ch.source_id IN (SELECT id FROM scoped)"
       val publishedChunks=scopedChunks(chunkTable,"lookup.generation=s.published AND lookup.source_id=s.id")
       val base=s"ch.namespace=? AND vector_dims(ch.embedding)=${p.space.dimensions} AND ch.profile=? AND $authorized$advancedAdmission"
+      val storedBinding=if(isManifest) s" AND ch.space=? AND vector_dims(ch.embedding)=${p.space.dimensions}" else ""
+      val storedArgs=Option.when(isManifest)(p.space.id).toList
       val baseArgs=List[Value](ns,p.id)++scopeArgs
       // A chunk of the profile has the profile's dimensions (`accept` takes no other vector for a job of the profile,
       // `publish` writes a job's accepted vectors under it): the count is `base` without the test that the partial
@@ -568,7 +570,7 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val originalQuery="(SELECT v FROM wanted)"
       def exactLeg(when: String): RetrievalPlan = {
         val from=if(scoped.isEmpty) s"$chunkTable ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation" else publishedChunks
-        RetrievalPlan(s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding <=> $originalQuery AS distance FROM $from WHERE ch.namespace=? AND ch.profile=? AND $scope$publication$when${if(isManifest) s" AND ch.space='${p.space.id}' AND vector_dims(ch.embedding)=${p.space.dimensions}" else ""}""",List[Value](ns,p.id)++scopeArgs)
+        RetrievalPlan(s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding <=> $originalQuery AS distance FROM $from WHERE ch.namespace=? AND ch.profile=? AND $scope$publication$when$storedBinding""",List[Value](ns,p.id)++scopeArgs++storedArgs)
       }
       def approximateLeg(when: String): RetrievalPlan = {
         val fetched=candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate
@@ -589,12 +591,12 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val (legs,legArgs)=program.filter(_.positive) match {
         case Some(word) =>
           val (from,predicate)=if(scoped.isEmpty) ("pony_retrieval_chunks ch",base)
-            else (publishedChunks,s"ch.namespace=? AND ch.profile=?$publication")
+            else (publishedChunks,s"ch.namespace=? AND ch.profile=?$publication$storedBinding")
           val leg=s""",matched AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,${evaluation.sql} AS credit
             FROM $from WHERE $predicate AND ${word.narrow.sql}),
             lexical AS(SELECT id FROM matched WHERE credit>0 ORDER BY credit DESC,source_id,ordinal LIMIT $candidatesPerLeg),
             candidates AS(SELECT id FROM ann UNION SELECT id FROM lexical)"""
-          (leg,evaluation.args++baseArgs++word.narrow.args)
+          (leg,evaluation.args++baseArgs++storedArgs++word.narrow.args)
         case None => (",candidates AS(SELECT id FROM ann)",Nil)
       }
       val ranked=s""",ranked AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,g.version,ch.generation,ch.profile,g.space,
