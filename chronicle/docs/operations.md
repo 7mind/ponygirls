@@ -3757,8 +3757,9 @@ run" or "a run" without one of the two names is of an earlier run.
     scope holds that has the admitted sessions; and the check that precedes every search in those two
     modes (whether a session that the index shows the reader is *pending* after a change of the embedding
     model: "What a reader is answered" above) still asks the owner's conditions once a source.
-    Under a filter and without a scope the count and the exact pass hold that relation, with the filter. The
-    statement of a walk there executes it in no semantic search, and in a hybrid search only for a text whose
+    Under a filter and without a scope the count and the exact pass of `search_sessions` hold that relation, with
+    the filter. The
+    statement of its walk there executes it in no semantic search, and in a hybrid search only for a text whose
     words together more than 10,000 word lists hold, or that has no indexable part: each row that the walk is
     given is tested itself, as said above. In the hybrid mode, where the typed text still has a word after its
     normalization and the walk has
@@ -3770,6 +3771,13 @@ run" or "a run" without one of the two names is of an earlier run.
     two ways; the relation is not executed. Where more lists hold them, or the text has no indexable part, the
     statement builds the relation and reads in one of the two ways over it: through the word index with a test of
     each list row against the relation's ids, or through both indexes for the relation's sessions.
+    A clause of a dashboard Search that is answered by clauses (`CONTRACT.md`, "Search by clauses") is answered
+    by the statements of the same retrieval over the sessions that pass its fields, and what the statement of its
+    walk holds depends on its fields: without a field the list of ids, as that of `search_sessions`; under a field the
+    clause's own relation of the sessions that pass its fields, which every statement of the clause then holds:
+    the statement of its walk asks that relation's ids for the session of each row that the walk is given, where
+    that of `search_sessions` tests the row itself, and in the hybrid mode its word leg reads the word lists in
+    one of the two ways over the relation, with no bounded read of the word index before.
     The list's sessions are those of the relation without a filter and a scope in every state in which each
     published generation that is set names a row of the generations, which every writer of the server keeps; the
     pointer itself has no constraint. In the
