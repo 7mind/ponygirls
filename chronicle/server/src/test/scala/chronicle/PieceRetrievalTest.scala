@@ -412,23 +412,24 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       "a project and a branch" -> admission(s,"b",none.copy(project=Some("main"),gitBranch=Some("no such branch"))),"a scope" -> admission(s,"a",none,scope),"a scope and a filter" -> admission(s,"a",project("main"),scope))
   }
   /** What the case of W-4 (8) pins of `admissions`: for each ranking or budget and each admission, one digest of
-    * the count and of the statements of every text of the case in every way, texts and arguments. */
-  private def pinnedBuilds(s: PostgresStore,admissions: List[(String,Admission)]): List[(String,String)] = {
+    * the count and of the statements of every text of the case in every way that is `taken`, texts and arguments;
+    * that case takes every way. */
+  private def pinnedBuilds(s: PostgresStore,admissions: List[(String,Admission)],taken: VectorWay => Boolean): List[(String,String)] = {
     val vectors=stored(s)
     val texts=List("semantic" -> semantic,"hybrid, no word" -> wordless,"hybrid, a word" -> hybrid("half"),"hybrid, a negated word beside one" -> hybrid("needle -half"),"hybrid, a phrase" -> hybrid("\"amber lantern\""),
       "hybrid, no indexable part" -> hybrid("-needle"),"hybrid, two exclusions" -> PieceText(SearchMode.Hybrid,east,Some(words("half")),WordReach.Embedded,List(words("tenth"),words("the"))),
       "semantic, an exclusion" -> PieceText(SearchMode.Semantic,east,None,WordReach.Embedded,List(words("tenth"))))
     val modules=List("the product's" -> retrieval(s),"the bound 3" -> retrieval(s,bounded(3)),"the largest bound" -> retrieval(s,bounded(Int.MaxValue)),"an exact bound of 5000" -> retrieval(s,budget=SemanticLegBudget.production.copy(exactScanChunks=5000)))
     for((ranking,module) <- modules; (admitted,built) <- admissions) yield {
-      val ways=VectorWay.values.toList.filter(way => way!=VectorWay.Scope || built.scope.isDefined)
+      val ways=VectorWay.values.toList.filter(way => (way!=VectorWay.Scope || built.scope.isDefined) && taken(way))
       val statements=module.count(built,vectors) :: (for((_,text) <- texts; way <- ways) yield module.candidates(built,text,vectors,way))
       s"$ranking, $admitted" -> digest(SearchStatement(statements.map(_.sql).mkString("\u0002"),statements.flatMap(_.args)))
     }
   }
   test("specified: unit W, W-4 (8): what the retrieval builds under today's reach of the word leg is what it built before the reach had a name: the text and the arguments of the count and of each way's statement, for each kind of admission and of text that this suite's cases build, pinned by their digests") {
-    PostgresAdapter.database(Fixtures.config(),form) { s => assertEquals(pinnedBuilds(s,pinnedAdmissions(s)),PieceRetrievalPins.embedded(form)) }
+    PostgresAdapter.database(Fixtures.config(),form) { s => assertEquals(pinnedBuilds(s,pinnedAdmissions(s),_ => true),PieceRetrievalPins.embedded(form)) }
   }
-  test("specified: unit WF (the wide filter), the member: an admission has the select of its relation for one session exactly where a filter restricts and no scope does; and for an admission that has none the retrieval builds what it built before the unit, under a filter too: the text and the arguments of the count and of each way's statement, for each kind of admission and of text of the case of W-4 (8), by the digests that case held before the unit") {
+  test("specified: unit WF (the wide filter), the member: an admission has the select of its relation for one session exactly where a filter restricts and no scope does; and for an admission that has none the retrieval builds what it built before the unit, under a filter too: the text and the arguments of the count and of each way's statement, for each kind of admission and of text of the case of W-4 (8), by the digests that case held before the unit; with the member, the count and the statements of way Sessions are those without it") {
     PostgresAdapter.database(Fixtures.config(),form) { s =>
       val admissions=pinnedAdmissions(s)
       for((label,built) <- admissions) assertEquals(built.session.isDefined,built.filtered && built.scope.isEmpty,label)
@@ -439,7 +440,11 @@ abstract class PieceRetrievalCases(form: SpaceForm) extends munit.FunSuite {
       // statement is what the member brings and nothing else: with the member not given, each digest of an
       // admission under a filter without a scope is the one that stood before the unit
       // (PieceRetrievalPins.byRelation).
-      assertEquals(pinnedBuilds(s,admissions.collect { case (label,built) if built.session.isDefined => label -> built.copy(session=None) }),PieceRetrievalPins.byRelation(form))
+      val (under,bare)=(admissions.filter((_,built) => built.session.isDefined),admissions.collect { case (label,built) if built.session.isDefined => label -> built.copy(session=None) })
+      assertEquals(pinnedBuilds(s,bare,_ => true),PieceRetrievalPins.byRelation(form))
+      // And the member changes the statements of way Index alone: the count and every statement of way Sessions of
+      // an admission that has it are, texts and arguments, those of the same admission without it.
+      assertEquals(pinnedBuilds(s,under,_!=VectorWay.Index),pinnedBuilds(s,bare,_!=VectorWay.Index))
       // The one statement of this kind that another suite pins, by the digest of its text: the agents' statement of
       // a hybrid text of one word under a project, a tag and a date, of the form `piece` ("few, hybrid" of
       // SearchManyMatchesTest). With the member it has that case's digest of today, without it the digest that
