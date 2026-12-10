@@ -70,6 +70,9 @@ private[retrieval] trait Backend {
   def manifestCapabilities: ManifestCapabilities
   def manifestFixture(profile: RetrievalProfile,window: Int,initial: ManifestCallerRows): ManifestFixture =
     throw RetrievalError.unavailable(UnavailableReason.ManifestNotImplemented)
+  /** A profileless Manifest view of a namespace already opened by the admission readback case. */
+  def admissionManifest(namespace: String): RetrievalStore =
+    throw RetrievalError.unavailable(UnavailableReason.AdmissionReadbackNotImplemented)
   /** An index of `namespace` over the backend's rows, with its ranking window; account-controlled under `policy` when given. */
   def index(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): RetrievalStore
   /** The account's own choice, as its account plane sets it under `policy`. */
@@ -157,6 +160,8 @@ private[retrieval] final class MemoryBackend extends Backend {
     } },rows,() => now())
   def index(namespace: String,profile: Option[RetrievalProfile],candidatesPerLeg: Int,policy: Option[IndexingPolicy]): RetrievalStore =
     RetrievalStore.memory(memory(namespace,profile,candidatesPerLeg,policy))
+  override def admissionManifest(namespace: String): RetrievalStore =
+    RetrievalStore.memory(MemoryRetrieval.manifest(namespace,None,CandidatePolicy.candidatesPerLeg,rows,() => now(),None))
   /** Nothing bounds the in-memory probe: `deadline` has nothing to end. */
   def probe(namespace: String,profile: Option[RetrievalProfile],policy: Option[IndexingPolicy],clock: IO[Instant],deadline: FiniteDuration): IndexProbe =
     IndexProbe.memory(memory(namespace,profile,CandidatePolicy.candidatesPerLeg,policy),clock)
@@ -338,6 +343,7 @@ private[retrieval] abstract class BackendSuite extends munit.FunSuite {
   /** The backend of a case; rows of its own at each call where the implementation has them to give. */
   protected def backend(): Backend
   protected def manifestCapabilities: ManifestCapabilities = ManifestCapabilities.Neither
+  protected def admissionReadback: Boolean = false
   // PostgreSQL and MongoDB route even the inherited E13 refusal through their joint scope.
   protected def unbuiltRestoreDoomsJoint: Boolean = false
   protected def fixture(profile: Option[RetrievalProfile],candidatesPerLeg: Int): IndexFixture = new IndexFixture(backend(),profile,candidatesPerLeg)
@@ -358,6 +364,7 @@ private[retrieval] object BackendSuite {
   val ByCall=" [claimed by the store's own call]"
 }
 private[retrieval] trait OnMemory extends BackendSuite {
+  override protected def admissionReadback: Boolean = true
   override protected def manifestCapabilities: ManifestCapabilities = MemoryBackend.capabilities
   protected def backend(): Backend = new MemoryBackend
 }

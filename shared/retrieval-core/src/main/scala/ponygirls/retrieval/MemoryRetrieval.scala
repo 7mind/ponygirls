@@ -2,6 +2,7 @@ package ponygirls.retrieval
 
 import io.circe.Json
 import java.math.{MathContext,RoundingMode}
+import java.nio.charset.StandardCharsets.UTF_8
 import java.time.Instant
 import java.time.temporal.ChronoUnit
 import java.util.UUID
@@ -69,8 +70,8 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
 
   /** Runs `work` as one unit of work: alone, on the rows as the units before it left them; they change only when it
     * returns. A unit inside another unit of the same rows is refused. */
-  def unit[A](work: RetrievalUnit => A): A = if(layout==RetrievalLayout.Direct) rows.direct(namespace) { before =>
-    val view=new View(before,indexing,() => ())
+  def unit[A](work: RetrievalUnit => A): A = if(layout==RetrievalLayout.Direct) rows.direct(namespace) { (before,binding) =>
+    val view=new View(before,indexing,binding)
     val result=work(view)
     (view.rows,result)
   } else rows.unit(joint => work(joint.view(this)))
@@ -78,7 +79,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
     * rows as the units before it left them, and it leaves them as they were. Here it waits for the unit that is running
     * and the next one waits for it; inside another unit of the same rows it is refused. */
   def read[A](work: RetrievalReads => A): A = if(layout==RetrievalLayout.Direct)
-    rows.direct(namespace)(before => (before,work(new View(before,indexing,() => ()))))
+    rows.direct(namespace)((before,binding) => (before,work(new View(before,indexing,binding))))
   else rows.unit(joint => work(joint.inspect(this)))
   /** The state of the index at `now`, for the models' readings ([[IndexState]]), read as one unit of work that only
     * reads. It is no call of the port: the index's probe is each store's own, and the three stores have it under
@@ -122,7 +123,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
       }
       IndexState(sources,embedded,sources-embedded-failed,failed)
     }
-    rows.direct(namespace)(before => (before,assess(before)))
+    rows.direct(namespace) { (before,binding) => binding(); (before,assess(before)) }
   }
 
   private def rankingLimit(mode: RetrievalMode): Int = if(mode==RetrievalMode.Hybrid) candidatesPerLeg*2 else candidatesPerLeg
@@ -142,13 +143,16 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
   private final class View(var rows: Namespace,indexing: Option[IndexingAllowance],binding: () => Unit) extends RetrievalUnit {
     override def layout: RetrievalLayout = MemoryRetrieval.this.layout
     private def isManifest: Boolean = layout==RetrievalLayout.Manifest
-    private def direct(): Unit = RetrievalChecks(!isManifest,"config","operation requires Direct retrieval layout")
+    private def direct(): Unit = {
+      RetrievalChecks(!isManifest,"config","operation requires Direct retrieval layout")
+      binding()
+    }
     private def manifest: MemoryManifest.State = {
       RetrievalChecks(isManifest,"config","operation requires Manifest retrieval layout")
+      binding()
       rows.manifest.getOrElse(MemoryManifest.empty)
     }
     private def staged[A](work: MemoryManifest.Write => A): A = {
-      binding()
       val before=manifest
       val write=new MemoryManifest.Write(before,namespace,profile,indexing,clock,() => newId())
       val result=work(write)
@@ -165,7 +169,6 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
     override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = manifest.records(after,limit)
     override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = manifest.sample(id,pin,first,count)
     override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors = {
-      binding()
       val state=manifest
       val time=deadline.start()
       time.run(state.published(namespace,id,pin,first,count,time,proof))
@@ -271,6 +274,24 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
         source.expiresAt.forall(_.value>scope.now.value) && scope.among.forall(_.values(id)) && admitted(source) &&
         filters(source)
     }
+    private def admissionPage[A: Ordering](facts: Iterator[A],after: Option[A],limit: Int)(size: A => Int): AdmissionPage[A] = {
+      val order=summon[Ordering[A]]
+      val candidates=facts.filter(row => after.forall(order.lt(_,row))).toVector.sorted.iterator.take(limit+1)
+      AdmissionPage.bounded(candidates.map(row => (row,size(row))),limit)
+    }
+    private def keyBytes(key: String): Int = key.getBytes(UTF_8).length
+    override def admissionAccounts(after: Option[String],limit: Int): AdmissionPage[String] = {
+      AdmissionPage.checkLimit(limit)
+      after.foreach(SourceAdmission.checkKey)
+      admissionPage(rows.enabled.iterator,after,limit)(keyBytes)
+    }
+    override def admissionMemberships(after: Option[AdmissionEdge],limit: Int): AdmissionPage[AdmissionEdge] = {
+      AdmissionPage.checkLimit(limit)
+      after.foreach { edge => SourceAdmission.checkKey(edge.account); SourceAdmission.checkKey(edge.group) }
+      given Ordering[AdmissionEdge] = Ordering.by(edge => (edge.account,edge.group))
+      val edges=rows.memberships.iterator.flatMap { (account,groups) => groups.iterator.map(AdmissionEdge(account,_)) }
+      admissionPage(edges,after,limit)(edge => keyBytes(edge.account)+keyBytes(edge.group))
+    }
     def setAdmissionEnabled(account: String,enabled: Boolean): Unit = {
       SourceAdmission.checkKey(account)
       if(rows.enabled(account)!=enabled) rows=rows.copy(enabled=if(enabled) rows.enabled+account else rows.enabled-account)
@@ -294,6 +315,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
       } else describeDirect(id,expectedVersion,attributes,audience,eligible,archived,expiresAt)
     }
     private def describeDirect(id: String,expectedVersion: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit = {
+      binding()
       sourceId(id)
       RetrievalChecks(id.nonEmpty && expectedVersion.nonEmpty,"invalid","invalid source description")
       encodable(expectedVersion)
@@ -350,6 +372,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
     /** The port's sentence taken literally: each source is projected over rows of its own that are then dropped, and
       * it is outstanding when that projection is refused or leaves other rows than it found. */
     def outstanding(sources: Seq[SourceProjection]): Outstanding = {
+      binding()
       RetrievalChecks(sources.map(_.id).distinct.size==sources.size,"invalid","a source is asked for once")
       if(isManifest) return Outstanding(sources.iterator.filter { source =>
         try {
@@ -408,6 +431,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
     }
     def purgeAll(ids: Seq[String]): Unit = { direct(); ids.foreach(purge) }
     def claim(leaseSeconds: Int,now: Instant): Option[WorkClaim] = {
+      binding()
       lease(leaseSeconds)
       if(isManifest) return None
       val at=clock()
@@ -433,6 +457,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
       }
     }
     private def current(claim: WorkClaim,at: Instant): Boolean = {
+      binding()
       sourceId(claim.sourceId); encodable(claim.version)
       !isManifest && rows.sources.get(claim.sourceId).exists { source =>
         source.epoch==claim.epoch && source.targetProfile==claim.profile && source.eligible && source.version==claim.version && source.raw==claim.chunks &&
@@ -501,6 +526,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
       retryAt
     }
     def search(query: RetrievalQuery,vector: Option[List[Double]]): RetrievalPage = {
+      binding()
       RetrievalChecks(query.text.length<=RetrievalUnit.MaxQueryLength && query.offset>=0 && query.limit>=1,"invalid","invalid retrieval query")
       val semantic=query.mode!=RetrievalMode.Lexical
       RetrievalChecks(!semantic || query.offset<rankingLimit(query.mode),"invalid","offset exceeds candidate ranking window")
@@ -588,6 +614,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
     def rank(request: RankRequest,vector: Option[List[Double]]): Ranked = {
       val time=request.deadline.start()
       time.run {
+        binding()
         import RetrievalMode.*
         val mode=request.mode
         val limit=RankRequest.rankingLimit(mode,candidatesPerLeg)
@@ -704,6 +731,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
     def members[A](request: MembersRequest,initial: A)(append: (A,MemberRef) => A): A = {
       val time=request.deadline.start()
       time.run {
+        binding()
         request.check()
         val inScope=scopedBy(request.scope)
         val consent=new ConsentFence
@@ -763,6 +791,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
         if(System.nanoTime()-started>=within) throw RetrievalError.unavailable(UnavailableReason.DeadlineExceeded)
       }
       def counts(scope: RetrievalScope,corpus: ValueCorpus,keys: Set[AttributeKey]): Map[AttributeKey,Vector[(AttributeValue,Long)]] = {
+        binding()
         val inScope=scopedBy(scope)
         val grouped=keys.iterator.map(_ -> scala.collection.mutable.Map.empty[AttributeValue,Long]).toMap
         rows.sources.foreach { (id,source) =>
@@ -842,6 +871,7 @@ final class MemoryRetrieval private (val namespace: String,val profile: Option[R
     private def visibleSource(query: RetrievalQuery,id: String,hit: Option[RetrievalHit]): Boolean = {
       val inScope=scopedBy(query.scope)
       def scoped(found: Source => Boolean): Boolean = {
+        binding()
         sourceId(id)
         rows.sources.get(id).filter(inScope(id,_)).exists(found)
       }
@@ -902,7 +932,10 @@ object MemoryRetrieval {
     def materialized: Source = copy(headParked=false,indexed=input)
   }
   private final case class Namespace(sources: Map[String,Source],jobs: Map[String,Job],generations: Map[String,Generation],chunks: Map[String,Publication],
-    enabled: Set[String],memberships: Map[String,Set[String]],manifest: Option[MemoryManifest.State])
+    enabled: Set[String],memberships: Map[String,Set[String]],manifest: Option[MemoryManifest.State]) {
+    def hasIndexRows: Boolean = sources.nonEmpty || jobs.nonEmpty || generations.nonEmpty || chunks.nonEmpty || manifest.nonEmpty
+    def nonEmpty: Boolean = hasIndexRows || enabled.nonEmpty || memberships.nonEmpty
+  }
 
   private val emptyNamespace=Namespace(Map.empty,Map.empty,Map.empty,Map.empty,Set.empty,Map.empty,None)
   private final case class Root(namespaces: Map[String,Namespace],caller: Map[Cell[?],Any])
@@ -927,18 +960,8 @@ object MemoryRetrieval {
     private var refusal: Option[RetrievalError]=None
     private def refused(error: RetrievalError): Unit = if(refusal.isEmpty) refusal=Some(error)
     private def checkIndex(index: MemoryRetrieval): Unit = require(index.rowsIdentity eq owner,"retrieval view uses a different memory root")
-    private[MemoryRetrieval] def snapshot(index: MemoryRetrieval): Namespace = {
-      checkIndex(index)
-      val namespace=index.namespace
-      val saved=before.namespaces.get(namespace)
-      owner.checkBinding(namespace,index.layout,saved)
-      opened.get(namespace) match {
-        case Some(existing) =>
-          RetrievalChecks(existing.index.layout==index.layout,"config","retrieval layout mismatch in unit")
-          existing.current()
-        case None => saved.getOrElse(emptyNamespace)
-      }
-    }
+    private def binding(index: MemoryRetrieval): () => Unit =
+      () => owner.checkBinding(index.namespace,index.layout,before.namespaces.get(index.namespace))
     def get[A](cell: Cell[A]): A = {
       require(cell.rows eq owner,"caller cell uses a different memory root")
       caller.get(cell).fold(cell.initial)(_.asInstanceOf[A])
@@ -951,32 +974,29 @@ object MemoryRetrieval {
       case error: RetrievalError => refused(error); throw error
     }
     def view(index: MemoryRetrieval): RetrievalUnit = checked {
-      val state=snapshot(index)
+      checkIndex(index)
       opened.get(index.namespace) match {
         case Some(existing) =>
+          RetrievalChecks(existing.index.layout==index.layout,"config","retrieval layout mismatch in unit")
           require(existing.index eq index,"a memory namespace has one handle per unit")
           existing.view
         case None =>
-          val view=new index.View(state,index.allowance(this),() => { snapshot(index); () })
+          val state=before.namespaces.getOrElse(index.namespace,emptyNamespace)
+          val view=new index.View(state,index.allowance(this),binding(index))
           val guarded=new JointView(view,refused)
           opened=opened.updated(index.namespace,Opened(index,guarded,() => view.rows))
           guarded
       }
     }
     private[MemoryRetrieval] def inspect(index: MemoryRetrieval): RetrievalReads = checked {
-      val state=snapshot(index)
-      new JointView(new index.View(state,index.allowance(this),() => ()),refused)
+      checkIndex(index)
+      val state=opened.get(index.namespace).fold(before.namespaces.getOrElse(index.namespace,emptyNamespace))(_.current())
+      new JointView(new index.View(state,index.allowance(this),binding(index)),refused)
     }
     private[MemoryRetrieval] def finish(): Root = {
       refusal.foreach(throw _)
       val namespaces=opened.foldLeft(before.namespaces) { case (namespaces,(namespace,entry)) =>
-        val after=entry.current()
-        val changed=namespaces.get(namespace).fold(after.sources.nonEmpty || after.enabled.nonEmpty || after.memberships.nonEmpty || after.manifest.nonEmpty)(_ ne after)
-        if(!changed) namespaces
-        else {
-          if(!owner.lexicalRules.contains(namespace)) owner.lexicalRules.update(namespace,LexicalRule.id)
-          namespaces.updated(namespace,if(entry.index.layout==RetrievalLayout.Manifest && after.manifest.isEmpty) after.copy(manifest=Some(MemoryManifest.empty)) else after)
-        }
+        owner.keep(namespace,namespaces,entry.current())
       }
       Root(namespaces,caller)
     }
@@ -1030,6 +1050,8 @@ object MemoryRetrieval {
     def putAll(sources: Seq[SourceProjection]): Unit = call(view.putAll(sources))
     def describe(id: String,version: String,attributes: Vector[ProjectionAttribute],audience: Set[String],eligible: Boolean,archived: Boolean,expiresAt: Option[EpochSeconds]): Unit =
       call(view.describe(id,version,attributes,audience,eligible,archived,expiresAt))
+    override def admissionAccounts(after: Option[String],limit: Int): AdmissionPage[String] = call(view.admissionAccounts(after,limit))
+    override def admissionMemberships(after: Option[AdmissionEdge],limit: Int): AdmissionPage[AdmissionEdge] = call(view.admissionMemberships(after,limit))
     def setAdmissionEnabled(account: String,enabled: Boolean): Unit = call(view.setAdmissionEnabled(account,enabled))
     def setAdmissionMembership(account: String,group: String,member: Boolean): Unit = call(view.setAdmissionMembership(account,group,member))
     def backfillPublishedOwners(id: String)(ownersForVersion: String => Set[String]): Unit = call(view.backfillPublishedOwners(id)(ownersForVersion))
@@ -1056,17 +1078,21 @@ object MemoryRetrieval {
     }
     private[MemoryRetrieval] def checkBinding(namespace: String,layout: RetrievalLayout,saved: Option[Namespace]): Unit = {
       val bound=lexicalRules.get(namespace)
-      RetrievalChecks(bound.fold(saved.isEmpty)(_==LexicalRule.id),"config",s"lexical rule mismatch in $namespace: rebuild required")
-      saved.foreach(s => RetrievalChecks(s.manifest.nonEmpty==(layout==RetrievalLayout.Manifest),"config","retrieval layout mismatch: rebuild required"))
+      RetrievalChecks(bound.fold(!saved.exists(_.hasIndexRows))(_==LexicalRule.id),"config",s"lexical rule mismatch in $namespace: rebuild required")
+      if(bound.nonEmpty) saved.foreach(s =>
+        RetrievalChecks(s.manifest.nonEmpty==(layout==RetrievalLayout.Manifest),"config","retrieval layout mismatch: rebuild required"))
     }
-    private[MemoryRetrieval] def direct[A](namespace: String)(work: Namespace => (Namespace,A)): A = exclusive {
-      val before=root.namespaces.get(namespace)
-      checkBinding(namespace,RetrievalLayout.Direct,before)
-      val (after,result)=work(before.getOrElse(emptyNamespace))
-      if(before.fold(after.sources.nonEmpty || after.enabled.nonEmpty || after.memberships.nonEmpty)(_ ne after)) {
-        if(!lexicalRules.contains(namespace)) lexicalRules.update(namespace,LexicalRule.id)
-        root=root.copy(namespaces=root.namespaces.updated(namespace,after))
+    private[MemoryRetrieval] def keep(namespace: String,namespaces: Map[String,Namespace],after: Namespace): Map[String,Namespace] = {
+      if(!namespaces.get(namespace).fold(after.nonEmpty)(_ ne after)) namespaces
+      else {
+        if(after.hasIndexRows && !lexicalRules.contains(namespace)) lexicalRules.update(namespace,LexicalRule.id)
+        namespaces.updated(namespace,after)
       }
+    }
+    private[MemoryRetrieval] def direct[A](namespace: String)(work: (Namespace,() => Unit) => (Namespace,A)): A = exclusive {
+      val before=root.namespaces.get(namespace)
+      val (after,result)=work(before.getOrElse(emptyNamespace),() => checkBinding(namespace,RetrievalLayout.Direct,before))
+      root=root.copy(namespaces=keep(namespace,root.namespaces,after))
       result
     }
     def unit[A](work: Joint => A): A = exclusive {

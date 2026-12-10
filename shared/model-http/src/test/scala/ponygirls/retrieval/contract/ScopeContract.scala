@@ -287,6 +287,179 @@ private[retrieval] trait ScopeContract extends BackendSuite {
     assert(!index.visible(query(RetrievalMode.Lexical),"mine"))
   }
 
+  private def readFacts[A](expected: Set[A],limit: Int)(read: (Option[A],Int) => AdmissionPage[A]): Vector[A] = {
+    val out=Vector.newBuilder[A]
+    var seen=Set.empty[A]
+    var after=Option.empty[A]
+    var more=true
+    while(more) {
+      val page=read(after,limit)
+      assert(page.rows.size<=limit)
+      page.rows.foreach { row =>
+        assert(expected(row) && !seen(row),"unexpected or repeated admission fact")
+        seen+=row
+        out+=row
+      }
+      if(page.next.nonEmpty) {
+        assert(page.rows.nonEmpty)
+        assertEquals(page.next,page.rows.lastOption)
+        assert(seen.size<expected.size,"continuation with no more facts")
+      }
+      after=page.next
+      more=after.nonEmpty
+    }
+    assertEquals(seen,expected)
+    out.result()
+  }
+
+  if(!admissionReadback) test("T2 admission readback: an unimplemented adapter refuses both reads") {
+    fixture(None).index.read { u =>
+      val unavailable=RetrievalError.unavailable(UnavailableReason.AdmissionReadbackNotImplemented)
+      assertEquals(intercept[RetrievalError](u.admissionAccounts(None,1)),unavailable)
+      assertEquals(intercept[RetrievalError](u.admissionMemberships(None,1)),unavailable)
+    }
+  } else {
+    test("T2 admission readback: enabled accounts and stored edges, including those of a disabled account") {
+      val index=fixture(None).index
+      val edge=AdmissionEdge("reader","g\u0000roup")
+      index.unit { u =>
+        assertEquals(u.admissionAccounts(None,1),AdmissionPage[String](Vector.empty,None))
+        assertEquals(u.admissionMemberships(None,1),AdmissionPage[AdmissionEdge](Vector.empty,None))
+        u.setAdmissionEnabled(edge.account,true)
+        u.setAdmissionMembership(edge.account,edge.group,true)
+        assertEquals(u.admissionAccounts(None,1),AdmissionPage(Vector(edge.account),None))
+        u.setAdmissionEnabled(edge.account,false)
+        assertEquals(u.admissionAccounts(None,1),AdmissionPage[String](Vector.empty,None))
+        assertEquals(u.admissionMemberships(None,1),AdmissionPage(Vector(edge),None))
+        u.setAdmissionEnabled(edge.account,true)
+        u.setAdmissionMembership(edge.account,edge.group,false)
+      }
+      index.read { u =>
+        assertEquals(u.admissionAccounts(None,1),AdmissionPage(Vector(edge.account),None))
+        assertEquals(u.admissionMemberships(None,1),AdmissionPage[AdmissionEdge](Vector.empty,None))
+      }
+    }
+
+    test("T2 admission readback: seek all short keys at each limit, including after deleted cursor rows") {
+      val index=fixture(None).index
+      val max=AdmissionPage.MaxLimit
+      val special=Set("a","ab","a:b","é","猫","a\u0000")
+      val accounts=(0 to 3*max).map(i => s"account-$i").toSet++special
+      // Many groups of a single account exercise the raw group tie-breaker within one account hash.
+      val edges=accounts.map(AdmissionEdge(_,"g"))++special.map(AdmissionEdge("a",_))
+      index.unit { u =>
+        accounts.foreach(u.setAdmissionEnabled(_,true))
+        edges.foreach(e => u.setAdmissionMembership(e.account,e.group,true))
+      }
+      val (firstAccount,firstEdge,tailAccounts,tailEdges)=index.read { u =>
+        val firstA=u.admissionAccounts(None,1).next.get
+        val firstE=u.admissionMemberships(None,1).next.get
+        val order=for(limit <- Vector(1,2,max)) yield (
+          readFacts(accounts,limit)(u.admissionAccounts),readFacts(edges,limit)(u.admissionMemberships))
+        assert(order.forall(_==order.head),"page size changes the adapter's order")
+        (firstA,firstE,u.admissionAccounts(Some(firstA),2),u.admissionMemberships(Some(firstE),2))
+      }
+      index.unit { u =>
+        u.setAdmissionEnabled(firstAccount,false)
+        u.setAdmissionMembership(firstEdge.account,firstEdge.group,false)
+      }
+      index.read { u =>
+        assertEquals(u.admissionAccounts(Some(firstAccount),2),tailAccounts)
+        assertEquals(u.admissionMemberships(Some(firstEdge),2),tailEdges)
+      }
+    }
+
+    test("T2 admission readback: maximum-byte keys fit and continue from shorter pages") {
+      val index=fixture(None).index
+      val max=AdmissionPage.MaxLimit
+      val bound=RetrievalChecks.MaxSourceIdBytes
+      val accounts=Vector.tabulate(max/4)(i => f"$i%04d"+"é"*((bound-4)/2)).toSet
+      val edges=accounts.map(AdmissionEdge(_,"g"*bound))
+      index.unit { u =>
+        accounts.foreach(u.setAdmissionEnabled(_,true))
+        edges.foreach(e => u.setAdmissionMembership(e.account,e.group,true))
+      }
+      index.read { u =>
+        assert(u.admissionAccounts(None,max).rows.size<accounts.size)
+        assert(u.admissionMemberships(None,max).rows.size<edges.size)
+        readFacts(accounts,max)(u.admissionAccounts)
+        readFacts(edges,max)(u.admissionMemberships)
+      }
+    }
+
+    test("T2 admission readback: layouts agree before and after binding, without mixing namespaces or binding on read") {
+      val f=fixture(None)
+      val direct=f.index
+      val manifest=new IndexUnderTest(f.backend.admissionManifest(f.namespace))
+      val other=f.beside(None).index
+      val edge=AdmissionEdge("account","group")
+      def read(u: RetrievalReads): (AdmissionPage[String],AdmissionPage[AdmissionEdge]) =
+        (u.admissionAccounts(None,2),u.admissionMemberships(None,2))
+      val empty=(AdmissionPage[String](Vector.empty,None),AdmissionPage[AdmissionEdge](Vector.empty,None))
+      val populated=(AdmissionPage(Vector(edge.account),None),AdmissionPage(Vector(edge),None))
+      val before=f.held
+      assertEquals(direct.read(read),empty)
+      assertEquals(manifest.read(read),empty)
+      assertEquals(f.held,before)
+      other.unit { u =>
+        u.setAdmissionEnabled("other",true)
+        u.setAdmissionMembership("other",edge.group,true)
+      }
+      direct.unit { u =>
+        u.setAdmissionEnabled(edge.account,true)
+        u.setAdmissionMembership(edge.account,edge.group,true)
+      }
+      assertEquals(direct.read(read),populated)
+      assertEquals(manifest.read(read),populated)
+      val marker=manifest.unit { u =>
+        assertEquals(read(u),populated)
+        u.createIncarnation("source",Incarnation(0L,false))(true)
+      }
+      assert(marker.live)
+      assertEquals(direct.read(read),populated)
+      assertEquals(manifest.read(read),populated)
+      refused("config")(direct.put(projected("incompatible","layout")))
+      assertEquals(other.read(read),(AdmissionPage(Vector("other"),None),AdmissionPage(Vector(AdmissionEdge("other",edge.group)),None)))
+    }
+
+    test("T2 admission readback: writing views see earlier writes and rollback restores the old facts") {
+      val f=fixture(None)
+      val manifest=new IndexUnderTest(f.backend.admissionManifest(f.namespace))
+      for(index <- Vector(f.index,manifest)) {
+        val rollback=new IllegalStateException("rollback admission facts")
+        val failure=intercept[IllegalStateException] {
+          index.unit { u =>
+            u.setAdmissionEnabled("reader",true)
+            u.setAdmissionMembership("reader","group",true)
+            assertEquals(u.admissionAccounts(None,1),AdmissionPage(Vector("reader"),None))
+            assertEquals(u.admissionMemberships(None,1),AdmissionPage(Vector(AdmissionEdge("reader","group")),None))
+            throw rollback
+          }
+        }
+        assert(failure eq rollback)
+        index.read { u =>
+          assertEquals(u.admissionAccounts(None,1),AdmissionPage[String](Vector.empty,None))
+          assertEquals(u.admissionMemberships(None,1),AdmissionPage[AdmissionEdge](Vector.empty,None))
+        }
+      }
+    }
+
+    test("T2 admission readback: invalid limits and cursor keys are refused") {
+      val index=fixture(None).index
+      index.read { u =>
+        for(limit <- List(0,AdmissionPage.MaxLimit+1)) {
+          refused("invalid")(u.admissionAccounts(None,limit))
+          refused("invalid")(u.admissionMemberships(None,limit))
+        }
+        for(key <- List("é"*(RetrievalChecks.MaxSourceIdBytes/2+1),"","\uD800")) {
+          refused("invalid")(u.admissionAccounts(Some(key),1))
+          refused("invalid")(u.admissionMemberships(Some(AdmissionEdge(key,"group")),1))
+          refused("invalid")(u.admissionMemberships(Some(AdmissionEdge("account",key)),1))
+        }
+      }
+    }
+  }
+
   test("T2 reader: no cap at the principal bound, even though no source grants an audience label") {
     val index=fixture(None).index
     val q=query(RetrievalMode.Lexical).withReader("reader")
