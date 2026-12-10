@@ -17,6 +17,7 @@ class RankCompletionTest extends munit.FunSuite {
   private def picks(n: Int): Vector[Pick] = Vector.tabulate(n)(Pick("install",_))
   private def result(n: Long): Ranked = Ranked(Nil,0,CountScope.CandidateWindow,Some(window.toLong),Some(n))
   private def fixture(run: Connection => Unit): Unit = PostgresBackend.tx { c =>
+    c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
     exec(c,"CREATE EXTENSION IF NOT EXISTS vector")
     exec(c,"SELECT vector_dims('[1]'::vector)")
     names.zip(caller).foreach((name,value) => exec(c,"SELECT set_config(?,?,true)",name,value))

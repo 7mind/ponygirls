@@ -687,7 +687,6 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         val wanted=VectorText(ponygirls.retrieval.postgres.Vectors.sql(values,p.space.dimensions))
         val ann=guardedPage(sql.approximate(request,p,wanted))
         RankingRead.checkInputs(ann)
-        RankCompletion.requireSnapshot(c)
         def stream(plan: RetrievalPlan)(read: ResultSet => Unit): Unit = RankingRead.stream(c,plan,"",time) { r =>
           requireRule(r.getBoolean("rule_ok")); read(r)
         }

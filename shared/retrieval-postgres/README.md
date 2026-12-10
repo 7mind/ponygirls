@@ -275,8 +275,9 @@ exact through 20,000 or ANN above it; an unfiltered ANN pass counts only if it r
 Keep a sufficient first pass, recover a short small unfiltered scope exactly, or retry a short large scope once.
 First-pass budgets are 200,000 scan tuples and 4 × `work_mem`; the retry uses 1,000,000 and 64 ×, with the same
 `ef_search=1000` and strict iterative order. Its statement timeout is at most 5 s, the caller's remaining time
-and the connection's stricter timeout. Settings are restored on success; a failed retry rolls back its savepoint
-(and failure to restore abandons the caller transaction). A retry timeout or short final leg is
+and the connection's stricter timeout. Settings are restored on success; a failed retry rolls back its own
+savepoint. The entire opted-in call also has a savepoint, so a failed count, integrity check or final selection
+leaves earlier caller writes intact. Failure to restore abandons the caller transaction. A retry timeout or short final leg is
 `unavailable/incomplete` unless the caller's deadline has elapsed. Completion guarantees exactly
 `min(legSize, admitted logical pieces)` **before** exclusions, fusion, grouping and paging, not ANN recall.
 Neither exclusions nor words refill the vector leg.
@@ -285,6 +286,7 @@ Neither exclusions nor words refill the vector leg.
 synthetic 200,704-piece, 768-dimension rank fixture and builds the Manifest index on a fresh owned cluster.
 Run the same main with `measure <existing-run-dir>` in the pinned shell against that fixture to retain plans,
 compare warm exact and opted-in calls, and observe short passes and top-10/100 witness overlap (not thresholds).
+Overlap uses the exact witness-set size as denominator; a result with fewer than the requested witnesses is marked truncated.
 `measure-retry <existing-run-dir>` times a real wider pass by forcing only the first ANN SQL cut short in the fixture.
 
 `retrievalPostgres/Test/runMain ponygirls.retrieval.postgres.ManifestRankAdmissionMeasurement load` loads an isolated fixture through the adapter. Use a fresh cluster you own, pointed to by `CHRONICLE_TEST_JDBC`, inside `nix develop .#chronicle`. On each revision, run the same main with `measure <existing-run-dir>` against the unchanged fixture for the broad and selective Reader queries, warm adapter timings and `EXPLAIN (ANALYZE, BUFFERS)` text. The plans and timings are observations, not test thresholds.

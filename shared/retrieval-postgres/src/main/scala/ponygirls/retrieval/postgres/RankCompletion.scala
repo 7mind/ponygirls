@@ -24,7 +24,7 @@ private[postgres] object RankCompletion {
   private val firstSettings=List(IterativeScan -> "strict_order",SearchWidth -> PostgresCandidatePolicy.efSearch.toString,
     MaxScanTuples -> PostgresCandidatePolicy.maxScanTuples.toString,ScanMemory -> PostgresCandidatePolicy.scanMemoryMultiplier.toString)
 
-  def requireSnapshot(c: Connection): Unit = {
+  private def requireSnapshot(c: Connection): Unit = {
     val isolation=c.getTransactionIsolation
     RetrievalChecks(isolation==Connection.TRANSACTION_REPEATABLE_READ || isolation==Connection.TRANSACTION_SERIALIZABLE,
       "config","approximate Manifest rank requires REPEATABLE READ or SERIALIZABLE; READ COMMITTED does not pin the caller's snapshot")
@@ -32,7 +32,8 @@ private[postgres] object RankCompletion {
 
   /** The returned picks already represent logical slots of current compatible installs, not origins. */
   def rank(c: Connection,legSize: Int,filtered: Boolean,time: ReadDeadline.Running)(count: Long => Long,
-    exact: () => Ranked,scan: () => Vector[Pick],integrity: () => Unit,finish: Vector[Pick] => Ranked): Ranked = time.run {
+    exact: () => Ranked,scan: () => Vector[Pick],integrity: () => Unit,finish: Vector[Pick] => Ranked): Ranked = withSavepoint(c,time) {
+    requireSnapshot(c)
     val cap=math.max(PostgresCandidatePolicy.exactScanChunks.toLong,legSize.toLong)+1L
     def small(n: Long): Boolean = n<=PostgresCandidatePolicy.exactScanChunks
     def need(n: Long): Long = math.min(n,legSize.toLong)
@@ -68,7 +69,7 @@ private[postgres] object RankCompletion {
             finish(picks)
         }
     }
-  }
+  }(())
 
   private def incomplete(): Nothing = throw RetrievalError.unavailable(UnavailableReason.Incomplete)
 
@@ -86,6 +87,15 @@ private[postgres] object RankCompletion {
   private def withSettings[A](c: Connection,settings: List[(String,String)],time: ReadDeadline.Running)(run: => A): A = {
     def set(name: String,value: String): Unit = { exec(c,"SELECT set_config(?,?,true)",name,value); () }
     val saved=time.run(settings.map { (name,_) => name -> one(c,"SELECT current_setting(?)",name)(_.getString(1)).get })
+    withSavepoint(c,time) {
+      settings.foreach((name,value) => time.run(set(name,value)))
+      run
+    }(saved.foreach(set))
+  }
+
+  /** A failed phase can leave PostgreSQL aborted even if no cursor was opened or a previous one closed cleanly. */
+  private def withSavepoint[A](c: Connection,time: ReadDeadline.Running)(run: => A)(restore: => Unit): A = {
+    time.check()
     val point=c.setSavepoint()
     def abandon(error: Throwable): Nothing = {
       try c.rollback() catch { case NonFatal(e) =>
@@ -94,17 +104,15 @@ private[postgres] object RankCompletion {
       }
       throw error
     }
-    val result=try time.run {
-      settings.foreach((name,value) => time.run(set(name,value)))
-      run
-    } catch { case NonFatal(error) =>
+    def rewind(error: Throwable): Nothing = {
       try { c.rollback(point); c.releaseSavepoint(point) }
-      catch { case NonFatal(restore) => error.addSuppressed(restore); abandon(error) }
+      catch { case NonFatal(recovery) => error.addSuppressed(recovery); abandon(error) }
       throw error
     }
+    val result=try time.run(run) catch { case NonFatal(error) => rewind(error) }
     // Do not skip cleanup when the call deadline expires. If explicit restoration fails, the unit cannot continue.
-    try { saved.foreach(set); c.releaseSavepoint(point) }
-    catch { case NonFatal(error) => abandon(error) }
+    try restore catch { case NonFatal(error) => abandon(error) }
+    try c.releaseSavepoint(point) catch { case NonFatal(error) => rewind(error) }
     time.check()
     result
   }

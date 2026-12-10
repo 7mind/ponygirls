@@ -1,7 +1,7 @@
 package ponygirls.retrieval.postgres
 
 import java.lang.reflect.{InvocationTargetException,Proxy}
-import java.sql.Connection
+import java.sql.{Connection,SQLException}
 import java.util.UUID
 import ponygirls.auth.{IndexingChoice,IndexingPreferenceSql}
 import ponygirls.retrieval.*
@@ -65,8 +65,9 @@ class ManifestVectorIndexTest extends munit.FunSuite {
     fixture { (c,schema,exact,approx) =>
       val retained=row("kept","blocked",List(1d,0.2,0d))
       val discarded=row("clipped","different",vector)
+      val wordOwner="word-owner"
       val admissibleWord=row("word","copper",List(0d,1d,0d))
-      val (carried,other)=unit(c,exact) { u =>
+      val (carried,other,word)=unit(c,exact) { u =>
         List(reader,"denied").foreach { account =>
           u.setAdmissionEnabled(account,true)
           u.setAdmissionMembership(account,group,true)
@@ -77,8 +78,9 @@ class ManifestVectorIndexTest extends munit.FunSuite {
         publish(u,"hidden","not-a-member",Vector(discarded))
         publish(u,"denied","denied",Vector(discarded))
         publish(u,"incompatible",reader,Vector(discarded))
-        publish(u,"word",reader,Vector(admissibleWord))
-        (carried,other)
+        u.setAdmissionEnabled(wordOwner,true)
+        val word=publish(u,"word",wordOwner,Vector(admissibleWord))
+        (carried,other,word)
       }
       // Manifest publication writes use READ COMMITTED; the rank's own writes below use its pinned view.
       c.commit()
@@ -101,24 +103,33 @@ class ManifestVectorIndexTest extends munit.FunSuite {
       assertEquals(ann.refs.map(ref => (ref.source,ref.publication,ref.ordinal,ref.chunkId)),
         List(("a",Some(carried.id),0,"kept"),("b",Some(other.id),0,"kept")))
       assertEquals(phases,Vector("ann","integrity","finish"))
-      val veto=Vector(LexicalRule.compileTerm(Vector("blocked")))
-      val excluded=approx.rank(c,r.copy(excluded=veto),Some(vector))
-      assertEquals(excluded.legRows,Some(2L))
-      assertEquals(excluded.refs,Nil)
-      val hybrid=r.copy(mode=RetrievalMode.Hybrid,plan=Some(LexicalRule.compileWeb("copper")),excluded=veto)
-      val fused=approx.rank(c,hybrid,Some(vector))
-      assertEquals(fused.legRows,Some(2L))
-      assertEquals(fused.refs.map(ref => (ref.source,ref.matched,ref.distance)),List(("word",true,Some(1d))))
-      assertEquals(fused,exact.rank(c,hybrid,Some(vector)))
-
       phases=Vector.empty
       val filtered=r.copy(scope=r.scope.copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("active")))))
       assertEquals(approx.rank(observed,filtered,Some(vector)),ann)
       assertEquals(phases,Vector("count","exact"))
       phases=Vector.empty
-      val among=filtered.copy(scope=filtered.scope.copy(among=Some(SourceIds.of(Set("word")))))
-      assertEquals(approx.rank(observed,among,Some(vector)).refs.map(_.source),List("word"))
+      val among=filtered.copy(scope=filtered.scope.copy(among=Some(SourceIds.of(Set("a")))))
+      assertEquals(approx.rank(observed,among,Some(vector)).refs.map(_.source),List("a"))
       assertEquals(phases,Vector("exact"))
+
+      // The third vector is now admissible. Fix the two ANN picks for the veto tests without constraining
+      // recall: the independent integrity pass and final Hybrid rank still see all three admitted pieces.
+      ScopeSql.setMembership(c,key(exact.namespace),wordOwner,group,true)
+      val membership="AND coalesce(r.token IN"
+      val selected=RankCompletionTrace.connection(c,sql => {
+        if(sql.startsWith("DECLARE ") && RankCompletionTrace.phase(sql)=="ann") {
+          assert(sql.contains(membership))
+          sql.replace(membership,s"AND r.token <> '${word.id}' $membership")
+        } else sql
+      })(_ => ())
+      val veto=Vector(LexicalRule.compileTerm(Vector("blocked")))
+      val excluded=approx.rank(selected,r.copy(excluded=veto),Some(vector))
+      assertEquals(excluded.legRows,Some(2L))
+      assertEquals(excluded.refs,Nil)
+      val hybrid=r.copy(mode=RetrievalMode.Hybrid,plan=Some(LexicalRule.compileWeb("copper")),excluded=veto)
+      val fused=approx.rank(selected,hybrid,Some(vector))
+      assertEquals(fused.legRows,Some(2L))
+      assertEquals(fused.refs.map(ref => (ref.source,ref.matched,ref.distance)),List(("word",true,Some(1d))))
 
       // The window remains full even though a farther, otherwise admissible piece has a bad dimension.
       assertEquals(exec(c,"UPDATE pony_retrieval_mf_pieces SET embedding='[1]'::vector WHERE namespace=? AND chunk_id=?",
@@ -126,6 +137,31 @@ class ManifestVectorIndexTest extends munit.FunSuite {
       phases=Vector.empty
       assertEquals(intercept[RetrievalError](approx.rank(observed,r,Some(vector))).reason,Some(UnavailableReason.Incomplete))
       assertEquals(phases,Vector("ann","integrity"))
+    }
+  }
+
+  for((phase,expression) <- List("count" -> "count(*) AS slots", "finish" -> "(SELECT count(*) FROM nearest) AS leg_rows")) {
+    test(s"SQL failure during $phase leaves earlier writes and the caller's transaction usable") {
+      fixture { (c,schema,exact,approx) =>
+        c.commit()
+        c.setTransactionIsolation(Connection.TRANSACTION_REPEATABLE_READ)
+        exec(c,s"SET LOCAL search_path TO $schema,public")
+        exec(c,"CREATE TEMP TABLE earlier_rank_write (n int)")
+        exec(c,"INSERT INTO earlier_rank_write VALUES (1)")
+        val r=request(reader)
+        val query=if(phase=="count") r.copy(scope=r.scope.copy(filters=Vector(AttributeFilter.Equal(field,AttributeValue("active"))))) else r
+        val fault=RankCompletionTrace.connection(c,sql => {
+          if(sql.startsWith("DECLARE ") && RankCompletionTrace.phase(sql)==phase) {
+            assert(sql.contains(expression))
+            sql.replace(expression,expression.replace(" AS ","/0 AS "))
+          } else sql
+        })(_ => ())
+        val error=intercept[SQLException](approx.rank(fault,query,Some(vector)))
+        assertEquals(error.getSQLState,"22012")
+        assertEquals(rows(c,"SELECT n FROM earlier_rank_write")(_.getInt(1)),List(1))
+        assertEquals(exec(c,"INSERT INTO earlier_rank_write VALUES (2)"),1)
+        assertEquals(approx.rank(c,query,Some(vector)),exact.rank(c,query,Some(vector)))
+      }
     }
   }
 

@@ -119,6 +119,10 @@ object ManifestVectorIndexMeasurement {
       def top(answer: Ranked,n: Int): Set[(String,Int,String)] = answer.refs
         .sortBy(ref => (ref.distance.get,ref.source,ref.ordinal,ref.chunkId)).take(n).map(ref => (ref.source,ref.ordinal,ref.chunkId)).toSet
       val warmed=Vector.fill(Warmups)(exact.rank(c,r,Some(query))).last
+      val exact10=top(warmed,10)
+      val exact100=top(warmed,100)
+      def overlap(counts: Set[Int],denominator: Int,k: Int): String =
+        counts.toList.sorted.mkString(",")+s"/$denominator"+(if(denominator<k) "(truncated)" else "")
       Vector.fill(Warmups)(approx.rank(c,r,Some(query)))
       val exactTimes=mutable.ArrayBuffer.empty[Double]
       val approxTimes=mutable.ArrayBuffer.empty[Double]
@@ -160,8 +164,8 @@ object ManifestVectorIndexMeasurement {
         val found=approx.rank(traced,r,Some(query))
         approxTimes+=millis(System.nanoTime()-startApprox)
         require(found.legRows==answer.legRows && passes>=1)
-        overlap10+=top(answer,10).intersect(top(found,10)).size
-        overlap100+=top(answer,100).intersect(top(found,100)).size
+        overlap10+=exact10.intersect(top(found,10)).size
+        overlap100+=exact100.intersect(top(found,100)).size
       }
       plan("exact",ranking.rank(r,Some(profile),Some(query)))
       if(expectAnn) {
@@ -181,7 +185,7 @@ object ManifestVectorIndexMeasurement {
       if(r.scope.filters.nonEmpty) plan("count",ranking.countSlots(r,profile,math.max(PostgresCandidatePolicy.exactScanChunks.toLong,size.toLong)+1L))
       println(s"$name work_mem=$mem runs=$Runs ${size}leg exact_ms=${median(exactTimes.toVector)} approx_ms=${median(approxTimes.toVector)} " +
         s"first_ms=${median(firstTimes.toVector)} short=$shorts/$Runs retry_ms=${median(retryTimes.toVector)} " +
-        s"overlap10=${overlap10.toList.sorted.mkString(",")}/10 overlap100=${overlap100.toList.sorted.mkString(",")}/100 loadavg=$loadAverage")
+        s"overlap10=${overlap(overlap10,exact10.size,10)} overlap100=${overlap(overlap100,exact100.size,100)} loadavg=$loadAverage")
     }
   }
 
