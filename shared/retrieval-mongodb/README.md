@@ -51,7 +51,7 @@ The port's Scaladoc (`RetrievalUnit`) is the contract; this is how each sentence
 
 ## What it stores
 
-Seven collections, whose names begin with `retrieval_` (`MongoRetrieval.Collections`); one set serves every namespace
+Eight collections, whose names begin with `retrieval_` (`MongoRetrieval.Collections`); one set serves every namespace
 of a database. `MongoRetrieval.prepare(store)` makes them and their indexes where they are missing and writes the
 layout marker (version 2) in an empty retrieval layout. A database with another version, or retrieval data without a
 layout marker, is refused `config` and requires a rebuild in a fresh layout. No deployment holds data on this adapter;
@@ -67,7 +67,8 @@ existing sources, is `config` and requires a rebuild. Identity is independent of
 | `retrieval_manifests` | an adoption of a manifest | `<namespace>/<place>`, the place in 19 digits | none |
 | `retrieval_admission_accounts` | an enabled account | `<namespace>/<account>` | none |
 | `retrieval_admission_edges` | an account's membership in a group | `<namespace>/<account>/<group>` | `account` (encoded namespace/account) |
-| `retrieval_layout` | the layout version and, separately, each namespace's rule name, revision and spec SHA-256 | `layout`, `rule/<namespace>` | none |
+| `retrieval_layout` | the layout version and each bound namespace's lexical identity; Manifest has a layout discriminator | `layout`, `rule/<namespace>` | none |
+| `retrieval_staged` | only Manifest: lifetimes, heads, version identities, stage headers, ranges, origins, pieces, checked identities, description roots/pages, work and checkpoint | typed `_id` prefixes, below | none |
 
 **Keys.** The base64url form (without padding) of a namespace or a source id holds no `/` and is ASCII, which the
 server orders by its bytes: two namespaces never share a key, and the `_id`s of one namespace are in the order the
@@ -403,7 +404,7 @@ must check the exact identity and admission for consumption as specified in T3. 
 An indivisible row beyond read capacity, or a scan beyond its total read byte budget, refuses
 `unavailable/capacity-exceeded`, with no partial result. Neither the ordinary search candidate cap nor the runtime's
 25,000-document and 100,000-entry writing-unit budgets bound a T3 read. Actual transaction failures keep their store
-classification. No fields or indexes are added to layout 2; ordinary `search` uses its original path and bounds.
+classification. Direct `search` uses its original path and bounds.
 
 For `Within`, each read asks for the smaller of `ReadUnit.statementLimit` and the remaining caller time (whole
 milliseconds), and the runtime also clips this to its remaining unit time. No read is sent with less than one
@@ -411,6 +412,102 @@ millisecond left. MongoDB only enforces `maxTimeMS` at server interrupt points; 
 shorten the driver's socket wait or preempt local evaluation, sorting or a caller's fold callback. Time is checked
 after each read and during the local scan and fold: a late success or failure is `unavailable/deadline-exceeded`.
 `StoreDefault` uses the ordinary runtime bounds.
+
+## Staged retrieval versions (T4)
+
+Construct a handle with the additional final argument `RetrievalLayout.Manifest`. A namespace's existing rule point
+marker now decides layout as well as rule: Direct keeps exactly the original document; Manifest adds its discriminator
+in the unit of the first data. Manifest checks that a namespace without a marker has no Direct sources or admission
+facts and no staged lifetimes. An incompatible open handle refuses `config` in its next view. Direct keeps its original
+collections, statements (including the same rule point check), vector conversion, ranking and jobs. Creating the
+library's catalog additionally ensures the empty staged collection. The ledger is unrelated to staged versions.
+
+`retrieval_staged` uses only the `_id` index. A lifetime (`l`) is keyed by namespace/source; a head (`h`) by namespace
+and the source's unsigned UTF-8 bytes encoded as hex. Source/incarnation prefixes locate version bindings (`i`),
+stage attempts (`s`) and description requests (`d`). The head is a fixed root: install pin, metadata revision and
+header, immutable binding, and range-root id, with no lists of addresses. Each range (`r`) names its bounded logical
+start/count, independent origin id and `partFirst` (zero for a fresh whole part); the origin header (`p`) records count
+and incoming references. A whole part writes one origin row per piece (`b`), with raw body/segments/provenance,
+lossless positions and optional binary32 vector. Exact append replay keeps original binary64 offer bits only when they
+cannot be reconstructed from the stored vector. Those bits are not used in scoring. Seal writes one exact checked
+identity/address (`u`) per piece, keyed by the complete chunk id, for uniqueness across parts and point delivery.
+Description headers bind the expected head, owners' policy epoch sum, and count. Pages of canonical pairs (`a`) are
+keyed by metadata root and dense offset. The seal checks one logical range or one description page per step. Refresh
+and install both swap a prepared root without touching its pairs. Retired description requests keep only a compact
+anti-replay marker until their incarnation is detached. Queue (`w`) and checkpoint (`c`) survive restart; one step
+reclaims one range and its unreferenced origin, one metadata page, one checked-id batch, or advances discovery.
+
+Run a joint switch as the **entire** body of the caller's writing unit, for example:
+
+```scala
+store.write { unit =>
+  MongoRetrieval.joint(unit, Vector(pieces, heads)) { views =>
+    // Check service authority in `unit`; declare the caller's effects before sending them.
+    val pin = views(0).installStage(stage)(liveAuthority(unit))
+    views(1).applyDescription(refresh)
+    // Finish caller effects and the final authority/lease check here. Propagate their failures.
+    pin
+  }
+}
+```
+
+A refusal caught inside the joint body is raised again on scope exit. Nothing may run or catch between that exit
+and the unit's exit. A switch on a plain `on(unit)` view is a single-index operation in a unit of the adapter's own,
+not a joint-call recovery boundary. `units(store).unit` scopes its own writes. The default joint reservation covers
+one mutating switch per named namespace; the overload takes the caller's planned switch counts. Before the first
+switch mutation it admits the whole adapter reservation against the runtime counts and common bytes, including guards;
+replays consume no reservation. The adapter does not count the caller's own rows or BSON. The caller must declare
+its document/index entries to the same runtime and let any own failure escape; a combined `unit-too-large` aborts
+all participants. A local conditional guard changes the incarnation revision in the transaction; the runtime's common
+commit fence also conflicts with revocation, lease and preference writes from any same-store writing unit. Authority
+probes must read trusted state there, not use a copy taken earlier or mutate it. Policy epochs must be monotone,
+including off→on. Namespaces must not be writable by binaries that do not honor their binding or by credentials
+that bypass the runtime fence. Reconcile `outcome-unknown` by the same spec, token, receipt, or collection checkpoint.
+
+All reads through `reads(unit)` use the runtime's majority-committed snapshot outside a transaction; all reads
+through `on(unit)` or a joint view use the writing transaction's snapshot with its own writes. One read unit sees
+one state including policy and admission, and MongoDB's snapshot history protects already-open readers during GC
+(the production 45 s unit is below the default 300 s history window; snapshot loss refuses instead of rereading).
+Scope uses the current metadata. Ranking and membership use the same cuts and fusion as Direct, over flat ranges
+instead of Direct addresses, with one global cut. Ordinary Manifest search uses that same selection with the source
+vector window and delivers pinned bodies, with `pending=0`. Cosine is computed in the process from the **stored**
+binary32 values widened to binary64, scaling before normalization as in T3 rank; Float16 accepts exactly widened
+half values. Near ties can differ from Direct. The hit visibility check looks up the checked id and its exact origin
+slot, independent of account control. Metadata-only reads do not visit any range or payload. Values and facets scan
+current raw pair keys under the same row budget, group in the process and admit once using the T2 byte measure;
+charged delivery refetches only the selected pointers and rejects a replaced metadata revision. Maintenance seeks
+heads in unsigned UTF-8 order and independently digests the actual pinned pieces and validates their positions.
+
+Staged resource bounds (in addition to the logical maximum of 100,000 pieces per version):
+
+| Operation | Documents and `_id` entries | Counted new BSON and inputs |
+|---|---:|---|
+| Append a part | N + 4 | N ≤ 1,024; 16 MiB total piece BSON, at most 8 MiB per piece; four headers at most 256 KiB each |
+| Seal a page | N + 2 | At most one part or one metadata page; checked identities ≤ 8 MiB total (preflighted at append); at most two 256 KiB headers |
+| Append metadata | 3 | At most 1,024 pairs and 8 MiB BSON per page, plus two 256 KiB headers; a header/receipt never inlines pairs |
+| Collect | ≤ 1,027 | One range/part and up to 1,024 explicit piece deletes, or up to 1,024 checked ids, one metadata page, or one header/work step; discovery writes at most five 256 KiB headers including checkpoint |
+| Switch | Reserve 7 per namespace/source slot | ≤ 1.75 MiB reserved BSON per slot (7 × 256 KiB), independent of payload and pair count; caller's effects additionally declared to runtime |
+
+Documents and index entries limit the complete writing unit to 25,000 and 100,000 respectively; MongoDB allows
+16 MiB per document. New adapter BSON across the unit is limited by `RetrievalLimits.unitBytes` (32 MiB), including
+any switch reservation. Per-page, indivisible, header and adapter-byte failures refuse `unavailable/capacity-exceeded`
+without writing. Combined runtime count failures are `unit-too-large`. Metadata pages and range/key reads take bounded
+batches, and the 64 MiB total measured BSON budget applies to Manifest scoped and maintenance scans; searches also
+bound their walked candidate pieces to 32,768. Maintenance samples or head pages are at most 1,024 items. T3 and T2
+admitted deadlines clip the runtime's 20 s statement allowance to the caller's remaining time, with the same
+interrupt-point, wire-time and failure-precedence rules as Direct. Runtime units are bounded at 45 s. There is no
+physical erasure latency promise.
+
+For T4D's 80,096-piece shape (1.3 kB bodies, 768 components in the prototype), 1,024-piece leaves take 79 append and
+79 seal units. Add creation, begin-description, begin-stage and install: 162 units for an empty metadata root, or
+`162 + 2 × metadata pages` with prepared pairs (one append and seal per page). This is sizing, not a timing
+measurement of this implementation. At the maximum by construction a part writes 1,028 documents/entries and
+17 MiB, below the 25,000/100,000/32 MiB allowances. Actual encoded bytes depend on lexical position data and offer
+bits; callers split bytes-heavy parts further, and an indivisible piece beyond its limit is refused, not clipped.
+
+Carried ranges are not enabled: supplying a parent or a `Carried` part refuses `unavailable/carried-ranges-not-implemented`.
+The next unit can pin a parent, flatten translated ranges, and increment/decrement origin references without rewriting
+whole-origin pieces. Restore and stored-vector export are not provided.
 
 ## Account-controlled indexing: the preference documents
 
