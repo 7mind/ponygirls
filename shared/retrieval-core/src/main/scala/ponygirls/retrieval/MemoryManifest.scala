@@ -25,7 +25,8 @@ private[retrieval] object MemoryManifest {
   private val sourceOrder: Ordering[String] = (a,b) => AttributeValue.byteOrder.compare(AttributeValue(a),AttributeValue(b))
   private val tokenOrder: Ordering[StageToken] = Ordering.by(_.id)
 
-  // Digests use vector; scoringVector uses Direct's conversion of the offer. Carry references both unchanged.
+  // Digests and carry use vector, the stored components. scoringVector is those stored components as this index's
+  // arithmetic reads a single-precision number back (MemoryRetrieval.readBack): a score comes from what is stored (T3).
   final case class Piece(chunk: InputChunk,doc: LexDoc,vector: Option[List[Double]],scoringVector: Option[List[Double]])
   final case class Origin(stage: StageToken,first: Int)
   final case class Part(pieces: Vector[Option[Piece]],references: Int)
@@ -240,7 +241,7 @@ private[retrieval] object MemoryManifest {
               val value=chunks.zip(vectors).map { (chunk,vector) =>
                 val (kept,scoring)=vector.map { v => held.spec.mode match {
                   case ManifestMode.Vectors(p,form) =>
-                    val scoring=MemoryRetrieval.stored(v,p.space.dimensions)
+                    Vectors.validate(v,p.space.dimensions)
                     val kept=form match {
                       case ManifestVectorForm.Float32 => v.map(_.toFloat.toDouble)
                       case ManifestVectorForm.Float16 =>
@@ -248,7 +249,7 @@ private[retrieval] object MemoryManifest {
                           "invalid","manifest half components must be supplied as exact widened values")
                         v
                     }
-                    (kept,scoring)
+                    (kept,MemoryRetrieval.readBack(kept))
                   case ManifestMode.WordsOnly => throw RetrievalError("invalid","words-only parts cannot contain vectors")
                 } }.unzip
                 Piece(chunk,analyzed(chunk),kept,scoring)
