@@ -12,6 +12,7 @@ import ponygirls.clickhouse.*
   * one commit. No reader follows a stage ID learned from an INSERT instead of from the indexed version. */
 private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession,limits: Limits) extends Payloads:
   import ClickHousePayloads.*
+  import ClickHousePayloadIndex as Inventory
 
   private final case class File(version: String,id: String,size: Long,cut: Long)
   private val pins = scala.collection.mutable.Map.empty[String,Int]
@@ -31,7 +32,8 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
   private def current(view: ReadView,a: Artifact,live: Boolean): Option[String] = version(view.get(Root,id(a)),live)
   private def fresh(view: WriteView,key: String,root: Option[Row]): String =
     val next = SecretCodec.artifactId()
-    view.put(Row(Root,key,"",Columns.empty.copy(s1=next,s2=version(root,true).getOrElse(""))))
+    val slot = root.fold(Inventory.append(view,Inventory.Roots,key))(_.columns.n1)
+    view.put(Row(Root,key,"",Columns.empty.copy(s1=next,s2=version(root,true).getOrElse(""),n1=slot)))
     next
 
   def initialize(): Unit = session.run(session.engine.createTables(List(Table)))
@@ -59,7 +61,9 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
     val v = existing.getOrElse(fresh(view,key,root))
     val manifest = SecretCodec.sha256(a.manifestJson)
     val shape = v + "/manifest"
-    if existing.isEmpty || !view.get(Data,shape).exists(_.body == manifest) then
+    val previousShape = if existing.isEmpty then None else view.get(Data,shape)
+    if !previousShape.exists(_.body == manifest) then
+      val index = new Inventory.NewData(view,v)
       // A child is evidence of its implicit parent. Storing only explicit entries avoids multiplying path bytes.
       a.manifest.grouped(EntryPage).foreach { batch =>
         val entries = if existing.isEmpty then Vector.fill(batch.size)(None)
@@ -70,6 +74,7 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
           stored match
             case None =>
               if existing.nonEmpty && !e.directory then Require(!implicitDirectory(view,v,e.path),"invalid-path")
+              index.add(entry(v,e.path))
               view.put(entryRow(v,e.path,expected))
             case Some(row) if row.columns.n1 == Unwritten && expected == 0 => view.put(entryRow(v,e.path,0L))
             case Some(row) =>
@@ -77,7 +82,9 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
               Require(if e.directory then actual == Directory else actual != Directory && (e.size != 0 || actual == 0),"invalid-path")
         }
       }
+      if previousShape.isEmpty then index.add(shape)
       view.put(Row(Data,shape,manifest,Columns.empty))
+      index.seal()
   }
 
   def write(a: Artifact,path: String,offset: Long,bytes: Array[Byte]): Unit =
@@ -88,9 +95,11 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
       val root = view.get(Root,key)
       val v = version(root,false).getOrElse(fresh(view,key,root))
       val row = findEntry(view,v,path)
+      val index = new Inventory.NewData(view,v)
       if row.isEmpty then
         validateParents(view,v,path)
         Require(!implicitDirectory(view,v,path),"invalid-path")
+        index.add(entry(v,path))
       Require(!row.exists(_.columns.n1 == Directory),"invalid-path")
       val old = row.flatMap(file(v,_)).getOrElse(File(v,"",0L,0L))
       val active = if old.id.nonEmpty then old else old.copy(id=SecretCodec.artifactId())
@@ -113,16 +122,21 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
           Array.copy(bytes,from,next,inBlock,length)
           piece -> next
         }
-        record(view,active,updated)
+        record(view,index,active,updated)
         putFile(view,path,active.copy(size=old.size.max(end)))
       else putFile(view,path,active)
+      index.seal()
     }
 
   private def putFile(view: WriteView,path: String,f: File): Unit =
     view.put(entryRow(f.version,path,f.size).copy(columns=Columns.empty.copy(s2=f.id,n1=f.size,n2=f.cut)))
 
-  private def record(view: WriteView,f: File,pieces: Vector[(Long,Array[Byte])]): Unit =
+  private def inventoryNew(view: WriteView,index: Inventory.NewData,keys: Vector[String]): Unit =
+    val present = view.getAll(keys.map(Data -> _),Nil).rows
+    keys.zip(present).foreach { (key,row) => if row.isEmpty then index.add(key) }
+  private def record(view: WriteView,index: Inventory.NewData,f: File,pieces: Vector[(Long,Array[Byte])]): Unit =
     if pieces.nonEmpty then
+      inventoryNew(view,index,pieces.map((n,_) => pieceKey(f,n)))
       val stage = view.staging.open(Table,Namespace,f.version)
       stage.insert(pieces.zipWithIndex.map { case ((_,bytes),i) =>
         require(bytes.nonEmpty && bytes.length <= PieceBytes,"invalid payload piece")
@@ -135,7 +149,9 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
       }
 
   // Equal-width ordinals make each SnapshotTable prefix an exact key, including 1 versus 10.
-  private def pieceKey(f: File,piece: Long): String = f.version + "/p/" + f.id + "/" + f"$piece%013d"
+  private def pieceKey(f: File,piece: Long): String =
+    val digits = java.lang.Long.toString(piece)
+    f.version + "/p/" + f.id + "/" + ("0" * (PieceDigits - digits.length)) + digits
   private def maskKey(f: File,node: Long): String = f.version + "/t/" + f.id + "/" + node.toString
   // Prefix decomposition of a deleted suffix. A lookup needs at most one marker per level, even after many cuts.
   private def masks(piece: Long): Vector[Long] = Iterator.iterate(PieceCount + piece)(_ >>> 1).takeWhile(_ != 0L).toVector
@@ -227,15 +243,17 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
         Require(!row.exists(_.columns.n1 == Directory),"invalid-path")
         row.flatMap(file(v,_)).filter(_.size > end).foreach { old =>
           val next = old.copy(size=end,cut=Math.addExact(old.cut,1L))
+          val index = new Inventory.NewData(view,v)
           val boundary = end / PieceBytes
           val tail = (end % PieceBytes).toInt
           if tail != 0 then
             val prefix = load(view,old,Vector(boundary)).get(boundary)
-            prefix.foreach(bytes => record(view,next,Vector(boundary -> bytes.take(tail))))
-          coverSuffix(boundary + (if tail == 0 then 0 else 1)).foreach { marker =>
-            view.put(Row(Data,maskKey(next,marker),"",Columns.empty.copy(n2=next.cut)))
-          }
+            prefix.foreach(bytes => record(view,index,next,Vector(boundary -> bytes.take(tail))))
+          val masks = coverSuffix(boundary + (if tail == 0 then 0 else 1)).map(maskKey(next,_)).toVector
+          inventoryNew(view,index,masks)
+          masks.foreach(key => view.put(Row(Data,key,"",Columns.empty.copy(n2=next.cut))))
           putFile(view,path,next)
+          index.seal()
         }
       }
     }
@@ -271,62 +289,101 @@ private[manure] final class ClickHousePayloads(session: ClickHousePayloadSession
 
   def publish(a: Artifact,fault: String => Unit): Unit = session.modify { view =>
     val key = id(a)
-    val root = view.get(Root,key)
-    val staged = version(root,false).getOrElse(throw DomainError("unavailable"))
-    version(root,true).foreach(retire(view,key,_))
-    view.put(Row(Root,key,"",Columns.empty.copy(s2=staged)))
+    val root = view.get(Root,key).filter(_.columns.s1.nonEmpty).getOrElse(throw DomainError("unavailable"))
+    version(Some(root),true).foreach(retire(view,key,_))
+    view.put(root.copy(columns=root.columns.copy(s1="",s2=root.columns.s1)))
   }
   def forceLive(a: Artifact,fault: String => Unit): Unit = ()
 
   private def retire(view: WriteView,key: String,v: String): Unit =
-    view.put(Row(Retired,key + "/" + v,v,Columns.empty))
+    val marker = key + "/" + v
+    val count = Inventory.dataSize(view,v)
+    require(count > 0,"missing retired payload inventory")
+    val global = Inventory.append(view,Inventory.Retirements,marker)
+    val local = Inventory.append(view,Inventory.retirementsOf(key),marker)
+    view.put(Row(Retired,marker,v,Columns.empty.copy(s1=global.toString,s2=local.toString,n2=count)))
+  private def requireRow(view: ReadView,kind: String,key: String): Row =
+    view.get(kind,key).getOrElse(throw new IllegalStateException("missing indexed payload row"))
   private def detach(view: WriteView,root: Row,removeLive: Boolean): Unit =
     version(Some(root),false).foreach(retire(view,root.key,_))
     if removeLive then version(Some(root),true).foreach(retire(view,root.key,_))
     else if root.columns.s1.nonEmpty && root.columns.s2.nonEmpty then view.put(root.copy(columns=root.columns.copy(s1="")))
-    if removeLive || root.columns.s2.isEmpty then view.delete(Root,root.key)
+    if removeLive || root.columns.s2.isEmpty then
+      Inventory.remove(view,Inventory.Roots,root.columns.n1,root.key) { (key,n) =>
+        val moved = requireRow(view,Root,key)
+        view.put(moved.copy(columns=moved.columns.copy(n1=n)))
+      }
+      view.delete(Root,root.key)
 
-  private def prune(marker: Row): IO[Unit] = session.writing { view =>
-    if pinned(marker.body) then false
-    else
-      // Select metadata only. Count the largest possible staged piece per row (even for topology/cut rows).
-      val rows = view.range(KeyRange(Data,marker.body + "/",None,CleanRows,false))
-      if rows.nonEmpty then
-        rows.foreach(row => view.delete(Data,row.key))
-        true
+  private def finalizeRetirement(view: WriteView,marker: Row): Unit =
+    val artifact = marker.key.takeWhile(_ != '/')
+    Inventory.remove(view,Inventory.Retirements,marker.columns.s1.toLong,marker.key) { (key,n) =>
+      val moved = requireRow(view,Retired,key)
+      view.put(moved.copy(columns=moved.columns.copy(s1=n.toString)))
+    }
+    Inventory.remove(view,Inventory.retirementsOf(artifact),marker.columns.s2.toLong,marker.key) { (key,n) =>
+      val moved = requireRow(view,Retired,key)
+      view.put(moved.copy(columns=moved.columns.copy(s2=n.toString)))
+    }
+    Inventory.deleteSize(view,marker.body)
+    view.delete(Retired,marker.key)
+
+  private def pruningStep(view: WriteView,directory: String,position: Long): Option[Long] =
+    Inventory.next(view,directory,position).map { key =>
+      val marker = requireRow(view,Retired,key)
+      val v = marker.body
+      if pinned(v) then position + 1
       else
-        view.delete(Retired,marker.key)
-        false
-  }.flatMap(more => if more then prune(marker) else IO.unit)
+        val cursor = marker.columns.n1
+        val count = marker.columns.n2
+        require(cursor >= 0 && cursor <= count,"invalid payload retirement cursor")
+        if cursor == count then finalizeRetirement(view,marker)
+        else
+          require(cursor % Inventory.Page == 0,"misaligned payload retirement cursor")
+          val page = cursor / Inventory.Page
+          val keys = Inventory.dataPage(view,v,page)
+          require(keys.size == (count - cursor).min(Inventory.Page.toLong) && keys.distinct.size == keys.size &&
+            keys.forall(_.startsWith(v + "/")),"invalid payload retirement page")
+          // All names are inventoried in the same commit that creates them. No range over a retired version,
+          // reads of payload columns, or reprobe of a previously deleted page is needed to advance the marker.
+          keys.foreach(view.delete(Data,_))
+          Inventory.deletePage(view,v,page)
+          view.put(marker.copy(columns=marker.columns.copy(n1=cursor + keys.size)))
+        position
+    }
 
-  private def drain(prefix: String,after: Option[String]): IO[Unit] =
-    session.reading(_.range(KeyRange(Retired,prefix,after,PointerPage,false))).flatMap { page =>
-      page.foldLeft(IO.unit)((work,marker) => work *> prune(marker)) *>
-        IO.defer(if page.size == PointerPage then drain(prefix,Some(page.last.key)) else IO.unit)
+  private def drain(directory: String,position: Long): IO[Unit] =
+    session.writing(pruningStep(_,directory,position)).flatMap {
+      case Some(next) => drain(directory,next)
+      case None => IO.unit
     }
   private def clean(a: Artifact,removeLive: Boolean): Unit =
     val key = id(a)
     session.run(session.writing { view =>
       view.get(Root,key).foreach(detach(view,_,removeLive))
-    } *> drain(key + "/",None))
+    } *> drain(Inventory.retirementsOf(key),0L))
   def cleanupStage(a: Artifact): Unit = clean(a,false)
   def cleanup(a: Artifact): Unit = clean(a,true)
 
-  private def orphanStep(view: WriteView,known: Set[String],after: Option[String]): Option[String] =
-    val page = view.range(KeyRange(Root,"",after,PointerPage,false))
-    page.find(root => !known(root.key) && view.get(ManureKinds.Artifact,root.key).isEmpty) match
-      case Some(root) => detach(view,root,true); Some(root.key)
-      case None => Option.when(page.size == PointerPage)(page.last.key)
-  private def orphans(known: Set[String],after: Option[String]): IO[Unit] = after match
-    case Some(key) => session.writing(orphanStep(_,known,Some(key))).flatMap(orphans(known,_))
-    case None => drain("",None)
+  private def orphanStep(view: WriteView,known: Set[String],from: Long): Option[Long] =
+    val page = Inventory.page(view,Inventory.Roots,from)
+    val orphan = page.indexWhere(key => !known(key) && view.get(ManureKinds.Artifact,key).isEmpty)
+    if orphan >= 0 then
+      val row = requireRow(view,Root,page(orphan))
+      require(row.columns.n1 == from + orphan,"invalid indexed payload root")
+      detach(view,row,true)
+      Some(from + orphan)
+    else Option.when(page.size == Inventory.Page)(from + page.size)
+  private def orphans(known: Set[String],after: Option[Long]): IO[Unit] = after match
+    case Some(next) => session.writing(orphanStep(_,known,next)).flatMap(orphans(known,_))
+    case None => drain(Inventory.Retirements,0L)
   def cleanupOrphans(known: Set[String]): Unit = session.scope match
     case Some(scope) =>
       val view = scope.writer.getOrElse(throw new IllegalStateException("orphan cleanup within a read"))
-      val after = orphanStep(view,known,None)
+      val after = orphanStep(view,known,0L)
       // Each further unit revalidates the artifact row; the calling service still holds the mutating gate.
       scope.afterCommit(orphans(known,after))
-    case None => session.run(session.writing(orphanStep(_,known,None)).flatMap(orphans(known,_)))
+    case None => session.run(session.writing(orphanStep(_,known,0L)).flatMap(orphans(known,_)))
 
   def open(a: Artifact,path: String): OpenedPayload =
     Manifest.path(path)
@@ -374,11 +431,10 @@ private[manure] object ClickHousePayloads:
   private val PieceShift = 20
   private val PieceBytes = 1 << PieceShift
   private val PieceCount = 1L << (java.lang.Long.SIZE - 1 - PieceShift)
+  private val PieceDigits = (PieceCount - 1).toString.length
   private val ReadPieces = 8
   private val EntryPage = 32
   private val MaskPage = 4 // At most 4 * 44 keys (getAll permits 256).
-  private val PointerPage = 64
-  private val CleanRows = 64 // Per row: at most one encoded MiB piece, two bounded control key/index copies.
   private val Unwritten = -1L
   private val Directory = -2L
   private def entry(version: String,path: String): String = version + "/e/" + path

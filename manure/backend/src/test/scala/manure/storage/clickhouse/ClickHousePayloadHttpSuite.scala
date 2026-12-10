@@ -63,7 +63,7 @@ final class ClickHousePayloadHttpSuite extends PayloadHttpContract(ClickHousePay
     }.unsafeRunSync()
   }
 
-  test("a second service is refused while the store's writer is held; after restart its upload is readable") {
+  test("competing writers, including filesystem placement, are refused; restart retains the upload") {
     ClickHousePayloadHttpLeg.deployment.use { (config,token) =>
       val bytes = Exact.utf8("survives the process")
       val hash = SecretCodec.sha256(bytes)
@@ -71,6 +71,14 @@ final class ClickHousePayloadHttpSuite extends PayloadHttpContract(ClickHousePay
       val request = InitUpload("restart",ArtifactKind.File,Visibility.Public,Vector(ManifestEntry(path,false,bytes.length,hash)),
         None,Vector.empty,None,None)
       val identity = new Auth(config.users).authenticate(token).getOrElse(fail("missing owner"))
+      def refuseFilesystem: IO[Unit] = BackendFixture.temporary.use { directory =>
+        val filesystem = config.copy(files=ponygirls.storage.Files.Filesystem,payloadDirectory=Some(directory),
+          nativeMode="shared",posixLibrary=Some(sys.env("MANURE_POSIX_LIBRARY")))
+        Main.resources(filesystem).use(_ => IO.unit).attempt.map { result =>
+          val error = result.left.toOption.getOrElse(fail("filesystem placement opened a store-backed database"))
+          assert(Main.failureLine(error)._2.contains("code=payload-placement-conflict"),clue(Main.failureLine(error)._2))
+        }
+      }
       Main.resources(config).use { running => for
         refused <- Main.resources(config).use(_ => IO.unit).attempt
         _ <- IO {
@@ -81,8 +89,9 @@ final class ClickHousePayloadHttpSuite extends PayloadHttpContract(ClickHousePay
         id = initialized.artifact.id
         _ <- running.artifacts.putChunk(identity,id,path,0L,bytes,hash)
         _ <- running.artifacts.finish(identity,id)
+        _ <- refuseFilesystem
       yield id }.flatMap { id =>
-        Main.resources(config).use(_.artifacts.openContent(id,path,None,None,None).use { (_,opened) => IO.blocking {
+        refuseFilesystem *> Main.resources(config).use(_.artifacts.openContent(id,path,None,None,None).use { (_,opened) => IO.blocking {
           assertEquals(opened.size(),bytes.length.toLong)
           assertEquals(opened.read(0,bytes.length).toVector,bytes.toVector)
         }})

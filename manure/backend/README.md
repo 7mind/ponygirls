@@ -117,7 +117,7 @@ bounded offset reads and close, and remains readable after deletion.
 | `data_dir`, `native_mode`, `posix_library` | Refused when present. No root opens, filesystem namespace creation, JNI, physical claim, or legacy SQLite check. |
 | `root_binding`, `root_authority` | Refused when present. No filesystem ownership adoption, inode/marker validation or Kubernetes volume authority. A recorded filesystem binding or import is refused, not adopted. |
 | `migration_receipt_dir`, `migration_manifest_max_bytes`, `migration_manifest_max_entries` | Refused when present. No offline receipt/inventory or root-identity migration; `plan-root-identity` and `migrate-root-identity` refuse this placement. |
-| Lease and single-writer rule | No physical lease. In memory the store is private to the process. ClickHouse excludes competing store-backed Manure processes through a writer lease in the database; its process gate still orders local payload operations. |
+| Lease and single-writer rule | No physical lease. In memory the store is private to the process. ClickHouse excludes competing processes with a database writer lease and refuses filesystem starts on a database assigned to store payloads. Its process gate still orders local payload operations. |
 | `migrate`, account/index initialization, recovery, sweeper, HTTP | Schema/bootstrap and service behavior still apply. `migrate` remains schema-only; `serve` recovers the selected payload namespaces. |
 
 A directory-only key is a configuration error even if explicitly `null` or set to its filesystem default; the
@@ -126,9 +126,11 @@ older versions pinned by open downloads are held in memory. An upload whose full
 and unwritten files) cannot fit the cleanup bound is refused as `invalid-manifest` before it is staged.
 
 **ClickHouse payloads.** Back up the quiesced database, including `control` (metadata, payload indices and
-retirement markers) and the staged `manure_payload_bytes` table, with the other service/index tables. A single
-server-clock writer claim lives in `control`: a second start cannot claim an unexpired lease. Every payload and
-metadata writing unit checks its owner and fences its commit at the server. The lease lasts five minutes, renews
+retirement inventories and markers) and the staged `manure_payload_bytes` table, with the other service/index
+tables. A single server-clock writer claim lives in `control`: a second start cannot claim an unexpired lease.
+A persistent placement mark also refuses a filesystem start after the writer exits. A database already owned
+by a filesystem start cannot be claimed for store payloads. Every store-backed payload and metadata writing
+unit checks its owner and fences its commit at the server. The lease lasts five minutes, renews
 on the same writer queue every 30 seconds, and is released on a clean stop after HTTP closes its handles. On
 process death the next start must wait for expiry; a failed heartbeat ends serving.
 
@@ -149,13 +151,14 @@ Publishing switches the staged and live version pointers in one control commit, 
 handle pins the immutable version in the process (and caches at most one piece); after deletion it still reads
 through that version until close. A crash drops the pins and leaves the retirement markers durable. The next
 successful sweep after the last pin closes can retire the remaining indices. Cleanup detaches a root and queues
-at most two versions in one unit, probes orphans 64 root keys at a time, and deletes at most 64 index rows per
-pruning unit. The prune probe reads keys and metadata, not payload. Charging each row one full encoded piece
-plus 16 KiB for framing and both old and deleted key/index entries gives less than 87 MiB per unit. A nonempty
-batch ends its unit; the retirement marker is deleted in a later unit that proved there were no rows left. An
-engine refusal fails the pass; it does not mark it complete. This is logical deletion: disk space, including from
-unnamed failed INSERTs, is reclaimed only by the engine's separate collection pass, which no service schedules
-at present.
+at most two versions in one unit. Orphan probes read up to 64 exact slots in the active-root directory, not a
+range of roots. A prune reads one numbered inventory page by exact key and deletes its at most 64 data names,
+then atomically deletes that page and advances the retirement cursor. The page holds just the names: the probe
+never scans a version or its preceding tombstones and never reads payload. Charging each name one full encoded
+piece plus 16 KiB for framing and both old and deleted key/index entries, and reserving 1 MiB for the page and
+checkpoint, gives less than 88 MiB per unit. A later unit removes the marker only after the recorded cursor
+reaches the frozen inventory length. A refusal leaves the last committed checkpoint to resume from. Disk space,
+including from unnamed failed INSERTs, is reclaimed only by engine collection, which no service schedules today.
 
 The default maximum is 2 GiB per artifact, in files of up to 512 MiB. For four full files at the default 1 MiB
 chunk size, count 2,048 PUT units, 256 payload hash reads plus one publication commit (aside from metadata),
@@ -164,8 +167,13 @@ needs one detach, 33 index-pruning commits and one marker-removal commit, after 
 size admission ceiling is 1,677,721,599,999 bytes: 4 MiB chunks, one manifest entry and 400,000 receipt slots;
 that also requires raising quota and the file/artifact size limits. Such a single file takes 400,000 PUTs,
 200,000 hash reads, 1,600,000 sequential payload fetch reads, and 25,001 pruning commits plus detach and marker
-removal. These are size and work counts, not a latency guarantee: request and engine deadlines still apply to
-finish and repair, including the metadata writer that invokes verification.
+removal. These are arithmetic admission/work counts, **not a supported finish size**. There is no established
+largest finishable artifact at these configurations: finish still holds the metadata writer across the complete
+hash, repair holds it across receipt checks, and PUT's metadata path scans the file's receipts. Their effective
+limits depend on the 60-second engine deadline, the request deadline and store throughput. The route suite
+completes and fetches a 256 KiB chunk followed by a four-byte tail; larger adapter-only hash tests do not establish
+an HTTP finish limit. Moving verification and repair between units and replacing PUT's receipt scans with a
+point lookup and bounded progress accounting require changes to the common artifact/metadata callers.
 
 For ClickHouse, `clickhouse` contains `url`, `database`, `user` and optional absolute `passwordFile`. For MongoDB,
 `mongodb` contains `uri`, `database` and optional `login` with `user`, absolute `passwordFile` and authentication

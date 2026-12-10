@@ -2,8 +2,9 @@ package manure.storage.clickhouse
 
 import cats.effect.{IO,Resource}
 import cats.effect.unsafe.implicits.global
+import java.util.Locale
 import manure.*
-import ponygirls.clickhouse.{ClickHouseEngine,KeyRange,OwnedServer,TestDatabase}
+import ponygirls.clickhouse.{ClickHouseEngine,Engines,KeyRange,OwnedServer,TestDatabase,Wire,WireAnswer,WireRequest}
 import ponygirls.storage.{StorageFailure,StorageFailureClass}
 import scala.util.Using
 
@@ -79,6 +80,41 @@ final class ClickHousePayloadsSuite extends PayloadsContract(ClickHousePayloadLe
     }
   }}
 
+  test("reopening a published file under a different JVM format locale reads the exact bytes") {
+    val bytes = Exact.utf8("nonzero data")
+    val a = specimen(Vector(ManifestEntry(path,false,bytes.length,SecretCodec.sha256(bytes))))
+    def locale(value: Locale): Resource[IO,Unit] = Resource.make(IO.blocking {
+      val old = Locale.getDefault(Locale.Category.FORMAT)
+      Locale.setDefault(Locale.Category.FORMAT,value)
+      old
+    })(old => IO.blocking(Locale.setDefault(Locale.Category.FORMAT,old))).map(_ => ())
+    locale(Locale.US).use { _ => ClickHousePayloadLeg.database.use { db =>
+      ClickHousePayloadLeg.session(db).use { session => IO.blocking {
+        val p = new ClickHousePayloads(session,limits)
+        p.initialize(); p.stage(a); p.write(a,path,0L,bytes); p.publish(a,NoFaults.apply)
+      }} *> ClickHousePayloadLeg.session(db).use { session =>
+        locale(Locale.forLanguageTag("ar-EG")).use { _ => IO.blocking {
+          assertEquals(String.format("%d",Int.box(1)),"١")
+          val p = new ClickHousePayloads(session,limits)
+          p.initialize()
+          Using.resource(p.open(a,path))(opened => assertEquals(opened.read(0,bytes.length).toVector,bytes.toVector))
+        }}
+      }
+    }}.unsafeRunSync()
+  }
+
+  test("an orphan after a full 64-root page is removed without touching the retained roots") { run { (_,session,p) =>
+    val known = Vector.tabulate(64)(i => specimen(Vector(ManifestEntry("dir",true))).copy(id="0" * 30 + f"$i%02x"))
+    val orphan = specimen(Vector(ManifestEntry("dir",true))).copy(id="f" * 32)
+    session.run(session.writing { _ =>
+      known.foreach(p.stage)
+      p.stage(orphan)
+    })
+    p.cleanupOrphans(known.map(_.id).toSet)
+    assert(!p.structureComplete(orphan,false))
+    known.foreach(a => assert(p.structureComplete(a,false),clue(a.id)))
+  }}
+
   test("a retirement at 64 index rows and at 65 keeps its marker through every nonempty page") { run { (_,session,p) =>
     def remove(entries: Int,units: Long): Unit =
       val a = specimen(Vector.tabulate(entries)(n => ManifestEntry(("🍃" * 1021) + s"/$n",true)))
@@ -112,11 +148,44 @@ final class ClickHousePayloadsSuite extends PayloadsContract(ClickHousePayloadLe
     assert(p.receiptValid(a,receipt))
   }}
 
+  test("reopening after interruption of the second probe resumes the committed retirement cursor") {
+    val a = specimen(Vector.tabulate(64)(n => ManifestEntry(s"empty/$n",true)))
+    val interrupted = new IllegalStateException("before the second inventory probe")
+    ClickHousePayloadLeg.database.use { db =>
+      val real = db.wire()
+      val wire = new Wire:
+        def send(request: WireRequest): WireAnswer =
+          val parameters = request.query.toMap
+          if parameters.get("param_kind").contains("manure.payload.inventory") &&
+            parameters.get("param_key").exists(key => key.startsWith("data/") && key.endsWith("/1")) then throw interrupted
+          real.send(request)
+      def at(s: ClickHousePayloadSession): Payloads = new ClickHousePayloads(s,limits)
+      def marker(s: ClickHousePayloadSession): IO[Vector[(Long,Long)]] = s.engine.read { view =>
+        view.range(KeyRange("manure.payload.retired",a.id+"/",None,1,false)).map(r => (r.columns.n1,r.columns.n2))
+      }
+      ClickHousePayloadLeg.session(db).use(s => IO.blocking { val p = at(s); p.initialize(); p.stage(a) }) *>
+        Engines.over(db,Engines.Units,wire).flatMap(ClickHousePayloadSession.resource).use { s => for
+          result <- IO.blocking(at(s).cleanup(a)).attempt
+          pending <- marker(s)
+          _ <- IO {
+            assert(result.left.toOption.contains(interrupted))
+            assertEquals(pending,Vector((64L,65L)))
+          }
+        yield () } *> ClickHousePayloadLeg.session(db).use { s => for
+          before <- s.engine.read(_.head)
+          _ <- IO.blocking(at(s).cleanup(a))
+          after <- s.engine.read(_.head)
+          pending <- marker(s)
+          _ <- IO { assertEquals(after - before,2L); assert(pending.isEmpty) }
+        yield () }
+    }.unsafeRunSync()
+  }
+
   test("a refused prune keeps the retirement marker and a new process resumes it") {
-    val a = specimen(Vector.tabulate(3)(n => ManifestEntry(s"empty/$n",true)))
+    val a = specimen(Vector.tabulate(16)(n => ManifestEntry(s"empty/$n",true)))
     ClickHousePayloadLeg.database.use { db =>
       val one = ClickHouseLeg.config(db)
-      val tight = ClickHouseEngine.resource(one.copy(units=one.units.copy(rows=3))).flatMap(ClickHousePayloadSession.resource)
+      val tight = ClickHouseEngine.resource(one.copy(units=one.units.copy(rows=10))).flatMap(ClickHousePayloadSession.resource)
       def at(s: ClickHousePayloadSession): Payloads = new ClickHousePayloads(s,limits)
       def marker(s: ClickHousePayloadSession): IO[Boolean] = s.engine.read { view =>
         view.range(KeyRange("manure.payload.retired",a.id+"/",None,1,false)).nonEmpty

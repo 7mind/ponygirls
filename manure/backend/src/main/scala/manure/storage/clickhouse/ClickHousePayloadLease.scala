@@ -21,6 +21,7 @@ private[manure] final class ClickHousePayloadLease private (engine: ClickHouseEn
     view.put(Row(Kind,Key,owner,Columns.empty.copy(n1 = view.stamp + Lifetime.toMillis)))
   private def acquire: IO[Unit] = engine.writeHolding { view =>
     if view.get(Kind,Key).exists(_.columns.n1 > view.stamp) then throw DomainError(Busy)
+    chooseStore(view)
     // Do not publish an already-expired claim, even with an engine of longer units.
     view.relyOnLease(view.stamp + Lifetime.toMillis)
     deadline(view)
@@ -38,6 +39,24 @@ private[manure] object ClickHousePayloadLease:
   private val Lost = "payload-writer-lost"
   private val Lifetime = 5.minutes
   private val RenewEvery = 30.seconds
+  private val Placement = "manure.payload.placement"
+  private val StoreValue = "store"
+  private val Conflict = "payload-placement-conflict"
+
+  private def placement(view: ReadView): Option[Row] = view.getAll(Vector(Placement -> Key),Nil).rows.head
+  private[clickhouse] def requireFilesystem(view: ReadView): Unit =
+    if placement(view).nonEmpty then throw DomainError(Conflict)
+  private def chooseStore(view: WriteView): Unit =
+    import ManureKinds.*
+    placement(view) match
+      case Some(row) => require(row.body == StoreValue,"unknown ClickHouse payload placement")
+      case None =>
+        // A filesystem start writes StartKey even when its configuration disables filesystem binding.
+        // The commit that chooses store placement and a concurrent filesystem start cannot both follow one head.
+        val filesystem = view.getAll(Vector(Store -> StartKey,Root -> BindingKey,Root -> DestinationKey,Root -> ReceiptKey),Nil)
+        if filesystem.rows.exists(_.nonEmpty) then throw DomainError(Conflict)
+        if view.range(ponygirls.clickhouse.KeyRange(Artifact,"",None,1,false)).nonEmpty then throw DomainError(Conflict)
+        view.put(Row(Placement,Key,StoreValue,Columns.empty))
 
   def resource(engine: ClickHouseEngine): Resource[IO,ClickHousePayloadLease] = for
     // This repeatable physical preparation creates only the tables needed to claim the lease.
