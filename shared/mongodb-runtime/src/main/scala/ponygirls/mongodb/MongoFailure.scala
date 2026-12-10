@@ -25,8 +25,9 @@ final case class MongoFailure(kind: MongoFailure.Kind, server: Option[Int], orig
 }
 object MongoFailure {
   enum Kind(val code: String) {
-    /** The deployment could not be reached, has no primary now, or the connection was lost before the unit's commit
-      * was sent. Nothing of the unit exists; the same call can be made again, later. */
+    /** The deployment could not be reached, has no primary now, the connection was lost before the unit's commit
+      * was sent, or a read's snapshot could not be confirmed. Nothing of the unit exists and no read result was
+      * returned; the same call can be made again, later. */
     case Unavailable extends Kind("store-unavailable")
     /** The server refused a statement for a reason that a repeat does not change (a rule of the server, a missing
       * privilege, a duplicate of a unique key that the unit's adapter did not look for), or the driver failed
@@ -47,7 +48,7 @@ object MongoFailure {
     MongoFailure(Kind.StoredRow, None, Some(new IllegalStateException(s"a stored document of $collection cannot be read at $field")))
 
   /** Where in a unit a failure arose: at a statement before the commit was sent, or at the commit. */
-  private[mongodb] enum Phase { case Work, Commit }
+  private[mongodb] enum Phase { case Work, WriteCommit, ReadCommit }
 
   private val TransactionTooLarge = 388
   private val DocumentTooLarge = Set(10334, 17419, 17420)
@@ -80,13 +81,14 @@ object MongoFailure {
     * | no failure of the driver (what the unit's `work` threw) | itself |
     * | a document beyond the server's 16 MiB, or a transaction beyond what the server's cache takes (code 388) | `unit-too-large` |
     * | a statement that the server ended at its time bound (code 50), or interrupted because its transaction outlived the server's bound of a transaction (code 290) | `unit-too-long` |
-    * | at the commit, a failure after which the server may have committed (the driver's label `UnknownTransactionCommitResult`) | `outcome-unknown` |
+    * | at the commit of a unit that wrote, a failure after which the server may have committed (the driver's label `UnknownTransactionCommitResult`) | `outcome-unknown` |
+    * | at the commit of a unit that only read, an open outcome, a timeout, a connection failure, or the server asks for the transaction again | `store-unavailable`: no result, no writes, and the same read can be made again |
+    * | any other failure at a read's commit | `store-fault` |
     * | a connection that failed or timed out, no primary within the selection bound, a member that is shutting down or stepping down | `store-unavailable` |
     * | the server ended the transaction and asks for it again (the driver's label `TransientTransactionError`: another writer changed a document this unit writes, or holds it; the transaction outlived the server's bound; the server rolled the transaction back to free its cache, code 112 as a writer's conflict) | `unit-too-long` for a unit older than its bound, else `conflict-with-writer` |
     * | anything else | `store-fault` |
     *
-    * At the commit a failure of the first, second and last row leaves the outcome unknown as well (the commit was
-    * sent): `outcome-unknown`.
+    * At a writing unit's commit, unclassified failures also leave the outcome unknown (the commit was sent).
     *
     * A unit that writes more than the server's cache lets one transaction hold is not always told `unit-too-large`:
     * the server answers code 388 only for a transaction that holds most of what its cache has to free, and otherwise
@@ -96,19 +98,25 @@ object MongoFailure {
     val codes = serverCodes(error)
     def common(failureClass: StorageFailureClass): StorageFailure = StorageFailure(failureClass, None)
     def labelled(label: String): Boolean = error match { case mongo: MongoException => mongo.hasErrorLabel(label); case _ => false }
-    def unknown: Boolean = phase == Phase.Commit && !labelled(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)
-    error match {
-      case _: BsonMaximumSizeExceededException => if (phase == Phase.Commit) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLarge)
+    def unknown: Boolean = phase == Phase.WriteCommit && !labelled(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)
+    def timedOut(mongo: MongoException): Boolean = mongo.isInstanceOf[MongoExecutionTimeoutException] || codes.contains(TimeLimit) || codes.contains(TransactionLifetime)
+    def unavailable: MongoFailure = MongoFailure(Kind.Unavailable, codes.headOption.filter(_ > 0), None)
+    if (phase == Phase.ReadCommit) error match {
+      case mongo: MongoException if labelled(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL) ||
+        labelled(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL) || timedOut(mongo) || away(mongo, codes) => unavailable
+      case _ => MongoFailure(Kind.Fault, codes.headOption.filter(_ > 0), None)
+    } else error match {
+      case _: BsonMaximumSizeExceededException => if (phase == Phase.WriteCommit) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLarge)
       case mongo: MongoException =>
         if (labelled(MongoException.UNKNOWN_TRANSACTION_COMMIT_RESULT_LABEL)) common(StorageFailureClass.OutcomeUnknown)
         else if (codes.exists(code => code == TransactionTooLarge || DocumentTooLarge(code))) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLarge) }
-        else if (mongo.isInstanceOf[MongoExecutionTimeoutException] || codes.contains(TimeLimit) || codes.contains(TransactionLifetime)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLong) }
-        else if (away(mongo, codes)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else MongoFailure(Kind.Unavailable, codes.headOption.filter(_ > 0), None) }
+        else if (timedOut(mongo)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else common(StorageFailureClass.UnitTooLong) }
+        else if (away(mongo, codes)) { if (unknown) common(StorageFailureClass.OutcomeUnknown) else unavailable }
         else if (labelled(MongoException.TRANSIENT_TRANSACTION_ERROR_LABEL)) common(if (aged) StorageFailureClass.UnitTooLong else StorageFailureClass.ConflictWithWriter)
-        else if (phase == Phase.Commit) common(StorageFailureClass.OutcomeUnknown)
+        else if (phase == Phase.WriteCommit) common(StorageFailureClass.OutcomeUnknown)
         else MongoFailure(Kind.Fault, codes.headOption.filter(_ > 0), None)
-      case _: BSONException => if (phase == Phase.Commit) common(StorageFailureClass.OutcomeUnknown) else MongoFailure(Kind.Fault)
-      case other => if (phase == Phase.Commit) common(StorageFailureClass.OutcomeUnknown) else other
+      case _: BSONException => if (phase == Phase.WriteCommit) common(StorageFailureClass.OutcomeUnknown) else MongoFailure(Kind.Fault)
+      case other => if (phase == Phase.WriteCommit) common(StorageFailureClass.OutcomeUnknown) else other
     }
   }
 
