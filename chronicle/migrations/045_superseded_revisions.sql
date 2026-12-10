@@ -13,9 +13,16 @@
 --    every row that exists reads false, and a row is born unmarked whichever statement inserts it. The statement that
 --    inserts a revision's row (ArchiveProjection) names its columns and not this one, in this release as in the one
 --    before it.
--- 2. ch_revision_info_project: the project of a row's metadata, its session and its revision, over the rows that are
---    not marked. No statement of a release before this migration names the flag, so none implies the index's predicate
---    and none can use the index.
+-- 2. ch_revision_info_project: the first 257 characters of the project of a row's metadata, its session and its
+--    revision, over the rows that are not marked. The key is bounded because a stored project is not, within what a
+--    B-tree takes (a whole ingest takes a project of any length, an upload's declaration one of 4,096 bytes):
+--    PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB, and with the whole text as the
+--    key a project that is long and does not compress stopped this build, and every later insert of such a row. 257
+--    characters are at most 1,028 bytes. They are one more than the 256 that the project of a search's filter may
+--    have, so that for a filter's project v, left(project,257)=v holds exactly when project=v
+--    (Database.projectKeyCharacters, which the operator's build of the same index is written from). No statement of
+--    a release before this migration names the flag, so none implies the index's predicate and none can use the
+--    index.
 -- This file marks no row: but for its ledger row it is DDL only, as migration 042 is. The marks are the server's
 -- (SupersededRevisions): the worker's retirement marks its session's rows right after a switch, and the maintenance
 -- pass marks what is left, a bounded number of rows a pass, the rows that a release before this one superseded
@@ -29,7 +36,7 @@
 -- the index from the operator's commands first (Database.supersededColumn, Database.projectIndexBuild).
 -- Runs at every start; idempotent. No rollback script: the previous release runs with both. Its insert leaves the
 -- flag to its default, none of its statements reads or writes the flag, and it keeps the index with the rows it
--- inserts.
+-- inserts, whatever their project.
 DO $$
 BEGIN
   IF NOT EXISTS(SELECT 1 FROM pg_attribute a JOIN pg_class c ON c.oid=a.attrelid
@@ -41,7 +48,7 @@ $$;
 DO $$
 BEGIN
   IF NOT EXISTS(SELECT 1 FROM pg_class c WHERE c.relname='ch_revision_info_project' AND c.relnamespace=current_schema()::regnamespace) THEN
-    CREATE INDEX ch_revision_info_project ON ch_revision_info((metadata->>'project'),session_id,revision) WHERE NOT superseded;
+    CREATE INDEX ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;
   END IF;
 END;
 $$;

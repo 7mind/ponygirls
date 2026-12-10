@@ -84,9 +84,16 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
   }
   /** A project that no B-tree entry holds whole: 3,840 bytes, the MD5 digests of 1 to 120 as hexadecimal digits in a
     * row (the text of the review that found the fault). An entry of a B-tree is at most 2,704 bytes on a page of
-    * 8 kB, and PostgreSQL's compression of an entry does not shorten this text. Nothing bounds a stored project:
-    * an ingest asks of it only that it has an exact UTF-8 encoding (UploadValidation.metadata). */
+    * 8 kB, and PostgreSQL's compression of an entry does not shorten this text. Both ways of an ingest take it
+    * ([[admitted]]). */
   private def unbounded(config: Config): String = texts(config,"SELECT string_agg(md5(i::text),'' ORDER BY i) FROM generate_series(1,120) i").head
+  /** The rules of ingestion for a project admit `project`: the one rule that a whole ingest and the open of an
+    * upload share for a revision's metadata (SnapshotValidation.validate and Uploads.declared call it, and
+    * have no other for a project's content), and the bound of an upload's declaration on each of its strings. */
+  private def admitted(project: String): Unit = {
+    UploadValidation.metadata(under(project).metadata)
+    assert(project.getBytes(java.nio.charset.StandardCharsets.UTF_8).length<=UploadPolicy.maxDeclarationFieldBytes,"a declaration's strings")
+  }
   /** The first revision of a new session under `project`, as the product's ingest takes it. */
   private def under(project: String): IngestRequest = {
     val first=request(steady(1),None,0)
@@ -140,6 +147,7 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
   test("FR ruling 5: a start makes the index on an archive that the release before left with a revision whose project is longer than a B-tree entry may be, 3,840 bytes that do not compress: the index is valid and lists the row, whose project is stored whole as before") { started { (config,db) =>
     earlier(config)
     val project=unbounded(config)
+    admitted(project)
     // The release before stores such a row: its insert is this release's, and its database has no index of a project.
     val session=new PostgresArchive(db,config).ingest("a",under(project)).sessionId
     assertEquals(stored(config,session,project),List("1 3840 t"))
@@ -264,6 +272,7 @@ final class SupersededRevisionsMigrationTest extends munit.FunSuite {
 
   test("FR ruling 5: after the migration the product's insert writes a row whose project is longer than a B-tree entry may be, 3,840 bytes that do not compress, at a session's first revision and at its next: each row is born unmarked with its project whole, and the index lists it") { started { (config,db) =>
     val (project,archive)=(unbounded(config),new PostgresArchive(db,config))
+    admitted(project)
     val first=under(project)
     val session=archive.ingest("a",first).sessionId
     assertEquals((stored(config,session,project),rows(config)),(List("1 3840 t"),(1L,0L)))

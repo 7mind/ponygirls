@@ -335,8 +335,9 @@ final class PostgresLifecycle(db: Database,config: Config,identity: EmbeddingRes
   /** Migration 045 builds [[Database.projectIndex]] inside the start's transaction only on a table of revisions'
     * rows of at most `inlineBytes`, by the rule of [[requireCandidateIndex]]: above it a missing index, and an
     * invalid one (an interrupted concurrent build) at any size, refuse the start with the operator's psql commands.
-    * The build evaluates the index's expression, the project of a row's `metadata`, for every row that is not
-    * marked, which reads that value where the row keeps it, out of line where the row is large. So the size
+    * The build evaluates the index's expression, the first characters of the project of a row's `metadata`
+    * ([[Database.projectKeyCharacters]]), for every row that is not marked, which reads that value where the row
+    * keeps it, out of line where the row is large. So the size
     * measured is the table's with its out-of-line values and without its indexes (`pg_table_size`, as
     * [[requireSearchIndex]] measures; 0 where the start's schema has no such table yet). The index and the table
     * are looked for in the schema where the start makes its relations ([[indexAndSize]]).

@@ -1394,8 +1394,8 @@ A session has a row of `ch_revision_info` for every revision that it ever had, a
 them: the row of the revision of the session's published generation. Nothing in the schema said which row that is, so no
 index could leave the others out, and a search under a project filter read the rows of every revision that names the
 project. From this release on a row has a flag, `superseded`, and the table has a third index,
-`ch_revision_info_project`: the project of a row's metadata, its session and its revision, over the rows that are not
-marked.
+`ch_revision_info_project`: the first 257 characters of the project of a row's metadata
+(`left(metadata->>'project',257)`), its session and its revision, over the rows that are not marked.
 
 **No statement of this release that answers a request reads the flag or the index**: the marking alone looks for the
 rows that are not marked. No answer of a search, of a read or of a count changes, and no search is faster yet. Both are
@@ -1440,6 +1440,18 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
   It changes the counted rows and no other (a case holds that), the reading is 0 after it, and the passes after it mark
   again whatever may be marked. Say what was found to whoever maintains the service: the state is one that no release
   was seen to reach.
+- **The index's first key, and why it is bounded.** The key is the first 257 characters of a row's project and not
+  the whole text, because no bound on a stored project is within what a B-tree takes: a whole ingest asks of a project
+  only that it has an exact UTF-8 encoding, the declaration of an upload also that it has at most 4,096 bytes, and
+  PostgreSQL refuses a B-tree entry of more than 2,704 bytes on its page of 8 kB. With the whole text as the key, one
+  row whose project is long and does not compress would stop the build of the index, and after the build every insert
+  of such a row, the release before's too (`index row size … exceeds btree version 4 maximum 2704 for index
+  "ch_revision_info_project"`). 257 characters are at most 1,028 bytes, so the index takes every row. They are
+  one more than the 256 characters that the project of a search's filter may have: for such a project the first 257
+  characters of a row's project equal it exactly when the row's whole project does. The index so lists every row that
+  is not marked, whatever its project, and a statement can ask it for a filter's project and find what the equality
+  finds. Two cases hold the first: a start on an archive that holds a row whose project is 3,840 bytes that do not
+  compress, and the product's insert of such a row after the migration.
 - **Migration 045 and a start.** The migration file adds the column where the catalog lacks it (`boolean NOT NULL
   DEFAULT false`: PostgreSQL keeps the default in the catalog, no row is rewritten, and every row that exists reads
   `false`) and builds the index where it is missing. It marks no row. Ledger row 45 records the file; whether the column
@@ -1463,7 +1475,7 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
   SET statement_timeout=0; SET lock_timeout='5s';
   ALTER TABLE ch_revision_info ADD COLUMN IF NOT EXISTS superseded boolean NOT NULL DEFAULT false;
   SET lock_timeout=0;
-  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info((metadata->>'project'),session_id,revision) WHERE NOT superseded;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;
   ```
 
   Run them in this order, in one psql session in autocommit, as the owner of the table, while the release before keeps
@@ -1477,7 +1489,7 @@ production's; its sizes and its plans are what the shape gives. Nothing of this 
 
   ```
   DROP INDEX CONCURRENTLY ch_revision_info_project;
-  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info((metadata->>'project'),session_id,revision) WHERE NOT superseded;
+  CREATE INDEX CONCURRENTLY IF NOT EXISTS ch_revision_info_project ON ch_revision_info(left(metadata->>'project',257),session_id,revision) WHERE NOT superseded;
   ```
 
   The commands may be run on an archive of any size before the upgrade: a start that finds the column and a valid index
