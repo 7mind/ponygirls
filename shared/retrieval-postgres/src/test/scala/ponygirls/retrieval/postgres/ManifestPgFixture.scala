@@ -52,6 +52,7 @@ private[postgres] final class ManifestPgFixture(profile: RetrievalProfile,window
       value.rows.foreach { (i,v) =>
         if(!before.rows.get(i).contains(v)) exec(c,"INSERT INTO caller_data VALUES(?,?) ON CONFLICT(epoch) DO UPDATE SET value=excluded.value",i.epoch,v)
       }
+      (before.detached--value.detached).foreach(i => exec(c,"DELETE FROM caller_detached WHERE epoch=?",i.epoch))
       (value.detached--before.detached).foreach(i => exec(c,"INSERT INTO caller_detached(epoch) VALUES(?)",i.epoch))
     }
   }
@@ -59,6 +60,12 @@ private[postgres] final class ManifestPgFixture(profile: RetrievalProfile,window
     val aux=caller(c)
     PostgresRetrieval.joint(c,List(left,right))(j => work(j.view(left),j.view(right),aux))
   }
+  override def withTargetProfile[A](p: RetrievalProfile)(work: (RetrievalUnit,RetrievalUnit,ManifestCaller) => A): A = tx { c =>
+    val aux=caller(c)
+    val other=PostgresRetrieval.manifest(right.namespace,Some(p),window,Some(service -> policy))
+    PostgresRetrieval.joint(c,List(left,other))(j => work(j.view(left),j.view(other),aux))
+  }
+  override def publishedVectorPagePieces: Int = ManifestEncoding.PageRows
   def maxSealSteps(logicalPieces: Int): Int = math.max(1,logicalPieces)
   def maxCollectionSteps: Int = 128
   def descriptionPagePairs: Int = ManifestEncoding.PageRows

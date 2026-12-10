@@ -89,6 +89,19 @@ private[postgres] object ManifestEncoding {
       RuleId(string(b(1)),number(b(2)),string(b(3))),readMode(b(4)),number(b(5)),rootToken(a(6)),set(b(7)),some(b(8))(string),
       a.lift(8).map(readPin),string(b(6)),some(a(7))(stageToken))
   }
+  def held(h: HeldPublication): Json = Json.arr(str(h.namespace),str(h.source),fence(h.incarnation),pin(h.pin),strings(h.owners),
+    opt(h.admissionOwner)(str),str(h.rule.name),int(h.rule.revision),str(h.rule.specSha256),mode(h.vectors),int(h.chunkCount),str(h.contentDigest))
+  def restoreBinding(s: RestoreSpec): Json = Json.arr(held(s.held),str(s.checkpoint))
+  def readRestore(data: Array[Byte],target: StageSpec): RestoreSpec = {
+    val a=array(json(data)); val h=array(a(0))
+    val vectors=readMode(h(9)) match {
+      case v: ManifestMode.Vectors => v
+      case _ => throw new IllegalStateException("missing stored held vector binding")
+    }
+    RestoreSpec(target,HeldPublication(string(h(0)),string(h(1)),life(h(2)),readPin(h(3)),set(h(4)),some(h(5))(string),
+      RuleId(string(h(6)),number(h(7)),string(h(8))),vectors,number(h(10)),string(h(11))),string(a(1)))
+  }
+  def storedMode(s: StageSpec,restore: Option[RestoreSpec]): ManifestMode = restore.fold(s.mode)(_.held.vectors)
   def description(s: DescriptionSpec): Json = {
     val target=s.target match {
       case DescriptionTarget.Refresh(h) => Json.arr(head(h))
@@ -124,8 +137,27 @@ private[postgres] object ManifestEncoding {
         "invalid","manifest half components must be exact widened half values")
       rounded
   }
-  def readVector(r: ResultSet): Option[List[Double]] = Option(r.getString("embedding")).map(s =>
-    s.substring(1,s.length-1).split(',').iterator.map(java.lang.Float.parseFloat(_).toDouble).toList)
+  // pgvector's binary send format is int16 dimensions, int16 reserved, then IEEE binary32 in network order.
+  val VectorFramingBytes = 2*java.lang.Short.BYTES
+  def readVector(r: ResultSet): Option[List[Double]] = Option(r.getBytes("embedding")).map { encoded =>
+    val b=ByteBuffer.wrap(encoded)
+    if(encoded.length<VectorFramingBytes) incomplete
+    val n=b.getShort().toInt
+    if(b.getShort()!=0 || n<=0 || encoded.length!=VectorFramingBytes+n*java.lang.Float.BYTES) incomplete
+    List.fill(n)(b.getFloat().toDouble)
+  }
+  def ordinal(r: ResultSet): HeldOrdinal = if(r.getBoolean("legacy_tie"))
+    HeldOrdinal.Legacy(Option(r.getObject("tie_ordinal",classOf[java.lang.Integer])).map(_.intValue()))
+  else HeldOrdinal.Dense
+  /** String compares UTF-16 code units: supplementary characters sort before BMP U+E000..U+FFFF.
+    * In valid UTF-8 only those BMP characters start with EE/EF. Move those two lead bytes above F4, preserving
+    * their internal order and every other byte. Hex separators make the substitutions byte-aligned, even for NUL IDs. */
+  def chunkTieKey(encoded: String): String = {
+    val raw=s"decode(translate($encoded,'-_','+/')||repeat('=',(4-length($encoded)%4)%4),'base64')"
+    val aligned=s"regexp_replace(encode($raw,'hex'),'(.{2})',E':\\\\1','g')"
+    val shifted=s"translate(replace(replace($aligned,':ee',':f5'),':ef',':f6'),':','')"
+    s"CASE WHEN position(decode('ee','hex') IN $raw)>0 OR position(decode('ef','hex') IN $raw)>0 THEN decode($shifted,'hex') ELSE $raw END"
+  }
   def provenance(value: ChunkProvenance): Array[Byte] = encode(Json.arr(str(value.field),opt(value.pointer)(str),opt(value.start)(int),opt(value.end)(int)))
   def chunk(r: ResultSet): InputChunk = {
     val p=array(json(r.getBytes("provenance")))

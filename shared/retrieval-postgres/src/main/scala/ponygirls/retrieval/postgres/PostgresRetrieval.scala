@@ -516,6 +516,10 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
     val headTable=if(isManifest) chunkTable else "pony_retrieval_head_chunks"
     val generations=if(isManifest) "pony_retrieval_mf_read_generations" else "pony_retrieval_generations"
     val headHasParked=controlsIndexing && !isManifest
+    val rankTie=if(isManifest) "rank_ordinal NULLS LAST,rank_id" else "ordinal"
+    val tieFields=if(isManifest) ",rank_ordinal,rank_id" else ""
+    val tieProjection=if(isManifest) ",CASE WHEN ch.legacy_tie THEN ch.tie_ordinal ELSE ch.ordinal END AS rank_ordinal,"+
+      s"${ManifestEncoding.chunkTieKey("ch.chunk_id")} AS rank_id" else ""
     val (scope,scopeArgs)=if(scoped.isEmpty) authorization(query) else ("true",Nil)
     def scopedChunks(table: String,predicate: String): String =
       s"scoped s CROSS JOIN LATERAL(SELECT * FROM $table lookup WHERE lookup.namespace=s.namespace AND $predicate OFFSET 0) ch"
@@ -527,12 +531,12 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         val from=if(scoped.isEmpty) s"$table ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id"
           else scopedChunks(table,"lookup.source_id=s.id")
         RetrievalPlan(s"""SELECT ch.source_id COLLATE "C" AS source_id,ch.ordinal,s.version,s.head_generation AS generation,
-          NULL::text AS profile,NULL::text AS space,$parked AS parked,${word.evaluation.sql} AS score
+          NULL::text AS profile,NULL::text AS space,$parked AS parked,${word.evaluation.sql} AS score$tieProjection
           FROM $from
           WHERE $headScope AND $isHead AND ${word.narrow.sql}""",word.evaluation.args++scopeArgs++word.narrow.args)
       }
       val branches=List(branch(headTable,false))++Option.when(headHasParked)(branch("pony_retrieval_parked_chunks",true))
-      (s"${withScope}scored AS MATERIALIZED(${branches.map(_.sql).mkString(" UNION ALL ")}),sessions AS(SELECT DISTINCT ON(source_id) * FROM scored WHERE score IS NOT NULL ORDER BY source_id,score DESC,ordinal)",
+      (s"${withScope}scored AS MATERIALIZED(${branches.map(_.sql).mkString(" UNION ALL ")}),sessions AS(SELECT DISTINCT ON(source_id) * FROM scored WHERE score IS NOT NULL ORDER BY source_id,score DESC,$rankTie)",
         branches.flatMap(_.args),RetrievalPlan("SELECT 0::bigint AS n",Nil))
     } else {
       val p=profile.getOrElse(throw RetrievalError.unavailable(UnavailableReason.NotConfigured))
@@ -570,14 +574,14 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
       val originalQuery="(SELECT v FROM wanted)"
       def exactLeg(when: String): RetrievalPlan = {
         val from=if(scoped.isEmpty) s"$chunkTable ch JOIN pony_retrieval_sources s ON s.namespace=ch.namespace AND s.id=ch.source_id AND s.published=ch.generation" else publishedChunks
-        RetrievalPlan(s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding <=> $originalQuery AS distance FROM $from WHERE ch.namespace=? AND ch.profile=? AND $scope$publication$when$storedBinding""",List[Value](ns,p.id)++scopeArgs++storedArgs)
+        RetrievalPlan(s"""SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal$tieProjection,ch.embedding <=> $originalQuery AS distance FROM $from WHERE ch.namespace=? AND ch.profile=? AND $scope$publication$when$storedBinding""",List[Value](ns,p.id)++scopeArgs++storedArgs)
       }
       def approximateLeg(when: String): RetrievalPlan = {
         val fetched=candidatesPerLeg.toLong*PostgresCandidatePolicy.annChunksPerCandidate
-        RetrievalPlan(s"""SELECT id,source_id,ordinal,embedding <=> $originalQuery AS distance FROM (
-          SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,ch.embedding,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS approximate
+        RetrievalPlan(s"""SELECT id,source_id,ordinal$tieFields,embedding <=> $originalQuery AS distance FROM (
+          SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal$tieProjection,ch.embedding,${CandidateSql.annDistance(p.space.dimensions,"ch.embedding")} AS approximate
           FROM $chunkTable ch WHERE $base$when ORDER BY approximate FETCH FIRST $fetched ROWS WITH TIES) tied
-          ORDER BY approximate,source_id,ordinal LIMIT $fetched""",v::baseArgs)
+          ORDER BY approximate,source_id,$rankTie LIMIT $fetched""",v::baseArgs)
       }
       val vectorLeg=if(choice.nonEmpty) {
         val nearest=exactLeg(" AND (SELECT use_exact FROM scan_choice)")
@@ -585,28 +589,28 @@ final class PostgresRetrieval private[postgres](val namespace: String,val profil
         RetrievalPlan(s"${nearest.sql} UNION ALL (${approximate.sql})",nearest.args++approximate.args)
       } else if(exact) exactLeg("") else approximateLeg("")
       // Half precision chooses what is fetched, never which fetched chunk represents its source.
-      val ann=s"wanted AS MATERIALIZED(SELECT ?::vector AS v),ann_scan AS MATERIALIZED(${vectorLeg.sql}),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,ordinal,distance FROM ann_scan ORDER BY source_id,distance,ordinal),ann AS(SELECT id FROM ann_best ORDER BY distance,source_id,ordinal LIMIT $candidatesPerLeg)"
+      val ann=s"wanted AS MATERIALIZED(SELECT ?::vector AS v),ann_scan AS MATERIALIZED(${vectorLeg.sql}),ann_best AS(SELECT DISTINCT ON(source_id) id,source_id,ordinal$tieFields,distance FROM ann_scan ORDER BY source_id,distance,$rankTie),ann AS(SELECT id FROM ann_best ORDER BY distance,source_id,$rankTie LIMIT $candidatesPerLeg)"
       val program=Option.when(query.mode==RetrievalMode.Hybrid)(wordProgram(query.text))
       val evaluation=program.fold(RetrievalPlan("0::bigint",Nil))(_.evaluation)
       val (legs,legArgs)=program.filter(_.positive) match {
         case Some(word) =>
           val (from,predicate)=if(scoped.isEmpty) ("pony_retrieval_chunks ch",base)
             else (publishedChunks,s"ch.namespace=? AND ch.profile=?$publication$storedBinding")
-          val leg=s""",matched AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,${evaluation.sql} AS credit
+          val leg=s""",matched AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal$tieProjection,${evaluation.sql} AS credit
             FROM $from WHERE $predicate AND ${word.narrow.sql}),
-            lexical AS(SELECT id FROM matched WHERE credit>0 ORDER BY credit DESC,source_id,ordinal LIMIT $candidatesPerLeg),
+            lexical AS(SELECT id FROM matched WHERE credit>0 ORDER BY credit DESC,source_id,$rankTie LIMIT $candidatesPerLeg),
             candidates AS(SELECT id FROM ann UNION SELECT id FROM lexical)"""
           (leg,evaluation.args++baseArgs++storedArgs++word.narrow.args)
         case None => (",candidates AS(SELECT id FROM ann)",Nil)
       }
       val ranked=s""",ranked AS MATERIALIZED(SELECT ch.id,ch.source_id COLLATE "C" AS source_id,ch.ordinal,g.version,ch.generation,ch.profile,g.space,
-        coalesce(${evaluation.sql},0) AS credit,ch.embedding <=> $originalQuery AS distance FROM candidates w
+        coalesce(${evaluation.sql},0) AS credit,ch.embedding <=> $originalQuery AS distance$tieProjection FROM candidates w
         JOIN $chunkTable ch ON ch.namespace=? AND ch.id=w.id JOIN $generations g ON g.namespace=ch.namespace AND g.id=ch.generation)"""
       val k=CandidatePolicy.reciprocalRankConstant
       val scoring=if(query.mode==RetrievalMode.Semantic) ",scored AS(SELECT *,1::float8-distance AS score FROM ranked)" else
-        s""",numbered AS(SELECT *,row_number() OVER(ORDER BY credit DESC,source_id,ordinal) AS lr,row_number() OVER(ORDER BY distance,source_id,ordinal) AS vr FROM ranked),
+        s""",numbered AS(SELECT *,row_number() OVER(ORDER BY credit DESC,source_id,$rankTie) AS lr,row_number() OVER(ORDER BY distance,source_id,$rankTie) AS vr FROM ranked),
           scored AS(SELECT *,CASE WHEN credit>0 THEN 1::float8/($k+lr) ELSE 0::float8 END + 1::float8/($k+vr) AS score FROM numbered)"""
-      (s"$withScope${choice.fold("")(_.sql)}$ann$legs$ranked$scoring,sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,ordinal)",
+      (s"$withScope${choice.fold("")(_.sql)}$ann$legs$ranked$scoring,sessions AS(SELECT DISTINCT ON(source_id) * FROM scored ORDER BY source_id,score DESC,$rankTie)",
         choice.toList.flatMap(_.args)++List[Value](v)++vectorLeg.args++legArgs++evaluation.args++List[Value](ns),pending)
     }
     // One statement: the pending count shares the snapshot of the ranked page.
@@ -934,7 +938,7 @@ private class ReadView(index: PostgresRetrieval,c: Connection,joint: Option[Post
   override def manifestRecords(after: Option[String],limit: Int): List[ManifestRecord] = call(manifestRead.records(after,limit))
   override def manifestPieces(id: String,pin: ManifestPin,first: Int,count: Int): Vector[ManifestPiece] = call(manifestRead.pieces(id,pin,first,count))
   override def publishedVectors(id: String,pin: ManifestPin,first: Int,count: Int,deadline: ReadDeadline)(proof: HeldProof): PublishedVectors =
-    call(super.publishedVectors(id,pin,first,count,deadline)(proof))
+    call(manifestRead.published(id,pin,first,count,deadline,proof))
   override def incarnation(id: String): Incarnation = call(staged.incarnation(id))
   override def manifestHead(id: String): Option[ManifestHead] = call(staged.manifestHead(id))
   override def stageStatus(token: StageToken): StageStatus = call(staged.status(token))
@@ -959,13 +963,13 @@ private[postgres] final class UnitView(index: PostgresRetrieval,c: Connection,jo
   def sealStage(token: StageToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority]): SealProgress = call(staged.seal(token,expected,checked)(authority))
   def installStage(token: StageToken)(authority: => Option[ManifestAuthority]): ManifestPin = call(staged.install(token)(authority))
   override def beginRestore(spec: RestoreSpec)(authority: => Option[ManifestAuthority],proof: HeldProof): RestoreToken =
-    call(super.beginRestore(spec)(authority,proof))
+    call(staged.beginRestore(spec)(authority,proof))
   override def restorePart(token: RestoreToken,part: RestorePart)(authority: => Option[ManifestAuthority],proof: HeldProof): StageProgress =
-    call(super.restorePart(token,part)(authority,proof))
+    call(staged.appendRestore(token,part)(authority,proof))
   override def sealRestore(token: RestoreToken,expected: StageProgress,checked: Int)(authority: => Option[ManifestAuthority],proof: HeldProof): SealProgress =
-    call(super.sealRestore(token,expected,checked)(authority,proof))
+    call(staged.sealRestore(token,expected,checked)(authority,proof))
   override def restore(token: RestoreToken)(authority: => Option[ManifestAuthority],proof: HeldProof): ManifestPin =
-    call(super.restore(token)(authority,proof))
+    call(staged.restore(token)(authority,proof))
   def describeManifest(id: String,expected: ManifestHead,description: ManifestDescription): Unit = call(staged.describe(id,Right(expected),description))
   def beginDescription(spec: DescriptionSpec): DescriptionToken = call(staged.beginDescription(spec))
   def appendDescription(token: DescriptionToken,first: Int,pairs: Vector[ProjectionAttribute]): Int = call(staged.appendDescription(token,first,pairs))
@@ -1033,7 +1037,8 @@ CREATE TABLE pony_retrieval_model_adoptions(namespace text NOT NULL,id text NOT 
   val v7: String = Using.resource(scala.io.Source.fromResource("ponygirls/retrieval/postgres/scope-v7.sql"))(_.mkString)
   val v8 = ManifestSchema.ddl
   val v9 = ManifestSchema.carriedDdl
-  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8,9 -> v9)
+  val v10 = ManifestSchema.heldDdl
+  val migrations: List[(Int,String)] = List(1 -> v1,2 -> v2,3 -> v3,4 -> v4,5 -> v5,6 -> v6,7 -> v7,8 -> v8,9 -> v9,10 -> v10)
   /** Brings the adapter's tables up to date on `c`, a transaction of the caller: one advisory lock until the
     * transaction ends, one ledger of checksummed migrations. */
   def migrate(c: Connection): Unit = {
