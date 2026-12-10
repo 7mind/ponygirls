@@ -54,6 +54,10 @@ private[retrieval] trait Backend {
   /** What the backend holds of the namespace, as one value: two answers are equal exactly while nothing of the
     * namespace was written between them. */
   def held(namespace: String): AnyRef
+  /** T3 fault fixture: keep independently counted admitted pieces and remove a required physical vector.
+    * Durable T3 legs must supply this fault in their own test backends (see T3.md); no successful skip. */
+  def omitPublishedVector(namespace: String,source: String,ordinal: Int): Unit =
+    throw RetrievalError.unavailable(UnavailableReason.RankingNotImplemented)
 }
 /** The in-memory index: rows of its own for each backend, preferences kept as the account library keeps them, and the
   * system clock moved ahead by what a case lets pass. */
@@ -79,6 +83,7 @@ private[retrieval] final class MemoryBackend extends Backend {
     }
   }
   def held(namespace: String): AnyRef = rows.held(namespace)
+  override def omitPublishedVector(namespace: String,source: String,ordinal: Int): Unit = rows.omitPublishedVector(namespace,source,ordinal)
   /** As `IndexingPreferenceSql` changes a row: the epoch advances when the effective setting changes. */
   def choose(policy: IndexingPolicy,owner: String,choice: IndexingChoice): Unit = synchronized {
     val before=preference(owner); val requested=before.copy(choice=choice)

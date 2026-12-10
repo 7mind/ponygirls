@@ -51,13 +51,13 @@ object ReadDeadline {
 final case class RankRequest(scope: RetrievalScope, mode: RetrievalMode, plan: Option[LexPlan], excluded: Vector[TermPlan],
   reach: HybridReach, policy: WordCandidates, window: SemanticWindow, scan: RankRequest.SemanticScan, sourceOrder: SourceOrder,
   perSource: Int, page: RankPage, deadline: ReadDeadline) {
-  private[retrieval] def check(rankingLimit: Int): Unit = {
+  private[retrieval] def check(windowBound: Long): Unit = {
     import RankRequest.*
     val lexical=mode==RetrievalMode.Lexical
     RetrievalChecks(perSource>=1 && perSource<=MaxPerSource,"invalid","invalid retrieval evidence depth")
     page match {
       case RankPage.Page(offset,limit) =>
-        RetrievalChecks(offset>=0 && limit>=1 && limit<=MaxPage && (lexical || offset<rankingLimit),"invalid","invalid rank page")
+        RetrievalChecks(offset>=0 && limit>=1 && limit<=MaxPage && (lexical || offset.toLong<windowBound),"invalid","invalid rank page")
       case RankPage.WholeWindow => RetrievalChecks(!lexical,"invalid","lexical rank requires a page")
     }
     RetrievalChecks(lexical || scan!=SemanticScan.Completed || window==SemanticWindow.Chunks,"invalid","completed scan requires a chunk window")
@@ -76,6 +76,9 @@ object RankRequest {
       if(this==Completed && rows!=math.min(pieces,limit.toLong))
         throw RetrievalError.unavailable(UnavailableReason.Incomplete)
   }
+  private[retrieval] def rankingLimit(mode: RetrievalMode, legSize: Int): Long =
+    if(mode==RetrievalMode.Hybrid) 2L*legSize else legSize.toLong
+
   val MaxPage=1000
   val MaxPerSource=2
   // A routed query of up to MaxQueryLength code units cannot produce more nonempty excluded terms.
@@ -83,7 +86,8 @@ object RankRequest {
   private[retrieval] def checkRule(plan: LexPlan): Unit =
     RetrievalChecks(plan.rule==LexicalRule.id,"invalid","invalid retrieval lexical rule")
 }
-final case class Ranked(refs: List[RankedRef], total: Long, countScope: CountScope, rankingLimit: Option[Int], legRows: Option[Long])
+final case class Ranked(refs: List[RankedRef], total: Long, countScope: CountScope, rankingLimit: Option[Long], legRows: Option[Long])
+/** Selection identity, not delivery authority; see the head and publication mappings in T3.md. */
 final case class RankedRef(source: String, version: String, publication: Option[String], ordinal: Int, chunkId: String,
   matched: Boolean, credit: Long, distance: Option[Double], score: Double, placeInSource: Int)
 
@@ -100,5 +104,6 @@ final case class MembersRequest(scope: RetrievalScope, corpus: ValueCorpus, clau
 }
 object MembersRequest { val MaxClauses=16 }
 final case class MemberClause(plan: TermPlan, excluded: Vector[TermPlan], filters: Vector[AttributeFilter])
+/** Head or installed-version identity under the same consumption rules as RankedRef. */
 final case class MemberRef(source: String, version: String, publication: Option[String], matches: Vector[MemberMatch])
 final case class MemberMatch(clause: Int, ordinal: Int, chunkId: String)

@@ -59,12 +59,34 @@ private[retrieval] trait RankingContract extends BackendSuite {
       Ranked(Nil,0L,CountScope.CandidateWindow,Some(2),Some(0L)))
   }
 
+  test("T3 completed ranking refuses a missing required vector instead of returning a shorter window") {
+    val f=fixture(Some(profile),2)
+    val index=f.index
+    val pin=publishRanked(index,Seq(projection("source","near"->"alpha","second"->"alpha") -> List(vector,orthogonal)))("source")
+    val request=requested(Semantic,"")
+    assertEquals(rankAt(index,request),Ranked(List(
+      RankedRef("source","version-1",Some(pin),0,"near",false,0L,Some(0.0),1.0,1),
+      RankedRef("source","version-1",Some(pin),1,"second",false,0L,Some(1.0),0.0,2)),
+      1L,CountScope.CandidateWindow,Some(2L),Some(2L)))
+    f.backend.omitPublishedVector(f.namespace,"source",1)
+    val refused=intercept[RetrievalError](rankAt(index,request))
+    assertEquals((refused.code,refused.reason),("unavailable",Some(UnavailableReason.Incomplete)))
+  }
+
+  test("T3 hybrid ranking reports a widened bound even with an empty index") {
+    val index=fixture(Some(profile),Int.MaxValue/2+1).index
+    val r=requested(Hybrid,"alpha")
+    val expected=Ranked(Nil,0L,CountScope.CandidateWindow,Some(2147483648L),Some(0L))
+    assertEquals(rankAt(index,r),expected)
+    assertEquals(rankAt(index,r.copy(page=RankPage.Page(0,1))),expected)
+  }
+
   test("T3 ties use source order at the vector cut, word cut, union ranks and page; ordinal before chunk id") {
     val index=fixture(Some(profile),1).index
     val first="3a000000-0000-0000-0000-000000000000"
     val second="3a900000-0000-0000-0000-000000000000"
     val near="nearest"
-    publishRanked(index,Seq(projection(first,"z"->"alpha","a"->"alpha") -> List(orthogonal,orthogonal),
+    val pins=publishRanked(index,Seq(projection(first,"z"->"alpha","a"->"alpha") -> List(orthogonal,orthogonal),
       projection(second,"other"->"alpha") -> List(orthogonal),projection(near,"near"->"quiet") -> List(vector)))
     val within=Some(SourceIds.of(Set(first,second)))
     val tied=requested(Semantic,"").copy(sourceOrder=SourceOrder.Utf8)
@@ -80,6 +102,16 @@ private[retrieval] trait RankingContract extends BackendSuite {
     val lexical=requested(Lexical,"alpha").copy(sourceOrder=SourceOrder.Utf8,page=RankPage.Page(1,1))
     assertEquals(evidence(rankAt(index,lexical)),List((second,"other",1)))
     assertEquals(evidence(rankAt(index,lexical.copy(sourceOrder=SourceOrder.Encoded))),List((first,"z",1),(first,"a",2)))
+    val members=membership(ValueCorpus.Heads,clause("alpha")).copy(scope=tied.scope.copy(among=within))
+    val a=MemberRef(first,"version-1",None,Vector(MemberMatch(0,0,"z")))
+    val b=MemberRef(second,"version-1",None,Vector(MemberMatch(0,0,"other")))
+    assertEquals(memberRows(index,members.copy(sourceOrder=SourceOrder.Utf8)),Vector(a,b))
+    assertEquals(memberRows(index,members.copy(sourceOrder=SourceOrder.Encoded)),Vector(b,a))
+    val pubs=members.copy(corpus=ValueCorpus.Publications)
+    val aPub=a.copy(publication=Some(pins(first)))
+    val bPub=b.copy(publication=Some(pins(second)))
+    assertEquals(memberRows(index,pubs.copy(sourceOrder=SourceOrder.Utf8)),Vector(aPub,bPub))
+    assertEquals(memberRows(index,pubs.copy(sourceOrder=SourceOrder.Encoded)),Vector(bPub,aPub))
     // Different winners at each cut: both tied word matches enter the union, with distinct source-key ranks.
     val wider=fixture(Some(profile),2).index
     publishRanked(wider,Seq(projection(first,"first"->"alpha") -> List(orthogonal), projection(second,"second"->"alpha") -> List(orthogonal),
@@ -88,24 +120,88 @@ private[retrieval] trait RankingContract extends BackendSuite {
     assertEquals(both.refs.map(r => r.source -> r.score),List(first -> (1d/61+1d/62),second -> (1d/62+1d/63),near -> (1d/61)))
   }
 
-  test("T3 one retained window supplies page witnesses pinned to the older immutable publication") {
-    val index=fixture(Some(profile),3).index
-    val old=projection("old","z"->"alpha","a"->"alpha","outside"->"alpha")
-    val pins=publishRanked(index,Seq(old -> List(vector,vector,opposite),projection("other","only"->"alpha") -> List(orthogonal)))
-    val whole=requested(Semantic,"alpha")
+  test("T3 page evidence is limited to the retained candidates, not a second per-source search") {
+    val index=fixture(Some(profile),2).index
+    val old=projection("old","z"->"alpha","a"->"alpha alpha alpha","outside"->"beta")
+    val pins=publishRanked(index,Seq(old -> List(vector,orthogonal,opposite),projection("other","only"->"alpha") -> List(vector)))
+    val r=requested(Semantic,"alpha").copy(page=RankPage.Page(0,1))
     index.unit { u =>
       u.put(old.copy(version="head-2",chunks=List(InputChunk("draft","beta",provenance))))
-      val retained=u.rank(whole,Some(vector))
-      assertEquals(evidence(retained),List(("old","z",1),("old","a",2),("other","only",1)))
-      assertEquals(retained.refs.take(2).map(r => (r.version,r.publication)),List.fill(2)(("version-1",Some(pins("old")))))
-      val first=u.rank(whole.copy(page=RankPage.Page(0,1)),Some(vector))
-      val second=u.rank(whole.copy(page=RankPage.Page(1,1)),Some(vector))
-      assertEquals(first,retained.copy(refs=retained.refs.take(2)))
-      assertEquals(second,retained.copy(refs=retained.refs.drop(2)))
-      assertEquals(u.rank(whole.copy(page=RankPage.Page(2,1)),Some(vector)),retained.copy(refs=Nil))
-      val heads=u.rank(requested(Lexical,"beta"),None)
-      assertEquals(heads,Ranked(List(RankedRef("old","head-2",None,0,"draft",true,1L,None,1.0,1)),1L,CountScope.ExactMatches,None,None))
+      // Both distance-zero pieces fill the exact window. The adjacent a could be the second witness only by refilling.
+      val exact=r.copy(scope=r.scope.copy(among=Some(SourceIds.of(Set("old","other")))))
+      assertEquals(u.rank(exact,Some(vector)),Ranked(List(RankedRef("old","version-1",Some(pins("old")),0,"z",false,0L,Some(0.0),1.0,1)),
+        2L,CountScope.CandidateWindow,Some(2L),Some(2L)))
+      assertEquals(u.rank(requested(Lexical,"beta"),None),
+        Ranked(List(RankedRef("old","head-2",None,0,"draft",true,1L,None,1.0,1)),1L,CountScope.ExactMatches,None,None))
     }
+  }
+
+  test("T3 a saved compatible-publication ref still needs live delivery admission after writes") {
+    val f=fixture(Some(profile),2)
+    val index=f.open(Some(profile),2,Some(IndexingPolicy(true,allowOptIn=true,allowOptOut=true)))
+    val source=projection("shared-source","selected"->"alpha").copy(owners=Set("owner"),admissionOwner=Some("owner"))
+    val pin=publishRanked(index,Seq(source -> List(vector)))(source.id)
+    val reader=query(Semantic).withReader("rank-reader")
+    val r=requested(Semantic,"alpha").copy(scope=reader.scope)
+    index.unit { u =>
+      List("rank-reader","owner").foreach { account =>
+        u.setAdmissionEnabled(account,true)
+        u.setAdmissionMembership(account,"shared",true)
+      }
+      val selected=u.rank(r,Some(vector))
+      assertEquals(selected.refs,List(RankedRef(source.id,"version-1",Some(pin),0,"selected",false,0L,Some(0.0),1.0,1)))
+      val ref=selected.refs.head
+      val lexical=reader.copy(mode=Lexical)
+      val draft=source.copy(id="head-only",version="draft-1")
+      u.put(draft)
+      val draftScope=lexical.scope.copy(among=Some(SourceIds.of(Set(draft.id))))
+      val draftRef=u.members(membership(ValueCorpus.Heads,clause("alpha")).copy(scope=draftScope),Vector.empty[MemberRef])(_ :+ _).head
+      assertEquals(draftRef,MemberRef(draft.id,"draft-1",None,Vector(MemberMatch(0,0,"selected"))))
+      // For compatible account-controlled publications, visible(hit) can check this pin and T2 scope without ranking.
+      val named=RetrievalHit(ref.source,ref.version,ref.publication.get,Some(profile.id),Some(profile.space.id),
+        InputChunk(ref.chunkId,"",provenance),ref.score)
+      u.put(projection("unrelated-budget-row","row"->"units").copy(owners=Set("budget")))
+      assert(u.visible(reader,named))
+      u.setAdmissionMembership("rank-reader","shared",false)
+      assert(u.visible(query(Semantic),named)) // The immutable pin still exists, but the original reader may not deliver it.
+      assert(!u.visible(reader,named))
+      assert(!u.visible(lexical,draftRef.source))
+      u.setAdmissionMembership("rank-reader","shared",true)
+      u.purge(source.id)
+      assert(!u.visible(reader,named))
+    }
+  }
+
+  test("T3 a positive whole-read deadline takes precedence over a late membership fold failure") {
+    val index=fixture(None).index
+    index.put(projection("member","match"->"alpha"))
+    val within=5.seconds
+    val request=membership(ValueCorpus.Heads,clause("alpha")).copy(deadline=ReadDeadline.Within(within))
+    val rejected=RetrievalError("invalid","caller rejected membership")
+    val early=intercept[RetrievalError](index.read(_.members(request,())((_,_) => throw rejected)))
+    assertEquals(early,rejected)
+    var folded=false
+    val late=intercept[RetrievalError] {
+      index.read(_.members(request,()) { (_,_) =>
+        folded=true
+        Thread.sleep(within.toMillis)
+        throw rejected
+      })
+    }
+    assert(folded)
+    assertEquals((late.code,late.reason),("unavailable",Some(UnavailableReason.DeadlineExceeded)))
+  }
+
+  test("T3 a maximal explicit scope is logical input, not a single transport packet") {
+    val index=fixture(Some(profile),1).index
+    val ids=(0 until 1000).iterator.map { i =>
+      val suffix=i.toString
+      "x"*(8192-suffix.length)+suffix
+    }.toSet
+    val r=requested(Semantic,"")
+    val scope=r.scope.copy(among=Some(SourceIds.of(ids)))
+    assertEquals(rankAt(index,r.copy(scope=scope)),Ranked(Nil,0L,CountScope.CandidateWindow,Some(1L),Some(0L)))
+    assertEquals(memberRows(index,membership(ValueCorpus.Heads,clause("alpha")).copy(scope=scope)),Vector.empty[MemberRef])
   }
 
   test("T3 explicit exclusions drop either leg after cuts, never refill, and renumber surviving ranks") {
@@ -127,12 +223,14 @@ private[retrieval] trait RankingContract extends BackendSuite {
 
   test("T3 Every reaches already installed other-space pieces, never an uninstalled head") {
     val f=fixture(Some(otherProfile),1)
-    val waiting=projection("waiting","old"->"alpha alpha alpha")
-    val oldPin=publishRanked(f.index,Seq(waiting -> List(vector)))("waiting")
-    val index=f.open(Some(profile),1,None)
-    publishRanked(index,Seq(projection("near","z"->"quiet") -> List(vector),projection("far","word"->"alpha alpha") -> List(opposite)))
-    index.put(projection("draft","draft"->"alpha alpha alpha alpha"))
-    index.put(waiting.copy(version="draft-2",chunks=List(InputChunk("new","other",provenance))))
+    val policy=IndexingPolicy(true,allowOptIn=true,allowOptOut=true)
+    val waiting=projection("waiting","old"->"alpha alpha alpha").copy(owners=Set("published-owner"))
+    val oldPin=publishRanked(f.open(Some(otherProfile),1,Some(policy)),Seq(waiting -> List(vector)))("waiting")
+    val index=f.open(Some(profile),1,Some(policy))
+    val pins=publishRanked(index,Seq(projection("near","z"->"quiet").copy(owners=Set("active-owner")) -> List(vector),
+      projection("far","word"->"alpha alpha").copy(owners=Set("active-owner")) -> List(opposite)))
+    index.put(projection("draft","draft"->"alpha alpha alpha alpha").copy(owners=Set("active-owner")))
+    index.put(waiting.copy(version="draft-2",owners=Set("head-owner"),chunks=List(InputChunk("new","alpha other",provenance))))
     val r=requested(Hybrid,"alpha").copy(policy=WordCandidates.BoundedPieces)
     val embedded=rankAt(index,r)
     assertEquals(embedded.refs.map(p => (p.source,p.distance,p.score)),List(("far",Some(2.0),1d/61+1d/62),("near",Some(0.0),1d/61)))
@@ -140,11 +238,39 @@ private[retrieval] trait RankingContract extends BackendSuite {
     assertEquals(every.refs.map(p => (p.source,p.distance,p.score)),List(("near",Some(0.0),1d/61),("waiting",None,1d/61)))
     assertEquals(every.refs.last,RankedRef("waiting","version-1",Some(oldPin),0,"old",true,3L,None,1d/61,1))
     val shortScope=r.scope.copy(among=Some(SourceIds.of(Set("near","waiting"))))
-    val wider=f.open(Some(profile),2,None)
+    val wider=f.open(Some(profile),2,Some(policy))
     assertEquals(rankAt(wider,r.copy(scope=shortScope,reach=HybridReach.Every)).refs.map(_.source),List("near","waiting"))
     val zero=rankAt(wider,r.copy(scope=shortScope,reach=HybridReach.Every,plan=Some(LexicalRule.compileWeb("-quiet")))).refs.last
     assertEquals(zero,RankedRef("waiting","version-1",Some(oldPin),0,"old",true,0L,None,0.0,1))
     assertEquals(rankAt(wider,r.copy(scope=shortScope,reach=HybridReach.Every,plan=Some(LexicalRule.compileWeb("the")))).refs.map(_.source),List("near"))
+    val published=membership(ValueCorpus.Publications,clause("alpha")).copy(sourceOrder=SourceOrder.Utf8)
+    val heads=published.copy(corpus=ValueCorpus.Heads)
+    val farHead=MemberRef("far","version-1",None,Vector(MemberMatch(0,0,"word")))
+    val draftHead=MemberRef("draft","version-1",None,Vector(MemberMatch(0,0,"draft")))
+    val current=MemberRef("waiting","draft-2",None,Vector(MemberMatch(0,0,"new")))
+    val farPub=farHead.copy(publication=Some(pins("far")))
+    val incompatible=MemberRef("waiting","version-1",Some(oldPin),Vector(MemberMatch(0,0,"old")))
+    assertEquals(memberRows(index,published),Vector(farPub,incompatible))
+    assertEquals(memberRows(index,heads),Vector(draftHead,farHead,current))
+
+    f.backend.choose(policy,"head-owner",IndexingChoice.Disable)
+    assertEquals(memberRows(index,heads),Vector(draftHead,farHead))
+    assertEquals(memberRows(index,published),Vector(farPub,incompatible))
+    assertEquals(rankAt(index,r.copy(reach=HybridReach.Every)).refs,List(
+      RankedRef("near","version-1",Some(pins("near")),0,"z",false,0L,Some(0.0),1d/61,1),
+      RankedRef("waiting","version-1",Some(oldPin),0,"old",true,3L,None,1d/61,1)))
+
+    f.backend.choose(policy,"head-owner",IndexingChoice.Enable)
+    f.backend.choose(policy,"published-owner",IndexingChoice.Disable)
+    assertEquals(memberRows(index,heads),Vector(draftHead,farHead,current))
+    assertEquals(memberRows(index,published),Vector(farPub))
+    assertEquals(rankAt(index,r.copy(reach=HybridReach.Every)).refs,List(
+      RankedRef("far","version-1",Some(pins("far")),0,"word",true,2L,Some(2.0),1d/61+1d/62,1),
+      RankedRef("near","version-1",Some(pins("near")),0,"z",false,0L,Some(0.0),1d/61,1)))
+    assertEquals(rankAt(index,requested(Lexical,"alpha")).refs,List(
+      RankedRef("draft","version-1",None,0,"draft",true,4L,None,4.0,1),
+      RankedRef("far","version-1",None,0,"word",true,2L,None,2.0,1),
+      RankedRef("waiting","draft-2",None,0,"new",true,1L,None,1.0,1)))
   }
 
   test("T3 zero-credit effective matches may enter only the bounded word leg; listing enters neither") {

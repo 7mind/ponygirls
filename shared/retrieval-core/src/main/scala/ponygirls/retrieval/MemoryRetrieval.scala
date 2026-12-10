@@ -425,7 +425,7 @@ final class MemoryRetrieval(val namespace: String,val profile: Option[RetrievalP
       time.run {
         import RetrievalMode.*
         val mode=request.mode
-        val limit=rankingLimit(mode)
+        val limit=RankRequest.rankingLimit(mode,candidatesPerLeg)
         request.check(limit)
         val inScope=scopedBy(request.scope)
         val embedding=Option.when(mode!=Lexical) {
@@ -712,6 +712,15 @@ object MemoryRetrieval {
     /** The rows of `namespace` as one value, for a suite that holds that a call wrote nothing: two answers are equal
       * exactly while no unit of work changed a row of the namespace between them. */
     private[retrieval] def held(namespace: String): AnyRef = synchronized((lexicalRules.get(namespace),namespaces.get(namespace)))
+    /** Fault fixture: lose one physical vector row, without changing the publication's admitted piece count. */
+    private[retrieval] def omitPublishedVector(namespace: String,source: String,ordinal: Int): Unit = synchronized {
+      require(!open,"cannot damage a publication in a running unit")
+      val state=namespaces(namespace)
+      val publication=state.chunks(source)
+      require(publication.chunks.isDefinedAt(ordinal),"fault fixture requires an existing vector")
+      namespaces=namespaces.updated(namespace,state.copy(chunks=state.chunks.updated(source,
+        publication.copy(chunks=publication.chunks.patch(ordinal,Nil,1)))))
+    }
     private[MemoryRetrieval] def exclusive[A](namespace: String)(work: Namespace => (Namespace,A)): A = synchronized {
       if(open) throw new IllegalStateException("memory retrieval invariant: a unit of work inside another")
       open=true
