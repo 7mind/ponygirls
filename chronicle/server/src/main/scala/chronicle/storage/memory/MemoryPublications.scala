@@ -42,6 +42,7 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     Check(!references.contains(slot(claim,key)),"internal","checkpoint coordinates hold a reference")
     if(archive.accepted(slot(claim,key)).isEmpty) key.contentHash.foreach(content => contents(slot(claim,key))=content)
   }
+  def keepCheckpointHashes(): () => Unit = MemoryUnit.map(contents)
   /** The checkpoint the run's reference at the key's coordinates names, with the output it accepted
     * (IndexCheckpoints.referenced), under its three checks: the third is PublishedDecisions.names, asked with this
     * archive's own answers. */
@@ -266,14 +267,14 @@ private[chronicle] class MemoryPublications(config: Config,archive: MemoryPublic
     var cut=Option.empty[Json]
   }
   private val stagings=mutable.Map.empty[UUID,Staging]
-  /** What a purge changes of what is kept here (`purged`, `dropped`: rows that go, none that is rewritten), kept for
-    * the unit of an owner's mutations that makes it: the answer puts it back. */
   def kept(): () => Unit = {
-    val held=(contents.toMap,references.toMap,entries.toMap,tagCounts.toMap,revisions.toMap,versions.toMap,stagings.toMap)
-    () => {
-      contents.clear(); contents++=held._1; references.clear(); references++=held._2; entries.clear(); entries++=held._3; tagCounts.clear(); tagCounts++=held._4
-      revisions.clear(); revisions++=held._5; versions.clear(); versions++=held._6; stagings.clear(); stagings++=held._7
-    }
+    import MemoryUnit.{map,together}
+    val points=stagings.valuesIterator.map { stage =>
+      val (point,run,cut)=(stage.point,stage.run,stage.cut)
+      together(() => { stage.point=point; stage.run=run; stage.cut=cut },map(stage.passages),map(stage.spans),map(stage.context),map(stage.pieces))
+    }.toList
+    together(map(contents),map(references),map(entries),map(tagCounts),map(revisions),map(versions),map(stagings),
+      map(textVectors),map(vectorReferences),together(points*))
   }
   private def staged(job: UUID,run: UUID): Option[Staging] = stagings.values.find(staging => staging.job==job && staging.run.contains(run))
   private[chronicle] def stagingPoints: Iterator[(UUID,Option[UUID],StagedGeneration)] =

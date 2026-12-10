@@ -59,6 +59,13 @@ abstract class ArchiveIndexContract(adapter: StoreAdapter) extends munit.FunSuit
   private def encoded(json: Json): String = Base64.getUrlEncoder.withoutPadding.encodeToString(json.noSpaces.getBytes(UTF_8))
   private def changeCursor(cursor: String)(f: Json => Json): String = encoded(f(cursorJson(cursor)))
 
+  test("a refused first ingest leaves no row in archive browse") { withStore { s =>
+    val request=snapshot(List("refused payload"))
+    assertEquals(intercept[DomainError](s.archive.ingest("a",request.copy(expectedRevision=1))).code,"conflict")
+    assertEquals(browse(s,"a",query("",ArchiveSort.Title,SortDirection.Asc,None,10)).total,0L)
+    assertEquals(s.archive.ingest("a",request).revision,1)
+  }}
+
   test("BG GoodCommunication specified: all raw HEAD rows browse by actual message time without publication/profile availability") { withStore { s =>
     val first=snapshot(List("older conversation")); val older=first.copy(messages=first.messages.map(_.copy(timestamp=Some("2026-01-01T00:00:00Z"))),metadata=first.metadata.copy(endedAt=Some("2026-10-26T00:00:00Z")))
     val newer=snapshot(List("newer conversation")).copy(messages=List(Message("m0",None,"user","newer conversation",Some("2026-02-01T00:00:00Z"),0)))

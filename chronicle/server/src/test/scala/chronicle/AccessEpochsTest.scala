@@ -41,6 +41,24 @@ abstract class AccessEpochsContract(adapter: StoreAdapter) extends munit.FunSuit
     * (StorePart). */
   private def on(needed: StorePart*)(name: String)(body: => Any)(using munit.Location): Unit = if(adapter.has(needed*)) test(name)(body)
 
+  on(StorePart.Accounts)("epochs cannot report an uncommitted group membership to an owner unit callback") { store { s =>
+    val before=epochs(s)
+    final class Rollback extends RuntimeException
+    intercept[Rollback] {
+      s.mutations.mutate("a") { unit =>
+        unit.created(UUID.randomUUID(),"uncommitted group")
+        def committedOrRefused(read: () => Long,expected: Long): Unit = {
+          val got=try Some(read()) catch { case _: IllegalStateException => None }
+          got.foreach(n => assertEquals(n,expected))
+        }
+        committedOrRefused(s.epochs.security,before._1)
+        committedOrRefused(s.epochs.indexing,before._2)
+        throw new Rollback
+      }
+    }
+    assertEquals(epochs(s),before)
+  }}
+
   on(StorePart.Accounts)("sharing, its revocation and sharing restored each advance the security epoch; a share that is there and a revocation of none advance neither") { store { s =>
     secures(s,"a share")(s.share("a","b"))
     leaves(s,"a share that is there")(s.share("a","b"))

@@ -532,6 +532,15 @@ abstract class ArchiveLifecycleContract(adapter: StoreAdapter) extends munit.Fun
     assertEquals(listed.map(token => (token.info.id,token.source,token.info.revoked)),List((token.id,TokenSource.StaticConfig,false),(issued.token.id,TokenSource.Issued,false)))
   }}
 }
-final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter)
+final class ArchiveLifecycleDummyTest extends ArchiveLifecycleContract(MemoryAdapter) {
+  test("epoch reads and reseed refuse before the first successful start") {
+    val config=Fixtures.config(); val catalog=IndexProfileCatalog.current(config)
+    val archive=new chronicle.storage.memory.MemoryArchive(config,catalog,java.time.Clock.systemUTC(),chronicle.storage.memory.MemoryVectorForm.Piece)
+    assertEquals(intercept[DomainError](archive.reseedClaimOrder()).code,"migration-required")
+    intercept[StorageFailure](archive.security()); intercept[StorageFailure](archive.indexing())
+    archive.start(ArchiveDeclaration.of(config,catalog),_ => ())
+    assertEquals((archive.security(),archive.indexing(),archive.reseedClaimOrder().rows),(0L,0L,0))
+  }
+}
 final class ArchiveLifecyclePostgresTest extends ArchiveLifecycleContract(PostgresAdapter)
 final class ArchiveLifecycleClickHouseTest extends ArchiveLifecycleContract(chronicle.storage.clickhouse.ClickHouseAdapter)

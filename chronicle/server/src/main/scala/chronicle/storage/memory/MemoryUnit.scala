@@ -1,0 +1,18 @@
+package chronicle.storage.memory
+
+import scala.collection.mutable
+
+/** An undo snapshot belongs to one lock acquisition (or savepoint inside it). Capture before running work;
+  * on refusal restore values without evaluating any more store logic. */
+private[memory] object MemoryUnit {
+  def run[A](restore: () => Unit)(work: => A): A =
+    try work catch { case failure: Throwable => restore(); throw failure }
+
+  def together(parts: (() => Unit)*): () => Unit = () => parts.foreach(_())
+
+  def contents[A](rows: Iterable[A] & mutable.Clearable & mutable.Growable[A]): () => Unit = {
+    val before=rows.iterator.toList
+    () => { rows.clear(); rows++=before; () }
+  }
+  def map[K,V](rows: mutable.Map[K,V]): () => Unit = contents(rows)
+}

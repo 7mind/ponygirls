@@ -244,6 +244,51 @@ abstract class JobHoldsContract(adapter: StoreAdapter) extends munit.FunSuite {
       assertEquals(claim(f).map(_.jobId),Some(head.jobId)); f.advance(delay(1)); assertEquals(claim(f),None)
     }
   }
+  on(StorePart.Content,StorePart.Jobs,StorePart.Accounts)("both holds return at their deadline while a conflicting purge is still in flight") { withStore { f =>
+    val id=ingest(f); val current=claim(f).get; val running=f.job(id)
+    val locked=new java.util.concurrent.CountDownLatch(1)
+    val release=new java.util.concurrent.CountDownLatch(1)
+    val threads=java.util.concurrent.Executors.newFixedThreadPool(3)
+    val tryFor=250.millis
+    val clockTolerance=25.millis
+    val guard=5.seconds
+    val archive=f.archive
+    final class Rollback extends RuntimeException
+    val purge=threads.submit(new java.util.concurrent.Callable[Unit] {
+      def call(): Unit = try {
+        f.mutations.mutate("a") { unit =>
+          if(!unit.purge(current.sessionId)) throw new AssertionError("the purge did not find the claimed source")
+          locked.countDown()
+          if(!release.await(2*guard.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS)) throw new AssertionError("the purge was never released")
+          throw new Rollback
+        }
+      } catch { case _: Rollback => () }
+    })
+    var knownAbsent=true
+    try {
+      if(!locked.await(guard.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS)) {
+        if(purge.isDone) purge.get()
+        fail("the purge did not reach its callback")
+      }
+      val records=List[Deadline => Any](until => archive.holdTransient(current,Some(stage),until),until => archive.holdProvider(current,refused,until))
+      val ends=records.map(record => threads.submit(new java.util.concurrent.Callable[(StorageFailureClass,Deadline,Deadline)] {
+        def call(): (StorageFailureClass,Deadline,Deadline) = {
+          val until=Deadline.now+tryFor
+          try { record(until); throw new AssertionError("the hold took effect with the conflicting purge still open") }
+          catch { case scala.util.control.NonFatal(failure) => (StorageFailure.classOf(failure).getOrElse(throw failure),until,Deadline.now) }
+        }
+      }))
+      ends.foreach { result =>
+        val (failure,until,ended)=result.get(guard.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS)
+        assert(Set(StorageFailureClass.Unavailable,StorageFailureClass.LockTimeout,StorageFailureClass.DeadlineExceeded,StorageFailureClass.OutcomeUnknown,StorageFailureClass.ConflictWithWriter)(failure))
+        if(failure==StorageFailureClass.OutcomeUnknown) knownAbsent=false
+        if(failure!=StorageFailureClass.ConflictWithWriter) assert(ended+clockTolerance>=until,"the request was cut before its deadline")
+      }
+    } finally { release.countDown(); threads.shutdown() }
+    purge.get(guard.toNanos,java.util.concurrent.TimeUnit.NANOSECONDS)
+    if(knownAbsent) assertEquals(f.job(id),running)
+  }}
+
   on(StorePart.Content,StorePart.Jobs)("a record whose deadline has passed is not tried: it fails Unavailable and writes nothing, and the same record is taken afterwards") { withStore { f =>
     val id=ingest(f); val current=claim(f).get; val running=f.job(id)
     def passed: Deadline = Deadline.now-1.second
