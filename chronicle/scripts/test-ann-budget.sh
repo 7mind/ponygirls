@@ -13,7 +13,7 @@
 # ends the walk of the vector index before hnsw.max_scan_tuples (200,000) can; under 64MB it is 256 MB, and the
 # 200,000 entries end it. The invisible entries planted here are more than that bound. Before 2026-12-07 the check ran
 # under 4MB alone, in both forms. A run sets the memory for the role, reads it back from a new session of the role
-# before its first phase and in the session of its own statement of the first pass, and ends where it is another.
+# before its first phase, and ends where it is another.
 # The forms:
 #   piece  a vector in each chunk and in each search row, the HNSW index over the search rows. The space's row is
 #          written before the server's first start as the release before the forms registered one: the form of every
@@ -28,15 +28,33 @@
 #   uncommitted  N search rows nearer the query than every visible row, inserted by open transactions (a publication in
 #                flight), and
 #   dead         the same rows rolled back (dead until VACUUM, as retired rows),
-# and in each state semantic, hybrid and project-filtered searches through MCP and Archive search through the browser
-# protocol must answer the complete window (compared with the exact nearest visible chunks) or fail `unavailable`,
-# never a short one; the leg's first pass alone (production budget, by SQL, as the service's role) shows the shortfall
-# it repairs. The budget and the assertions are the same in the four runs. Every assertion prints
-# `ok - <form>, work_mem <memory>, …`; each run ends with a line of JSON, its summary; the script fails if a run fails,
-# and a run that fails does not keep the others from running. The four runs with the native server on 2026-12-07
-# (N = 220,000; beside other work on the host): under 64MB 448 s and 13.6 GB for the form piece, 481 s and 8.4 GB for
-# the form text; under 4MB 473 s and 13.6 GB, 470 s and 8.4 GB. About 32 minutes and 44 GB together. From the
-# repository root:
+# and in each state five requests are made: semantic, hybrid and project-filtered searches through MCP, and Archive
+# search and the Archive's list through the browser protocol. What is asserted of their answers:
+#   semantic, Archive search, the list   the complete window or `unavailable`, never a short one: a total of at least
+#                nine tenths of the sessions of the exact nearest visible chunks (for semantic also 18 of the first
+#                20 of those sessions among its hits), or the failure `unavailable`;
+#   hybrid       it answers, or fails `unavailable`; its answer is compared with nothing;
+#   the project filter   exactly the sessions of its exact window; it may not fail.
+# Archive search (the web's Search) is answered by clauses through the retrieval of pieces, as the searches through MCP
+# are; the list is the request that reaches the Archive's own operand statements. The script sends no statement of a
+# vector leg: that the planted entries crowd the product's leg it reads from the server log of its cluster, which has
+# every statement of the service's role (the script is its server's only client, one request at a time). For each
+# request the statements of a vector leg that the service sent, up to the end of the request's transaction in the log,
+# must be what SemanticLeg gives: before the entries each leg once through the index, no count, no second execution;
+# with them the leg through the index, the count of its visible set and the leg again under the second pass's two scan
+# settings (hnsw.max_scan_tuples, hnsw.scan_mem_multiplier; the pass's deadline is not read), whether the request is
+# then answered or fails `unavailable`; under the project filter, in every state, the count and then the leg exactly,
+# with no pass through the index. A statement that reads what a leg reads and that the script cannot name fails the
+# request's assertion, as a missing one does and a transaction without its end in the log, so a fixture that does not
+# crowd the leg fails it: with N = 20,000 (form piece, 64MB, 2026-12-08) every first pass came back full and the
+# eight assertions of the two crowded states failed. The budget and the assertions are the same in the four runs.
+# An assertion prints `ok - <form>, work_mem <memory>, …` or `not ok - …`; a run that ends normally prints a line of
+# JSON, its summary, at its end, and one that an error ends (a server log that cannot be read) prints none; the script
+# fails if a run fails, and a run that fails does not keep the others from running.
+# The four runs with the native server on 2026-12-08
+# (N = 220,000; beside other work on the host; a run's directory by `du` at the run's end): under 64MB 440 s and
+# 11.7 GiB for the form piece, 448 s and 6.9 GiB for the form text; under 4MB 434 s and 11.7 GiB, 468 s and 6.9 GiB.
+# About 30 minutes and 37 GiB together. From the repository root:
 #
 #   nix develop .#chronicle --command bash -c '
 #     export TMPDIR=$(mktemp -d /tmp/ann-budget.XXXXXX)        # short: the PostgreSQL sockets live here
