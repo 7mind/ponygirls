@@ -20,10 +20,10 @@ private[mongodb] final class MongoOwnerMutations(storage: StorageUnits, units: M
   // The owner's mass retry is not built on this storage: its plan here, and its apply in the owner's unit below.
   // It makes the jobs that it renews members of a cohort at the owner's unchanged target epoch, and this storage's
   // worker sees a cohort's member only above target epoch 0 and reads one member of a source at an epoch
-  // (Rebuilds.member, Rebuilds.exact): a renewed job of an owner that never rebuilt would be an ordinary job here,
-  // and of two members that a session has at one epoch one would be read. The port's contract says so
-  // (OwnerMutations, "The stores"), and the contract cases of the mass retry are no cases of this store
-  // (StorePart.UnchangedEpochCohort).
+  // (Rebuilds.member, Rebuilds.exact): a renewed job of an owner still at target epoch 0 would be an ordinary job
+  // here, and of two members that a session has at one epoch one would be read. The port's contract says so
+  // (OwnerMutations, "The stores"), and the contract cases that reach one of the two members are no cases of this
+  // store (StorePart.UnchangedEpochCohort).
   def massRetryPlan(owner: String)(judged: AccountReading => Unit): MassRetryPlan = throw new NotBuilt("OwnerMutations.massRetryPlan", None)
   def reindexPlan(owner: String)(judged: AccountReading => Unit): OwnerReindexPreview = storage.reading(view => units.joinReading(view) { joined => judged(joined); rebuild.preview(view, owner) })
   def profileSwitchPlan(owner: String)(judged: AccountReading => Unit): OwnerProfileSwitch.Preview = storage.reading(view => units.joinReading(view) { joined => judged(joined); rebuild.switchPlan(view, owner) })

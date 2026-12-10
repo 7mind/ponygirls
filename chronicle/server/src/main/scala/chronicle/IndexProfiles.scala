@@ -95,8 +95,9 @@ object IndexProfiles {
     * as it stands), over the source `s`, its published generation `g` and the job `j` of its head revision:
     *  - the published generation is of the head revision, so nothing of the session is newer than what is published;
     *  - no retry took the job since a start or a rebuild last queued its row. Every retry advances the row's
-    *    `annotation_retry_epoch` (Jobs.retry, RetryFailedJobs), and the two statements that write a job's row again
-    *    under another run set it to 0 (EmbeddingSpaceChange.retarget, ReindexCohort); nothing else writes it. */
+    *    `annotation_retry_epoch` (Jobs.retry, RetryFailedJobs, MassRetry), and the two statements that write a job's
+    *    row again under another run set it to 0 (EmbeddingSpaceChange.retarget, ReindexCohort); nothing else writes
+    *    it. */
   private val asItStands = "g.revision=s.revision AND j.annotation_retry_epoch=0"
   /** [[Visible]] for `reader` under the deployment's profile `deployment`, whose embedding space is the configured
     * one: one statement over the sources that the index shows the reader (`archive.indexVisible`), which reads every

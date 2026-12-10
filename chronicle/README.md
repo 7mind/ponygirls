@@ -1092,7 +1092,8 @@ failure's record that its `deadline` cut is `OutcomeUnknown` (state `deadline`).
 **What is not built.** The owner's purge and its cleanup, bulk retry, rebuild and profile switch are deferred
 until the two stores have a design for operations that span multiple units. The owner's mass retry of its failed
 jobs is made of two of them, a bulk retry and a rebuild's cohort, and waits with them: its plan and its apply answer
-`NotBuilt` (A5), and its contract cases are no cases of this store (`StorePart.UnchangedEpochCohort`). A publication's
+`NotBuilt` (A5), and the one contract case that reaches them in a contract with a leg here, `ClaimRuleContract`'s,
+waits on `StorePart.UnchangedEpochCohort`. A publication's
 resume hint, which this store never has (it has no last phase: the port's sentence). Of a change of the embedding space
 (U7): the rule of a window's decision where a second embedding space of an annotation identity is registered, the
 start's retargeting under another space with its record, and the runs that a run continues (A3-4). A start under
@@ -1459,10 +1460,10 @@ has a part of its own below):
   makes the jobs that it renews members of a cohort at the owner's unchanged target epoch, and this storage's worker
   sees a cohort's member only above target epoch 0 (`Rebuilds.member` and `Rebuilds.exact` answer "no member" for a
   target epoch 0 without reading: here a rebuild alone makes members, and a rebuild moves the epoch), so a
-  renewed job of an owner that never rebuilt would be an ordinary job here; and `Rebuilds.member` reads one member
-  of a source at an epoch, where a mass retry can give a source a second one. Building it changes those reads, which
-  the worker and the publication use, and is put to the owner (Q567); until then the contract cases of the mass
-  retry are no cases of this store (`StorePart.UnchangedEpochCohort`). (The uploads and the raw files'
+  renewed job of an owner still at target epoch 0 would be an ordinary job here; and `Rebuilds.member` reads one
+  member of a source at an epoch, where a mass retry can give a source a second one. Building it changes those
+  reads, which the worker and the publication use, and is put to the owner (Q567); until then the contract cases
+  that reach one of the two members are no cases of this store (`StorePart.UnchangedEpochCohort`). (The uploads and the raw files'
   port, the other owner's mutations and the rebuild are built.) And `IndexCheckpoints.windowDecision` does where a second embedding space of the
   claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
   rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
@@ -2563,12 +2564,13 @@ run that the gate passed. The cases that still wait depend on parts this store l
   discarded-embedding-parts cases also wait on this phase, independently of Accounts.
 - StoredForm: the per-owner vector ranking case of `SearchIndexContract`; the two purge/erasure cases of
   `StorageMaintenanceContract` (SV.R20 and N4); and its SV.R17 purge-before-maintenance case, which also needs Archive.
-- UnchangedEpochCohort: every case that plans or applies the owner's mass retry: eleven of
+- UnchangedEpochCohort: the cases that reach one of the two members of the owner's mass retry: eleven of
   `OwnerMutationsContract` (three of them need SecondSpace too), the claim order of the jobs that a mass retry
   queues in `ClaimRuleContract`, and three of `RebuildRetirementContract`: what a mass retry and its renewed job
   retire, and the two cases of a session with two members at one target epoch (a second mass retry of a session that
   an earlier one renewed), which is the state this storage's read of one member of a source at an epoch does not
-  have.
+  have. The case of `OwnerMutationsContract` whose apply of a mass retry is refused by its credential before the
+  operation is dispatched reaches neither member; it does not wait and runs here.
 
 Contract suites without a leg on MongoDB: those that have none on ClickHouse (the list under its tables), except
 `RawStoreContract` and `UploadStoreContract`. Counts come from the JUnit XML for the MongoDB lane;

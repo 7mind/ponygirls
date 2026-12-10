@@ -86,8 +86,8 @@ import java.util.UUID
   *    renews members of a cohort at the owner's unchanged target epoch, and that storage's worker sees a cohort's
   *    member only above target epoch 0: `storage.mongodb.Rebuilds.member` and `Rebuilds.exact` answer "no member"
   *    for a target epoch 0 without reading, because there a rebuild alone makes members, and a rebuild moves the
-  *    epoch. A renewed job of an owner that never rebuilt would be an ordinary job to that worker: it could take
-  *    another run's work, would not have to publish a root, would never complete its member and would retire
+  *    epoch. A renewed job of an owner still at target epoch 0 would be an ordinary job to that worker: it could
+  *    take another run's work, would not have to publish a root, would never complete its member and would retire
   *    nothing. For the same reason `Rebuilds.member` reads one member of a source at an epoch, where a mass retry
   *    can give a source a second one. Building the mass retry there changes those reads, which the worker and the
   *    publication of that storage use; whether it is built now is put to the owner (question Q567 of 2026-12-10).
@@ -95,9 +95,13 @@ import java.util.UUID
   *    operations that the mass retry is made of: the plan and the apply of the retry of failed jobs and of the
   *    rebuild answer `NotBuilt` there (slice A5 of that storage's design), and so do the two members of the mass
   *    retry.
-  * The contract cases of the mass retry name what they need of a store (`StorePart.UnchangedEpochCohort` of the
-  * contract suites) and are cases of the stores that have it, the in-memory archive and PostgreSQL: on the two
-  * other stores they are not defined, as every case is that needs a part which its store does not have. */
+  * Of the contract cases of the mass retry, those of the contract suites that have a leg on one of the two other
+  * stores, and that reach one of the two members, name what they need of a store (`StorePart.UnchangedEpochCohort`
+  * of the contract suites): they are cases of the stores that have it, the in-memory archive and PostgreSQL, and
+  * are not defined on the two other stores, as every case is that needs a part which its store does not have. The
+  * part gates no other case of the mass retry: not those of the contract suites that have a leg in memory and on
+  * PostgreSQL alone, and not the case of an apply that `Auth` refuses by its credential before the operation is
+  * dispatched, which reaches neither member and is a case of the store on MongoDB too. */
 trait OwnerMutations {
   /** One unit of work of `owner` that may write. It has taken the owner's mutation mutex when `work` begins. */
   def mutate[A](owner: String)(work: OwnerUnit => A): A
