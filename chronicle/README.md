@@ -1078,7 +1078,7 @@ built for it). What bounds them before they reach the store: a passage has at mo
 values, so at most 256 bytes (`ProblemPassages.maximumTags` and `tagScalars`: the form a model's annotation is
 held to, `ProblemPassages.scala:479-484`, and the publication's validation of each passage that closes,
 `ProblemsPublication.scala:122-123`), and a revision's metadata at most 32 tags of 128 UTF-16 units
-(`UploadValidation.scala:44`). How many passages a generation has is bounded by nothing but its revision's size, so
+(`UploadValidation.metadata`). How many passages a generation has is bounded by nothing but its revision's size, so
 neither is the number of its distinct tags. The first bound of the engine that they meet is the bytes of the block
 of the switch: a tag of b bytes costs that block 1 274 + 3b bytes by the engine's measure (622 for its staged change
 deleted, 620 + b for its count put, 2b + 32 for the tag and its fold in the tags' row), so a root's switch takes
@@ -1091,6 +1091,10 @@ changes of the counts, and made again it fails again; `SessionArchive`'s Scalado
 among what a store that bounds a unit has to keep within its bounds (`Core.scala:404-406`), and this store does
 not yet. `ClickHouseSearchTest` holds the failure and what it leaves, with 320 tags and a writer whose block holds
 300 000 bytes, and that the same rows are then published by a writer whose block holds them.
+
+At snapshot ingest and upload open, `title`, `producer`, `project`, `gitRemote`, `gitBranch`,
+`gitCommit`, `model` and `workdir` are each limited to 8,192 UTF-8 bytes before the NUL display projection.
+A longer value is `invalid` and nothing is written. Existing revisions and their reads are unchanged.
 
 Of the statements above, the opening read, the block, its read-back, the one statement of several reads, and a
 key or a range read by itself are the engine's own: a change of the engine's protocol (a statement more in every

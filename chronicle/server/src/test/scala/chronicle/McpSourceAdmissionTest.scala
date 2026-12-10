@@ -9,6 +9,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 class McpSourceAdmissionTest extends munit.FunSuite {
   private val maximum=64L*1024
+  // A bounded request field can still expand under the archive's NUL display projection.
+  private val wideField="\u0000"*8192
   private val vector=ProblemPublicationFixtures.vector
   private def string(value: String): Json=Json.fromString(value)
   private def args(id: UUID): Json=Json.obj("sessionId"->string(id.toString))
@@ -57,7 +59,7 @@ class McpSourceAdmissionTest extends munit.FunSuite {
     }}
   }
   test("WG GoodCommunication: session preflight aggregates metadata and first chunks before either payload is decoded") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
-    val original=Fixtures.snapshot(); val receipt=f.publish(original.copy(metadata=original.metadata.copy(title="m"*40000)),"tiny","s"*40000,Nil,Nil)
+    val original=Fixtures.snapshot(); val receipt=f.publish(original.copy(metadata=original.metadata.copy(title=wideField)),"tiny","s"*40000,Nil,Nil)
     budgetFailure(invoke(f,"get_session",args(receipt.sessionId),limited(f,maximum)))
     assertEquals(payloads(f),Nil)
   }}
@@ -72,7 +74,7 @@ class McpSourceAdmissionTest extends munit.FunSuite {
   }
   test("WG GoodCommunication: full selected search metadata is rejected before any archive hit payload") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
     val original=Fixtures.snapshot(); seed(f)
-    val receipt=f.publish(original.copy(metadata=original.metadata.copy(title="\u0080"*50000)),"archive","archive",Nil,Nil)
+    val receipt=f.publish(original.copy(metadata=original.metadata.copy(title=wideField,producer=wideField)),"archive","archive",Nil,Nil)
     budgetFailure(invoke(f,"search_sessions",Json.obj("query"->string("archive"),"mode"->string("lexical")),limited(f,maximum)))
     assertEquals(payloads(f),Nil)
     val pages=f.probe.observations.collect { case SourceEvent.Query(sql,columns) if sql.contains("result_sessions AS") => columns.toSet }
@@ -85,7 +87,10 @@ class McpSourceAdmissionTest extends munit.FunSuite {
     assertEquals(payloads(f),Nil)
   }}
   test("WG GoodCommunication: facet cursor sends only a numeric header before over-budget selection rejection") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
-    val original=Fixtures.snapshot(); f.publish(original.copy(metadata=original.metadata.copy(project=Some("\u0080"*50000))),"archive","archive",Nil,Nil)
+    for (suffix <- List("a","b")) {
+      val original=Fixtures.snapshot()
+      f.publish(original.copy(metadata=original.metadata.copy(project=Some(wideField.dropRight(1)+suffix))),"archive","archive",Nil,Nil)
+    }
     budgetFailure(invoke(f,"list_facets",Json.obj(),limited(f,maximum)))
     assertEquals(payloads(f),Nil)
     val queries=f.probe.observations.collect { case SourceEvent.Query(sql,_) => sql }
@@ -103,7 +108,7 @@ class McpSourceAdmissionTest extends munit.FunSuite {
   }}
   test("BG GoodCommunication: exact selected logical UTF8 cap succeeds and N-1 fails for escaped Unicode; unselected giant rows do not charge") { ReadSourceFixture.withFixture(_ => IO.pure(vector)) { f =>
     val original=Fixtures.snapshot(); val receipt=f.archive.ingest("a",original.copy(messages=original.messages.map(_.copy(text="\u0001\u0080🙂\"\\"*100))))
-    f.archive.ingest("a",Fixtures.snapshot().copy(metadata=original.metadata.copy(title="z"*100000)))
+    f.archive.ingest("a",Fixtures.snapshot().copy(metadata=original.metadata.copy(title=wideField,producer=wideField)))
     val total=new AtomicLong()
     val recorder=f.probe.admission(new ReadAdmission { def consume(bytes: Long): Unit={ total.addAndGet(bytes); () } },_ => ())
     val expected=invoke(f,"get_messages",args(receipt.sessionId),recorder)

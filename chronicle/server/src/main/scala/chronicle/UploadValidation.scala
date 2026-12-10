@@ -8,6 +8,7 @@ import java.security.MessageDigest
 /** The request rules of ingestion, one implementation each: `SnapshotValidation` applies them to a whole `/api/ingest`
   * request, part uploads to a declaration at the open and to every part on its own (append-only ingest spec §4.6). */
 object UploadValidation {
+  private val maxMetadataFieldBytes = 8192
   def scalar(value: String): Unit = Check(scalarText(value),"invalid","unpaired Unicode surrogate")
   /** No unpaired surrogate: the string has an exact UTF-8 encoding (`getBytes(UTF_8)` writes `?` for an unpaired one). */
   def scalarText(value: String): Boolean = {
@@ -39,8 +40,14 @@ object UploadValidation {
     * of an upload refuse any other `invalid`, where releases before this rule stored every instant. The end and a
     * message's time are bound by no filter and stay any instant. */
   def metadata(m: Metadata): Unit = {
-    (List(m.title,m.producer)++m.project++m.gitRemote++m.gitBranch++m.gitCommit++m.model++m.tags).foreach(scalar)
-    m.workdir.foreach(structured)
+    def bounded(field: String,value: String): Unit =
+      Check(value.length<=maxMetadataFieldBytes && value.getBytes(UTF_8).length<=maxMetadataFieldBytes,
+        "invalid",s"$field exceeds $maxMetadataFieldBytes UTF-8 bytes")
+    val display=List("title" -> Some(m.title),"producer" -> Some(m.producer),"project" -> m.project,
+      "gitRemote" -> m.gitRemote,"gitBranch" -> m.gitBranch,"gitCommit" -> m.gitCommit,"model" -> m.model)
+    display.foreach { (field,value) => value.foreach { text => scalar(text); bounded(field,text) } }
+    m.workdir.foreach { text => structured(text); bounded("workdir",text) }
+    m.tags.foreach(scalar)
     Check(m.tags.size <= 32 && m.tags.forall(t => SnapshotProjection.text(t).length <= 128), "invalid", "invalid tags")
     List(m.startedAt,m.endedAt).flatten.foreach(t => Check(scala.util.Try(java.time.Instant.parse(t)).isSuccess,"invalid","invalid timestamp"))
     m.startedAt.foreach(t => Check(SearchPolicy.places(t),"invalid","start time out of range"))

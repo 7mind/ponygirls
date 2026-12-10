@@ -21,8 +21,7 @@ abstract class HeadDualWriteContract extends munit.FunSuite {
     def expire(attempt: UUID): Unit
     def read[A](work: Reader[A]): A
     def readerAtBoundary(thread: Thread,inSnapshot: CountDownLatch): Unit
-    /** Largest field of the capacity case's exact shape, or no encoded field ceiling. */
-    def fieldCeiling: Option[Int]
+    def revisionAndAttemptCounts: (Long,Long)
   }
   protected def fixture(run: (Store,(() => Unit) => Unit) => Unit): Unit
 
@@ -226,38 +225,87 @@ abstract class HeadDualWriteContract extends munit.FunSuite {
     assertEquals(pin(f,next.sessionId).map(_.pin.version),Some("2"))
   }}
 
-  test("a large field is installed losslessly or the entire ingest is refused") { fixture { (f,_) =>
-    admit(f)
-    val identity=source().copy(producerSessionId=".")
-    val blank=Metadata("",None,None,None,None,None,"",None,None,None,Nil)
-    val before=snapshot(identity,0,header(3),blank)
-    val old=f.archive.ingest(owner,before)
-    val previous=pin(f,old.sessionId)
-    val next=before.copy(requestId=UUID.randomUUID(),expectedRevision=1)
-    def value(size: Int): String = " "*(size-1)+"!"
-    def request(size: Int): IngestRequest = next.copy(metadata=blank.copy(project=Some(value(size))))
-    f.fieldCeiling.foreach { limit =>
-      val tooLarge=request(limit+1)
-      val failure=intercept[StorageFailure](f.archive.ingest(owner,tooLarge))
-      assert(Http.databaseUnavailable(failure))
-      assertEquals(failure.origin.asInstanceOf[RetrievalError].reason,Some(UnavailableReason.CapacityExceeded))
-      assertEquals(f.archive.session(owner,old.sessionId).revision,1)
-      assertEquals(pin(f,old.sessionId),previous)
-      assertEquals(f.archive.statuses(owner,0,100).jobs.map(_.id),List(old.jobId))
-      assertEquals(intercept[StorageFailure](f.archive.ingest(owner,tooLarge)).failureClass,StorageFailureClass.Unavailable)
-    }
-    val whole=request(f.fieldCeiling.getOrElse(8*1024*1024))
-    val receipt=f.archive.ingest(owner,whole)
-    assertEquals(receipt.revision,2)
-    val exact=whole.metadata.project.get
-    f.read { (revision,_,heads) =>
-      assertEquals(revision(old.sessionId),2)
-      val held=heads.manifestRecords(None,10).head
-      assertEquals(held.head.pin.version,"2")
-      assert(held.description.attributes.exists(a => a.key==SessionProjection.Keys.project.key && a.value.value==exact))
-      assert(fields(heads,receipt.sessionId)==List(ValueCount(AttributeValue(exact),1L)))
-      val expected=InputChunk.withSegments("4","",ChunkProvenance("metadata",None,None,None),Vector(exact))
-      assertEquals(heads.manifestPieces(held.source,held.head.pin,4,1),Vector(ManifestPiece(4,"4",StageProgress.pieceDigest(expected,None),false)))
-    }
-  }}
+  private val fieldBytes=8192
+  private val blankMetadata=Metadata("",None,None,None,None,None,"",None,None,None,Nil)
+  private val metadataFields: List[(String,(Metadata,String) => Metadata)] = List(
+    "title" -> ((m,v) => m.copy(title=v)),
+    "producer" -> ((m,v) => m.copy(producer=v)),
+    "project" -> ((m,v) => m.copy(project=Some(v))),
+    "gitRemote" -> ((m,v) => m.copy(gitRemote=Some(v))),
+    "gitBranch" -> ((m,v) => m.copy(gitBranch=Some(v))),
+    "gitCommit" -> ((m,v) => m.copy(gitCommit=Some(v))),
+    "model" -> ((m,v) => m.copy(model=Some(v))),
+    "workdir" -> ((m,v) => m.copy(workdir=Some(v))))
+
+  for (upload <- List(false,true)) {
+    val route=if(upload) "upload" else "snapshot"
+    test(s"$route refuses overlong metadata without leaving any writes") { fixture { (f,_) =>
+      admit(f)
+      val identity=source()
+      val allowed=blankMetadata.copy(tags=fullTags.init :+ "x"*128)
+      val draft=snapshot(identity,0,first,allowed)
+      val open=declaration(identity,0,first,None).copy(requestId=draft.requestId)
+      val before=f.revisionAndAttemptCounts
+      def refused(meta: Metadata): DomainError = {
+        val error=intercept[DomainError] {
+          if(upload) f.uploads.open(owner,open.copy(metadata=meta))
+          else f.archive.ingest(owner,draft.copy(metadata=meta))
+        }
+        assertEquals(error.code,"invalid")
+        assertEquals(f.revisionAndAttemptCounts,before)
+        assertEquals(f.archive.statuses(owner,0,100).jobs,Nil)
+        assertEquals(f.units.read((_,_,heads) => heads.manifestRecords(None,10)),Nil)
+        error
+      }
+      for ((field,set) <- metadataFields) {
+        assertEquals(refused(set(blankMetadata,"x"*(fieldBytes+1))).detail,s"$field exceeds $fieldBytes UTF-8 bytes")
+      }
+      val multibyte="é"*(fieldBytes/2+1)
+      val straddles="x"*(fieldBytes-3)+"🦄"
+      for (value <- List(multibyte,straddles)) {
+        assert(value.length<fieldBytes)
+        assertEquals(refused(blankMetadata.copy(project=Some(value))).detail,s"project exceeds $fieldBytes UTF-8 bytes")
+      }
+      for (tags <- List(fullTags :+ "extra",List("x"*129)))
+        assertEquals(refused(blankMetadata.copy(tags=tags)).detail,"invalid tags")
+      // A receipt or reserved upload intent for the rejected payload would conflict with this corrected request.
+      val receipt=if(upload) {
+        val accepted=f.uploads.open(owner,open.copy(metadata=allowed))
+        send(f.uploads,owner,accepted.uploadId,part(0,first))
+        f.uploads.commit(owner,accepted.uploadId)
+      } else f.archive.ingest(owner,draft)
+      assertEquals(receipt.revision,1)
+      assertEquals(f.archive.session(owner,receipt.sessionId).metadata,allowed)
+    }}
+
+    test(s"$route installs all eight maximum-size fields whole") { fixture { (f,_) =>
+      admit(f)
+      val identity=source()
+      def value(field: String): String = field+" "*(fieldBytes-field.length-4)+"🦄"
+      val meta=metadataFields.foldLeft(blankMetadata) { case (m,(field,set)) => set(m,value(field)) }
+      // This exercises the stores directly; the aggregate HTTP open-body cap is separate from the per-field limit.
+      val receipt=commit(f,upload,identity,0,first,meta)
+      assertEquals(f.archive.session(owner,receipt.sessionId).metadata,meta)
+      f.read { (revision,_,heads) =>
+        assertEquals(revision(receipt.sessionId),1)
+        val held=heads.manifestRecords(None,10).head
+        assertEquals(held.head.pin.version,"1")
+        val values=List(meta.title,meta.producer,identity.format.toString,identity.producerSessionId,
+          meta.project.get,meta.workdir.get,meta.gitRemote.get,meta.gitBranch.get,meta.gitCommit.get,meta.model.get)
+        val expected=values.zipWithIndex.map { (text,i) =>
+          val chunk=InputChunk.withSegments(i.toString,"",ChunkProvenance("metadata",None,None,None),Vector(text))
+          ManifestPiece(i,chunk.id,StageProgress.pieceDigest(chunk,None),false)
+        }.toVector
+        assertEquals(held.chunkCount,expected.size)
+        assertEquals(heads.manifestPieces(held.source,held.head.pin,0,expected.size),expected)
+        for ((key,raw) <- List(SessionProjection.Keys.project -> meta.project.get,SessionProjection.Keys.branch -> meta.gitBranch.get,
+          SessionProjection.Keys.producer -> meta.producer,SessionProjection.Keys.model -> meta.model.get)) {
+          val pair=ProjectionAttribute(key.key,AttributeValue(TextFold.fold(raw)))
+          assert(held.description.attributes.contains(pair))
+          val found=heads.values(ValuesQuery(scope(receipt.sessionId),ValueCorpus.Heads,key.key,ValueOrder.ByValue,None,None,1,ValuesBudget.Unrestricted))
+          assertEquals(found,List(ValueCount(pair.value,1L)))
+        }
+      }
+    }}
+  }
 }

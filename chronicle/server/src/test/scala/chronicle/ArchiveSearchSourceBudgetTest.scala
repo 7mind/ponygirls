@@ -55,6 +55,9 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
   private val title="Fix the archive search of the web client"
   private val sentence="the collector reads a session file and sends its revision to the archive before the indexing worker claims it; "
   private def prose(bytes: Int): String = (sentence*(bytes/sentence.length+1)).take(bytes)
+  // One admitted NUL costs seven bytes inside the JSON title after display projection and JSON escaping.
+  private val encodedNulBytes=7
+  private def wideTitle(bytes: Int): String = "\u0000"*(bytes/encodedNulBytes)+prose(bytes%encodedNulBytes)
   /** A text of `bytes` bytes that holds `word` once, after `at` bytes. */
   private def passage(word: String,at: Int,bytes: Int): String = prose(at-1)+" "+word+" "+prose(bytes-at-word.length-1)
   /** Where each word stands in the piece that holds it: not at the start of a piece of either size. */
@@ -136,13 +139,13 @@ final class ArchiveSearchSourceBudgetTest extends munit.FunSuite {
   }}
   test("specified: a page whose rows are over the source budget is refused in the source budget's words") { database { s =>
     // Titles that together are the source budget: with the rest of their rows they are over it.
-    fixture(s,short,prose((ArchiveSearchPolicy.maximumSourceBytes/sessions).toInt))
+    fixture(s,short,wideTitle((ArchiveSearchPolicy.maximumSourceBytes/sessions).toInt))
     assertEquals(refusal(s,ReadBudget.unrestricted),("read-budget","archive search source byte budget exceeded"))
   }}
   test("specified: a page that the source budget admits and whose result is over the result budget is refused in the result budget's words") { database { s =>
     // Titles that together are the result budget in the ten rows of a page, so the result is over it; the sources, with
     // the eleventh row and the pieces, are within theirs.
-    fixture(s,short,prose((ArchiveSearchPolicy.maximumResultBytes/ArchiveSearchPolicy.maximumPageSize).toInt))
+    fixture(s,short,wideTitle((ArchiveSearchPolicy.maximumResultBytes/ArchiveSearchPolicy.maximumPageSize).toInt))
     var charged=0L
     assertEquals(refusal(s,ReadBudget.admitted(new ReadAdmission { def consume(bytes: Long): Unit = charged+=bytes })),("read-budget","archive search result byte budget exceeded"))
     assert(charged>ArchiveSearchPolicy.maximumResultBytes && charged<=ArchiveSearchPolicy.maximumSourceBytes,s"the sources charged $charged bytes")

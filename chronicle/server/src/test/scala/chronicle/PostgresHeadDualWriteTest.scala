@@ -46,8 +46,9 @@ final class PostgresHeadDualWriteTest extends HeadDualWriteContract {
           val archive=postgres
           val uploads=new PostgresUploads(db,config,UploadPolicy.production)
           val units: PostgresSearchUnits=db.searchUnits
-          // The 8 MiB part includes 1,362 bytes of slot framing, raw siblings and postings for this shape.
-          val fieldCeiling=Some(8*1024*1024-1362)
+          def revisionAndAttemptCounts: (Long,Long) = db.transaction { c =>
+            Sql.one(c,"SELECT (SELECT count(*) FROM ch_revisions),(SELECT count(*) FROM ch_uploads)")(r => (r.getLong(1),r.getLong(2))).get
+          }
           def expire(attempt: UUID): Unit = db.transaction { c =>
             assertEquals(Sql.exec(c,"UPDATE ch_uploads SET expires_at=clock_timestamp() WHERE id=?",attempt),1)
           }
