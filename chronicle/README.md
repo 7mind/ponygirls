@@ -1417,7 +1417,7 @@ generation), `ClickHouseCollectorsTest` (`CollectorProgressStore`), `ClickHouseA
 set, on the shared store of units of work (`shared/mongodb-runtime`; owner decision Q519). Its design is
 `docs/drafts/20261208-0130-chronicle-mongodb-design.md`. It has archive startup, epochs, content, Find, the context
 of a message, jobs, publications, the search index, Activity, expression hints, collectors, publication upkeep,
-account units and run authorization. Not yet built on MongoDB: owner mutations and rebuild, uploads, the raw files' port, the archive
+account units, run authorization, owner mutations and rebuild, part uploads and raw files. Not yet built on MongoDB: the archive
 index, `SearchIndex.embeddingProgress`, the rule of a second registered embedding space, the removal of the embedding
 parts of ended runs, and the models' readings. Nor is the stored form of an embedding space's vectors built
 (`StorePart.StoredForm`): this storage keeps a vector for each piece, as the storage on ClickHouse does.
@@ -1432,6 +1432,7 @@ val store = MongoStore.open(MongoEndpoint(uri, database, login), MongoLimits.pro
 val storage = new MongoStorage(store, config, catalog, Limits.production, UnitSeam.none)
 // The ports that are objects of their own.
 storage.maintenance; storage.collectors; storage.activity(order, clock); storage.hints(order, clock)
+storage.uploads(config, UploadPolicy.production); storage.raws(windowBytes)
 ```
 
 **What every concern stands on** (unit S0 of the storage's build; the units after it built one concern each, and each
@@ -1448,8 +1449,8 @@ has a part of its own below):
   A concern's building blocks are in further files of its own, and another concern reads and writes its documents
   through them (a job through `JobDocs`, a source through `Sources`, the generation of a view through
   `PublicationPorts.forView`).
-- **What answers `NotBuilt`.** `uploads`, `raws`, `archiveIndex`, and
-  `SearchIndex.embeddingProgress`. And `IndexCheckpoints.windowDecision` does where a second embedding space of the
+- **What answers `NotBuilt`.** `archiveIndex` and `SearchIndex.embeddingProgress`. (The uploads and the raw files'
+  port, the owner's mutations and the rebuild are built.) And `IndexCheckpoints.windowDecision` does where a second embedding space of the
   claim's annotation identity is registered, by its read and by its unit (`CheckpointPorts`), as on ClickHouse: the
   rule of that state is not built. Two more things are not built and answer nothing of the kind, because no member of
   a port is theirs alone: automatic retargeting on a second embedding space and removal of the embedding parts of
@@ -1510,24 +1511,21 @@ has a part of its own below):
   indexing changes. Effective Chronicle preference changes advance the indexing counter in that same unit. On a database
   that no start laid out a reading is a `StorageFailure` of the class `Fault` (state `store-layout`), and
   `security-state` on a laid-out store without the counter.
-- **`ArchiveLifecycle.start`, its first phase.** The database is laid out as a store of units; a store of another
-  layout number is refused, `migration-required`, before anything of it is made; the catalogue's collections and
-  indexes and the shared accounts' collections are made where missing; then one transaction. A store without the layout's document is laid out (the document, both counters at 0); the
-  declaration's profiles and spaces are registered or compared (`config` when one is described otherwise); every user
-  the store knows is disabled and each declared user written, in the declaration's order (a login another user holds
-  at that point is the store's own refusal, a `StorageFailure` of the class `Fault`, state `login-held`). Active
-  imperative users are enabled exactly while the master switch is on. The shared store installs the fingerprints
-  and configured tokens and sweeps sessions under Chronicle's account rules. Both imperative-account counts read
-  the shared adapter in a snapshot. Every user without a target gets the preferred profile at epoch 0. What a start does with jobs is a step
-  of the same unit (`JobPorts.startJobs`: the jobs' part below). The unit writes only the documents that differ from
-  what it read, and the security epoch advances by one for each user whose login, credential or `enabled` differs in
-  the end; a new user advances nothing. A start whose declaration the store already holds writes nothing and moves no
-  head if it has no sessions to sweep; a refused start commits nothing. There is no later phase. A start does not
-  retarget owners. **What the phase's unit admits** (the port leaves it to the backend to
-  state): it writes two documents and three index entries for a user the store did not know, one document and two
-  entries for a user that differs, the counter where a user changed, a document for each profile and space it
-  registers, three where it lays the store out, and what the jobs' step writes; beyond the unit's bounds it is
-  refused `UnitTooLarge`. The runtime also counts the account adapter's writes in the same unit. **A collection that exists with a collation of its own** is refused
+- **`ArchiveLifecycle.start`.** The database is laid out as a store of units; a store of another layout number is
+  refused, `migration-required`, before anything of it is made. The catalogue's collections and indexes and the
+  shared accounts' collections are made where missing. The directory installation and the authorization projection
+  commit together: a serving process may still hold the previous declaration, but reads the live projection to gate
+  tokens, claims and sharing. Each new user gets its target in that commit, so no enabled user can lack a target.
+  Existing users keep their targets. A changed login, credential or enabled flag advances the security epoch; a new
+  user does not. Active imperative accounts are enabled exactly while the master switch is on. The preferred profile
+  and space, at most one of each, are registered or compared (`config` on a descriptor mismatch).
+  Only this installation is limited by the size of the directory. It does not write jobs or sources. A size refusal
+  leaves the installation unchanged and the server reports `stage=migrate code=unit-too-large` without account data.
+  After installation, queue repair scans job keys by ID in batches of at most 500, fewer under small unit
+  limits. It ends jobs of older revisions and queues their excess window cleanup; it fills missing claim-order
+  values without changing existing ones. After an interrupted pass, the next start scans again and skips jobs already
+  repaired. A repeated start without account changes, invalid sessions or repairs does not move the head.
+  **A collection that exists with a collation of its own** is refused
   where the start makes the catalogue's collections, a `StorageFailure` of the class `Fault` (state `store-layout`),
   and the unit does not run: the keys of this storage compare as their bytes, and under another collation two ids
   that differ can be one key (the runtime's `Direct.ensure`).
@@ -1542,11 +1540,92 @@ has a part of its own below):
   `MongoOwnerReindex` captures a fixed cohort in its receipt's unit. Its runs start from a root and do not reuse
   another run's work. Publication completes the exact member; it fulfills source-level retirement once even if a
   newer revision superseded the member. A same-space profile switch moves the target without queueing backfill.
-  **Accounts is not enabled in `MongoAdapter.parts`.** A rebuild that cannot capture its cohort and change the
-  target in one unit, a profile switch with too many unfinished jobs for one unit, and a rebuild publication
-  that cannot retire all earlier generations in its switch unit are unfinished. They can refuse `UnitTooLarge`
-  indefinitely; no staged or resumable decision is implemented for them. The same unit bound applies to a bulk
-  failed-job retry. See `MongoOwnerReindex.scala`, `OwnerRetry.scala` and `Publication.scala`.
+  The owner-wide write inventory is:
+
+| Operation | Class and deciding write | Production size ceiling | Owner/operator answer if refused |
+|---|---|---|---|
+| Rebuild | (c) `MongoOwnerReindex.rebuild`: target, rebuild record and receipt (3 documents/5 entries); each head adds a job and a member (2 documents, 8–10 entries), each additional obsolete unfinished job 1 document/7 entries, plus actual ended-window work. | 12,498 sessions with new job rows (documents first); 11,110 replacing fresh queued rows (one changed waiting key); 9,999 replacing rows whose state changes (both queue keys); the latter two hit index entries first. Obsolete jobs or window work reduce these ceilings. | Browser `too-large`. |
+| Same-space profile switch | (c) `MongoOwnerReindex.switch`: target and receipt (2 documents/3 entries), 1 document/7 entries per obsolete unfinished job, plus ended-window work. No backfill or pin retirement. | 14,285 obsolete jobs without window work (index entries first). | REST 413 `too-large`. |
+| Mark old publications retired | (c) `Rebuilds.admitRetirements` checks every source before the owner rebuild commits; the worker checks the same limit before staging. `Publication.admitRetirement` reserves 7 documents and the index entries of a root switch including its member and lineage marker, plus 2 documents/2 entries per allowed tag. `Rebuilds.published` adds 2 documents/4 entries per old pin in the switch. | 496 old publications of one source (documents first, with 12,000 tags reserved); not a limit on the owner's total pins across independent sources. | The entire rebuild returns browser `too-large`; no cohort member or receipt is committed. |
+| Remove retired rows | (b) `Retiring.step`: up to 500 keys per unit, further cut by both bounds; its marker moves in the removal's commit. Ordinary replacement keeps the old pins readable. | No archive-wide size ceiling. | A later pass picks up remaining markers. |
+| Bulk failed-job retry | (c) `OwnerRetry.failed`: receipt (1 document/2 entries), one replacement (1 document/7 entries) per eligible job. Keeps accepted and partial work. | 14,285 jobs (index entries first). | REST 413 or browser `too-large`. |
+| One job retry | (c) `OwnerRetry.one`: the job and receipt plus all kept window and kept-chunk rows (1 document/1 entry each). | 24,998 window and chunk rows (documents first), e.g. 12,499 windows with one chunk each, or 1,470 with 16 each. | REST 413 or browser `too-large`. |
+| Revoke every session | (c) `Accounts.revokeSessions` and `AccountWrites.effects`: 2 documents/4 entries per session (deletion plus epoch advance). | 12,500 browser sessions (documents first) for revocation alone, fewer alongside other writes in the same unit. | Account REST 413 `too-large`; the operation does not take effect. |
+| Revoke every token | (a) `Accounts.revokeTokens` under `OwnerTokens.Gated`: no writes; current owner eligibility gates each token. | No size ceiling for this operation. | No size refusal. |
+| Delete group | (c) at the port: `MongoOwnerMutations.Owning.deleted` removes members (1 document/3 entries each) and writes group deletion, marker, epoch and receipt (4 documents/5 entries). (b) `Sharing.clearDeleted` removes up to 500 retained invitations per unit on the durable marker after they are already hidden. | 24,996 members at the port (documents first). Browser rules admit at most 199 members: fewer than 100 at invite creation and at most 100 more open invitations. | Beyond the port ceiling, browser `too-large`; invitation history does not count towards it. |
+| Shared start installation | (c) `LifecyclePorts.install` and shared `Accounts.install`: see cost below. | E.g. 8,331 newly declared users on an empty store; 25,000 configured token row changes alone; 12,500 swept sessions alone (documents first). | `stage=migrate code=unit-too-large` (no account data); startup ends. |
+| Queue repair at start | (b) `QueueStart.repair`: up to 500 job keys and 4,096 deleted window/chunk rows plus a cleanup list per unit, smaller under scaled bounds. Restarts traverse again, skipping already repaired jobs. | No archive-wide size ceiling. | A later start can resume after interruption. |
+| Sweep expired enrollments | (c) Shared `ImperativeRows.deleteExpiredEnrollments`: one document/four entries per expired row, in the same unit as every request that runs the sweep: a valid signup, enrollment inspect and redeem, and the directory-scoped administration (the lists of users and of enrollments, approve, reject, enable or disable, reset, invite, revoke an enrollment). | 25,000 expired rows when sweeping alone (both limits); less when the request also writes. The store holds at most one enrollment a username, only an administrator creates one, and each of these requests sweeps what has expired, so the limit is met only when more than that many invitations expire between two of them. | Account REST 413 `too-large`; no sweep prefix commits, so repeating the request does not clear the backlog: that needs an authorized offline clean-up of the expired rows. The seven boundary cases do not cover this sweep at scaled limits. |
+| Purge one session | (b) `PurgedSources.mark`: the source's tombstone, the cleanup marker and the security epoch (three documents), and, where there are such, the published scope, the ingest's ownership document and the open upload attempt ended `Aborted` (one each, three more), so at most six documents, and the receipt of the owner's request is the seventh; the unit's admission counts those six; `PurgedSources.step` removes dependent rows with the cursor retained until they are gone. | No archive-wide size ceiling. | Logical purge takes effect first; maintenance resumes erasure. |
+
+These are size budgets, not timing guarantees. MongoDB's unit budget is 25,000 documents and 100,000 index entries;
+32 MiB is the ingest adapter's batching budget, not an aggregate runtime limit. Individual documents and concerns
+such as publication tags can have separate byte bounds. Journaled job replacements include old index keys that
+change as well as the new keys. Rebuild and switch window work counts removed windows/chunks and one cleanup entry
+per ended run with work left; the limits quoted for jobs with no window work do not include that extra work.
+
+**Startup write budgets.** Accounts install once and atomically; the archive queue is a separate, resumable pass.
+In the installation, let `L` be the layout, epoch initialization and registration writes (at most six); `F` the
+fingerprint rows written; `P` the changed user projections; `U` the new targets; `E` one epoch write if an existing
+user's login, credentials or enabled state changed (otherwise zero); `T` configured-token inserts, replacements and
+deletions; `R` any excess retained revoked issued-token rows pruned on a fingerprint change; and `S` swept browser
+sessions. The unit charges:
+
+- **Documents**: `L + F + P + U + E + T + R + 2S`.
+- **Index entries**: `L + F + 2P + U + E + 3(T + R) + 4S`.
+
+There is no term for groups, memberships, sources, revisions, jobs or publications in this unit. When fingerprints
+change, `F` is the union of declared and retained declarative identities, including unchanged ones; otherwise it is
+zero. The authorization projection and epoch must commit with this change so a stale serving process cannot grant
+access using the previous projection. A new enabled owner gets its target in that same commit. `S` counts all sessions
+made invalid by removal, disablement, ineligibility, a changed password identity, or turning off imperative accounts,
+plus expired sessions even with an unchanged declaration. A login change alone does not invalidate sessions whose owner
+and password identity remain the same. Unchanged configured tokens are not rewritten; there are at most 100 active
+issued and configured tokens per owner together.
+
+Documents bind each installation term first under the production limits: in isolation `F`, `P`, `U`, and `T + R` each
+have room for 25,000 rows, and `S` for 12,500 sessions. The terms share the budget: 8,331 newly declared users on an
+empty store (`L = 6`, one fingerprint, projection and target each), 12,499 existing declared users changing their
+projection and fingerprint with one epoch write and no sessions, or 12,497 sessions with five other writes. Scaled
+cases check new users, token changes and a session sweep at and beyond their limits. If refused, use the previous
+directory if it still fits. That does not help if expired sessions alone exceed the bound: there is no batched shared
+installation or operator command. An offline, authorized database repair must remove enough invalid session rows.
+Large declaration changes can be split only where intermediate declarations preserve the desired access rules and the
+surviving fingerprint set fits every changed declaration.
+
+A separate queue repair unit charges `J + W + M` documents and `5J + W + M` index entries: `J` filled or superseded
+jobs (at most 500 keys read), `W` removed window/chunk rows (at most 4,096), and `M` one cleanup list if needed.
+That's at most 4,597 documents and 6,597 entries per batch, regardless of archive size; the start uses as many batches
+as needed. It writes no source, revision or publication. `reseedClaimOrder` is a separate operator command, not startup.
+
+A refusal aborts the transaction including its receipt; no earlier owner mutation unit exists. A rebuild with an
+oversized member retirement is refused before it changes the target epoch, the jobs or either receipt. If a worker
+with smaller limits takes a previously accepted claim, its check refuses before writing a staged marker. Physical
+cleanup begins only after the atomic switch. REST `too-large` is HTTP 413 with detail
+`the request changes more than the store takes in one unit of work`. The browser socket sends a request-correlated
+error with the same code and detail (no HTTP status on a socket frame). A fresh token's job request still consumes
+its in-process job budget even if the storage unit refuses it; that budget is not a storage write.
+
+The account HTTP handler gives that same 413 to a storage size refusal. Under production limits:
+
+- `GET /api/account/v1` and `GET /api/maintenance/v1/profile-switch` only read. `POST /api/account/v1/login`,
+  `/logout`, `/tokens`, `/tokens/{id}/revoke` have bounded writes; none can reach this size refusal.
+- `POST /api/maintenance/v1/profile-switch` can reach it. The shared indexing routes (`GET` and `POST` of
+  `/api/account/v1/indexing` and `/api/account/v1/admin/indexing`) cannot: reads or a single owner's choice and epochs.
+- Under `/api/account/v1`, the imperative `POST /recover`, `/profile/password`, `/profile/totp-required` (turning
+  it on), `/admin/users/{username}/enabled` (disabling), and `/enrollments/redeem` (reset) can reach it when revoking
+  sessions.
+- Every imperative route that runs the shared sweep of expired enrollments can reach it during that sweep (one
+  document/four entries per expired enrollment; at most 25,000 in the sweep alone, both limits): a valid
+  `POST /signup`, `/enrollments/inspect` and `/enrollments/redeem`, and the directory-scoped administration:
+  `GET /admin/users` and `/admin/enrollments`, `POST /admin/users/{username}/approve`, `/reject`, `/enabled` and
+  `/reset`, `POST /admin/enrollments` and `/admin/enrollments/{enrollment}/revoke`. The sweep and the rest of the
+  operation share the unit: a refusal aborts both, no deletion commits, and repeating the request does not clear
+  the backlog (an authorized offline clean-up of the expired rows does). The limit is met only when more than
+  25,000 invitations expire between two of these requests.
+- The remaining imperative routes cannot reach it: `GET /policy` and `/profile`; `POST /profile/email`,
+  `/profile/totp` and `/admin/users/{username}/admin`. They read or change a bounded number of rows.
+  PostgreSQL's failure classifier never raises `unit-too-large`, so this branch leaves that backend's answers unchanged.
 
 Statement counts and timings below that predate account integration are baseline measurements: authorization and
 owner preferences add indexed lookups. The profiler suites check the actual statement sequences.
@@ -1563,8 +1642,8 @@ its revision (`Content.claimed`).
   began its epoch, the count of messages, the files, the message chain, the latest time of its messages, what its
   description costs a read, and the request without messages and files as its JSON text; written once),
   `ch_receipts` (`<source>/<request id>`: canonical request digest, revision and job id), `ch_messages` (`<source>/<base>/<position>`: a message without its text,
-  its id and its role also as fields of their own, with what a read charges and cuts by; the index `named` on epoch
-  and message id), `ch_message_pieces`
+  its id and its role also as fields of their own, with what a read charges and cuts by, and `bytes`, its own size in BSON;
+  the index `named` on epoch and message id, and `sizes` on key and `bytes`, which a clean-up reads alone), `ch_message_pieces`
   (`<source>/<base>/<position>/<n>`: the text), `ch_raw` (`<source>/<base>/<file>/<byte>`: strides of 1 MiB) and
   `ch_ingests` (`<owner>/<source key>`: who owns the content that no revision holds). An epoch is the content of
   revisions that each extend the one before; it is named by its source and the revision that began it. A revision
@@ -1585,6 +1664,67 @@ its revision (`Content.claimed`).
   ingest that meets that document, of an attempt in flight or of an abandoned one, takes the ownership over in its
   first unit, deletes in bounded units what no revision holds, writes its own content and names it; the attempt it
   took over fails at its next unit, `ConflictWithWriter` (state `ingest-owner`), and is made again by its caller.
+- **Uploads and raw files.** Layout 1 adds `ch_uploads` (attempts, indexed by intent, live owner lease, source phase and, for the purge, not cleaned),
+  `ch_upload_parts` (accepted part markers), `ch_upload_bytes` (private parts), and `ch_upload_message_ids`
+  (duplicate checks across accepted parts). Both private parts and revision
+  files use binary pieces of at most 1 MiB. A part larger than a unit is copied under its next ordinal and accepted
+  by one marker/lease transaction; an interrupted copy is hidden and the next writer clears it. A commit checks the
+  declaration, reserves the ingest's unnamed tail and copies the accepted parts to it in bounded units. Only its last
+  transaction switches the head, queues work and records the receipt and Committed phase. Repeating an interrupted
+  commit clears the unnamed tail and copies again; the upload sweep clears abandoned contents and forgets old
+  noncommitted attempts. Every deletion of unnamed content or of private parts (the sweep, a commit's replay, an ingest's takeover, the
+  clean-up of a refused part) is bounded by the unit's bytes as well as its documents and index entries, and counts
+  them without reading a document: a piece, a stride, a private part's piece and a name at the largest size their
+  writer allows (`ContentLimits.pieceDocument` and `strideDocument`, `UploadRows.NameBytes`), a head at its own `bytes`,
+  which the index `sizes` answers by itself. A probe reads at most as many index entries as the unit may delete
+  documents, one more (production: 25 001), and no document; the bytes of a unit are the sum of what it selected
+  (a document beyond the bound goes alone, as the unit's first), and the unit also writes at most the ownership
+  document and the attempt's. A piece counts as its maximum (production: 320 KiB), so a clean-up deletes about a
+  hundred pieces a unit, whatever they hold. Nothing of this storage is deployed, so a head without `bytes` is no
+  document of it and no path reads one. The unit that names a committed upload deletes no piece, stride, head or name: it removes the ingest's
+  ownership document and the job checkpoints that the naming supersedes, documents of bounded size; the attempt's
+  private parts are removed in the units of the sweep's clearing that follow at once, and a storage failure of those
+  leaves the rest to the sweep. The document of `ch_ingests` also names the upload whose
+  copied tail the source holds (`uploadTail`) until the clearing that removes it has ended, so that the sweep
+  keeps that upload's maintenance, also when another writer took the ownership over and stopped. A part that is
+  refused after some of its units committed (a lease that ended, a lost race) answers the refusal that ended it,
+  whatever its clean-up meets: the clean-up of that writer's pieces and names is attempted once, in units of its own,
+  and a storage failure of one of them (a conflict with another writer included) ends it. What stays is read by
+  nothing: a piece is read only under the writer that the marker of an accepted part names, and a name counts only
+  where its writer is that one, so the copies of a writer that stopped, or whose clean-up failed, remain only until the
+  attempt's terminal clean-up (the sweep) and are never a part. An attempt that has ended keeps its receipt and
+  digests, and no resumable hash state, which holds up to 63
+  bytes of the raw. A delta's parents that name base messages are looked up in batches of 512 ids a read unit; an id
+  longer than a message's is looked up in the base's raw records only. A raw window seeks the piece covering its start and reads the following pieces up to its
+  end, clipping both edges. Each window judges the session and visibility again in one snapshot.
+  **A purge and the files.** The unit of the purge tombstones the source and ends its open attempt `Aborted` with the
+  failure `purged`. Nothing of the source's files is readable from that commit, by two checks that read different
+  things. A raw byte (`raw`, a manifest, a pin, a window) is read only for a source that `Sources.readable` answers,
+  which refuses a tombstoned one: that is the one predicate for the raw files. A staged byte of an upload is read
+  only by that upload's commit, in units that only read, each of which first reads the attempt and refuses one that is
+  not writable, so an `Aborted` attempt reads nothing. A unit of a commit that writes (the copy of the parts into the
+  source's unnamed tail, the naming) checks, in the unit, the attempt, the source (a tombstoned one is `gone`) and
+  that its attempt still owns the ingest's ownership document, which the purge removed. Writing units are serial
+  across processes through the store's head, so a unit that began before the purge committed conflicts with it, one
+  that begins after it meets these checks, and no unit of an upload writes after the purge: that is the fence.
+  `deletePurged` then removes the rest in units of its own: one call of the uploads' clean-up takes, under one budget
+  of documents, index entries and bytes for the whole unit (a piece, a stride and a revision row at the largest size
+  their writer allows, a head at its stored `bytes`, none read), the source's revision rows, pieces, heads and raw
+  strides and then the staged parts, bytes and names of the first attempt of its key that is not cleaned, and marks
+  that attempt cleaned (one document more) when its staging is gone. A unit that wrote something ends there, the batch
+  that took the last of the files included, so no unit removes more than `unitBytes` of files and content together,
+  nor more documents and index entries than a unit may write (`UnitBounds`), and a stopped pass is resumed by the next
+  with nothing repeated. Nothing is held back for an attempt that is not there; where there is one, the mark costs
+  `UploadRows.CleanedWrite` index entries (the document's, and one more for the changed key of `uncleaned`: both its
+  old and its new value, as the storage counts a changed key), and ending it in the purge's unit `UploadRows.EndedWrite`
+  (`source_phase` and `owner_lease` change). A unit that wrote nothing and still finds a row of the files left, because its
+  bounds take none, fails as a fault of the configuration (`unit-bounds`), and the marker stays: it is removed only when
+  no row of the source is left. One row cannot be split, so a row whose counted size alone exceeds the cap is deleted
+  alone, as its unit's only deletion; at production's limits it cannot occur: the cap is 32 MiB (33 554 432 bytes) and
+  the largest counted size is 16 MiB (16 777 216: a revision row or a head, one document), against 320 KiB for a piece
+  (`2 * 65 536 + 131 072 + 65 536`), 1 088 KiB for a stride and 4 096 for a name. The attempt is found by the index `uncleaned` (owner, source key, cleaned), which examines
+  one entry whatever the cleaned history of the key holds. What stays is the attempt's document, its receipt and
+  digests (see above). `MongoFilePurgeTest` (11 cases) holds each sentence.
 - **The reads.** One unit that only reads, of one state, which waits for no writer; a read that can return indexed
   content reads the indexing epoch again in a second unit and is `unavailable` when it moved. Every charge is made
   of stored numbers, or of numbers that a statement computed, before the statement that fetches what was charged.
@@ -1605,7 +1745,8 @@ its revision (`Content.claimed`).
     is then answered as an unavailable store. Two ingests of one source that are both larger than a unit take the
     ownership from each other until one of them names its revision or one caller's repeats are used up.
   - What an abandoned attempt of a large ingest wrote (a process that ended between two of its units) stays, read
-    by nobody, until the next ingest of that source deletes it. Nothing sweeps it.
+    by nobody, until the next ingest of that source deletes it or the purge of the source removes it. Nothing else
+    sweeps it.
   - One document holds 16 MiB (`MongoStore.DocumentBytes`). A text and a raw file are cut and have no bound of
     their own; a request whose revision's document (the request without messages and files) or one of whose
     messages without its text would measure more is refused whole, `UnitTooLarge` (states `revision-row`,
@@ -1615,8 +1756,8 @@ its revision (`Content.claimed`).
     (`ArchiveProjection.fragments`, which `ingest`'s port states and the archive index reads) and the keys of raw
     records (which uploads read). The first would be a collection keyed as the pieces are, the second one keyed
     `<source>/<base>/<record>`. Nor the archive projection of a head and the digest state of a raw file.
-  - Nothing removes a source or sets `tombstone`; a source is read by its owner alone. The raw files' port is not
-    built: `Content.raw` reads a file whole, for the suites.
+  - A source is removed by the owner's purge (`PurgedSources`), which sets `tombstone`; it is read by its owner and
+    by the readers that `Users.canRead` admits. The raw files' port is `MongoRawStore` (the uploads' part below).
   - The rows that a context read charges between its view and its excerpts are those of the storage on
     ClickHouse, not PostgreSQL's (the port leaves them to the backend).
 - **What does not hold, as on ClickHouse.** Find has no index: it reads every fold of the revision past its cursor
@@ -1632,9 +1773,9 @@ its revision (`Content.claimed`).
   MiB read back in 166 ms. Find over 50 000 messages (59 MiB of folds): 126 ms where no message matches, 105 ms
   for a page of every 500th, 5.8 ms where every message matches. The context of a message, 2 048 bytes a side
   across four messages or 64 bytes a side inside the message of 20 MiB: 10 ms.
-- Tests: the legs `ArchiveMongoTest` (10 cases), `SessionReadsMongoTest` (22), `SessionReadsBoundaryMongoTest`
-  (2, one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (12) and
-  `MessageContextMongoTest` (13), declared in `MongoContentLegs.scala`: the contracts' cases whose parts this
+- Tests: the legs `ArchiveMongoTest` (10 cases), `SessionReadsMongoTest` (33), `SessionReadsBoundaryMongoTest`
+  (2, one of them an ingest of 100 101 messages), `SessionMessageSearchMongoTest` (15) and
+  `MessageContextMongoTest` (15), declared in `MongoContentLegs.scala`: the contracts' cases whose parts this
   storage states. `MongoContentRowsTest`: each document field by field, a document that is not this store's
   (`stored-row`), who may read a source, the ranges of keys, what a document measures, and a revision cut and read
   back. `MongoIngestTest`: what a first revision, an append, an equal and a replacing revision write; the refusals
@@ -1722,15 +1863,13 @@ of the concern, in files of their own (`CheckpointPorts.scala`). Every rule is t
   record. A hold's end is the unit's reading of the store's clock and the delay. A hold is a try that its deadline
   bounds (`within`): refused `Unavailable` before it begins, or answered, or cut with `OutcomeUnknown` while its
   unit goes on; the same call made again runs after it.
-- **A start and the renewal of the claim order.** The jobs' step of a start reads every unfinished job with its
-  source's head, ends those of older revisions superseded and gives the others a missing time and class; it is
-  decided before the first phase writes and counted with the phase's unit. `reseedClaimOrder` counts and admits
+- **A start and the renewal of the claim order.** After installing the directory, a start repairs unfinished jobs
+  with their source's heads in bounded keyset pages. `reseedClaimOrder` counts and admits
   live unfinished jobs, reads them whole for classification, then updates those IDs in batches of at most 1 000,
   still in one unit. Malformed job documents fail it before any update.
 - **Bounds.** Every unit that can write many documents counts them before its first write and is refused
   `UnitTooLarge` beyond the bounds of a unit: a job written is one document and five index entries, so production's
-  bounds admit a renewal of the claim order of 20 000 unfinished jobs, and a start that ends or fills that many less
-  what the rest of its unit writes. A claim judges at most `JobLimits.running` Running jobs of the owners it asks
+  bounds admit a renewal of the claim order of 20 000 unfinished jobs. A claim judges at most `JobLimits.running` Running jobs of the owners it asks
   (4096; `internal` beyond, because each decides what the rule may take), so its largest unit writes 4097 jobs,
   and of what the jobs it ends kept for their windows what the ledger's bound of a supersession lets it remove
   (`CheckpointLimits.superseded`, passed by every unit that ends a job); it names at most `JobLimits.asked` owners
@@ -1879,7 +2018,7 @@ another embedding space. Every rule is the ports' own, in PostgreSQL's order and
   takes a donor's). The other suites plant their sources, revisions, jobs and generations through the documents'
   own writers. Of the contract suites, `AnnotationAttemptsMongoTest`, `AnnotationContinuationMongoTest`,
   `IndexCheckpointsMongoTest`, `WindowReuseMongoTest` and `StoreFailureMongoTest` hold the ledger and the accepted
-  work; cases requiring Accounts, a second embedding space or the removal of embedding parts are not registered. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
+  work; cases requiring a second embedding space or the removal of embedding parts are not registered. `PublishedDecisionContract` has no leg, as on ClickHouse: its cases need a second embedding
   space.
 
 **Publications, the reads of a generation, the retirement and the upkeep** (unit C4 of the build; `Runs.scala`,
@@ -1963,14 +2102,14 @@ spans of a publication, which no member of a port reads.
   cleanup keys windows by the ended run and budget, not by the replacement run's reused job ID.
   A purge commits its tombstone, job and search exclusion, receipt and security epoch together. It fences unfinished
   ingest and publication and new claim-content fetches. `deletePurged` drains the durable queue in bounded units,
-  cancellable between commits, deleting content, derived rows, vectors and job data. `sweepStaged` uses the same
+  cancellable between commits, deleting content, raw files, upload staging, derived rows, vectors and job data. `sweepStaged` uses the same
   server-side exclusion before paging staged generations, leaving purged cursors to `deletePurged`. As on PostgreSQL, ingest
   checks the receipt before the tombstone: an exact replay returns the identifiers of the original receipt, the same
   request ID with another payload conflicts, and a new request for the purged source is `gone`. Only the receipt's
   identifiers and digest survive, not the payload. Receipt rows already erased by older code cannot be replayed.
   Owner-mutation receipts also remain replayable and can retain source or job IDs. Group deletion removes
   sharing and makes invitations unusable in its unit; `deletePurged` removes the invitation history afterwards.
-  `pruneCandidates`, `sweepUploads` and `tune` have no work on this store and succeed.
+  `pruneCandidates` and `tune` have no work on this store and succeed; `sweepUploads` expires and cleans uploads.
 - **Other than on ClickHouse.** There are no stage tables: a part's rows and its record are one unit, so no rows
   exist that nothing names, and a retirement deletes documents where ClickHouse renames stages. The lease at the
   switch is judged by the statement that completes the job (there: the server refuses the unit's block). A switch
@@ -2002,7 +2141,7 @@ spans of a publication, which no member of a port reads.
   that overlap, at each unit; discarded embedding parts; the sweep's bounded units; the four refusals beyond a
   bound. After each of them the entries that a search may select are exactly the pieces of the published
   generations, and after a retirement no other entry exists. The legs, declared in `MongoPublicationLegs.scala`
-  run their cases that need the parts of this adapter. Accounts and last-phase cases remain unregistered.
+  run their cases that need the parts of this adapter. Last-phase cases remain unregistered.
 
 **The collectors' reports** (unit C7 of the build; `MongoCollectors.scala`). `CollectorProgressStore` is built
 (`MongoCollectorProgress`, which `MongoStorage.collectors` gives).
@@ -2098,7 +2237,7 @@ spans of a publication, which no member of a port reads.
   page's 1.8 s (2.7 s in another run); the 50 s of `claimOrderSummary` are the claim-order view's own work after
   the unit, which grows faster than the rows.
 - Tests. The legs `ActivityMongoTest` (the contract's 20 cases, which name no part: an index over a seed that
-  `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (14 cases; its four Accounts cases wait), declared in
+  `MongoActivitySeed` plants) and `ActivityClaimOrderMongoTest` (18 cases), declared in
   `MongoActivityLegs.scala`. `MongoPlanting` (`MongoActivityHooks.scala`) plants a revision, a source, a job and a
   report, each through the writer of the concern that keeps it. `MongoActivityTest`, over planted sources,
   revisions and jobs and over the real claims and failure records of those jobs: a read of more revisions than one
@@ -2245,8 +2384,8 @@ three modes, `facets` and `tags` are built, each under a `SessionScope`, and `Ex
   the scope documents of the page's sessions by their keys; then the six that end a lexical search. A scope adds
   one statement or two.
 - Tests. The part Search is stated (`MongoSearchHooks.parts`). The legs, declared in `MongoSearchLegs.scala`:
-  `SearchIndexMongoTest` and `ExpressionHintsMongoTest` (over the seed `MongoHintSeed` plants); their Accounts
-  cases wait. `MongoSearchTest` (14 cases), against the in-memory index under one configuration, with the charges of
+  `SearchIndexMongoTest` and `ExpressionHintsMongoTest` (over the seed `MongoHintSeed` plants).
+  `MongoSearchTest` (14 cases), against the in-memory index under one configuration, with the charges of
   both. Over documents that it plants through the writers of the publications (`MongoSearchCorpus`: `PieceWrite`, a
   generation's document with the runs of a root or of a version, `Published.of` and `put`): the largest piece's
   entry and the server's count of its keys; the lexical rule over generated texts; semantic, hybrid and lexical
@@ -2290,8 +2429,8 @@ each concern in a file of its own (`MongoContentHooks`, `MongoJobHooks`, `MongoP
 of the archive it needs (`StorePart`) and is a case of this backend when `MongoAdapter.parts` holds them. The parts
 are those that the concerns state, each in the file of its hooks: Content, Find and Context
 (`MongoContentHooks.parts`), Jobs (`MongoJobHooks.parts`), Publications (`MongoPublicationHooks.parts`) and Search
-(`MongoSearchHooks.parts`). The legs use the same assertions as the other stores. Remaining parts
-include Accounts, uploads, the raw-files port, the archive index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
+(`MongoSearchHooks.parts`), Uploads and Raw (`MongoFileHooks.parts`) and Accounts. The legs use the same assertions as the other stores. Remaining parts
+include the archive index, the removal of the embedding parts of ended runs (`PartRetirement`), a second registered embedding space
 (`SecondSpace`) or the stored form of an embedding space's vectors (`StoredForm`); and a case of a publication's
 last phase is no case of this store, which has none
 (`MongoAdapter.lastPhase`), as on ClickHouse. No leg states a bound, a lease or a wait of its own.
@@ -2306,8 +2445,9 @@ the windows' reuse), `MongoPublicationLegs.scala` (ten: the publication, the sto
 the provider's records with the back-off and the cool-down, the replay of the claim order, the annotation
 continuations under both claim orders and at the large size), `MongoSearchLegs.scala` (two: the search index and the
 expression hints), `MongoActivityLegs.scala` (three: the collectors, Activity and its claim-order reads),
-`MongoOwnerProfilesTest.scala` (owner profiles, rebuild retirement and the indexing read-policy case without
-Archive), and `MongoRunAuthorizationTest.scala`. The gated credentials and owner-mutation legs wait for Accounts.
+`MongoFileLegs.scala` (part uploads and raw files), `MongoOwnerProfilesTest.scala` (owner profiles, rebuild
+retirement and the indexing read-policy case without Archive), `MongoRunAuthorizationTest.scala`, and `MongoAccountLegs.scala` (credentials and owner mutations). The
+bounded owner-operation contract runs on stores with the capability, using scaled document and index-entry limits.
 
 The legs by contract, beside those on ClickHouse (the column ClickHouse of the first table under "Storage on
 ClickHouse", whose columns In memory and PostgreSQL are of the same contract suites). A number written as a sum is of
@@ -2317,42 +2457,45 @@ is several cases.
 
 | Contract | ClickHouse | MongoDB | Registrations that wait on MongoDB, by the part they wait for |
 |---|---|---|---|
-| `AccessEpochsContract` | 3 | 3 | 10: Accounts 10 |
-| `ActivityClaimOrderContract` | 14 | 14 | 4: Accounts 4 |
+| `AccessEpochsContract` | 3 | 13 | none |
+| `ActivityClaimOrderContract` | 14 | 18 | none |
 | `ActivityContract` | 20 | 20 | none |
-| `AnnotationAttemptsContract` | 5 | 5 | 1: Accounts 1 |
-| `AnnotationContinuationContract` | 12+12 | 12+12 | 2: Accounts 2 |
+| `AnnotationAttemptsContract` | 5 | 6 | none |
+| `AnnotationContinuationContract` | 12+12 | 14+14 | none |
 | `ArchiveContract` | 10 | 10 | none |
-| `ArchiveLifecycleContract` | 7 | 7 | 10: Accounts 10 |
-| `ClaimOrderColumnsContract` | 2+2 | 2+2 | 6: Accounts 6 |
-| `ClaimOrderLaneContract` | 3 | 3 | 1: Accounts 1 |
+| `ArchiveLifecycleContract` | 7 | 17 | none |
+| `ClaimOrderColumnsContract` | 2+2 | 8+8 | none |
+| `ClaimOrderLaneContract` | 3 | 4 | none |
 | `ClaimOrderLargeContinuationContract` | 1 | 1 | none |
 | `ClaimOrderLargeContract` | 5 | 5 | none |
-| `ClaimOrderQueueContract` | 5 | 5 | 2: Accounts 2 |
-| `ClaimOrderReplayContract` | 1 | 1 | 3: Accounts 3 |
-| `ClaimOrderRerunContract` | 3 | 3 | 2: Accounts 2 |
-| `ClaimRuleContract` | 4 | 4 | 2: Accounts 2 |
+| `ClaimOrderQueueContract` | 5 | 7 | none |
+| `ClaimOrderReplayContract` | 1 | 4 | none |
+| `ClaimOrderRerunContract` | 3 | 5 | none |
+| `ClaimRuleContract` | 4 | 6 | none |
 | `CollectorProgressContract` | 2 | 2 | none |
-| `ExpressionHintsContract` | 8 | 8 | 3: Accounts 3 |
-| `IndexCheckpointsContract` | 7 | 7 | 3: Accounts 1, SecondSpace 2 |
-| `JobHoldsContract` | 31 | 31 | 3: Accounts 3 |
-| `MessageContextContract` | 13 | 13 | 2: Accounts 2 |
+| `ExpressionHintsContract` | 8 | 11 | none |
+| `IndexCheckpointsContract` | 7 | 8 | 2: SecondSpace 2 |
+| `JobHoldsContract` | 31 | 34 | none |
+| `MessageContextContract` | 13 | 15 | none |
 | `ProviderBackoffContract` | 8 | 8 | none |
 | `ProviderCoolDownContract` | 9 | 9 | none |
-| `ProviderHoldContract` | 46 | 46 | 5: Accounts 5 |
-| `PublicationContract` | 5 | 5 | Accounts; one Accounts case also needs a publication last phase |
-| `SearchIndexContract` | 26 | 26 | 16: Accounts 13, Archive 1, StoredForm 4 |
-| `SessionMessageSearchContract` | 12 | 12 | 3: Accounts 3 |
+| `ProviderHoldContract` | 46 | 52 | none |
+| `PublicationContract` | 5 | 10 | 4: publication last phase |
+| `RawStoreContract` | — | 14 | none |
+| `SearchIndexContract` | 26 | 43 | 5: Archive 1, StoredForm 4 |
+| `SessionMessageSearchContract` | 12 | 15 | none |
 | `SessionReadsBoundaryContract` | 2 | 2 | none |
-| `SessionReadsContract` | 22 | 22 | 11: Accounts 11 |
-| `StorageMaintenanceContract` | 3 | 3 | 15: Accounts 8, Archive 1, PartRetirement 2, StoredForm 4, Uploads 4 |
-| `StoreFailureContract` | 21 | 21 | 11: Accounts 5, PartRetirement 6 |
-| `TransientRecordContract` | 24 | 24 | 1: Accounts 1 |
-| `WindowReuseContract` | 2 | 2 | 3: Accounts 3 |
+| `SessionReadsContract` | 22 | 33 | none |
+| `StorageMaintenanceContract` | 3 | 12 | 6: Archive 1, PartRetirement 2, StoredForm 4 (includes overlapping parts; one also needs the last phase) |
+| `StoreFailureContract` | 21 | 26 | 6: PartRetirement 6 |
+| `TransientRecordContract` | 24 | 25 | none |
+| `UploadStoreContract` | — | 30 | none |
+| `WindowReuseContract` | 2 | 6 | none |
 
-| `CredentialsContract` | — | — | Accounts |
-| `IndexingReadPolicyContract` | — | 1 | Archive 1 |
-| `OwnerMutationsContract` | — | — | Accounts; one case also needs Uploads |
+| `CredentialsContract` | — | 13 | none |
+| `IndexingReadPolicyContract` | — | 1 | 1: Archive |
+| `OwnerMutationsContract` | — | 20 | none |
+| `OwnerOperationBoundContract` | — | 7 | none |
 | `OwnerProfileContract` | — | 6 | none (includes one MongoDB profile-switch case) |
 | `RebuildRetirementContract` | — | 1 | none |
 | `RunAuthorizationContract` | — | 9 | none |
@@ -2367,6 +2510,8 @@ is several cases.
 | `MongoCollectorsTest` | 5 |
 | `MongoContentRowsTest` | 10 |
 | `MongoDecisionsTest` | 8 |
+| `MongoFileCommitTest` | 13 |
+| `MongoFilePurgeTest` | 11 |
 | `MongoFindTest` | 9 |
 | `MongoIngestTest` | 19 |
 | `MongoJobCostsTest` | 4 |
@@ -2386,25 +2531,29 @@ is several cases.
 | `MongoSearchTest` | 14 |
 | `MongoSessionReadsTest` | 15 |
 | `MongoSharedSearchTest` | 2 |
-| `MongoStartTest` | 20 |
+| `MongoStartTest` | 22 |
 | `MongoValuesTest` | 6 |
 | `MongoWindowLeftoversTest` | 11 |
 | `MongoWorkTest` | 13 |
 
-The MongoDB lane registers 69 suites and 651 cases with Accounts-gated registrations off. Besides Accounts,
-these cases depend on other parts:
+The MongoDB lane registers 76 suites and 882 cases with the parts Accounts, Uploads and Raw on: 38 suites that are
+legs of contracts with 548 cases, and 38 suites of the storage with 334 (five of these, `MongoIndexingReadPolicyTest`,
+`MongoOwnerOperationBoundTest`, `MongoOwnerProfilesTest`, `MongoRebuildRetirementTest` and `MongoRunAuthorizationTest`,
+are counted with their contracts above). Counted from the JUnit XML of a
+run that the gate passed. The cases that still wait depend on parts this store lacks:
 
-- Raw: all 14 cases in `RawStoreContract`.
-- Uploads: the atomic unit spanning uploads in `OwnerMutationsContract`.
-- Archive: the Running-work case of `IndexingReadPolicyContract`, the 1,000-session scope case of
-  `SearchIndexContract`, and the four Accounts cases of `SearchMaintenanceContract` (two also use a publication's
-  last phase, which MongoDB does not have).
-- Publication last phase: `PublicationContract` — “a claim that is no longer current publishes nothing: a
-  publication whose lease ends while it stages answers false and no reader sees it; what it staged is continued
-  by the next claim of its run, and abandoned, never a view, once the job publishes as another run”. The second
-  half injects `SearchEntries(0)`; `MongoAdapter.lastPhase` is false.
+- Archive: the Running-work case of `IndexingReadPolicyContract`; the 1,000-session scope case of
+  `SearchIndexContract`; the searches unchanged after maintenance, rebuild retirement, purge erasure, and reads
+  fenced by an indexing epoch in `SearchMaintenanceContract` (maintenance and purge erasure also need the last phase).
+- Publication last phase: `PublicationContract`'s lost claim while staging; its resume-hint, progress and
+  discarded-embedding-parts cases also wait on this phase, independently of Accounts.
 - StoredForm: the per-owner vector ranking case of `SearchIndexContract`; the two purge/erasure cases of
   `StorageMaintenanceContract` (SV.R20 and N4); and its SV.R17 purge-before-maintenance case, which also needs Archive.
+
+Contract suites without a leg on MongoDB: those that have none on ClickHouse (the list under its tables), except
+`RawStoreContract` and `UploadStoreContract`. Counts come from the JUnit XML for the MongoDB lane;
+`chronicle/scripts/clickhouse-legs.py` only counts the ClickHouse legs. Other unregistered cases of the running legs
+are counted by the parts they lack in the table above.
 
 What only this store has is said with each concern above, suite by suite. The skeleton's two suites:
 `MongoStartTest`, the layout written and refused; that a start whose declaration the store holds writes nothing, and
@@ -2412,7 +2561,7 @@ a refused start nothing either; a start on a database in which a collection exis
 a reading answers on a database that no start laid out; two stores on one database, as two processes, on an empty
 database and on one that is laid out; the users' reconciliation, with a login that passes from one user to another,
 and the security epoch's advances, which no reader finds without the change they count; who may read a source; a
-start at and beyond the bounds of a unit, with production's two numbers, and a storage whose bounds are beyond its
+directory installation at and beyond the bounds of a unit, with production's two numbers, and a storage whose bounds are beyond its
 store's, refused where it is made; how each failure of the store reaches a caller; a case's place around a named
 unit; the three answers of a try with a deadline; and that what this storage does not have says so and names no
 unit. `MongoKeysTest`: that a key of several components has one reading, that a number of a key is its ASCII digits

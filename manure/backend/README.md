@@ -88,7 +88,10 @@ It does not change catalogue access, downloads or sharing.
 `storage` defaults to `postgresql`; existing configurations keep their `database` object, pool sizing, startup
 wait and root behavior. Set `storage` to `clickhouse`, `mongodb` or `memory` to select the corresponding adapter.
 One process uses one store. Changing the setting is not a data transfer. Every adapter still stores payload bytes
-in the root configured by `data_dir`; keep the payload and its metadata together when backing up a durable store.
+in the root configured by `data_dir`; keep the payload and its metadata together when backing up a durable store. The
+`Payloads` byte port defines the staging, receipt and publication boundaries independently of the metadata store.
+`FilesystemPayloads` is still its only implementation; an opened payload exposes size, bounded offset reads and
+close, without exposing the underlying file handle.
 
 - **PostgreSQL:** durable metadata, search, accounts and model measurements. Use the existing `database` section.
 - **ClickHouse:** durable metadata, search and accounts in an existing database; configure the `clickhouse` section.
@@ -803,6 +806,12 @@ in its Scaladoc: the statement, commit and lock cases of `AccountHttpPostgresSui
 earlier-schema cases of `RuntimePostgresSuite`, `PostgresAdmissionSuite`, `AcquisitionFailureSuite`,
 `PoolWiringSuite`, `WideAudienceAuditSuite`, `LegacyFreeCheckSuite` and `WiringDiagnosticSuite`. A PostgreSQL leg
 needs the owned clusters of `manure/scripts/test-backend.sh` and fails without them; none skips.
+
+`PayloadsContract` exercises the byte port directly, without a metadata store. The `FilesystemPayloadsSuite`
+leg uses an owned temporary root. Persistent legs also reopen their payload adapter on the same backing store to
+check staging and publication before the ready mark. The file-system capability adds cases for physical staging
+records, confinement, missing or altered live files and reopening at the POSIX publication fault points; the latter
+are process interruption checks, not a simulation of power loss.
 
 The ClickHouse leg (`ClickHouseLeg`, with suites in `storage/clickhouse/ClickHouseLegs.scala`) uses one database
 per case on the runner’s owned ClickHouse server. `RootMigrationContract` exercises the post-receipt write fence

@@ -125,7 +125,7 @@ object BackendFixture:
     * whole run ([[SharedKinds]]). PostgreSQL's fixtures take the kinds its wiring picks, whatever is set here. */
   private[manure] val kinds = new java.util.concurrent.atomic.AtomicReference(ProcessKinds.exclusive)
   val source: Path = Path.of(sys.env.getOrElse("MANURE_SOURCE_ROOT",throw new IllegalArgumentException("MANURE_SOURCE_ROOT required")))
-  private def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-backend-test-"))) { path => IO.blocking {
+  private[manure] def temporary: Resource[IO,Path] = Resource.make(IO.blocking(Files.createTempDirectory("manure-backend-test-"))) { path => IO.blocking {
     Using.resource(Files.walk(path))(_.iterator().asScala.toVector.sortBy(_.getNameCount).reverse.foreach(Files.deleteIfExists(_)))
   }}
   private def ownedDatabase: Resource[IO,String] =

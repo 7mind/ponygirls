@@ -192,7 +192,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     assertEquals(head(storage, id), request)
     // Nothing of the ingest says that content is unnamed: the ownership is read, in the unit that writes, and never written.
     assertEquals(fixture.db.rows("ch_ingests"), Vector.empty)
-    val decision = Vector("ch_users query", "ch_sources query", "ch_targets query", "ch_ingests query")
+    val decision = Vector("ch_users query", "ch_sources query", "ch_uploads query", "ch_targets query", "ch_ingests query")
     assertEquals(statements.map(_.named), decision ++ decision ++ Vector("ponygirls_indexing_preferences query", "ch_messages insert", "ch_message_pieces insert", "ch_raw insert", "ch_revisions insert", "ch_sources insert", "ch_jobs insert",
       "ch_receipts insert", "ponygirls_store findAndModify"), "a unit that reads, and the one unit that writes, which decides again")
     assert(!statements.exists(_.scanned), statements.mkString("\n"))
@@ -225,7 +225,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     val two = held
     val log = new StatementLog(fixture)
     val statements = try log.during(assertEquals(storage.ingest("a", again(second, 2)).revision, 3)) finally log.close()
-    val decision = Vector("ch_users query", "ch_sources query", "ch_receipts query", "ch_targets query")
+    val decision = Vector("ch_users query", "ch_sources query", "ch_receipts query", "ch_uploads query", "ch_targets query")
     assertEquals(statements.map(_.named), (decision :+ "ch_revisions query") ++ decision ++ Vector("ch_ingests query", "ponygirls_indexing_preferences query", "ch_purged_sources query", "ch_jobs query", "ch_windows query", "ch_revisions insert", "ch_sources update", "ch_jobs update",
       "ch_jobs insert", "ch_receipts insert", "ponygirls_store findAndModify"),
       "the head's document is read once, without its envelope, and the one unit that writes reads the head's job and what it keeps for its windows, ends it and queues the next")
@@ -473,7 +473,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
       val refused = raised(storage.ingest("a", beyond))
       assertEquals((StorageFailure.classOf(refused), StorageFailure.state(refused)), (Some(StorageFailureClass.UnitTooLarge), Some("revision-row")))
     } finally log.close()
-    assertEquals(refusal.map(_.named), Vector("ch_users query", "ch_sources query", "ch_targets query", "ch_ingests query"), "decided after the unit that reads, before a unit that may write")
+    assertEquals(refusal.map(_.named), Vector("ch_users query", "ch_sources query", "ch_uploads query", "ch_targets query", "ch_ingests query"), "decided after the unit that reads, before a unit that may write")
     assertEquals((everything(fixture), units(storage)), before)
     val receipt = storage.ingest("a", largest)
     val id = receipt.sessionId
@@ -542,7 +542,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     def observe(): Unit = {
       val now = content(fixture).keySet
       val fresh = now -- known
-      wrote :+= (fresh.size, fresh.toList.map((collection, _) => if (collection == "ch_messages") 2 else 1).sum, fresh.exists(_._1 == "ch_messages"))
+      wrote :+= (fresh.size, fresh.toList.map((collection, _) => if (collection == "ch_messages") 3 else 1).sum, fresh.exists(_._1 == "ch_messages"))
       known = now
       owners += owner(storage, second)
       // The head is the first revision, whole, and what is being written beside it is no content of any revision.
@@ -625,7 +625,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
       case (Ingest.ClearingUnit | Ingest.ContentUnit | Ingest.NamingUnit, _) =>
         val now = content(fixture).keySet
         val gone = known -- now
-        if (gone.nonEmpty) deleted :+= (gone.size, gone.toList.map((collection, _) => if (collection == "ch_messages") 2 else 1).sum)
+        if (gone.nonEmpty) deleted :+= (gone.size, gone.toList.map((collection, _) => if (collection == "ch_messages") 3 else 1).sum)
         assert(gone.isEmpty || (now -- known).isEmpty, "a unit deletes or inserts")
         if ((now -- known).nonEmpty) inserted :+= (now -- known).size
         known = now
@@ -675,7 +675,7 @@ final class MongoIngestTest extends munit.FunSuite with MongoContentFixtures {
     var receipt = Option.empty[IngestReceipt]
     val statements = sent(fixture) { receipt = Some(storage.ingest("a", next)) }.map(_.named)
     val asked = statements.filter(name => contentCollections.exists(collection => name.startsWith(collection.name + " ")) && !name.endsWith(" insert"))
-    assertEquals(asked, Vector("ch_messages query", "ch_messages remove", "ch_message_pieces query", "ch_message_pieces remove", "ch_raw query", "ch_raw remove"), statements.mkString(", "))
+    assertEquals(asked, Vector("ch_messages query", "ch_messages remove", "ch_message_pieces query", "ch_message_pieces remove", "ch_raw query"), statements.mkString(", "))
     assertEquals((receipt.map(_.revision), content(fixture).keySet, fixture.db.rows("ch_ingests")), (Some(2), cut(id, small, List(first, next)), Vector.empty))
   }}
 

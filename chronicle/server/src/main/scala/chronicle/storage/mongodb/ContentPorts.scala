@@ -31,15 +31,16 @@ private[mongodb] trait ContentPorts extends SessionArchive with SessionReads wit
     val key = Wire.hash(Wire.canonical(Wire.encode(SourceIdentity.codecJson, request.source)))
     val digest = Wire.hash(Wire.canonical(Wire.encode(IngestRequest.codecJson, request)))
     def decide(unit: ReadUnit): Ingested = Ingest.decide(unit, executable, ownerIndexing(unit, owner, None), owner, key, request, digest)
-    val admitted = reading { unit =>
+    def admission(unit: ReadUnit): Either[IngestReceipt, (UUID, Option[HeadLayout])] =
       decide(unit) match {
         case Ingested.Replayed(receipt) => Left(receipt)
         // The id of a source that does not exist yet is the one that its unnamed content is kept under, where it has any.
-        case Ingested.Admitted(_, None) => Right(Ingests.get(unit, owner, key).fold(UUID.randomUUID())(_.source) -> None)
-        case Ingested.Admitted(_, Some(source)) =>
+        case Ingested.Admitted(_, None, _) => Right(Ingests.get(unit, owner, key).fold(UUID.randomUUID())(_.source) -> None)
+        case Ingested.Admitted(_, Some(source), _) =>
           Right(source.id -> Some(Content.layout(unit, source.id, source.head).getOrElse(throw DomainError("internal", "head revision of a live source is missing"))))
       }
-    }
+    // If an upload is still Open, pass through the writer queue so an in-flight naming unit decides first.
+    val admitted = try reading(admission) catch { case error: DomainError if error.code == "upload-busy" => writing(admission) }
     admitted match {
       case Left(receipt) => receipt
       case Right((source, head)) =>
@@ -167,13 +168,18 @@ final case class ContentLimits(pieceBytes: Int, foldBytes: Int, rawBytes: Int, i
   require(foldBytes >= ContentLimits.ScalarBytes, "a slice of a fold holds at least one scalar")
   require(2L * pieceBytes + foldBytes + ContentLimits.Frame <= MongoStore.DocumentBytes && rawBytes + ContentLimits.Frame <= MongoStore.DocumentBytes, "a piece and a stride are one document each")
   require(admittedStatement >= 1.milli && admittedStatement.toMicros % 1000 == 0, "the bound of a statement is whole milliseconds")
+  /** The most bytes of a piece's document, which the cut keeps (a piece holds at most `pieceBytes` octets, each of two
+    * bytes in a document, and a slice of the fold), and of a stride's: what a clean-up counts of a document that it does
+    * not read. */
+  def pieceDocument: Long = 2L * pieceBytes + foldBytes + ContentLimits.Frame
+  def strideDocument: Long = rawBytes + ContentLimits.Frame
 }
 object ContentLimits {
   /** The most bytes of one scalar in UTF-8. */
   private val ScalarBytes = 4
   /** What a document of content holds beside its text or its bytes, at the most: the bytes of a fold that follow a
     * slice ([[Cut.FoldLookahead]]), its key and its names. */
-  private val Frame = 65536L
+  private[mongodb] val Frame = 65536L
   val production: ContentLimits = ContentLimits(pieceBytes = 65536, foldBytes = 131072, rawBytes = 1024 * 1024, insertBytes = 8L * 1024 * 1024, insertDocuments = 10000,
     unitBytes = 32L * 1024 * 1024, admittedStatement = 5.seconds)
 }

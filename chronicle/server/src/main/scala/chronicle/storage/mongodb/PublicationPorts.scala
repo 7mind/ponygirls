@@ -30,7 +30,7 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
   private[mongodb] def clearEnded(): Boolean
   private[mongodb] def purgedSources: PurgedSources
   /** [[StorageMaintenance]] on this store. */
-  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, purgedSources, () => clearEnded())
+  lazy val maintenance: StorageMaintenance = new MongoMaintenance(retiring, purgedSources, () => clearEnded(), new UploadSweep(this))
 
   /** The start, the parts of the passages and of the pieces that the run has not recorded yet, and the switch: each
     * a unit of its own, the rows of a part written by the unit that records it ([[Publication]]). A failure of the
@@ -63,7 +63,10 @@ private[mongodb] trait PublicationPorts extends SessionArchive with SessionReads
 
   private def start(claim: Claim, parent: Option[PublicationParent]): Option[(StoredStaging, Int)] = unit(Units.PublishStart) { unit =>
     val found = standing(unit, claim)
-    if (found.current.nonEmpty) Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
+    if (found.current.nonEmpty) {
+      Check(executable.resolve(claim.profile).policy == IndexPolicy.ContextAwareProblemsV1, "invalid", "publication payload does not match profile policy")
+      if (parent.isEmpty) Publication.admitRetirement(unit, claim, limits.publications, limits.unit)
+    }
     val staged = StagedDocs.ofJob(unit, claim.jobId)
     Check(staged.size <= StagedDocs.OfJob, "internal", "a job with more staged generations than a start reads")
     Publication.start(unit, found, staged, parent, deployment.indexing.metadataHorizonWindows, limits.unit)

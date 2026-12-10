@@ -6,7 +6,7 @@ import com.mongodb.client.{MongoClient, MongoClients}
 import java.time.Instant
 import java.util.concurrent.atomic.AtomicBoolean
 import org.bson.{BsonBoolean, BsonDocument}
-import ponygirls.mongodb.{MongoStore, OwnedMongo, ServerSuite, TestDatabase, WriteUnit}
+import ponygirls.mongodb.{MongoLimits, MongoStore, OwnedMongo, ServerSuite, TestDatabase, WriteUnit}
 import scala.jdk.CollectionConverters.*
 
 /** A database of its own on the MongoDB server the runner owns (`nix/tests/with-owned-mongodb.py`, started by
@@ -46,6 +46,8 @@ final class MongoStoreFault(operation: StoreOperation) extends RuntimeException(
   * as in memory. A part of a publication is refused whole, inside the unit that records it. The class is the
   * case's: the store's own failures and how the storage classifies them are MongoStartTest's. */
 final class StoreFaults extends UnitSeam {
+  private[mongodb] val files = new FileGate
+  override def uploadPartChecked(): Unit = files.stop(UploadPoint.Part)
   private var armed = Option.empty[StoreFault]
   private var remaining = 0
   /** A unit that an operation asked for, and whether it wrote under an armed fault that loses its answer: its commit
@@ -74,6 +76,8 @@ final class StoreFaults extends UnitSeam {
     val mine = new Asked(name)
     asked.set(mine)
     unit => {
+      if (name == MongoUploads.OpenUnit) files.stop(UploadPoint.Open)
+      if (name == MongoUploads.CommitUnit) files.stop(UploadPoint.Commit)
       val result = work(unit)
       val took = result match { case claimed: Option[?] if name == Units.Claim => claimed.nonEmpty; case _ => unit.wrote }
       if (took) armedFor(name).foreach { fault =>
@@ -108,14 +112,29 @@ final class StoreFaults extends UnitSeam {
   * otherwise. */
 object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSeed {
   /** Beside the start, the users and the epochs, which every store has: what the concerns state, each in the file of
-    * its hooks, all six of them stated: Content, Find and Context ([[MongoContentHooks]]), Jobs ([[MongoJobHooks]]),
-    * Publications ([[MongoPublicationHooks]]) and Search ([[MongoSearchHooks]]), as the storage on ClickHouse has
-    * them; Activity, the hints and the collectors are no part. Accounts remains disabled: large rebuilds, profile
-    * switches and rebuild publication retirements have no bounded resumption path. */
-  override val parts: Set[StorePart] = MongoContentHooks.parts ++ MongoJobHooks.parts ++ MongoPublicationHooks.parts ++ MongoSearchHooks.parts
+    * its hooks: Content, Find and Context ([[MongoContentHooks]]), Jobs ([[MongoJobHooks]]), Publications
+    * ([[MongoPublicationHooks]]), Search ([[MongoSearchHooks]]), Uploads and Raw ([[MongoFileHooks]]); Activity, the
+    * hints and the collectors are no part. Accounts is on (the account plane and the owner's mutations, [[MongoAccountHooks]]). */
+  override val parts: Set[StorePart] = MongoContentHooks.parts ++ MongoJobHooks.parts ++ MongoPublicationHooks.parts ++ MongoSearchHooks.parts ++ MongoFileHooks.parts + StorePart.Accounts
   /** A piece is to be found by a search when a published generation holds it, as on ClickHouse: a publication has no
     * last phase here, and the cases of that phase are no cases of this leg. */
   override val lastPhase: Boolean = false
+  override val ownerOperationBound: Option[OwnerOperationBound] = Some(new OwnerOperationBound {
+    private val unit = UnitBounds(22, 44)
+    private val tags = 3
+    private val runtime = ServerSuite.Limits.copy(unitDocuments = unit.documents, unitIndexEntries = unit.indexEntries)
+    private val limited = Limits.production.copy(unit = unit, publications = PublicationLimits.production.copy(tags = tags))
+    val sizes = OwnerOperationSizes(rebuild = 4, switch = 5, bulkRetry = 6, sessionRevocation = 11, groupMembers = 13, retryWindows = 10, retirement = 4)
+    def store(initial: Config, deployed: Config)(run: BoundedOwnerStore => Unit): Unit = MongoFixture { fixture =>
+      val seed = new MongoContractStore(initial, fixture)
+      seed.lifecycle.start(seed.declaration(initial), _ => ())
+      if (initial != deployed) {
+        val next = new MongoContractStore(deployed, fixture)
+        next.lifecycle.start(next.declaration(deployed), _ => ())
+      }
+      run(BoundedOwnerStore(seed, new MongoContractStore(deployed, fixture, limited, runtime), seed.annotationCheckpoints))
+    }
+  })
   def store(config: Config)(run: ContractStore => Unit): Unit = MongoFixture { fixture =>
     val store = new MongoContractStore(config, fixture)
     store.lifecycle.start(store.declaration(config), _ => ())
@@ -128,12 +147,15 @@ object MongoAdapter extends StoreAdapter with MongoActivitySeed with MongoHintSe
   * ([[MongoContentHooks]], [[MongoJobHooks]], [[MongoPublicationHooks]], [[MongoSearchHooks]],
   * [[MongoActivityHooks]]; [[MongoUnbuiltHooks]] for what this storage does not have), and not in the suites. Here:
   * the ports, the store's clock, the users and their targets, the owners of the queue, and the faults. */
-final class MongoContractStore(val config: Config, fixture: MongoFixture) extends ContractStore with MongoContentHooks with MongoJobHooks with MongoPublicationHooks
-  with MongoSearchHooks with MongoActivityHooks with MongoAccountHooks with MongoUnbuiltHooks {
+final class MongoContractStore(val config: Config, fixture: MongoFixture, limits: Limits, runtime: MongoLimits) extends ContractStore with MongoContentHooks with MongoJobHooks with MongoPublicationHooks
+  with MongoSearchHooks with MongoActivityHooks with MongoAccountHooks with MongoUnbuiltHooks with MongoFileHooks {
+  def this(config: Config, fixture: MongoFixture) = this(config, fixture, Limits.production, ServerSuite.Limits)
+
   /** The fault a case asks of its store is raised in every archive opened on it afterwards: one seam for all of them. */
   private val faults = new StoreFaults
+  protected def fileGate: FileGate = faults.files
   /** A storage over a store of its own on the case's database, as a process of `executed`'s profiles has one. */
-  protected def deployment(executed: IndexProfileCatalog): MongoStorage = new MongoStorage(fixture.store(), config, executed, Limits.production, faults)
+  protected def deployment(executed: IndexProfileCatalog): MongoStorage = new MongoStorage(fixture.db.store(runtime), config, executed, limits, faults)
   val catalog: IndexProfileCatalog = IndexProfileCatalog.current(config)
   protected val storage: MongoStorage = deployment(catalog)
   protected lazy val besideRead: MongoStorage = deployment(catalog)
@@ -141,6 +163,7 @@ final class MongoContractStore(val config: Config, fixture: MongoFixture) extend
   val lifecycle: ArchiveLifecycle = storage
   def declaration(declared: Config): ArchiveDeclaration = ArchiveDeclaration.of(declared, IndexProfileCatalog.current(declared))
   def authorization: RunAuthorization = storage
+  private[mongodb] def annotationCheckpoints: IndexCheckpoints = storage
   def archive: SessionArchive & SessionReads = storage
   /** A storage over a store of its own on the same database, as a process started beside the first has one. */
   def opened(): SessionArchive = deployment(catalog)

@@ -179,6 +179,6 @@ final class GatedPayloads(underlying: Payloads,gate: WatchedGate) extends Payloa
   def cleanupStage(a: Artifact): Unit = mutating("cleanupStage")(underlying.cleanupStage(a))
   def cleanup(a: Artifact): Unit = mutating("cleanup")(underlying.cleanup(a))
   def cleanupOrphans(known: Set[String]): Unit = mutating("cleanupOrphans")(underlying.cleanupOrphans(known))
-  def open(a: Artifact,path: String): manure.storage.ConfinedFile =
+  def open(a: Artifact,path: String): OpenedPayload =
     if !gate.readingHeld then throw new IllegalStateException("file work outside the gate's reading side: open")
     underlying.open(a,path)

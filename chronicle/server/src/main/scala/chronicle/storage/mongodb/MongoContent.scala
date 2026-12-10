@@ -115,10 +115,6 @@ private[mongodb] object Cut {
     val pieces = octets.zipAll(slices.result(), "", "").zipWithIndex.map { case ((held, slice), number) => StoredPiece(position, number, held, slice, idCost) }
     head -> pieces
   }
-  /** The strides of the file at `file` from its byte `from` on, which are `bytes`. */
-  def strides(file: Int, from: Long, bytes: Array[Byte], limits: ContentLimits): Iterator[StoredStride] =
-    (0L until bytes.length.toLong by limits.rawBytes.toLong).iterator.map(at => StoredStride(file, from + at, java.util.Arrays.copyOfRange(bytes, at.toInt, math.min(bytes.length.toLong, at + limits.rawBytes).toInt)))
-
   private def written(collection: Collection, document: BsonDocument): Written = Written(collection, document, ContentRows.size(document))
   private def tooLarge(state: String, what: String, bytes: Long): Nothing = throw StorageFailure(StorageFailureClass.UnitTooLarge, Some(state),
     new IllegalArgumentException(s"$what would measure $bytes bytes, and one document of this store holds ${MongoStore.DocumentBytes} at the most"))
@@ -156,7 +152,7 @@ private[mongodb] object Cut {
       }
       val strides = snapshot.files.iterator.zipWithIndex.flatMap { (file, index) =>
         val added = extension.fold(file.content)(known => file.content.substring(known._2)).getBytes(UTF_8)
-        this.strides(index, raw(index), added, limits).map(stride => written(RawStrides.collection, RawStrides.document(epoch, stride)))
+        MongoFileBytes.archive.writes(MongoFileBytes.raw(epoch, index), raw(index), added, limits.rawBytes)
       }
       messages ++ strides
     }
@@ -242,24 +238,31 @@ private[mongodb] object Content {
   def values(unit: ReadUnit, extent: RevisionExtent, messages: Vector[SizedMessage], within: Option[FiniteDuration]): Vector[Message] = if (messages.isEmpty) Vector.empty else {
     val (from, until) = (messages.head.position, messages.last.position + 1)
     require(messages.map(_.position) == (from until until).toVector && until <= extent.messages, "the messages of one fetch are consecutive positions of the revision")
-    val rests = Heads.collection.in(unit).all(ContentRows.bounded(Query(Heads.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(ContentRows.only("rest")), within)).map { document =>
+    val rests = Heads.collection.in(unit).all(ContentRows.bounded(Query(Heads.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(ContentRows.only("rest", UploadCommit.RestBytes)), within)).map { document =>
       val stored = Stored(Heads.collection.name, document)
-      Heads.position(stored.id) -> stored.text("rest")
+      val split = Option.when(document.containsKey(UploadCommit.RestBytes))(stored.int(UploadCommit.RestBytes))
+      (Heads.position(stored.id), stored.text("rest"), split)
     }
     if (rests.map(_._1) != messages.map(_.position)) missing
     val texts = messages.map(message => new java.io.ByteArrayOutputStream(Math.toIntExact(message.size)))
+    val extras = rests.map(_._3.map(size => new java.io.ByteArrayOutputStream(size)))
     var last = (from - 1, -1)
-    Pieces.collection.in(unit).foreach(ContentRows.bounded(Query(Pieces.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(ContentRows.only("octets")), within)) { document =>
+    Pieces.collection.in(unit).foreach(ContentRows.bounded(Query(Pieces.between(extent.epoch, from, until)).sorted(ContentRows.ascending).projected(ContentRows.only("octets", UploadCommit.RestPiece)), within)) { document =>
       val stored = Stored(Pieces.collection.name, document)
       val (position, number) = Pieces.named(stored.id)
       // The pieces of a message are numbered from 0 without a gap, and the server answers them in the keys' order.
       if (position < from || position >= until || number != (if (position == last._1) last._2 + 1 else 0)) missing
       last = (position, number)
       texts(position - from).write(octets(stored))
+      if (document.containsKey(UploadCommit.RestPiece)) extras(position - from).getOrElse(missing).write(stored.bytes(UploadCommit.RestPiece))
     }
-    messages.lazyZip(rests).lazyZip(texts).map { (message, rest, text) =>
+    messages.lazyZip(rests).lazyZip(texts).lazyZip(extras).map { (message, rest, text, extra) =>
       if (text.size.toLong != message.size) missing
-      stored(rest._2).copy(text = decoded(text.toByteArray))
+      val fields = extra.fold(rest._2) { buffer =>
+        if (!rest._3.contains(buffer.size())) missing
+        decoded(buffer.toByteArray)
+      }
+      stored(fields).copy(text = decoded(text.toByteArray))
     }
   }
   /** The text whose UTF-8 form the stored octets `bytes` are: a whole text, or the part of one between two points at
@@ -293,7 +296,7 @@ private[mongodb] object Content {
   }
   /** The bytes of the raw file at `file` of the revision, which has `bytes` of them: its strides below that size, by
     * one statement over a range of keys. `projection` unless they follow one another from the file's first byte to
-    * its last. A caller's read of a whole file: the raw files' port, which reads windows, is not built on MongoDB. */
+    * its last. Used by the fixtures' whole-file snapshot projection. The raw port reads through [[FileBytes]]. */
   def raw(unit: ReadUnit, extent: RevisionExtent, file: Int, bytes: Long): Array[Byte] = {
     def missing: Nothing = throw DomainError("projection", "raw file projection missing")
     val whole = new java.io.ByteArrayOutputStream(Math.toIntExact(bytes))

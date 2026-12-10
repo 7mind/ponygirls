@@ -3,21 +3,13 @@ package chronicle.storage.mongodb
 import chronicle.*
 import java.util.UUID
 
-/** The members of `ContractStore` that only cases of the parts this storage does not have call: the account plane
-  * and the owner's mutations, uploads, the raw files' port, the archive index, a second registered embedding space,
+/** The members of `ContractStore` that only cases of the parts this storage does not have call: the archive index,
+  * a second registered embedding space,
   * the widths of a session's vectors and the stored form of a space's vectors ([[UnbuiltPorts]]). Each raises [[NotBuilt]] and names no unit; a member
   * that is a port is the storage's own answer. */
 trait MongoUnbuiltHooks {
   protected def storage: MongoStorage
   private def unbuilt(what: String): Nothing = throw new NotBuilt(what, None)
-  // Uploads and the raw files' port.
-  def uploads(config: Config, policy: UploadPolicy): UploadStore = storage.uploads(config, policy)
-  def raws(windowBytes: Int): RawStore = storage.raws(windowBytes)
-  def uploadRecord(upload: UUID): Option[UploadRecord] = unbuilt("part uploads")
-  def stagedMessages(upload: UUID): Int = unbuilt("part uploads")
-  def liveUploads(owner: String): Int = unbuilt("part uploads")
-  def held[A](point: UploadPoint)(unit: => A)(meanwhile: => Unit): A = unbuilt("part uploads")
-  def passLease(upload: UUID): Unit = unbuilt("part uploads")
   // The archive index.
   def archiveIndex: ArchiveIndex = storage.archiveIndex
   // A second registered embedding space of an annotation identity.

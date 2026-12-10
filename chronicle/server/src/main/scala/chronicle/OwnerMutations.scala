@@ -177,7 +177,9 @@ trait OwnerUnit extends AccountUnit {
   def accepted(invitation: UUID,group: UUID): Unit
   /** `user` no member of the group; nothing when it was none. */
   def removed(group: UUID,user: String): Unit
-  /** The group gone, with its memberships and its invitations. */
+  /** The group gone, with its memberships and its invitations. A store may bound this operation by what
+    * one unit of its work holds (for MongoDB, documents and index entries); beyond that bound it is refused
+    * `unit-too-large` and nothing is written. */
   def deleted(group: UUID): Unit
 
   // ---- the owner's jobs and sources: each one operation of the archive, in the unit of its receipt ----
@@ -186,13 +188,17 @@ trait OwnerUnit extends AccountUnit {
     * budget, a completed one as a new run. Refused `unauthorized` for an owner that is not enabled, `unavailable`
     * for an owner whose target profile this deployment does not execute, `forbidden` while the owner's indexing is
     * off, `not-found` for a job that is not of a source of the owner's or whose source is purged, and `conflict` for
-    * a job of an older revision than its source's head or of another profile than the owner's target. */
+    * a job of an older revision than its source's head or of another profile than the owner's target.
+    * A store may bound this operation by what one unit of its work holds (for MongoDB, documents and index entries);
+    * beyond that bound it is refused `unit-too-large` and nothing is written. */
   def retryJob(job: UUID): Unit
   /** The owner's retry of every failed job of a current revision at the owner's target profile, when `selectionHash`
     * is the hash of that selection now and `targetProfile` the target, as [[OwnerMutations.retryFailedPlan]] names
     * them: the jobs queued again as [[retryJob]] queues one, and the counts the plan would have. Refused `invalid`
     * without `confirm` or with a text that is no hash; as [[retryJob]] for the owner, its target and its indexing;
-    * and `conflict` when the selection is another, which is the refusal to [[attempt]]. */
+    * and `conflict` when the selection is another, which is the refusal to [[attempt]]. A store may bound this operation
+    * by what one unit of its work holds (for MongoDB, documents and index entries); beyond that bound it is refused
+    * `unit-too-large` and nothing is written. */
   def retryFailed(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): RetryFailedResult
   /** The owner's rebuild of its sources at `targetProfile`, when `selectionHash` is the hash of
     * [[OwnerMutations.reindexPlan]]'s selection now: the owner's target moves to the profile at its next epoch,
@@ -201,13 +207,16 @@ trait OwnerUnit extends AccountUnit {
     * that is not enabled; a request id that began a rebuild answers that rebuild's outcome again and changes
     * nothing, whatever the owner's indexing is by then, and is refused `conflict` when that rebuild was of another
     * selection; then, for a request id that began none, `forbidden` while the owner's indexing is off, and
-    * `conflict` when the selection is another. Either `conflict` is the refusal to [[attempt]]. */
+    * `conflict` when the selection is another. Either `conflict` is the refusal to [[attempt]]. A store may bound this
+    * operation by what one unit of its work holds (for MongoDB, documents and index entries); beyond that bound it is
+    * refused `unit-too-large` and nothing is written. */
   def reindex(request: UUID,targetProfile: String,selectionHash: String,confirm: Boolean): OwnerReindexOutcome
   /** The owner's target moved to the profile that `request` names, at its next epoch, when the request's selection
     * is [[OwnerMutations.profileSwitchPlan]]'s now; the owner's unfinished jobs of other profiles end. Refused
     * `conflict` when the selection is another or the target is that profile already, `unavailable` when the two
     * profiles are not of one embedding space. A store that has no model of the profile switch refuses the call,
-    * and changes nothing. */
+    * and changes nothing. A store may bound this operation by what one unit of its work holds (for MongoDB, documents
+    * and index entries); beyond that bound it is refused `unit-too-large` and nothing is written. */
   def profileSwitch(request: OwnerProfileSwitch.Apply): Unit
   /** The owner's purge of a source: whether `source` is a source of the owner's. If it is, it is purged in the unit:
     * unreadable for every reader and claim, its live upload ended, its revisions, generations and jobs gone
