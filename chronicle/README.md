@@ -1209,12 +1209,14 @@ class, without server text or row data. A privilege failure names every missing 
 floor: collection needs `ALTER DELETE` on the database's tables and `SELECT ON system.mutations`. No provider grant
 changes are made (owner decision Q565).
 
-The purge first hides the session; `deletePurged` then writes its remaining logical deletes. The slot floor must
-reach the last of those deletes (ten-minute horizon), and the pass must remove every retained naming version before
-staged rows can go. The last stage must also lie below the stage floor (two hours behind the server clock in
-production). The tombstone, source identity reservation and digest-only replay receipts remain. From purge, the
-wait for eligible rows to leave active parts is `max(C + 10 min, S + 2 h) + W + R`: `C` is time to finish logical
-cleanup, `S` is the latest relevant stage's stamp relative to purge, `W` is the wait for the next successful pass
+The purge first hides the session; `deletePurged` then writes its remaining logical deletes. A control version
+can go once the slot floor reaches a newer version of that key (ten-minute horizon); the delete itself can go
+once it is alone at or below the floor. A stage can go as soon as the pass has removed every version naming it
+and its stamp is below the stage floor (two hours behind the server clock in production); an unnamed stage need
+not wait for logical cleanup. These conditions can be met before the rest of the source is eligible. The tombstone,
+source identity reservation and digest-only replay receipts remain. From purge, the time to finish reclaiming the
+whole source from active parts is `max(C + 10 min, S + 2 h) + W + R`: `C` is time to finish logical cleanup,
+`S` is the latest relevant stage's stamp relative to purge, `W` is the wait for the next successful pass
 and `R` is that pass's time to finish the deletes. For stages stamped by purge, cleanup by the next minute tick
 and a successful pass at the first opportunity, the worst scheduling window is 130 minutes plus pass time
 (`max(1 + 10, 120) + 10` minutes). There is no hard wall-clock maximum: ongoing staging, long cleanup, failed
@@ -1226,8 +1228,10 @@ Only the floor's unit competes for a write slot. In one process it queues with t
 writer that loses can be told `conflict-with-writer` when the slot resolves to the pass (Worker repeats a claim or
 publication unit; HTTP repeats an ingest from its first read). If a constraint refuses the block or its deadline
 elapses without resolution, the normal constraint failure or `outcome-unknown` applies instead. An admitted
-snapshot at or above the floor keeps its rows, including stages still named by that snapshot; a snapshot below it
-is refused rather than answered with a partial read.
+snapshot at or above the floor keeps its rows, including stages still named by that snapshot, subject to the
+engine's slot-token invariant (see “What remains believed” in `shared/clickhouse-runtime/README.md`); a snapshot
+below the floor is refused rather than answered with a partial read. The engine's restart behavior is not a
+power-loss durability guarantee for mutations.
 
 **What is not built.** Bulk retry, rebuild and profile switch remain deferred. A publication's
 resume hint, which this store never has (it has no last phase: the port's sentence). Of a change of the embedding space
