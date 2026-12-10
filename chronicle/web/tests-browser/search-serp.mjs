@@ -17,6 +17,9 @@ const origin = `http://127.0.0.1:${server.httpServer.address().port}`, PAGE = 't
 const browser = await chromium.launch({ headless: true }), results = [], errors = [], dialogs = [];
 const SEARCH_TEXT = 'mode:semantic source', FIRST_BATCH = 10, TOTAL_ROWS = 23, MASTHEAD_HEIGHT = 48, SCROLL_TOLERANCE = 2, SCROLLED_TO = 1500, STICKY_SLACK = 40, HEAD_TAB_LIMIT = 40;
 const TITLE = index => `Search conversation ${index}`;
+// Search's own note in the Search syntax popover, after the paragraphs of the help (the owner's decision Q139 on the
+// artifact 320bcdaef95ef9dd0e0e395d36974acd, "The texts").
+const SEARCH_HELP_NOTE = { text: 'In Search ordered by relevance, when every alternative of the query has a text and the mode is not lexical: texts joined by AND are searched as one text, so one passage or one metadata value has to hold them all, and NOT leaves out passages that contain the word.', code: ['AND', 'NOT'] };
 async function scene(configure, { width = 1440, height = 1000, theme = 'light', text = SEARCH_TEXT, probe = false } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, colorScheme: theme }), page = await context.newPage(), fixture = new SearchFixture();
   page.setDefaultTimeout(10_000); page.on('pageerror', error => errors.push(error.message)); page.on('dialog', dialog => { dialogs.push(dialog.type()); void dialog.dismiss(); });
@@ -220,7 +223,7 @@ try {
       await input(page).fill(`mode:${mode} source`); await submit(page); await ready(page);
       await barText(page, `${fixture.archiveSearchCount} conversations · ${FIRST_BATCH} loaded`);
       await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
-      await page.getByText('Up to 1000 published chunks per term, not a row cap. Hybrid also includes whole-word matches in published passages and metadata.').waitFor();
+      await page.getByText('Up to 1000 published chunks per searched text, not a row cap. Hybrid also includes whole-word matches in published passages and metadata.').waitFor();
       await page.keyboard.press('Escape');
       if (mode === 'semantic') { await loadAll(page); assert.equal(await rows(page).count(), 12); assert.equal(await page.locator('[data-list-foot="end"]').textContent(), 'End of results · 12 conversations'); }
       else assert.equal(await page.locator('[data-list-foot="end"]').count(), 0, 'a long list is not at its end');
@@ -324,17 +327,22 @@ try {
     assert.deepEqual(await sessionPinOf(page, published), pinOf(fixture.view)); assert.deepEqual(await sessionPinOf(page, archiveOnly), { revision: 1, generationId: null });
     assert.match(await link(first, TITLE(1)).getAttribute('href'), /\?at=m65&find=source&gen=[^&]+&rev=1&span=0-21$/, 'the title link keeps the published pin of its landing match'); await context.close();
   });
-  await group('the Search syntax help reads as the owner confirmed it, paragraph by paragraph and code span by code span', async () => {
-    const { page, context } = await scene();
-    await searchMain(page).getByRole('button', { name: 'Search syntax', exact: true }).click();
-    assert.deepEqual(await helpParagraphs(page), SYNTAX_HELP, 'Search shows the paragraphs of the help and no note of its own'); await context.close();
+  await group('the Search syntax help reads as the owner confirmed it, paragraph by paragraph and code span by code span; Search\'s note on texts joined by AND is its last paragraph before the first submit, with results and with a failure', async () => {
+    const { page, fixture, context } = await scene();
+    const help = searchMain(page).getByRole('button', { name: 'Search syntax', exact: true }), expected = [...SYNTAX_HELP, SEARCH_HELP_NOTE];
+    assert.equal(await page.locator('[data-state="intro"]').count(), 1); await help.click();
+    assert.deepEqual(await helpParagraphs(page), expected, 'before the first submit'); await page.keyboard.press('Escape');
+    await submit(page); await ready(page); await help.click();
+    assert.deepEqual(await helpParagraphs(page), expected, 'with results'); await page.keyboard.press('Escape');
+    fixture.archiveSearchFailure = 'unavailable'; await submit(page); await searchMain(page).getByRole('alert').filter({ hasText: 'Search failed' }).waitFor(); await help.click();
+    assert.deepEqual(await helpParagraphs(page), expected, 'with a failure'); await context.close();
   });
-  await group('a bounded result names its candidates and its spans by term: "per term", "every Boolean term"', async () => {
+  await group('a bounded result names its candidates by searched text and its spans by term: "per searched text", "every Boolean term"', async () => {
     const { page, context } = await scene(); await submit(page); await ready(page);
     await bar(page).getByRole('button', { name: 'How these results were found', exact: true }).click();
     const panel = page.getByRole('dialog', { name: 'How these results were found', exact: true });
-    assert.deepEqual(await panel.locator('dl').evaluate(list => [...list.children].map(item => item.textContent)), ['Order', 'relevance', 'Retrieval', 'semantic candidates', 'Candidates', 'bounded, 1000 published chunks per term', 'Evidence', 'up to two representative source spans per conversation']);
-    assert.equal(await panel.locator('p').textContent(), 'Up to 1000 published chunks per term, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean term.');
+    assert.deepEqual(await panel.locator('dl').evaluate(list => [...list.children].map(item => item.textContent)), ['Order', 'relevance', 'Retrieval', 'semantic candidates', 'Candidates', 'bounded, 1000 published chunks per searched text', 'Evidence', 'up to two representative source spans per conversation']);
+    assert.equal(await panel.locator('p').textContent(), 'Up to 1000 published chunks per searched text, not a row cap. Hybrid also includes whole-word matches in published passages and metadata. Counts are exact for the retrieved candidates. Highlights mark matched bytes; the spans are not proof of every Boolean term.');
     await context.close();
   });
   await group('the tooltip of a match of a term of several words carries the term\'s whole text', async () => {
@@ -360,6 +368,10 @@ try {
     ['a word beside a field whose unquoted value is an Instant', 'budget after:2026-12-01T00:00:00Z', 'budget', true],
     ['a quoted phrase beside a field whose unquoted value has a colon', '"read budget" project:a:b', 'read budget', true],
     ['a word that holds an escaped quotation mark', String.raw`a\"b`, 'a"b', true],
+    // Search by clauses reports a clause's text as the operand of its places: for `copper AND zinc` the operand `copper zinc`.
+    ['texts joined by AND with the operand of their clause', 'copper AND zinc', 'copper zinc', false],
+    ['texts joined by AND beside a quoted phrase of the joined text, with the operand of the clause', '"copper zinc" OR (copper AND zinc)', 'copper zinc', true],
+    ['texts joined by AND with the operand of one of them', 'copper AND zinc', 'copper', true],
   ]) await group(`the link of a match, ${name}: ${find ? 'starts Find with the operand' : 'lands at the place without Find'}`, async () => {
     const { page, fixture, context } = await scene(f => { f.archiveSearchTransform = result => withOperand(wordPlace(result), operand); }, { text: expression });
     await submit(page); await ready(page);
