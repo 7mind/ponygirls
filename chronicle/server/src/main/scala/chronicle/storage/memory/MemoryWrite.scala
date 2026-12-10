@@ -1,9 +1,7 @@
 package chronicle.storage.memory
 
-import chronicle.*
-
 /** Write boundaries of the memory archive and its staged publications. */
-enum MemoryWrite {
+private[chronicle] enum MemoryWrite {
   /** `claim` and `claimInLane`. */
   case Claim
   /** `fail`: the record of an attempt's failure. */

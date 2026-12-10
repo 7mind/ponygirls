@@ -26,8 +26,12 @@ import scala.collection.mutable
   * sweep. That is this archive's own way, the least it has to do, and it is not held to it: the port lets a store
   * remove them when the attempt ends, and no case asserts that an ended attempt still holds them here before the
   * sweep (StorageMaintenanceContract asserts that none is left after it). */
-final class MemoryUploads(archive: MemoryUploads.Archive) {
+private[chronicle] class MemoryUploads(archive: MemoryUploads.Archive) {
   import MemoryUploads.*
+  protected def opening(): Unit = ()
+  protected def appending(): Unit = ()
+  protected def committing(): Unit = ()
+  protected def leaseChanged(id: UUID,until: Option[Instant]): Unit = ()
   /** One accepted part: its stored messages and its raw lines. */
   private[chronicle] final case class Part(messages: List[Message],raw: String)
   /** The head an attempt appends to: its messages, its raw and the number of its records. */
@@ -70,7 +74,7 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
       files=List(RawFile(declaration.rawPath,declaration.digest,base.fold("")(_.raw)+received.map(_.raw).mkString)))
   }
   private[chronicle] val attempts=mutable.LinkedHashMap.empty[UUID,Record]
-  private def leased(a: Record,until: Instant): Unit = { a.expires=until; archive.lease(a.id,Some(until)) }
+  private def leased(a: Record,until: Instant): Unit = { a.expires=until; leaseChanged(a.id,Some(until)) }
 
   /** The lease has ended by the store's clock (`expires_at<=clock_timestamp()`), whatever the attempt's phase says. */
   private def ended(a: Record): Boolean = !a.expires.isAfter(archive.reading)
@@ -122,7 +126,7 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
               }.getOrElse(throw Uploads.baseMismatch)
             }
             Uploads.withinOwnerBound(attempts.valuesIterator.count(a => a.owner==owner && live(a)),policy)
-            archive.opening()
+            opening()
             // Nothing refuses the open from here on.
             standing.foreach(expire)
             val number=of(owner,key).filter(_.requestId==open.requestId).map(_.number).maxOption.getOrElse(0)+1
@@ -148,7 +152,7 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
           Uploads.admitted(config,a,part,content)
           // A message id is unique in the revision (PostgreSQL: the epoch's unique key).
           if(content.messages.exists(message => a.messageIds(message.id))) throw Uploads.duplicateIds
-          archive.appending()
+          appending()
           // The renewal: only while the lease still runs when the part takes effect. Nothing of the part is written
           // before it, so a part that cannot renew leaves nothing.
           if(ended(a)) throw Uploads.expired
@@ -182,7 +186,7 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
       val source=archive.source(owner,a.key)
       Uploads.unpurged(source.exists(_.purged))
       Uploads.unmoved(source.fold(0)(_.revision),source.forall(_.id==a.session),a.declaration)
-      archive.committing()
+      committing()
       val receipt=archive.switch(owner,a.key,a.session,a.revision,a.epoch,a.declaration.requestId,a.digest)
       // What the attempt received is the revision's now: it owns nothing, and nothing of it is left to remove.
       a.received=Vector.empty; a.owns=false; a.cleaned=true
@@ -224,11 +228,11 @@ final class MemoryUploads(archive: MemoryUploads.Archive) {
     }
     val horizon=archive.now.minusNanos(Uploads.retention.toNanos)
     val retired=attempts.valuesIterator.filter(a => a.cleaned && Set(UploadPhase.Aborted,UploadPhase.Expired,UploadPhase.Failed)(a.phase) && a.terminal.exists(_.isBefore(horizon))).map(_.id).toList
-    attempts--=retired; retired.foreach(id => archive.lease(id,None))
+    attempts--=retired; retired.foreach(id => leaseChanged(id,None))
   }
 
 }
-object MemoryUploads {
+private[chronicle] object MemoryUploads {
   /** A source as an attempt finds it: its id, its head revision, whether it is purged. */
   final case class Source(id: UUID,revision: Int,purged: Boolean)
   /** What the uploads read and change of the archive that keeps them. */
@@ -249,10 +253,5 @@ object MemoryUploads {
       * as `session` when it has none), stored in `epoch`; the jobs switch; the receipt is stored under the request id
       * with `digest`. */
     def switch(owner: String,key: String,session: UUID,request: IngestRequest,epoch: UUID,requestId: UUID,digest: String): IngestReceipt
-    /** Notifications at the last check before each write. */
-    def opening(): Unit
-    def appending(): Unit
-    def committing(): Unit
-    def lease(id: UUID,until: Option[Instant]): Unit
   }
 }

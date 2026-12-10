@@ -44,7 +44,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** A change of the security epoch's list took effect, `rows` times. */
   protected def secured(rows: Int=1): Unit = securityEpoch+=rows
   /** An owner's indexing epoch changed (migration 032's trigger): both counters. */
-  private def switched(): Unit = { securityEpoch+=1; indexingEpoch+=1 }
+  protected def switched(): Unit = { securityEpoch+=1; indexingEpoch+=1 }
   def readMessageContext(reader: String,id: UUID,view: ContentView,anchor: Span,beforeBytes: Int,afterBytes: Int,budget: ReadBudget): MessageContextResult = synchronized {
     MessageContextPolicy.validate(anchor,beforeBytes,afterBytes)
     val bounded=MessageContextPolicy.budget(budget)
@@ -104,7 +104,7 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   /** Since when each job waits and its class (JobClaims), and the owners' indexing choices with their epochs (none: the
     * configured default at epoch 0). A job's own indexing epoch is its claim's. */
   protected val waiting=mutable.Map.empty[UUID,(Option[Instant],Option[Boolean])]
-  private val indexingChoices=mutable.Map.empty[String,(Boolean,Long)]
+  protected val indexingChoices=mutable.Map.empty[String,(Boolean,Long)]
   protected def eligibility(owner: String): (Boolean,Long) = indexingChoices.getOrElse(owner,(config.indexingPolicy.defaultEnabled,0L))
   /** Whether the owner's indexing admits the claim: on, in the claim's indexing epoch. */
   private def admitted(c: Claim): Boolean = eligibility(c.owner)==(true,c.indexingEpoch)
@@ -135,11 +135,6 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       j.until=Some(now.plusSeconds(leaseSeconds)); j.completed=0; j.total=None; j.claim
     }
   }
-  /** The preference row written as given (QueueHooks.indexing): the counters advance when its epoch is another than the
-    * row's before, or than 0 for a first row. */
-  def setIndexing(owner: String,allowed: Boolean,epoch: Long): Unit = synchronized { if(indexingChoices.get(owner).fold(0L)(_._2)!=epoch) switched(); indexingChoices(owner)=(allowed,epoch) }
-  /** The account's preference (IndexingPreferences): the epoch advances exactly when the choice turns indexing on or off. */
-  def chooseIndexing(owner: String,on: Boolean): Unit = synchronized { val (allowed,epoch)=eligibility(owner); if(on!=allowed) setIndexing(owner,on,epoch+1) else indexingChoices(owner)=(on,epoch) }
   protected val acceptedWork=mutable.Map.empty[(UUID,UUID,IndexingStage,Int,Int),(String,io.circe.Json)]
   private val annotationEpochs=mutable.Map.empty[UUID,Long]
   protected final case class Attempt(inputHash: String,fence: Long,reason: Option[String],keptHash: Option[String]=None,chain: Option[UUID]=None,accepted: Option[Int]=None)
@@ -559,11 +554,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     val out=IngestReceipt(requestId,h.id,h.revision,claim.jobId); receipts((owner,k,requestId))=(digest,out); out
   }
   // Part uploads (UploadStore): MemoryUploads over this archive's state, each operation one unit under its monitor.
-  protected def uploadOpening(): Unit = ()
-  protected def uploadAppending(): Unit = ()
-  protected def uploadCommitting(): Unit = ()
-  protected def uploadLease(id: UUID,until: Option[Instant]): Unit = ()
-  protected val memoryUploads=new MemoryUploads(new MemoryUploads.Archive {
+  protected def makeUploads(archive: MemoryUploads.Archive): MemoryUploads = new MemoryUploads(archive)
+  protected lazy val memoryUploads=makeUploads(new MemoryUploads.Archive {
     def now: Instant = MemoryArchive.this.now
     def reading: Instant = MemoryArchive.this.reading
     def enabled(owner: String): Unit = Check(MemoryArchive.this.enabled(owner),"unauthorized","owner disabled")
@@ -575,10 +567,6 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
       val h=sources.getOrElseUpdate((owner,key),Head(session,owner,request,0,None))
       switchHead(owner,key,h,request,requestId,digest)(publications.stored(h.id,h.revision,epoch,request.messages.size))
     }
-    def opening(): Unit = uploadOpening()
-    def appending(): Unit = uploadAppending()
-    def committing(): Unit = uploadCommitting()
-    def lease(id: UUID,until: Option[Instant]): Unit = uploadLease(id,until)
   })
   /** The uploads' port on this archive, as a server configured with `settings` and `policy` has it: the attempts are
     * the archive's, whichever view opened them. */
@@ -615,7 +603,6 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   private def claimable(profiles: Set[String],leaseSeconds: Int): Unit = { Check(profiles.nonEmpty && leaseSeconds>=0,"invalid","invalid claim profiles or lease"); profiles.foreach(catalog.resolve) }
   /** A claim's second unit, which a case can make the store fail: what the claim ends `lease-exhausted`, and its take. */
   protected def write[A](operation: MemoryWrite,changed: A => Option[Boolean])(unit: => A): A = unit
-  protected def beforePublicationPart(selects: MemoryWrite => Boolean): Unit = ()
   private def writing[A](operation: MemoryWrite)(unit: => A): A = write[A](operation,_ => None)(unit)
   private def taking(unit: => Option[Claim]): Option[Claim] = write(MemoryWrite.Claim,(taken: Option[Claim]) => Some(taken.nonEmpty))(unit)
   /** The claim's owner is enabled and has the claim's target (PostgresArchive.ownerIndexing), whatever its indexing. */
@@ -690,7 +677,8 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
   def retire(c: Claim): Unit = synchronized { retireSource(c.sessionId); removeEndedParts(Some((c.jobId,c.runId))) }
   def publicationParent(c: Claim): Option[PublicationParent] = synchronized(publications.parent(c))
   /** What the publications read and change of this archive (MemoryPublications.Archive). */
-  protected val publications=new MemoryPublications(config,new MemoryPublications.Archive {
+  protected def makePublications(archive: MemoryPublications.Archive): MemoryPublications = new MemoryPublications(config,archive)
+  protected lazy val publications=makePublications(new MemoryPublications.Archive {
     def current(claim: Claim): Boolean = valid(claim)
     def leased(claim: Claim): Boolean = jobs.get(claim.jobId).exists(j => j.claim==claim && MemoryArchive.this.leased(j))
     def requirePolicy(claim: Claim): Unit = Check(catalog.resolve(claim.profile).policy==IndexPolicy.ContextAwareProblemsV1,"invalid","publication payload does not match profile policy")
@@ -717,7 +705,6 @@ private[chronicle] class MemoryArchive(config: Config,built: IndexProfileCatalog
     def live(job: UUID,run: UUID): Boolean = jobs.get(job).exists(j => Set(JobState.Queued,JobState.Running)(j.state) && j.claim.runId==run)
     def replaced(generation: UUID): Unit = { retirementQueue+=generation; () }
     def generationDeleted(): Unit = secured()
-    def refuse(part: MemoryWrite => Boolean): Unit = beforePublicationPart(part)
   })
   private def publishGeneration(c: Claim,generation: UUID,chunks: List[IndexedChunk],policy: IndexPolicy,format: PassageFormat,problems: Option[MemoryPublication]): Boolean = synchronized {
     if(!valid(c)) false else {

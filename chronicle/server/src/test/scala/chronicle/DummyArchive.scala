@@ -28,6 +28,11 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
     requeue(failed,now)
     failed.size.toLong
   }
+  /** The preference row written as given (QueueHooks.indexing): the counters advance when its epoch is another than the
+    * row's before, or than 0 for a first row. */
+  def setIndexing(owner: String,allowed: Boolean,epoch: Long): Unit = synchronized { if(indexingChoices.get(owner).fold(0L)(_._2)!=epoch) switched(); indexingChoices(owner)=(allowed,epoch) }
+  /** The account's preference (IndexingPreferences): the epoch advances exactly when the choice turns indexing on or off. */
+  def chooseIndexing(owner: String,on: Boolean): Unit = synchronized { val (allowed,epoch)=eligibility(owner); if(on!=allowed) setIndexing(owner,on,epoch+1) else indexingChoices(owner)=(on,epoch) }
   def retireGeneration(id: UUID): Unit = synchronized { retired+=id; () }
   def queueRow(jobId: UUID): QueueRow = synchronized {
     val j=jobs(jobId); val (since,bulk)=waiting(jobId)
@@ -176,27 +181,49 @@ final class DummyArchive(config: Config,built: IndexProfileCatalog,clock: java.t
   /** A publication stored without its validation, as a generation without a lineage (ContractStore.storePublication):
     * its pieces' entries in the place of every entry of the session, and its tags; `job` and `run` published it. */
   private def planted(generation: UUID,replaced: Set[UUID],chunks: List[IndexedChunk],job: UUID,run: UUID): Unit = {
-    publications.unversioned(generation)=(job,run)
+    publishers(generation)=(job,run)
     publications.entries.filterInPlace((_,origin) => !replaced(origin))
     chunks.foreach(indexed => publications.entries(indexed.chunk.id)=generation)
-    publications.ownTags(generation)=chunks.flatMap(_.chunk.tags).distinct
+    plantedTags(generation)=chunks.flatMap(_.chunk.tags).distinct
   }
   /** What the store keeps to answer searches from (ContractStore.searchRows): its search entries, and the generated
     * tags it reads for published generations, one for each distinct tag of a lineage and of a generation without one. */
-  private def publicationSearchRows: SearchRows = SearchRows(publications.entries.size,publications.tagCounts.valuesIterator.map(_.size).sum+publications.ownTags.valuesIterator.map(_.size).sum)
-  override protected def beforePublicationPart(selects: MemoryWrite => Boolean): Unit =
-    fault.filter(value => selects(value.operation) && faultsLeft>0).foreach { value => faultsLeft-=1; throw StorageFailure(value.failureClass,None,new MemoryFault(value.operation)) }
+  private def publicationSearchRows: SearchRows = SearchRows(publications.entries.size,publications.tagCounts.valuesIterator.map(_.size).sum+plantedTags.valuesIterator.map(_.size).sum)
+  private val publishers=mutable.Map.empty[UUID,(UUID,UUID)]
+  private val plantedTags=mutable.Map.empty[UUID,List[String]]
+  override protected def makePublications(archive: MemoryPublications.Archive): MemoryPublications =
+    new MemoryPublications(config,archive) {
+      override protected def beforePart(selects: MemoryWrite => Boolean): Unit =
+        fault.filter(value => selects(value.operation) && faultsLeft>0).foreach { value => faultsLeft-=1; throw StorageFailure(value.failureClass,None,new MemoryFault(value.operation)) }
+      override protected def missingLineage(generation: UUID): List[(Int,Int,UUID,UUID)] = publishers.get(generation) match {
+        case Some((job,run)) => List((0,0,job,run))
+        case None => super.missingLineage(generation)
+      }
+      override def generatedTags(generation: UUID): List[String] = plantedTags.getOrElse(generation,super.generatedTags(generation))
+      override def dropped(generation: UUID): Unit = { super.dropped(generation); plantedTags.remove(generation); () }
+      override def kept(): () => Unit = {
+        val restore=super.kept(); val tags=plantedTags.toMap
+        () => { restore(); plantedTags.clear(); plantedTags++=tags; () }
+      }
+      override def purged(session: UUID,jobs: Set[UUID]): MemoryPublications.Purged = {
+        val gone=super.purged(session,jobs)
+        publishers.filterInPlace((_,publisher) => !jobs(publisher._1))
+        gone
+      }
+    }
 
   @volatile private var holding=Option.empty[(UploadPoint,() => Unit)]
   def holdAt(point: UploadPoint,hold: () => Unit): Unit = holding=Some((point,hold))
   private def at(point: UploadPoint): Unit = holding.filter(_._1==point).foreach { (_,hold) => holding=None; hold() }
-  override protected def uploadOpening(): Unit = at(UploadPoint.Open)
-  override protected def uploadAppending(): Unit = at(UploadPoint.Part)
-  override protected def uploadCommitting(): Unit = at(UploadPoint.Commit)
   private val leases=new java.util.concurrent.ConcurrentHashMap[UUID,Instant]
   def leaseEnd(id: UUID): Option[Instant] = Option(leases.get(id))
-  override protected def uploadLease(id: UUID,until: Option[Instant]): Unit = {
-    until.fold(leases.remove(id))(end => leases.put(id,end)); ()
+  override protected def makeUploads(archive: MemoryUploads.Archive): MemoryUploads = new MemoryUploads(archive) {
+    override protected def opening(): Unit = at(UploadPoint.Open)
+    override protected def appending(): Unit = at(UploadPoint.Part)
+    override protected def committing(): Unit = at(UploadPoint.Commit)
+    override protected def leaseChanged(id: UUID,until: Option[Instant]): Unit = {
+      until.fold(leases.remove(id))(end => leases.put(id,end)); ()
+    }
   }
   // The contract fixture begins as a deployment already started under its configuration.
   start(ArchiveDeclaration.of(config,built),_ => ())
